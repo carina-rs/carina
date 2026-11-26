@@ -585,12 +585,6 @@ mod private {
 
         fn module_argument_placeholder(name: String, authority: Derivation) -> Option<Self>;
 
-        fn binding_in_scope(
-            name: super::RelativeBindingName,
-            scope: Option<&str>,
-            authority: Derivation,
-        ) -> Self;
-
         fn knowledge_diagnostic(
             error: super::super::knowledge::KnowledgeError<Self>,
         ) -> super::super::knowledge::KnowledgeDiagnostic
@@ -875,14 +869,6 @@ impl private::Sealed for RelativeBindingName {
     fn module_argument_placeholder(name: String, _authority: private::Derivation) -> Option<Self> {
         Some(Self::new(name))
     }
-
-    fn binding_in_scope(
-        name: RelativeBindingName,
-        _scope: Option<&str>,
-        _authority: private::Derivation,
-    ) -> Self {
-        name
-    }
 }
 
 impl BindingAddress for RelativeBindingName {
@@ -925,20 +911,6 @@ impl private::Sealed for AbsoluteBindingAddress {
 
     fn module_argument_placeholder(_name: String, _authority: private::Derivation) -> Option<Self> {
         None
-    }
-
-    fn binding_in_scope(
-        name: RelativeBindingName,
-        scope: Option<&str>,
-        _authority: private::Derivation,
-    ) -> Self {
-        let root = super::RootScope::new();
-        match scope {
-            Some(scope) => root
-                .resolve(RelativeBindingName::new(scope))
-                .with_attribute(name.as_str()),
-            None => root.resolve(name),
-        }
     }
 }
 
@@ -1057,13 +1029,6 @@ fn binding_with_map_key<B: BindingAddress>(binding: &B, key: &ValueString) -> B 
 
 pub(crate) fn module_argument_placeholder<B: BindingAddress>(name: String) -> Option<B> {
     <B as private::Sealed>::module_argument_placeholder(name, private::Derivation)
-}
-
-pub(crate) fn binding_in_scope<B: BindingAddress>(
-    name: RelativeBindingName,
-    scope: Option<&str>,
-) -> B {
-    <B as private::Sealed>::binding_in_scope(name, scope, private::Derivation)
 }
 
 impl PartialEq<str> for RelativeBindingName {

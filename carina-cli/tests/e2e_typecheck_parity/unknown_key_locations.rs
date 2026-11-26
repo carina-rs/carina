@@ -61,6 +61,28 @@ fn inaccessible_unknown_map_keys_keep_validate_json_and_lsp_alive() {
         eprintln!("{case} validate --json collector: {}", cli.json);
         eprintln!("{case} LSP: {lsp:#?}");
         let errors = cli.json["errors"].as_array().unwrap();
+        if source.contains("secret({") {
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error["code"] == "secret-position")
+            );
+            let finding = lsp
+                .iter()
+                .find(|finding| {
+                    finding.code
+                        == Some(tower_lsp::lsp_types::NumberOrString::String(
+                            "secret-position".into(),
+                        ))
+                })
+                .expect("secret collection rejection");
+            assert_eq!(finding.severity, Some(DiagnosticSeverity::ERROR));
+            assert_eq!(
+                finding.range.start.character as usize,
+                source.find("secret(").unwrap()
+            );
+            continue;
+        }
         if errors.iter().any(|error| {
             error["message"]
                 .as_str()

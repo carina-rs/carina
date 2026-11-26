@@ -29,11 +29,13 @@ use carina_core::provider::{ProviderInstanceKey, ProviderRouter, ReferenceScope}
 use carina_core::provider_source::ProviderSource;
 #[cfg(test)]
 use carina_core::resource::DeferredValue;
+#[cfg(any(test, feature = "test-utils"))]
+use carina_core::resource::StateValueLeaf;
 use carina_core::resource::{
     AbsoluteBindingAddress, CompositionSourceIdentityResolver, ConcreteValue, Current,
     ModuleSource, NoPlaceholder, ParserPlaceholder, PlanValueKind, Resource, ResourceId,
     SavedComposition, SavedDataSource, SavedModuleSource, SavedResource, SnapshotLeaf,
-    SnapshotState, SnapshotValue, State, StateValueLeaf, Value,
+    SnapshotState, SnapshotValue, State, Value,
 };
 
 #[cfg(test)]

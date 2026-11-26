@@ -3136,7 +3136,7 @@ fn rebuild_projected_string_list<P: ValueKind>(values: Vec<Value<P>>) -> Value<P
     )
 }
 
-/// Preserve legacy binding propagation, including positional list matching.
+/// Mask a provider observation using this resource's resolved authored leaves.
 /// Output projection has a separate divergence policy.
 ///
 /// ```compile_fail,E0603
@@ -3146,7 +3146,7 @@ pub(crate) fn project_binding_secret_shape<P: ValueKind, Q: ValueKind>(
     value: &Value<P>,
     shape: &Value<Q>,
 ) -> Value<P> {
-    SecretProtection::for_binding(shape).mask(value)
+    SecretProtection::from_resolved_shape(shape).mask(value)
 }
 /// A resolved deferred expression's selected public branch remains authoritative.
 pub fn union_secret_shapes_after_resolution(applied: &Value, authored: &Value) -> Value {
@@ -11843,19 +11843,20 @@ mod tests {
     }
 
     #[test]
-    fn fail_closed_mask_promotes_plaintext_for_non_structural_secret_shape() {
+    fn binding_mask_keeps_the_authored_secret_over_a_public_coalesce() {
         let plaintext = Value::Concrete(ConcreteValue::String("selected-secret".into()));
-        let shape = Value::Deferred(DeferredValue::Coalesce {
-            value: Box::new(Value::root_resource_ref("producer", "comment", vec![])),
-            default: Box::new(Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("fallback".into()))).into(),
-            ))),
-        });
+        let shape = Value::Deferred(DeferredValue::Secret(
+            Box::new(Value::Deferred(DeferredValue::Coalesce {
+                value: Box::new(Value::root_resource_ref("producer", "comment", vec![])),
+                default: Box::new(Value::Concrete(ConcreteValue::String("fallback".into()))),
+            }))
+            .into(),
+        ));
 
         assert_eq!(
             project_binding_secret_shape(&plaintext, &shape),
             Value::Deferred(DeferredValue::Secret(Box::new(plaintext).into())),
-            "an unresolved non-structural shape containing a secret must never leave provider plaintext unwrapped",
+            "the binding mask keeps its locally authored secret field protected",
         );
     }
 
@@ -11884,7 +11885,7 @@ mod tests {
     }
 
     #[test]
-    fn fail_closed_mask_isolates_an_unprojectable_nested_secret_shape() {
+    fn binding_mask_keeps_an_authored_secret_map_field_without_tainting_siblings() {
         let public = Value::Concrete(ConcreteValue::String("public".into()));
         let plain = Value::Concrete(ConcreteValue::String("plain".into()));
         let plaintext = Value::Concrete(ConcreteValue::Map(IndexMap::from([
@@ -11894,12 +11895,15 @@ mod tests {
         let shape = Value::Concrete(ConcreteValue::Map(IndexMap::from([
             (
                 "selected".to_string(),
-                Value::Deferred(DeferredValue::Coalesce {
-                    value: Box::new(Value::root_resource_ref("producer", "identifier", vec![])),
-                    default: Box::new(Value::Deferred(DeferredValue::Secret(
-                        Box::new(Value::Concrete(ConcreteValue::String("fallback".into()))).into(),
-                    ))),
-                }),
+                Value::Deferred(DeferredValue::Secret(
+                    Box::new(Value::Deferred(DeferredValue::Coalesce {
+                        value: Box::new(Value::root_resource_ref("producer", "identifier", vec![])),
+                        default: Box::new(Value::Concrete(ConcreteValue::String(
+                            "fallback".into(),
+                        ))),
+                    }))
+                    .into(),
+                )),
             ),
             ("sibling".to_string(), plain.clone()),
         ])));

@@ -105,15 +105,16 @@ fn validate_and_plan_reject_secret_export_shapes_without_plaintext() {
     .expect("backend fixture");
     fs::write(
         fixture.path().join("exports.crn"),
-        r#"let s = secret("topsecretXYZ")
+        r#"provider mock {}
+let r = mock.test.resource { name = "export-source" comment = secret("topsecretXYZ") }
 
 exports {
-  direct: String = s
-  builtin: String = upper(s)
-  interpolated: String = "x-${s}"
+  direct: String = r.comment
+  builtin: String = upper(r.comment)
+  interpolated: String = "x-${r.comment}"
   inline_interpolated = "x-${secret("topsecretXYZ")}"
-  nested_list: list(String) = [s]
-  nested_map: map(String) = { key = s }
+  nested_list: list(String) = [r.comment]
+  nested_map: map(String) = { key = r.comment }
 }
 "#,
     )
@@ -126,19 +127,9 @@ exports {
             !output.status.success(),
             "{args:?} unexpectedly passed:\n{text}"
         );
-        for name in [
-            "direct",
-            "builtin",
-            "interpolated",
-            "inline_interpolated",
-            "nested_list",
-            "nested_map",
-        ] {
-            assert!(
-                text.contains(&format!("export '{name}' cannot hold a secret value")),
-                "{args:?} missing error for {name}:\n{text}",
-            );
-        }
+        assert!(text.contains("Cannot read an attribute or leaf containing secret() or decrypt()"));
+        assert!(text.contains("allowed only as complete attribute"));
+
         assert!(
             !text.contains("topsecretXYZ"),
             "{args:?} leaked secret plaintext:\n{text}",
@@ -150,14 +141,12 @@ exports {
 fn commands_reject_secrets_reached_through_resource_and_module_attributes() {
     struct Case<'a> {
         name: &'a str,
-        export: &'a str,
         files: &'a [(&'a str, &'a str)],
     }
 
     let cases = [
         Case {
             name: "resource attribute",
-            export: "c",
             files: &[
                 (
                     "providers.crn",
@@ -176,7 +165,6 @@ fn commands_reject_secrets_reached_through_resource_and_module_attributes() {
         },
         Case {
             name: "module attribute",
-            export: "e",
             files: &[
                 (
                     "providers.crn",
@@ -197,7 +185,6 @@ exports { e: String = inst.out }
         },
         Case {
             name: "derived module attribute",
-            export: "x",
             files: &[
                 (
                     "providers.crn",
@@ -242,12 +229,8 @@ exports { x: String = inst.out }
                 case.name,
             );
             assert!(
-                rendered.contains(&format!(
-                    "export '{}' cannot hold a secret value",
-                    case.export
-                )),
-                "{} {args:?} missed the secret export:\n{rendered}",
-                case.name,
+                rendered.contains("secret()") || rendered.contains("decrypt()"),
+                "shared secret-use error required"
             );
             assert!(
                 !rendered.contains("hunter2SECRET"),
@@ -367,7 +350,7 @@ exports {
     let rendered = output_text(&output);
     assert!(!output.status.success(), "validate unexpectedly passed");
     assert!(
-        rendered.contains("export 'c' cannot hold a secret value"),
+        rendered.contains("Cannot read an attribute or leaf containing secret() or decrypt()"),
         "missing secret export error:\n{rendered}",
     );
     assert!(

@@ -39,7 +39,7 @@ fn secret_predicate_fixture(kind: &str, value: &str) -> TempDir {
         ("backend.crn", "backend local { path = 'state.json' }\n"),
         (
             "values.crn",
-            "let plain = 'DO-NOT-PRINT'\nlet protected = secret('DO-NOT-PRINT')\n",
+            "let plain = 'DO-NOT-PRINT'\nlet protected = ('DO-NOT-PRINT')\n",
         ),
         ("exports.crn", "exports { kind = example.type }\n"),
     ])
@@ -54,10 +54,10 @@ fn secret_predicate_cli_validate_and_lsp_agree_on_known_values() {
         ("secure_string", "value = 'DO-NOT-PRINT'", true),
         ("secure_string", "value = plain", true),
         ("secure_string", "value = secret('DO-NOT-PRINT')", false),
-        ("secure_string", "value = protected", false),
+        ("secure_string", "value = secret(protected)", false),
         (
             "secure_string",
-            "value = \"p-${secret('DO-NOT-PRINT')}\"",
+            "value = secret(\"p-${'DO-NOT-PRINT'}\")",
             false,
         ),
         ("string", "value = 'DO-NOT-PRINT'", false),
@@ -105,7 +105,7 @@ fn secret_predicate_cli_validate_and_lsp_agree_on_known_values() {
 fn secret_predicate_cli_validate_and_lsp_leave_public_pending_values_for_plan() {
     for expression in [
         "value = upstream.output",
-        "value = \"${secret('a')}-${upstream.output}\"",
+        "value = secret(\"${'a'}-${upstream.output}\")",
         "value = secret(upstream.output ?? 'fallback')",
     ] {
         let fixture = secret_predicate_fixture("secure_string", expression);

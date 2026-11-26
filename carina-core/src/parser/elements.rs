@@ -616,7 +616,7 @@ pub(in crate::parser) fn declaration_inventory(
             let mut parts = pair.into_inner();
             let name = parts.next().expect("named declaration grammar");
             // An unused value binding still owns its authored RHS, which
-            // structural secrecy checks independently of its evaluated value.
+            // secret-use validation checks independently of its evaluated value.
             let value = parts
                 .find(|part| part.as_rule() == Rule::expression)
                 .map(|value| DeclarationLocation::from_pair(&value, file, source));

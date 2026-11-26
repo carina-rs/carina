@@ -285,7 +285,7 @@ fn issue_4276_coalesce_uses_authored_findings() {
 #[test]
 fn issue_4276_coalesce_provider_failures_render_once() {
     let engine = engine(remote("Remote"));
-    let source = "test.test.Widget {\n  value = secret(\"left\" ?? \"right\")\n}\n";
+    let source = "test.test.Widget {\n  value = secret(\"walk-probe-primary\" ?? \"walk-probe-fallback\")\n}\n";
     let diagnostics = value_diagnostics(&engine, source);
     assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
     let messages = diagnostics
@@ -294,11 +294,11 @@ fn issue_4276_coalesce_provider_failures_render_once() {
         .collect::<HashSet<_>>();
     assert_eq!(messages.len(), 1, "{diagnostics:#?}");
     for diagnostic in diagnostics {
-        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::WARNING));
-        assert_eq!(
-            diagnostic.message,
-            "Type mismatch: expected Remote, got String (from (secret))"
-        );
+        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));
+        assert!(diagnostic.message.contains("Remote"));
+        assert!(diagnostic.message.contains("secret"));
+        assert!(!diagnostic.message.contains("walk-probe-primary"));
+        assert!(!diagnostic.message.contains("walk-probe-fallback"));
         assert_eq!(
             diagnostic.range,
             Range::new(Position::new(1, 2), Position::new(1, 7))
@@ -312,14 +312,14 @@ fn issue_4276_union_provider_failures_render_once() {
         remote("First"),
         remote("Second"),
     ]));
-    let source = "test.test.Widget {\n  value = secret(\"left\" ?? \"right\")\n}\n";
+    let source = "test.test.Widget {\n  value = secret(\"walk-probe-primary\" ?? \"walk-probe-fallback\")\n}\n";
     let diagnostics = value_diagnostics(&engine, source);
     assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
-    assert_eq!(
-        diagnostics[0].message,
-        "Type mismatch: expected First | Second, got String (from (secret))"
-    );
-    assert_eq!(diagnostics[0].severity, Some(DiagnosticSeverity::WARNING));
+    assert!(diagnostics[0].message.contains("First"));
+    assert!(diagnostics[0].message.contains("secret"));
+    assert!(!diagnostics[0].message.contains("walk-probe-primary"));
+    assert!(!diagnostics[0].message.contains("walk-probe-fallback"));
+    assert_eq!(diagnostics[0].severity, Some(DiagnosticSeverity::ERROR));
     assert_eq!(
         diagnostics[0].range,
         Range::new(Position::new(1, 2), Position::new(1, 7))
@@ -329,30 +329,41 @@ fn issue_4276_union_provider_failures_render_once() {
 #[test]
 fn coalesce_parent_diagnostic_preserves_provider_branch_callback_counts() {
     for (ty, expected) in [
-        (remote("Remote"), 2),
+        (remote("Remote"), 1),
         (
             AttributeType::union(vec![remote("First"), remote("Second")]),
-            4,
+            2,
         ),
     ] {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let schema = ResourceSchema::new("test.Widget")
-            .attribute(AttributeSchema::optional("value", ty).build())
-            .validate()
-            .unwrap();
-        let engine = DiagnosticEngine::new(
-            loaded_providers_from_factories(vec![Box::new(WalkFactory(
-                schema,
-                Some(Arc::clone(&calls)),
-            ))]),
-            vec!["test".into()],
-        );
-        let diagnostics = value_diagnostics(
-            &engine,
-            "test.test.Widget { value = secret(\"left\" ?? \"right\") }\n",
-        );
-        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), expected);
+        for (source, branches) in [
+            (
+                "test.test.Widget { value = secret(\"walk-probe-primary\" ?? \"walk-probe-fallback\") }\n",
+                1,
+            ),
+            (
+                "arguments { flag: Bool }\ntest.test.Widget { value = secret(if flag { \"walk-probe-primary\" } else { \"walk-probe-fallback\" }) }\n",
+                2,
+            ),
+        ] {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let schema = ResourceSchema::new("test.Widget")
+                .attribute(AttributeSchema::optional("value", ty.clone()).build())
+                .validate()
+                .unwrap();
+            let engine = DiagnosticEngine::new(
+                loaded_providers_from_factories(vec![Box::new(WalkFactory(
+                    schema,
+                    Some(Arc::clone(&calls)),
+                ))]),
+                vec!["test".into()],
+            );
+            let diagnostics = value_diagnostics(&engine, source);
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                expected * branches
+            );
+        }
     }
 }
 

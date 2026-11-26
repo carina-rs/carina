@@ -1612,7 +1612,7 @@ fn resolve_resource_refs_output<P: ResolveKind, E: ExportParamLike>(
         .rev()
         .find(|record| record.kind() == kind && record.name() == name)
     {
-        // Retaining a let's RHS for structural secrecy must not move ordinary
+        // Retaining a let's authored RHS must not move ordinary
         // evaluation errors off the binding name. In the LSP that would also
         // make this backstop suppress the authored call's type diagnostic.
         Some(record) if kind == crate::config_loader::DeclarationKind::Binding => {
@@ -2462,7 +2462,7 @@ fn resolve_value_with_config<P: ResolveKind, B: ProviderAttributeBindingPhase>(
 
 // Referenced values can contain more expressions and references. Keep their
 // dependencies and continuations on the heap; node policy never re-enters this
-// traversal. The authored secrecy pass owns the unchanged validation budgets.
+// traversal.
 fn resolve_value_with_binding_lookup<P: ResolveKind, B: ProviderAttributeBindingPhase>(
     value: &S<B>,
     binding_lookup: &impl Fn(&B, &str) -> Option<S<B>>,

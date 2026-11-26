@@ -332,14 +332,6 @@ fn error_diagnostics(error: &AppError) -> Vec<Diagnostic> {
             code: Some(finding.code().to_string()),
             ..Diagnostic::located(finding.message().to_string(), finding.location())
         },
-        AppError::Secrecy(finding) => Diagnostic {
-            related: finding
-                .call_site()
-                .map(|call| Location::authored(&call.location))
-                .into_iter()
-                .collect(),
-            ..Diagnostic::located(finding.message(), finding.location())
-        },
         AppError::ExpressionType(finding) => {
             Diagnostic::located(finding.detail().to_string(), finding.location())
         }

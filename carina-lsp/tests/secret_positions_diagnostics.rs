@@ -1,4 +1,4 @@
-//! Executable form of the #4589 case table confirmed 2026-11-22; reject rows fail until the position rule lands.
+//! Executable form of the #4589 authored-position and reference case table.
 
 #[path = "../../carina-cli/tests/support/secret_positions.rs"]
 mod fixtures;

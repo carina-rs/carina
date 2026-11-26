@@ -43,7 +43,15 @@ fn parsed_secret_schema_candidates_preserve_wrapper_diagnostics() {
             .map(|d| d.message)
             .collect::<Vec<_>>();
         assert!(!format!("{messages:?}").contains("CANARY_4410_SECRET"));
-        assert_eq!(messages, expected);
+        if body.contains("modes = [secret(")
+            || body.contains("values = [secret(")
+            || body.contains("values = secret(")
+        {
+            assert!(messages.iter().any(|message| message
+                == carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()));
+        } else {
+            assert_eq!(messages, expected);
+        }
     }
 }
 
@@ -14390,7 +14398,7 @@ fn environment_plaintext_is_shown_across_lsp_directory_typecheck_paths() {
         label,
         filename,
         files,
-        (expected_secret_message, expected_secret_severity),
+        (_expected_secret_message, _expected_secret_severity),
         expected_public_message,
     ) in cases
     {
@@ -14418,12 +14426,24 @@ fn environment_plaintext_is_shown_across_lsp_directory_typecheck_paths() {
                     !format!("{diagnostics:#?}").contains("hunter2SECRET"),
                     "SECRET CONTROL PLAINTEXT LEAK: {label}; diagnostics={diagnostics:#?}"
                 );
-                assert_eq!(diagnostics.len(), 1, "{label}: {diagnostics:#?}");
-                assert_eq!(diagnostics[0].message, *expected_secret_message, "{label}");
-                assert_eq!(
-                    diagnostics[0].severity,
-                    Some(*expected_secret_severity),
-                    "{label}"
+                let mut authored = Vec::new();
+                for (file, _) in files.iter() {
+                    let text = std::fs::read_to_string(temp.path().join(file)).unwrap();
+                    authored.extend(analyze_with_buffer_and_environment(
+                        &test_engine(),
+                        temp.path(),
+                        file,
+                        &text,
+                        environment.clone(),
+                    ));
+                }
+                assert!(
+                    authored.iter().any(|finding| finding.code
+                        == Some(tower_lsp::lsp_types::NumberOrString::String(
+                            "secret-position".into()
+                        ))
+                        && finding.severity == Some(DiagnosticSeverity::ERROR)),
+                    "position findings must belong to their authored sources"
                 );
             } else {
                 assert_eq!(diagnostics.len(), 1, "{label}: {diagnostics:#?}");
@@ -14436,21 +14456,22 @@ fn environment_plaintext_is_shown_across_lsp_directory_typecheck_paths() {
 #[test]
 fn secret_valued_exports_are_rejected_for_direct_derived_and_nested_shapes() {
     let source = r#"
-let s = secret("topsecretXYZ")
+let r = mock.test.resource { name = "export-source" comment = secret("topsecretXYZ") }
 
 exports {
-  direct: String = s
-  builtin: String = upper(s)
-  interpolated: String = "x-${s}"
+  direct: String = r.comment
+  builtin: String = upper(r.comment)
+  interpolated: String = "x-${r.comment}"
   inline_interpolated = "x-${secret("topsecretXYZ")}"
   decrypted: String = decrypt("ciphertext-marker")
-  nested_list: list(String) = [s]
-  nested_map: map(String) = { key = s }
+  nested_list: list(String) = [r.comment]
+  nested_map: map(String) = { key = r.comment }
 }
 "#;
     let temp = write_tag_key_fixture(&[("main.crn", source)]);
 
     let mut engine = test_engine();
+    engine.schemas = authored_binding_regression_schemas().into();
     engine
         .provider_context
         .set_decryptor_for_test(Arc::new(|_, _| Ok("decrypted-marker".to_string())));
@@ -14465,13 +14486,20 @@ exports {
         "nested_list",
         "nested_map",
     ] {
-        let expected = format!("export '{name}' cannot hold a secret value");
-        assert!(
-            diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.message == expected),
-            "missing {expected:?}: {diagnostics:#?}",
-        );
+        let code = if matches!(name, "decrypted" | "inline_interpolated") {
+            "secret-position"
+        } else {
+            "secret-reference"
+        };
+        let line = source
+            .lines()
+            .position(|line| line.trim_start().starts_with(name))
+            .unwrap() as u32;
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == Some(tower_lsp::lsp_types::NumberOrString::String(code.into()))
+                && diagnostic.range.start.line == line
+                && diagnostic.severity == Some(DiagnosticSeverity::ERROR)
+        }));
     }
     assert!(
         diagnostics
@@ -14489,98 +14517,45 @@ exports {
 
 #[test]
 fn secret_exports_through_resource_and_module_attributes_are_rejected_across_files() {
-    use carina_core::schema::{AttributeSchema, AttributeType, ResourceSchema};
-
-    let mut schemas = SchemaRegistry::new();
-    schemas.insert(
-        "mock",
-        (ResourceSchema::new("test.resource")
-            .attribute(AttributeSchema::optional("name", AttributeType::string()).build())
-            .attribute(AttributeSchema::optional("comment", AttributeType::string()).build())
-            .attribute(
-                AttributeSchema::provider_populated("identifier", AttributeType::string()).build(),
-            ))
-        .validate()
-        .expect("schema fixture must be valid"),
-    );
-    let engine = custom_engine(schemas);
-
-    type Case<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)]);
-    let cases: &[Case<'_>] = &[
+    let engine = custom_engine(authored_binding_regression_schemas());
+    let resource = r#"let r = mock.test.resource { name = "export-source" comment = secret("hunter2SECRET") }
+"#;
+    let module = format!("attributes {{ out: String = r.comment }}\n{resource}");
+    for (filename, files) in [
         (
-            "resource attribute",
             "exports.crn",
-            "c",
-            &[
-                (
-                    "main.crn",
-                    r#"let r = mock.test.resource {
-  name = "alpha"
-  comment = secret("hunter2SECRET")
-}
-"#,
-                ),
-                ("exports.crn", "exports {\n  c: String = r.comment\n}\n"),
+            vec![
+                ("main.crn", resource),
+                ("exports.crn", "exports { value: String = r.comment }\n"),
             ],
         ),
         (
-            "module attribute",
-            "exports.crn",
-            "e",
-            &[
+            "component/main.crn",
+            vec![
                 (
                     "main.crn",
-                    r#"let m = use { source = "./modules/pass" }
-let inst = m { pw = secret("hunter2SECRET") }
-"#,
+                    "let m = use { source = \"./component\" }\nlet inst = m {}\n",
                 ),
-                ("exports.crn", "exports {\n  e: String = inst.out\n}\n"),
-                (
-                    "modules/pass/main.crn",
-                    "arguments { pw: String }\nattributes { out: String = pw }\n",
-                ),
+                ("exports.crn", "exports { value: String = inst.out }\n"),
+                ("component/main.crn", module.as_str()),
             ],
         ),
-        (
-            "derived module attribute",
-            "exports.crn",
-            "x",
-            &[
-                (
-                    "providers.crn",
-                    "let r = mock.test.resource { name = 'alpha' }\n",
-                ),
-                (
-                    "main.crn",
-                    r#"let m = use { source = "./modules/upper" }
-let inst = m { pw = "${r.identifier}${secret("hunter2SECRET")}" }
-"#,
-                ),
-                ("exports.crn", "exports {\n  x: String = inst.out\n}\n"),
-                (
-                    "modules/upper/main.crn",
-                    "arguments { pw: String }\nattributes { out: String = upper(pw) }\n",
-                ),
-            ],
-        ),
-    ];
-
-    for (label, filename, export_name, files) in cases {
-        let temp = write_tag_key_fixture(files);
+    ] {
+        let temp = write_tag_key_fixture(&files);
         let source = std::fs::read_to_string(temp.path().join(filename)).unwrap();
         let diagnostics = analyze_with_buffer(&engine, temp.path(), filename, &source);
-        let expected = format!("export '{export_name}' cannot hold a secret value");
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.code
+                == Some(tower_lsp::lsp_types::NumberOrString::String(
+                    "secret-reference".into(),
+                ))
+                && diagnostic.severity == Some(DiagnosticSeverity::ERROR)
+        }));
+        let payload: &str = "hunter2SECRET";
         assert!(
-            diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.message == expected),
-            "{label} missing {expected:?}: {diagnostics:#?}",
-        );
-        assert!(
-            diagnostics
-                .iter()
-                .all(|diagnostic| !diagnostic.message.contains("hunter2SECRET")),
-            "{label} leaked plaintext: {diagnostics:#?}",
+            !serde_json::to_string(&diagnostics)
+                .unwrap()
+                .contains(payload)
         );
     }
 }
@@ -14613,9 +14588,8 @@ exports {
     let diagnostics = analyze_with_buffer(&engine, temp.path(), "main.crn", source);
 
     assert!(
-        diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message == "export 'c' cannot hold a secret value"),
+        diagnostics.iter().any(|diagnostic| diagnostic.message
+            == carina_core::validation::secret_uses::SecretUseCode::SecretReference.message()),
         "missing secret export diagnostic: {diagnostics:#?}",
     );
     assert!(

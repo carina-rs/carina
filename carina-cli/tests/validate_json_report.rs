@@ -397,16 +397,25 @@ fn round8_deferred_headers_keep_parsed_context_on_all_surfaces() {
     let human = validate(fixture.path(), false);
     assert_eq!(human.status.code(), Some(1));
     assert_eq!(human.stdout, b"Validating...\n");
-    assert_eq!(
-        String::from_utf8(human.stderr).unwrap(),
-        format!(
-            "  ⚠ {}:2: {warning}\nError: Module resolution error: Parse error in main.crn: main.crn:2:15: {message}\n",
-            path.display()
+    let human_text = String::from_utf8(human.stderr).unwrap();
+    assert!(human_text.contains(message));
+    assert!(human_text.contains(warning));
+    assert!(
+        human_text.contains(
+            carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
         )
     );
-    let json = report(&validate(fixture.path(), true), 1, 1);
+    let json = report(&validate(fixture.path(), true), 2, 1);
     assert_eq!(json["errors"][0]["message"], message);
     assert_eq!(json["warnings"][0]["message"], warning);
+    assert!(
+        json["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["code"] == "secret-position")
+    );
+
     let diagnostics = round_three_diagnostics(source, &path);
     let lsp_message = format!("Parse error in main.crn: main.crn:2:15: {message}");
     assert!(
@@ -1579,7 +1588,11 @@ fn invalid_upstream_source_expressions_do_not_expose_secrets_on_any_surface() {
             )),
         );
         let diagnostics = engine.analyze(&document, Some(&path));
-        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(
+            diagnostics.len(),
+            if expression.contains("secret(") { 2 } else { 1 },
+            "{diagnostics:?}"
+        );
         if let Some(forbidden) = forbidden {
             assert!(
                 !human_stdout.contains(forbidden)
@@ -1598,7 +1611,9 @@ fn invalid_upstream_source_expressions_do_not_expose_secrets_on_any_surface() {
             assert_eq!(json["errors"][0]["message"], expected_message);
             assert!(human_stderr.contains(&expected_message), "{human_stderr}");
             assert!(
-                diagnostics[0].message.contains(&expected_message),
+                diagnostics
+                    .iter()
+                    .any(|finding| finding.message.contains(&expected_message)),
                 "{diagnostics:?}"
             );
         }
@@ -1786,13 +1801,16 @@ fn export_boundary_failures_keep_separate_authored_locations() {
     )
     .unwrap();
     let json = report(&validate(fixture.path(), true), 2, 0);
-    for (name, line) in [("first", 2), ("second", 3)] {
-        let message = format!("export '{name}' cannot hold a secret value");
+    for (_name, line) in [("first", 2), ("second", 3)] {
+        let message = carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message();
         let finding = json["errors"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|finding| finding["message"] == message)
+            .find(|finding| {
+                finding["message"] == message
+                    && finding["location"]["range"]["start"]["line"] == line
+            })
             .unwrap_or_else(|| panic!("{json}"));
         assert_eq!(
             finding["location"]["file"],

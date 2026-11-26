@@ -610,8 +610,7 @@ async fn r1_dependency_keeps_direct_and_alias_occurrences() {
 
 #[tokio::test]
 async fn r1_secret_dependencies_do_not_share_alias_origins() {
-    let main =
-        "mock.test.resource {\n  name_prefix = \"${secret(p)}-${secret(b.identifier)}\"\n}\n";
+    let main = "mock.test.resource {\n  name_prefix = secret(\"${p}-${b.identifier}\")\n}\n";
     let fixture = Fixture::new(
         main,
         "let a = mock.test.resource { name = 'a' }\nlet b = mock.test.resource { name = 'b' }\nlet p = a.identifier\n",
@@ -620,7 +619,7 @@ async fn r1_secret_dependencies_do_not_share_alias_origins() {
     assert_named_dependency(
         fixture,
         "'(secret)' (through '(secret)') and '(secret)'",
-        assignment(54),
+        assignment(46),
     )
     .await;
 }

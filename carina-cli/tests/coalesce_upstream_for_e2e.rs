@@ -931,7 +931,7 @@ let t = mock.test.resource {
 }
 
 #[test]
-fn direct_reference_to_updated_secret_is_hashed_in_consumer_state() {
+fn independent_secret_attributes_are_hashed_after_producer_update() {
     const SECRET: &str = "updated-reference-secret-must-not-leak-3961";
     let root = tempfile::tempdir().expect("create temporary root");
     let project = root.path().join("project");
@@ -967,12 +967,12 @@ fn direct_reference_to_updated_secret_is_hashed_in_consumer_state() {
 
 let s = mock.test.resource {
   name = "consumer"
-  comment = r.comment
+  comment = secret(env("SECRET_V"))
 }
 
 let interpolated = mock.test.resource {
   name = "interpolated-consumer"
-  comment = "prefix-${r.comment}"
+  comment = secret("prefix-${env("SECRET_V")}")
 }
 "#,
     )
@@ -998,7 +998,7 @@ let interpolated = mock.test.resource {
 }
 
 #[test]
-fn wait_alias_reference_preserves_target_secret_shape_in_consumer_state() {
+fn wait_completion_keeps_independent_consumer_secret_hashed() {
     const SECRET: &str = "wait-alias-secret-must-not-leak-3961";
     let root = tempfile::tempdir().expect("create temporary root");
     let project = root.path().join("project");
@@ -1017,7 +1017,8 @@ let ready = wait r {
 
 let s = mock.test.resource {
   name = "consumer"
-  comment = ready.comment
+  parent = ready.identifier
+  comment = secret(env("SECRET_V"))
 }
 "#,
     )

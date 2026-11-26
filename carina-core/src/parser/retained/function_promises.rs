@@ -377,7 +377,7 @@ impl<'a, 'index, B: BindingAddress> Evidence<'a, 'index, B> {
                 }
             } else if matches!(node.kind, ExprKind::If) {
                 pending.extend(node.children.first());
-                match self.report.secrecy_condition_value(expression) {
+                match self.report.condition_value(expression) {
                     Some(selected) => {
                         pending.extend(node.children.get(if selected { 1 } else { 2 }))
                     }

@@ -207,6 +207,7 @@ fn round5_generated_transport_roles_validate_and_lsp() {
         for known in [true, false] {
             for invalid in [false, true] {
                 let directory = tempfile::tempdir().unwrap();
+
                 let generated = fixture(position, known, invalid, true);
                 generated.write(directory.path());
                 let cli = validate(directory.path());
@@ -217,10 +218,25 @@ fn round5_generated_transport_roles_validate_and_lsp() {
                     "{position:?}/{known}/{invalid}: {cli}"
                 );
                 assert!(!internal(&cli.to_string()), "{cli}");
-                if known && !invalid {
+                if known && !invalid && !matches!(position, Position::Secret) {
                     assert_eq!(cli["status"], "ok", "{cli}");
                 }
+                if matches!(position, Position::Secret) {
+                    assert!(
+                        cli["errors"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|finding| finding["code"] == "secret-position")
+                    );
+                }
                 let diagnostics = lsp_findings(&generated, directory.path());
+                if matches!(position, Position::Secret) {
+                    assert!(diagnostics.iter().any(|finding| finding.code
+                        == Some(tower_lsp::lsp_types::NumberOrString::String(
+                            "secret-position".into()
+                        ))));
+                }
                 let conversions = diagnostics.iter().filter(|finding| matches!(&finding.code, Some(tower_lsp::lsp_types::NumberOrString::String(code)) if code.starts_with("conversion_"))).count();
                 assert_eq!(
                     conversions, expected,
@@ -240,6 +256,10 @@ fn round5_generated_transport_roles_validate_and_lsp() {
                             .as_array()
                             .unwrap()
                             .iter()
+                            .filter(|error| {
+                                !matches!(position, Position::Secret)
+                                    || error["code"] != "secret-position"
+                            })
                             .map(|error| (error["message"].clone(), error["code"].clone()))
                             .collect::<Vec<_>>()
                     };
@@ -272,6 +292,7 @@ async fn round5_accepted_conversion_uses_production_plan_and_apply() {
             continue;
         }
         let directory = tempfile::tempdir().unwrap();
+
         fixture(position, true, false, true).write(directory.path());
         carina_cli::commands::init::run_init(
             &runtime,
@@ -283,13 +304,30 @@ async fn round5_accepted_conversion_uses_production_plan_and_apply() {
         )
         .await
         .unwrap();
-        carina_cli::test_support::run_plan_with_factories(
+        let planned = carina_cli::test_support::run_plan_with_factories(
             &runtime,
             directory.path(),
             carina_cli::wiring::LoadedProviderFactory::for_test(factories()),
         )
-        .await
-        .unwrap();
+        .await;
+        if matches!(position, Position::Secret) {
+            let error = planned.expect_err("conversion after an annotation must reject");
+            assert!(
+                carina_cli::error::format_error_with_source_chain(&error).contains(
+                    carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
+                )
+            );
+            fixture(position, true, false, false).write(directory.path());
+            carina_cli::test_support::run_plan_with_factories(
+                &runtime,
+                directory.path(),
+                carina_cli::wiring::LoadedProviderFactory::for_test(factories()),
+            )
+            .await
+            .unwrap();
+        } else {
+            planned.unwrap();
+        }
         carina_cli::commands::apply::run_apply_with_factories_for_test(
             &runtime,
             directory.path(),

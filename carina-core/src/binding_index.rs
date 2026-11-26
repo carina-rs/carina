@@ -2222,7 +2222,7 @@ impl SecretPreservingAttributes {
         for (key, value) in &provider_values {
             let protected = resolved_shapes.get(key).map_or_else(
                 || value.clone(),
-                |shape| crate::value::SecretProtection::for_binding(shape).mask(value),
+                |shape| crate::value::SecretProtection::from_resolved_shape(shape).mask(value),
             );
             attributes.insert(key.clone(), protected);
         }
@@ -5252,6 +5252,190 @@ mod resolved_bindings_tests {
     };
     fn secret_preserving(attributes: &HashMap<String, Value>) -> SecretPreservingAttributes {
         SecretPreservingAttributes::from_provider_values(attributes, attributes)
+    }
+
+    #[test]
+    fn after_apply_bindings_mask_local_authored_secret_leaves() {
+        use crate::schema::{
+            PatternAttributeSchema, PatternAttributeType, PatternResourceSchema, PatternStructField,
+        };
+        fn provider_plain(value: &Value) -> Value {
+            match value {
+                Value::Deferred(DeferredValue::Secret(payload)) => {
+                    provider_plain(payload.plaintext_for_test())
+                }
+                Value::Concrete(ConcreteValue::Map(fields)) => Value::Concrete(ConcreteValue::Map(
+                    fields
+                        .iter()
+                        .map(|(key, value)| (key.clone(), provider_plain(value)))
+                        .collect(),
+                )),
+                Value::Concrete(ConcreteValue::List(items)) => Value::Concrete(
+                    ConcreteValue::List(items.iter().map(provider_plain).collect()),
+                ),
+                _ => value.clone(),
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let token = directory.path().file_name().unwrap().to_os_string();
+        let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::new([(
+            "BINDING_MASK_TOKEN".into(),
+            token,
+        )]));
+        std::fs::write(
+            directory.path().join("main.crn"),
+            r#"let top = mock.Widget {
+  name = "top"
+  comment = secret(env("BINDING_MASK_TOKEN"))
+  tags = { private = secret(env("BINDING_MASK_TOKEN")) public = "visible" }
+  rules = [{ action = secret(env("BINDING_MASK_TOKEN")) public = "visible" }]
+}
+let source = mock.Widget { name = "source" }
+let component = use { source = "./component" }
+let local = component { value = env("BINDING_MASK_TOKEN") }
+let children = for x in source.values {
+  mock.Widget { name = "child-${x}" comment = secret(x) }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::create_dir(directory.path().join("component")).unwrap();
+        std::fs::write(
+            directory.path().join("component/main.crn"),
+            r#"arguments { value: String }
+let item = mock.Widget { name = "local" comment = secret(value) }
+"#,
+        )
+        .unwrap();
+        let string = PatternAttributeType::string;
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert(
+            "mock",
+            PatternResourceSchema::new("Widget")
+                .attribute(PatternAttributeSchema::required("name", string()).build())
+                .attribute(PatternAttributeSchema::optional("comment", string()).build())
+                .attribute(
+                    PatternAttributeSchema::optional("tags", PatternAttributeType::map(string()))
+                        .build(),
+                )
+                .attribute(
+                    PatternAttributeSchema::optional(
+                        "rules",
+                        PatternAttributeType::list(PatternAttributeType::struct_(
+                            "Rule",
+                            vec![
+                                PatternStructField::required("action", string()).build(),
+                                PatternStructField::required("public", string()).build(),
+                            ],
+                        )),
+                    )
+                    .build(),
+                )
+                .attribute(
+                    PatternAttributeSchema::provider_populated(
+                        "values",
+                        PatternAttributeType::list(string()),
+                    )
+                    .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
+        let root = crate::paths::ResolvedPath::new(directory.path()).unwrap();
+        let parsed = crate::config_loader::parse_directory(&root, &context).unwrap();
+        crate::validation::deferred_types::with_session_for_test(&context, |session| {
+            let graph = crate::module_resolver::resolve_modules_with_providerless_config(
+                parsed, &root, session, &schemas,
+            )
+            .unwrap();
+            let mut file = crate::validation::resolve_bare_binding_uses_in_session(
+                graph,
+                &schemas,
+                session,
+                &Default::default(),
+            )
+            .unwrap()
+            .into_file();
+            assert_eq!(file.deferred_for_expressions().len(), 1);
+            let mut bindings = ResolvedBindings::default();
+            bindings.set(
+                "source",
+                HashMap::from([(
+                    "values".into(),
+                    Value::Concrete(ConcreteValue::StringList(vec!["a".into(), "b".into()])),
+                )]),
+                BindingValueSource::Local,
+            );
+            file.expand_deferred_for_expressions(&bindings.project_iterable_bindings(), session)
+                .unwrap();
+            assert!(file.deferred_for_expressions().is_empty());
+            let mut protected = 0;
+            for resource in &file.resources {
+                if resource
+                    .binding
+                    .as_ref()
+                    .is_none_or(|name| name.as_str() == "source")
+                {
+                    continue;
+                }
+                let shape = &resource.attributes;
+                // Providers receive plaintext, and return fresh plaintext values.
+                let plain: HashMap<String, Value> = resource
+                    .resolved_attributes()
+                    .iter()
+                    .map(|(key, value)| (key.clone(), provider_plain(value)))
+                    .collect();
+                let state = State::existing(resource.id.clone(), plain);
+                let witness =
+                    SecretPreservingAttributes::from_provider_values(shape, &state.attributes);
+                bindings.record_applied(
+                    resource.binding.as_ref().map(|name| name.as_str()),
+                    &witness,
+                    &state,
+                    BindingCompleteness::Complete,
+                );
+                let attributes = bindings
+                    .get(resource.binding.as_ref().unwrap().as_str())
+                    .unwrap();
+                assert!(matches!(
+                    attributes["comment"],
+                    crate::resource::Value::Deferred(crate::resource::DeferredValue::Secret(_))
+                ));
+                if let Some(tags) = attributes.get("tags") {
+                    let crate::resource::Value::Concrete(crate::resource::ConcreteValue::Map(tags)) =
+                        tags
+                    else {
+                        panic!("map shape")
+                    };
+                    assert!(matches!(
+                        tags["private"],
+                        crate::resource::Value::Deferred(crate::resource::DeferredValue::Secret(_))
+                    ));
+                    assert!(!crate::value::contains_secret(&tags["public"]));
+                    let crate::resource::Value::Concrete(crate::resource::ConcreteValue::List(
+                        rules,
+                    )) = &attributes["rules"]
+                    else {
+                        panic!("list shape")
+                    };
+                    let crate::resource::Value::Concrete(crate::resource::ConcreteValue::Map(rule)) =
+                        &rules[0]
+                    else {
+                        panic!("struct shape")
+                    };
+                    assert!(matches!(
+                        rule["action"],
+                        crate::resource::Value::Deferred(crate::resource::DeferredValue::Secret(_))
+                    ));
+                    assert!(!crate::value::contains_secret(&rule["public"]));
+                }
+                protected += 1;
+            }
+            assert_eq!(
+                protected, 4,
+                "root, module local, and both instantiated children"
+            );
+        });
     }
 
     fn absolute_binding(binding: &str) -> AbsoluteBindingAddress {

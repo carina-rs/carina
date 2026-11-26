@@ -10,7 +10,6 @@ pub(crate) struct SecretProtection {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProjectionSource {
     Observation,
-    BindingPropagation,
     PersistedBinding,
     DispatchRuleInput,
     ResolvedInput,
@@ -44,16 +43,12 @@ impl SecretProtection {
     pub(crate) fn for_output<P: ValueKind>(value: &Value<P>) -> Self {
         Self::from_shape_inner(value, ProjectionSource::Observation)
     }
-    // Binding propagation keeps the pre-#4479 positional correspondence.
-    // Output projection alone promotes divergent list lengths. Resolved input
-    // branch selection is also independent of output policy.
+    // Input and output projection retain their distinct correspondence policies.
     pub(crate) fn for_dispatch_rule_input<P: ValueKind>(value: &Value<P>) -> Self {
         Self::from_shape_inner(value, ProjectionSource::DispatchRuleInput)
     }
-    pub(crate) fn for_binding<P: ValueKind>(value: &Value<P>) -> Self {
-        Self::from_shape_inner(value, ProjectionSource::BindingPropagation)
-    }
-    pub(super) fn from_resolved_shape<P: ValueKind>(value: &Value<P>) -> Self {
+
+    pub(crate) fn from_resolved_shape<P: ValueKind>(value: &Value<P>) -> Self {
         Self::from_shape_inner(value, ProjectionSource::ResolvedInput)
     }
     fn from_annotations<P: ValueKind>(value: &Value<P>) -> Self {

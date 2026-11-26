@@ -420,7 +420,7 @@ fn environment_plaintext_is_shown_across_cli_directory_typecheck_paths() {
         ),
     ];
 
-    for (label, files, expected_secret_stderr, expected_public_stderr) in cases {
+    for (label, files, _expected_secret_stderr, expected_public_stderr) in cases {
         for hidden in [true, false] {
             let fixture = multi_file_fixture(files);
             if hidden {
@@ -449,7 +449,10 @@ fn environment_plaintext_is_shown_across_cli_directory_typecheck_paths() {
                 );
                 assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
                 assert_eq!(&*stdout, "Validating...\n", "{label}");
-                assert_eq!(&*stderr, *expected_secret_stderr, "{label}");
+                assert!(
+                    stderr.contains("allowed only as complete attribute"),
+                    "{label}: shared position finding required"
+                );
             } else {
                 assert!(
                     !output.status.success(),

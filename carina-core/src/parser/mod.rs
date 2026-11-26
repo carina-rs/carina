@@ -10,7 +10,7 @@ pub use analysis::{
     DeclarationLocation, DeclarationProvenance, DirectoryScoped, FileScoped, Located,
 };
 mod ast;
-pub(crate) use ast::{ExpandedForChild, ForChildMembers, expand_deferred_children_with_members};
+pub(crate) use ast::{ForChildMembers, expand_deferred_children_with_members};
 #[cfg(test)]
 pub(crate) use ast::{USER_FUNCTION_BINDING_MAP_COUNT, expand_deferred_children_for_test};
 mod authored_text;

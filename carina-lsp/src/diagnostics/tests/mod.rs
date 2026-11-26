@@ -20,7 +20,6 @@ mod review_round10;
 mod seam_review;
 mod seam_round2;
 mod seam_round8;
-mod secrecy_related;
 mod secret_positions;
 mod single_value_walk;
 

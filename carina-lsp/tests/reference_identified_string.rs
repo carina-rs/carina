@@ -45,7 +45,25 @@ shape_test!(issue_4384_list_element, "list");
 shape_test!(issue_4384_map_value, "map");
 shape_test!(issue_4384_struct_field, "struct");
 shape_test!(issue_4384_inside_secret, "secret");
-shape_test!(issue_4384_secret_container, "secret_list");
+#[test]
+fn issue_4384_secret_container() {
+    let source = fixture::consumer("secret([r.key])");
+    let directory = fixture::directory(&source, fixture::UNKNOWN_SOURCE);
+    let engine = engine_with_schemas(fixture::schemas(carina_core::schema::AttributeType::list(
+        carina_core::schema::AttributeType::string(),
+    )));
+    let diagnostics = analyze(&engine, &directory, "main.crn");
+    let finding = diagnostics
+        .iter()
+        .find(|diagnostic| {
+            diagnostic.code
+                == Some(tower_lsp::lsp_types::NumberOrString::String(
+                    "secret-position".into(),
+                ))
+        })
+        .expect("whole collection must be rejected");
+    assert_eq!(finding.severity, Some(DiagnosticSeverity::ERROR));
+}
 shape_test!(issue_4384_behind_ref, "ref");
 shape_test!(issue_4384_recursive_definition, "recursive");
 shape_test!(issue_4384_recursive_child, "recursive_union");

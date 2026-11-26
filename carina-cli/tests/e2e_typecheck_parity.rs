@@ -7639,15 +7639,15 @@ fn secret_valued_exports_are_rejected_with_cli_lsp_parity() {
     let fixture = write_fixture(&[(
         "main.crn",
         r#"
-let s = secret("topsecretXYZ")
+let s = ("topsecretXYZ")
 
 exports {
-    direct: String = s
-    builtin: String = upper(s)
-    interpolated: String = "x-${s}"
+    direct: String = secret(s)
+    builtin: String = secret(upper(s))
+    interpolated: String = secret("x-${s}")
     inline_interpolated = "x-${secret("topsecretXYZ")}"
-    nested_list: list(String) = [s]
-    nested_map: map(String) = { key = s }
+    nested_list: list(String) = [secret(s)]
+    nested_map: map(String) = { key = secret(s) }
 }
 "#,
     )]);
@@ -7656,24 +7656,15 @@ exports {
     let lsp = lsp_diagnostics(&engine, &fixture, "main.crn");
     let cli = cli_diagnostics(vec![], &fixture);
 
-    for name in [
-        "direct",
-        "builtin",
-        "interpolated",
-        "inline_interpolated",
-        "nested_list",
-        "nested_map",
-    ] {
-        let expected = format!("export '{name}' cannot hold a secret value");
-        assert!(
-            lsp.iter().any(|diagnostic| diagnostic.message == expected),
-            "LSP missing {expected:?}: {lsp:#?}",
-        );
-        assert!(
-            cli.iter().any(|diagnostic| diagnostic.contains(&expected)),
-            "CLI missing {expected:?}: {cli:#?}",
-        );
-    }
+    let expected = carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message();
+    assert_eq!(
+        lsp.iter()
+            .filter(|d| d.message == expected && d.severity == Some(DiagnosticSeverity::ERROR))
+            .count(),
+        6
+    );
+    assert_eq!(cli.iter().filter(|d| d.contains(expected)).count(), 6);
+
     assert!(
         lsp.iter()
             .all(|diagnostic| !diagnostic.message.contains("topsecretXYZ")),

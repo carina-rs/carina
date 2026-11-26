@@ -11938,10 +11938,6 @@ fn assert_nested_module_chain_validates(depth: usize) {
         )
         .unwrap();
         assert_eq!(admitted.resources.len(), 1);
-        assert!(
-            admitted.validated_secrecy().is_ok(),
-            "all module slots must be admitted"
-        );
         drop(admitted);
     });
 }

@@ -1554,7 +1554,7 @@ impl DiagnosticRun<'_> {
 
     /// Validate export parameter values against their type annotations.
     ///
-    /// The expanded graph, when available, feeds inference and secrecy checks so
+    /// The expanded graph, when available, feeds inference and secret-use checks so
     /// module-call / `upstream_state` bindings declared in sibling
     /// `.crn` files are visible — without it the export inference would
     /// raise spurious `unknown binding` for an `exports.crn` that
@@ -1702,8 +1702,8 @@ impl DiagnosticRun<'_> {
             expression.check_owner()
                 == carina_core::parser::retained::ExpressionCheckOwner::BindingIndex
         }) {
-            // BindingIndex owns reference type diagnostics. Secrecy is an
-            // independent export obligation, including removed attributes.
+            // BindingIndex owns reference types; secret_uses owns authored reads.
+            // Retain the separate guard for removed historical secret inputs.
             let value = param.value()?;
             let mut removed_secret = false;
             value.visit_resource_refs(&mut |path, usage| {
@@ -1713,15 +1713,8 @@ impl DiagnosticRun<'_> {
                     removed_secret = true;
                 }
             });
-            let secret = match carina_core::resolver::resolve_ref_value_with_config(
-                value,
-                value_bindings,
-                self.provider_context,
-            ) {
-                Ok(resolved) => removed_secret || carina_core::value::contains_secret(&resolved),
-                Err(_) => removed_secret, // Reference validation owns resolution failures.
-            };
-            return secret.then(|| format!("export '{}' cannot hold a secret value", param.name));
+            return removed_secret
+                .then(|| format!("export '{}' cannot hold a secret value", param.name));
         }
         error
     }

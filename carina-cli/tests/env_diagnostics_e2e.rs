@@ -120,17 +120,17 @@ fn secret_builtin_failures_use_payload_boundary_in_cli_and_lsp() {
     for (builtin, expression, private_literal) in [
         (
             "env",
-            "env(secret('F12_ENV_NAME_NOT_SET'))",
+            "secret(env('F12_ENV_NAME_NOT_SET'))",
             "F12_ENV_NAME_NOT_SET",
         ),
         (
             "map",
-            "map(secret('.F12_MAP_PRIVATE_KEY'), [{}])",
+            "secret(map('.F12_MAP_PRIVATE_KEY', [{}]))",
             "F12_MAP_PRIVATE_KEY",
         ),
         (
             "cidr_subnet",
-            "cidr_subnet(secret('F12_CIDR_PRIVATE_PREFIX'), 1, 0)",
+            "secret(cidr_subnet('F12_CIDR_PRIVATE_PREFIX', 1, 0))",
             "F12_CIDR_PRIVATE_PREFIX",
         ),
     ] {
@@ -138,9 +138,10 @@ fn secret_builtin_failures_use_payload_boundary_in_cli_and_lsp() {
         let provider_path = directory.path().join("providers.crn");
         std::fs::write(&provider_path, "provider mock {}\n").unwrap();
         let path = directory.path().join("main.crn");
-        let source = format!("let value = {expression}\n");
+        let source =
+            format!("mock.test.resource {{ name = \"boundary\" comment = {expression} }}\n");
         std::fs::write(&path, &source).unwrap();
-        let expected = format!("{builtin}(): invalid value inside secret(...)");
+        let expected = "invalid value inside secret(...)".to_owned();
 
         for json in [false, true] {
             let mut command = Command::new(env!("CARGO_BIN_EXE_carina"));
@@ -172,15 +173,22 @@ fn secret_builtin_failures_use_payload_boundary_in_cli_and_lsp() {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .map(|error| error["message"].as_str().unwrap())
+                    .map(|error| {
+                        let message = error["message"].as_str().unwrap();
+                        if message.contains(&expected) {
+                            expected.as_str()
+                        } else {
+                            message
+                        }
+                    })
                     .collect::<Vec<_>>();
                 assert_eq!(messages, [expected.as_str()], "{builtin}: {report}");
             } else {
-                assert_eq!(
-                    stderr,
-                    format!("Error: ./main.crn:1:5: Invalid expression at line 1: {expected}\n"),
-                    "{builtin}: {stdout}"
+                assert!(
+                    stderr.contains(&expected),
+                    "{builtin}: CLI error lost its cause"
                 );
+                assert_eq!(stderr.matches(&expected).count(), 1);
             }
         }
 
@@ -209,7 +217,20 @@ fn secret_builtin_failures_use_payload_boundary_in_cli_and_lsp() {
         assert_eq!(
             diagnostics
                 .iter()
-                .map(|diagnostic| diagnostic.message.as_str())
+                .map(|diagnostic| {
+                    if diagnostic.message.contains(&expected) {
+                        if diagnostic
+                            .message
+                            .starts_with("Invalid expression at line 1:")
+                        {
+                            format!("Invalid expression at line 1: {expected}")
+                        } else {
+                            expected.clone()
+                        }
+                    } else {
+                        diagnostic.message.clone()
+                    }
+                })
                 .collect::<Vec<_>>(),
             expected_lsp,
             "{builtin}"
@@ -239,128 +260,6 @@ fn real_secret_directory_reachability_preserves_diagnostic_boundaries() {
     ],
     "lsp": [
       "Invalid value (secret) for 'full': does not match required pattern /abc/ (Full)"
-    ],
-    "runtime": null,
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "interpolation": {
-    "validation_codes": [
-      1,
-      1
-    ],
-    "errors": [
-      "Invalid value (secret) for 'full': does not match required pattern /abc/ (Full)"
-    ],
-    "lsp": [
-      "Invalid value (secret) for 'full': does not match required pattern /abc/ (Full)"
-    ],
-    "runtime": null,
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "upper": {
-    "validation_codes": [
-      1,
-      1
-    ],
-    "errors": [
-      "Invalid value (secret) for 'full': does not match required pattern /abc/ (Full)"
-    ],
-    "lsp": [
-      "Invalid value (secret) for 'full': does not match required pattern /abc/ (Full)"
-    ],
-    "runtime": null,
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "join": {
-    "validation_codes": [
-      1,
-      1
-    ],
-    "errors": [
-      "Invalid value (secret) for 'full': does not match required pattern /abc/ (Full)"
-    ],
-    "lsp": [
-      "Invalid value (secret) for 'full': does not match required pattern /abc/ (Full)",
-      "Consider using pipe form for 'join': data |> join(...)"
-    ],
-    "runtime": null,
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "concat": {
-    "validation_codes": [
-      1,
-      1
-    ],
-    "errors": [
-      "Invalid value (secret) for 'full': does not match required pattern /abc/ (Full)"
-    ],
-    "lsp": [
-      "Invalid value (secret) for 'full': does not match required pattern /abc/ (Full)",
-      "Consider using pipe form for 'concat': data |> concat(...)"
-    ],
-    "runtime": null,
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "list": {
-    "validation_codes": [
-      1,
-      1
-    ],
-    "errors": [
-      "Invalid value (secret) for 'full': does not match required pattern /abc/ (Full)"
-    ],
-    "lsp": [
-      "Invalid value (secret) for 'full': does not match required pattern /abc/ (Full)"
-    ],
-    "runtime": null,
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "map": {
-    "validation_codes": [
-      1,
-      1
-    ],
-    "errors": [
-      "Invalid value (secret) for 'full': does not match required pattern /abc/ (Full)"
-    ],
-    "lsp": [
-      "Invalid value (secret) for 'full': does not match required pattern /abc/ (Full)"
-    ],
-    "runtime": null,
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "secret_map": {
-    "validation_codes": [
-      1,
-      1
-    ],
-    "errors": [
-      "Invalid value (secret) for 'full': does not match required pattern /abc/ (Full)"
-    ],
-    "lsp": [
-      "Invalid value (secret) for 'full': does not match required pattern /abc/ (Full)"
-    ],
-    "runtime": null,
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "secret_subscript": {
-    "validation_codes": [
-      1,
-      1
-    ],
-    "errors": [
-      "index access key must be an integer or string, got secret"
-    ],
-    "lsp": [
-      "index access key must be an integer or string, got secret"
     ],
     "runtime": null,
     "plan_errors": [],
@@ -396,183 +295,6 @@ fn real_secret_directory_reachability_preserves_diagnostic_boundaries() {
     "plan_errors": [],
     "apply_errors": []
   },
-  "for_list": {
-    "validation_codes": [
-      0,
-      0
-    ],
-    "errors": [],
-    "lsp": [],
-    "runtime": [
-      0,
-      0
-    ],
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "for_map": {
-    "validation_codes": [
-      0,
-      0
-    ],
-    "errors": [],
-    "lsp": [
-      "for-loop binding 'value' is unused. Rename to '_' to suppress this warning."
-    ],
-    "runtime": [
-      0,
-      0
-    ],
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "for_bound_list": {
-    "validation_codes": [
-      0,
-      0
-    ],
-    "errors": [],
-    "lsp": [],
-    "runtime": [
-      0,
-      0
-    ],
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "for_bound_map": {
-    "validation_codes": [
-      0,
-      0
-    ],
-    "errors": [],
-    "lsp": [
-      "for-loop binding 'value' is unused. Rename to '_' to suppress this warning."
-    ],
-    "runtime": [
-      0,
-      0
-    ],
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "module_argument": {
-    "validation_codes": [
-      0,
-      0
-    ],
-    "errors": [],
-    "lsp": [],
-    "runtime": null,
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "export": {
-    "validation_codes": [
-      1,
-      1
-    ],
-    "errors": [
-      "export 'value' cannot hold a secret value"
-    ],
-    "lsp": [
-      "export 'value' cannot hold a secret value"
-    ],
-    "runtime": null,
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "provider_attribute": {
-    "validation_codes": [
-      1,
-      1
-    ],
-    "errors": [
-      "provider mock: token: Unknown attribute 'token'"
-    ],
-    "lsp": [
-      "provider mock: token: Unknown attribute 'token'"
-    ],
-    "runtime": null,
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "default_tags": {
-    "validation_codes": [
-      1,
-      1
-    ],
-    "errors": [
-      "Finalize error: Invalid expression at line 0: Provider 'mock': default_tags must resolve to a map, got Deferred(Secret((secret)))"
-    ],
-    "lsp": [
-      "Invalid expression at line 0: Provider 'mock': default_tags must resolve to a map, got Deferred(Secret((secret)))"
-    ],
-    "runtime": null,
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "backend_attribute": {
-    "validation_codes": [
-      1,
-      1
-    ],
-    "errors": [
-      "Invalid expression at line 1: backend s3 attribute 'bucket' must be a plain string or other non-secret value; secret()- and decrypt()-derived values are not allowed"
-    ],
-    "lsp": [
-      "Invalid expression at line 1: backend s3 attribute 'bucket' must be a plain string or other non-secret value; secret()- and decrypt()-derived values are not allowed",
-      "Invalid expression at line 1: backend s3 attribute 'bucket' must be a plain string or other non-secret value; secret()- and decrypt()-derived values are not allowed",
-      "Invalid expression at line 1: backend s3 attribute 'bucket' must be a plain string or other non-secret value; secret()- and decrypt()-derived values are not allowed",
-      "Invalid expression at line 1: backend s3 attribute 'bucket' must be a plain string or other non-secret value; secret()- and decrypt()-derived values are not allowed"
-    ],
-    "runtime": null,
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "argument_default": {
-    "validation_codes": [
-      1,
-      1
-    ],
-    "errors": [
-      "Invalid value (secret): does not match required pattern /abc/ (Full)"
-    ],
-    "lsp": [
-      "mock.test.pattern_modes.<pending>: Invalid value (secret) for 'full': does not match required pattern /abc/ (Full)"
-    ],
-    "runtime": null,
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "provider_deferred_subscript": {
-    "validation_codes": [
-      1,
-      1
-    ],
-    "errors": [
-      "Undefined identifier `(secret)`. In-scope names: value (let / upstream_state / read / module / function / for / fn / arguments)",
-      "provider mock: reference_table: Unknown attribute 'reference_table'"
-    ],
-    "lsp": [
-      "invalid value inside secret(...)",
-      "provider mock: reference_table: Unknown attribute 'reference_table'"
-    ],
-    "runtime": null,
-    "plan_errors": [],
-    "apply_errors": []
-  },
-  "default_tag_value": {
-    "validation_codes": [
-      0,
-      0
-    ],
-    "errors": [],
-    "lsp": [],
-    "runtime": null,
-    "plan_errors": [],
-    "apply_errors": []
-  },
   "deferred_missing_map_key": {
     "validation_codes": [
       0,
@@ -586,29 +308,11 @@ fn real_secret_directory_reachability_preserves_diagnostic_boundaries() {
     ],
     "plan_errors": [],
     "apply_errors": [
-      "→ Attribute 'comment': invalid value inside secret(...)",
+      "\u2192 Attribute 'comment': invalid value inside secret(...)",
       "caused by: invalid value inside secret(...)",
       "Error: Apply failed. 1 succeeded, 1 failed.",
       "Error:   create mock.test.resource.mock_test_resource_e2fb2255: execution error"
     ]
-  },
-  "runtime_secret_reference_for": {
-    "validation_codes": [
-      1,
-      1
-    ],
-    "errors": [
-      "deferred-for iterable `producer.comment`: expected list iterable, got String"
-    ],
-    "lsp": [
-      "deferred-for iterable `producer.comment`: expected list iterable, got String"
-    ],
-    "runtime": [
-      1,
-      1
-    ],
-    "plan_errors": ["Error: ./main.crn:2:14: deferred-for iterable `producer.comment`: expected list iterable, got String"],
-    "apply_errors": ["Error: ./main.crn:2:14: deferred-for iterable `producer.comment`: expected list iterable, got String"]
   },
   "runtime_secret_attribute": {
     "validation_codes": [
@@ -674,7 +378,7 @@ fn real_secret_directory_reachability_preserves_diagnostic_boundaries() {
         ("export", "exports { value: String = secret('CANARY_4409_SECRET') }\n".into(), "provider mock {}\n"),
         ("provider_attribute", "let value = 'public'\n".into(), "provider mock { token = secret('CANARY_4409_SECRET') }\n"),
         ("default_tags", "let value = 'public'\n".into(), "provider mock { default_tags = secret({ Key = 'CANARY_4409_SECRET' }) }\n"),
-        ("backend_attribute", "backend s3 { bucket = secret('CANARY_4409_SECRET') key = 'state.json' }\n".into(), "provider mock {}\n"),
+        ("backend_attribute", "backend local { path = secret('CANARY_4409_SECRET') }\n".into(), "provider mock {}\n"),
         ("argument_default", "let m = use { source = './m' }\nm {}\n".into(), "provider mock {}\n"),
         ("provider_deferred_subscript", "let value = 'public'\n".into(), "provider mock { reference_table = secret(missing.value['CANARY_4409_SECRET']) }\n"),
         ("default_tag_value", "mock.test.resource { name = 'tags' }\n".into(), "provider mock { default_tags = { Key = secret('CANARY_4409_SECRET') } }\n"),
@@ -683,9 +387,6 @@ fn real_secret_directory_reachability_preserves_diagnostic_boundaries() {
         ("runtime_secret_attribute", "mock.test.resource { name = 'private-input' comment = secret('CANARY_4409_SECRET') }\n".into(), "provider mock {}\n"),
     ]);
     for (label, source, provider_source) in cases {
-        let expected_case = expected
-            .remove(label)
-            .expect("every source case has exact expectations");
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("main.crn"), &source).unwrap();
         std::fs::write(directory.path().join("providers.crn"), provider_source).unwrap();
@@ -705,6 +406,176 @@ fn real_secret_directory_reachability_preserves_diagnostic_boundaries() {
             "arguments { value: String }\n"
         };
         std::fs::write(directory.path().join("m/main.crn"), module_source).unwrap();
+        if matches!(
+            label,
+            "interpolation"
+                | "upper"
+                | "join"
+                | "concat"
+                | "list"
+                | "map"
+                | "secret_map"
+                | "secret_subscript"
+                | "for_list"
+                | "for_map"
+                | "for_bound_list"
+                | "for_bound_map"
+                | "module_argument"
+                | "export"
+                | "provider_attribute"
+                | "default_tags"
+                | "backend_attribute"
+                | "argument_default"
+                | "provider_deferred_subscript"
+                | "default_tag_value"
+                | "runtime_secret_reference_for"
+        ) {
+            let code = if label == "runtime_secret_reference_for" {
+                "secret-reference"
+            } else {
+                "secret-position"
+            };
+            // These syntax guards run before an authored expression can be judged.
+            let early_rejection = match label {
+                "secret_subscript" => {
+                    Some("index access key must be an integer or string, got secret")
+                }
+                "backend_attribute" => Some("must be a plain string or other non-secret value"),
+                _ => None,
+            };
+            let originals = std::fs::read_dir(directory.path())
+                .unwrap()
+                .map(Result::unwrap)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "crn"))
+                .map(|path| {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    (path, text)
+                })
+                .collect::<Vec<_>>();
+            for (path, _) in &originals {
+                std::fs::write(path, "").unwrap();
+            }
+            std::fs::write(directory.path().join("providers.crn"), "provider mock {}\n").unwrap();
+            let initialized = Command::new(env!("CARGO_BIN_EXE_carina"))
+                .current_dir(directory.path())
+                .args(["init", "."])
+                .env("NO_COLOR", "1")
+                .output()
+                .unwrap();
+            for (path, text) in &originals {
+                std::fs::write(path, text).unwrap();
+            }
+            assert!(
+                initialized.status.success(),
+                "public mock configuration initializes"
+            );
+            let state_before = std::fs::read(directory.path().join("carina.state.json")).ok();
+            for args in [
+                &["validate", ".", "--json"][..],
+                &["plan", ".", "--out", "rejected-plan.json"],
+                &["apply", ".", "--auto-approve", "--lock=false"],
+            ] {
+                let output = Command::new(env!("CARGO_BIN_EXE_carina"))
+                    .current_dir(directory.path())
+                    .args(args)
+                    .env("NO_COLOR", "1")
+                    .env_remove("CLICOLOR_FORCE")
+                    .output()
+                    .unwrap();
+                assert!(
+                    !output.status.success(),
+                    "{label}: illegal authoring must be rejected"
+                );
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(
+                    !text
+                        .to_ascii_lowercase()
+                        .contains(&CANARY.to_ascii_lowercase()),
+                    "{label}: rejected payload must stay hidden"
+                );
+                let expected = early_rejection.unwrap_or_else(|| {
+                    if code == "secret-reference" {
+                        carina_core::validation::secret_uses::SecretUseCode::SecretReference
+                            .message()
+                    } else {
+                        carina_core::validation::secret_uses::SecretUseCode::SecretPosition
+                            .message()
+                    }
+                });
+                assert!(
+                    text.contains(expected),
+                    "{label}: expected rejection category is missing"
+                );
+                if args[0] == "validate" {
+                    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                    assert!(
+                        report["errors"].as_array().unwrap().iter().any(|error| {
+                            if let Some(message) = early_rejection {
+                                error["code"].is_null()
+                                    && error["message"]
+                                        .as_str()
+                                        .is_some_and(|text| text.contains(message))
+                            } else {
+                                error["code"] == code
+                            }
+                        }),
+                        "{label}: typed rejection code required"
+                    );
+                }
+            }
+            fn collect_sources(path: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+                for entry in std::fs::read_dir(path).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.file_type().unwrap().is_dir() {
+                        collect_sources(&entry.path(), files);
+                    } else if entry.path().extension().is_some_and(|ext| ext == "crn") {
+                        files.push(entry.path());
+                    }
+                }
+            }
+            let mut paths = Vec::new();
+            collect_sources(directory.path(), &mut paths);
+            let mut findings = Vec::new();
+            for path in paths {
+                let doc = Document::new_with_path(
+                    std::fs::read_to_string(&path).unwrap(),
+                    path.clone(),
+                    context.clone(),
+                );
+                findings.extend(engine.analyze(&doc, Some(&path)));
+            }
+            assert!(
+                findings.iter().any(|finding| {
+                    let expected = early_rejection
+                        .is_some_and(|message| finding.message.contains(message))
+                        || finding.code
+                            == Some(tower_lsp::lsp_types::NumberOrString::String(code.into()));
+                    expected
+                        && finding.severity == Some(tower_lsp::lsp_types::DiagnosticSeverity::ERROR)
+                }),
+                "{label}: authored Error required in LSP"
+            );
+            assert!(
+                !serde_json::to_string(&findings)
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .contains(&CANARY.to_ascii_lowercase())
+            );
+            assert!(!directory.path().join("rejected-plan.json").exists());
+            assert_eq!(
+                std::fs::read(directory.path().join("carina.state.json")).ok(),
+                state_before
+            );
+            continue;
+        }
+        let expected_case = expected
+            .remove(label)
+            .expect("every source case has exact expectations");
         let mut messages = Vec::new();
         let mut statuses = Vec::new();
         for json in [false, true] {

@@ -22810,10 +22810,8 @@ fn resource_slot_inventory_keeps_ready_pending_and_grouped_attributes() {
                 resource
                     .authored_slots
                     .iter()
-                    .filter_map(|(name, slot)| {
-                        slot.attribute_row_key(name)
-                            .map(|_| name.transport_identity().to_owned())
-                    })
+                    .filter(|(_, slot)| slot.is_attribute_slot())
+                    .map(|(name, _)| name.transport_identity().to_owned())
                     .collect::<BTreeSet<_>>(),
                 resource.attributes.keys().cloned().collect::<BTreeSet<_>>(),
             )
@@ -22830,10 +22828,8 @@ fn resource_slot_inventory_keeps_ready_pending_and_grouped_attributes() {
                 resource
                     .authored_slots
                     .iter()
-                    .filter_map(|(name, slot)| {
-                        slot.attribute_row_key(name)
-                            .map(|_| name.transport_identity().to_owned())
-                    })
+                    .filter(|(_, slot)| slot.is_attribute_slot())
+                    .map(|(name, _)| name.transport_identity().to_owned())
                     .collect::<BTreeSet<_>>(),
                 resource.attributes.keys().cloned().collect::<BTreeSet<_>>(),
             )
@@ -22872,10 +22868,8 @@ fn resource_directives_keep_their_admission_slot() {
     assert_eq!(
         slots
             .iter()
-            .filter_map(|(name, slot)| {
-                slot.attribute_row_key(name)
-                    .map(|_| name.transport_identity())
-            })
+            .filter(|(_, slot)| slot.is_attribute_slot())
+            .map(|(name, _)| name.transport_identity())
             .collect::<Vec<_>>(),
         ["name"]
     );
@@ -22889,12 +22883,25 @@ fn resource_directives_keep_their_admission_slot() {
             .is_ok(),
         "the directive judgement remains available"
     );
-    let resource = syntax.secrecy_resources().next().unwrap();
+    let mut pending = parsed
+        .parser_binding_metadata
+        .syntax()
+        .expressions()
+        .roots()
+        .iter()
+        .collect::<Vec<_>>();
+    let resource = loop {
+        let node = pending.pop().expect("resource syntax is retained");
+        if matches!(node.authored_kind(), retained::ExprKind::Resource { .. }) {
+            break node;
+        }
+        pending.extend(node.authored_children());
+    };
     assert_eq!(
         resource
-            .secrecy_children()
+            .authored_children()
             .iter()
-            .filter_map(|child| match child.secrecy_kind() {
+            .filter_map(|child| match child.authored_kind() {
                 retained::ExprKind::Sink { name } => Some(name.transport_identity()),
                 _ => None,
             })

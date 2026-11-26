@@ -1608,9 +1608,6 @@ pub enum AppError {
     ExpressionType(Box<carina_core::parser::Located<carina_core::static_type::InferenceError>>),
 
     #[error(transparent)]
-    Secrecy(Box<carina_core::secrecy::Finding>),
-
-    #[error(transparent)]
     SecretUse(Box<carina_core::validation::secret_uses::SecretUseFinding>),
 
     #[error("{0}")]

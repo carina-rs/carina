@@ -1160,38 +1160,6 @@ impl<'s, B: BindingAddress> AuthoredCursor<'s, B> {
     }
 }
 
-/// A parser-issued capability to put evidence on a provider-attribute row.
-pub(crate) struct AttributeRowKey(String);
-
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct RowAttributes<V>(indexmap::IndexMap<String, V>);
-
-impl<V> Default for RowAttributes<V> {
-    fn default() -> Self {
-        Self(indexmap::IndexMap::new())
-    }
-}
-
-impl<V> RowAttributes<V> {
-    pub(crate) fn insert(&mut self, key: AttributeRowKey, value: V) {
-        self.0.insert(key.0, value);
-    }
-}
-
-impl<V> std::ops::Deref for RowAttributes<V> {
-    type Target = indexmap::IndexMap<String, V>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl<V: std::fmt::Debug> std::fmt::Debug for RowAttributes<V> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&self.0, f)
-    }
-}
-
 /// The complete attribute input, sealed by retained construction. Replacing or
 /// expanding a projection must transport this bundle and renew its generation.
 #[derive(Clone)]
@@ -1255,16 +1223,9 @@ impl JudgedSlot {
 }
 
 impl<B: BindingAddress> JudgedSlot<B> {
-    pub(crate) fn attribute_row_key(
-        &self,
-        name: &crate::parser::AttributeKey,
-    ) -> Option<AttributeRowKey> {
-        match self.slot_kind {
-            AuthoredSlotKind::Attribute => {
-                Some(AttributeRowKey(name.transport_identity().to_owned()))
-            }
-            AuthoredSlotKind::Directives => None,
-        }
+    #[cfg(test)]
+    pub(crate) fn is_attribute_slot(&self) -> bool {
+        self.slot_kind == AuthoredSlotKind::Attribute
     }
 
     /// Diagnostic syntax inventory, independent of the current projection/judgement.
@@ -1274,14 +1235,6 @@ impl<B: BindingAddress> JudgedSlot<B> {
         self.root
             .dependency_uses(crate::resource::DiagnosticScope::Public, &mut uses);
         uses
-    }
-
-    pub(crate) fn secrecy_conditions(&self) -> ConditionSnapshot {
-        self.conditions.clone()
-    }
-
-    pub(crate) fn secrecy_node(&self) -> NodeId {
-        self.root.id
     }
 
     pub fn schema_kind(&self) -> crate::schema::SchemaKind {
@@ -1662,10 +1615,6 @@ pub struct AuthoredSlots<B: BindingAddress = RelativeBindingName> {
     synthetic: indexmap::IndexMap<String, SyntheticSource>,
     declaration: Option<SlotDeclarationId>,
     input_origin: Option<SlotDeclarationId>,
-    /// Resource expansion identity, retained even when there are no attributes.
-    instance: Option<ExpansionInstanceId>,
-    instantiation_origin: Option<(SlotDeclarationId, Option<ExpansionInstanceId>)>,
-    child_secrecy: Option<crate::secrecy::ChildSecrecy>,
 }
 // Admission metadata is not part of a resource's value semantics.
 impl<B: BindingAddress> PartialEq for AuthoredSlots<B> {
@@ -1687,9 +1636,6 @@ impl<B: BindingAddress> Default for AuthoredSlots<B> {
             synthetic: Default::default(),
             declaration: None,
             input_origin: None,
-            instance: None,
-            instantiation_origin: None,
-            child_secrecy: None,
         }
     }
 }
@@ -1704,28 +1650,7 @@ impl<B: BindingAddress> AuthoredSlots<B> {
     pub fn declaration_id(&self) -> Option<&SlotDeclarationId> {
         self.declaration.as_ref()
     }
-    pub(crate) fn instance(&self) -> Option<ExpansionInstanceId> {
-        self.instance
-    }
-    pub(crate) fn instantiation_origin(
-        &self,
-    ) -> Option<(&SlotDeclarationId, Option<ExpansionInstanceId>)> {
-        self.instantiation_origin
-            .as_ref()
-            .map(|(declaration, instance)| (declaration, *instance))
-    }
-    pub(crate) fn child_secrecy(&self) -> Option<&crate::secrecy::ChildSecrecy> {
-        self.child_secrecy.as_ref()
-    }
-    pub(in crate::parser) fn set_child_secrecy(
-        &mut self,
-        secrecy: crate::parser::ast::DeferredChildSecrecy,
-    ) {
-        self.child_secrecy = Some(secrecy.into_inner());
-    }
-    pub(super) fn set_instance(&mut self, instance: ExpansionInstanceId) {
-        self.instance = Some(instance);
-    }
+
     pub(crate) fn projection_generation(&self) -> Option<ProjectionGeneration> {
         self.slots
             .values()
@@ -1857,13 +1782,7 @@ impl<B: BindingAddress> AuthoredSlots<B> {
         }
     }
     pub(crate) fn reinstance(&mut self) {
-        self.instantiation_origin = self
-            .declaration
-            .clone()
-            .map(|declaration| (declaration, self.instance));
-        self.child_secrecy = None;
         let instance = ExpansionInstanceId::fresh();
-        self.set_instance(instance);
         for slot in self.slots.values_mut() {
             slot.instance = instance;
             slot.occurrence = UseId::fresh();
@@ -1887,9 +1806,6 @@ impl<B: BindingAddress> AuthoredSlots<B> {
             synthetic: self.synthetic,
             declaration: self.declaration,
             input_origin: self.input_origin,
-            instance: self.instance,
-            instantiation_origin: self.instantiation_origin,
-            child_secrecy: self.child_secrecy,
             slots: self
                 .slots
                 .into_iter()

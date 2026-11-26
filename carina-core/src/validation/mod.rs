@@ -869,15 +869,6 @@ impl<E> ResolvedFile<E> {
         Self { inner }
     }
 
-    pub fn validated_secrecy(
-        &self,
-    ) -> Result<&crate::secrecy::ValidatedSecrecyGraph, crate::secrecy::PendingSecrecy> {
-        self.inner
-            .authored_inputs()
-            .map_err(|_| crate::secrecy::PendingSecrecy)?
-            .validated_secrecy()
-    }
-
     pub fn as_file(&self) -> &crate::parser::ExpandedFile<E> {
         &self.inner
     }
@@ -902,11 +893,7 @@ pub enum ResolveFileError {
     #[error(transparent)]
     Expression(Box<crate::parser::Located<inference::InferenceError>>),
     #[error(transparent)]
-    Secrecy(Box<crate::secrecy::Finding>),
-    #[error(transparent)]
     SecretUse(Box<secret_uses::SecretUseFinding>),
-    #[error(transparent)]
-    TemplateSecrecy(#[from] crate::secrecy::TemplateAdmissionError),
     #[error(transparent)]
     ResourceDirective(Box<crate::parser::Located<ResourceDirectiveFinding>>),
     #[error(transparent)]
@@ -2458,22 +2445,9 @@ fn finish_binding_resolution<E: crate::parser::IntoExpandedExportParam<AbsoluteB
     if let Some(finding) = judged.secret_uses().findings().first() {
         return Err(ResolveFileError::SecretUse(Box::new(finding.clone())));
     }
-    if let Some(finding) = judged.secrecy().findings().first() {
-        return Err(ResolveFileError::Secrecy(Box::new(finding.clone())));
-    }
-    let secrecy = judged.secrecy().admitted();
     let schemas = judged.schemas();
     let file = judged.into_file();
-    let mut inner = file.into_expanded(schemas, provider_context)?;
-    if let Some(graph) = secrecy
-        && let Some(inputs) = inner.authored_inputs.clone()
-    {
-        for template in inner.deferred_for_expressions_mut().iter_mut() {
-            let evidence = graph.template_evidence(template)?;
-            template.attach_template_evidence(evidence);
-        }
-        inner.attach_authored_inputs(inputs.with_validated_secrecy(graph));
-    }
+    let inner = file.into_expanded(schemas, provider_context)?;
     Ok(ResolvedFile { inner })
 }
 
@@ -10854,11 +10828,6 @@ where
                 continue;
             }
             match crate::resolver::resolve_ref_value_with_config(value, bindings, config) {
-                Ok(resolved) if crate::value::contains_secret(&resolved) => {
-                    errors.push(located(ParameterValueFinding::SecretExport {
-                        name: param.name().to_string(),
-                    }));
-                }
                 Ok(resolved) => {
                     resolved_param.replace_value(resolved);
                     if let (Some(type_expr), Some(value)) =

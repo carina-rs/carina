@@ -16,7 +16,7 @@
             }
           }
         },
-        "message": "'name_prefix' must be known at plan time to generate 'name', but it depends on 'root.local.identifier' and 'src.identifier', which is known only after apply",
+        "message": "'name_prefix' must be known at plan time to generate 'name', but it depends on 'src.identifier' and 'root.local.identifier', which is known only after apply",
         "severity": "error"
       }
     ],
@@ -52,6 +52,6 @@
     ],
     "providers.crn": []
   },
-  "text": "Validating...\nError: mock.test.resource.<pending>: 'name_prefix' must be known at plan time to generate 'name', but it depends on 'root.local.identifier' and 'src.identifier', which is known only after apply\n",
+  "text": "Validating...\nError: mock.test.resource.<pending>: 'name_prefix' must be known at plan time to generate 'name', but it depends on 'src.identifier' and 'root.local.identifier', which is known only after apply\n",
   "text_exit": 1
 }

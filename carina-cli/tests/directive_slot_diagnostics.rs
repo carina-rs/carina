@@ -87,25 +87,25 @@ fn prevent_destroy_mixed_alternatives_keeps_base_diagnostics() {
     "location": null
   },
   {
-    "message": "Attribute 'directives': ?? alternatives mix secret and public values; all alternatives must be secret or all public.",
+    "message": "secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list.",
     "severity": "error",
-    "code": null,
+    "code": "secret-position",
     "location": {
       "file": "main.crn",
       "range": {
         "start": {
           "line": 1,
-          "column": 77
+          "column": 64
         },
         "end": {
           "line": 1,
-          "column": 79
+          "column": 76
         }
       }
     }
   }
 ]"#).unwrap(),
-        "Error: ./main.crn:1:64: directives.prevent_destroy must resolve to a Bool for resource `mock.test.resource.<pending>`; got a deferred expression\nError: ./main.crn:1:77: Attribute 'directives': ?? alternatives mix secret and public values; all alternatives must be secret or all public.\n",
+        "Error: ./main.crn:1:64: directives.prevent_destroy must resolve to a Bool for resource `mock.test.resource.<pending>`; got a deferred expression\nError: ./main.crn:1:64: secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list.\n",
     );
 }
 
@@ -121,25 +121,25 @@ fn force_delete_mixed_alternatives_keeps_base_diagnostics() {
     "location": null
   },
   {
-    "message": "Attribute 'directives': ?? alternatives mix secret and public values; all alternatives must be secret or all public.",
+    "message": "secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list.",
     "severity": "error",
-    "code": null,
+    "code": "secret-position",
     "location": {
       "file": "main.crn",
       "range": {
         "start": {
           "line": 1,
-          "column": 74
+          "column": 61
         },
         "end": {
           "line": 1,
-          "column": 76
+          "column": 73
         }
       }
     }
   }
 ]"#).unwrap(),
-        "Error: ./main.crn:1:61: directives.force_delete must resolve to a Bool for resource `mock.test.resource.<pending>`; got a deferred expression\nError: ./main.crn:1:74: Attribute 'directives': ?? alternatives mix secret and public values; all alternatives must be secret or all public.\n",
+        "Error: ./main.crn:1:61: directives.force_delete must resolve to a Bool for resource `mock.test.resource.<pending>`; got a deferred expression\nError: ./main.crn:1:61: secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list.\n",
     );
 }
 

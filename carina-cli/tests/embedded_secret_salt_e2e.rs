@@ -307,16 +307,16 @@ let renamed = mock.test.resource {
 }
 
 #[test]
-fn nested_secret_wrappers_converge_and_saved_plan_applies() {
+fn map_leaf_secret_converges_and_saved_plan_applies() {
     let scenario = Scenario::new(
         r#"backend local { path = "carina.state.json" }
 provider mock {}
 
 let nested = mock.test.resource {
   name = "nested-secret-wrapper"
-  tags = secret({
+  tags = {
     a = secret("NESTED_WRAPPER_PLAIN")
-  })
+  }
 }
 "#,
     );

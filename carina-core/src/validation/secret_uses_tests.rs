@@ -150,6 +150,39 @@ fn ancestor_reads_reject_assignment_keys_values_and_iteration() {
 }
 
 #[test]
+fn keyed_loop_public_child_reads_match_dot_and_subscript() {
+    let seed = source(r#"tags = { a = { x = "public" } }"#);
+    for reader in ["v.x", r#"v["x"]"#] {
+        assert_codes(
+            &format!(
+                "{seed}for k, v in src.tags {{ mock.test.resource {{ name = k comment = {reader} }} }}"
+            ),
+            &[],
+        );
+    }
+}
+
+#[test]
+fn keyed_loop_secret_leaf_reads_match_dot_and_subscript() {
+    let seed = source(r#"tags = { a = { x = secret("x") } }"#);
+    for reader in ["v.x", r#"v["x"]"#] {
+        let report = report(&format!(
+            "{seed}for k, v in src.tags {{ mock.test.resource {{ name = k comment = {reader} }} }}"
+        ));
+        // A secret leaf makes the iterable read itself invalid, before any
+        // child is selected. Both spellings must receive that same rejection.
+        assert_eq!(report.findings().len(), 1, "{reader}: {report:?}");
+        let finding = &report.findings()[0];
+        assert_eq!(finding.code(), "secret-reference", "{reader}");
+        assert_eq!(
+            finding.location().span().start_line(),
+            seed.lines().count() + 1,
+            "{reader}"
+        );
+    }
+}
+
+#[test]
 fn complete_paths_preserve_public_siblings_in_functions() {
     let seed = source(r#"tags = { private = secret("x") pub = "public" }"#);
     let functions = r#"

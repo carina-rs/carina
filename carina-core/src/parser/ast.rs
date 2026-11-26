@@ -29,7 +29,6 @@ use crate::resource::{
     Resource, ResourceId, ResourceIdentity, ResourceIdentityError, RootScope, SavedModuleSource,
     StructuralOperand, StructuralOperandRef, UnboundLoopTemplate, Value, ValueKind,
 };
-use crate::secrecy::{ChildSecrecy, TemplateEvidence, TemplateSecrecy};
 use crate::static_type::{ConsumerStaticType, ExportStaticType};
 use crate::version_constraint::VersionConstraint;
 use indexmap::IndexMap;
@@ -591,12 +590,9 @@ pub struct DeferredForExpression<
     pub binding: ForBinding,
     template_resource: DeferredForTemplateResource<S, T, B, D>,
     deferred_effect_id: ResolvedResourceId,
-    secrecy: TemplateSecrecy,
 }
 
-// Admission metadata is excluded from value equality, just as a resource's
-// authored slots are. Saved-plan round trips keep their existing value semantics
-// even though their in-memory secrecy is unavailable.
+// Authored slot metadata is excluded from resource value equality.
 impl<S: PartialEq, P: ValueKind, T: ValueKind, B: BindingAddress, D: PartialEq> PartialEq
     for DeferredForExpression<S, P, T, B, D>
 {
@@ -609,7 +605,6 @@ impl<S: PartialEq, P: ValueKind, T: ValueKind, B: BindingAddress, D: PartialEq> 
             binding,
             template_resource,
             deferred_effect_id,
-            secrecy: _secrecy,
         } = self;
         let Self {
             location: other_location,
@@ -619,7 +614,6 @@ impl<S: PartialEq, P: ValueKind, T: ValueKind, B: BindingAddress, D: PartialEq> 
             binding: other_binding,
             template_resource: other_resource,
             deferred_effect_id: other_effect_id,
-            secrecy: _other_secrecy,
         } = other;
         (
             location,
@@ -673,7 +667,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<
             binding,
             template_resource: _,
             deferred_effect_id: _,
-            secrecy,
         } = self;
         DeferredForExpression::from_template_resource(
             location,
@@ -682,7 +675,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<
             iterable,
             binding,
             DeferredForTemplateResource::new(resource),
-            secrecy,
         )
     }
 
@@ -703,7 +695,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<
             iterable,
             binding,
             template_resource,
-            TemplateSecrecy::default(),
         )
     }
 
@@ -714,7 +705,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<
         iterable: Value<P, B>,
         binding: ForBinding,
         template_resource: DeferredForTemplateResource<S, T, B, D>,
-        secrecy: TemplateSecrecy,
     ) -> Self {
         let template_resource = template_resource.into_materialized_for_target(&target);
         let deferred_effect_id = deferred_effect_id(&target, &template_resource);
@@ -726,7 +716,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<
             binding,
             template_resource,
             deferred_effect_id,
-            secrecy,
         }
     }
 
@@ -760,14 +749,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<
 
     pub fn template_resource(&self) -> &DeferredForTemplateResource<S, T, B, D> {
         &self.template_resource
-    }
-
-    pub fn secrecy(&self) -> &TemplateSecrecy {
-        &self.secrecy
-    }
-
-    pub(crate) fn attach_template_evidence(&mut self, evidence: Arc<TemplateEvidence>) {
-        self.secrecy = TemplateSecrecy::Derived(evidence);
     }
 
     pub fn template_resource_binding(&self) -> Option<&str> {
@@ -839,7 +820,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress> DeferredForExpression<S, 
             binding,
             template_resource,
             deferred_effect_id: _,
-            secrecy,
         } = self;
         DeferredForExpression::from_template_resource(
             location,
@@ -848,7 +828,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress> DeferredForExpression<S, 
             iterable,
             binding,
             template_resource.map_resource(|resource| resource.with_dependency_phase(())),
-            secrecy,
         )
     }
 }
@@ -1369,7 +1348,6 @@ impl<B: BindingAddress> ParsedDeferredForExpression<ParserPlaceholder, B> {
             iterable,
             binding,
             template_resource,
-            TemplateSecrecy::default(),
         ))
     }
 }
@@ -1465,7 +1443,6 @@ impl<P: ValueKind, T: ValueKind> DeferredForExpression<ModuleSource, P, T, Absol
             binding: _binding,
             template_resource,
             deferred_effect_id,
-            secrecy: _secrecy,
         } = self;
         match target {
             DeferredForTarget::Bound(bound) => {
@@ -1525,7 +1502,6 @@ impl<P: ValueKind, T: ValueKind, D>
             binding,
             mut template_resource,
             deferred_effect_id: _,
-            secrecy,
         } = expression;
         if let Some(root) = location.source_root() {
             T::make_directive_sources_relative(template_resource.directives_mut(), &root);
@@ -1538,7 +1514,6 @@ impl<P: ValueKind, T: ValueKind, D>
             binding,
             template_resource
                 .map_resource(Resource::<SavedModuleSource, T, AbsoluteBindingAddress, D>::from),
-            secrecy,
         )
     }
 }
@@ -1873,7 +1848,6 @@ where
             wire.iterable,
             wire.binding,
             template_resource,
-            TemplateSecrecy::Unavailable(crate::secrecy::TemplateEvidenceUnavailable::SavedPlan),
         ))
     }
 }
@@ -1960,7 +1934,6 @@ impl<S, B: BindingAddress> DeferredForExpression<S, ParserPlaceholder, ParserPla
             binding,
             template_resource,
             deferred_effect_id: _,
-            secrecy,
         } = self;
         let template_resource = template_resource.try_map_resource(|resource| {
             resource.into_loop_template(schemas, element_type.as_ref())
@@ -1972,7 +1945,6 @@ impl<S, B: BindingAddress> DeferredForExpression<S, ParserPlaceholder, ParserPla
             iterable.into_expanded()?,
             binding,
             template_resource,
-            secrecy,
         ))
     }
 }
@@ -1988,10 +1960,6 @@ pub struct ShapeMismatch {
 pub enum DeferredForExpansionError {
     #[error(transparent)]
     ForKey(#[from] crate::resource::ForKeyError),
-    #[error(transparent)]
-    TemplateSecrecy(#[from] crate::secrecy::TemplateEvidenceMismatch),
-    #[error(transparent)]
-    ChildSecrecy(#[from] crate::secrecy::ChildEvidenceInsertError),
     #[error(transparent)]
     UnavailableSecret(#[from] crate::resource::UnavailableSecretError),
     #[error(transparent)]
@@ -9326,19 +9294,6 @@ impl<E> ExpandedFile<E> {
             }
         }
 
-        // Insert into a private copy first so a failed hand-over leaves both
-        // the file and its attached graph unchanged.
-        if !expanded_resources.is_empty()
-            && let Some(inputs) = &self.authored_inputs
-            && let Ok(graph) = inputs.validated_secrecy()
-        {
-            let mut graph = graph.clone();
-            for child in &expanded_resources {
-                graph.insert_child(child)?;
-            }
-            self.attach_authored_inputs(inputs.with_validated_secrecy(graph));
-        }
-
         // Remove parse-time warnings for mismatched entries (the new
         // shape-mismatch warning replaces the generic "not yet available" one).
         for idx in &mismatched_indices {
@@ -9578,14 +9533,6 @@ fn deferred_iterable_kind<P: crate::resource::PlaceholderKind, B: BindingAddress
     }
 }
 
-pub(super) struct DeferredChildSecrecy(ChildSecrecy);
-
-impl DeferredChildSecrecy {
-    pub(super) fn into_inner(self) -> ChildSecrecy {
-        self.0
-    }
-}
-
 fn build_expanded_child<
     S: Clone,
     D: crate::resource::DeferredDependencyPhase<AbsoluteBindingAddress>,
@@ -9614,7 +9561,7 @@ fn build_expanded_child<
         deferred.root_bindings(),
         deferred.site().iterable_location,
     );
-    let mut resource = substitute_attrs(
+    let resource = substitute_attrs(
         resource,
         child.index(),
         child.key(),
@@ -9634,15 +9581,6 @@ fn build_expanded_child<
             }
         }
     })?;
-    let secrecy = match deferred.secrecy() {
-        TemplateSecrecy::Derived(evidence) => ChildSecrecy::Row(Arc::new(
-            evidence.instantiate_child(deferred, &child, &resource)?,
-        )),
-        TemplateSecrecy::Unavailable(reason) => ChildSecrecy::Unavailable(*reason),
-    };
-    resource
-        .authored_slots
-        .set_child_secrecy(DeferredChildSecrecy(secrecy));
     Ok(resource)
 }
 

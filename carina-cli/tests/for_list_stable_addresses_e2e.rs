@@ -1281,7 +1281,6 @@ fn for_value_keys_indexed_opt_in() {
         "[true, false]",
         "[{ action = 'a' }, { action = 'b' }]",
         "['same', 'same']",
-        "[secret('INDEX_MEMBER_CANARY'), secret('INDEX_MEMBER_CANARY')]",
     ] {
         let scenario = Scenario::new();
         scenario.write("iterable.crn", &format!("let items = {input}\n"));

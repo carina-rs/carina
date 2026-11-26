@@ -158,13 +158,12 @@ async fn assert_publications(module_documents: bool) {
             opened += 1;
         }
     }
-    assert_eq!(opened, if module_documents { 48 } else { 112 });
+    assert_eq!(opened, if module_documents { 46 } else { 108 });
 }
 
 #[tokio::test]
 async fn r10_prefix_root_publication_maps_preserve_head() {
-    // The original 23-case corpus contributes 108 maps; the literal-only
-    // control contributes four more. Every routed file remains part of the pin.
+    // Retain all routed public cases after removing the carrying-only secret argument cell.
     assert_publications(false).await;
 }
 

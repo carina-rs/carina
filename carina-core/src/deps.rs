@@ -214,7 +214,7 @@ pub(crate) fn dependency_order<B: BindingAddress>(
         Finish(usize),
     }
     // The same graph is checked by validate and editor diagnostics before
-    // publishing secrecy findings. A long acyclic reference chain must not
+    // publishing secret-use findings. A long acyclic reference chain must not
     // exhaust the stack here either. Preserve DFS order and cycle spelling.
     let mut work = Vec::new();
     let mut dependency_indices = Vec::new();

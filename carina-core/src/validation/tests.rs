@@ -8116,7 +8116,7 @@ fn validate_export_params_rejects_type_mismatch() {
 }
 
 #[test]
-fn validate_export_params_rejects_decrypt_result_as_secret_export() {
+fn persisted_export_encoder_rejects_decrypt_result() {
     let plaintext = "hunter2SECRET";
     let config = loaded_context_for_test(ProviderContext {
         decryptor: Some(std::sync::Arc::new(move |_, _| Ok(plaintext.to_string()))),
@@ -8130,22 +8130,17 @@ fn validate_export_params_rejects_decrypt_result_as_secret_export() {
         &config,
     )
     .expect("test decryptor");
-    let exports = vec![RuntimeInferredExportParam {
-        source: Default::default(),
-        name: "count".to_string(),
-        static_type: crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::Int)),
-        value: Some(value),
-    }];
-
-    let error = resolve_and_validate_expanded_export_params(&exports, &config)
-        .expect_err("secret cannot be exported");
-
-    assert_eq!(error, "export 'count' cannot hold a secret value");
-    assert!(!error.contains(plaintext), "error={error}");
+    let error = crate::value::PersistedExportValue::encode(&value)
+        .expect_err("persisted exports must reject protected runtime values");
+    assert!(matches!(
+        error,
+        crate::value::SerializationError::SecretNotAllowed { .. }
+    ));
+    assert!(!error.to_string().contains(plaintext));
 }
 
 #[test]
-fn validate_export_params_rejects_every_secret_value_shape_uniformly() {
+fn persisted_export_encoder_rejects_every_secret_value_shape_uniformly() {
     fn secret(value: RuntimeValue) -> RuntimeValue {
         RuntimeValue::Deferred(RuntimeDeferredValue::Secret(Box::new(value).into()))
     }
@@ -8231,24 +8226,22 @@ fn validate_export_params_rejects_every_secret_value_shape_uniformly() {
         },
     ];
 
-    let error = resolve_and_validate_expanded_export_params(&exports, &config)
-        .expect_err("secrets cannot be exported");
-
-    for name in [
-        "direct",
-        "builtin",
-        "interpolated",
-        "nested_list",
-        "nested_map",
-        "decrypted",
-    ] {
+    let mut rendered = String::new();
+    for export in exports {
+        let error = crate::value::PersistedExportValue::encode(export.value.as_ref().unwrap())
+            .expect_err("persisted exports must reject every protected shape");
         assert!(
-            error.contains(&format!("export '{name}' cannot hold a secret value")),
-            "missing uniform error for {name}: {error}",
+            matches!(
+                error,
+                crate::value::SerializationError::SecretNotAllowed { .. }
+            ),
+            "{} must reject protected values",
+            export.name
         );
+        rendered.push_str(&error.to_string());
     }
-    assert!(!error.contains("topsecretXYZ"), "error={error}");
-    assert!(!error.contains("decrypted-secret"), "error={error}");
+    assert!(!rendered.contains("topsecretXYZ"));
+    assert!(!rendered.contains("decrypted-secret"));
 }
 
 #[test]

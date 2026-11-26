@@ -1271,12 +1271,14 @@ fn r6_secret_conversion_causes_are_masked_in_cli_json_and_lsp() {
             HashMap::new(),
         );
         assert_eq!(
-            cli.json["errors"].as_array().unwrap().len(),
-            1,
-            "{:?}",
-            cli.json
+            cli.json["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|error| error["code"] == "secret-position")
+                .count(),
+            1
         );
-        assert_eq!(cli.json["errors"][0]["code"], "conversion_destination");
         let output = format!("{} {:?}", cli.json, cli.errors);
         assert!(
             !output.contains(PLAINTEXT),
@@ -1294,7 +1296,7 @@ fn r6_secret_conversion_causes_are_masked_in_cli_json_and_lsp() {
             lsp.iter()
                 .filter(|d| d.code
                     == Some(tower_lsp::lsp_types::NumberOrString::String(
-                        "conversion_destination".into()
+                        "secret-position".into()
                     )))
                 .count(),
             1,

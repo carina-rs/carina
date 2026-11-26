@@ -1,4 +1,4 @@
-//! Executable form of the #4589 case table confirmed 2026-11-22; reject rows fail until the position rule lands.
+//! Executable form of the #4589 authored-position and reference case table.
 
 use std::sync::{
     Arc,
@@ -6,11 +6,117 @@ use std::sync::{
 };
 
 use carina_provider_mock::{ConfiguredBuiltinMock, MockBehavior, MockScope};
-use tower_lsp::lsp_types::DiagnosticSeverity;
+use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range};
 
 use super::{
-    DiagnosticEngine, DiagnosticProviderContext, Document, loaded_providers_from_factories,
+    AnalyzedDiagnostic, DiagnosticEngine, DiagnosticProviderContext, Document, ProviderContext,
+    SchemaRegistry, analyzed_position, create_document_at, loaded_providers_from_factories,
+    render_secret_use,
 };
+
+#[test]
+fn secret_use_positions_reject_invalid_coordinates_and_preserve_utf16() {
+    for (line, column) in [(0, 1), (1, 0), (0, 0), (2, 1)] {
+        assert_eq!(analyzed_position("text", line, column), None);
+    }
+    assert_eq!(
+        analyzed_position("😀 text", 1, 3),
+        Some(Position::new(0, 3))
+    );
+}
+
+#[test]
+fn routed_secret_use_identity_keeps_range_message_and_code() {
+    let first = AnalyzedDiagnostic {
+        diagnostic: Diagnostic {
+            message: "authored secret use".into(),
+            code: Some(NumberOrString::String("secret-position".into())),
+            severity: Some(DiagnosticSeverity::ERROR),
+            ..Default::default()
+        },
+    };
+    assert!(first.same(&first.clone()));
+    let mut different = first.clone();
+    different.diagnostic.code = Some(NumberOrString::String("secret-reference".into()));
+    assert!(!first.same(&different));
+    different = first.clone();
+    different.diagnostic.range.end.character += 1;
+    assert!(!first.same(&different));
+    different = first.clone();
+    different.diagnostic.message.push_str(" changed");
+    assert!(!first.same(&different));
+}
+
+#[test]
+fn secret_use_ranges_require_their_own_analyzed_source_and_suppress_stale_buffers() {
+    let directory = tempfile::tempdir().unwrap();
+    let module = directory.path().join("component/main.crn");
+    std::fs::create_dir(module.parent().unwrap()).unwrap();
+    let root = directory.path().join("main.crn");
+    std::fs::write(&root, "").unwrap();
+    let source = concat!(
+        "let src = mock.Resource { comment = secret(env(\"SOURCE_TEST_TOKEN\")) }\n",
+        "mock.Resource { name = \"😀\" comment = src.comment }\n",
+    );
+    std::fs::write(&module, source).unwrap();
+    let context = ProviderContext::new(carina_core::EnvironmentSnapshot::new([(
+        "SOURCE_TEST_TOKEN".into(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            .to_string()
+            .into(),
+    )]));
+    let parsed = carina_core::parser::parse_file(source, &module, &context).unwrap();
+    let schemas = SchemaRegistry::new();
+    let configuration =
+        carina_core::config_loader::load_buffer_configuration(&parsed, &schemas, &context);
+    let finding = configuration
+        .judged()
+        .secret_uses()
+        .findings()
+        .first()
+        .unwrap();
+    assert_eq!(finding.code(), "secret-reference");
+    let document = create_document_at("", root);
+    let doc = document.for_diagnostics().unwrap();
+    let sources = carina_core::config_loader::SourceOverrides::single(
+        carina_core::paths::ResolvedPath::new(&module).unwrap(),
+        source.into(),
+    );
+    let (owner, original) = render_secret_use(&doc, finding, &[], &sources).unwrap();
+    assert_eq!(owner, module);
+    let line = source.lines().nth(1).unwrap();
+    let start = line[..line.find("src.comment").unwrap()]
+        .encode_utf16()
+        .count() as u32;
+    assert_eq!(
+        original.range,
+        Range::new(Position::new(1, start), Position::new(1, start + 11))
+    );
+    assert!(
+        render_secret_use(&doc, finding, &[(module.clone(), Arc::from(""))], &sources).is_none()
+    );
+    std::fs::remove_file(&module).unwrap();
+    let pinned = render_secret_use(&doc, finding, &[], &sources).unwrap().1;
+    assert_eq!(pinned, original, "ranges must use the analyzed snapshot");
+    assert!(
+        render_secret_use(
+            &doc,
+            finding,
+            &[],
+            &carina_core::config_loader::SourceOverrides::new()
+        )
+        .is_none()
+    );
+    std::fs::write(&module, "").unwrap();
+    let empty = carina_core::config_loader::SourceOverrides::single(
+        carina_core::paths::ResolvedPath::new(&module).unwrap(),
+        String::new(),
+    );
+    assert!(render_secret_use(&doc, finding, &[], &empty).is_none());
+}
 
 const SECRET_TOKEN: &str = "PXold9";
 
