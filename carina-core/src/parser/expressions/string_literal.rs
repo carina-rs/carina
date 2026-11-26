@@ -318,7 +318,10 @@ mod tests {
             .unwrap_or_else(|error| panic!("failed to parse {literal}: {error}"));
 
             assert_eq!(
-                parsed.variables.get("rendered"),
+                parsed
+                    .variables
+                    .get("rendered")
+                    .map(|value| value.as_value()),
                 Some(&Value::Concrete(ConcreteValue::String(
                     value.to_string().into()
                 ))),

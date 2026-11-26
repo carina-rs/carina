@@ -86,7 +86,11 @@ fn assert_both_passes<E, D, B>(
         "name".into(),
         Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::upper,
-            args: vec![Value::Concrete(ConcreteValue::String("after".into())).into()],
+            args: vec![
+                Value::Concrete(ConcreteValue::String("after".into()))
+                    .try_into()
+                    .unwrap(),
+            ],
             source_line: 0.into(),
         }),
     );
@@ -159,7 +163,11 @@ fn evaluation_modes_are_copy_without_copy_bindings_and_use_the_supplied_session(
         "name".into(),
         Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::env,
-            args: vec![Value::Concrete(ConcreteValue::String("ADMISSION_VALUE".into())).into()],
+            args: vec![
+                Value::Concrete(ConcreteValue::String("ADMISSION_VALUE".into()))
+                    .try_into()
+                    .unwrap(),
+            ],
             source_line: 0.into(),
         }),
     );

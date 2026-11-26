@@ -109,7 +109,9 @@ fn named_state_normalizer(include_default: bool) {
     desired.attributes.insert(
         "password".into(),
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(SECRET.into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String(SECRET.into()),
+            )),
         )),
     );
     let plan = crate::provider_text_fixtures::plan_for_desired(std::slice::from_ref(&desired));

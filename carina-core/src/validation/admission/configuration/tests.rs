@@ -573,10 +573,9 @@ fn saved_historical_provider_stops_before_configuration_admission() {
     use crate::parser::{ProviderConfig, ResolvedProviderConfigs, SavedProviderConfigs};
     use crate::resource::{ConcreteValue, DeferredValue, SnapshotLeaf, Value};
     let token: Value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
             "fixture-secret".into(),
-        )))
-        .into(),
+        ))),
     ));
     let config = ProviderConfig::<SnapshotLeaf, crate::resource::AbsoluteBindingAddress> {
         name: "mock".into(),
@@ -586,6 +585,7 @@ fn saved_historical_provider_stops_before_configuration_admission() {
             crate::value::redact_state_snapshot_value(&token.to_snapshot()).unwrap(),
         )]
         .into_iter()
+        .map(|(key, value)| (key, crate::resource::PublicValue::admit(value).unwrap()))
         .collect(),
         default_tags: Default::default(),
         unresolved_attributes: Default::default(),

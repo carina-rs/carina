@@ -4122,7 +4122,8 @@ mod tests {
                 location: crate::parser::ModuleCallId::test_dummy_in("test.crn")
                     .declaration_location()
                     .clone(),
-                value: Value::Concrete(ConcreteValue::Int(1)),
+                value: crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::Int(1)))
+                    .unwrap(),
                 source_line: 0,
                 source_file: None,
             },
@@ -4179,7 +4180,9 @@ mod tests {
             }),
             access,
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("secret".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("secret".into()),
+                )),
             )),
             Value::Deferred(DeferredValue::Unknown(
                 crate::resource::ApplyTimeUnknown::UpstreamAllExports {

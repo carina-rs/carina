@@ -238,7 +238,9 @@ impl SecretProtection {
                     if matches!(value, Value::Deferred(DeferredValue::Secret(_))) {
                         value.clone()
                     } else {
-                        Value::Deferred(DeferredValue::Secret(Box::new(value.clone()).into()))
+                        Value::Deferred(DeferredValue::Secret(
+                            crate::resource::SecretPayload::from_observation(value.clone()),
+                        ))
                     },
                 )
             },
@@ -255,9 +257,9 @@ impl SecretProtection {
             &mut |value, previous| {
                 // Canonical hash material recursively removes Secret metadata,
                 // including inner wrappers added by the persisted-shape pass.
-                let hash = crate::resource::SecretPayload::from(Box::new(
+                let hash = crate::resource::SecretPayload::from_observation(
                     crate::resource::state_value_snapshot(value),
-                ))
+                )
                 .try_project_plaintext(|value| {
                     hash_secret_value(&value.to_value_at("state")?, previous)
                 })?;

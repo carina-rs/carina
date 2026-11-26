@@ -198,12 +198,17 @@ fn assert_decrypt_position(name: &str, main: &str, module: bool, accepts: bool) 
         has_error, !accepts,
         "LSP must report an Error exactly for reject rows: {rendered}"
     );
+    if accepts {
+        assert!(
+            decrypt_calls.load(Ordering::SeqCst) > 0,
+            "valid attribute decrypt must execute"
+        );
+    }
     if !accepts {
-        // Run 1 retains the existing evaluator. Record its calls to distinguish
-        // syntax-only judgement from any earlier parser-side decryption.
-        eprintln!(
-            "{name}: misplaced-decrypt test decryptor calls = {}",
-            decrypt_calls.load(Ordering::SeqCst)
+        assert_eq!(
+            decrypt_calls.load(Ordering::SeqCst),
+            0,
+            "{name}: misplaced decrypt must never execute"
         );
     }
 }
@@ -240,4 +245,23 @@ case!(
     false,
     false,
     "mock.test.resource {\n  name = \"dst\"\n  comment = secret(decrypt(\"AQICAHh\"))\n}\n"
+);
+
+case!(
+    decrypt_function_default,
+    false,
+    false,
+    "fn f(x = decrypt(\"AQICAHh\")) { x }\nmock.test.resource { name = \"dst\" }\n"
+);
+case!(
+    decrypt_unused_function_body,
+    false,
+    false,
+    "fn f(x) { decrypt(\"AQICAHh\") }\nmock.test.resource { name = \"dst\" }\n"
+);
+case!(
+    decrypt_unused_let,
+    false,
+    false,
+    "let unused = decrypt(\"AQICAHh\")\nmock.test.resource { name = \"dst\" }\n"
 );

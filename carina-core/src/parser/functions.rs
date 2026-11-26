@@ -68,10 +68,13 @@ pub(super) fn parse_fn_def(
                                 .seeded_user_functions
                                 .extend(ctx.seeded_user_functions.iter().cloned());
                             default = Some(
-                                parse_expression(remaining, &default_ctx)?
-                                    .projection()
-                                    .expect("materialized parser expression")
-                                    .clone(),
+                                crate::resource::PublicValue::admit(
+                                    parse_expression(remaining, &default_ctx)?
+                                        .projection()
+                                        .expect("materialized parser expression")
+                                        .clone(),
+                                )
+                                .map_err(|error| ParseError::from_resolution(error.into(), 0))?,
                             );
                         }
                     }
@@ -151,7 +154,12 @@ pub(super) fn parse_fn_def(
                         name: let_name.clone(),
                     })),
                 );
-                local_lets.push((let_name, let_expr, source_line));
+                local_lets.push((
+                    let_name,
+                    crate::resource::PublicValue::admit(let_expr)
+                        .map_err(|error| ParseError::from_resolution(error.into(), source_line))?,
+                    source_line,
+                ));
             }
             _ => {
                 // This should be the expression (the body)
@@ -162,10 +170,13 @@ pub(super) fn parse_fn_def(
                         preprocessed_file,
                         body_ctx.source_file(),
                     ),
-                    value: parse_expression(body_inner, &body_ctx)?
-                        .projection()
-                        .expect("materialized parser expression")
-                        .clone(),
+                    value: crate::resource::PublicValue::admit(
+                        parse_expression(body_inner, &body_ctx)?
+                            .projection()
+                            .expect("materialized parser expression")
+                            .clone(),
+                    )
+                    .map_err(|error| ParseError::from_resolution(error.into(), source_line))?,
                     source_line,
                     source_file: None,
                 });
@@ -1106,7 +1117,7 @@ pub(crate) fn lower_function_arguments(
                 Ok(FunctionArgument::from_handle(handle))
             }
             argument => argument
-                .into_value()
+                .into_public_value()
                 .map(FunctionArgument::from_value)
                 .map_err(|error| ParseError::from_eval_value(error, line)),
         })
@@ -1116,29 +1127,14 @@ pub(crate) fn lower_function_arguments(
 pub(crate) fn construct_builtin_call(
     builtin: crate::builtins::Builtin,
     args: Vec<EvalValue>,
-    ctx: &ParseContext<'_, impl super::context::EvaluationSource>,
+    _ctx: &ParseContext<'_, impl super::context::EvaluationSource>,
     line: usize,
 ) -> Result<EvalValue, ParseError> {
     reject_builtin_handle_arguments(&args, line)
         .map_err(|error| builtin.protect_parse_error(error, line))?;
     let args = lower_function_arguments(args, line)
         .map_err(|error| builtin.protect_parse_error(error, line))?;
-    builtin
-        .call(args, line.into(), |value| {
-            if value
-                .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
-                .map(|proof| proof.into_classification())
-                .is_ok_and(|knowledge| knowledge.permits_static_evaluation())
-            {
-                // Normalize successful authored inputs here. A failed static
-                // evaluation stays deferred so the normal strict/permissive
-                // resolver policy still owns unavailable values.
-                Ok(try_evaluate_fn_value(value.clone(), ctx, line).unwrap_or(value))
-            } else {
-                Ok(value)
-            }
-        })
-        .map(EvalValue::from_value)
+    builtin.call(args, line.into()).map(EvalValue::from_value)
 }
 
 pub(super) fn record_deferred_function_type_check<Source: super::context::EvaluationSource>(
@@ -1787,42 +1783,5 @@ mod secret_origin_tests {
             .unwrap_err();
         assert!(error.to_string().contains("Type mismatch"), "{error}");
         assert!(!error.to_string().contains("private_source"), "{error}");
-    }
-
-    #[test]
-    fn secret_origin_4275_closure_and_composition_wrap_deferred_arguments() {
-        let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
-        let ctx = ParseContext::new(
-            &config,
-            std::path::Path::new("test.crn"),
-            std::sync::Arc::new(crate::parser::grammar::preprocess_file("").unwrap()),
-        );
-        let argument = Value::Deferred(DeferredValue::Interpolation(vec![
-            crate::resource::InterpolationPart::Literal("private-closure".into()),
-            crate::resource::InterpolationPart::Expr(Value::resource_ref(
-                "producer",
-                "text",
-                Vec::new(),
-            )),
-        ]));
-        let secret = EvalValue::closure("secret", Vec::new(), 1);
-        let upper = EvalValue::closure("upper", Vec::new(), 1);
-        for (name, captured, remaining) in [
-            ("secret", Vec::new(), 1),
-            ("__compose__", vec![secret, upper], 1),
-        ] {
-            let value = apply_parser_closure(
-                name,
-                &captured,
-                remaining,
-                vec![EvalValue::from_value(argument.clone())],
-                &ctx,
-                1,
-            )
-            .unwrap()
-            .into_value()
-            .unwrap();
-            assert!(!format!("{value:?}").contains("private-"), "{value:?}");
-        }
     }
 }

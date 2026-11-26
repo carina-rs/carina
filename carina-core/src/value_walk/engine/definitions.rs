@@ -189,11 +189,11 @@ impl<O: WalkOutput> TransformFold<O> {
     ) -> Result<UserFunction<B>, WalkError> {
         for (index, param) in function.params.iter_mut().enumerate() {
             if let Some(value) = param.default.take() {
-                param.default = Some(self.value(
-                    value,
+                param.default = Some(crate::resource::PublicValue::admit(self.value(
+                    value.into_value(),
                     at.operand(ExpressionEdge::FunctionDefault(index)),
                     algebra,
-                )?);
+                )?)?);
             }
         }
         function.local_lets = function
@@ -202,18 +202,19 @@ impl<O: WalkOutput> TransformFold<O> {
             .enumerate()
             .map(|(index, (name, value, line))| {
                 self.value(
-                    value,
+                    value.into_value(),
                     at.operand(ExpressionEdge::FunctionLocal(index)),
                     algebra,
                 )
+                .and_then(|value| crate::resource::PublicValue::admit(value).map_err(Into::into))
                 .map(|value| (name, value, line))
             })
             .collect::<Result<_, _>>()?;
-        function.body.value = self.value(
-            function.body.value,
+        function.body.value = crate::resource::PublicValue::admit(self.value(
+            function.body.value.into_value(),
             at.operand(ExpressionEdge::FunctionBody),
             algebra,
-        )?;
+        )?)?;
         Ok(function)
     }
 }

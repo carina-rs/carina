@@ -256,7 +256,11 @@ mod tests {
         .unwrap()
         .into_parsed()
         .resolve_root_for_test();
-        let call = parsed.variables["result"].clone().into_expanded().unwrap();
+        let call = parsed.variables["result"]
+            .as_value()
+            .clone()
+            .into_expanded()
+            .unwrap();
         assert!(
             matches!(&call, Value::Deferred(DeferredValue::ResolvedFunctionCall { function, functions, .. })
             if function.name == "retained" && functions.contains_key("unused")),
@@ -421,8 +425,14 @@ mod tests {
             else {
                 unreachable!()
             };
-            // Secret definitions must not mask an unrelated public operand.
-            let failure = || inspect_4495_missing(5, "private-definition-4495").into_secret();
+            // Excluded definitions cannot allocate errors or mask an operand.
+            let failure = || {
+                crate::resource::PublicValue::admit(inspect_4495_missing(
+                    5,
+                    "excluded-definition-4495",
+                ))
+                .unwrap()
+            };
             match location {
                 "default" => Arc::make_mut(function).params[1].default = Some(failure()),
                 "local" => Arc::make_mut(function).local_lets[0].1 = failure(),
@@ -443,12 +453,16 @@ mod tests {
                 unreachable!()
             };
             args.clear();
-            args.push(FunctionArgument::from_value(inspect_4495_missing(
-                17,
-                "first-primary-4495",
-            )));
             args.push(FunctionArgument::from_value(
-                inspect_4495_missing(19, "private-second-primary-4495").into_secret(),
+                crate::resource::PublicValue::admit(inspect_4495_missing(17, "first-primary-4495"))
+                    .unwrap(),
+            ));
+            args.push(FunctionArgument::from_value(
+                crate::resource::PublicValue::admit(inspect_4495_missing(
+                    19,
+                    "second-primary-4495",
+                ))
+                .unwrap(),
             ));
             let mut expected = Vec::new();
             if !matches!(policy, UnavailableSearchPolicy::SavedSecret) {
@@ -461,17 +475,38 @@ mod tests {
                         ExpressionEdge::ArgumentValue(0),
                     ],
                 ));
+                expected.push(inspect_4495_expected(
+                    19,
+                    "second-primary-4495",
+                    false,
+                    vec![
+                        ExpressionEdge::Argument(1),
+                        ExpressionEdge::ArgumentValue(0),
+                    ],
+                ));
             }
-            expected.push(inspect_4495_expected(
-                19,
-                "private-second-primary-4495",
-                true,
-                vec![
-                    ExpressionEdge::Argument(1),
-                    ExpressionEdge::ArgumentValue(0),
-                ],
-            ));
             inspect_4495_assert(&call, policy, &expected);
+            let expected = [
+                inspect_4495_expected(
+                    17,
+                    "first-primary-4495",
+                    true,
+                    vec![
+                        ExpressionEdge::Argument(0),
+                        ExpressionEdge::ArgumentValue(0),
+                    ],
+                ),
+                inspect_4495_expected(
+                    19,
+                    "second-primary-4495",
+                    true,
+                    vec![
+                        ExpressionEdge::Argument(1),
+                        ExpressionEdge::ArgumentValue(0),
+                    ],
+                ),
+            ];
+            inspect_4495_assert(&call.into_secret(), policy, &expected);
         }
     }
 
@@ -481,7 +516,7 @@ mod tests {
             unreachable!()
         };
         *args = vec![FunctionArgument::with_auxiliary_for_inspect_test(
-            inspect_4495_text("selected operand"),
+            crate::resource::PublicValue::admit(inspect_4495_text("selected operand")).unwrap(),
             inspect_4495_missing(3, "private-auxiliary-4495").into_secret(),
         )];
         inspect_4495_assert(&call, policy, &[]);
@@ -489,14 +524,28 @@ mod tests {
             unreachable!()
         };
         args.push(FunctionArgument::from_value(
-            inspect_4495_missing(23, "private-primary-4495").into_secret(),
+            crate::resource::PublicValue::admit(inspect_4495_missing(23, "primary-4495")).unwrap(),
         ));
+        let expected = if matches!(policy, UnavailableSearchPolicy::SavedSecret) {
+            vec![]
+        } else {
+            vec![inspect_4495_expected(
+                23,
+                "primary-4495",
+                false,
+                vec![
+                    ExpressionEdge::Argument(1),
+                    ExpressionEdge::ArgumentValue(0),
+                ],
+            )]
+        };
+        inspect_4495_assert(&call, policy, &expected);
         inspect_4495_assert(
-            &call,
+            &call.into_secret(),
             policy,
             &[inspect_4495_expected(
                 23,
-                "private-primary-4495",
+                "primary-4495",
                 true,
                 vec![
                     ExpressionEdge::Argument(1),
@@ -511,7 +560,9 @@ mod tests {
             let interpolation = Value::Deferred(DeferredValue::Interpolation(vec![
                 InterpolationPart::Literal("private-prefix-4495".into()),
                 InterpolationPart::Expr(Value::Deferred(DeferredValue::Secret(
-                    Box::new(inspect_4495_missing(31, "private-nested-4495").into_secret()).into(),
+                    crate::resource::SecretPayload::from_observation(
+                        inspect_4495_missing(31, "private-nested-4495").into_secret(),
+                    ),
                 ))),
                 InterpolationPart::Expr(inspect_4495_missing(32, "public-nested-4495")),
             ]));
@@ -684,9 +735,8 @@ mod tests {
             ("providers.crn", "provider mock {}\n"),
             (
                 "main.crn",
-                "// directory input fixture\nlet result = secret(\"prefix-${env('CARINA_INSPECT_4495_PRIVATE')}\")\n",
+                "// directory input fixture\nlet result = mock.test.Secret { value = secret(\"prefix-${env('CARINA_INSPECT_4495_PRIVATE')}\") }\n",
             ),
-            ("exports.crn", "attributes { output: String = result }\n"),
             (
                 "functions.crn",
                 "fn unused(): String { env('CARINA_INSPECT_4495_UNUSED') }\n",
@@ -694,14 +744,33 @@ mod tests {
         ] {
             std::fs::write(directory.path().join(name), source).unwrap();
         }
+        let mut schemas = crate::schema::SchemaRegistry::new();
+        schemas.insert(
+            "mock",
+            crate::schema::PatternResourceSchema::new("test.Secret")
+                .attribute(
+                    crate::schema::PatternAttributeSchema::optional(
+                        "value",
+                        crate::schema::PatternAttributeType::string(),
+                    )
+                    .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
         let loaded = crate::config_loader::load_configuration_for_saved_rehydration(
             &crate::paths::ResolvedPath::new(directory.path()).unwrap(),
             &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
-            &crate::schema::SchemaRegistry::new(),
+            &schemas,
         )
         .unwrap();
         let parsed = loaded.parsed.into_parsed().resolve_root_for_test();
-        let value = parsed.variables["result"].clone().into_expanded().unwrap();
+        let value = parsed.resources[0]
+            .get_attr("value")
+            .unwrap()
+            .clone()
+            .into_expanded()
+            .unwrap();
         let value = &value;
         inspect_4495_assert(
             value,
@@ -744,35 +813,40 @@ mod tests {
             )]
         };
         inspect_4495_assert(&public, policy, &expected);
-        let value = Value::Deferred(DeferredValue::Unavailable {
+        let call = Value::Deferred(DeferredValue::Unavailable {
             name: crate::builtins::BuiltinFunction::env,
             args: vec![FunctionArgument::from_value(
-                inspect_4495_missing(3, "private-child-4495").into_secret(),
+                crate::resource::PublicValue::admit(inspect_4495_missing(3, "child-4495")).unwrap(),
             )],
             reason: crate::resource::UnavailableReason::from_builtin_error(
                 "outer-before-child-4495".into(),
             ),
             source_line: 61.into(),
         });
-        let mut expected = Vec::new();
-        if !matches!(policy, UnavailableSearchPolicy::SavedSecret) {
-            expected.push(inspect_4495_expected(
-                61,
-                "outer-before-child-4495",
-                false,
-                vec![],
-            ));
+        for protected in [false, true] {
+            let value = if protected {
+                call.clone().into_secret()
+            } else {
+                call.clone()
+            };
+            let expected = if protected || !matches!(policy, UnavailableSearchPolicy::SavedSecret) {
+                vec![
+                    inspect_4495_expected(61, "outer-before-child-4495", protected, vec![]),
+                    inspect_4495_expected(
+                        3,
+                        "child-4495",
+                        protected,
+                        vec![
+                            ExpressionEdge::Argument(0),
+                            ExpressionEdge::ArgumentValue(0),
+                        ],
+                    ),
+                ]
+            } else {
+                vec![]
+            };
+            inspect_4495_assert(&value, policy, &expected);
         }
-        expected.push(inspect_4495_expected(
-            3,
-            "private-child-4495",
-            true,
-            vec![
-                ExpressionEdge::Argument(0),
-                ExpressionEdge::ArgumentValue(0),
-            ],
-        ));
-        inspect_4495_assert(&value, policy, &expected);
     }
 
     inspect_4495_pins!(

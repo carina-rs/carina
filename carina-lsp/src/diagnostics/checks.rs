@@ -74,7 +74,10 @@ impl ExpansionBoundaryScope {
 fn value_depends_on_module_output<'a>(
     value: &'a Value,
     module_bindings: &HashSet<RelativeBindingName>,
-    variables: &'a indexmap::IndexMap<String, Value>,
+    variables: &'a indexmap::IndexMap<
+        String,
+        carina_core::resource::PublicValue<ParserPlaceholder, RelativeBindingName>,
+    >,
     visiting_variables: &mut HashSet<RelativeBindingName>,
 ) -> bool {
     let mut pending = vec![value];
@@ -1646,10 +1649,26 @@ impl DiagnosticRun<'_> {
                             let Some(value) = semantic_view.value_for_typecheck(param) else {
                                 continue;
                             };
+                            let public =
+                                match carina_core::resource::PublicValue::admit(value.clone()) {
+                                    Ok(public) => public,
+                                    Err(error) => {
+                                        let finding = carina_core::parser::Located::new(
+                                            name_location(param),
+                                            error.to_string(),
+                                        );
+                                        diagnostics.extend(render_merged(
+                                            doc,
+                                            &finding,
+                                            DiagnosticSeverity::ERROR,
+                                            finding.detail().clone(),
+                                        ));
+                                        continue;
+                                    }
+                                };
                             fallback = param.clone();
-                            fallback.value = Some(carina_core::parser::BoundaryExpression::Value(
-                                value.clone(),
-                            ));
+                            fallback.value =
+                                Some(carina_core::parser::BoundaryExpression::Value(public));
                             &fallback
                         }
                     };

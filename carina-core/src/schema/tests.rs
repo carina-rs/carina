@@ -1633,7 +1633,9 @@ fn unique_list_whole_secret_still_checks_length_and_element_types() {
         vec![Value::Concrete(ConcreteValue::Int(1)); 2],
     ] {
         let value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::List(items))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::List(
+                items,
+            ))),
         ));
         assert!(list.validate(&value).is_err());
         let collected = Schema::flat(list.clone()).validate_collect(&value);
@@ -1789,7 +1791,9 @@ fn unique_list_skips_plain_before_secret() {
 
 #[test]
 fn unique_list_skips_two_secrets() {
-    let secret = Value::Deferred(DeferredValue::Secret(Box::new(string_value("x")).into()));
+    let secret = Value::Deferred(DeferredValue::Secret(
+        crate::resource::SecretPayload::from_observation(string_value("x")),
+    ));
     let value = Value::Concrete(ConcreteValue::List(vec![secret.clone(), secret]));
     let list = unique_list_from_protocol(AttributeType::string(), true);
     assert!(list.validate(&value).is_ok());
@@ -1807,7 +1811,7 @@ fn unique_list_skips_nested_secret_struct_elements() {
     );
     let object = |a| Value::Concrete(ConcreteValue::Map(IndexMap::from([("a".into(), a)])));
     let secret = object(Value::Deferred(DeferredValue::Secret(
-        Box::new(string_value("x")).into(),
+        crate::resource::SecretPayload::from_observation(string_value("x")),
     )));
     let plain = object(string_value("x"));
     let value = Value::Concrete(ConcreteValue::List(vec![secret.clone(), plain, secret]));
@@ -1898,14 +1902,15 @@ fn unique_list_inside_whole_secret_struct_does_not_report_equality() {
         ],
     ));
     let value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::Map(IndexMap::from([
-            (
-                "items".into(),
-                Value::Concrete(ConcreteValue::List(vec![string_value("private"); 2])),
-            ),
-            ("enabled".into(), string_value("invalid")),
-        ]))))
-        .into(),
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Map(
+            IndexMap::from([
+                (
+                    "items".into(),
+                    Value::Concrete(ConcreteValue::List(vec![string_value("private"); 2])),
+                ),
+                ("enabled".into(), string_value("invalid")),
+            ]),
+        ))),
     ));
     let error = schema.validate(&value).unwrap_err();
     let collected = schema.validate_collect(&value);
@@ -2481,7 +2486,7 @@ fn write_only_secret_group_errors_never_render_values() {
     );
     let plaintext = "must-never-appear-in-group-errors";
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(string_value(plaintext)).into(),
+        crate::resource::SecretPayload::from_observation(string_value(plaintext)),
     ));
     let both_secret = Value::Concrete(ConcreteValue::Map(IndexMap::from([
         ("access_token".to_string(), secret.clone()),
@@ -2501,11 +2506,12 @@ fn write_only_secret_group_errors_never_render_values() {
 #[test]
 fn secret_map_of_grouped_structs_masks_the_map_key_in_group_errors() {
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::Map(IndexMap::from([(
-            "leaky-key".to_string(),
-            Value::Concrete(ConcreteValue::Map(IndexMap::new())),
-        )]))))
-        .into(),
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Map(
+            IndexMap::from([(
+                "leaky-key".to_string(),
+                Value::Concrete(ConcreteValue::Map(IndexMap::new())),
+            )]),
+        ))),
     ));
     let error = RootlessType::new(AttributeType::map(choice_struct(
         FieldGroupKind::ExactlyOne,
@@ -2523,11 +2529,12 @@ fn secret_map_of_grouped_structs_masks_the_map_key_in_group_errors() {
 #[test]
 fn secret_struct_masks_nested_struct_paths_in_group_errors() {
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::Map(IndexMap::from([(
-            "leaky_field".to_string(),
-            Value::Concrete(ConcreteValue::Map(IndexMap::new())),
-        )]))))
-        .into(),
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Map(
+            IndexMap::from([(
+                "leaky_field".to_string(),
+                Value::Concrete(ConcreteValue::Map(IndexMap::new())),
+            )]),
+        ))),
     ));
     let envelope = AttributeType::struct_(
         "SecretEnvelope",
@@ -4961,8 +4968,11 @@ fn declared_tags_validator_executes_on_a_validated_schema() {
 
 #[test]
 fn unavailable_type_name_matches_the_equivalent_function_call() {
-    let args: Vec<crate::resource::FunctionArgument> =
-        vec![Value::Concrete(ConcreteValue::String("NAME".into())).into()];
+    let args: Vec<crate::resource::FunctionArgument> = vec![
+        Value::Concrete(ConcreteValue::String("NAME".into()))
+            .try_into()
+            .unwrap(),
+    ];
     let call = Value::Deferred(DeferredValue::FunctionCall {
         name: crate::builtins::BuiltinFunction::env,
         args: args.clone(),
@@ -5290,17 +5300,7 @@ fn validate_enum_rejects_quoted_string_literal() {
 }
 
 fn schema_source_value(expression: &str) -> Value {
-    crate::parser::parse(
-        &format!("let value = {expression}"),
-        &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
-    )
-    .unwrap()
-    .variables
-    .shift_remove("value")
-    .unwrap()
-    .resolve_root(&crate::resource::RootScope::new())
-    .into_expanded()
-    .unwrap()
+    crate::parser::observed_expression_for_test(expression)
 }
 
 #[test]
@@ -7336,10 +7336,9 @@ fn secret_values_are_validated_and_every_rendered_error_is_masked() {
         .expect("secret validation schema must be valid");
     let secret = |value: &str| {
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                value.to_string().into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String(value.to_string().into()),
+            )),
         ))
     };
     let mut map = IndexMap::new();
@@ -7355,10 +7354,9 @@ fn secret_values_are_validated_and_every_rendered_error_is_masked() {
         (
             "enum_value".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::enum_identifier(
-                    "enum-plaintext",
-                )))
-                .into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::enum_identifier("enum-plaintext"),
+                )),
             )),
         ),
         ("custom".to_string(), secret("schema-custom-plaintext")),
@@ -7480,10 +7478,9 @@ fn secret_enum_literal_masks_typed_value_and_validator_message() {
         .expect("secret enum schema must be valid");
     let secret = |plaintext: &str| {
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                plaintext.to_string().into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String(plaintext.to_string().into()),
+            )),
         ))
     };
     let attributes = HashMap::from([
@@ -7570,10 +7567,9 @@ fn secret_wrapped_containers_mask_user_derived_error_paths() {
 
     fn secret_map(entries: impl IntoIterator<Item = (String, Value)>) -> Value {
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::Map(
+            crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Map(
                 entries.into_iter().collect::<IndexMap<_, _>>(),
-            )))
-            .into(),
+            ))),
         ))
     }
 
@@ -7677,10 +7673,9 @@ fn secret_wrapped_containers_mask_user_derived_error_paths() {
 fn secret_length_out_of_range_is_masked_without_pattern_error() {
     let plaintext = "short";
     let value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
             plaintext.to_string().into(),
-        )))
-        .into(),
+        ))),
     ));
     let error = AttributeType::refined_string(None, None, Some((Some(8), None)), None)
         .validate(&value)
@@ -7703,10 +7698,9 @@ fn secret_length_out_of_range_is_masked_without_pattern_error() {
 fn secret_pattern_mismatch_is_masked_without_literal_quotes() {
     let plaintext = "wrong";
     let value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
             plaintext.to_string().into(),
-        )))
-        .into(),
+        ))),
     ));
     let error = AttributeType::refined_string(
         None,
@@ -7760,10 +7754,9 @@ fn secret_structured_string_enum_error_is_masked_without_literal_quotes() {
         None,
     );
     let value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
             plaintext.to_string().into(),
-        )))
-        .into(),
+        ))),
     ));
     let error = attr
         .validate(&value)
@@ -11879,7 +11872,7 @@ fn declared_string_outputs_defer_overlapping_and_reject_disjoint_anonymous_evide
                 arguments: Default::default(),
                 attributes: indexmap::indexmap! {
                     "x".to_string() => AuthoredLiveCompositionAttribute::from_value(
-                        ParserValue::resource_ref(forwarded_binding.to_string(), forwarded_attribute, vec![]),
+                        crate::resource::PublicValue::admit(ParserValue::resource_ref(forwarded_binding.to_string(), forwarded_attribute, vec![])).unwrap(),
                         Some(crate::validation::resolve_consumer_static_type_for_signature(
                             &TypeExpr::String,
                             &context,
@@ -15542,7 +15535,9 @@ fn unique_best_union_failure_remains_verbatim() {
 fn secret_scalar_union_masks_every_tied_failure() {
     let plaintext = "z14grhdcwa56qt";
     let value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(plaintext.into()))).into(),
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
+            plaintext.into(),
+        ))),
     ));
 
     for (path, error) in union_errors_from_public_paths(&hosted_zone_id_union(true), &value) {

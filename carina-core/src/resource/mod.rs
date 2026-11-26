@@ -27,9 +27,11 @@ mod enum_value;
 mod ignore_changes;
 pub mod knowledge;
 mod loop_origin;
+mod public_value;
 mod reference_visit;
 mod secret_diagnostic;
 mod secret_payload;
+pub use public_value::{PublicValue, SecretInPublicPosition};
 pub(crate) use reference_visit::ScopedResourceOrigin;
 pub use reference_visit::{
     DependencyKey, DependencyResourceRef, ScopedBindingRef, ScopedResourceRef,
@@ -38,7 +40,7 @@ pub use secret_diagnostic::{
     DiagnosticPath, DiagnosticScope, INSIDE_SECRET_MESSAGE, InsideSecret, SecretDiagnosticError,
 };
 pub(crate) use secret_payload::SealedSecretReadResult;
-pub use secret_payload::{SecretPayload, SecretReadResult};
+pub use secret_payload::{CollectionPayload, SecretPayload, SecretReadResult};
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2528,25 +2530,6 @@ fn deferred_access<P: ValueKind, B: BindingAddress>(
     }))
 }
 
-struct SecretSelectionError {
-    error: ValueAccessError,
-    deferred_miss: bool,
-}
-
-impl InsideSecret for SecretSelectionError {
-    fn inside_secret(mut self) -> Self {
-        match &mut self.error {
-            ValueAccessError::Classification { error } => {
-                **error = crate::resolver::ResolutionError::InsideSecret {}
-            }
-            ValueAccessError::MissingField { available, .. }
-            | ValueAccessError::MissingKey { available, .. } => *available = None,
-            ValueAccessError::IndexOutOfRange { .. } | ValueAccessError::WrongShape { .. } => {}
-        }
-        self
-    }
-}
-
 fn handle_access_miss<P: ValueKind, B: BindingAddress>(
     miss_policy: AccessMissPolicy,
     miss: ValueAccessMiss,
@@ -2686,8 +2669,10 @@ pub(crate) fn apply_value_path_segment<P: PlaceholderKind, B: BindingAddress>(
     if let Some(root) = base.as_concrete() {
         return select_concrete_segment(root, &step, miss_policy);
     }
-    if let Value::Deferred(DeferredValue::Secret(payload)) = &base {
-        return select_secret_segment(payload, step, source_line, miss_policy);
+    if matches!(&base, Value::Deferred(DeferredValue::Secret(_))) {
+        return Err(ValueAccessError::Classification {
+            error: Box::new(SecretInPublicPosition.into()),
+        });
     }
     // Syntax construction retains both coalesce operands. Resolution owns
     // choosing an operand; projecting its membership here would discard the
@@ -2707,51 +2692,6 @@ pub(crate) fn apply_value_path_segment<P: PlaceholderKind, B: BindingAddress>(
         })?;
     select_classified_segment((&proof).into(), step, source_line, miss_policy)
 }
-fn select_secret_segment<P: PlaceholderKind, B: BindingAddress>(
-    payload: &SecretPayload<P, B>,
-    step: PathSegment,
-    source_line: usize,
-    miss_policy: AccessMissPolicy,
-) -> Result<ValuePathSegmentResult<P, B>, ValueAccessError> {
-    let mut deferred = false;
-    let selected = payload.try_map(|value| {
-        match apply_value_path_segment(value.clone(), step, source_line, miss_policy).map_err(
-            |error| SecretSelectionError {
-                error,
-                deferred_miss: false,
-            },
-        )? {
-            ValuePathSegmentResult::Resolved(value) => Ok(value),
-            ValuePathSegmentResult::Deferred(value) => {
-                deferred = true;
-                Ok(value)
-            }
-            ValuePathSegmentResult::DeferredMiss(error) => Err(SecretSelectionError {
-                error,
-                deferred_miss: true,
-            }),
-        }
-    });
-    match selected {
-        Ok(payload) => {
-            let value = Value::Deferred(DeferredValue::Secret(payload));
-            Ok(if deferred {
-                ValuePathSegmentResult::Deferred(value)
-            } else {
-                ValuePathSegmentResult::Resolved(value)
-            })
-        }
-        Err(SecretSelectionError {
-            error,
-            deferred_miss: true,
-        }) => Ok(ValuePathSegmentResult::DeferredMiss(error)),
-        Err(SecretSelectionError {
-            error,
-            deferred_miss: false,
-        }) => Err(error),
-    }
-}
-
 /// The classified selector belongs to the internal knowledge consumers.
 ///
 /// ```compile_fail,E0603
@@ -2764,8 +2704,10 @@ fn select_classified_segment<P: PlaceholderKind, B: BindingAddress>(
     miss_policy: AccessMissPolicy,
 ) -> Result<ValuePathSegmentResult<P, B>, ValueAccessError> {
     use knowledge::ClassifiedRef;
-    if let Some(payload) = base.secret() {
-        return select_secret_segment(payload, step, source_line, miss_policy);
+    if base.secret().is_some() {
+        return Err(ValueAccessError::Classification {
+            error: Box::new(SecretInPublicPosition.into()),
+        });
     }
     match base {
         ClassifiedRef::Pending(_) => {
@@ -3217,7 +3159,7 @@ pub(crate) enum StructuralOperand<
     B: BindingAddress = AbsoluteBindingAddress,
 > {
     Value {
-        value: Value<P, B>,
+        value: PublicValue<P, B>,
         access_base: Option<Value<P, B>>,
     },
     Handle {
@@ -3252,13 +3194,13 @@ pub(crate) enum StructuralOperandRef<
 }
 
 impl<P: ValueKind, B: BindingAddress> StructuralOperand<P, B> {
-    pub(crate) fn from_value(value: Value<P, B>) -> Self {
-        if let Value::Deferred(DeferredValue::Placeholder(placeholder)) = &value
+    pub(crate) fn from_value(value: PublicValue<P, B>) -> Self {
+        if let Value::Deferred(DeferredValue::Placeholder(placeholder)) = value.as_value()
             && let Some(name) = placeholder.module_argument_name()
         {
             return Self::Parameter {
                 name: name.to_string(),
-                access_base: value,
+                access_base: value.into_value(),
             };
         }
         Self::Value {
@@ -3268,16 +3210,16 @@ impl<P: ValueKind, B: BindingAddress> StructuralOperand<P, B> {
     }
 
     pub(crate) fn from_value_with_access_base(
-        value: Value<P, B>,
+        value: PublicValue<P, B>,
         access_base: Option<Value<P, B>>,
     ) -> Self {
         if access_base.is_none()
-            && let Value::Deferred(DeferredValue::Placeholder(placeholder)) = &value
+            && let Value::Deferred(DeferredValue::Placeholder(placeholder)) = value.as_value()
             && let Some(name) = placeholder.module_argument_name()
         {
             return Self::Parameter {
                 name: name.to_string(),
-                access_base: value,
+                access_base: value.into_value(),
             };
         }
         Self::Value { value, access_base }
@@ -3345,13 +3287,6 @@ impl<P: ValueKind, B: BindingAddress> StructuralOperand<P, B> {
         }
     }
 
-    pub(crate) fn traversal_value_mut(&mut self) -> &mut Value<P, B> {
-        match self {
-            Self::Value { value, .. } => value,
-            Self::Handle { access_base, .. } | Self::Parameter { access_base, .. } => access_base,
-        }
-    }
-
     pub(crate) fn visit_values(&self, visitor: &mut impl FnMut(&Value<P, B>)) {
         match self {
             Self::Value { value, access_base } => {
@@ -3384,13 +3319,13 @@ impl<P: ValueKind, B: BindingAddress> StructuralOperand<P, B> {
         Ok(())
     }
 
-    pub(crate) fn try_map<E>(
+    pub(crate) fn try_map<E: From<SecretInPublicPosition>>(
         &self,
         mut map: impl FnMut(&Value<P, B>) -> Result<Value<P, B>, E>,
     ) -> Result<Self, E> {
         Ok(match self {
             Self::Value { value, access_base } => Self::Value {
-                value: map(value)?,
+                value: PublicValue::admit(map(value)?).map_err(E::from)?,
                 access_base: access_base.as_ref().map(map).transpose()?,
             },
             Self::Handle {
@@ -3407,13 +3342,13 @@ impl<P: ValueKind, B: BindingAddress> StructuralOperand<P, B> {
         })
     }
 
-    pub(crate) fn try_map_stage<Q: ValueKind, E>(
+    pub(crate) fn try_map_stage<Q: ValueKind, E: From<SecretInPublicPosition>>(
         self,
         map: &mut dyn FnMut(Value<P, B>) -> Result<Value<Q, B>, E>,
     ) -> Result<StructuralOperand<Q, B>, E> {
         Ok(match self {
             Self::Value { value, access_base } => StructuralOperand::Value {
-                value: map(value)?,
+                value: PublicValue::admit(map(value.into_value())?).map_err(E::from)?,
                 access_base: access_base.map(map).transpose()?,
             },
             Self::Handle {
@@ -3465,7 +3400,7 @@ pub struct FunctionArgument<
 }
 
 impl<P: ValueKind, B: BindingAddress> FunctionArgument<P, B> {
-    pub fn from_value(value: Value<P, B>) -> Self {
+    pub fn from_value(value: PublicValue<P, B>) -> Self {
         Self {
             operand: StructuralOperand::from_value(value),
         }
@@ -3473,13 +3408,6 @@ impl<P: ValueKind, B: BindingAddress> FunctionArgument<P, B> {
 
     pub fn value(&self) -> Option<&Value<P, B>> {
         self.operand.value()
-    }
-
-    pub(crate) fn into_value(self) -> Option<Value<P, B>> {
-        match self.operand {
-            StructuralOperand::Value { value, .. } => Some(value),
-            _ => None,
-        }
     }
 
     pub(crate) fn handle(&self) -> Option<&crate::eval_value::UnexpandedStructuralHandle<B>> {
@@ -3498,10 +3426,6 @@ impl<P: ValueKind, B: BindingAddress> FunctionArgument<P, B> {
         self.operand.traversal_value()
     }
 
-    pub(crate) fn walker_value_mut(&mut self) -> &mut Value<P, B> {
-        self.operand.traversal_value_mut()
-    }
-
     pub(crate) fn try_visit_values<E>(
         &self,
         visit: &mut impl FnMut(&Value<P, B>) -> Result<(), E>,
@@ -3509,7 +3433,7 @@ impl<P: ValueKind, B: BindingAddress> FunctionArgument<P, B> {
         self.operand.try_visit_values(visit)
     }
 
-    pub(crate) fn try_map_values<E>(
+    pub(crate) fn try_map_values<E: From<SecretInPublicPosition>>(
         self,
         mut map: impl FnMut(Value<P, B>) -> Result<Value<P, B>, E>,
     ) -> Result<Self, E> {
@@ -3518,12 +3442,26 @@ impl<P: ValueKind, B: BindingAddress> FunctionArgument<P, B> {
         })
     }
 
-    pub(crate) fn try_map_value<E>(
+    pub(crate) fn try_mutate_values<E: From<SecretInPublicPosition>>(
+        &mut self,
+        mut mutate: impl FnMut(&mut Value<P, B>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.operand = self.operand.try_map(|value| {
+            let mut value = value.clone();
+            mutate(&mut value)?;
+            Ok::<_, E>(value)
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn try_map_value<E: From<SecretInPublicPosition>>(
         &self,
         map: impl FnOnce(&Value<P, B>) -> Result<Value<P, B>, E>,
     ) -> Result<Self, E> {
         let operand = match &self.operand {
-            StructuralOperand::Value { value, .. } => StructuralOperand::from_value(map(value)?),
+            StructuralOperand::Value { value, .. } => {
+                StructuralOperand::from_value(PublicValue::admit(map(value)?).map_err(E::from)?)
+            }
             StructuralOperand::Handle {
                 handle,
                 access_base,
@@ -3555,21 +3493,20 @@ impl<B: BindingAddress> FunctionArgument<ParserPlaceholder, B> {
 
 impl<B: BindingAddress> FunctionArgument<NoPlaceholder, B> {
     pub(crate) fn into_placeholder_type<P: ValueKind>(self) -> FunctionArgument<P, B> {
-        let operand =
-            match self
-                .operand
-                .try_map_stage::<P, std::convert::Infallible>(&mut |value| {
-                    Ok(value.into_placeholder_type())
-                }) {
-                Ok(operand) => operand,
-                Err(never) => match never {},
-            };
+        let operand = match self
+            .operand
+            .try_map_stage::<P, SecretInPublicPosition>(&mut |value| {
+                Ok(value.into_placeholder_type())
+            }) {
+            Ok(operand) => operand,
+            Err(_) => unreachable!("placeholder stage mapping preserves public shape"),
+        };
         FunctionArgument { operand }
     }
 }
 
-impl<P: ValueKind, B: BindingAddress> From<Value<P, B>> for FunctionArgument<P, B> {
-    fn from(value: Value<P, B>) -> Self {
+impl<P: ValueKind, B: BindingAddress> From<PublicValue<P, B>> for FunctionArgument<P, B> {
+    fn from(value: PublicValue<P, B>) -> Self {
         Self::from_value(value)
     }
 }
@@ -3624,7 +3561,7 @@ where
     B: BindingAddress + Deserialize<'de>,
 {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Value::<P, B>::deserialize(deserializer).map(Self::from_value)
+        PublicValue::<P, B>::deserialize(deserializer).map(Self::from_value)
     }
 }
 
@@ -4299,41 +4236,10 @@ impl<P: ValueKind, B: BindingAddress> AccessExpr<P, B> {
     }
 }
 
-/// Compute through top-level secret arguments while owning both boundary directions.
-/// Nested element annotations retain their ordinary collection semantics.
-pub(crate) fn with_secret_values<P: ValueKind, B: BindingAddress, E: InsideSecret>(
-    values: impl IntoIterator<Item = Value<P, B>>,
-    compute: impl FnOnce(Vec<Value<P, B>>) -> Result<Value<P, B>, E>,
-) -> Result<Value<P, B>, E> {
-    let mut scope = DiagnosticScope::Public;
-    let values = values
-        .into_iter()
-        .map(|mut value| {
-            while let Value::Deferred(DeferredValue::Secret(payload)) = value {
-                scope = DiagnosticScope::Secret;
-                value = payload.expose_plaintext().clone();
-            }
-            value
-        })
-        .collect();
-    compute(values)
-        .map(|value| {
-            if scope.is_secret() {
-                value.into_secret()
-            } else {
-                value
-            }
-        })
-        .map_err(|error| scope.protect_error(error))
-}
-
 impl<P: ValueKind, B: BindingAddress> Value<P, B> {
-    /// Preserve sensitivity while normalizing an intrinsic or evaluated wrapper.
+    #[cfg(test)]
     pub(crate) fn into_secret(self) -> Self {
-        match self {
-            secret @ Self::Deferred(DeferredValue::Secret(_)) => secret,
-            value => Self::Deferred(DeferredValue::Secret(Box::new(value).into())),
-        }
+        Self::Deferred(DeferredValue::Secret(SecretPayload::from_observation(self)))
     }
 
     /// Describe the syntactic operands whose definitive misses may propagate through coalesce.
@@ -4627,7 +4533,7 @@ where
             DeserializableDeferredValue::Secret(inner) => {
                 let inner = Value::<P, B>::deserialize(inner)
                     .map_err(|_| serde::de::Error::custom(INSIDE_SECRET_MESSAGE))?;
-                Ok(Self::Secret(Box::new(inner).into()))
+                Ok(Self::Secret(SecretPayload::from_observation(inner)))
             }
             DeserializableDeferredValue::RedactedSecret { hash } => P::from_redacted_secret(hash)
                 .map(Self::Placeholder)
@@ -4762,7 +4668,9 @@ where
             DeserializableValue::Secret(value) => {
                 let inner = Value::<P, B>::deserialize(value)
                     .map_err(|_| serde::de::Error::custom(INSIDE_SECRET_MESSAGE))?;
-                Value::Deferred(DeferredValue::Secret(Box::new(inner).into()))
+                Value::Deferred(DeferredValue::Secret(
+                    crate::resource::SecretPayload::from_observation(inner),
+                ))
             }
             DeserializableValue::RedactedSecret { hash } => {
                 Value::Deferred(DeferredValue::Placeholder(
@@ -5587,10 +5495,14 @@ pub struct LeftoverPlaceholder {
     placeholder: SecretDiagnosticError<Box<ParserPlaceholder>>,
     location: Option<Box<crate::parser::DeclarationLocation>>,
     context: LeftoverPlaceholderContext,
+    public_error: Option<SecretInPublicPosition>,
 }
 
 impl fmt::Display for LeftoverPlaceholder {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(error) = self.public_error {
+            return error.fmt(formatter);
+        }
         write!(formatter, "{}{}", self.context, self.placeholder)
     }
 }
@@ -5773,6 +5685,7 @@ impl LeftoverPlaceholder {
             placeholder: SecretDiagnosticError::Public(Box::new(placeholder)),
             location,
             context,
+            public_error: None,
         }
     }
 
@@ -5926,6 +5839,16 @@ mod value_shape {
     pub trait ValueShape: Sealed + Clone + std::fmt::Debug {
         type ReferencePayload<B: super::BindingAddress>: Clone + std::fmt::Debug;
         type ConversionPayload<B: super::BindingAddress>: Clone + std::fmt::Debug;
+        fn admit_reference<B: super::BindingAddress>(
+            _: &Self::ReferencePayload<B>,
+        ) -> Result<(), super::SecretInPublicPosition> {
+            Err(super::SecretInPublicPosition)
+        }
+        fn admit_conversion<B: super::BindingAddress>(
+            _: &Self::ConversionPayload<B>,
+        ) -> Result<(), super::SecretInPublicPosition> {
+            Err(super::SecretInPublicPosition)
+        }
     }
     #[derive(Clone, Debug)]
     pub enum NoReferencePayload {}
@@ -6453,7 +6376,10 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
         }
     }
 
-    pub(crate) fn try_map_placeholder<Q: ValueKind, E: InsideSecret>(
+    pub(crate) fn try_map_placeholder<
+        Q: ValueKind,
+        E: InsideSecret + From<SecretInPublicPosition>,
+    >(
         self,
         map: &mut dyn FnMut(P) -> Result<Value<Q, B>, E>,
     ) -> Result<Value<Q, B>, E> {
@@ -6606,9 +6532,9 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
 
 impl<B: BindingAddress> Value<NoPlaceholder, B> {
     pub(crate) fn into_placeholder_type<P: ValueKind>(self) -> Value<P, B> {
-        match self.try_map_placeholder::<P, std::convert::Infallible>(&mut |never| match never {}) {
+        match self.try_map_placeholder::<P, SecretInPublicPosition>(&mut |never| match never {}) {
             Ok(value) => value,
-            Err(never) => match never {},
+            Err(_) => unreachable!("placeholder-free lift preserves public arguments"),
         }
     }
 }
@@ -7169,7 +7095,6 @@ fn canonicalize_interpolation<P: PlaceholderKind, B: BindingAddress>(
     parts: Vec<InterpolationPart<P, B>>,
 ) -> Value<P, B> {
     let mut merged: Vec<InterpolationPart<P, B>> = Vec::with_capacity(parts.len());
-    let mut contains_folded_secret = false;
     for part in parts {
         let next = match part {
             InterpolationPart::Literal(s) => InterpolationPart::Literal(s),
@@ -7183,10 +7108,7 @@ fn canonicalize_interpolation<P: PlaceholderKind, B: BindingAddress>(
                     .as_ref()
                     .and_then(value_into_literal);
                 match literal {
-                    Some((s, is_secret)) => {
-                        contains_folded_secret |= is_secret;
-                        InterpolationPart::Literal(s)
-                    }
+                    Some(s) => InterpolationPart::Literal(s),
                     None => InterpolationPart::Expr(v),
                 }
             }
@@ -7198,7 +7120,8 @@ fn canonicalize_interpolation<P: PlaceholderKind, B: BindingAddress>(
             (_, p) => merged.push(p),
         }
     }
-    let value = if merged.is_empty() {
+
+    if merged.is_empty() {
         Value::Concrete(ConcreteValue::String("".into()))
     } else if merged.len() == 1 {
         // Pop the sole element. If it is a Literal, we collapse to
@@ -7213,31 +7136,20 @@ fn canonicalize_interpolation<P: PlaceholderKind, B: BindingAddress>(
         }
     } else {
         Value::Deferred(DeferredValue::Interpolation(merged))
-    };
-    if contains_folded_secret {
-        Value::Deferred(DeferredValue::Secret(Box::new(value).into()))
-    } else {
-        value
     }
 }
 
-/// If `v` is a string-shaped scalar, return its string form (consuming
-/// `v`); otherwise return `v` unchanged so the caller can keep wrapping
-/// it as an `Expr`.
-///
-/// A scalar inside `Secret(_)` is folded through the same conversion and
-/// reports that provenance to the caller, which wraps the completed
-/// interpolation in `Secret` rather than dropping the sensitivity tag.
+/// Fold public scalar interpolation inputs. Protected subtrees remain opaque.
 fn value_into_literal<P: PlaceholderKind, B: BindingAddress>(
     v: &knowledge::KnownValue<'_, P, B>,
-) -> Option<(ValueString, bool)> {
+) -> Option<ValueString> {
     use knowledge::KnownView;
     v.visit(
         |v| match v {
-            KnownView::String(s) => Some((s.clone(), false)),
-            KnownView::Int(n) => Some((n.to_string().into(), false)),
-            KnownView::Float(n) => Some((n.to_string().into(), false)),
-            KnownView::Bool(n) => Some((n.to_string().into(), false)),
+            KnownView::String(s) => Some(s.clone()),
+            KnownView::Int(n) => Some(n.to_string().into()),
+            KnownView::Float(n) => Some(n.to_string().into()),
+            KnownView::Bool(n) => Some(n.to_string().into()),
             KnownView::EnumIdentifier(_)
             | KnownView::CanonicalEnum(_)
             | KnownView::Duration(_)
@@ -7245,7 +7157,7 @@ fn value_into_literal<P: PlaceholderKind, B: BindingAddress>(
             | KnownView::StringList(_)
             | KnownView::Map(_) => None,
         },
-        |secret| secret.interpolation_literal().map(|text| (text, true)),
+        |_| None,
     )
 }
 
@@ -7339,7 +7251,11 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
                 | DeferredValue::ResolvedFunctionCall { args, .. },
             ) => {
                 for arg in args {
-                    arg.walker_value_mut().canonicalize_in_place();
+                    arg.try_mutate_values(|value| {
+                        value.canonicalize_in_place();
+                        Ok::<_, SecretInPublicPosition>(())
+                    })
+                    .expect("canonicalization preserves public arguments");
                 }
             }
             Value::Deferred(DeferredValue::Access(access)) => {
@@ -8604,6 +8520,10 @@ impl ModuleInstanceScope {
             key,
             display: self.display.clone(),
         }
+    }
+
+    pub(crate) fn binding_identity(&self) -> AbsoluteBindingAddress {
+        AbsoluteBindingAddress::from_scope(self.key.clone().into())
     }
 
     pub(crate) fn key(&self) -> &str {
@@ -11456,7 +11376,9 @@ pub(crate) mod known_value_gate_tests {
     #[test]
     fn protected_gate_rejects_coalesce_with_known_collection_children() {
         for value in coalesces() {
-            let value: Value = Value::Deferred(DeferredValue::Secret(Box::new(value).into()));
+            let value: Value = Value::Deferred(DeferredValue::Secret(
+                crate::resource::SecretPayload::from_observation(value),
+            ));
             let proof = value
                 .knowledge(&knowledge::KnowledgeContext::validation())
                 .map(|proof| proof.into_classification())
@@ -11574,3 +11496,27 @@ impl<P: ValueKind, B: BindingAddress> PartialEq for InterpolationPart<P, B> {
 pub(crate) mod storage;
 #[cfg(feature = "test-utils")]
 pub(crate) use storage::{copy_storage, same_plain_representation};
+
+impl From<SecretInPublicPosition> for LeftoverPlaceholder {
+    fn from(error: SecretInPublicPosition) -> Self {
+        Self {
+            placeholder: SecretDiagnosticError::InsideSecret,
+            location: None,
+            context: LeftoverPlaceholderContext::Value,
+            public_error: Some(error),
+        }
+    }
+}
+
+impl<P: ValueShape, B: BindingAddress> AccessExpr<P, B> {
+    pub(crate) fn admission_base(&self) -> &Value<P, B> {
+        &self.base
+    }
+}
+
+impl<P: ValueKind, B: BindingAddress> TryFrom<Value<P, B>> for FunctionArgument<P, B> {
+    type Error = SecretInPublicPosition;
+    fn try_from(value: Value<P, B>) -> Result<Self, Self::Error> {
+        PublicValue::admit(value).map(Self::from_value)
+    }
+}

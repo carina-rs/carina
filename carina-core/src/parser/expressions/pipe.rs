@@ -233,7 +233,7 @@ pub(crate) fn combine_coalesce_operands(
                 .map_err(|error| ParseError::from_eval_value(error, line))?;
             Ok(EvalValue::from_value(Value::Deferred(
                 DeferredValue::Coalesce {
-                    value: Box::new(value),
+                    value: Box::new(value.into_value()),
                     default: Box::new(default),
                 },
             )))
@@ -242,13 +242,13 @@ pub(crate) fn combine_coalesce_operands(
             let default = default
                 .into_value()
                 .map_err(|error| ParseError::from_eval_value(error, line))?;
-            Ok(EvalValue::ComputedWithUnexpandedStructuralHandles {
-                value: Value::Deferred(DeferredValue::Coalesce {
-                    value: Box::new(value),
+            Ok(EvalValue::computed(
+                Value::Deferred(DeferredValue::Coalesce {
+                    value: Box::new(value.into_value()),
                     default: Box::new(default),
                 }),
-                metadata,
-            })
+                Some(metadata),
+            ))
         }
         other => {
             let value = other
@@ -344,6 +344,49 @@ fn combine_compose_operands_inner(
     Ok(EvalValue::closure("__compose__", functions, 1))
 }
 
+fn parse_pipe_call(
+    value: EvalValue,
+    call: pest::iterators::Pair<Rule>,
+    ctx: &ParseContext,
+) -> Result<EvalValue, ParseError> {
+    let location = ctx.declaration_location(&call);
+    let (line, column) = call.line_col();
+    let mut parts = call.into_inner();
+    let name = next_pair(&mut parts, "function name", "pipe function call")?
+        .as_str()
+        .to_string();
+    let args = parts
+        .map(|arg| parse_expression_eval(arg, ctx))
+        .collect::<Result<Vec<_>, _>>()?;
+    apply_pipe_step(value, name, args, ctx, line, column, location)
+}
+
+/// Lower only the public prefix. The attribute evaluator owns an authorized
+/// final intrinsic; this ordinary evaluator has no intrinsic execution arm.
+pub(super) fn parse_public_pipe_prefix<'i>(
+    pair: pest::iterators::Pair<'i, Rule>,
+    ctx: &ParseContext,
+) -> Result<(EvalValue, pest::iterators::Pair<'i, Rule>), ParseError> {
+    let evaluation = ctx.evaluation_site(&pair);
+    evaluation
+        .evaluate(|| {
+            let line = pair.line_col().0;
+            let mut inner = pair.into_inner();
+            let compose = next_pair(&mut inner, "compose expression", "pipe expression")?;
+            let mut calls = inner.collect::<Vec<_>>();
+            let last = calls.pop().ok_or_else(|| ParseError::InvalidExpression {
+                line,
+                message: "expected a final pipe call".into(),
+            })?;
+            let mut value = parse_compose_expr_with_mode(compose, ctx, &ExpressionMode::untyped())?;
+            for call in calls {
+                value = parse_pipe_call(value, call, ctx)?;
+            }
+            Ok((value, last))
+        })
+        .map_err(Into::into)
+}
+
 pub(crate) fn parse_pipe_expr_with_mode(
     pair: pest::iterators::Pair<Rule>,
     ctx: &ParseContext,
@@ -361,18 +404,7 @@ pub(crate) fn parse_pipe_expr_with_mode(
 
             // Desugar pipe: `x |> f(args)` becomes `f(x, args)`
             for func_call_pair in inner {
-                let location = ctx.declaration_location(&func_call_pair);
-                let (line, column) = func_call_pair.line_col();
-                let mut fc_inner = func_call_pair.into_inner();
-                let func_name = next_pair(&mut fc_inner, "function name", "pipe function call")?
-                    .as_str()
-                    .to_string();
-                let extra_args: Result<Vec<EvalValue>, ParseError> = fc_inner
-                    .map(|arg| parse_expression_eval(arg, ctx))
-                    .collect();
-                let extra_args = extra_args?;
-
-                value = apply_pipe_step(value, func_name, extra_args, ctx, line, column, location)?;
+                value = parse_pipe_call(value, func_call_pair, ctx)?;
             }
 
             Ok(value)

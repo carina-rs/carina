@@ -657,7 +657,9 @@ impl ParseError {
             ResolutionError::Message(message) => Self::InvalidExpression { line, message },
             ResolutionError::UnavailableSecret(error) => Self::UnavailableSecret(error),
             ResolutionError::InsideSecret {} => Self::InsideSecret { line },
-            error @ (ResolutionError::Knowledge(_)
+            error @ (ResolutionError::SecretInPublicPosition(_)
+            | ResolutionError::CollectionPayload(_)
+            | ResolutionError::Knowledge(_)
             | ResolutionError::AdmissionConstraints(_)
             | ResolutionError::Context { .. }) => Self::Evaluation {
                 line,
@@ -679,13 +681,15 @@ impl ParseError {
                 )))
             }
             Self::UnavailableSecret(error) => Self::UnavailableSecret(error.inside_secret()),
+            Self::Evaluation { line, error } => {
+                Self::from_resolution((*error).inside_secret(), line)
+            }
             Self::ValueWalk(error) => Self::ValueWalk(error),
             Self::InsideSecret { line } => Self::InsideSecret { line },
             error => {
                 let line = match error {
                     Self::InvalidExpression { line, .. }
                     | Self::InvalidAuthoredExpression { line, .. }
-                    | Self::Evaluation { line, .. }
                     | Self::IntegerArithmetic { line, .. }
                     | Self::SecretInConstraint { line }
                     | Self::UnknownFunction { line, .. }
@@ -784,6 +788,9 @@ impl ParseError {
     }
 
     pub(crate) fn from_eval_value(error: EvalValueError, line: usize) -> Self {
+        if let EvalValueError::Secret(error) = error {
+            return Self::from_resolution(error.into(), line);
+        }
         ParseError::InvalidExpression {
             line,
             message: error.to_string(),
@@ -878,5 +885,11 @@ pub(super) fn undefined_identifier_error(
 impl crate::resource::InsideSecret for ParseError {
     fn inside_secret(self) -> Self {
         self.inside_secret_at(0)
+    }
+}
+
+impl From<crate::resource::SecretInPublicPosition> for ParseError {
+    fn from(error: crate::resource::SecretInPublicPosition) -> Self {
+        Self::from_resolution(error.into(), 0)
     }
 }

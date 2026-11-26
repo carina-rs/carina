@@ -53,7 +53,15 @@ impl DefaultTagEvidence {
         config: &crate::parser::ProviderConfig<P, B>,
     ) -> Self {
         let (values, public) = match config.default_tags.public_value_map() {
-            Ok(values) => (project_attributes(&values), true),
+            Ok(values) => (
+                project_attributes(
+                    &values
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.as_value().clone()))
+                        .collect(),
+                ),
+                true,
+            ),
             Err(_) => (Default::default(), false),
         };
         Self {

@@ -155,12 +155,16 @@ fn every_edge_fixture() -> crate::resource::AuthoredValue {
         ])),
         Value::Deferred(DeferredValue::FunctionCall {
             name: BuiltinFunction::join,
-            args: vec![FunctionArgument::from_value(atom(9))],
+            args: vec![FunctionArgument::from_value(
+                crate::resource::PublicValue::admit(atom(9)).unwrap(),
+            )],
             source_line,
         }),
         Value::Deferred(DeferredValue::Unavailable {
             name: BuiltinFunction::env,
-            args: vec![FunctionArgument::from_value(atom(10))],
+            args: vec![FunctionArgument::from_value(
+                crate::resource::PublicValue::admit(atom(10)).unwrap(),
+            )],
             reason: UnavailableReason::from_builtin_error("unavailable".into()),
             source_line,
         }),
@@ -170,11 +174,15 @@ fn every_edge_fixture() -> crate::resource::AuthoredValue {
                 "captured".into(),
                 (*function).clone(),
             )])),
-            args: vec![FunctionArgument::from_value(atom(11))],
+            args: vec![FunctionArgument::from_value(
+                crate::resource::PublicValue::admit(atom(11)).unwrap(),
+            )],
             source_line,
         }),
         access,
-        Value::Deferred(DeferredValue::Secret(Box::new(atom(12)).into())),
+        Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(atom(12)),
+        )),
         reference(),
         Value::Deferred(DeferredValue::BindingRef {
             binding: RelativeBindingName::new("producer"),
@@ -392,7 +400,9 @@ fn int(value: i64) -> Value {
     Value::Concrete(ConcreteValue::Int(value))
 }
 fn secret(value: Value) -> Value {
-    Value::Deferred(DeferredValue::Secret(Box::new(value).into()))
+    Value::Deferred(DeferredValue::Secret(
+        crate::resource::SecretPayload::from_observation(value),
+    ))
 }
 
 #[test]
@@ -728,7 +738,7 @@ fn authored_evidence_visits_unselected_branches_and_fallback_without_evaluation(
             value: Box::new(int(10)),
             default: Box::new(Value::Deferred(DeferredValue::Unavailable {
                 name: BuiltinFunction::env,
-                args: vec![int(11).into()],
+                args: vec![int(11).try_into().unwrap()],
                 reason: crate::resource::UnavailableReason::from_builtin_error(
                     "must not be evaluated".into(),
                 ),
@@ -1088,23 +1098,23 @@ impl<P: ValueKind, B: BindingAddress> BoundTransform<P, B> for LookupReceipts {
 
 #[test]
 fn lookup_reroots_only_selected_receipts_and_never_removes_secret_provenance() {
-    let value: Value = Value::Concrete(ConcreteValue::List(vec![Value::Deferred(
+    let value: Value = Value::Concrete(ConcreteValue::List(vec![secret(Value::Deferred(
         DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::lookup,
             args: vec![
                 Value::Concrete(ConcreteValue::Map(indexmap::indexmap! {
-                    "v".into() => secret(Value::Deferred(DeferredValue::FunctionCall {
-                        name: crate::builtins::BuiltinFunction::join, args: vec![int(7).into()],
+                    "v".into() => Value::Deferred(DeferredValue::FunctionCall {
+                        name: crate::builtins::BuiltinFunction::join, args: vec![int(7).try_into().unwrap()],
                         source_line: crate::resource::DiagnosticSourceLine::synthetic(),
-                    })),
+                    }),
                 }))
-                .into(),
-                Value::Concrete(ConcreteValue::String("v".into())).into(),
-                Value::Concrete(ConcreteValue::String("".into())).into(),
+                .try_into().unwrap(),
+                Value::Concrete(ConcreteValue::String("v".into())).try_into().unwrap(),
+                Value::Concrete(ConcreteValue::String("".into())).try_into().unwrap(),
             ],
             source_line: crate::resource::DiagnosticSourceLine::synthetic(),
         },
-    )]));
+    ))]));
     let output = inspect(
         WalkRoot::syntactic(),
         &value,
@@ -1532,7 +1542,7 @@ fn r4_resolved_fixture() -> crate::resource::AuthoredValue {
         function: Arc::new(parsed.user_functions["called"].clone()),
         functions: Arc::new(parsed.user_functions),
         args: vec![crate::resource::FunctionArgument::from_value(
-            Value::Concrete(ConcreteValue::Int(1)),
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::Int(1))).unwrap(),
         )],
         source_line: crate::resource::DiagnosticSourceLine::authored(9),
     })
@@ -1583,7 +1593,10 @@ fn inspect_call_projection_keeps_empty_lengths_and_auxiliary_ordinals() {
         if let Value::Deferred(DeferredValue::ResolvedFunctionCall { args, .. }) = &mut value {
             *args = if auxiliary {
                 vec![FunctionArgument::with_auxiliary_for_inspect_test(
-                    AuthoredValue::Concrete(ConcreteValue::Int(11)),
+                    crate::resource::PublicValue::admit(AuthoredValue::Concrete(
+                        ConcreteValue::Int(11),
+                    ))
+                    .unwrap(),
                     AuthoredValue::Concrete(ConcreteValue::Int(12)).into_secret(),
                 )]
             } else {
@@ -1718,8 +1731,11 @@ fn r4_distinct_captured_definition_occurrences_are_rewritten_once_each() {
     }) = rewritten
     {
         assert_eq!(
-            function.params[0].default,
-            Some(Value::Concrete(ConcreteValue::Int(1)))
+            function.params[0]
+                .default
+                .as_ref()
+                .map(crate::resource::PublicValue::as_value),
+            Some(&Value::Concrete(ConcreteValue::Int(1)))
         );
         assert_eq!(
             function.local_lets[0].1,
@@ -1950,7 +1966,11 @@ fn r4_owned_argument_arithmetic_and_access_operands_move_without_copying() {
     let values: Value = Value::Concrete(ConcreteValue::List(vec![
         Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::env,
-            args: vec![Value::Concrete(ConcreteValue::String(argument)).into()],
+            args: vec![
+                Value::Concrete(ConcreteValue::String(argument))
+                    .try_into()
+                    .unwrap(),
+            ],
             source_line: DiagnosticSourceLine::synthetic(),
         }),
         Value::Deferred(DeferredValue::IntegerArithmetic(
@@ -1997,7 +2017,8 @@ fn r4_equal_named_callee_and_scope_entries_are_distinct_stored_definitions() {
             .get_mut("called")
             .unwrap()
             .body
-            .value = Value::Concrete(ConcreteValue::Int(999));
+            .value =
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::Int(999))).unwrap();
     }
     let rewritten = rewrite_owned(WalkRoot::syntactic(), value, &mut R4Rewrite::default())
         .unwrap()
@@ -2091,11 +2112,15 @@ fn r4_argument_only_rewrite_preserves_unchanged_function_and_scope_arcs() {
         let callee = Arc::make_mut(function);
         callee.params.clear();
         callee.local_lets.clear();
-        callee.body.value = Value::Concrete(ConcreteValue::Bool(false));
+        callee.body.value =
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::Bool(false)))
+                .unwrap();
         for definition in Arc::make_mut(functions).values_mut() {
             definition.params.clear();
             definition.local_lets.clear();
-            definition.body.value = Value::Concrete(ConcreteValue::Bool(false));
+            definition.body.value =
+                crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::Bool(false)))
+                    .unwrap();
         }
     }
     assert!(matches!(
@@ -2139,8 +2164,8 @@ fn r4_argument_only_rewrite_preserves_unchanged_function_and_scope_arcs() {
 fn r4_call_and_unavailable_lengths_use_the_same_argument_value_visitor_as_the_fold() {
     use crate::resource::{DiagnosticSourceLine, FunctionArgument, UnavailableReason};
     let args = vec![
-        FunctionArgument::from_value(int(1)),
-        FunctionArgument::from_value(int(2)),
+        FunctionArgument::from_value(crate::resource::PublicValue::admit(int(1)).unwrap()),
+        FunctionArgument::from_value(crate::resource::PublicValue::admit(int(2)).unwrap()),
     ];
     let name = crate::builtins::BuiltinFunction::join;
     let source_line = DiagnosticSourceLine::synthetic();
@@ -2307,16 +2332,16 @@ fn unavailable_search_preserves_saved_scope_and_coalesce_policies() {
         .unwrap()
         .is_none()
     );
-    // OnlyInside ignored an outer public failure but still searched its args.
+    // Public argument boundaries cannot contain protected failures.
     let outer = Value::Deferred(DeferredValue::Unavailable {
         name: crate::builtins::BuiltinFunction::upper,
         args: vec![crate::resource::FunctionArgument::from_value(
-            unavailable_candidate().into_secret(),
+            crate::resource::PublicValue::admit(unavailable_candidate()).unwrap(),
         )],
         reason: crate::resource::UnavailableReason::from_builtin_error("outer".into()),
         source_line: 1.into(),
     });
-    assert!(contains_unavailable(&outer, UnavailableSearchPolicy::SavedSecret).unwrap());
+    assert!(!contains_unavailable(&outer, UnavailableSearchPolicy::SavedSecret).unwrap());
 }
 
 #[test]
@@ -2358,7 +2383,7 @@ fn unavailable_search_ignores_captured_code_and_checks_call_arguments() {
     )
     .unwrap();
     let mut function = file.user_functions["captured"].clone();
-    function.body.value = unavailable_candidate().into_secret();
+    function.body.value = crate::resource::PublicValue::admit(unavailable_candidate()).unwrap();
     let mut scope_function = function.clone();
     scope_function.name = "unused".into();
     let functions = Arc::new(indexmap::IndexMap::from([(
@@ -2380,7 +2405,7 @@ fn unavailable_search_ignores_captured_code_and_checks_call_arguments() {
     );
     if let Value::Deferred(DeferredValue::ResolvedFunctionCall { args, .. }) = &mut value {
         args.push(crate::resource::FunctionArgument::from_value(
-            unavailable_candidate().into_secret(),
+            crate::resource::PublicValue::admit(unavailable_candidate()).unwrap(),
         ));
     }
     assert!(matches!(
@@ -2388,7 +2413,7 @@ fn unavailable_search_ignores_captured_code_and_checks_call_arguments() {
         Value::Deferred(DeferredValue::ResolvedFunctionCall { .. })
     ));
     assert!(contains_unavailable(&value, UnavailableSearchPolicy::SavedCandidate).unwrap());
-    assert!(contains_unavailable(&value, UnavailableSearchPolicy::SavedSecret).unwrap());
+    assert!(!contains_unavailable(&value, UnavailableSearchPolicy::SavedSecret).unwrap());
     assert!(
         find_required_unavailable(&value, crate::config_loader::strict_resolution_context())
             .unwrap()
@@ -2431,9 +2456,12 @@ fn parser_substitution_keeps_nested_call_error_location_and_protection() {
         }));
     let value = AuthoredValue::Deferred(DeferredValue::FunctionCall {
         name: crate::builtins::BuiltinFunction::upper,
-        args: vec![FunctionArgument::from_value(Value::Concrete(
-            ConcreteValue::List(vec![parameter]),
-        ))],
+        args: vec![FunctionArgument::from_value(
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::List(vec![
+                parameter,
+            ])))
+            .unwrap(),
+        )],
         source_line: 29.into(),
     });
     let substitutions = HashMap::from([(
@@ -2477,7 +2505,7 @@ fn parser_substitution_preserves_captured_lexical_scopes_and_arc_identity() {
 
     let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
     let file = crate::parser::parse(
-        "fn nested(input: String): String { let local = input secret(local) }",
+        "fn nested(input: String): String { let local = input local }",
         &context,
     )
     .unwrap();
@@ -2490,7 +2518,9 @@ fn parser_substitution_preserves_captured_lexical_scopes_and_arc_identity() {
     let call = AuthoredValue::Deferred(DeferredValue::ResolvedFunctionCall {
         function: function.clone(),
         functions: functions.clone(),
-        args: vec![FunctionArgument::from_value(parameter)],
+        args: vec![FunctionArgument::from_value(
+            crate::resource::PublicValue::admit(parameter).unwrap(),
+        )],
         source_line: 17.into(),
     })
     .into_secret();
@@ -2498,7 +2528,9 @@ fn parser_substitution_preserves_captured_lexical_scopes_and_arc_identity() {
         AuthoredValue::Concrete(ConcreteValue::String("private-lexical-input".into()));
     let substitutions = HashMap::from([(
         "input".into(),
-        FunctionArgument::from_value(replacement.clone()),
+        FunctionArgument::from_value(
+            crate::resource::PublicValue::admit(replacement.clone()).unwrap(),
+        ),
     )]);
     let rewritten = crate::value_walk::substitute_function_parameters(
         &call,
@@ -2646,7 +2678,7 @@ fn substitution_if_branches_inside_access_bases_remain_value_positions() {
     let substitutions = HashMap::from([
         (
             "c".into(),
-            FunctionArgument::from_value(AuthoredValue::Concrete(ConcreteValue::Bool(true))),
+            FunctionArgument::from_value(crate::resource::PublicValue::admit(AuthoredValue::Concrete(ConcreteValue::Bool(true))).unwrap()),
         ),
         (
             "p".into(),
@@ -2657,11 +2689,11 @@ fn substitution_if_branches_inside_access_bases_remain_value_positions() {
         ),
         (
             "q".into(),
-            FunctionArgument::from_value(AuthoredValue::Concrete(ConcreteValue::Map(
+            FunctionArgument::from_value(crate::resource::PublicValue::admit(AuthoredValue::Concrete(ConcreteValue::Map(
                 indexmap::indexmap! {
                     "field".into() => AuthoredValue::Concrete(ConcreteValue::String("value".into())),
                 },
-            ))),
+            ))).unwrap()),
         ),
     ]);
     let error = crate::value_walk::substitute_function_parameters(
@@ -2688,7 +2720,7 @@ fn r5_function_path_substitution_preserves_authored_reference_locations() {
         &context,
     )
     .unwrap();
-    let input = &parsed.variables["input"];
+    let input = &parsed.variables["input"].as_value();
     assert!(
         matches!(
             input,
@@ -2701,9 +2733,12 @@ fn r5_function_path_substitution_preserves_authored_reference_locations() {
         let replacement = AuthoredValue::resource_ref("target", "name", vec![]);
         let substitutions = HashMap::from([(
             "source".into(),
-            FunctionArgument::from_value(AuthoredValue::Concrete(ConcreteValue::Map(
-                indexmap::IndexMap::from([("field".into(), replacement)]),
-            ))),
+            FunctionArgument::from_value(
+                crate::resource::PublicValue::admit(AuthoredValue::Concrete(ConcreteValue::Map(
+                    indexmap::IndexMap::from([("field".into(), replacement)]),
+                )))
+                .unwrap(),
+            ),
         )]);
         let rewritten = crate::value_walk::substitute_function_parameters(
             input,

@@ -873,8 +873,10 @@ mod tests {
             LoopValue::Deferred(LoopDeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::split,
                 args: vec![
-                    LoopValue::Concrete(LoopConcreteValue::String("/".into())).into(),
-                    placeholder.into(),
+                    LoopValue::Concrete(LoopConcreteValue::String("/".into()))
+                        .try_into()
+                        .unwrap(),
+                    placeholder.try_into().unwrap(),
                 ],
                 source_line: (0).into(),
             }),

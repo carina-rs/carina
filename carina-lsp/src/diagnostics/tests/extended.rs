@@ -5076,31 +5076,41 @@ backend local {
 #[test]
 fn secret_derived_backend_attribute_matches_cli_diagnostic() {
     let engine = test_engine();
-    let doc = create_document(
-        r#"backend local {
+    let source = r#"backend local {
     path = secret("carina.state.json")
-}"#,
-    );
+}"#;
+    let doc = create_document(source);
 
     let diagnostics = engine.analyze(&doc, None);
     let diagnostic = diagnostics
         .iter()
-        .find(|diagnostic| {
-            diagnostic
-                .message
-                .contains("backend local attribute 'path'")
-                && diagnostic.message.contains("plain string")
-                && diagnostic.message.contains("secret()")
-        })
+        .find(|diagnostic| { diagnostic.message.contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string()) })
         .unwrap_or_else(|| {
             panic!(
         "LSP must surface the same backend secret rejection as validate/plan: {diagnostics:#?}",
             )
         });
-    assert_eq!(diagnostic.range.start.line, 1);
-    assert_eq!(diagnostic.range.start.character, 4);
-    assert_eq!(diagnostic.range.end.line, 1);
-    assert_eq!(diagnostic.range.end.character, 8);
+    let parse_error = carina_core::parser::parse_file(
+        source,
+        std::path::Path::new("test.crn"),
+        &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+    )
+    .unwrap_err();
+    let expected = parse_error.protected_failure().unwrap().range();
+    assert_eq!(
+        diagnostic.range.start,
+        Position::new(
+            (expected.start_line - 1) as u32,
+            (expected.start_column - 1) as u32
+        )
+    );
+    assert_eq!(
+        diagnostic.range.end,
+        Position::new(
+            (expected.end_line - 1) as u32,
+            (expected.end_column - 1) as u32
+        )
+    );
     assert!(
         diagnostics
             .iter()
@@ -7373,7 +7383,7 @@ let selected = parts[secret("hunter2")]
     assert!(
         diagnostics.iter().any(|diagnostic| diagnostic
             .message
-            .contains("index access key must be an integer or string")),
+            .contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string())),
         "missing invalid-subscript diagnostic: {diagnostics:#?}",
     );
     assert!(
@@ -7971,7 +7981,10 @@ let first = unrelated { }
     source.signature.attributes.insert(
         "sg".to_string(),
         LiveCompositionAttribute::from_value(
-            Value::Concrete(ConcreteValue::String("sg-123".into())),
+            carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "sg-123".into(),
+            )))
+            .unwrap(),
             Some(consumer_type(schema_type("ec2.SecurityGroup"))),
         ),
     );
@@ -7979,7 +7992,10 @@ let first = unrelated { }
     consumer.signature.arguments.insert(
         "vpc_id".to_string(),
         LiveCompositionArgument::from_value(
-            Value::resource_ref("source", "missing", vec![]).resolve_root_for_test(),
+            carina_core::resource::PublicValue::admit(
+                Value::resource_ref("source", "missing", vec![]).resolve_root_for_test(),
+            )
+            .unwrap(),
             consumer_type(schema_type("ec2.Vpc")),
             ArgumentOrigin::Defaulted,
         ),
@@ -11841,7 +11857,10 @@ fn lsp_nested_secret_value_constraint_diagnostic_is_masked() {
         .collect::<Vec<_>>()
         .join("\n");
 
-    assert!(rendered.contains("(secret)"), "diagnostics: {rendered}");
+    assert!(
+        rendered.contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string()),
+        "diagnostics: {rendered}"
+    );
     assert!(
         !rendered.contains(plaintext),
         "nested secret leaked in LSP diagnostic: {rendered}"

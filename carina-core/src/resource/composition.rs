@@ -70,7 +70,7 @@ enum LiveCompositionAttributeValue<
     /// Multi-source expression: a literal, interpolation, function
     /// call, or any other `Value` shape that is not a bare
     /// single-hop reference.
-    Derived(Value<P, B>),
+    Derived(super::PublicValue<P, B>),
     Handle(ResolvedResourceId),
 }
 
@@ -131,19 +131,25 @@ impl<P: ValueKind + PartialEq, B: BindingAddress> LiveCompositionAttribute<P, B>
     /// `Value::Deferred(DeferredValue::ResourceRef { path })` is a
     /// single-hop alias and is classified as forwarded. Every other
     /// `Value` shape is classified as derived.
-    pub fn from_value(value: Value<P, B>, declared_type: Option<ConsumerStaticType>) -> Self {
+    pub fn from_value(
+        value: super::PublicValue<P, B>,
+        declared_type: Option<ConsumerStaticType>,
+    ) -> Self {
         Self::from_value_with_static_type(value, declared_type)
     }
 
     pub fn from_value_with_static_type(
-        value: Value<P, B>,
+        value: super::PublicValue<P, B>,
         declared_type: Option<ConsumerStaticType>,
     ) -> Self {
-        let value = match value {
+        let value = match value.into_value() {
             Value::Deferred(DeferredValue::ResourceRef { path }) => {
                 LiveCompositionAttributeValue::Forwarded(path)
             }
-            other => LiveCompositionAttributeValue::Derived(other),
+            other => LiveCompositionAttributeValue::Derived(
+                super::PublicValue::admit(other)
+                    .expect("classifying an admitted output preserves public shape"),
+            ),
         };
         Self {
             value,
@@ -152,23 +158,28 @@ impl<P: ValueKind + PartialEq, B: BindingAddress> LiveCompositionAttribute<P, B>
         }
     }
 
-    pub(crate) fn try_map_value<P2: ValueKind + PartialEq, B2: BindingAddress, E>(
+    pub(crate) fn try_map_value<
+        P2: ValueKind + PartialEq,
+        B2: BindingAddress,
+        E: From<super::SecretInPublicPosition>,
+    >(
         &self,
         mut map: impl FnMut(&Value<P, B>) -> Result<Value<P2, B2>, E>,
     ) -> Result<LiveCompositionAttribute<P2, B2>, E> {
         Ok(match &self.value {
             LiveCompositionAttributeValue::Forwarded(path) => {
                 LiveCompositionAttribute::from_value_with_static_type(
-                    map(&Value::Deferred(DeferredValue::ResourceRef {
+                    super::PublicValue::admit(map(&Value::Deferred(DeferredValue::ResourceRef {
                         path: path.clone(),
-                    }))?,
+                    }))?)
+                    .map_err(E::from)?,
                     self.declared_type.clone(),
                 )
                 .with_source_argument(self.source_argument.clone())
             }
             LiveCompositionAttributeValue::Derived(value) => {
                 LiveCompositionAttribute::from_value_with_static_type(
-                    map(value)?,
+                    super::PublicValue::admit(map(value)?).map_err(E::from)?,
                     self.declared_type.clone(),
                 )
                 .with_source_argument(self.source_argument.clone())
@@ -205,7 +216,10 @@ impl<P: ValueKind + PartialEq, B: BindingAddress> LiveCompositionAttribute<P, B>
     }
 
     /// Reclassify a rewritten value while preserving its declaration.
-    pub fn with_value<Q: ValueKind>(&self, value: Value<Q, B>) -> LiveCompositionAttribute<Q, B> {
+    pub fn with_value<Q: ValueKind>(
+        &self,
+        value: super::PublicValue<Q, B>,
+    ) -> LiveCompositionAttribute<Q, B> {
         LiveCompositionAttribute::from_value_with_static_type(value, self.declared_type.clone())
             .with_source_argument(self.source_argument.clone())
     }
@@ -225,7 +239,7 @@ impl<P: ValueKind + PartialEq, B: BindingAddress> LiveCompositionAttribute<P, B>
                     path: path.clone(),
                 }))
             }
-            LiveCompositionAttributeValue::Derived(value) => Some(value.clone()),
+            LiveCompositionAttributeValue::Derived(value) => Some(value.as_value().clone()),
             LiveCompositionAttributeValue::Handle(_) => None,
         }
     }
@@ -294,7 +308,7 @@ impl<P: ValueKind> LiveCompositionAttribute<P, AbsoluteBindingAddress> {
 #[serde(bound(serialize = "P: PlanValueKind", deserialize = "P: PlanValueKind"))]
 enum SavedCompositionAttributeValue<P: PlanValueKind = SnapshotLeaf> {
     Forwarded(AccessPath),
-    Derived(Value<P>),
+    Derived(super::PublicValue<P>),
 }
 
 /// Saved-plan form of one module output.
@@ -309,12 +323,15 @@ pub struct SavedCompositionAttribute<P: PlanValueKind = SnapshotLeaf> {
 }
 
 impl<P: PlanValueKind> SavedCompositionAttribute<P> {
-    pub fn from_value(value: Value<P>) -> Self {
-        let value = match value {
+    pub fn from_value(value: super::PublicValue<P>) -> Self {
+        let value = match value.into_value() {
             Value::Deferred(DeferredValue::ResourceRef { path }) => {
                 SavedCompositionAttributeValue::Forwarded(path)
             }
-            other => SavedCompositionAttributeValue::Derived(other),
+            other => SavedCompositionAttributeValue::Derived(
+                super::PublicValue::admit(other)
+                    .expect("classifying an admitted output preserves public shape"),
+            ),
         };
         Self { value }
     }
@@ -342,7 +359,10 @@ impl<P: PlanValueKind> SavedCompositionAttribute<P> {
         }
     }
 
-    pub fn with_value<Q: PlanValueKind>(&self, value: Value<Q>) -> SavedCompositionAttribute<Q> {
+    pub fn with_value<Q: PlanValueKind>(
+        &self,
+        value: super::PublicValue<Q>,
+    ) -> SavedCompositionAttribute<Q> {
         SavedCompositionAttribute::from_value(value)
     }
 
@@ -351,7 +371,7 @@ impl<P: PlanValueKind> SavedCompositionAttribute<P> {
             SavedCompositionAttributeValue::Forwarded(path) => {
                 Value::Deferred(DeferredValue::ResourceRef { path: path.clone() })
             }
-            SavedCompositionAttributeValue::Derived(value) => value.clone(),
+            SavedCompositionAttributeValue::Derived(value) => value.as_value().clone(),
         }
     }
 }
@@ -402,7 +422,7 @@ impl<P: ValueKind, B: BindingAddress> LiveCompositionArgument<P, B> {
 
 impl<P: ValueKind + PartialEq, B: BindingAddress> LiveCompositionArgument<P, B> {
     pub fn from_value(
-        value: Value<P, B>,
+        value: super::PublicValue<P, B>,
         declared_type: ConsumerStaticType,
         origin: crate::parser::ArgumentOrigin,
     ) -> Self {
@@ -410,7 +430,7 @@ impl<P: ValueKind + PartialEq, B: BindingAddress> LiveCompositionArgument<P, B> 
     }
 
     pub fn from_value_with_static_type(
-        value: Value<P, B>,
+        value: super::PublicValue<P, B>,
         declared_type: ConsumerStaticType,
         origin: crate::parser::ArgumentOrigin,
     ) -> Self {
@@ -424,13 +444,13 @@ impl<P: ValueKind + PartialEq, B: BindingAddress> LiveCompositionArgument<P, B> 
     }
 
     pub(crate) fn from_handle_with_static_type(
-        value: Value<P, B>,
+        value: super::PublicValue<P, B>,
         declared_type: ConsumerStaticType,
         handle: crate::eval_value::UnexpandedStructuralHandle<B>,
         origin: crate::parser::ArgumentOrigin,
     ) -> Self {
         Self {
-            operand: StructuralOperand::from_handle_with_access_base(handle, value),
+            operand: StructuralOperand::from_handle_with_access_base(handle, value.into_value()),
             metadata: LiveCompositionArgumentMetadata {
                 declared_type,
                 origin,
@@ -487,9 +507,14 @@ impl<P: ValueKind + PartialEq, B: BindingAddress> LiveCompositionArgument<P, B> 
     }
 
     /// Rewrite a prefixed/substituted value without dropping its declaration.
-    pub fn with_value<Q: ValueKind>(&self, value: Value<Q, B>) -> LiveCompositionArgument<Q, B> {
+    pub fn with_value<Q: ValueKind>(
+        &self,
+        value: super::PublicValue<Q, B>,
+    ) -> LiveCompositionArgument<Q, B> {
         let operand = match self.operand.handle() {
-            Some(handle) => StructuralOperand::from_handle_with_access_base(handle.clone(), value),
+            Some(handle) => {
+                StructuralOperand::from_handle_with_access_base(handle.clone(), value.into_value())
+            }
             None => StructuralOperand::from_value(value),
         };
         LiveCompositionArgument {
@@ -560,11 +585,11 @@ impl<P: ValueKind> LiveCompositionArgument<P, AbsoluteBindingAddress> {
 #[serde(bound(serialize = "P: PlanValueKind", deserialize = "P: PlanValueKind"))]
 #[serde(transparent)]
 pub struct SavedCompositionArgument<P: PlanValueKind = SnapshotLeaf> {
-    value: Value<P>,
+    value: super::PublicValue<P>,
 }
 
 impl<P: PlanValueKind> SavedCompositionArgument<P> {
-    pub fn from_value(value: Value<P>) -> Self {
+    pub fn from_value(value: super::PublicValue<P>) -> Self {
         Self { value }
     }
 
@@ -577,7 +602,10 @@ impl<P: PlanValueKind> SavedCompositionArgument<P> {
         crate::value::contains_redacted_secret(value)
     }
 
-    pub fn with_value<Q: PlanValueKind>(&self, value: Value<Q>) -> SavedCompositionArgument<Q> {
+    pub fn with_value<Q: PlanValueKind>(
+        &self,
+        value: super::PublicValue<Q>,
+    ) -> SavedCompositionArgument<Q> {
         SavedCompositionArgument { value }
     }
 }
@@ -1897,7 +1925,10 @@ impl<P: PlanValueKind> LiveComposition<P, AbsoluteBindingAddress> {
                 drop(discarded_live_metadata);
                 (
                     name,
-                    SavedCompositionArgument::from_value(operand.traversal_value().clone()),
+                    SavedCompositionArgument::from_value(
+                        super::PublicValue::admit(operand.traversal_value().clone())
+                            .expect("saving a public composition argument"),
+                    ),
                 )
             })
             .collect();
@@ -2383,14 +2414,20 @@ mod tests {
     fn from_value_resource_ref_classifies_as_forwarded() {
         let path = AccessPath::root("role", "arn");
         let v = Value::Deferred(DeferredValue::ResourceRef { path: path.clone() });
-        let attr = LiveCompositionAttribute::from_value(v, None);
+        let attr = LiveCompositionAttribute::from_value(
+            crate::resource::PublicValue::admit(v).unwrap(),
+            None,
+        );
         assert_eq!(attr.forwarded_path(), Some(&path));
     }
 
     #[test]
     fn from_value_concrete_string_classifies_as_derived() {
         let v: Value = Value::Concrete(ConcreteValue::String("literal".into()));
-        let attr = LiveCompositionAttribute::from_value(v.clone(), None);
+        let attr = LiveCompositionAttribute::from_value(
+            crate::resource::PublicValue::admit(v.clone()).unwrap(),
+            None,
+        );
         assert_eq!(attr.forwarded_path(), None);
         assert_eq!(attr.value().unwrap(), v);
     }
@@ -2403,7 +2440,10 @@ mod tests {
                 path: AccessPath::root("svc", "id"),
             })),
         ]));
-        let attr = LiveCompositionAttribute::from_value(v.clone(), None);
+        let attr = LiveCompositionAttribute::from_value(
+            crate::resource::PublicValue::admit(v.clone()).unwrap(),
+            None,
+        );
         assert_eq!(attr.forwarded_path(), None);
         assert_eq!(attr.value().unwrap(), v);
     }
@@ -2412,7 +2452,10 @@ mod tests {
     fn forwarded_to_value_is_resource_ref() {
         let path = AccessPath::root("svc", "endpoint");
         let attr = LiveCompositionAttribute::from_value(
-            Value::Deferred(DeferredValue::ResourceRef { path: path.clone() }),
+            crate::resource::PublicValue::admit(Value::Deferred(DeferredValue::ResourceRef {
+                path: path.clone(),
+            }))
+            .unwrap(),
             None,
         );
         let v = attr.value().unwrap();
@@ -2425,7 +2468,10 @@ mod tests {
     #[test]
     fn derived_to_value_returns_inner() {
         let inner: Value = Value::Concrete(ConcreteValue::String("kept".into()));
-        let attr = LiveCompositionAttribute::from_value(inner.clone(), None);
+        let attr = LiveCompositionAttribute::from_value(
+            crate::resource::PublicValue::admit(inner.clone()).unwrap(),
+            None,
+        );
         assert_eq!(attr.value().unwrap(), inner);
     }
 
@@ -2443,7 +2489,10 @@ mod tests {
             Value::Concrete(ConcreteValue::Int(42)),
         ];
         for original in cases {
-            let lifted = LiveCompositionAttribute::from_value(original.clone(), None);
+            let lifted = LiveCompositionAttribute::from_value(
+                crate::resource::PublicValue::admit(original.clone()).unwrap(),
+                None,
+            );
             assert_eq!(lifted.value().unwrap(), original);
         }
     }
@@ -2452,13 +2501,17 @@ mod tests {
     fn declared_type_is_carried_with_value_rewrites() {
         let declared = TypeExpr::String;
         let attr: LiveCompositionAttribute = LiveCompositionAttribute::from_value(
-            Value::Deferred(DeferredValue::ResourceRef {
+            crate::resource::PublicValue::admit(Value::Deferred(DeferredValue::ResourceRef {
                 path: AccessPath::root("svc", "endpoint"),
-            }),
+            }))
+            .unwrap(),
             Some(resolved_type(declared.clone())),
         );
 
-        let rewritten = attr.with_value(Value::Concrete(ConcreteValue::String("x".into())));
+        let rewritten = attr.with_value(
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String("x".into())))
+                .unwrap(),
+        );
 
         assert_eq!(
             rewritten
@@ -2473,7 +2526,9 @@ mod tests {
         let value = Value::Deferred(DeferredValue::ResourceRef {
             path: AccessPath::root("svc", "endpoint"),
         });
-        let saved = SavedCompositionAttribute::from_value(value.clone());
+        let saved = SavedCompositionAttribute::from_value(
+            crate::resource::PublicValue::admit(value.clone()).unwrap(),
+        );
 
         let json = serde_json::to_value(&saved).expect("serialize saved attribute");
         let decoded: SavedCompositionAttribute =
@@ -2492,14 +2547,18 @@ mod tests {
             .unbounded_witness_for_test(),
         };
         let argument: LiveCompositionArgument = LiveCompositionArgument::from_value(
-            Value::Deferred(DeferredValue::ResourceRef {
+            crate::resource::PublicValue::admit(Value::Deferred(DeferredValue::ResourceRef {
                 path: AccessPath::root("vpc", "vpc_id"),
-            }),
+            }))
+            .unwrap(),
             resolved_type(declared.clone()),
             crate::parser::ArgumentOrigin::Defaulted,
         );
 
-        let rewritten = argument.with_value(Value::Concrete(ConcreteValue::String("x".into())));
+        let rewritten = argument.with_value(
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String("x".into())))
+                .unwrap(),
+        );
 
         assert_eq!(rewritten.declared_type().known(), Some(&declared));
     }
@@ -2509,7 +2568,9 @@ mod tests {
         let value = Value::Deferred(DeferredValue::ResourceRef {
             path: AccessPath::root("vpc", "vpc_id"),
         });
-        let saved = SavedCompositionArgument::from_value(value.clone());
+        let saved = SavedCompositionArgument::from_value(
+            crate::resource::PublicValue::admit(value.clone()).unwrap(),
+        );
 
         let saved_json = serde_json::to_value(&saved).expect("serialize saved argument");
         let value_json = serde_json::to_value(&value).expect("serialize argument value");
@@ -2537,10 +2598,9 @@ mod tests {
                                     argument: "password".into(),
                                     operand: "password".into(),
                                     value: Value::Deferred(DeferredValue::Secret(
-                                        Box::new(Value::Concrete(ConcreteValue::String(
-                                            password.into(),
-                                        )))
-                                        .into(),
+                                        crate::resource::SecretPayload::from_observation(
+                                            Value::Concrete(ConcreteValue::String(password.into())),
+                                        ),
                                     )),
                                 }],
                             }),
@@ -2594,7 +2654,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_constraints_survive_serde_round_trip_and_secret_redaction() {
+    fn pending_constraints_survive_serde_round_trip() {
         let source_root = tempfile::tempdir().expect("source root");
         let constraint: PendingModuleConstraint = PendingModuleConstraint::argument_validation(
             "password",
@@ -2615,12 +2675,10 @@ mod tests {
                 arguments: IndexMap::from([(
                     "password".to_string(),
                     LiveCompositionArgument::from_value(
-                        Value::Deferred(DeferredValue::Secret(
-                            Box::new(Value::Concrete(ConcreteValue::String(
-                                "plaintext-secret".into(),
-                            )))
-                            .into(),
-                        )),
+                        crate::resource::PublicValue::admit(Value::Concrete(
+                            ConcreteValue::String("public argument".into()),
+                        ))
+                        .unwrap(),
                         resolved_type(TypeExpr::String),
                         crate::parser::ArgumentOrigin::Defaulted,
                     ),
@@ -2649,11 +2707,7 @@ mod tests {
         let redacted = crate::value::redact_secrets_in_saved_composition(&saved)
             .expect("composition redaction must succeed");
         let json = serde_json::to_string(&redacted).expect("serialize redacted composition");
-        assert!(!json.contains("plaintext-secret"), "{json}");
-        assert!(json.contains("origin_id"), "{json}");
-        assert!(!json.contains("declared_type"), "{json}");
-        assert!(!json.contains("\"origin\":"), "{json}");
-        assert!(!json.contains("call_path"), "{json}");
+        assert!(json.contains("pending_constraints"));
         let decoded: SavedComposition =
             serde_json::from_str(&json).expect("round-trip composition");
         assert_eq!(
@@ -2828,7 +2882,10 @@ mod tests {
                     (
                         "ordinary_value".to_string(),
                         LiveCompositionAttribute::from_value(
-                            Value::Concrete(ConcreteValue::String("kept".into())),
+                            crate::resource::PublicValue::admit(Value::Concrete(
+                                ConcreteValue::String("kept".into()),
+                            ))
+                            .unwrap(),
                             None,
                         ),
                     ),

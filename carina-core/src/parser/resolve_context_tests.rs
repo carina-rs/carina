@@ -49,7 +49,7 @@ fn share_fn_counts(shape: ShareFnShape, depth: usize, directory: bool) -> (usize
             } else {
                 crate::parser::parse(&format!("{definitions}\n{consumer}"), &context()).unwrap()
             };
-            let result = &parsed.variables["v"];
+            let result = parsed.variables["v"].as_value();
             if matches!(shape, ShareFnShape::Interpolation | ShareFnShape::Join) {
                 assert!(
                     matches!(result, Value::Concrete(ConcreteValue::String(value))
@@ -227,7 +227,7 @@ fn assert_retained_chain<P: crate::resource::ValueKind, B: crate::resource::Bind
         if level == 0 {
             break;
         }
-        let body = match &function.body.value {
+        let body = match function.body.value.as_value() {
             GenericValue::Deferred(DeferredValue::Coalesce { value, .. }) => value.as_ref(),
             GenericValue::Deferred(DeferredValue::ModuleIf(conditional)) => {
                 conditional.then_value()
@@ -291,20 +291,20 @@ fn share_fn_retained_counts(shape: ShareFnShape, depth: usize) -> ShareFnWalkCou
         let mut parsed = crate::parser::parse(&source, &config).unwrap();
         assert!(
             matches!(
-                &parsed.variables["v"],
+                parsed.variables["v"].as_value(),
                 Value::Deferred(DeferredValue::ResolvedFunctionCall { function, args, .. })
                     if function.name == format!("f{depth}")
                     && args[0].pending_parameter() == Some("input")
             ),
             "{shape:?} depth {depth}: the unknown module argument must retain the call"
         );
-        let mut call = &parsed.variables["v"];
+        let mut call = parsed.variables["v"].as_value();
         for level in (0..=depth).rev() {
             let Value::Deferred(DeferredValue::ResolvedFunctionCall { function, .. }) = call else {
                 panic!("{shape:?} depth {depth}: f{level} must remain in the captured call chain")
             };
             assert_eq!(function.name, format!("f{level}"));
-            call = match &function.body.value {
+            call = match function.body.value.as_value() {
                 Value::Deferred(DeferredValue::Coalesce { value, .. }) => value,
                 Value::Deferred(DeferredValue::ModuleIf(conditional)) => conditional.then_value(),
                 body => body,
@@ -348,15 +348,15 @@ fn share_fn_retained_counts(shape: ShareFnShape, depth: usize) -> ShareFnWalkCou
         .unwrap();
         assert!(
             matches!(
-                &resolved.variables["v"],
+                resolved.variables["v"].as_value(),
                 GenericValue::Deferred(DeferredValue::ResolvedFunctionCall { .. })
             ),
             "{shape:?} depth {depth}: validation must keep the unknown call deferred"
         );
-        assert_retained_chain(&resolved.variables["v"], depth);
+        assert_retained_chain(resolved.variables["v"].as_value(), depth);
         let visits = crate::value_walk::inspect(
             crate::value_walk::WalkRoot::syntactic(),
-            &resolved.variables["v"],
+            resolved.variables["v"].as_value(),
             &mut OperandVisits,
         )
         .unwrap();
@@ -683,8 +683,8 @@ fn share_fn_crosscheck_outer_bindings_defaults_locals_and_secrets() {
     let (_, bindings, transforms) = crate::function_memo_test::verify(|| {
         let parsed = crate::parser::parse(
             r#"arguments { input: String }
-let outer = secret('protected-4495')
-fn leaf(x: String, suffix: String = 'default'): String { secret("${x}-${outer}-${suffix}") }
+let outer = 'outer-4495'
+fn leaf(x: String, suffix: String = 'default'): String { "${x}-${outer}-${suffix}" }
 fn middle(x: String): String {
   let local = leaf(x)
   "${local}${leaf(x)}"
@@ -695,36 +695,35 @@ let result = top(input)
             &context(),
         )
         .unwrap();
-        assert!(crate::value::contains_secret(
-            &parsed.user_functions["leaf"].body.value
+        assert!(!crate::value::contains_secret(
+            parsed.user_functions["leaf"].body.value.as_value()
         ));
+        let protected = parsed.variables["result"].as_value().clone().into_secret();
         // The unknown module argument defers evaluation before substitution.
         // Exercise the captured definitions through fresh rewrites explicitly.
         let definitions = crate::value_walk::DefinitionMemo::default();
         for line in [1, 99] {
             let rewritten = crate::value_walk::substitute_function_parameters(
-                &parsed.variables["result"],
+                &protected,
                 &std::collections::HashMap::new(),
                 line,
                 crate::value_walk::RewritePosition::Value,
                 &definitions,
             )
             .unwrap();
-            assert!(same_plain_representation(
-                &parsed.variables["result"],
-                &rewritten
-            ));
+            assert!(same_plain_representation(&protected, &rewritten));
         }
-        let mut resolved = parsed.resolve_root_for_test();
-        resolved
-            .variables
-            .get_mut("result")
-            .unwrap()
-            .map_absolute_bindings(&mut |binding| binding.clone());
-        assert!(crate::value::contains_secret(
-            &resolved.user_functions["leaf"].body.value
+        let resolved = parsed.resolve_root_for_test();
+        let mut protected = resolved.variables["result"]
+            .as_value()
+            .clone()
+            .into_secret();
+        protected.map_absolute_bindings(&mut |binding| binding.clone());
+        assert!(!crate::value::contains_secret(
+            resolved.user_functions["leaf"].body.value.as_value()
         ));
-        assert!(!format!("{:?}", resolved.variables["result"]).contains("protected-4495"));
+        assert!(crate::value::contains_secret(&protected));
+        assert!(!format!("{protected:?}").contains("outer-4495"));
 
         share_fn_forward_file_function_body_captures_bootstrap_callee_and_scope();
         share_fn_forward_directory_function_body_captures_bootstrap_callee_and_scope();
@@ -746,7 +745,7 @@ fn g(x: String): String { "${x}-${s}" }
 
     // A seeded function is not evaluated, even with a static argument.
     assert!(matches!(
-        &parsed.variables["v"],
+        parsed.variables["v"].as_value(),
         Value::Deferred(DeferredValue::ResolvedFunctionCall { function, args, source_line, .. })
             if function.name == "g"
                 && source_line.get() == Some(1)
@@ -757,7 +756,7 @@ fn g(x: String): String { "${x}-${s}" }
     // Root binding resolution changes addresses; it does not evaluate the call.
     let resolved = parsed.resolve_root_for_test();
     assert!(matches!(
-        &resolved.variables["v"],
+        resolved.variables["v"].as_value(),
         GenericValue::Deferred(DeferredValue::ResolvedFunctionCall { function, args, source_line, .. })
             if function.name == "g"
                 && source_line.get() == Some(1)
@@ -780,7 +779,7 @@ let v = g("a")
     // Function bodies do not capture root lets. The unbound s is an enum
     // identifier, which interpolation canonicalization does not stringify.
     assert!(matches!(
-        &parsed.variables["v"],
+        parsed.variables["v"].as_value(),
         Value::Deferred(DeferredValue::Interpolation(parts))
             if matches!(
                 parts.as_slice(),
@@ -793,7 +792,7 @@ let v = g("a")
 
     let resolved = parsed.resolve_root_for_test();
     assert!(matches!(
-        &resolved.variables["v"],
+        resolved.variables["v"].as_value(),
         GenericValue::Deferred(DeferredValue::Interpolation(parts))
             if matches!(
                 parts.as_slice(),
@@ -831,7 +830,7 @@ let v = g(input)
             functions,
             args,
             ..
-        }) = &parsed.variables["v"]
+        }) = parsed.variables["v"].as_value()
         else {
             panic!("g(input) must remain a deferred user-function call")
         };
@@ -839,7 +838,7 @@ let v = g(input)
         assert_eq!(args.len(), 1);
         assert_eq!(args[0].pending_parameter(), Some("input"));
         assert!(matches!(
-            &function.body.value,
+            function.body.value.as_value(),
             Value::Deferred(DeferredValue::Interpolation(parts))
                 if matches!(
                     parts.as_slice(),
@@ -855,7 +854,7 @@ let v = g(input)
 
         let final_body = &parsed.user_functions["g"].body;
         assert!(same_plain_representation(
-            &function.body.value,
+            function.body.value.as_value(),
             &final_body.value
         ));
         assert_eq!(function.body.location, final_body.location);
@@ -883,7 +882,7 @@ let v = g(input)
             functions,
             args,
             ..
-        }) = &resolved.variables["v"]
+        }) = resolved.variables["v"].as_value()
         else {
             panic!("root binding resolution must retain g(input)")
         };
@@ -917,7 +916,7 @@ fn inner(x: String): String { "${x}-${s}" }
         functions,
         args,
         ..
-    }) = &parsed.user_functions["outer"].body.value
+    }) = parsed.user_functions["outer"].body.value.as_value()
     else {
         panic!("outer must retain its forward call to inner")
     };
@@ -929,7 +928,7 @@ fn inner(x: String): String { "${x}-${s}" }
     ));
     let final_body = &parsed.user_functions["inner"].body;
     assert!(same_plain_representation(
-        &function.body.value,
+        function.body.value.as_value(),
         &final_body.value
     ));
     assert_eq!(function.body.location, final_body.location);
@@ -946,7 +945,7 @@ fn inner(x: String): String { "${x}-${s}" }
     // The captured outer is itself the prepass copy: its inner call was
     // parsed when only inner had been added to the bootstrap table.
     let Value::Deferred(DeferredValue::ResolvedFunctionCall { functions, .. }) =
-        &functions["outer"].body.value
+        functions["outer"].body.value.as_value()
     else {
         panic!("bootstrap outer must contain a resolved inner call")
     };
@@ -960,7 +959,7 @@ fn inner(x: String): String { "${x}-${s}" }
         function,
         functions,
         ..
-    }) = &resolved.user_functions["outer"].body.value
+    }) = resolved.user_functions["outer"].body.value.as_value()
     else {
         panic!("root binding resolution must retain outer's call")
     };
@@ -974,7 +973,7 @@ fn inner(x: String): String { "${x}-${s}" }
     );
     assert!(final_body.source_file.is_none());
     let GenericValue::Deferred(DeferredValue::ResolvedFunctionCall { functions, .. }) =
-        &functions["outer"].body.value
+        functions["outer"].body.value.as_value()
     else {
         panic!("root binding resolution must retain bootstrap outer's scope")
     };
@@ -1002,13 +1001,13 @@ fn share_fn_forward_directory_root_consumers_before_and_after_declaration() {
     )
     .unwrap();
     assert!(matches!(
-        &files[0].1.parsed().variables["v_before"],
+        files[0].1.parsed().variables["v_before"].as_value(),
         Value::Deferred(DeferredValue::ResolvedFunctionCall { function, args, .. })
             if function.name == "g" && args.len() == 1
                 && matches!(args[0].value(), Some(Value::Concrete(ConcreteValue::String(s))) if s == "a")
     ));
     assert!(matches!(
-        &files[1].1.parsed().variables["v_after"],
+        files[1].1.parsed().variables["v_after"].as_value(),
         Value::Deferred(DeferredValue::Interpolation(parts))
             if matches!(
                 parts.as_slice(),
@@ -1029,7 +1028,7 @@ fn share_fn_forward_directory_root_consumers_before_and_after_declaration() {
     // operand instead of folding either result to a concrete string.
     for name in ["v_before", "v_after"] {
         assert!(matches!(
-            &parsed.variables[name],
+            parsed.variables[name].as_value(),
             Value::Deferred(DeferredValue::Interpolation(parts))
                 if matches!(
                     parts.as_slice(),
@@ -1044,7 +1043,7 @@ fn share_fn_forward_directory_root_consumers_before_and_after_declaration() {
     let resolved = parsed.resolve_root_for_test();
     for name in ["v_before", "v_after"] {
         assert!(matches!(
-            &resolved.variables[name],
+            resolved.variables[name].as_value(),
             GenericValue::Deferred(DeferredValue::Interpolation(parts))
                 if matches!(
                     parts.as_slice(),
@@ -1083,7 +1082,7 @@ fn share_fn_forward_directory_deferred_consumers_capture_bootstrap_or_local_body
             functions,
             args,
             ..
-        }) = &parsed.variables[name]
+        }) = parsed.variables[name].as_value()
         else {
             panic!("{name} must remain a deferred g(input) call")
         };
@@ -1092,7 +1091,7 @@ fn share_fn_forward_directory_deferred_consumers_capture_bootstrap_or_local_body
         assert_eq!(args[0].pending_parameter(), Some("input"));
         let final_body = &parsed.user_functions["g"].body;
         assert!(same_plain_representation(
-            &function.body.value,
+            function.body.value.as_value(),
             &final_body.value
         ));
         assert_eq!(function.body.location, final_body.location);
@@ -1120,7 +1119,7 @@ fn share_fn_forward_directory_deferred_consumers_capture_bootstrap_or_local_body
             functions,
             args,
             ..
-        }) = &resolved.variables[name]
+        }) = resolved.variables[name].as_value()
         else {
             panic!("root binding resolution must retain {name}")
         };
@@ -1164,7 +1163,7 @@ fn share_fn_forward_directory_function_body_captures_bootstrap_callee_and_scope(
         functions,
         args,
         ..
-    }) = &parsed.user_functions["outer"].body.value
+    }) = parsed.user_functions["outer"].body.value.as_value()
     else {
         panic!("outer must retain its forward call to inner")
     };
@@ -1176,7 +1175,7 @@ fn share_fn_forward_directory_function_body_captures_bootstrap_callee_and_scope(
     ));
     let final_body = &parsed.user_functions["inner"].body;
     assert!(same_plain_representation(
-        &function.body.value,
+        function.body.value.as_value(),
         &final_body.value
     ));
     assert_eq!(function.body.location, final_body.location);
@@ -1188,11 +1187,11 @@ fn share_fn_forward_directory_function_body_captures_bootstrap_callee_and_scope(
         ["outer", "inner"]
     );
     assert!(!same_plain_representation(
-        &functions["outer"].body.value,
-        &parsed.user_functions["outer"].body.value
+        functions["outer"].body.value.as_value(),
+        parsed.user_functions["outer"].body.value.as_value()
     ));
     let Value::Deferred(DeferredValue::ResolvedFunctionCall { functions, .. }) =
-        &functions["outer"].body.value
+        functions["outer"].body.value.as_value()
     else {
         panic!("bootstrap outer must retain the earlier function table")
     };
@@ -1206,7 +1205,7 @@ fn share_fn_forward_directory_function_body_captures_bootstrap_callee_and_scope(
         function,
         functions,
         ..
-    }) = &resolved.user_functions["outer"].body.value
+    }) = resolved.user_functions["outer"].body.value.as_value()
     else {
         panic!("root binding resolution must retain outer's call")
     };
@@ -1217,7 +1216,7 @@ fn share_fn_forward_directory_function_body_captures_bootstrap_callee_and_scope(
     assert!(final_body.source_file.is_some());
     assert_eq!(function.body.source_file, final_body.source_file);
     let GenericValue::Deferred(DeferredValue::ResolvedFunctionCall { functions, .. }) =
-        &functions["outer"].body.value
+        functions["outer"].body.value.as_value()
     else {
         panic!("root binding resolution must retain bootstrap outer's scope")
     };
@@ -1238,9 +1237,10 @@ fn parsed(expression: &str) -> ParsedFile {
 fn failed_call() -> Value {
     Value::Deferred(DeferredValue::FunctionCall {
         name: BuiltinFunction::length,
-        args: vec![FunctionArgument::from_value(Value::Concrete(
-            ConcreteValue::Bool(true),
-        ))],
+        args: vec![FunctionArgument::from_value(
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::Bool(true)))
+                .unwrap(),
+        )],
         source_line: 1.into(),
     })
 }
@@ -1255,9 +1255,12 @@ fn failed_user_call() -> ParsedFile {
     let call = Value::Deferred(DeferredValue::ResolvedFunctionCall {
         function: std::sync::Arc::new(file.user_functions["fail"].clone()),
         functions,
-        args: vec![FunctionArgument::from_value(Value::Concrete(
-            ConcreteValue::String("CARINA_3979_MISSING_USER_CALL".into()),
-        ))],
+        args: vec![FunctionArgument::from_value(
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "CARINA_3979_MISSING_USER_CALL".into(),
+            )))
+            .unwrap(),
+        )],
         source_line: 2.into(),
     });
     file.resources[0].attributes.insert("comment".into(), call);
@@ -1411,9 +1414,12 @@ fn strict_coalesce_default_preserves_failures_and_folds_successes() {
             value: Box::new(Value::resource_ref("origin", "comment", vec![])),
             default: Box::new(Value::Deferred(DeferredValue::FunctionCall {
                 name: BuiltinFunction::length,
-                args: vec![FunctionArgument::from_value(Value::Concrete(
-                    ConcreteValue::String("ok".into()),
-                ))],
+                args: vec![FunctionArgument::from_value(
+                    crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                        "ok".into(),
+                    )))
+                    .unwrap(),
+                )],
                 source_line: 1.into(),
             })),
         }),
@@ -1504,7 +1510,7 @@ fn inspect_4495_required_interpolation_directory_definition_and_primary_pins() {
     .unwrap()
     .into_parsed();
     for location in ["default", "local", "body", "captured"] {
-        let mut call = parsed.variables["result"].clone();
+        let mut call = parsed.variables["result"].as_value().clone();
         let Value::Deferred(DeferredValue::ResolvedFunctionCall {
             function,
             functions,
@@ -1514,7 +1520,13 @@ fn inspect_4495_required_interpolation_directory_definition_and_primary_pins() {
             panic!("directory fixture must retain its call")
         };
         assert!(functions.contains_key("unused"));
-        let failure = || inspect_4495_parser_missing(5, "private-4495 definition").into_secret();
+        let failure = || {
+            crate::resource::PublicValue::admit(inspect_4495_parser_missing(
+                5,
+                "excluded definition",
+            ))
+            .unwrap()
+        };
         match location {
             "default" => std::sync::Arc::make_mut(function).params[1].default = Some(failure()),
             "local" => std::sync::Arc::make_mut(function).local_lets[0].1 = failure(),
@@ -1533,14 +1545,19 @@ fn inspect_4495_required_interpolation_directory_definition_and_primary_pins() {
             unreachable!()
         };
         args.clear();
-        args.push(FunctionArgument::from_value(inspect_4495_parser_missing(
-            17,
-            "first primary",
-        )));
         args.push(FunctionArgument::from_value(
-            inspect_4495_parser_missing(19, "private-4495 second").into_secret(),
+            crate::resource::PublicValue::admit(inspect_4495_parser_missing(17, "first primary"))
+                .unwrap(),
         ));
-        inspect_4495_assert_required(call, Some((17, "env(): first primary", false)));
+        args.push(FunctionArgument::from_value(
+            crate::resource::PublicValue::admit(inspect_4495_parser_missing(19, "second primary"))
+                .unwrap(),
+        ));
+        inspect_4495_assert_required(call.clone(), Some((17, "env(): first primary", false)));
+        inspect_4495_assert_required(
+            call.into_secret(),
+            Some((17, "invalid value inside secret(...)", true)),
+        );
     }
 }
 
@@ -1550,8 +1567,9 @@ fn inspect_4495_required_interpolation_order_masking_auxiliary_and_coalesce_pins
         let nested = Value::Deferred(DeferredValue::Interpolation(vec![
             InterpolationPart::Literal("private-4495 prefix".into()),
             InterpolationPart::Expr(Value::Deferred(DeferredValue::Secret(
-                Box::new(inspect_4495_parser_missing(31, "private-4495 first").into_secret())
-                    .into(),
+                crate::resource::SecretPayload::from_observation(
+                    inspect_4495_parser_missing(31, "private-4495 first").into_secret(),
+                ),
             ))),
             InterpolationPart::Expr(inspect_4495_parser_missing(32, "second")),
         ]));
@@ -1596,7 +1614,10 @@ fn inspect_4495_required_interpolation_order_masking_auxiliary_and_coalesce_pins
     let auxiliary = Value::Deferred(DeferredValue::FunctionCall {
         name: BuiltinFunction::upper,
         args: vec![FunctionArgument::with_auxiliary_for_inspect_test(
-            Value::Concrete(ConcreteValue::String("selected operand".into())),
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "selected operand".into(),
+            )))
+            .unwrap(),
             inspect_4495_parser_missing(3, "private-4495 auxiliary").into_secret(),
         )],
         source_line: 1.into(),
@@ -1622,19 +1643,22 @@ fn inspect_4495_required_interpolation_order_masking_auxiliary_and_coalesce_pins
 }
 
 #[test]
-fn inspect_4495_evaluated_body_failure_and_secret_result_pins() {
+fn inspect_4495_evaluated_body_failure_and_authored_secret_result_pins() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("functions.crn");
-    let source = "fn fail(x: String): String {\n  env(x)\n}\nfn protect(x: String): String {\n  secret(\"${x}-suffix\")\n}\n";
+    let source = "fn fail(x: String): String {\n  env(x)\n}\nfn suffix(x: String): String {\n  \"${x}-suffix\"\n}\nlet protected = mock.test.resource { name = 'protected' comment = secret(suffix('private-4495')) }\n";
     std::fs::write(&file, source).unwrap();
     let parsed = crate::parser::parse_file(source, &file, &context()).unwrap();
     let scope = std::sync::Arc::new(parsed.user_functions.clone());
     let error = super::super::functions::evaluate_resolved_user_function(
         &parsed.user_functions["fail"],
         &scope,
-        &[FunctionArgument::from_value(Value::Concrete(
-            ConcreteValue::String("CARINA_INSPECT_4495_MISSING".into()),
-        ))],
+        &[FunctionArgument::from_value(
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "CARINA_INSPECT_4495_MISSING".into(),
+            )))
+            .unwrap(),
+        )],
         &context(),
         None,
         99,
@@ -1659,29 +1683,32 @@ fn inspect_4495_evaluated_body_failure_and_secret_result_pins() {
         )
     );
 
-    let protected = super::super::functions::evaluate_resolved_user_function(
-        &parsed.user_functions["protect"],
+    let public = super::super::functions::evaluate_resolved_user_function(
+        &parsed.user_functions["suffix"],
         &scope,
-        &[FunctionArgument::from_value(Value::Concrete(
-            ConcreteValue::String("private-4495".into()),
-        ))],
+        &[FunctionArgument::from_value(
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "private-4495".into(),
+            )))
+            .unwrap(),
+        )],
         &context(),
         None,
         99,
     )
     .unwrap();
-    let Value::Deferred(DeferredValue::Secret(inner)) = &protected else {
-        panic!("evaluated Secret result lost protection")
+    assert!(crate::resource::PublicValue::admit(public.clone()).is_ok());
+    let protected = parsed.resources[0].get_attr("comment").unwrap();
+    let Value::Deferred(DeferredValue::Secret(inner)) = protected else {
+        panic!("authored attribute lost protection")
     };
-    assert!(
-        matches!(inner.expose_plaintext(), Value::Concrete(ConcreteValue::String(text)) if text == "private-4495-suffix")
-    );
+    assert_eq!(inner.expose_plaintext(), &public);
     assert!(!format!("{protected:?}").contains("private-4495"));
     // Binding expansion and saved verification must preserve the evaluated
     // Secret too; use the normal root resolver to cross that phase boundary.
-    let mut parsed = parsed;
-    parsed.variables.insert("protected".into(), protected);
-    let runtime = parsed.resolve_root_for_test().variables["protected"]
+    let runtime = parsed.resolve_root_for_test().resources[0]
+        .get_attr("comment")
+        .unwrap()
         .clone()
         .into_expanded()
         .unwrap();
@@ -1706,7 +1733,7 @@ fn inspect_4495_required_directory_attempted_input_pin() {
         ("providers.crn", "provider mock {}\n"),
         (
             "functions.crn",
-            "fn unused(): String { secret(env('PRIVATE_UNUSED_4495')) }\n",
+            "fn unused(): String { env('PRIVATE_UNUSED_4495') }\n",
         ),
         (
             "main.crn",

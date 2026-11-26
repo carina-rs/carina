@@ -45,7 +45,7 @@ pub(in crate::parser) fn parse_backend_block(
 
     Ok(BackendConfig {
         backend_type,
-        attributes,
+        attributes: attributes.into_try_map(crate::resource::PublicValue::admit)?,
         attribute_spans,
     })
 }

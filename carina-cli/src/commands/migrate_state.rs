@@ -288,7 +288,8 @@ mod tests {
                     path.to_string_lossy().into_owned().into(),
                 )),
             )]))
-            .into(),
+            .try_into()
+            .unwrap(),
             attribute_spans: Default::default(),
         }
     }
@@ -555,7 +556,7 @@ mod tests {
                         dst_path.to_string_lossy().into_owned().into(),
                     )),
                 );
-                (m).into()
+                (m).try_into().unwrap()
             },
             attribute_spans: Default::default(),
         };
@@ -628,7 +629,7 @@ mod tests {
                         dst_path.to_string_lossy().into_owned().into(),
                     )),
                 );
-                (m).into()
+                (m).try_into().unwrap()
             },
             attribute_spans: Default::default(),
         };

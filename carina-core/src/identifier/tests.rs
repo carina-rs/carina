@@ -330,7 +330,11 @@ fn unavailable_identifier_material_matches_function_call_and_ignores_diagnostics
     let unavailable = |argument: &str, reason: &str, source_line: usize| {
         Value::Deferred(DeferredValue::Unavailable {
             name: crate::builtins::BuiltinFunction::env,
-            args: vec![Value::Concrete(ConcreteValue::String(argument.into())).into()],
+            args: vec![
+                Value::Concrete(ConcreteValue::String(argument.into()))
+                    .try_into()
+                    .unwrap(),
+            ],
             reason: crate::resource::UnavailableReason::from_builtin_error(reason.to_string()),
             source_line: source_line.into(),
         })
@@ -338,7 +342,11 @@ fn unavailable_identifier_material_matches_function_call_and_ignores_diagnostics
     let function_call = |argument: &str| {
         Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::env,
-            args: vec![Value::Concrete(ConcreteValue::String(argument.into())).into()],
+            args: vec![
+                Value::Concrete(ConcreteValue::String(argument.into()))
+                    .try_into()
+                    .unwrap(),
+            ],
             source_line: 0.into(),
         })
     };
@@ -488,6 +496,7 @@ fn provider_config(name: &str, attrs: Vec<(&str, Value)>) -> ProviderConfig {
         attributes: attrs
             .into_iter()
             .map(|(key, value)| (key.to_string(), value))
+            .map(|(key, value)| (key, crate::resource::PublicValue::admit(value).unwrap()))
             .collect(),
         default_tags: Default::default(),
         source: None,
@@ -792,7 +801,9 @@ fn secret_declared_identity_is_incomplete_and_suggests_a_let_binding() {
     resource.set_attr(
         "name",
         Value::Deferred(DeferredValue::Secret(
-            Box::new(concrete_string("must-not-reach-the-address-hash")).into(),
+            crate::resource::SecretPayload::from_observation(concrete_string(
+                "must-not-reach-the-address-hash",
+            )),
         )),
     );
     let mut resources = vec![resource];
@@ -836,7 +847,9 @@ fn legacy_create_only_secret_remains_a_stable_identity_input() {
     resource.set_attr(
         "name",
         Value::Deferred(DeferredValue::Secret(
-            Box::new(concrete_string("legacy-hash-material")).into(),
+            crate::resource::SecretPayload::from_observation(concrete_string(
+                "legacy-hash-material",
+            )),
         )),
     );
     let mut resources = vec![resource];
@@ -1094,7 +1107,11 @@ fn function_call_over_reference_declared_identity_has_a_stable_address() {
     let expression = || {
         Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::upper,
-            args: vec![Value::root_resource_ref("cluster", "cluster_name", Vec::new()).into()],
+            args: vec![
+                Value::root_resource_ref("cluster", "cluster_name", Vec::new())
+                    .try_into()
+                    .unwrap(),
+            ],
             source_line: 0.into(),
         })
     };
@@ -3622,6 +3639,7 @@ fn test_anonymous_resource_inside_module_keeps_instance_prefix() {
             Value::Concrete(ConcreteValue::String("ap-northeast-1".into())),
         )]
         .into_iter()
+        .map(|(key, value)| (key, crate::resource::PublicValue::admit(value).unwrap()))
         .collect(),
         default_tags: Default::default(),
         source: None,
@@ -3682,6 +3700,7 @@ fn test_anonymous_resource_no_create_only_properties() {
             Value::Concrete(ConcreteValue::String("ap-northeast-1".into())),
         )]
         .into_iter()
+        .map(|(key, value)| (key, crate::resource::PublicValue::admit(value).unwrap()))
         .collect(),
         default_tags: Default::default(),
         source: None,
@@ -3737,6 +3756,7 @@ fn test_anonymous_resource_no_create_only_deterministic() {
             Value::Concrete(ConcreteValue::String("ap-northeast-1".into())),
         )]
         .into_iter()
+        .map(|(key, value)| (key, crate::resource::PublicValue::admit(value).unwrap()))
         .collect(),
         default_tags: Default::default(),
         source: None,
@@ -4744,7 +4764,7 @@ fn create_only_snapshot_container_verifies_secret_leaves() {
             (
                 "token".into(),
                 Value::Deferred(DeferredValue::Secret(
-                    Box::new(concrete_string(token)).into(),
+                    crate::resource::SecretPayload::from_observation(concrete_string(token)),
                 )),
             ),
             ("name".into(), concrete_string(name)),
@@ -5795,6 +5815,7 @@ fn test_reconcile_anonymous_id_no_create_only_hamming_match() {
             Value::Concrete(ConcreteValue::String("ap-northeast-1".into())),
         )]
         .into_iter()
+        .map(|(key, value)| (key, crate::resource::PublicValue::admit(value).unwrap()))
         .collect(),
         default_tags: Default::default(),
         source: None,
@@ -7091,6 +7112,7 @@ fn test_reconcile_eip_tag_update_with_unset_create_only_props() {
             Value::Concrete(ConcreteValue::String("awscc.Region.ap_northeast_1".into())),
         )]
         .into_iter()
+        .map(|(key, value)| (key, crate::resource::PublicValue::admit(value).unwrap()))
         .collect(),
         default_tags: Default::default(),
         source: None,
@@ -10151,7 +10173,11 @@ fn deferred_identity_propagates_an_unavailable_historical_secret() {
     );
     let value = Value::Deferred(DeferredValue::FunctionCall {
         name: crate::builtins::BuiltinFunction::upper,
-        args: vec![Value::root_resource_ref("history", "token", vec![]).into()],
+        args: vec![
+            Value::root_resource_ref("history", "token", vec![])
+                .try_into()
+                .unwrap(),
+        ],
         source_line: 7.into(),
     });
     let result = resolve_deferred_create_only_value(
@@ -10187,7 +10213,11 @@ fn identity_projection_evaluates_env_from_the_caller_snapshot() {
         "name",
         Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::env,
-            args: vec![Value::root_resource_ref("source", "variable", Vec::new()).into()],
+            args: vec![
+                Value::root_resource_ref("source", "variable", Vec::new())
+                    .try_into()
+                    .unwrap(),
+            ],
             source_line: 1.into(),
         }),
     );
@@ -10247,7 +10277,11 @@ fn review2_f5_secret_reference_keeps_main_identity_completeness_and_exact_names(
         );
         let mut resource = Resource::pending_with_provider("mock", "test.resource", None);
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::root_resource_ref("source", "name", vec![])).into(),
+            crate::resource::SecretPayload::from_observation(Value::root_resource_ref(
+                "source",
+                "name",
+                vec![],
+            )),
         ));
         assert_eq!(
             deterministic_value_string(&secret),
@@ -10277,14 +10311,16 @@ fn parsed_secrets_and_secret_subscripts_keep_distinct_anonymous_identities() {
     );
     for expression in ["secret('one')", "secret(source.values['one'])"] {
         let resource = |expression: &str| {
-            let value = crate::parser::parse(
-                &format!("let value = {expression}"),
+            let value = (crate::parser::parse(
+                &format!("mock.test.fixture {{ value = {expression} }}"),
                 &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
             )
             .unwrap()
-            .variables
+            .resources
+            .remove(0)
+            .attributes
             .shift_remove("value")
-            .unwrap()
+            .unwrap())
             .resolve_root(&RootScope::new())
             .into_expanded()
             .unwrap();

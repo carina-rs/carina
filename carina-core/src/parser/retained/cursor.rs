@@ -1223,6 +1223,10 @@ impl JudgedSlot {
 }
 
 impl<B: BindingAddress> JudgedSlot<B> {
+    pub(crate) fn declaration_location(&self) -> &crate::parser::DeclarationLocation {
+        self.root.location.declaration()
+    }
+
     #[cfg(test)]
     pub(crate) fn is_attribute_slot(&self) -> bool {
         self.slot_kind == AuthoredSlotKind::Attribute

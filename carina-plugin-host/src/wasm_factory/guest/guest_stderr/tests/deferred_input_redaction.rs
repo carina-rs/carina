@@ -112,8 +112,9 @@ async fn guest_stderr_round5_deferred_ref_grows_during_and_after_create() {
     desired.attributes.insert(
         "password".into(),
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::resource_ref("source", "computed", vec![]).resolve_root_for_test())
-                .into(),
+            carina_core::resource::SecretPayload::from_observation(
+                Value::resource_ref("source", "computed", vec![]).resolve_root_for_test(),
+            ),
         )),
     );
     let session =

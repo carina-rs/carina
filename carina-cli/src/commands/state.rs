@@ -1466,7 +1466,7 @@ fn state_bucket_delete_error(
             .backend
             .as_ref()
             .and_then(|backend| backend.attributes.get("bucket"))
-            .and_then(|value| match value {
+            .and_then(|value| match value.as_value() {
                 Value::Concrete(ConcreteValue::String(name)) => {
                     Some(name.expose_plaintext().to_owned())
                 }
@@ -3040,7 +3040,7 @@ mod tests {
 
     fn saved_composition_argument(value: Value) -> LiveCompositionArgument {
         LiveCompositionArgument::from_value(
-            value,
+            carina_core::resource::PublicValue::admit(value).unwrap(),
             carina_core::validation::resolve_consumer_static_type_for_signature(
                 &carina_core::parser::TypeExpr::String,
                 &carina_core::parser::ProviderContext::new(
@@ -3588,7 +3588,8 @@ mod tests {
                 "bucket".into(),
                 Value::Concrete(ConcreteValue::String(name.into())),
             )]))
-            .into(),
+            .try_into()
+            .unwrap(),
             attribute_spans: Default::default(),
         });
         parsed
@@ -6243,7 +6244,9 @@ mod tests {
         let desired = Resource::with_provider("awscc", "db.Instance", "main", None).with_attribute(
             "password",
             Value::Deferred(DeferredValue::Secret(
-                Box::new(string_value("plain-secret")).into(),
+                carina_core::resource::SecretPayload::from_observation(string_value(
+                    "plain-secret",
+                )),
             )),
         );
 
@@ -7793,7 +7796,9 @@ mod tests {
                 .with_attribute(
                     "password",
                     Value::Deferred(DeferredValue::Secret(
-                        Box::new(string_value("plain-secret")).into(),
+                        carina_core::resource::SecretPayload::from_observation(string_value(
+                            "plain-secret",
+                        )),
                     )),
                 );
         let right_instance =

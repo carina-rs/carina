@@ -1064,6 +1064,9 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
     pub fn secret_use_findings(&self) -> crate::validation::secret_uses::SecretUseReport {
         self.secret_uses.judge(None)
     }
+    pub(crate) fn instantiate_secret_outputs(&mut self, instance: B) {
+        self.secret_uses.instantiate_outputs(instance);
+    }
     pub(crate) fn expressions_mut(&mut self) -> &mut super::retained::Expressions<B> {
         &mut self.expressions
     }
@@ -1072,10 +1075,14 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
         &mut self,
         values: &indexmap::IndexMap<
             String,
-            crate::resource::Value<crate::resource::ParserPlaceholder, B>,
+            crate::resource::PublicValue<crate::resource::ParserPlaceholder, B>,
         >,
     ) {
-        self.expressions.attach_binding_projections(values);
+        let values = values
+            .iter()
+            .map(|(key, value)| (key.clone(), value.as_value().clone()))
+            .collect();
+        self.expressions.attach_binding_projections(&values);
     }
     pub fn configuration_blocks(&self) -> &[Located<ConfigurationBlock>] {
         &self.configuration_blocks

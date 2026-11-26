@@ -2053,8 +2053,24 @@ mod tests {
         };
         let config = ProviderConfig {
             name: "mock".into(),
-            attributes: [("region", reference("region"))].into_iter().collect(),
-            default_tags: [("Owner", reference("owner"))].into_iter().collect(),
+            attributes: [("region", reference("region"))]
+                .into_iter()
+                .map(|(key, value)| {
+                    (
+                        key,
+                        carina_core::resource::PublicValue::admit(value).unwrap(),
+                    )
+                })
+                .collect(),
+            default_tags: [("Owner", reference("owner"))]
+                .into_iter()
+                .map(|(key, value)| {
+                    (
+                        key,
+                        carina_core::resource::PublicValue::admit(value).unwrap(),
+                    )
+                })
+                .collect(),
             source: None,
             version: None,
             revision: None,
@@ -2095,10 +2111,11 @@ mod tests {
         let raw = format!("state.\x1b[2J\x07\u{9b}{}", "x".repeat(20 * 1024));
         let secret: carina_core::resource::Value =
             carina_core::resource::Value::Deferred(carina_core::resource::DeferredValue::Secret(
-                Box::new(carina_core::resource::Value::Concrete(
-                    carina_core::resource::ConcreteValue::String("private".into()),
-                ))
-                .into(),
+                carina_core::resource::SecretPayload::from_observation(
+                    carina_core::resource::Value::Concrete(
+                        carina_core::resource::ConcreteValue::String("private".into()),
+                    ),
+                ),
             ));
         let snapshot = carina_core::value::redact_secrets_in_value(&secret).unwrap();
         let unavailable = snapshot.to_value_at(&raw).unwrap_err();
@@ -2160,7 +2177,9 @@ mod tests {
     fn deferred_loop_expansion_preserves_unavailable_secret_error() {
         use carina_core::resource::{ConcreteValue, DeferredValue, Value};
         let secret: Value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("private".into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("private".into()),
+            )),
         ));
         let snapshot = carina_core::value::redact_secrets_in_value(&secret).unwrap();
         let unavailable = snapshot.to_value_at("loop.items").unwrap_err();

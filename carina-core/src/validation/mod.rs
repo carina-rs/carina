@@ -6193,7 +6193,7 @@ where
                 value: source,
                 declared_type,
             } => {
-                if source.as_ref() != value {
+                if source.as_ref().as_value() != value {
                     return None;
                 }
                 let RefType::Typed(source) = bindings.ref_type(source_path) else { return None; };
@@ -10687,9 +10687,12 @@ impl ExportsCheckedPreApply<crate::parser::ExpandedInferredExportParam> {
     pub fn rendered_display_values(
         &self,
     ) -> impl Iterator<Item = Option<crate::value::RenderedValue>> + '_ {
-        self.display_params
-            .iter()
-            .map(|param| param.value.as_ref().map(crate::value::render_value))
+        self.display_params.iter().map(|param| {
+            param
+                .value
+                .as_ref()
+                .map(|value| crate::value::render_value(value))
+        })
     }
 }
 
@@ -10827,7 +10830,9 @@ where
                 checked.push(resolved_param);
                 continue;
             }
-            match crate::resolver::resolve_ref_value_with_config(value, bindings, config) {
+            match crate::resolver::resolve_ref_value_with_config(value, bindings, config)
+                .and_then(|value| crate::resource::PublicValue::admit(value).map_err(Into::into))
+            {
                 Ok(resolved) => {
                     resolved_param.replace_value(resolved);
                     if let (Some(type_expr), Some(value)) =
@@ -11026,7 +11031,7 @@ fn attribute_value_findings_from<S: ExportSource, P: PlaceholderKind, B: Binding
         match expression {
             crate::parser::BoundaryExpression::Value(value) => {
                 if let TypeExpr::Ref(expected) = type_expr {
-                    match value {
+                    match value.as_value() {
                         // The BindingIndex reference pass owns the source's
                         // named identity type. Deferring these shapes avoids a
                         // coarse "resource attribute value" duplicate.

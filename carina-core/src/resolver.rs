@@ -36,6 +36,10 @@ pub(crate) fn with_runtime_function_definition_walk_count<T>(
 /// Failure to evaluate a reference after selecting its historical input.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ResolutionError {
+    #[error(transparent)]
+    SecretInPublicPosition(#[from] crate::resource::SecretInPublicPosition),
+    #[error(transparent)]
+    CollectionPayload(#[from] crate::resource::CollectionPayload),
     #[error("{}", crate::resource::INSIDE_SECRET_MESSAGE)]
     InsideSecret {},
     #[error(transparent)]
@@ -54,6 +58,34 @@ pub enum ResolutionError {
 }
 
 impl ResolutionError {
+    pub(crate) fn is_public_boundary_error(&self) -> bool {
+        match self {
+            Self::SecretInPublicPosition(_) | Self::CollectionPayload(_) => true,
+            Self::Context { error, .. } => error.is_public_boundary_error(),
+            _ => false,
+        }
+    }
+    fn at_public_slot<B: BindingAddress>(
+        self,
+        slots: &crate::parser::retained::AuthoredSlots<B>,
+        key: &str,
+    ) -> Self {
+        fn is_public_read(error: &ResolutionError) -> bool {
+            match error {
+                ResolutionError::SecretInPublicPosition(_) => true,
+                ResolutionError::Context { error, .. } => is_public_read(error),
+                _ => false,
+            }
+        }
+        if is_public_read(&self)
+            && let Ok(slot) = slots.get(key)
+        {
+            return self.with_context(
+                crate::parser::Located::new(slot.declaration_location().clone(), "").to_string(),
+            );
+        }
+        self
+    }
     pub(crate) fn with_context(self, context: impl Into<String>) -> Self {
         let context = context.into();
         match self {
@@ -81,6 +113,8 @@ impl crate::resource::InsideSecret for ResolutionError {
     fn inside_secret(self) -> Self {
         match self {
             Self::UnavailableSecret(error) => Self::UnavailableSecret(error.inside_secret()),
+            error @ (Self::SecretInPublicPosition(_) | Self::CollectionPayload(_)) => error,
+            error @ Self::Context { .. } if error.is_public_boundary_error() => error,
             Self::AdmissionConstraints(findings) => {
                 Self::AdmissionConstraints(Box::new((*findings).inside_secret()))
             }
@@ -120,7 +154,9 @@ impl From<crate::parser::ParseError> for ResolutionError {
             }
             crate::parser::ParseError::Located { path, error } => match Self::from(*error) {
                 Self::Message(message) => Self::Message(format!("{}: {message}", path.display())),
-                error @ (Self::Knowledge(_)
+                error @ (Self::SecretInPublicPosition(_)
+                | Self::CollectionPayload(_)
+                | Self::Knowledge(_)
                 | Self::AdmissionConstraints(_)
                 | Self::Context { .. }) => error.with_context(format!("{}: ", path.display())),
                 unavailable @ (Self::UnavailableSecret(_) | Self::InsideSecret { .. }) => {
@@ -133,7 +169,9 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     Self::Message(message) => {
                         Self::Message(crate::parser::Located::new(location, message).to_string())
                     }
-                    error @ (Self::Knowledge(_)
+                    error @ (Self::SecretInPublicPosition(_)
+                    | Self::CollectionPayload(_)
+                    | Self::Knowledge(_)
                     | Self::AdmissionConstraints(_)
                     | Self::Context { .. }) => {
                         error.with_context(crate::parser::Located::new(location, "").to_string())
@@ -265,7 +303,8 @@ fn resolve_refs_inner(
     for resource in resources.iter_mut() {
         let mut resolved_attrs: indexmap::IndexMap<String, Value> = indexmap::IndexMap::new();
         for (key, value) in &resource.attributes {
-            let resolved = resolve_ref_value(value, bindings, config)?;
+            let resolved = resolve_ref_value(value, bindings, config)
+                .map_err(|error| error.at_public_slot(&resource.authored_slots, key))?;
             let final_value = if mark_unresolved_upstream {
                 stamp_unresolved_upstream(resolved, unresolved_upstream_bindings)
                     .map_err(|error| error.to_string())?
@@ -367,7 +406,8 @@ fn resolve_data_source_refs_inner(
     for data_source in data_sources.iter_mut() {
         let mut resolved_attrs: IndexMap<String, Value> = IndexMap::new();
         for (key, value) in &data_source.attributes {
-            let resolved = resolve_ref_value(value, bindings, config)?;
+            let resolved = resolve_ref_value(value, bindings, config)
+                .map_err(|error| error.at_public_slot(&data_source.authored_slots, key))?;
             let final_value = if mark_unresolved_upstream {
                 stamp_unresolved_upstream(resolved, unresolved_upstream_bindings)
                     .map_err(|error| error.to_string())?
@@ -421,7 +461,7 @@ pub fn resolve_saved_composition_refs_post_apply(
 
 trait RuntimeCompositionAttribute: Sized + Clone {
     fn runtime_value(&self) -> Option<Value>;
-    fn with_runtime_value(&self, value: Value) -> Self;
+    fn with_runtime_value(&self, value: crate::resource::PublicValue) -> Self;
 }
 
 impl RuntimeCompositionAttribute for crate::resource::LiveCompositionAttribute {
@@ -429,7 +469,7 @@ impl RuntimeCompositionAttribute for crate::resource::LiveCompositionAttribute {
         self.value()
     }
 
-    fn with_runtime_value(&self, value: Value) -> Self {
+    fn with_runtime_value(&self, value: crate::resource::PublicValue) -> Self {
         self.with_value(value)
     }
 }
@@ -441,7 +481,7 @@ impl RuntimeCompositionAttribute
         Some(self.to_value())
     }
 
-    fn with_runtime_value(&self, value: Value) -> Self {
+    fn with_runtime_value(&self, value: crate::resource::PublicValue) -> Self {
         self.with_value(value)
     }
 }
@@ -461,7 +501,8 @@ fn resolve_composition_attributes<A: RuntimeCompositionAttribute>(
             let Some(value) = attribute.runtime_value() else {
                 return Ok((key.clone(), attribute.clone()));
             };
-            let resolved = resolve_ref_value(&value, bindings, config)?;
+            let resolved =
+                crate::resource::PublicValue::admit(resolve_ref_value(&value, bindings, config)?)?;
             Ok((key.clone(), attribute.with_runtime_value(resolved)))
         })
         .collect()
@@ -628,7 +669,12 @@ pub fn resolve_value_for_plan(
 ) -> Result<Value, ResolutionError> {
     let resolved = match resolve_ref_value(value, bindings, config) {
         Ok(value) => value,
-        Err(error @ ResolutionError::UnavailableSecret(_)) => return Err(error),
+        Err(error) if error.is_public_boundary_error() => return Err(error),
+        Err(
+            error @ (ResolutionError::UnavailableSecret(_)
+            | ResolutionError::SecretInPublicPosition(_)
+            | ResolutionError::CollectionPayload(_)),
+        ) => return Err(error),
         Err(
             ResolutionError::Message(_)
             | ResolutionError::InsideSecret { .. }
@@ -901,16 +947,43 @@ enum HistoricalSelectionError {
     Resolution(ResolutionError),
 }
 
+/// The sole attribute-to-public projection. Complete selection precedes
+/// admission, so a public sibling never requires admitting its protected parent.
+pub(crate) fn project_public_binding_read<P: PlaceholderKind, B: BindingAddress>(
+    binding: &Value<P, B>,
+    complete_path: &[crate::resource::PathSegment],
+    policy: AccessMissPolicy,
+) -> Result<crate::resource::PublicValue<P, B>, ResolutionError> {
+    let mut selected = binding.clone();
+    for step in complete_path {
+        selected = crate::resource::apply_value_path_segment(selected, step.clone(), 0, policy)?
+            .into_value()?;
+    }
+    crate::resource::PublicValue::admit(selected).map_err(Into::into)
+}
+
+fn authored_read_error<B: BindingAddress>(
+    error: ResolutionError,
+    path: &crate::resource::AccessPath<B>,
+) -> ResolutionError {
+    match path.reference_locations() {
+        Some(locations) => error.with_context(
+            crate::parser::Located::new(locations.occurrence().clone(), "").to_string(),
+        ),
+        None => error,
+    }
+}
+
 /// Resolve ordinary expressions before applying access steps, as for live
 /// bindings. If a hash blocks whole-attribute conversion, select the requested
 /// subtree first so unrelated historical evidence remains opaque.
-fn resolve_historical_selection<P: PlaceholderKind, B: BindingAddress>(
+fn resolve_public_binding_selection<P: PlaceholderKind, B: BindingAddress>(
     attribute: &crate::resource::SnapshotValue<P, B>,
     path: &crate::resource::AccessPath<B>,
     bindings: &ResolvedBindings<P, B>,
     config: ResolutionContext<'_, B>,
     policy: AccessMissPolicy,
-) -> Result<Option<Value<P, B>>, HistoricalSelectionError> {
+) -> Result<Option<crate::resource::PublicValue<P, B>>, HistoricalSelectionError> {
     let root_path = format!("{}.{}", path.binding(), path.attribute());
     // Find the first selectable subtree that can cross the checked conversion.
     // Resolve its live expressions before applying the remaining access steps.
@@ -951,7 +1024,10 @@ fn resolve_historical_selection<P: PlaceholderKind, B: BindingAddress>(
                 Err(error) => return Err(HistoricalSelectionError::Access(error)),
             };
     }
-    Ok(Some(resolved))
+    Ok(Some(
+        project_public_binding_read(&resolved, &[], policy)
+            .map_err(HistoricalSelectionError::Resolution)?,
+    ))
 }
 
 fn resolve_plan_reference<P: PlaceholderKind, B: BindingAddress>(
@@ -991,7 +1067,17 @@ fn resolve_plan_reference<P: PlaceholderKind, B: BindingAddress>(
         ReferenceError::Historical(error) => error.into(),
     })?;
     match status {
-        PlanReferenceResolution::Present(value) => Ok(ValueResolution::Present(value)),
+        PlanReferenceResolution::Present(value) => {
+            let value = project_public_binding_read(&value, &[], AccessMissPolicy::Error).map_err(
+                |error| {
+                    selection.map_or_else(
+                        || error.clone(),
+                        |path| authored_read_error(error.clone(), path),
+                    )
+                },
+            )?;
+            Ok(ValueResolution::Present(value.into_value()))
+        }
         PlanReferenceResolution::Pending(_) => Ok(ValueResolution::Unknown(original.clone())),
         PlanReferenceResolution::Absent(witness) => Ok(ValueResolution::Absent(witness)),
         PlanReferenceResolution::SelectionError {
@@ -1437,7 +1523,11 @@ fn evaluate_runtime_user_function_in<B: BindingAddress>(
             .map_err(|error| locate_user_function_error(function, error))?;
         substitutions.insert(
             name.clone(),
-            crate::resource::FunctionArgument::from_value(resolved),
+            crate::resource::FunctionArgument::from_value(
+                crate::resource::PublicValue::admit(resolved).map_err(|error| {
+                    user_function_runtime_error(*source_line, ResolutionError::from(error))
+                })?,
+            ),
         );
     }
 
@@ -1560,19 +1650,21 @@ fn resolve_ref_value_in<P: PlaceholderKind, B: BindingAddress>(
                 && let Some(attr_value) = attrs.get(attribute_name)
             {
                 let miss_policy = binding_access_miss_policy(binding_name, bindings);
-                return match resolve_historical_selection(
+                return match resolve_public_binding_selection(
                     attr_value,
                     path,
                     bindings,
                     config,
                     miss_policy,
                 ) {
-                    Ok(Some(selected)) => Ok(selected),
+                    Ok(Some(selected)) => Ok(selected.into_value()),
                     Ok(None) => Ok(value.clone()),
                     Err(HistoricalSelectionError::Access(error)) => {
                         Err(error.format_for_path(&path.to_string()).into())
                     }
-                    Err(HistoricalSelectionError::Resolution(error)) => Err(error),
+                    Err(HistoricalSelectionError::Resolution(error)) => {
+                        Err(authored_read_error(error, path))
+                    }
                 };
             }
             // Keep as-is if not found
@@ -1757,7 +1849,9 @@ fn resolve_ref_value_in<P: PlaceholderKind, B: BindingAddress>(
                 })
         }
         Value::Deferred(DeferredValue::Secret(inner)) => inner
-            .try_map(|value| resolve_ref_value_in(value, bindings, config))
+            .resolve(config.catalog(), |value| {
+                resolve_ref_value_in(value, bindings, config)
+            })
             .map(|inner| Value::Deferred(DeferredValue::Secret(inner))),
         // `Value::Unknown` is the result of stamping a previously-
         // unresolved upstream ref; it cannot be resolved further.
@@ -2008,49 +2102,38 @@ mod tests {
     }
 
     #[test]
-    fn stamp_unresolved_upstream_propagates_typed_integer_errors() {
+    fn integer_rebuild_rejects_protected_operands_before_upstream_stamping() {
         use crate::integer_arithmetic::{
-            IntegerArithmeticError, IntegerExpressionError, IntegerOp, IntegerOperatorSpan,
-            ValidatedIntegerExpr,
+            IntegerOp, IntegerOperandError, IntegerOperatorSpan, ValidatedIntegerExpr,
         };
-
         let expression = ValidatedIntegerExpr::new(
-            Value::root_resource_ref("source", "value", vec![]),
+            Value::root_resource_ref("source", "left", vec![]),
             IntegerOp::Divide,
-            Value::root_resource_ref("source", "divisor", vec![]),
+            Value::root_resource_ref("source", "right", vec![]),
             IntegerOperatorSpan::synthetic(),
         )
-        .expect("resource operands are valid deferred Ints");
-        let expression = expression
+        .unwrap();
+        let error = expression
             .rebuild(
                 Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::Int(1))).into(),
+                    crate::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::Int(1),
+                    )),
                 )),
                 Value::Concrete(ConcreteValue::Int(0)),
             )
-            .expect("post-validation operand shapes remain valid");
-
-        let error = stamp_unresolved_upstream(
-            Value::Deferred(DeferredValue::IntegerArithmetic(expression)),
-            &HashSet::new(),
-        )
-        .expect_err("stamping must not retain a failed arithmetic node");
-        assert_eq!(
-            error,
-            IntegerExpressionError::SecretEvaluation(IntegerArithmeticError::DivideByZero),
-        );
+            .unwrap_err();
+        assert!(matches!(error, IntegerOperandError::Public(_)));
     }
 
     #[test]
     fn user_function_errors_preserve_unavailable_secret_through_parser_context() {
-        let snapshot =
-            crate::value::redact_secrets_in_value(&Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "historical secret".into(),
-                )))
-                .into(),
-            )))
-            .unwrap();
+        let snapshot = crate::value::redact_secrets_in_value(&Value::Deferred(
+            DeferredValue::Secret(crate::resource::SecretPayload::from_observation(
+                Value::Concrete(ConcreteValue::String("historical secret".into())),
+            )),
+        ))
+        .unwrap();
         let unavailable = snapshot.to_value_at("state.credentials.token").unwrap_err();
         let located =
             user_function_runtime_error(8, ResolutionError::UnavailableSecret(unavailable.clone()))
@@ -2084,14 +2167,12 @@ mod tests {
         .remove(1)
         .1
         .into_inner();
-        let snapshot =
-            crate::value::redact_secrets_in_value(&Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "historical secret".into(),
-                )))
-                .into(),
-            )))
-            .unwrap();
+        let snapshot = crate::value::redact_secrets_in_value(&Value::Deferred(
+            DeferredValue::Secret(crate::resource::SecretPayload::from_observation(
+                Value::Concrete(ConcreteValue::String("historical secret".into())),
+            )),
+        ))
+        .unwrap();
         let unavailable = snapshot.to_value_at("state.credentials.token").unwrap_err();
         let error = crate::parser::ParseError::AtElement(Box::new(crate::parser::Located::new(
             parsed.user_functions["identity"].body.location.clone(),
@@ -2206,38 +2287,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_secret_attribute_keeps_coalesce_undecided() {
-        let pending = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Deferred(DeferredValue::Unknown(
-                crate::resource::ApplyTimeUnknown::PendingReRead(
-                    crate::resource::PendingReRead::not_found(),
-                ),
-            )))
-            .into(),
-        ));
-        let mut bindings = ResolvedBindings::default();
-        bindings.set_with_completeness(
-            "holder",
-            HashMap::from([("comment".into(), pending)]),
-            BindingValueSource::Local,
-            BindingCompleteness::Complete,
-        );
-        let expression = coalesce(
-            Value::root_resource_ref("holder", "comment", vec![]),
-            Value::Concrete(ConcreteValue::String("fallback".into())),
-        );
-        let result = crate::validation::deferred_types::with_session_for_test(
-            &crate::parser::LoadedProviderContext::empty_for_test(),
-            |session| resolve_ref_value_status(&expression, &bindings, session),
-        )
-        .unwrap();
-        assert!(matches!(
-            result,
-            ValueResolution::Unknown(Value::Deferred(DeferredValue::Coalesce { .. }))
-        ));
-    }
-
-    #[test]
     fn coalesce_does_not_treat_explicit_unknown_as_absent() {
         let unknown_reason = crate::resource::ApplyTimeUnknown::PendingReRead(
             crate::resource::PendingReRead::incomplete("provider read incomplete"),
@@ -2268,7 +2317,8 @@ mod tests {
                         crate::resource::PendingReRead::incomplete("producer still running"),
                     ),
                 ))
-                .into(),
+                .try_into()
+                .unwrap(),
             ],
             source_line: 1.into(),
         });
@@ -2297,7 +2347,7 @@ mod tests {
         let expression = coalesce(
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::upper,
-                args: vec![Value::Concrete(ConcreteValue::Int(1)).into()],
+                args: vec![Value::Concrete(ConcreteValue::Int(1)).try_into().unwrap()],
                 source_line: 1.into(),
             }),
             Value::Concrete(ConcreteValue::String("fallback".into())),
@@ -2321,7 +2371,11 @@ mod tests {
             Value::root_resource_ref("r", "comment", Vec::new()),
             Value::Deferred(DeferredValue::Unavailable {
                 name: crate::builtins::BuiltinFunction::env,
-                args: vec![Value::Concrete(ConcreteValue::String(missing.into())).into()],
+                args: vec![
+                    Value::Concrete(ConcreteValue::String(missing.into()))
+                        .try_into()
+                        .unwrap(),
+                ],
                 reason: crate::resource::UnavailableReason::from_builtin_error(format!(
                     "environment variable '{missing}' is not set"
                 )),
@@ -2659,9 +2713,15 @@ mod tests {
         let computed = Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::lookup,
             args: vec![
-                Value::Concrete(ConcreteValue::Map(choices)).into(),
-                Value::root_resource_ref("selector", "key", vec![]).into(),
-                Value::Concrete(ConcreteValue::Map(IndexMap::new())).into(),
+                Value::Concrete(ConcreteValue::Map(choices))
+                    .try_into()
+                    .unwrap(),
+                Value::root_resource_ref("selector", "key", vec![])
+                    .try_into()
+                    .unwrap(),
+                Value::Concrete(ConcreteValue::Map(IndexMap::new()))
+                    .try_into()
+                    .unwrap(),
             ],
             source_line: 1.into(),
         });
@@ -2897,522 +2957,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved, Value::Concrete(ConcreteValue::String("1".into())));
-    }
-
-    #[test]
-    fn test_resolve_subscript_descends_into_secret_wrapped_map() {
-        // #2439: subscript on `Secret(Map)` must descend and re-wrap
-        // so plan-display redaction survives end-to-end.
-        let map: indexmap::IndexMap<String, Value> = vec![
-            (
-                "db_pwd".to_string(),
-                Value::Concrete(ConcreteValue::String("hunter2".into())),
-            ),
-            (
-                "api_key".to_string(),
-                Value::Concrete(ConcreteValue::String("xyz".into())),
-            ),
-        ]
-        .into_iter()
-        .collect();
-        let bindings = bindings_from(vec![(
-            "creds_binding",
-            vec![(
-                "creds",
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::Map(map))).into(),
-                )),
-            )],
-        )]);
-        let path = crate::resource::AccessPath::root_with_fields_and_subscripts(
-            "creds_binding",
-            "creds",
-            Vec::new(),
-            vec![crate::resource::Subscript::Str {
-                key: "db_pwd".into(),
-            }],
-        );
-        let ref_value = Value::Deferred(DeferredValue::ResourceRef { path });
-        let resolved = crate::validation::deferred_types::with_session_for_test(
-            &crate::parser::LoadedProviderContext::empty_for_test(),
-            |session| resolve_ref_value(&ref_value, &bindings, session),
-        )
-        .unwrap();
-        assert_eq!(
-            resolved,
-            Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("hunter2".into()))).into()
-            )),
-            "subscript on Secret(Map) must project the entry and re-wrap as Secret(String)"
-        );
-    }
-
-    #[test]
-    fn test_resolve_subscript_descends_into_secret_wrapped_list() {
-        // Symmetric with the map test: `Value::Secret(Box::new(
-        // Value::Concrete(ConcreteValue::List(...))))` + integer subscript projects the element
-        // and re-wraps the leaf as `Value::Secret`.
-        let bindings = bindings_from(vec![(
-            "secret_holder",
-            vec![(
-                "tokens",
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::List(vec![
-                        Value::Concrete(ConcreteValue::String("alpha".into())),
-                        Value::Concrete(ConcreteValue::String("beta".into())),
-                    ])))
-                    .into(),
-                )),
-            )],
-        )]);
-        let path = crate::resource::AccessPath::root_with_fields_and_subscripts(
-            "secret_holder",
-            "tokens",
-            Vec::new(),
-            vec![crate::resource::Subscript::Int { index: 1 }],
-        );
-        let ref_value = Value::Deferred(DeferredValue::ResourceRef { path });
-        let resolved = crate::validation::deferred_types::with_session_for_test(
-            &crate::parser::LoadedProviderContext::empty_for_test(),
-            |session| resolve_ref_value(&ref_value, &bindings, session),
-        )
-        .unwrap();
-        assert_eq!(
-            resolved,
-            Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("beta".into()))).into()
-            )),
-        );
-    }
-
-    #[test]
-    fn test_resolve_field_path_descends_into_secret_wrapped_map() {
-        // #2439 sibling: dot-form field access on `Secret(Map)` walks
-        // the same blind spot as the subscript path. Pin the symmetric
-        // fix so a regression that drops the field_path peel doesn't
-        // silently keep the ref.
-        let map: indexmap::IndexMap<String, Value> = vec![(
-            "db_pwd".to_string(),
-            Value::Concrete(ConcreteValue::String("hunter2".into())),
-        )]
-        .into_iter()
-        .collect();
-        let bindings = bindings_from(vec![(
-            "creds_binding",
-            vec![(
-                "creds",
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::Map(map))).into(),
-                )),
-            )],
-        )]);
-        let path = crate::resource::AccessPath::root_with_fields(
-            "creds_binding",
-            "creds",
-            vec!["db_pwd".to_string()],
-        );
-        let ref_value = Value::Deferred(DeferredValue::ResourceRef { path });
-        let resolved = crate::validation::deferred_types::with_session_for_test(
-            &crate::parser::LoadedProviderContext::empty_for_test(),
-            |session| resolve_ref_value(&ref_value, &bindings, session),
-        )
-        .unwrap();
-        assert_eq!(
-            resolved,
-            Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("hunter2".into()))).into()
-            )),
-        );
-    }
-
-    #[test]
-    fn review2_f2_resolving_secret_reference_matches_main_single_wrapper() {
-        let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("t".into()))).into(),
-        ));
-        let bindings = bindings_from(vec![("a", vec![("token", secret.clone())])]);
-        let value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::root_resource_ref("a", "token", vec![])).into(),
-        ));
-        let resolved = crate::validation::deferred_types::with_session_for_test(
-            &crate::parser::LoadedProviderContext::empty_for_test(),
-            |session| resolve_ref_value(&value, &bindings, session),
-        )
-        .unwrap();
-        assert_eq!(resolved, secret);
-    }
-
-    #[test]
-    fn test_resolve_subscript_descends_into_doubly_secret_wrapped_map() {
-        // Main's defensive stacked-wrapper fixture tested peel/rewrap depth.
-        // SecretPayload now collapses those layers. Navigation, hash bytes,
-        // provider plaintext and display retain the same observable value.
-        let map: indexmap::IndexMap<String, Value> = vec![(
-            "k".to_string(),
-            Value::Concrete(ConcreteValue::String("v".into())),
-        )]
-        .into_iter()
-        .collect();
-        let bindings = bindings_from(vec![(
-            "b",
-            vec![(
-                "creds",
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Deferred(DeferredValue::Secret(
-                        Box::new(Value::Concrete(ConcreteValue::Map(map))).into(),
-                    )))
-                    .into(),
-                )),
-            )],
-        )]);
-        let path = crate::resource::AccessPath::root_with_fields_and_subscripts(
-            "b",
-            "creds",
-            Vec::new(),
-            vec![crate::resource::Subscript::Str { key: "k".into() }],
-        );
-        let ref_value = Value::Deferred(DeferredValue::ResourceRef { path });
-        let resolved = crate::validation::deferred_types::with_session_for_test(
-            &crate::parser::LoadedProviderContext::empty_for_test(),
-            |session| resolve_ref_value(&ref_value, &bindings, session),
-        )
-        .unwrap();
-        assert_eq!(
-            resolved,
-            Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("v".into()))).into()
-            )),
-        );
-        assert_eq!(crate::value::format_value(&resolved), "(secret)");
-        assert_eq!(
-            crate::value::canonical_secret_hash_material(&resolved).unwrap(),
-            br#""v""#
-        );
-    }
-
-    #[test]
-    fn test_resolve_subscript_secret_wrapped_list_out_of_range_keeps_ref() {
-        // Parity with `test_resolve_subscript_out_of_range_keeps_ref`
-        // for the `Secret(List)` shape: out-of-range index keeps the
-        // original ref unchanged (the planner surfaces it as
-        // unresolved). Pin so a future refactor of the rewrap path
-        // can't accidentally wrap the kept ref in `Secret`.
-        let bindings = bindings_from(vec![(
-            "h",
-            vec![(
-                "tokens",
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
-                        ConcreteValue::String("only".into()),
-                    )])))
-                    .into(),
-                )),
-            )],
-        )]);
-        let path = crate::resource::AccessPath::root_with_fields_and_subscripts(
-            "h",
-            "tokens",
-            Vec::new(),
-            vec![crate::resource::Subscript::Int { index: 5 }],
-        );
-        let ref_value = Value::Deferred(DeferredValue::ResourceRef { path });
-        let resolved = crate::validation::deferred_types::with_session_for_test(
-            &crate::parser::LoadedProviderContext::empty_for_test(),
-            |session| resolve_ref_value(&ref_value, &bindings, session),
-        )
-        .unwrap();
-        assert_eq!(resolved, ref_value);
-    }
-
-    #[test]
-    fn test_resolve_subscript_secret_wrapped_map_missing_key_local_keeps_ref() {
-        // Local binding (DSL-side `let`) with a `Secret(Map)` value:
-        // a missing key keeps the ref unchanged because the value may
-        // not be resolved yet. Mirrors the non-secret local-missing
-        // path, just with the Secret peel.
-        let map: indexmap::IndexMap<String, Value> = vec![(
-            "known".to_string(),
-            Value::Concrete(ConcreteValue::String("v".into())),
-        )]
-        .into_iter()
-        .collect();
-        let bindings = bindings_from(vec![(
-            "h",
-            vec![(
-                "creds",
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::Map(map))).into(),
-                )),
-            )],
-        )]);
-        let path = crate::resource::AccessPath::root_with_fields_and_subscripts(
-            "h",
-            "creds",
-            Vec::new(),
-            vec![crate::resource::Subscript::Str {
-                key: "missing".into(),
-            }],
-        );
-        let ref_value = Value::Deferred(DeferredValue::ResourceRef { path });
-        let resolved = crate::validation::deferred_types::with_session_for_test(
-            &crate::parser::LoadedProviderContext::empty_for_test(),
-            |session| resolve_ref_value(&ref_value, &bindings, session),
-        )
-        .unwrap();
-        assert_eq!(resolved, ref_value);
-    }
-
-    #[test]
-    fn test_resolve_subscript_secret_wrapped_map_missing_key_upstream_errors() {
-        // Upstream binding with a `Secret(Map)` value: a missing key
-        // surfaces `missing_map_key_error` (concrete state, so a
-        // missing key is a real typo). Pin the error path through the
-        // peel so a refactor can't accidentally swallow it.
-        //
-        // #2501: the available-keys list must be redacted (entry count
-        // only, no key names) because the keys of a Secret(Map) leak
-        // shape — e.g. "this binding exports a `db_pwd`, an `api_key`".
-        use crate::binding_index::{BindingValueSource, ResolvedBindings};
-        let map: indexmap::IndexMap<String, Value> = vec![
-            (
-                "db_pwd".to_string(),
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String("v".into()))).into(),
-                )),
-            ),
-            (
-                "api_key".to_string(),
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String("v".into()))).into(),
-                )),
-            ),
-            (
-                "slack_token".to_string(),
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String("v".into()))).into(),
-                )),
-            ),
-        ]
-        .into_iter()
-        .collect();
-        let mut attrs = HashMap::new();
-        attrs.insert(
-            "creds".to_string(),
-            Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::Map(map))).into(),
-            )),
-        );
-        let mut bindings = ResolvedBindings::default();
-        bindings.set("h", attrs, BindingValueSource::Upstream);
-        let path = crate::resource::AccessPath::root_with_fields_and_subscripts(
-            "h",
-            "creds",
-            Vec::new(),
-            vec![crate::resource::Subscript::Str {
-                key: "missing".into(),
-            }],
-        );
-        let ref_value = Value::Deferred(DeferredValue::ResourceRef { path });
-        let result = crate::validation::deferred_types::with_session_for_test(
-            &crate::parser::LoadedProviderContext::empty_for_test(),
-            |session| resolve_ref_value(&ref_value, &bindings, session),
-        );
-        let err = result.expect_err("missing key in concrete upstream Secret(Map) must error");
-        assert_eq!(
-            err.to_string(),
-            "h.creds['missing']: key not found; available keys: <redacted, 3 entries>"
-        );
-        for k in ["db_pwd", "api_key", "slack_token"] {
-            assert!(
-                !err.to_string().contains(k),
-                "Secret(Map) key {k:?} leaked into error: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_resolve_field_path_secret_wrapped_map_missing_key_upstream_redacted() {
-        // #2501 sibling: dot-form field access (`creds.missing`) on a
-        // `Secret(Map)` upstream binding must also redact the available
-        // keys. The field_path walk and the subscript walk share the
-        // same `missing_map_key_error_redacted` helper, so both must
-        // emit the redacted message.
-        use crate::binding_index::{BindingValueSource, ResolvedBindings};
-        let map: indexmap::IndexMap<String, Value> = vec![
-            (
-                "db_pwd".to_string(),
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String("v".into()))).into(),
-                )),
-            ),
-            (
-                "api_key".to_string(),
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String("v".into()))).into(),
-                )),
-            ),
-        ]
-        .into_iter()
-        .collect();
-        let mut attrs = HashMap::new();
-        attrs.insert(
-            "creds".to_string(),
-            Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::Map(map))).into(),
-            )),
-        );
-        let mut bindings = ResolvedBindings::default();
-        bindings.set("h", attrs, BindingValueSource::Upstream);
-        let path = crate::resource::AccessPath::root_with_fields_and_subscripts(
-            "h",
-            "creds",
-            vec!["missing".to_string()],
-            Vec::new(),
-        );
-        let ref_value = Value::Deferred(DeferredValue::ResourceRef { path });
-        let err = crate::validation::deferred_types::with_session_for_test(
-            &crate::parser::LoadedProviderContext::empty_for_test(),
-            |session| resolve_ref_value(&ref_value, &bindings, session),
-        )
-        .expect_err("missing dot-form field in concrete upstream Secret(Map) must error");
-        assert_eq!(
-            err.to_string(),
-            "h.creds.missing: key not found; available keys: <redacted, 2 entries>"
-        );
-        for k in ["db_pwd", "api_key"] {
-            assert!(
-                !err.to_string().contains(k),
-                "Secret(Map) key {k:?} leaked into field_path error: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_resolve_subscript_secret_wrapped_empty_map_missing_key_upstream_redacted() {
-        // Edge case: an empty `Secret(Map)` still emits the redacted
-        // form (entry count = 0). Pins that the redacted helper does
-        // not fall back to the literal "<no keys>" branch, which would
-        // also be safe for an empty map but inconsistent with the
-        // populated-Secret message format.
-        use crate::binding_index::{BindingValueSource, ResolvedBindings};
-        let mut attrs = HashMap::new();
-        attrs.insert(
-            "creds".to_string(),
-            Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::Map(
-                    indexmap::IndexMap::new(),
-                )))
-                .into(),
-            )),
-        );
-        let mut bindings = ResolvedBindings::default();
-        bindings.set("h", attrs, BindingValueSource::Upstream);
-        let path = crate::resource::AccessPath::root_with_fields_and_subscripts(
-            "h",
-            "creds",
-            Vec::new(),
-            vec![crate::resource::Subscript::Str {
-                key: "missing".into(),
-            }],
-        );
-        let ref_value = Value::Deferred(DeferredValue::ResourceRef { path });
-        let err = crate::validation::deferred_types::with_session_for_test(
-            &crate::parser::LoadedProviderContext::empty_for_test(),
-            |session| resolve_ref_value(&ref_value, &bindings, session),
-        )
-        .expect_err("missing key in empty upstream Secret(Map) must error");
-        assert_eq!(
-            err.to_string(),
-            "h.creds['missing']: key not found; available keys: <redacted, 0 entries>"
-        );
-    }
-
-    #[test]
-    fn test_resolve_subscript_secret_wrapped_unresolved_inner_ref_stays_deferred() {
-        // Defensive: after the initial `resolve_ref_value(attr_value)`
-        // call, the `resolved` value can be a `Secret(ResourceRef)` if
-        // the inner ref points to an as-yet-unresolved binding. The
-        // peel/rewrap loops then expose the inner ResourceRef and the
-        // shared access primitive must preserve the Secret wrapper and
-        // retain the pending projection as Access — never strip the
-        // Secret tag or pretend the projection is concrete.
-        let mut h_attrs: HashMap<String, Value> = HashMap::new();
-        h_attrs.insert(
-            "creds".to_string(),
-            Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::root_resource_ref(
-                    "missing".to_string(),
-                    "x".to_string(),
-                    vec![],
-                ))
-                .into(),
-            )),
-        );
-        let mut bindings = crate::binding_index::ResolvedBindings::default();
-        bindings.set(
-            "h",
-            h_attrs,
-            crate::binding_index::BindingValueSource::Local,
-        );
-        let path = crate::resource::AccessPath::root_with_fields_and_subscripts(
-            "h",
-            "creds",
-            Vec::new(),
-            vec![crate::resource::Subscript::Str { key: "k".into() }],
-        );
-        let ref_value = Value::Deferred(DeferredValue::ResourceRef { path });
-        let resolved = crate::validation::deferred_types::with_session_for_test(
-            &crate::parser::LoadedProviderContext::empty_for_test(),
-            |session| resolve_ref_value(&ref_value, &bindings, session),
-        )
-        .unwrap();
-        assert_eq!(
-            resolved, ref_value,
-            "Secret(ResourceRef) projection must keep the outer ref unchanged"
-        );
-    }
-
-    #[test]
-    fn test_resolve_unresolved_secret_projection_with_hashed_sibling_stays_deferred() {
-        use crate::resource::SnapshotValue;
-
-        let hash = crate::value::redact_secrets_in_value(&Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "unrelated secret".into(),
-            )))
-            .into(),
-        )))
-        .unwrap();
-        let pending = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::root_resource_ref("missing", "x", vec![])).into(),
-        ));
-        let historical = SnapshotValue::Concrete(crate::resource::ConcreteValue::Map(
-            indexmap::IndexMap::from([
-                ("hash".into(), hash),
-                ("pending".into(), pending.to_snapshot()),
-            ]),
-        ));
-        let mut bindings = ResolvedBindings::default();
-        bindings.set_historical_with_completeness(
-            "h",
-            std::collections::BTreeMap::from([("creds".into(), historical)]),
-            crate::binding_index::BindingValueSource::Local,
-            BindingCompleteness::Incomplete,
-        );
-        let reference = Value::Deferred(DeferredValue::ResourceRef {
-            path: crate::resource::AccessPath::root_with_fields_and_subscripts(
-                "h",
-                "creds",
-                vec!["pending".into()],
-                vec![crate::resource::Subscript::Str { key: "k".into() }],
-            ),
-        });
-        let resolved = crate::validation::deferred_types::with_session_for_test(
-            &crate::parser::LoadedProviderContext::empty_for_test(),
-            |session| resolve_ref_value(&reference, &bindings, session),
-        )
-        .unwrap();
-        assert_eq!(resolved, reference);
     }
 
     #[test]
@@ -3692,13 +3236,16 @@ mod tests {
         let func = Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::join,
             args: vec![
-                Value::Concrete(ConcreteValue::String("-".into())).into(),
+                Value::Concrete(ConcreteValue::String("-".into()))
+                    .try_into()
+                    .unwrap(),
                 Value::Concrete(ConcreteValue::List(vec![
                     Value::Concrete(ConcreteValue::String("a".into())),
                     Value::Concrete(ConcreteValue::String("b".into())),
                     Value::Concrete(ConcreteValue::String("c".into())),
                 ]))
-                .into(),
+                .try_into()
+                .unwrap(),
             ],
             source_line: (0).into(),
         });
@@ -3728,12 +3275,15 @@ mod tests {
         let func = Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::join,
             args: vec![
-                Value::Concrete(ConcreteValue::String("-".into())).into(),
+                Value::Concrete(ConcreteValue::String("-".into()))
+                    .try_into()
+                    .unwrap(),
                 Value::Concrete(ConcreteValue::List(vec![
                     Value::Concrete(ConcreteValue::String("prefix".into())),
                     Value::root_resource_ref("vpc".to_string(), "id".to_string(), vec![]),
                 ]))
-                .into(),
+                .try_into()
+                .unwrap(),
             ],
             source_line: (0).into(),
         });
@@ -3766,8 +3316,12 @@ mod tests {
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::split,
                 args: vec![
-                    Value::Concrete(ConcreteValue::String(":".into())).into(),
-                    Value::root_resource_ref("queue", "arn", vec![]).into(),
+                    Value::Concrete(ConcreteValue::String(":".into()))
+                        .try_into()
+                        .unwrap(),
+                    Value::root_resource_ref("queue", "arn", vec![])
+                        .try_into()
+                        .unwrap(),
                 ],
                 source_line: (0).into(),
             }),
@@ -3805,8 +3359,12 @@ mod tests {
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::split,
                 args: vec![
-                    Value::Concrete(ConcreteValue::String(":".into())).into(),
-                    Value::root_resource_ref("queue", "arn", vec![]).into(),
+                    Value::Concrete(ConcreteValue::String(":".into()))
+                        .try_into()
+                        .unwrap(),
+                    Value::root_resource_ref("queue", "arn", vec![])
+                        .try_into()
+                        .unwrap(),
                 ],
                 source_line: (0).into(),
             }),
@@ -3847,8 +3405,12 @@ mod tests {
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::split,
                 args: vec![
-                    Value::Concrete(ConcreteValue::String("-".into())).into(),
-                    Value::root_resource_ref("q", "identifier", vec![]).into(),
+                    Value::Concrete(ConcreteValue::String("-".into()))
+                        .try_into()
+                        .unwrap(),
+                    Value::root_resource_ref("q", "identifier", vec![])
+                        .try_into()
+                        .unwrap(),
                 ],
                 source_line: (0).into(),
             }),
@@ -4066,13 +3628,16 @@ mod tests {
         let func = Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::join,
             args: vec![
-                Value::Concrete(ConcreteValue::String("-".into())).into(),
+                Value::Concrete(ConcreteValue::String("-".into()))
+                    .try_into()
+                    .unwrap(),
                 Value::Concrete(ConcreteValue::List(vec![Value::root_resource_ref(
                     "unknown".to_string(),
                     "id".to_string(),
                     vec![],
                 )]))
-                .into(),
+                .try_into()
+                .unwrap(),
             ],
             source_line: (0).into(),
         });
@@ -4193,7 +3758,8 @@ mod tests {
                         .to_string()
                         .into(),
                 ))
-                .into(),
+                .try_into()
+                .unwrap(),
             ],
             source_line: (0).into(),
         });
@@ -4224,8 +3790,12 @@ mod tests {
         let value = Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::join,
             args: vec![
-                Value::Concrete(ConcreteValue::String("-".into())).into(),
-                Value::root_resource_ref("vpc".to_string(), "tags".to_string(), vec![]).into(),
+                Value::Concrete(ConcreteValue::String("-".into()))
+                    .try_into()
+                    .unwrap(),
+                Value::root_resource_ref("vpc".to_string(), "tags".to_string(), vec![])
+                    .try_into()
+                    .unwrap(),
             ],
             source_line: (0).into(),
         });
@@ -4256,7 +3826,8 @@ mod tests {
                                 .to_string()
                                 .into(),
                         ))
-                        .into(),
+                        .try_into()
+                        .unwrap(),
                     ],
                     source_line: (0).into(),
                 }),
@@ -5050,6 +4621,74 @@ mod tests {
             "no alias when target absent → ref stays intact (existing PlanError surfaces it)"
         );
     }
+
+    #[test]
+    fn public_builtin_reads_admit_only_the_selected_observation() {
+        let mut bindings = ResolvedBindings::default();
+        bindings.set(
+            "source",
+            HashMap::from([(
+                "tags".into(),
+                Value::Concrete(ConcreteValue::Map(IndexMap::from([
+                    (
+                        "pub".into(),
+                        Value::Concrete(ConcreteValue::String("visible".into())),
+                    ),
+                    (
+                        "private".into(),
+                        Value::Deferred(DeferredValue::Secret(
+                            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                                ConcreteValue::Bool(true),
+                            )),
+                        )),
+                    ),
+                ]))),
+            )]),
+            BindingValueSource::Local,
+        );
+        let config = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let reference = |key: Option<&str>| {
+            Value::root_resource_ref(
+                "source",
+                "tags",
+                key.into_iter().map(str::to_owned).collect(),
+            )
+        };
+        let call = |name, value: Value| {
+            Value::Deferred(DeferredValue::FunctionCall {
+                name,
+                args: vec![value.try_into().unwrap()],
+                source_line: 0.into(),
+            })
+        };
+        for value in [
+            call(crate::builtins::BuiltinFunction::keys, reference(None)),
+            call(
+                crate::builtins::BuiltinFunction::upper,
+                reference(Some("private")),
+            ),
+        ] {
+            let error =
+                crate::validation::deferred_types::with_session_for_test(&config, |session| {
+                    resolve_ref_value(&value, &bindings, session)
+                })
+                .unwrap_err();
+            assert!(matches!(error, ResolutionError::SecretInPublicPosition(_)));
+        }
+        let value = call(
+            crate::builtins::BuiltinFunction::upper,
+            reference(Some("pub")),
+        );
+        let resolved =
+            crate::validation::deferred_types::with_session_for_test(&config, |session| {
+                resolve_ref_value(&value, &bindings, session)
+            })
+            .unwrap();
+        assert_eq!(
+            resolved,
+            Value::Concrete(ConcreteValue::String("VISIBLE".into()))
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5074,9 +4713,10 @@ mod runtime_provider_type_tests {
             let mut function = parsed.user_functions.shift_remove("f").unwrap();
             function.body.source_file = Some(std::path::PathBuf::from("/project/functions.crn"));
             let arguments = [crate::resource::FunctionArgument::from_value(
-                crate::resource::AuthoredValue::Concrete(
+                crate::resource::PublicValue::admit(crate::resource::AuthoredValue::Concrete(
                     crate::resource::AuthoredConcreteValue::String("bad".into()),
-                ),
+                ))
+                .unwrap(),
             )];
             let bindings = ResolvedBindings::for_authored_validation(&parsed);
             let loaded = ProviderContext {

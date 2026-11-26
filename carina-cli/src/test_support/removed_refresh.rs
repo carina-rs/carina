@@ -240,12 +240,13 @@ async fn removed_no_refresh_saved_plan_apply() {
                 "token".into(),
                 carina_core::resource::Value::Deferred(
                     carina_core::resource::DeferredValue::Secret(
-                        Box::new(carina_core::resource::Value::Concrete(
-                            carina_core::resource::ConcreteValue::String(
-                                "historical-secret".into(),
+                        carina_core::resource::SecretPayload::from_observation(
+                            carina_core::resource::Value::Concrete(
+                                carina_core::resource::ConcreteValue::String(
+                                    "historical-secret".into(),
+                                ),
                             ),
-                        ))
-                        .into(),
+                        ),
                     ),
                 ),
             )]),

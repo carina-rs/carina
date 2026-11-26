@@ -160,6 +160,7 @@ impl Eq for IntegerOperatorSpan {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntegerOperandError {
+    Public(crate::resource::SecretInPublicPosition),
     NonInteger {
         side: IntegerOperandSide,
         actual: &'static str,
@@ -187,6 +188,7 @@ impl fmt::Display for IntegerOperandSide {
 impl fmt::Display for IntegerOperandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Public(error) => error.fmt(f),
             Self::NonInteger { side, actual } => {
                 write!(f, "{side} operand must be Int, got {actual}")
             }
@@ -201,6 +203,7 @@ impl std::error::Error for IntegerOperandError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntegerExpressionError {
+    Public(crate::resource::SecretInPublicPosition),
     Operand(IntegerOperandError),
     Evaluation(IntegerArithmeticError),
     SecretEvaluation(IntegerArithmeticError),
@@ -210,6 +213,7 @@ impl fmt::Display for IntegerExpressionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Operand(error) => error.fmt(f),
+            Self::Public(error) => error.fmt(f),
             Self::Evaluation(error) => error.fmt(f),
             Self::SecretEvaluation(_error) => {
                 f.write_str("integer arithmetic on a secret operand failed")
@@ -219,6 +223,14 @@ impl fmt::Display for IntegerExpressionError {
 }
 
 impl std::error::Error for IntegerExpressionError {}
+impl From<IntegerOperandError> for IntegerExpressionError {
+    fn from(error: IntegerOperandError) -> Self {
+        match error {
+            IntegerOperandError::Public(error) => Self::Public(error),
+            error => Self::Operand(error),
+        }
+    }
+}
 
 /// A sealed, structurally valid deferred integer expression.
 #[derive(Debug, Clone)]
@@ -369,12 +381,11 @@ fn evaluate_integer_values_inner<P, B: BindingAddress>(
 where
     P: ValueKind + PlaceholderKind,
 {
-    crate::resource::with_secret_values([lhs, rhs], |values| {
-        let mut values = values.into_iter();
-        let lhs = values.next().expect("two integer operands");
-        let rhs = values.next().expect("two integer operands");
-        validate(&lhs, IntegerOperandSide::Left).map_err(IntegerExpressionError::Operand)?;
-        validate(&rhs, IntegerOperandSide::Right).map_err(IntegerExpressionError::Operand)?;
+    (|| {
+        let lhs = crate::resource::PublicValue::admit(lhs)?.into_value();
+        let rhs = crate::resource::PublicValue::admit(rhs)?.into_value();
+        validate(&lhs, IntegerOperandSide::Left).map_err(IntegerExpressionError::from)?;
+        validate(&rhs, IntegerOperandSide::Right).map_err(IntegerExpressionError::from)?;
         let literal_integer = |value: &Value<P, B>| {
             if !matches!(value, Value::Concrete(ConcreteValue::Int(_))) {
                 return None;
@@ -406,7 +417,7 @@ where
                 operator_span,
             })),
         })
-    })
+    })()
 }
 
 fn concrete_integer<P: PlaceholderKind, B: BindingAddress>(
@@ -417,7 +428,7 @@ fn concrete_integer<P: PlaceholderKind, B: BindingAddress>(
             crate::resource::knowledge::KnownView::Int(value) => Some(value),
             _ => None,
         },
-        |secret| secret.integer_operand(),
+        |_| None,
     )
 }
 
@@ -454,11 +465,12 @@ fn validate_operand_shape_at_stage<P: ValueKind, B: BindingAddress>(
     side: IntegerOperandSide,
     admission: IntegerOperandAdmission,
 ) -> Result<(), IntegerOperandError> {
+    crate::resource::PublicValue::admit(value.clone()).map_err(IntegerOperandError::Public)?;
     match value {
         Value::Concrete(ConcreteValue::Int(_)) => Ok(()),
-        Value::Deferred(DeferredValue::Secret(inner)) => inner.try_inspect(|secret_value| {
-            validate_operand_shape_at_stage(secret_value, side, admission)
-        }),
+        Value::Deferred(DeferredValue::Secret(_)) => Err(IntegerOperandError::Public(
+            crate::resource::SecretInPublicPosition,
+        )),
         Value::Deferred(DeferredValue::ModuleIf(deferred)) => {
             validate_operand_shape_at_stage(deferred.then_value(), side, admission)?;
             validate_operand_shape_at_stage(deferred.else_value(), side, admission)
@@ -684,6 +696,18 @@ impl<P: ValueShape, B: BindingAddress> ValidatedIntegerExpr<P, B> {
     }
 }
 
+impl From<crate::resource::SecretInPublicPosition> for IntegerExpressionError {
+    fn from(error: crate::resource::SecretInPublicPosition) -> Self {
+        Self::Public(error)
+    }
+}
+
+impl<P: ValueShape, B: BindingAddress> ValidatedIntegerExpr<P, B> {
+    pub(crate) fn admission_operands(&self) -> [&Value<P, B>; 2] {
+        [&self.lhs, &self.rhs]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,31 +715,6 @@ mod tests {
         AbsoluteBindingAddress, AccessPath, ApplyTimeUnknown, NoPlaceholder, ParserPlaceholder,
         RelativeBindingName,
     };
-
-    #[test]
-    fn review2_f3_deferred_arithmetic_peels_secret_operands_like_main() {
-        let reference: Value<NoPlaceholder, RelativeBindingName> =
-            Value::Deferred(DeferredValue::ResourceRef {
-                path: AccessPath::new("p", "n"),
-            });
-        let result = evaluate_integer_values(
-            Value::Deferred(DeferredValue::Secret(Box::new(reference.clone()).into())),
-            IntegerOp::Subtract,
-            Value::Concrete(ConcreteValue::Int(1)),
-            IntegerOperatorSpan::synthetic(),
-        )
-        .unwrap();
-        let Value::Deferred(DeferredValue::Secret(payload)) = result else {
-            panic!("expected secret arithmetic")
-        };
-        let Value::Deferred(DeferredValue::IntegerArithmetic(expression)) =
-            payload.expose_plaintext()
-        else {
-            panic!("expected deferred arithmetic")
-        };
-        assert_eq!(expression.lhs(), &reference);
-        assert_eq!(expression.rhs(), &Value::Concrete(ConcreteValue::Int(1)));
-    }
 
     #[test]
     fn checked_evaluator_covers_zero_sign_and_overflow_edges() {
@@ -771,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_construction_is_structural_and_secret_taint_is_preserved() {
+    fn deferred_construction_is_structural_and_rejects_protected_operands() {
         let reference: Value<NoPlaceholder, RelativeBindingName> =
             Value::Deferred(DeferredValue::ResourceRef {
                 path: AccessPath::new("source", "seconds"),
@@ -799,19 +798,17 @@ mod tests {
             [RelativeBindingName::new("source")].into()
         );
 
-        let secret = Value::Deferred(DeferredValue::Secret(Box::new(reference).into()));
-        let result = evaluate_integer_values(
+        let secret = Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(reference),
+        ));
+        let error = evaluate_integer_values(
             secret,
             IntegerOp::Subtract,
             Value::Concrete(ConcreteValue::Int(1)),
             IntegerOperatorSpan::synthetic(),
         )
-        .unwrap();
-        assert!(matches!(
-            result,
-            Value::Deferred(DeferredValue::Secret(inner))
-                if matches!(inner.expose_plaintext(), Value::Deferred(DeferredValue::IntegerArithmetic(_)))
-        ));
+        .unwrap_err();
+        assert!(matches!(error, IntegerExpressionError::Public(_)));
     }
 
     #[test]
@@ -960,46 +957,5 @@ mod tests {
                 actual: "String",
             })
         );
-    }
-
-    #[test]
-    fn secret_operand_evaluation_failures_are_masked() {
-        for (lhs, op, rhs, expected) in [
-            (
-                1,
-                IntegerOp::Divide,
-                0,
-                IntegerArithmeticError::DivideByZero,
-            ),
-            (
-                1,
-                IntegerOp::Remainder,
-                0,
-                IntegerArithmeticError::RemainderByZero,
-            ),
-            (
-                i64::MAX,
-                IntegerOp::Add,
-                1,
-                IntegerArithmeticError::Overflow,
-            ),
-        ] {
-            let error = evaluate_integer_values::<NoPlaceholder, AbsoluteBindingAddress>(
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::Int(lhs))).into(),
-                )),
-                op,
-                Value::Concrete(ConcreteValue::Int(rhs)),
-                IntegerOperatorSpan::synthetic(),
-            )
-            .expect_err("checked arithmetic failure must remain an error");
-
-            assert_eq!(error, IntegerExpressionError::SecretEvaluation(expected));
-            assert_eq!(
-                error.to_string(),
-                "integer arithmetic on a secret operand failed",
-                "{lhs} {op} {rhs} must not reveal the failure kind"
-            );
-        }
     }
 }

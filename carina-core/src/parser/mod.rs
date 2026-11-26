@@ -227,4 +227,66 @@ pub(crate) use ast::resolve_loop_directive_value;
 pub(crate) use types::bare_type_for_test;
 
 #[cfg(feature = "test-utils")]
-pub(crate) use resolve::{RESOLUTION_EVENTS, STORAGE_EVENTS, SecretStorageOperand};
+pub(crate) use resolve::{RESOLUTION_EVENTS, STORAGE_EVENTS};
+
+/// Native observation fixtures may contain protected collections and elements;
+/// authored expressions cannot use those as ordinary values.
+#[cfg(test)]
+pub(crate) fn observed_expression_for_test(expression: &str) -> crate::resource::ExpandedValue {
+    use crate::resource::{
+        ExpandedConcreteValue as ConcreteValue, ExpandedDeferredValue as DeferredValue,
+        ExpandedValue as Value, SecretPayload,
+    };
+    let mut root = grammar::parse_rule_for_test(Rule::expression, expression)
+        .unwrap()
+        .next()
+        .unwrap();
+    loop {
+        if !matches!(
+            root.as_rule(),
+            Rule::expression
+                | Rule::coalesce_expr
+                | Rule::pipe_expr
+                | Rule::compose_expr
+                | Rule::additive_expr
+                | Rule::multiplicative_expr
+                | Rule::postfix_expr
+                | Rule::primary
+        ) {
+            break;
+        }
+        let mut children = root.clone().into_inner();
+        let Some(child) = children.next() else {
+            break;
+        };
+        if children.next().is_some() {
+            break;
+        }
+        root = child;
+    }
+    if root.as_rule() == Rule::list {
+        return Value::Concrete(ConcreteValue::List(
+            root.into_inner()
+                .map(|item| observed_expression_for_test(item.as_str()))
+                .collect(),
+        ));
+    }
+    if root.as_rule() == Rule::function_call {
+        let mut children = root.clone().into_inner();
+        if children.next().unwrap().as_str() == "secret" {
+            let payload = children.next().unwrap();
+            assert!(children.next().is_none());
+            return Value::Deferred(DeferredValue::Secret(SecretPayload::from_observation(
+                observed_expression_for_test(payload.as_str()),
+            )));
+        }
+    }
+    let mut file = crate::parser::parse_and_resolve(&format!("let value = {expression}")).unwrap();
+    file.variables
+        .shift_remove("value")
+        .unwrap()
+        .into_value()
+        .resolve_root(&crate::resource::RootScope::new())
+        .into_expanded()
+        .unwrap()
+}

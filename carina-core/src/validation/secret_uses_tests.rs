@@ -386,12 +386,13 @@ fn module_handle_outputs_select_public_and_private_siblings() {
     use crate::resource::{ModuleInstanceScope, RootScope};
     let root = RootScope::new();
     let scope = ModuleInstanceScope::for_call("m", Some("inst"), "inst");
-    let template = syntax(
+    let mut template = syntax(
         &(source(r#"comment = secret("x") tags = { private = secret("y") pub = "public" }"#)
             + "attributes { out: mock.test.resource = src }"),
         "module/main.crn",
     )
     .map_bindings(&mut |binding| scope.resolve(binding));
+    template.instantiate_secret_outputs(scope.binding_identity());
     for (expression, rejects) in [
         ("inst.out.comment", true),
         (r#"inst.out.tags["private"]"#, true),
@@ -412,12 +413,14 @@ fn module_handle_outputs_select_public_and_private_siblings() {
     // the private resource let that happens to have the same spelling.
     let mut inventory = syntax(&resource("comment = inst.src.comment"), "main.crn")
         .map_bindings(&mut |binding| root.resolve(binding));
-    inventory.extend(syntax(
+    let mut collision_template = syntax(
         &(source(r#"comment = secret("x")"#)
             + "let other = mock.test.resource { comment = \"public\" }\nattributes { src: mock.test.resource = other }\n"
             + &resource("comment = src.comment")),
         "module/main.crn",
-    ).map_bindings(&mut |binding| scope.resolve(binding)));
+    ).map_bindings(&mut |binding| scope.resolve(binding));
+    collision_template.instantiate_secret_outputs(scope.binding_identity());
+    inventory.extend(collision_template);
     let report = inventory.secret_uses().judge(None);
     assert_eq!(report.findings().len(), 1, "{report:?}");
     assert_eq!(

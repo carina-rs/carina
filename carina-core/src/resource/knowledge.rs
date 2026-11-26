@@ -166,7 +166,11 @@ mod decision_contract {
         ));
         assert!(!proof.permits_static_evaluation());
         let protected: Value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::root_resource_ref("producer", "identifier", vec![])).into(),
+            crate::resource::SecretPayload::from_observation(Value::root_resource_ref(
+                "producer",
+                "identifier",
+                vec![],
+            )),
         ));
         let proof = protected
             .knowledge(&KnowledgeContext::validation())
@@ -193,7 +197,9 @@ mod decision_contract {
                 false,
             ),
         ] {
-            let value: Value = Value::Deferred(DeferredValue::Secret(Box::new(inner).into()));
+            let value: Value = Value::Deferred(DeferredValue::Secret(
+                crate::resource::SecretPayload::from_observation(inner),
+            ));
             let proof = value
                 .knowledge(&KnowledgeContext::validation())
                 .map(|proof| proof.into_classification())
@@ -320,54 +326,6 @@ mod decision_contract {
     }
 
     #[test]
-    fn reference_cycles_use_selector_identity_not_redacted_display() {
-        use crate::binding_index::{BindingCompleteness, BindingValueSource};
-        use crate::resource::{RedactedSecretHash, SnapshotValue};
-        let parsed = crate::parser::parse(
-            "let first = secret(producer.items['first'])\nlet second = secret(producer.items['second'])",
-            &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
-        ).unwrap();
-        let values = ["first", "second"].map(|name| {
-            parsed.variables[name]
-                .clone()
-                .resolve_root(&crate::resource::RootScope::new())
-                .into_expanded()
-                .unwrap()
-        });
-        assert_eq!(format!("{:?}", values[0]), format!("{:?}", values[1]));
-        assert_ne!(values[0], values[1]);
-        let alias = values[1].clone();
-        let digest = RedactedSecretHash::from_encoded_digest(&format!(
-            "argon2-legacy:73616c74:{}",
-            "ab".repeat(32)
-        ))
-        .unwrap();
-        // A historical hash forces selection before conversion. The first key
-        // refers to the second; neither key is a cycle, despite equal display.
-        let snapshot: SnapshotValue = Value::Concrete(ConcreteValue::Map(IndexMap::from([
-            ("first".into(), alias.to_snapshot()),
-            (
-                "second".into(),
-                Value::Concrete(ConcreteValue::Int(7)).to_snapshot(),
-            ),
-            ("unrelated_hash".into(), SnapshotValue::redacted(digest)),
-        ])));
-        let mut bindings = ResolvedBindings::default();
-        bindings.set_historical_with_completeness(
-            "producer",
-            std::collections::BTreeMap::from([("items".into(), snapshot)]),
-            BindingValueSource::Local,
-            BindingCompleteness::Complete,
-        );
-        let value = &values[0];
-        let proof = value.knowledge(&KnowledgeContext::plan(&bindings));
-        assert!(
-            matches!(proof, Ok(ref proof) if proof.sites().all(|site| site.phase() == Phase::Plan)),
-            "{proof:?}"
-        );
-    }
-
-    #[test]
     fn sites_enumerate_leaf_paths_without_losing_map_key_identity() {
         let value: Value = Value::Concrete(ConcreteValue::Map(IndexMap::from([(
             "outer.key".into(),
@@ -483,6 +441,7 @@ impl<B: BindingAddress> std::error::Error for PhaseViolation<B> {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvaluationKind {
+    AuthoredSecret,
     Coalesce,
     IntegerArithmetic,
     Interpolation,
@@ -1182,41 +1141,6 @@ mod kernel {
 
 impl super::secret_payload::SealedSecretReadResult for kernel::IterableCollection {}
 impl SecretReadResult for kernel::IterableCollection {}
-impl<P: PlaceholderKind, B: BindingAddress> ProtectedSecret<'_, P, B> {
-    pub(crate) fn integer_operand(&self) -> Option<i64> {
-        self.payload.visit(|value| {
-            value
-                .knowledge(&KnowledgeContext::validation())
-                .map(|proof| proof.into_classification())
-                .ok()
-                .and_then(|value| value.into_known().ok())
-                .and_then(|value| {
-                    value.visit(
-                        |value| match value {
-                            KnownView::Int(value) => Some(value),
-                            _ => None,
-                        },
-                        |secret| secret.integer_operand(),
-                    )
-                })
-        })
-    }
-    pub(crate) fn interpolation_literal(&self) -> Option<ValueString> {
-        self.payload
-            .try_project_plaintext(|value| {
-                value
-                    .knowledge(&KnowledgeContext::validation())
-                    .map(|proof| proof.into_classification())
-                    .ok()
-                    .and_then(|value| value.into_known().ok())
-                    .as_ref()
-                    .and_then(super::value_into_literal)
-                    .map(|(text, _)| text)
-                    .ok_or(())
-            })
-            .ok()
-    }
-}
 impl<P: PlaceholderKind> ProtectedSecret<'_, P, AbsoluteBindingAddress> {
     pub(crate) fn require_known_for_serialization(
         &self,
@@ -2675,11 +2599,11 @@ impl<P: PlaceholderKind, B: BindingAddress> Value<P, B> {
         let projected = self
             .clone()
             .try_map_placeholder(&mut |placeholder| {
-                Ok::<_, std::convert::Infallible>(Value::Deferred(DeferredValue::Placeholder(
+                Ok::<_, super::SecretInPublicPosition>(Value::Deferred(DeferredValue::Placeholder(
                     placeholder.into_preview(),
                 )))
             })
-            .unwrap_or_else(|never| match never {});
+            .expect("preview preserves public function arguments");
         super::binding_address::input_preview(projected)
     }
 
@@ -3019,6 +2943,22 @@ fn classify_value<
                     }),
                 }));
             }
+            if payload.is_pending() && matches!(inner, Classification::Known(_)) {
+                return Ok(Classification::Pending(Pending {
+                    source: value,
+                    failure: None,
+                    phase: Phase::Plan,
+                    reason: PendingReason::Evaluation(EvaluationKind::AuthoredSecret),
+                    wait_on: WaitOn::Evaluation(EvaluationKind::AuthoredSecret),
+                    node: Arc::new(kernel::PendingNode::Secret {
+                        protected: ProtectedSecret {
+                            payload,
+                            evidence: Arc::new(inner.clone()),
+                        },
+                        inner: Box::new(inner),
+                    }),
+                }));
+            }
             match inner {
                 inner @ Classification::Known(_) => known(N::Secret(ProtectedSecret {
                     payload,
@@ -3173,7 +3113,6 @@ fn classify_value<
                             Classification::Pending(_) | Classification::Failed(_) => false,
                         },
                         F::cidr_subnet
-                        | F::decrypt
                         | F::env
                         | F::join
                         | F::max
@@ -3582,7 +3521,11 @@ mod classification_contract {
         .unwrap();
         let builtin: V = Value::Deferred(DeferredValue::FunctionCall {
             name: BuiltinFunction::upper,
-            args: vec![Value::Concrete(ConcreteValue::String("text".into())).into()],
+            args: vec![
+                Value::Concrete(ConcreteValue::String("text".into()))
+                    .try_into()
+                    .unwrap(),
+            ],
             source_line: 0.into(),
         });
         for (value, kind) in [
@@ -3627,6 +3570,7 @@ mod classification_contract {
         )
         .unwrap();
         let Classification::Pending(choice) = parsed.variables["choice"]
+            .as_value()
             .knowledge(&KnowledgeContext::validation())
             .map(|proof| proof.into_classification())
             .unwrap()
@@ -3818,136 +3762,6 @@ mod selection_tests {
             }
         }
     }
-    #[test]
-    fn real_secret_selection_paths_preserve_diagnostic_boundaries() {
-        let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
-        let mut actual = Vec::new();
-        for (case, expression) in [
-            "secret(missing.value['PRIVATE_SELECTION_SECRET_KEY'])",
-            "secret((missing.value ?? { PRIVATE_SELECTION_SECRET_KEY = future.identifier })['PRIVATE_SELECTION_SECRET_KEY'])",
-            "secret((missing ?? { PRIVATE_SELECTION_SECRET_KEY = future.identifier })['PRIVATE_SELECTION_SECRET_KEY'])",
-            "secret(lookup(missing.value, 'PRIVATE_SELECTION_SECRET_KEY', future.identifier))",
-            "secret(identity(missing.value)['PRIVATE_SELECTION_SECRET_KEY'])",
-        ].into_iter().enumerate() {
-            let source = format!("fn identity(x) {{ x }}\nlet result = {expression}\n");
-            match crate::parser::parse(&source, &context) {
-                Ok(parsed) => {
-                    let value = parsed.variables["result"].clone().resolve_root(&super::super::RootScope::new()).into_expanded().unwrap();
-                    let bindings = ResolvedBindings::default();
-                    let proof = value.knowledge(&KnowledgeContext::plan(&bindings)).unwrap().into_classification();
-                    let violation = proof.module_iteration_violation().expect("pending apply-time Secret has the production shape violation");
-                    let violation_display = violation.to_string();
-                    let violation_debug = format!("{violation:?}");
-                    let sites = proof.sites().map(|site| {
-                        let debug = format!("{site:?}");
-                        let inspected = site.inspect::<(), String>(|path, _, _| Err(path.to_string())).unwrap_err();
-                        let surfaces = [debug, violation_display.clone(), violation_debug.clone(), inspected];
-                        for rendered in &surfaces {
-                            assert!(!rendered.contains("PRIVATE_SELECTION_SECRET_KEY"), "PUBLIC SURFACE PLAINTEXT LEAK, case {case}: {rendered}");
-                        }
-                        surfaces
-                    }).collect::<Vec<_>>();
-                    actual.push(sites);
-                }
-                Err(error) => {
-                    let rendered = format!("{error:?} {error}");
-                    assert!(!rendered.contains("PRIVATE_SELECTION_SECRET_KEY"), "PUBLIC SURFACE PLAINTEXT LEAK, case {case}: {rendered}");
-                    actual.push(vec![[error.to_string(), String::new(), String::new(), String::new()]]);
-                }
-            }
-        }
-        let expected: Vec<Vec<[String; 4]>> = serde_json::from_str(r#"[
-  [
-    [
-      "PendingSite { phase: Apply, reason: ResourceSelection, scope: Secret, guard: Required, .. }",
-      "requires ShapeForPlan, available at Apply (protected value)",
-      "PhaseViolation { required: ShapeForPlan, site: PendingSite { phase: Apply, reason: ResourceSelection, scope: Secret, guard: Required, .. } }",
-      "invalid value inside secret(...)"
-    ]
-  ],
-  [
-    [
-      "PendingSite { phase: Apply, reason: Evaluation(Access), scope: Secret, guard: Required, .. }",
-      "requires ShapeForPlan, available at Apply (protected value)",
-      "PhaseViolation { required: ShapeForPlan, site: PendingSite { phase: Apply, reason: Evaluation(Access), scope: Secret, guard: Required, .. } }",
-      "invalid value inside secret(...)"
-    ],
-    [
-      "PendingSite { phase: Apply, reason: Evaluation(Coalesce), scope: Secret, guard: Required, .. }",
-      "requires ShapeForPlan, available at Apply (protected value)",
-      "PhaseViolation { required: ShapeForPlan, site: PendingSite { phase: Apply, reason: Evaluation(Access), scope: Secret, guard: Required, .. } }",
-      "invalid value inside secret(...)"
-    ],
-    [
-      "PendingSite { phase: Apply, reason: ResourceSelection, scope: Secret, guard: Required, .. }",
-      "requires ShapeForPlan, available at Apply (protected value)",
-      "PhaseViolation { required: ShapeForPlan, site: PendingSite { phase: Apply, reason: Evaluation(Access), scope: Secret, guard: Required, .. } }",
-      "invalid value inside secret(...)"
-    ],
-    [
-      "PendingSite { phase: Apply, reason: ResourceSelection, scope: Secret, guard: CoalesceFallback, .. }",
-      "requires ShapeForPlan, available at Apply (protected value)",
-      "PhaseViolation { required: ShapeForPlan, site: PendingSite { phase: Apply, reason: Evaluation(Access), scope: Secret, guard: Required, .. } }",
-      "invalid value inside secret(...)"
-    ]
-  ],
-  [
-    [
-      "Invalid expression at line 2, column 14",
-      "",
-      "",
-      ""
-    ]
-  ],
-  [
-    [
-      "PendingSite { phase: Apply, reason: Evaluation(Builtin), scope: Secret, guard: Required, .. }",
-      "requires ShapeForPlan, available at Apply (protected value)",
-      "PhaseViolation { required: ShapeForPlan, site: PendingSite { phase: Apply, reason: Evaluation(Builtin), scope: Secret, guard: Required, .. } }",
-      "invalid value inside secret(...)"
-    ],
-    [
-      "PendingSite { phase: Apply, reason: ResourceSelection, scope: Secret, guard: Required, .. }",
-      "requires ShapeForPlan, available at Apply (protected value)",
-      "PhaseViolation { required: ShapeForPlan, site: PendingSite { phase: Apply, reason: Evaluation(Builtin), scope: Secret, guard: Required, .. } }",
-      "invalid value inside secret(...)"
-    ],
-    [
-      "PendingSite { phase: Apply, reason: ResourceSelection, scope: Secret, guard: Required, .. }",
-      "requires ShapeForPlan, available at Apply (protected value)",
-      "PhaseViolation { required: ShapeForPlan, site: PendingSite { phase: Apply, reason: Evaluation(Builtin), scope: Secret, guard: Required, .. } }",
-      "invalid value inside secret(...)"
-    ]
-  ],
-  [
-    [
-      "PendingSite { phase: Apply, reason: Evaluation(Access), scope: Secret, guard: Required, .. }",
-      "requires ShapeForPlan, available at Apply (protected value)",
-      "PhaseViolation { required: ShapeForPlan, site: PendingSite { phase: Apply, reason: Evaluation(Access), scope: Secret, guard: Required, .. } }",
-      "invalid value inside secret(...)"
-    ],
-    [
-      "PendingSite { phase: Apply, reason: Evaluation(UserFunction), scope: Secret, guard: Required, .. }",
-      "requires ShapeForPlan, available at Apply (protected value)",
-      "PhaseViolation { required: ShapeForPlan, site: PendingSite { phase: Apply, reason: Evaluation(Access), scope: Secret, guard: Required, .. } }",
-      "invalid value inside secret(...)"
-    ],
-    [
-      "PendingSite { phase: Apply, reason: ResourceSelection, scope: Secret, guard: Required, .. }",
-      "requires ShapeForPlan, available at Apply (protected value)",
-      "PhaseViolation { required: ShapeForPlan, site: PendingSite { phase: Apply, reason: Evaluation(Access), scope: Secret, guard: Required, .. } }",
-      "invalid value inside secret(...)"
-    ],
-    [
-      "PendingSite { phase: Apply, reason: Evaluation(UserFunction), scope: Secret, guard: Required, .. }",
-      "requires ShapeForPlan, available at Apply (protected value)",
-      "PhaseViolation { required: ShapeForPlan, site: PendingSite { phase: Apply, reason: Evaluation(Access), scope: Secret, guard: Required, .. } }",
-      "invalid value inside secret(...)"
-    ]
-  ]
-]"#).unwrap();
-        assert_eq!(actual, expected);
-    }
 }
 
 pub(crate) fn join_known_values<B: BindingAddress>(
@@ -3991,52 +3805,34 @@ pub(crate) fn join_known_values<B: BindingAddress>(
             .into())
         },
     )?;
-    let contains_secret = rendered.iter().any(|(_, secret)| *secret);
     let text = rendered
         .iter()
-        .map(|(text, _)| text.expose_plaintext())
+        .map(|text| text.expose_plaintext())
         .collect::<Vec<_>>()
         .join(separator.expose_plaintext());
-    let text = ValueString::derived_from(
-        text,
-        std::iter::once(&separator).chain(rendered.iter().map(|(text, _)| text)),
-    );
+    let text = ValueString::derived_from(text, std::iter::once(&separator).chain(rendered.iter()));
     let value = Value::Concrete(ConcreteValue::String(text));
-    Ok(if contains_secret {
-        Value::Deferred(DeferredValue::Secret(Box::new(value).into()))
-    } else {
-        value
-    })
+    Ok(value)
 }
+
 fn join_scalar<B: BindingAddress>(
     value: &KnownValue<'_, NoPlaceholder, B>,
-) -> Result<(ValueString, bool), ResolutionError> {
+) -> Result<ValueString, ResolutionError> {
     value.visit(
         |view| match view {
-            KnownView::String(value) => Ok((value.clone(), false)),
-            KnownView::EnumIdentifier(value) => Ok((value.as_str().into(), false)),
-            KnownView::CanonicalEnum(value) => Ok((value.api_value().into(), false)),
-            KnownView::Int(value) => Ok((value.to_string().into(), false)),
-            KnownView::Float(value) => Ok((value.to_string().into(), false)),
-            KnownView::Bool(value) => Ok((value.to_string().into(), false)),
-            KnownView::Duration(value) => Ok((crate::value::render_duration(value).into(), false)),
+            KnownView::String(value) => Ok(value.clone()),
+            KnownView::EnumIdentifier(value) => Ok(value.as_str().into()),
+            KnownView::CanonicalEnum(value) => Ok(value.api_value().into()),
+            KnownView::Int(value) => Ok(value.to_string().into()),
+            KnownView::Float(value) => Ok(value.to_string().into()),
+            KnownView::Bool(value) => Ok(value.to_string().into()),
+            KnownView::Duration(value) => Ok(crate::value::render_duration(value).into()),
             KnownView::List(_) | KnownView::Map(_) | KnownView::StringList(_) => Err(format!(
                 "join() list elements must be scalar, got {}",
                 crate::builtins::value_type_name(&value.to_value())
             )
             .into()),
         },
-        |secret| {
-            let (text, _) = secret.payload.try_project_plaintext(|value| {
-                let known = value
-                    .knowledge(&KnowledgeContext::validation())
-                    .map_err(ResolutionError::from)?
-                    .into_classification()
-                    .into_known()
-                    .map_err(|_| "join() requires known elements".to_owned())?;
-                join_scalar(&known)
-            })?;
-            Ok((text, true))
-        },
+        |_| Err(crate::resource::SecretInPublicPosition.into()),
     )
 }

@@ -224,9 +224,12 @@ fn substitute_function_argument<B: BindingAddress>(
             } => Ok(Some(crate::resource::FunctionArgument::from_handle(
                 handle.clone(),
             ))),
-            StructuralOperandRef::Value(value) => Ok(Some(
-                crate::resource::FunctionArgument::from_value(value.clone()),
-            )),
+            StructuralOperandRef::Value(value) => {
+                Ok(Some(crate::resource::FunctionArgument::from_value(
+                    crate::resource::PublicValue::admit(value.clone())
+                        .map_err(ArgumentSubstitutionError::from)?,
+                )))
+            }
             StructuralOperandRef::Parameter {
                 name: _,
                 access_base: _,
@@ -235,6 +238,7 @@ fn substitute_function_argument<B: BindingAddress>(
                 ArgumentSubstitutionPosition::Value,
                 &mut ModuleArgumentRewrite { arguments },
             )
+            .and_then(|value| crate::resource::PublicValue::admit(value).map_err(Into::into))
             .map(crate::resource::FunctionArgument::from_value)
             .map(Some),
         };
@@ -248,13 +252,17 @@ fn substitute_function_argument<B: BindingAddress>(
                 handle,
                 access_base: _,
             } => crate::resource::FunctionArgument::from_handle(handle.clone()),
-            StructuralOperandRef::Value(value) => {
-                crate::resource::FunctionArgument::from_value(value.clone())
-            }
+            StructuralOperandRef::Value(value) => crate::resource::FunctionArgument::from_value(
+                crate::resource::PublicValue::admit(value.clone())
+                    .map_err(ArgumentSubstitutionError::from)?,
+            ),
             StructuralOperandRef::Parameter {
                 name: _,
                 access_base,
-            } => crate::resource::FunctionArgument::from_value(access_base.clone()),
+            } => crate::resource::FunctionArgument::from_value(
+                crate::resource::PublicValue::admit(access_base.clone())
+                    .map_err(ArgumentSubstitutionError::from)?,
+            ),
         }));
     }
 

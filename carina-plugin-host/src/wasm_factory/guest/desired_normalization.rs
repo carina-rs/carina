@@ -110,14 +110,16 @@ mod tests {
     }
     fn fixture() -> Vec<Resource> {
         let nested = Value::Deferred(DeferredValue::Secret(
-            Box::new(string("private-nested")).into(),
+            carina_core::resource::SecretPayload::from_observation(string("private-nested")),
         ));
         vec![
             Resource::new("test", "example")
                 .with_attribute(
                     "top",
                     Value::Deferred(DeferredValue::Secret(
-                        Box::new(string("private-top")).into(),
+                        carina_core::resource::SecretPayload::from_observation(string(
+                            "private-top",
+                        )),
                     )),
                 )
                 .with_attribute(
@@ -229,7 +231,9 @@ mod tests {
                 .with_attribute("known", string("before"))
                 .with_attribute(
                     "secret",
-                    Value::Deferred(DeferredValue::Secret(Box::new(string("private")).into())),
+                    Value::Deferred(DeferredValue::Secret(
+                        carina_core::resource::SecretPayload::from_observation(string("private")),
+                    )),
                 );
         let dependencies = resource.dependencies.clone();
         normalize(&mut resource);

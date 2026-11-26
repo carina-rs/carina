@@ -173,7 +173,8 @@ impl<P: ValueShape, Q: ValueShape, B: BindingAddress> Copier<'_, P, Q, B> {
         let FunctionArgument { operand } = argument;
         let operand = match operand {
             StructuralOperand::Value { value, access_base } => StructuralOperand::Value {
-                value: child(value),
+                value: PublicValue::admit(child(value))
+                    .expect("storage copying preserves public argument shape"),
                 access_base: access_base.as_ref().map(&mut *child),
             },
             StructuralOperand::Handle {
@@ -547,7 +548,10 @@ pub(crate) fn same_function<B: BindingAddress>(
                 type_span: bts,
                 default: bd,
             } = b;
-            a == b && at == bt && ats == bts && same_option(ad, bd, same_value)
+            a == b
+                && at == bt
+                && ats == bts
+                && same_option(ad, bd, |a, b| same_value(a.as_value(), b.as_value()))
         })
         && same_slice(al, bl, |(an, av, al), (bn, bv, bl)| {
             an == bn && al == bl && same_value(av, bv)

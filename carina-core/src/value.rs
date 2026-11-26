@@ -59,6 +59,8 @@ impl std::fmt::Display for SerializationContext {
 /// message string.
 #[derive(Debug, Clone, Error)]
 pub enum SerializationError {
+    #[error(transparent)]
+    SecretInPublicPosition(#[from] crate::resource::SecretInPublicPosition),
     #[error("cannot protect observation: expected resource {expected}, actual resource {actual}")]
     ObservationIdentityMismatch {
         expected: Box<crate::resource::ResourceId>,
@@ -194,6 +196,7 @@ impl crate::resource::InsideSecret for SerializationError {
     /// Protect value-bearing diagnostics while preserving public upstream reasons.
     fn inside_secret(self) -> Self {
         let kind = match self {
+            Self::SecretInPublicPosition(error) => return Self::SecretInPublicPosition(error),
             Self::InsideSecret { kind } => kind,
             error @ (Self::ObservationIdentityMismatch { .. }
             | Self::MissingObservationResource { .. }
@@ -236,6 +239,8 @@ impl crate::resource::InsideSecret for SerializationError {
 /// Why a saved-plan secret placeholder could not be restored.
 #[derive(Debug, Error)]
 pub enum SecretRehydrationError {
+    #[error(transparent)]
+    SecretInPublicPosition(#[from] crate::resource::SecretInPublicPosition),
     #[error(transparent)]
     UnavailableSecret(#[from] UnavailableSecretError),
 
@@ -997,9 +1002,11 @@ pub(crate) fn persist_secret_json<P: crate::resource::StateValueLeaf>(
     previous: Option<PersistedView<'_>>,
 ) -> Result<serde_json::Value, SerializationError> {
     let previous = previous.and_then(PersistedView::redacted_secret_hash);
-    crate::resource::SecretPayload::from(Box::new(crate::resource::state_value_snapshot(plaintext)))
-        .try_inspect(|value| hash_secret_value(&value.to_value_at("secret")?, previous.as_ref()))
-        .map(|hash| persisted_secret_json(&hash))
+    crate::resource::SecretPayload::from_observation(crate::resource::state_value_snapshot(
+        plaintext,
+    ))
+    .try_inspect(|value| hash_secret_value(&value.to_value_at("secret")?, previous.as_ref()))
+    .map(|hash| persisted_secret_json(&hash))
 }
 
 fn hash_secret_value<P: PlaceholderKind>(
@@ -1008,7 +1015,7 @@ fn hash_secret_value<P: PlaceholderKind>(
 ) -> Result<RedactedSecretHash, SerializationError> {
     match value {
         Value::Deferred(DeferredValue::Secret(payload)) => payload.hash(previous),
-        value => crate::resource::SecretPayload::from(Box::new(value.clone())).hash(previous),
+        value => crate::resource::SecretPayload::from_observation(value.clone()).hash(previous),
     }
 }
 
@@ -3354,6 +3361,9 @@ fn rehydrate_redacted_secrets_impl<P: PlaceholderKind>(
                             .value()
                             .ok_or(SecretRehydrationError::ShapeMismatch)?
                             .to_value_at("saved plan")
+                            .and_then(|value| {
+                                crate::resource::PublicValue::admit(value).map_err(Into::into)
+                            })
                             .map(crate::resource::FunctionArgument::from_value)
                             .map_err(Into::into);
                     }
@@ -3364,6 +3374,9 @@ fn rehydrate_redacted_secrets_impl<P: PlaceholderKind>(
                         return Err(SecretRehydrationError::ShapeMismatch);
                     };
                     rehydrate_redacted_secrets_impl(saved, candidate, input)
+                        .and_then(|value| {
+                            crate::resource::PublicValue::admit(value).map_err(Into::into)
+                        })
                         .map(crate::resource::FunctionArgument::from_value)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -3823,8 +3836,12 @@ pub fn redact_secrets_in_live_composition(
         .arguments
         .iter()
         .map(|(key, argument)| {
-            redact_secrets_in_value(argument.value())
-                .map(|value| (key.clone(), argument.with_value(value)))
+            redact_secrets_in_value(argument.value()).and_then(|value| {
+                Ok((
+                    key.clone(),
+                    argument.with_value(crate::resource::PublicValue::admit(value)?),
+                ))
+            })
         })
         .collect::<Result<_, _>>()?;
     let attributes = resource
@@ -3854,8 +3871,12 @@ pub fn redact_secrets_in_saved_composition(
         .arguments
         .iter()
         .map(|(key, argument)| {
-            redact_snapshot_secrets(argument.value())
-                .map(|value| (key.clone(), argument.with_value(value)))
+            redact_snapshot_secrets(argument.value()).and_then(|value| {
+                Ok((
+                    key.clone(),
+                    argument.with_value(crate::resource::PublicValue::admit(value)?),
+                ))
+            })
         })
         .collect::<Result<_, _>>()?;
     let attributes = resource
@@ -3863,8 +3884,12 @@ pub fn redact_secrets_in_saved_composition(
         .attributes
         .iter()
         .map(|(key, attribute)| {
-            redact_snapshot_secrets(&attribute.to_value())
-                .map(|value| (key.clone(), attribute.with_value(value)))
+            redact_snapshot_secrets(&attribute.to_value()).and_then(|value| {
+                Ok((
+                    key.clone(),
+                    attribute.with_value(crate::resource::PublicValue::admit(value)?),
+                ))
+            })
         })
         .collect::<Result<_, _>>()?;
     let mut out = resource.clone();
@@ -3914,7 +3939,12 @@ pub fn rehydrate_saved_composition_with_candidate(
                     .map(|argument| argument.value()),
                 format!("{}.arguments.{key}", saved.id),
             )
-            .map(|value| (key.clone(), argument.with_value(value)))
+            .and_then(|value| {
+                Ok((
+                    key.clone(),
+                    argument.with_value(crate::resource::PublicValue::admit(value)?),
+                ))
+            })
         })
         .collect::<Result<_, _>>()?;
     let attributes = saved
@@ -3930,7 +3960,12 @@ pub fn rehydrate_saved_composition_with_candidate(
                 candidate.as_ref(),
                 format!("{}.attributes.{key}", saved.id),
             )
-            .map(|value| (key.clone(), attribute.with_value(value)))
+            .and_then(|value| {
+                Ok((
+                    key.clone(),
+                    attribute.with_value(crate::resource::PublicValue::admit(value)?),
+                ))
+            })
         })
         .collect::<Result<_, _>>()?;
     let pending_constraints = saved
@@ -6690,16 +6725,18 @@ pub(crate) fn canonicalize_provider_config_attributes_with_types<
     B: BindingAddress,
 >(
     provider_name: &str,
-    attributes: &crate::parser::ConfigurationAttributes<Value<H, B>>,
+    attributes: &crate::parser::ConfigurationAttributes<crate::resource::PublicValue<H, B>>,
     attr_types: &BTreeMap<String, AttributeType>,
-) -> Result<crate::parser::ConfigurationAttributes<Value<H, B>>, ProviderConfigCanonicalizationError>
-{
+) -> Result<
+    crate::parser::ConfigurationAttributes<crate::resource::PublicValue<H, B>>,
+    ProviderConfigCanonicalizationError,
+> {
     let mut canonical = crate::parser::ConfigurationAttributes::with_capacity(attributes.len());
     for (attribute, value) in attributes {
         let value = match attribute.lookup(attr_types) {
             Some(attr_type) => canonicalize_provider_config_with_type_and_ancestry(
                 provider_name,
-                value.clone(),
+                value.as_value().clone(),
                 attr_type,
                 crate::schema::empty_defs_for_schema_walks(),
                 crate::schema::FieldAncestry::WRITABLE,
@@ -6717,10 +6754,14 @@ pub(crate) fn canonicalize_provider_config_attributes_with_types<
                         error: Box::new(error),
                     });
                 }
-                value.clone()
+                value.as_value().clone()
             }
         };
-        canonical.insert(attribute.clone(), value);
+        canonical.insert(
+            attribute.clone(),
+            crate::resource::PublicValue::admit(value)
+                .expect("enum canonicalization preserves public configuration"),
+        );
     }
     Ok(canonical)
 }
@@ -6960,10 +7001,9 @@ mod tests {
 
         let previous = Value::Concrete(ConcreteValue::String("previous-private-token".into()));
         let desired = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "desired-private-token".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("desired-private-token".into()),
+            )),
         ));
         let public = Value::Concrete(ConcreteValue::String("public-value".into()));
         for (plaintext, secret_shape) in [
@@ -7032,16 +7072,14 @@ mod tests {
         use crate::resource::{ExpandedResource as Resource, ResolvedResourceId};
 
         let root = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "retained-root-private-token".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("retained-root-private-token".into()),
+            )),
         ));
         let nested = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "retained-nested-private-token".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("retained-nested-private-token".into()),
+            )),
         ));
         let public = Value::Concrete(ConcreteValue::String("retained-public-value".into()));
         let retained = Value::Concrete(ConcreteValue::Map(IndexMap::from([
@@ -7101,7 +7139,7 @@ mod tests {
 
         let token = Value::Concrete(ConcreteValue::String("old-private-token".into()));
         let hash = redact_secrets_in_value(&Value::Deferred(DeferredValue::Secret(
-            Box::new(token.clone()).into(),
+            crate::resource::SecretPayload::from_observation(token.clone()),
         )))
         .unwrap();
         let sibling = Value::Concrete(ConcreteValue::String(
@@ -7126,7 +7164,9 @@ mod tests {
                 ])),
             ),
         ] {
-            let secret = Value::Deferred(DeferredValue::Secret(Box::new(plain.clone()).into()));
+            let secret = Value::Deferred(DeferredValue::Secret(
+                crate::resource::SecretPayload::from_observation(plain.clone()),
+            ));
             let guide = redact_secrets_in_value(&secret).unwrap();
             let resource =
                 Resource::new("mock.Secret", "example").with_attribute("settings", secret.clone());
@@ -7219,7 +7259,9 @@ mod tests {
         let entry = Value::Concrete(ConcreteValue::Map(IndexMap::from([(
             "token".into(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("private".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("private".into()),
+                )),
             )),
         )])));
         let desired = crate::resource::ExpandedResource::new("mock.Collections", "example")
@@ -7273,7 +7315,9 @@ mod tests {
             .validate()
             .unwrap();
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("private".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("private".into()),
+            )),
         ));
         let desired = crate::resource::ExpandedResource::new("mock.Aliases", "example")
             .with_attribute(
@@ -7347,7 +7391,7 @@ mod tests {
         let id = crate::resource::ResourceId::with_identity("mock.Resource", "history");
         let plaintext = Value::Concrete(ConcreteValue::String("original secret".into()));
         let hash = redact_secrets_in_value(&Value::Deferred(DeferredValue::Secret(
-            Box::new(plaintext.clone()).into(),
+            crate::resource::SecretPayload::from_observation(plaintext.clone()),
         )))
         .unwrap();
         let ordinary = Value::Concrete(ConcreteValue::String("old ordinary".into())).to_snapshot();
@@ -7969,10 +8013,9 @@ mod tests {
     #[test]
     fn persisted_codec_encodes_real_secrets_as_structural_tags() {
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "structural-secret".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("structural-secret".into()),
+            )),
         ));
         let persisted = PersistedValue::encode_provider_value(&secret, None)
             .expect("real secret is persistable");
@@ -9323,7 +9366,9 @@ mod tests {
     fn provider_output_union_canonicalizes_recognized_secret_enum_string() {
         let canonical = canonicalize_desired_with_type(
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("Enabled".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("Enabled".into()),
+                )),
             )),
             &status_union(),
             crate::schema::empty_defs_for_schema_walks(),
@@ -9543,7 +9588,7 @@ mod tests {
     #[test]
     fn secret_map_key_collision_masks_the_colliding_key() {
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(colliding_map_key_value()).into(),
+            crate::resource::SecretPayload::from_observation(colliding_map_key_value()),
         ));
         let error = canonicalize_desired_with_type(
             secret,
@@ -9880,7 +9925,9 @@ mod tests {
         resource.set_attr(
             "mode",
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::enum_identifier(plaintext))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::enum_identifier(plaintext),
+                )),
             )),
         );
         let mut resources = vec![resource];
@@ -9897,7 +9944,9 @@ mod tests {
     fn desired_post_pass_masks_enum_identifier_inside_secret() {
         let plaintext = "post-pass-plaintext-must-not-leak";
         let value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::enum_identifier(plaintext))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::enum_identifier(plaintext),
+            )),
         ));
 
         let error = canonicalize_desired_with_type(
@@ -9920,7 +9969,9 @@ mod tests {
         let plaintext = "none-schema-plaintext-must-not-leak";
         let secret = || {
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::enum_identifier(plaintext))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::enum_identifier(plaintext),
+                )),
             ))
         };
         let registries = [SchemaRegistry::new(), {
@@ -10092,8 +10143,12 @@ mod tests {
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::join,
                 args: vec![
-                    Value::Concrete(ConcreteValue::String("".into())).into(),
-                    Value::Concrete(ConcreteValue::List(vec![raw(), runtime_ref()])).into(),
+                    Value::Concrete(ConcreteValue::String("".into()))
+                        .try_into()
+                        .unwrap(),
+                    Value::Concrete(ConcreteValue::List(vec![raw(), runtime_ref()]))
+                        .try_into()
+                        .unwrap(),
                 ],
                 source_line: (0).into(),
             }),
@@ -10106,12 +10161,15 @@ mod tests {
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::join,
                 args: vec![
-                    Value::Concrete(ConcreteValue::String("".into())).into(),
+                    Value::Concrete(ConcreteValue::String("".into()))
+                        .try_into()
+                        .unwrap(),
                     Value::Concrete(ConcreteValue::List(vec![
                         raw(),
                         Value::Concrete(ConcreteValue::String("-suffix".into())),
                     ]))
-                    .into(),
+                    .try_into()
+                    .unwrap(),
                 ],
                 source_line: (0).into(),
             }),
@@ -10196,7 +10254,7 @@ mod tests {
                             "aws.Region.ap_northeast_1",
                         )),
                     };
-                    attributes.into()
+                    attributes.try_into().unwrap()
                 },
                 default_tags: Default::default(),
                 source: None,
@@ -10213,7 +10271,7 @@ mod tests {
                             "awscc.Region.ap_northeast_1",
                         )),
                     };
-                    attributes.into()
+                    attributes.try_into().unwrap()
                 },
                 default_tags: Default::default(),
                 source: None,
@@ -10243,7 +10301,7 @@ mod tests {
             .as_slice()
             .iter()
             .map(
-                |provider| match provider.attributes.get("region").unwrap() {
+                |provider| match provider.attributes.get("region").unwrap().as_value() {
                     Value::Concrete(ConcreteValue::CanonicalEnum(c)) => c.api_value().to_string(),
                     other => panic!("expected CanonicalEnum, got {other:?}"),
                 },
@@ -10273,7 +10331,8 @@ mod tests {
                     "region".to_string(),
                     Value::Concrete(ConcreteValue::enum_identifier(raw)),
                 )]))
-                .into()),
+                .try_into()
+                .unwrap()),
                 &attr_types,
             )
         };
@@ -10282,7 +10341,7 @@ mod tests {
             let accepted = canonicalize("awscc", raw)
                 .unwrap_or_else(|error| panic!("{raw} must resolve: {error}"));
             assert!(matches!(
-                accepted.get("region"),
+                accepted.get("region").map(|value| value.as_value()),
                 Some(Value::Concrete(ConcreteValue::CanonicalEnum(value)))
                     if value.identity().provider.as_deref() == Some("aws")
                         && value.api_value() == "ap-northeast-1"
@@ -10320,7 +10379,8 @@ mod tests {
                     "state".to_string(),
                     Value::Concrete(ConcreteValue::enum_identifier(raw)),
                 )]))
-                .into()),
+                .try_into()
+                .unwrap()),
                 &attr_types,
             )
         };
@@ -10328,7 +10388,7 @@ mod tests {
         let accepted = canonicalize("configured.compute.Instance.State.running")
             .expect("the configured provider qualifier may replace only the provider axis");
         assert!(matches!(
-            accepted.get("state"),
+            accepted.get("state").map(|value| value.as_value()),
             Some(Value::Concrete(ConcreteValue::CanonicalEnum(value)))
                 if value.identity().provider.as_deref() == Some("origin")
                     && value.identity().segments == ["compute", "Instance"]
@@ -10371,34 +10431,6 @@ mod tests {
             )
             .expect("a successful first result must be returned without a fallback retry");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn provider_config_canonicalization_masks_secret_enum_errors() {
-        use crate::schema::CompiledAttributeType as AttributeType;
-
-        let plaintext = "provider-config-plaintext-must-not-leak";
-        let secret = || {
-            Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::enum_identifier(plaintext))).into(),
-            ))
-        };
-
-        let typed = crate::schema::RootlessType::new(AttributeType::string())
-            .canonicalize_provider_config("test", secret())
-            .expect_err("a typed provider config must reject the unresolved enum");
-        assert!(!typed.to_string().contains(plaintext), "{typed}");
-
-        let attributes = IndexMap::from([("unknown".to_string(), secret())]);
-        let untyped = canonicalize_provider_config_attributes_with_types(
-            "test",
-            &((attributes.clone()).into()),
-            &BTreeMap::new(),
-        )
-        .expect_err("an untyped provider config must reject the unresolved enum");
-        let display = untyped.to_string();
-        assert!(!display.contains(plaintext), "{display}");
-        assert!(display.contains("secret"), "{display}");
     }
 
     #[test]
@@ -10484,8 +10516,12 @@ mod tests {
             LoopValue::Deferred(LoopDeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::split,
                 args: vec![
-                    LoopValue::Concrete(crate::resource::ConcreteValue::String("/".into())).into(),
-                    LoopValue::Deferred(LoopDeferredValue::Placeholder(LoopSlot::Value)).into(),
+                    LoopValue::Concrete(crate::resource::ConcreteValue::String("/".into()))
+                        .try_into()
+                        .unwrap(),
+                    LoopValue::Deferred(LoopDeferredValue::Placeholder(LoopSlot::Value))
+                        .try_into()
+                        .unwrap(),
                 ],
                 source_line: (0).into(),
             }),
@@ -10535,8 +10571,12 @@ mod tests {
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::split,
                 args: vec![
-                    Value::Concrete(ConcreteValue::String("/".into())).into(),
-                    Value::Concrete(ConcreteValue::String("a/b".into())).into(),
+                    Value::Concrete(ConcreteValue::String("/".into()))
+                        .try_into()
+                        .unwrap(),
+                    Value::Concrete(ConcreteValue::String("a/b".into()))
+                        .try_into()
+                        .unwrap(),
                 ],
                 source_line: (0).into(),
             }),
@@ -10647,7 +10687,9 @@ mod tests {
     #[test]
     fn test_value_to_json_secret_produces_hash() {
         let v = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("my-password".into()),
+            )),
         ));
         let json = value_to_json(&v).unwrap();
         let hash = redacted_hash_from_persisted_json(&json);
@@ -10657,10 +10699,14 @@ mod tests {
     #[test]
     fn test_value_to_json_secret_uses_random_salt() {
         let v1 = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("my-password".into()),
+            )),
         ));
         let v2 = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("my-password".into()),
+            )),
         ));
         let json1 = value_to_json(&v1).unwrap();
         let json2 = value_to_json(&v2).unwrap();
@@ -10670,10 +10716,14 @@ mod tests {
     #[test]
     fn test_value_to_json_secret_different_values_different_hashes() {
         let v1 = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("password-1".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("password-1".into()),
+            )),
         ));
         let v2 = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("password-2".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("password-2".into()),
+            )),
         ));
         let json1 = value_to_json(&v1).unwrap();
         let json2 = value_to_json(&v2).unwrap();
@@ -10683,7 +10733,9 @@ mod tests {
     #[test]
     fn test_format_value_secret() {
         let v = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("my-password".into()),
+            )),
         ));
         assert_eq!(format_value(&v), "(secret)");
     }
@@ -10698,7 +10750,9 @@ mod tests {
         map.insert(
             "SecretTag".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("my-password".into()),
+                )),
             )),
         );
         let v = Value::Concrete(ConcreteValue::Map(map));
@@ -10726,7 +10780,9 @@ mod tests {
         map.insert(
             "SecretTag".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("my-password".into()),
+                )),
             )),
         );
         let v = Value::Concrete(ConcreteValue::Map(map));
@@ -10750,7 +10806,9 @@ mod tests {
     #[test]
     fn value_to_json_generates_independently_salted_digests() {
         let v = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("my-password".into()),
+            )),
         ));
         let json1 = value_to_json(&v).unwrap();
         let json2 = value_to_json(&v).unwrap();
@@ -10768,10 +10826,9 @@ mod tests {
     #[test]
     fn generated_secret_digest_is_parameterized_argon2id_phc() {
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "phc-password".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("phc-password".into()),
+            )),
         ));
         let encoded = value_to_json(&secret).expect("serialize secret");
         let phc = encoded[PERSISTED_SECRET_KEY]
@@ -10811,10 +10868,9 @@ mod tests {
         use argon2::password_hash::{PasswordHasher, SaltString};
 
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "bounded-argon2".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("bounded-argon2".into()),
+            )),
         ));
         let encoded = value_to_json(&secret).expect("serialize secret");
         let digest = encoded[PERSISTED_SECRET_KEY]
@@ -10870,7 +10926,11 @@ mod tests {
     #[test]
     fn unresolved_secret_with_null_provider_value_returns_an_error() {
         let desired = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::root_resource_ref("upstream", "value", Vec::new())).into(),
+            crate::resource::SecretPayload::from_observation(Value::root_resource_ref(
+                "upstream",
+                "value",
+                Vec::new(),
+            )),
         ));
 
         let provider = PersistedValue::from_serialized_json(serde_json::Value::Null).unwrap();
@@ -10884,10 +10944,9 @@ mod tests {
         let desired = Value::Deferred(DeferredValue::Coalesce {
             value: Box::new(Value::root_resource_ref("resource", "comment", Vec::new())),
             default: Box::new(Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "fallback-secret".into(),
-                )))
-                .into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("fallback-secret".into()),
+                )),
             ))),
         });
         let plaintext = "provider-returned-secret";
@@ -10930,7 +10989,9 @@ mod tests {
         ];
 
         for inner in values {
-            let desired = Value::Deferred(DeferredValue::Secret(Box::new(inner.clone()).into()));
+            let desired = Value::Deferred(DeferredValue::Secret(
+                crate::resource::SecretPayload::from_observation(inner.clone()),
+            ));
             let previous = PersistedValue::encode_desired_value(&desired, None)
                 .expect("desired secret is persistable");
             let provider = PersistedValue::encode_provider_value(&inner, None)
@@ -10959,10 +11020,9 @@ mod tests {
     fn provider_secret_material_treats_nested_marker_strings_as_plaintext() {
         let nested_secret = PersistedValue::encode_provider_value(
             &Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "nested-secret".into(),
-                )))
-                .into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("nested-secret".into()),
+                )),
             )),
             None,
         )
@@ -10979,7 +11039,7 @@ mod tests {
         )])));
         let previous = PersistedValue::encode_desired_value(
             &Value::Deferred(DeferredValue::Secret(
-                Box::new(provider_plaintext.clone()).into(),
+                crate::resource::SecretPayload::from_observation(provider_plaintext.clone()),
             )),
             None,
         )
@@ -10992,7 +11052,11 @@ mod tests {
         assert_eq!(refreshed.as_json(), previous.as_json());
 
         let unresolved = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::root_resource_ref("upstream", "value", Vec::new())).into(),
+            crate::resource::SecretPayload::from_observation(Value::root_resource_ref(
+                "upstream",
+                "value",
+                Vec::new(),
+            )),
         ));
         let merged = merge_secrets_into_provider_json(&unresolved, &provider, Some(&previous))
             .expect("provider material with a nested marker-shaped string can be hashed");
@@ -11003,7 +11067,9 @@ mod tests {
     fn equal_nested_secrets_get_distinct_digests() {
         let secret = || {
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("same".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("same".into()),
+                )),
             ))
         };
         let value = Value::Concrete(ConcreteValue::Map(IndexMap::from([
@@ -11017,7 +11083,9 @@ mod tests {
     #[test]
     fn value_to_json_reuses_matching_previous_digest() {
         let v = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("my-password".into()),
+            )),
         ));
         let json1 = PersistedValue::encode_desired_value(&v, None).unwrap();
         let json2 = PersistedValue::encode_desired_value(&v, Some(&json1)).unwrap();
@@ -11031,16 +11099,14 @@ mod tests {
     #[test]
     fn value_to_json_replaces_previous_digest_when_plaintext_changes() {
         let old = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "old-password".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("old-password".into()),
+            )),
         ));
         let new = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "new-password".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("new-password".into()),
+            )),
         ));
         let previous = PersistedValue::encode_desired_value(&old, None).unwrap();
         let replacement = PersistedValue::encode_desired_value(&new, Some(&previous)).unwrap();
@@ -11050,7 +11116,9 @@ mod tests {
     #[test]
     fn test_redact_secrets_in_value_replaces_secret() {
         let v = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("my-password".into()),
+            )),
         ));
         let redacted = redact_secrets_in_value(&v).unwrap();
         // Saved plans retain the hash in a dedicated, non-provider value.
@@ -11068,44 +11136,17 @@ mod tests {
     }
 
     #[test]
-    fn integer_arithmetic_secret_operand_redacts_and_rehydrates_recursively() {
-        let candidate = Value::Deferred(DeferredValue::IntegerArithmetic(
-            crate::integer_arithmetic::ValidatedIntegerExpr::new(
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::Int(42))).into(),
-                )),
-                crate::integer_arithmetic::IntegerOp::Add,
-                Value::Concrete(ConcreteValue::Int(1)),
-                crate::integer_arithmetic::IntegerOperatorSpan::synthetic(),
-            )
-            .expect("a secret Int is a valid arithmetic operand"),
-        ));
-
-        let redacted = redact_secrets_in_value(&candidate).expect("redact arithmetic operand");
-        assert!(contains_redacted_secret(&redacted));
-        assert!(
-            !serde_json::to_string(&redacted)
-                .unwrap()
-                .contains("\"Int\":42")
-        );
-        assert_eq!(
-            rehydrate_redacted_secrets(&redacted, &candidate)
-                .expect("matching arithmetic secret rehydrates"),
-            candidate,
-        );
-    }
-
-    #[test]
     fn deferred_secret_interpolation_is_one_placeholder() {
         let candidate = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Deferred(DeferredValue::Interpolation(vec![
-                InterpolationPart::Literal("DEFPLAIN-".into()),
-                InterpolationPart::Expr(Value::Deferred(DeferredValue::ResourceRef {
-                    path: crate::resource::ExpandedAccessPath::root("r", "identifier"),
-                })),
-                InterpolationPart::Literal("-TAIL".into()),
-            ])))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Deferred(
+                DeferredValue::Interpolation(vec![
+                    InterpolationPart::Literal("DEFPLAIN-".into()),
+                    InterpolationPart::Expr(Value::Deferred(DeferredValue::ResourceRef {
+                        path: crate::resource::ExpandedAccessPath::root("r", "identifier"),
+                    })),
+                    InterpolationPart::Literal("-TAIL".into()),
+                ]),
+            )),
         ));
         let redacted = redact_secrets_in_value(&candidate).expect("redact template");
         assert!(
@@ -11124,14 +11165,15 @@ mod tests {
         );
 
         let changed = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Deferred(DeferredValue::Interpolation(vec![
-                InterpolationPart::Literal("CHANGED-".into()),
-                InterpolationPart::Expr(Value::Deferred(DeferredValue::ResourceRef {
-                    path: crate::resource::ExpandedAccessPath::root("r", "identifier"),
-                })),
-                InterpolationPart::Literal("-TAIL".into()),
-            ])))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Deferred(
+                DeferredValue::Interpolation(vec![
+                    InterpolationPart::Literal("CHANGED-".into()),
+                    InterpolationPart::Expr(Value::Deferred(DeferredValue::ResourceRef {
+                        path: crate::resource::ExpandedAccessPath::root("r", "identifier"),
+                    })),
+                    InterpolationPart::Literal("-TAIL".into()),
+                ]),
+            )),
         ));
         assert!(matches!(
             rehydrate_redacted_secrets(&redacted, &changed),
@@ -11139,50 +11181,13 @@ mod tests {
         ));
     }
 
-    fn upper_with_argument(argument: Value) -> Value {
-        Value::Deferred(DeferredValue::FunctionCall {
-            name: crate::builtins::BuiltinFunction::upper,
-            args: vec![argument.into()],
-            source_line: (0).into(),
-        })
-    }
-
-    fn unavailable_upper_with_argument(argument: Value) -> Value {
-        Value::Deferred(DeferredValue::Unavailable {
-            name: crate::builtins::BuiltinFunction::upper,
-            args: vec![argument.into()],
-            reason: crate::resource::UnavailableReason::from_builtin_error(
-                "upper input could not be evaluated".to_string(),
-            ),
-            source_line: (0).into(),
-        })
-    }
-
-    fn upper_with_secret_hash_material(hash_material: Value) -> Value {
-        upper_with_argument(Value::Deferred(DeferredValue::Secret(
-            Box::new(hash_material).into(),
-        )))
-    }
-
-    fn deferred_interpolation_hash_material(secret: &str) -> Value {
-        Value::Deferred(DeferredValue::Interpolation(vec![
-            InterpolationPart::Expr(Value::root_resource_ref("origin", "identifier", vec![])),
-            InterpolationPart::Literal(format!("-{secret}").into()),
-        ]))
-    }
-
-    fn deferred_coalesce_hash_material(default: Value) -> Value {
-        Value::Deferred(DeferredValue::Coalesce {
-            value: Box::new(Value::root_resource_ref("origin", "comment", vec![])),
-            default: Box::new(default),
-        })
-    }
-
     fn pending_env_call() -> Value {
         Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::env,
             args: vec![
-                Value::Concrete(ConcreteValue::String("SAVED_PLAN_SECRET_3974".into())).into(),
+                Value::Concrete(ConcreteValue::String("SAVED_PLAN_SECRET_3974".into()))
+                    .try_into()
+                    .unwrap(),
             ],
             source_line: (0).into(),
         })
@@ -11192,77 +11197,15 @@ mod tests {
         Value::Deferred(DeferredValue::Unavailable {
             name: crate::builtins::BuiltinFunction::env,
             args: vec![
-                Value::Concrete(ConcreteValue::String("SAVED_PLAN_SECRET_3974".into())).into(),
+                Value::Concrete(ConcreteValue::String("SAVED_PLAN_SECRET_3974".into()))
+                    .try_into()
+                    .unwrap(),
             ],
             reason: crate::resource::UnavailableReason::from_builtin_error(
                 "environment variable 'SAVED_PLAN_SECRET_3974' is not set".to_string(),
             ),
             source_line: (0).into(),
         })
-    }
-
-    #[test]
-    fn secret_rehydration_verifies_builtin_wrapped_deferred_leaves() {
-        for hash_material in [
-            deferred_interpolation_hash_material("same-secret"),
-            deferred_coalesce_hash_material(Value::Concrete(ConcreteValue::String(
-                "same-secret".into(),
-            ))),
-        ] {
-            let candidate = upper_with_secret_hash_material(hash_material);
-            let saved = redact_secrets_in_value(&candidate).expect("redact builtin secret leaf");
-
-            assert_eq!(
-                rehydrate_redacted_secrets(&saved, &candidate)
-                    .expect("matching deferred secret leaf must rehydrate"),
-                candidate,
-            );
-        }
-    }
-
-    #[test]
-    fn secret_rehydration_allows_non_secret_apply_time_unknowns() {
-        let candidate =
-            upper_with_secret_hash_material(Value::Deferred(DeferredValue::Interpolation(vec![
-                InterpolationPart::Expr(Value::Deferred(DeferredValue::Unknown(
-                    ApplyTimeUnknown::UpstreamExport {
-                        path: crate::resource::ExpandedAccessPath::root("upstream", "identifier"),
-                    },
-                ))),
-                InterpolationPart::Literal("-same-secret".into()),
-            ])));
-        let saved = redact_secrets_in_value(&candidate).expect("redact builtin secret leaf");
-
-        rehydrate_redacted_secrets(&saved, &candidate)
-            .expect("apply-time unknown is stable secret hash material");
-    }
-
-    #[test]
-    fn secret_rehydration_treats_pending_function_calls_as_hash_material() {
-        let candidate = upper_with_secret_hash_material(pending_env_call());
-        let saved = redact_secrets_in_value(&candidate).expect("redact pending function call");
-
-        assert_eq!(
-            rehydrate_redacted_secrets(&saved, &candidate)
-                .expect("a pending call is not evidence that evaluation failed"),
-            candidate,
-        );
-    }
-
-    #[test]
-    fn secret_rehydration_accepts_matching_unavailable_function_call_shape() {
-        let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("same-secret".into()))).into(),
-        ));
-        let planned = upper_with_argument(secret.clone());
-        let saved = redact_secrets_in_value(&planned).expect("redact function argument");
-        let unavailable = unavailable_upper_with_argument(secret);
-
-        assert_eq!(
-            rehydrate_redacted_secrets(&saved, &unavailable)
-                .expect("an unavailable candidate retains the built-in call shape"),
-            planned,
-        );
     }
 
     #[test]
@@ -11299,75 +11242,11 @@ mod tests {
     }
 
     #[test]
-    fn secret_rehydration_reports_hash_mismatch_at_builtin_wrapped_deferred_leaves() {
-        for (planned_material, changed_material) in [
-            (
-                deferred_interpolation_hash_material("planned-secret"),
-                deferred_interpolation_hash_material("changed-secret"),
-            ),
-            (
-                deferred_coalesce_hash_material(Value::Concrete(ConcreteValue::String(
-                    "planned-secret".into(),
-                ))),
-                deferred_coalesce_hash_material(Value::Concrete(ConcreteValue::String(
-                    "changed-secret".into(),
-                ))),
-            ),
-        ] {
-            let planned = upper_with_secret_hash_material(planned_material);
-            let saved = redact_secrets_in_value(&planned).expect("redact builtin secret leaf");
-            let changed = upper_with_secret_hash_material(changed_material);
-
-            assert!(matches!(
-                rehydrate_redacted_secrets(&saved, &changed),
-                Err(SecretRehydrationError::HashMismatch)
-            ));
-        }
-    }
-
-    #[test]
-    fn secret_rehydration_reports_unavailable_at_builtin_wrapped_secret_leaves() {
-        let planned_secret = Value::Concrete(ConcreteValue::String("planned-secret".into()));
-        for (planned_material, unavailable_argument) in [
-            (
-                deferred_interpolation_hash_material("planned-secret"),
-                Value::Deferred(DeferredValue::Interpolation(vec![
-                    InterpolationPart::Expr(Value::root_resource_ref(
-                        "origin",
-                        "identifier",
-                        vec![],
-                    )),
-                    InterpolationPart::Literal("-".into()),
-                    InterpolationPart::Expr(Value::Deferred(DeferredValue::Secret(
-                        Box::new(unavailable_env_evaluation()).into(),
-                    ))),
-                ])),
-            ),
-            (
-                deferred_coalesce_hash_material(planned_secret),
-                deferred_coalesce_hash_material(Value::Deferred(DeferredValue::Secret(
-                    Box::new(unavailable_env_evaluation()).into(),
-                ))),
-            ),
-        ] {
-            let planned = upper_with_secret_hash_material(planned_material);
-            let saved = redact_secrets_in_value(&planned).expect("redact builtin secret leaf");
-            let unavailable = upper_with_argument(unavailable_argument);
-
-            assert!(matches!(
-                rehydrate_redacted_secrets(&saved, &unavailable),
-                Err(SecretRehydrationError::EvaluationUnavailable)
-            ));
-        }
-    }
-
-    #[test]
     fn secret_rehydration_rejects_unavailable_in_an_unselected_candidate_subtree() {
         let planned_secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "planned-secret".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("planned-secret".into()),
+            )),
         ));
         let planned = Value::Concrete(ConcreteValue::Map(IndexMap::from([
             ("verified".to_string(), planned_secret.clone()),
@@ -11382,11 +11261,12 @@ mod tests {
             (
                 "ordinary".to_string(),
                 Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Deferred(DeferredValue::Interpolation(vec![
-                        InterpolationPart::Expr(unavailable_env_evaluation()),
-                        InterpolationPart::Literal("-suffix".into()),
-                    ])))
-                    .into(),
+                    crate::resource::SecretPayload::from_observation(Value::Deferred(
+                        DeferredValue::Interpolation(vec![
+                            InterpolationPart::Expr(unavailable_env_evaluation()),
+                            InterpolationPart::Literal("-suffix".into()),
+                        ]),
+                    )),
                 )),
             ),
         ])));
@@ -11405,7 +11285,9 @@ mod tests {
         resource.set_attr(
             "comment",
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(plaintext.into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String(plaintext.into()),
+                )),
             )),
         );
         resource
@@ -11442,10 +11324,10 @@ mod tests {
     fn separate_saved_plan_placeholders_get_distinct_random_salts() {
         let inner = Value::Concrete(ConcreteValue::String("SAME_IMPORT_SECRET".into()));
         assert_ne!(
-            crate::resource::SecretPayload::from(Box::new(inner.clone()))
+            crate::resource::SecretPayload::from_observation(inner.clone())
                 .hash(None)
                 .unwrap(),
-            crate::resource::SecretPayload::from(Box::new(inner.clone()))
+            crate::resource::SecretPayload::from_observation(inner.clone())
                 .hash(None)
                 .unwrap(),
             "independent placeholders must not reveal equal plaintexts",
@@ -11500,7 +11382,9 @@ mod tests {
 
         let secret_tree = tree(|plaintext| {
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(plaintext.into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String(plaintext.into()),
+                )),
             ))
         });
         let plaintext_tree =
@@ -11553,17 +11437,17 @@ mod tests {
     #[test]
     fn effect_redaction_uses_effect_values_to_classify_nested_secrets() {
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("MAP_SECRET".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("MAP_SECRET".into()),
+            )),
         ));
         let reusable_secret = redact_secrets_in_value(&secret).expect("redact reusable secret");
-        let resolved_reference_secret =
-            redact_secrets_in_value(&Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "RESOLVED_REFERENCE_SECRET".into(),
-                )))
-                .into(),
-            )))
-            .expect("redact resolved reference secret");
+        let resolved_reference_secret = redact_secrets_in_value(&Value::Deferred(
+            DeferredValue::Secret(crate::resource::SecretPayload::from_observation(
+                Value::Concrete(ConcreteValue::String("RESOLVED_REFERENCE_SECRET".into())),
+            )),
+        ))
+        .expect("redact resolved reference secret");
         let reference = Value::root_resource_ref("producer", "comment", vec![]);
 
         let resource = crate::resource::Resource::new("mock.test.resource", "consumer")
@@ -11620,7 +11504,9 @@ mod tests {
     #[test]
     fn saved_plan_rehydration_needs_no_position_context() {
         let evaluated = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("PLAIN".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("PLAIN".into()),
+            )),
         ));
         let redacted = redact_secrets_in_value(&evaluated).expect("redact secret");
 
@@ -11688,16 +11574,20 @@ mod tests {
     }
 
     #[test]
-    fn semantic_redaction_handles_unevaluated_decrypt_call() {
+    fn semantic_redaction_handles_unevaluated_secret_payload() {
         let plaintext = Value::Concrete(ConcreteValue::String(
             "decrypted-plaintext-must-not-leak".into(),
         ));
-        let source = Value::Deferred(DeferredValue::FunctionCall {
-            name: crate::builtins::BuiltinFunction::decrypt,
-            args: vec![Value::Concrete(ConcreteValue::String("ciphertext".into())).into()],
-            source_line: (0).into(),
-        });
-        let evaluated = Value::Deferred(DeferredValue::Secret(Box::new(plaintext).into()));
+        let source = Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(Value::Deferred(
+                DeferredValue::BindingRef {
+                    binding: crate::resource::RootScope::new().resolve("producer".into()),
+                },
+            )),
+        ));
+        let evaluated = Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(plaintext),
+        ));
 
         let redacted = redact_secrets_using_evaluated(&source, &evaluated)
             .expect("semantic redaction succeeds");
@@ -11719,7 +11609,9 @@ mod tests {
     fn raw_secret_cannot_cross_serde_boundary() {
         let plaintext = "SERDE_SECRET_MUST_NOT_LEAK_3861";
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(plaintext.into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String(plaintext.into()),
+            )),
         ));
 
         let error = serde_json::to_string(&secret)
@@ -11746,7 +11638,9 @@ mod tests {
             (
                 "password".to_string(),
                 Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String("plan-secret".into()))).into(),
+                    crate::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::String("plan-secret".into()),
+                    )),
                 )),
             ),
             (
@@ -11763,7 +11657,9 @@ mod tests {
         let evaluated_at_apply = Value::Concrete(ConcreteValue::Map(IndexMap::from([(
             "password".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("plan-secret".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("plan-secret".into()),
+                )),
             )),
         )])));
         let rehydrated = rehydrate_redacted_secrets(&redacted, &evaluated_at_apply)
@@ -11787,20 +11683,18 @@ mod tests {
     #[test]
     fn contains_secret_walks_interpolations_and_function_arguments() {
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("sensitive".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("sensitive".into()),
+            )),
         ));
         let interpolation = Value::Deferred(DeferredValue::Interpolation(vec![
             InterpolationPart::Literal("prefix-".into()),
             InterpolationPart::Expr(secret),
         ]));
-        let function_call = Value::Deferred(DeferredValue::FunctionCall {
-            name: crate::builtins::BuiltinFunction::upper,
-            args: vec![interpolation.into()],
-            source_line: (0).into(),
-        });
-
-        assert!(contains_secret(&function_call));
-        assert!(contains_unredacted_secret(&function_call));
+        assert!(contains_secret(&interpolation));
+        assert!(contains_unredacted_secret(&interpolation));
+        assert!(crate::resource::PublicValue::admit(interpolation.clone()).is_err());
+        assert!(crate::resource::FunctionArgument::try_from(interpolation).is_err());
 
         let persisted: crate::resource::SnapshotValue =
             crate::resource::Value::Deferred(crate::resource::DeferredValue::Placeholder(
@@ -11816,7 +11710,9 @@ mod tests {
     fn secret_walkers_visit_both_coalesce_operands() {
         let secret = || {
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("sensitive".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("sensitive".into()),
+                )),
             ))
         };
 
@@ -11846,16 +11742,19 @@ mod tests {
     fn binding_mask_keeps_the_authored_secret_over_a_public_coalesce() {
         let plaintext = Value::Concrete(ConcreteValue::String("selected-secret".into()));
         let shape = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Deferred(DeferredValue::Coalesce {
-                value: Box::new(Value::root_resource_ref("producer", "comment", vec![])),
-                default: Box::new(Value::Concrete(ConcreteValue::String("fallback".into()))),
-            }))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Deferred(
+                DeferredValue::Coalesce {
+                    value: Box::new(Value::root_resource_ref("producer", "comment", vec![])),
+                    default: Box::new(Value::Concrete(ConcreteValue::String("fallback".into()))),
+                },
+            )),
         ));
 
         assert_eq!(
             project_binding_secret_shape(&plaintext, &shape),
-            Value::Deferred(DeferredValue::Secret(Box::new(plaintext).into())),
+            Value::Deferred(DeferredValue::Secret(
+                crate::resource::SecretPayload::from_observation(plaintext)
+            )),
             "the binding mask keeps its locally authored secret field protected",
         );
     }
@@ -11869,7 +11768,9 @@ mod tests {
         let shape = Value::Concrete(ConcreteValue::List(vec![
             Value::Concrete(ConcreteValue::String("public".into())),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("sensitive".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("sensitive".into()),
+                )),
             )),
         ]));
 
@@ -11878,7 +11779,9 @@ mod tests {
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::String("public".into())),
                 Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String("sensitive".into()),)).into()
+                    crate::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::String("sensitive".into()),
+                    ))
                 )),
             ])),
         );
@@ -11896,13 +11799,18 @@ mod tests {
             (
                 "selected".to_string(),
                 Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Deferred(DeferredValue::Coalesce {
-                        value: Box::new(Value::root_resource_ref("producer", "identifier", vec![])),
-                        default: Box::new(Value::Concrete(ConcreteValue::String(
-                            "fallback".into(),
-                        ))),
-                    }))
-                    .into(),
+                    crate::resource::SecretPayload::from_observation(Value::Deferred(
+                        DeferredValue::Coalesce {
+                            value: Box::new(Value::root_resource_ref(
+                                "producer",
+                                "identifier",
+                                vec![],
+                            )),
+                            default: Box::new(Value::Concrete(ConcreteValue::String(
+                                "fallback".into(),
+                            ))),
+                        },
+                    )),
                 )),
             ),
             ("sibling".to_string(), plain.clone()),
@@ -11914,7 +11822,9 @@ mod tests {
         };
         assert_eq!(
             values["selected"],
-            Value::Deferred(DeferredValue::Secret(Box::new(public).into())),
+            Value::Deferred(DeferredValue::Secret(
+                crate::resource::SecretPayload::from_observation(public)
+            )),
         );
         assert_eq!(values["sibling"], plain);
     }
@@ -11929,10 +11839,9 @@ mod tests {
         let shape = Value::Concrete(ConcreteValue::Map(IndexMap::from([(
             "absent".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "not-returned".into(),
-                )))
-                .into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("not-returned".into()),
+                )),
             )),
         )])));
 
@@ -11945,7 +11854,9 @@ mod tests {
         let authored = Value::Deferred(DeferredValue::Coalesce {
             value: Box::new(Value::root_resource_ref("producer", "identifier", vec![])),
             default: Box::new(Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("fallback".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("fallback".into()),
+                )),
             ))),
         });
 
@@ -11963,7 +11874,9 @@ mod tests {
         let authored_coalesce = Value::Deferred(DeferredValue::Coalesce {
             value: Box::new(Value::root_resource_ref("producer", "identifier", vec![])),
             default: Box::new(Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("fallback".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("fallback".into()),
+                )),
             ))),
         });
         let applied = Value::Concrete(ConcreteValue::Map(IndexMap::from([
@@ -11991,7 +11904,9 @@ mod tests {
             Value::Deferred(DeferredValue::Coalesce {
                 value: Box::new(Value::root_resource_ref("producer", "identifier", vec![])),
                 default: Box::new(Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String("fallback".into()))).into(),
+                    crate::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::String("fallback".into()),
+                    )),
                 ))),
             }),
             Value::Concrete(ConcreteValue::String("plain".into())),
@@ -12006,10 +11921,9 @@ mod tests {
     #[test]
     fn authored_secret_union_retains_selected_and_explicit_secret_children() {
         let selected_secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "selected-secret".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("selected-secret".into()),
+            )),
         ));
         let plain = Value::Concrete(ConcreteValue::String("plain".into()));
         let authored = Value::Concrete(ConcreteValue::Map(IndexMap::from([
@@ -12018,13 +11932,17 @@ mod tests {
                 Value::Deferred(DeferredValue::Coalesce {
                     value: Box::new(Value::root_resource_ref("producer", "missing", vec![])),
                     default: Box::new(Value::Deferred(DeferredValue::Secret(
-                        Box::new(Value::Concrete(ConcreteValue::String("fallback".into()))).into(),
+                        crate::resource::SecretPayload::from_observation(Value::Concrete(
+                            ConcreteValue::String("fallback".into()),
+                        )),
                     ))),
                 }),
             ),
             (
                 "explicit".to_string(),
-                Value::Deferred(DeferredValue::Secret(Box::new(plain.clone()).into())),
+                Value::Deferred(DeferredValue::Secret(
+                    crate::resource::SecretPayload::from_observation(plain.clone()),
+                )),
             ),
             ("sibling".to_string(), plain.clone()),
         ])));
@@ -12063,7 +11981,9 @@ mod tests {
                 Value::Deferred(DeferredValue::Coalesce {
                     value: Box::new(Value::root_resource_ref("producer", "identifier", vec![])),
                     default: Box::new(Value::Deferred(DeferredValue::Secret(
-                        Box::new(Value::Concrete(ConcreteValue::String("fallback".into()))).into(),
+                        crate::resource::SecretPayload::from_observation(Value::Concrete(
+                            ConcreteValue::String("fallback".into()),
+                        )),
                     ))),
                 }),
             ),
@@ -12076,7 +11996,9 @@ mod tests {
         };
         assert_eq!(
             values["unresolved"],
-            Value::Deferred(DeferredValue::Secret(Box::new(unresolved).into())),
+            Value::Deferred(DeferredValue::Secret(
+                crate::resource::SecretPayload::from_observation(unresolved)
+            )),
         );
         assert_eq!(values["sibling"], plain);
     }
@@ -12084,10 +12006,9 @@ mod tests {
     #[test]
     fn test_redact_secrets_in_value_no_plaintext_in_serialized_output() {
         let v = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "super-secret-password".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("super-secret-password".into()),
+            )),
         ));
         let redacted = redact_secrets_in_value(&v).unwrap();
         let json = serde_json::to_string(&redacted).unwrap();
@@ -12096,99 +12017,6 @@ mod tests {
             "Serialized output must not contain plaintext secret, got: {}",
             json
         );
-    }
-
-    #[test]
-    fn test_redact_secrets_in_live_composition_redacts_attribute_secrets() {
-        // carina#3248: compositions are now persisted in saved plans, so
-        // a literal secret authored inside a module's `attributes { ... }`
-        // block (which lands as a `Value::Secret` in the composition's
-        // attribute map) must be redacted before serialization, the
-        // same way managed-resource attributes are redacted.
-        use crate::resource::ExpandedLiveCompositionAttribute as LiveCompositionAttribute;
-        use crate::resource::{
-            ExpandedLiveComposition as LiveComposition,
-            ExpandedLiveCompositionSignature as LiveCompositionSignature, ResourceId,
-        };
-        use std::collections::{BTreeSet, HashSet};
-        let mut attrs: indexmap::IndexMap<String, LiveCompositionAttribute> =
-            indexmap::IndexMap::new();
-        attrs.insert(
-            "non_secret".to_string(),
-            LiveCompositionAttribute::from_value(
-                Value::Concrete(ConcreteValue::String("kept".into())),
-                None,
-            ),
-        );
-        attrs.insert(
-            "secret_field".to_string(),
-            LiveCompositionAttribute::from_value(
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String(
-                        "plaintext-must-not-leak".into(),
-                    )))
-                    .into(),
-                )),
-                None,
-            ),
-        );
-        let virt = LiveComposition {
-            id: crate::resource::ResolvedResourceId::new(ResourceId::with_identity(
-                "_virtual",
-                "module_instance",
-            )),
-            signature: LiveCompositionSignature {
-                arguments: indexmap::IndexMap::new(),
-                attributes: attrs,
-                pending_constraints: Vec::new(),
-            },
-            binding: Some(absolute_binding("module_instance")),
-            dependency_bindings: BTreeSet::new(),
-            module_name: "m".to_string(),
-            instance: "module_instance".to_string(),
-            call_path: Default::default(),
-            quoted_string_attrs: HashSet::new(),
-            declaration: Default::default(),
-        };
-
-        let redacted = redact_secrets_in_live_composition(&virt).expect("redact virtual");
-
-        // The non-secret attribute survives verbatim.
-        assert_eq!(
-            redacted
-                .signature
-                .attributes
-                .get("non_secret")
-                .and_then(|a| a.value()),
-            Some((Value::Concrete(ConcreteValue::String("kept".into()))).to_snapshot()),
-        );
-
-        // The secret attribute is replaced with the typed placeholder, not
-        // plaintext or an ordinary string.
-        match redacted
-            .signature
-            .attributes
-            .get("secret_field")
-            .and_then(|a| a.value())
-            .as_ref()
-        {
-            Some(crate::resource::Value::Deferred(
-                crate::resource::DeferredValue::Placeholder(
-                    crate::resource::SnapshotLeaf::RedactedSecret { hash },
-                ),
-            )) => {
-                assert!(hash.encoded_digest().starts_with("$argon2id$"));
-            }
-            other => panic!("expected redacted secret, got: {:?}", other),
-        }
-
-        // The rest of the LiveComposition (id, binding, etc.) is
-        // preserved verbatim.
-        assert_eq!(
-            redacted.binding.as_ref().map(|binding| binding.as_str()),
-            Some("module_instance")
-        );
-        assert_eq!(redacted.id.resource_type, "_virtual");
     }
 
     #[test]
@@ -12201,7 +12029,9 @@ mod tests {
         map.insert(
             "password".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("s3cret".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("s3cret".into()),
+                )),
             )),
         );
         let v = Value::Concrete(ConcreteValue::Map(map));
@@ -12224,7 +12054,9 @@ mod tests {
         let v = Value::Concrete(ConcreteValue::List(vec![
             Value::Concrete(ConcreteValue::String("visible".into())),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("hidden".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("hidden".into()),
+                )),
             )),
         ]));
         let redacted = redact_secrets_in_value(&v).unwrap();
@@ -12254,7 +12086,9 @@ mod tests {
         attrs.insert(
             "password".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("hunter2".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("hunter2".into()),
+                )),
             )),
         );
         let redacted = redact_secrets_in_attributes(&attrs).unwrap();
@@ -12380,11 +12214,14 @@ mod tests {
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::split,
                 args: vec![
-                    Value::Concrete(ConcreteValue::String("/".into())).into(),
+                    Value::Concrete(ConcreteValue::String("/".into()))
+                        .try_into()
+                        .unwrap(),
                     Value::Deferred(DeferredValue::BindingRef {
                         binding: absolute_binding("x"),
                     })
-                    .into(),
+                    .try_into()
+                    .unwrap(),
                 ],
                 source_line: (1).into(),
             }),
@@ -12603,7 +12440,9 @@ mod tests {
     #[test]
     fn render_value_pretty_secret_masked() {
         let v = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("my-password".into()),
+            )),
         ));
         assert_eq!(render_value_pretty(&v, layout(0, "k")).plain(), "(secret)");
     }
@@ -13134,7 +12973,9 @@ mod tests {
             Value::Concrete(ConcreteValue::Float(crate::finite(2.5))),
             Value::Concrete(ConcreteValue::Bool(false)),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("pw".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("pw".into()),
+                )),
             )),
             Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
                 path: path.clone(),
@@ -13147,8 +12988,12 @@ mod tests {
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::concat,
                 args: vec![
-                    Value::Concrete(ConcreteValue::String("a".into())).into(),
-                    Value::Concrete(ConcreteValue::String("b".into())).into(),
+                    Value::Concrete(ConcreteValue::String("a".into()))
+                        .try_into()
+                        .unwrap(),
+                    Value::Concrete(ConcreteValue::String("b".into()))
+                        .try_into()
+                        .unwrap(),
                 ],
                 source_line: (0).into(),
             }),
@@ -13896,7 +13741,9 @@ mod tests {
     fn canonicalize_secret_recurses_inner() {
         let t = string_or_list_of_strings();
         let v = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("s".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("s".into()),
+            )),
         ));
         let canon =
             canonicalize_state_with_type(v, &t, crate::schema::empty_defs_for_schema_walks());
@@ -13954,7 +13801,9 @@ mod tests {
             Value::Concrete(ConcreteValue::Bool(true)),
             Value::Concrete(ConcreteValue::Bool(false)),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("hidden".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("hidden".into()),
+                )),
             )),
         ] {
             assert_inline_width_matches_build(&v);
@@ -14743,7 +14592,7 @@ mod tests {
         let secret_inner = Value::Concrete(ConcreteValue::String("super-secret".into()));
         let identifier = Value::Deferred(DeferredValue::Interpolation(vec![
             InterpolationPart::Expr(Value::Deferred(DeferredValue::Secret(
-                Box::new(secret_inner).into(),
+                crate::resource::SecretPayload::from_observation(secret_inner),
             ))),
             InterpolationPart::Literal("|tail".into()),
         ]));
@@ -14818,10 +14667,9 @@ mod tests {
         )
         .expect("unknown access remains deferred");
         let secret = LoopValue::Deferred(LoopDeferredValue::Secret(
-            Box::new(LoopValue::Concrete(crate::resource::ConcreteValue::String(
-                "DEFERRED_TEMPLATE_PLAINTEXT".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(LoopValue::Concrete(
+                crate::resource::ConcreteValue::String("DEFERRED_TEMPLATE_PLAINTEXT".into()),
+            )),
         ));
         let mut template_resource: crate::resource::Resource<
             crate::resource::ModuleSource,
@@ -14920,10 +14768,9 @@ mod tests {
 
         let secret = |plaintext: &str| {
             LoopValue::Deferred(LoopDeferredValue::Secret(
-                Box::new(LoopValue::Concrete(crate::resource::ConcreteValue::String(
-                    plaintext.into(),
-                )))
-                .into(),
+                crate::resource::SecretPayload::from_observation(LoopValue::Concrete(
+                    crate::resource::ConcreteValue::String(plaintext.into()),
+                )),
             ))
         };
         let mut template_resource: crate::resource::Resource<
@@ -15144,10 +14991,9 @@ mod tests {
         use std::collections::HashMap;
 
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "previous-secret".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("previous-secret".into()),
+            )),
         ));
         let plan = replacement_plan_with_previous_attributes(
             HashMap::from([("password".to_string(), secret)]),
@@ -15174,10 +15020,9 @@ mod tests {
 
         let previous = Value::Concrete(ConcreteValue::String("previous-private-token".into()));
         let desired = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "desired-private-token".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("desired-private-token".into()),
+            )),
         ));
         let public = Value::Concrete(ConcreteValue::String("public-value".into()));
         for (plaintext, secret_shape) in [
@@ -15242,9 +15087,12 @@ mod secret_origin_tests {
             args: ["-", "private-access"]
                 .into_iter()
                 .map(|text| {
-                    FunctionArgument::from_value(Value::Concrete(ConcreteValue::String(
-                        text.into(),
-                    )))
+                    FunctionArgument::from_value(
+                        crate::resource::PublicValue::admit(Value::Concrete(
+                            ConcreteValue::String(text.into()),
+                        ))
+                        .unwrap(),
+                    )
                 })
                 .collect(),
             source_line: 1.into(),
@@ -15258,7 +15106,9 @@ mod secret_origin_tests {
             AccessMissPolicy::Error,
         )
         .unwrap();
-        let secret = Value::Deferred(DeferredValue::Secret(Box::new(access).into()));
+        let secret = Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(access),
+        ));
         let error = value_to_json_inner(&secret, None, false, JsonEncoding::Ordinary).unwrap_err();
         assert!(!format!("{error}\n{error:?}").contains("private-"));
         assert!(matches!(
@@ -15277,12 +15127,13 @@ mod secret_template_regression_tests {
     #[test]
     fn secret_origin_4275_nested_deferred_secrets_still_hash_as_templates() {
         let reference = Value::root_resource_ref("producer", "text", Vec::new());
-        let child = Value::Deferred(DeferredValue::Secret(Box::new(reference).into()));
+        let child = Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(reference),
+        ));
         let value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::Map(
+            crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Map(
                 indexmap::IndexMap::from([("nested".into(), child)]),
-            )))
-            .into(),
+            ))),
         ));
         let json = value_to_json(&value)
             .expect("unresolved nested secrets must still use template hashing");
@@ -15319,7 +15170,7 @@ mod unknown_secret_diagnostic_tests {
 
     fn invalid_secret() -> Value {
         Value::Deferred(DeferredValue::Secret(
-            Box::new(invalid_hash_material()).into(),
+            crate::resource::SecretPayload::from_observation(invalid_hash_material()),
         ))
     }
 
@@ -15370,7 +15221,11 @@ mod unknown_secret_diagnostic_tests {
     #[test]
     fn secret_origin_4275_round2_provider_hashing_masks_unavailable_paths() {
         let desired = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::root_resource_ref("producer", "private_attr", vec![])).into(),
+            crate::resource::SecretPayload::from_observation(Value::root_resource_ref(
+                "producer",
+                "private_attr",
+                vec![],
+            )),
         ));
         assert_masked_unavailable(
             merge_secrets_into_provider_json(&desired, &unavailable_provider_material(), None)
@@ -15407,7 +15262,9 @@ mod unknown_secret_diagnostic_tests {
     fn secret_origin_4275_round2_guided_hashing_masks_errors() {
         let plain = invalid_hash_material().to_snapshot();
         let shape = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("authority".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("authority".into()),
+            )),
         ));
         assert_masked_hash_error(redact_plaintext_using_secret_shape(&plain, &shape).unwrap_err());
     }
@@ -15419,7 +15276,9 @@ mod unknown_secret_diagnostic_tests {
             SnapshotValue::redacted(RedactedSecretHash::generate(b"valid")),
         )])));
         let shape = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("authority".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("authority".into()),
+            )),
         ));
         let error = redact_plaintext_using_secret_shape(&source, &shape).unwrap_err();
         for rendered in [error.to_string(), format!("{error:?}")] {
@@ -15471,10 +15330,9 @@ mod unknown_secret_diagnostic_tests {
                 RedactedSecretHash::generate(b"valid"),
             )]));
         let candidate: Value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::List(vec![
-                invalid_hash_material(),
-            ])))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::List(
+                vec![invalid_hash_material()],
+            ))),
         ));
         let error =
             rehydrate_redacted_secrets_impl(&saved, &candidate, SecretRehydrationInput::Evaluated)
@@ -15491,10 +15349,9 @@ mod unknown_secret_diagnostic_tests {
             crate::resource::AccessPath::with_fields("network", "vpc", vec!["vpc_id".into()])
                 .resolve_root_for_test();
         let value: Value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamExport { path },
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Deferred(
+                DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport { path }),
+            )),
         ));
         let error = value_to_json_inner(&value, None, false, JsonEncoding::Ordinary).unwrap_err();
         assert!(
@@ -15534,3 +15391,9 @@ pub fn render_fixture_value<P: ValueKind>(value: &Value<P>) -> RenderedValue {
 /// ```
 #[cfg(doctest)]
 const RAW_OBSERVATION_MASKERS_API: () = ();
+
+impl From<crate::resource::SecretInPublicPosition> for SecretRehydrationSiteError {
+    fn from(error: crate::resource::SecretInPublicPosition) -> Self {
+        Self::new("public expression", error.into())
+    }
+}

@@ -159,7 +159,8 @@ fn config(default_tag: Value) -> ExpandedProviderConfig {
         name: "test".into(),
         attributes: Default::default(),
         default_tags: (indexmap::IndexMap::<String, _>::from([("unrelated".into(), default_tag)]))
-            .into(),
+            .try_into()
+            .unwrap(),
         source: None,
         version: None,
         revision: None,
@@ -438,9 +439,10 @@ fn native_factory_rejects_non_wire_config_before_semantic_validation() {
     let mut config = config(duration(1));
     config.attributes.insert(
         "extra",
-        tags(Value::Concrete(ConcreteValue::Duration(
+        crate::resource::PublicValue::admit(tags(Value::Concrete(ConcreteValue::Duration(
             std::time::Duration::from_secs(u64::MAX),
-        ))),
+        ))))
+        .unwrap(),
     );
     let configs = ResolvedProviderConfigs::from_test_configs(vec![config]).unwrap();
     let error = prepare_provider_ready_config(&factory, configs.iter().next().unwrap())
@@ -470,7 +472,7 @@ async fn checked_projection_preserves_native_scalars_and_late_secret_provenance(
     crate::validation::deferred_types::with_session_for_test_async(
         &crate::parser::LoadedProviderContext::empty_for_test(),
         async |type_checks| {
-            use crate::resource::{DeferredValue, EnumValueResolver};
+            use crate::resource::EnumValueResolver;
             use crate::schema::{CompiledAttributeType, TypeIdentity};
             use carina_provider_protocol::types::Value as Wire;
             let enum_type = CompiledAttributeType::enum_(
@@ -491,11 +493,8 @@ async fn checked_projection_preserves_native_scalars_and_late_secret_provenance(
                         Value::Concrete(ConcreteValue::CanonicalEnum(mode)),
                     ])),
                 );
-            let configs = [config(Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "private-late-tag".into(),
-                )))
-                .into(),
+            let configs = [config(Value::Concrete(ConcreteValue::String(
+                "public-default-tag".into(),
             )))];
             let bindings = ResolvedBindings::default();
             let gate = ModuleConstraintGate::from_live_compositions(&[]);
@@ -564,7 +563,7 @@ async fn checked_projection_preserves_native_scalars_and_late_secret_provenance(
             };
             assert!(matches!(
                 tags["unrelated"],
-                Value::Deferred(DeferredValue::Secret(_))
+                Value::Concrete(ConcreteValue::String(_))
             ));
             assert!(ready.default_tag_keys.contains("unrelated"));
             assert!(!format!("{request:?}").contains("private-late-tag"));
@@ -650,8 +649,11 @@ async fn review2_f4_dispatch_and_native_normalizer_receive_main_plaintext_shapes
     crate::validation::deferred_types::with_session_for_test_async(
         &crate::parser::LoadedProviderContext::empty_for_test(),
         async |type_checks| {
-            let secret =
-                |value: Value| Value::Deferred(DeferredValue::Secret(Box::new(value).into()));
+            let secret = |value: Value| {
+                Value::Deferred(DeferredValue::Secret(
+                    crate::resource::SecretPayload::from_observation(value),
+                ))
+            };
             let resource = Resource::with_provider("test", "thing", "secret-inputs", None)
                 .with_attribute(
                     "text",
@@ -715,13 +717,12 @@ async fn review2_f4_secret_tag_maps_receive_main_default_tags() {
         &crate::parser::LoadedProviderContext::empty_for_test(),
         async |type_checks| {
             let value = Value::Deferred(crate::resource::DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::Map(
-                    indexmap::IndexMap::from([(
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::Map(indexmap::IndexMap::from([(
                         "authored".into(),
                         Value::Concrete(ConcreteValue::String("x".into())),
-                    )]),
-                )))
-                .into(),
+                    )])),
+                )),
             ));
             let resource = Resource::with_provider("test", "sqs.Queue", "queue", None)
                 .with_attribute("tags", value);

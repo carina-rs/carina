@@ -240,7 +240,12 @@ fn module_arguments(
 ) -> indexmap::IndexMap<String, ModuleArgument<ParserPlaceholder>> {
     values
         .into_iter()
-        .map(|(name, value)| (name, ModuleArgument::new(value)))
+        .map(|(name, value)| {
+            (
+                name,
+                ModuleArgument::new(crate::resource::PublicValue::admit(value).unwrap()),
+            )
+        })
         .collect()
 }
 
@@ -2528,7 +2533,10 @@ fn create_test_module() -> ParsedFile {
             ArgumentParameter {
                 name: "enable_flag".to_string(),
                 static_type: known(TypeExpr::Bool),
-                default: Some(Value::Concrete(ConcreteValue::Bool(true))),
+                default: Some(
+                    crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::Bool(true)))
+                        .unwrap(),
+                ),
                 description: None,
                 validations: Vec::new(),
             },
@@ -2615,11 +2623,9 @@ fn substitute_arguments_enters_secret_and_selects_module_if() {
         Value::Concrete(ConcreteValue::String("no".into())),
     ))));
     let value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::List(vec![
-            module_argument("plain"),
-            conditional,
-        ])))
-        .into(),
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::List(
+            vec![module_argument("plain"), conditional],
+        ))),
     ));
     let inputs = HashMap::from([
         (
@@ -3362,11 +3368,14 @@ fn create_module_with_attributes() -> ParsedFile {
         attribute_params: vec![AttributeParameter::dummy(
             "security_group".to_string(),
             None,
-            Some(Value::resource_ref(
-                "sg".to_string(),
-                "id".to_string(),
-                vec![],
-            )),
+            Some(
+                crate::resource::PublicValue::admit(Value::resource_ref(
+                    "sg".to_string(),
+                    "id".to_string(),
+                    vec![],
+                ))
+                .unwrap(),
+            ),
         )],
         export_params: vec![],
         backend: None,
@@ -3733,9 +3742,12 @@ fn test_expand_module_call_preserves_arguments_on_composition_signature() {
         attribute_params: vec![AttributeParameter::dummy(
             "endpoint".to_string(),
             None,
-            Some(Value::Concrete(ConcreteValue::String(
-                "fixed-endpoint".into(),
-            ))),
+            Some(
+                crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                    "fixed-endpoint".into(),
+                )))
+                .unwrap(),
+            ),
         )],
         export_params: vec![],
         backend: None,
@@ -4254,11 +4266,11 @@ thing { name = 'after-edit' }
             ParserPlaceholder,
             AbsoluteBindingAddress,
         >::from_value(
-            expanded_resource_ref(
+            crate::resource::PublicValue::admit(expanded_resource_ref(
                 format!("{new_prefix}.role"),
                 "role_name".to_string(),
                 vec![],
-            ),
+            )).unwrap(),
             consumer_type(TypeExpr::String),
             ArgumentOrigin::Defaulted,
         ),
@@ -5106,9 +5118,10 @@ fn test_substitute_arguments_function_call() {
             Value::Deferred(DeferredValue::BindingRef {
                 binding: "cidr".into(),
             })
-            .into(),
-            Value::Concrete(ConcreteValue::Int(8)).into(),
-            Value::Concrete(ConcreteValue::Int(0)).into(),
+            .try_into()
+            .unwrap(),
+            Value::Concrete(ConcreteValue::Int(8)).try_into().unwrap(),
+            Value::Concrete(ConcreteValue::Int(0)).try_into().unwrap(),
         ],
         source_line: (0).into(),
     });
@@ -5119,9 +5132,11 @@ fn test_substitute_arguments_function_call() {
         Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::cidr_subnet,
             args: vec![
-                Value::Concrete(ConcreteValue::String("10.0.0.0/16".into())).into(),
-                Value::Concrete(ConcreteValue::Int(8)).into(),
-                Value::Concrete(ConcreteValue::Int(0)).into(),
+                Value::Concrete(ConcreteValue::String("10.0.0.0/16".into()))
+                    .try_into()
+                    .unwrap(),
+                Value::Concrete(ConcreteValue::Int(8)).try_into().unwrap(),
+                Value::Concrete(ConcreteValue::Int(0)).try_into().unwrap(),
             ],
             source_line: (0).into(),
         })
@@ -5143,7 +5158,8 @@ fn test_substitute_arguments_unavailable_builtin_call() {
                     diagnostic: Default::default(),
                 },
             ))
-            .into(),
+            .try_into()
+            .unwrap(),
         ],
         reason: crate::resource::UnavailableReason::from_builtin_error(
             "fixture failure".to_string(),
@@ -5591,9 +5607,9 @@ fn expand_module_call_with_cidr_function_argument(cidr: Value) -> ExpandedValue 
                     Value::Deferred(DeferredValue::FunctionCall {
                         name: crate::builtins::BuiltinFunction::cidr_subnet,
                         args: vec![
-                            cidr.into(),
-                            Value::Concrete(ConcreteValue::Int(8)).into(),
-                            Value::Concrete(ConcreteValue::Int(0)).into(),
+                            cidr.try_into().unwrap(),
+                            Value::Concrete(ConcreteValue::Int(8)).try_into().unwrap(),
+                            Value::Concrete(ConcreteValue::Int(0)).try_into().unwrap(),
                         ],
                         source_line: (0).into(),
                     }),
@@ -5642,9 +5658,15 @@ fn test_expand_module_call_with_unresolved_function_call_argument_stays_deferred
         ExpandedValue::Deferred(ExpandedDeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::cidr_subnet,
             args: vec![
-                expanded_resource_ref("network", "cidr_block", Vec::new()).into(),
-                ExpandedValue::Concrete(ExpandedConcreteValue::Int(8)).into(),
-                ExpandedValue::Concrete(ExpandedConcreteValue::Int(0)).into(),
+                expanded_resource_ref("network", "cidr_block", Vec::new())
+                    .try_into()
+                    .unwrap(),
+                ExpandedValue::Concrete(ExpandedConcreteValue::Int(8))
+                    .try_into()
+                    .unwrap(),
+                ExpandedValue::Concrete(ExpandedConcreteValue::Int(0))
+                    .try_into()
+                    .unwrap(),
             ],
             source_line: (0).into(),
         })
@@ -5974,7 +5996,10 @@ fn create_module_with_port_validation() -> ParsedFile {
         arguments: vec![ArgumentParameter {
             name: "port".to_string(),
             static_type: known(TypeExpr::Int),
-            default: Some(Value::Concrete(ConcreteValue::Int(8080))),
+            default: Some(
+                crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::Int(8080)))
+                    .unwrap(),
+            ),
             description: Some("Web server port".to_string()),
             validations: vec![ValidationBlock::dummy(
                 ValidateExpr::And(
@@ -6146,9 +6171,12 @@ let root = outer { outer_port = producer.port }
             arguments: IndexMap::from([(
                 "port".to_string(),
                 LiveCompositionArgument::from_value(
-                    Value::Deferred(DeferredValue::BindingRef {
-                        binding: "outer_port".into(),
-                    }),
+                    crate::resource::PublicValue::admit(Value::Deferred(
+                        DeferredValue::BindingRef {
+                            binding: "outer_port".into(),
+                        },
+                    ))
+                    .unwrap(),
                     consumer_type(TypeExpr::String),
                     ArgumentOrigin::Defaulted,
                 ),
@@ -6587,16 +6615,22 @@ fn test_require_block_passes() {
             ArgumentParameter {
                 name: "enable_https".to_string(),
                 static_type: known(TypeExpr::Bool),
-                default: Some(Value::Concrete(ConcreteValue::Bool(true))),
+                default: Some(
+                    crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::Bool(true)))
+                        .unwrap(),
+                ),
                 description: None,
                 validations: Vec::new(),
             },
             ArgumentParameter {
                 name: "cert_arn".to_string(),
                 static_type: known(TypeExpr::String),
-                default: Some(Value::Concrete(ConcreteValue::String(
-                    "arn:aws:acm:us-east-1:123:cert/abc".into(),
-                ))),
+                default: Some(
+                    crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                        "arn:aws:acm:us-east-1:123:cert/abc".into(),
+                    )))
+                    .unwrap(),
+                ),
                 description: None,
                 validations: Vec::new(),
             },
@@ -6681,14 +6715,22 @@ fn test_require_block_fails_with_not_expr() {
             ArgumentParameter {
                 name: "enable_https".to_string(),
                 static_type: known(TypeExpr::Bool),
-                default: Some(Value::Concrete(ConcreteValue::Bool(true))),
+                default: Some(
+                    crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::Bool(true)))
+                        .unwrap(),
+                ),
                 description: None,
                 validations: Vec::new(),
             },
             ArgumentParameter {
                 name: "has_cert".to_string(),
                 static_type: known(TypeExpr::Bool),
-                default: Some(Value::Concrete(ConcreteValue::Bool(false))),
+                default: Some(
+                    crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::Bool(
+                        false,
+                    )))
+                    .unwrap(),
+                ),
                 description: None,
                 validations: Vec::new(),
             },
@@ -7606,8 +7648,12 @@ fn module_argument_postfix_access_preserves_deferred_caller_value() {
     let caller_value = Value::Deferred(DeferredValue::FunctionCall {
         name: crate::builtins::BuiltinFunction::split,
         args: vec![
-            Value::Concrete(ConcreteValue::String(":".into())).into(),
-            Value::resource_ref("source", "name", vec![]).into(),
+            Value::Concrete(ConcreteValue::String(":".into()))
+                .try_into()
+                .unwrap(),
+            Value::resource_ref("source", "name", vec![])
+                .try_into()
+                .unwrap(),
         ],
         source_line: (0).into(),
     });
@@ -8976,7 +9022,12 @@ fn create_module_with_environment_union() -> ParsedFile {
                 TypeExpr::StringLiteral("dev".to_string()),
                 TypeExpr::StringLiteral("prod".to_string()),
             ])),
-            default: Some(Value::Concrete(ConcreteValue::String("dev".into()))),
+            default: Some(
+                crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                    "dev".into(),
+                )))
+                .unwrap(),
+            ),
             description: None,
             validations: Vec::new(),
         }],
@@ -9109,6 +9160,7 @@ arguments {
                 .expect("argument value should parse")
                 .variables
                 .get("value")
+                .map(|value| value.as_value())
                 .expect("value binding should exist")
                 .clone()
             };
@@ -10528,49 +10580,6 @@ fn argument_type_mismatch_error_shows_int_literal_value() {
 }
 
 #[test]
-fn argument_type_mismatch_error_redacts_secret_value() {
-    let secret = "issue-3804-secret-plaintext";
-    let value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
-            secret.to_string().into(),
-        )))
-        .into(),
-    ));
-
-    let msg = module_argument_type_error("environment", TypeExpr::Int, value);
-
-    assert!(
-        msg.contains("got secret"),
-        "error should describe a deferred secret by shape; got: {msg}"
-    );
-    assert!(
-        !msg.contains(secret),
-        "error must not reveal secret plaintext; got: {msg}"
-    );
-}
-
-#[test]
-fn decrypted_module_argument_is_secret_by_value_type() {
-    let plaintext = "hunter2SECRET";
-    let config = ProviderContext {
-        decryptor: Some(std::sync::Arc::new(move |_, _| Ok(plaintext.to_string()))),
-        ..crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty())
-    };
-    let value = crate::builtins::evaluate_builtin_with_config_to_value(
-        "decrypt",
-        &[Value::Concrete(ConcreteValue::String("ciphertext".into()))],
-        &config,
-    )
-    .expect("test decryptor")
-    .into_placeholder_type::<ParserPlaceholder>();
-
-    let message = module_argument_type_error_with_config("enabled", TypeExpr::Bool, value, &config);
-
-    assert!(message.contains("got secret"), "message={message}");
-    assert!(!message.contains(plaintext), "message={message}");
-}
-
-#[test]
 fn argument_type_mismatch_error_shows_nested_list_element_value() {
     let value = Value::Concrete(ConcreteValue::List(vec![
         Value::Concrete(ConcreteValue::String("dev".into())),
@@ -10692,30 +10701,6 @@ fn directory_module_loader_preserves_parameter_diagnostic_sources() {
     let export = &parsed.export_params[0];
     assert_eq!(export.source_file(), exports_path.as_path());
     assert_eq!(export.source_span().start_line(), 2);
-}
-
-#[test]
-fn argument_type_mismatch_error_redacts_secret_list_element() {
-    let secret = "issue-3804-nested-secret-plaintext";
-    let value = Value::Concrete(ConcreteValue::List(vec![Value::Deferred(
-        DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                secret.to_string().into(),
-            )))
-            .into(),
-        ),
-    )]));
-
-    let msg = module_argument_type_error("counts", TypeExpr::List(Box::new(TypeExpr::Int)), value);
-
-    assert!(
-        msg.contains("at list element 0: expected Int, got secret"),
-        "error should describe a secret list element by shape; got: {msg}"
-    );
-    assert!(
-        !msg.contains(secret),
-        "error must not reveal nested secret plaintext; got: {msg}"
-    );
 }
 
 #[test]
@@ -11850,8 +11835,10 @@ fn module_if_audit_checks_functions_in_sibling_declaration_order() {
                 ExpandedValue::Concrete(ExpandedConcreteValue::String("no".into())),
             ),
         )));
-        expanded.user_functions["zebra"].body.value = conditional.clone();
-        expanded.user_functions["mango"].params[0].default = Some(conditional);
+        expanded.user_functions["zebra"].body.value =
+            crate::resource::PublicValue::admit(conditional.clone()).unwrap();
+        expanded.user_functions["mango"].params[0].default =
+            Some(crate::resource::PublicValue::admit(conditional).unwrap());
         let error = crate::module_resolver::ensure_expanded_root_graph(&expanded).unwrap_err();
         assert!(
             matches!(error, ModuleError::UnexpandedModuleTemplate { context } if context == "function body")

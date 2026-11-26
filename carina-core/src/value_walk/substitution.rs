@@ -24,18 +24,6 @@ pub(crate) enum RewritePosition {
     AccessBase,
 }
 
-/// Lower a value constructor's operand without classifying a forwarded module
-/// parameter as a resource handle. A real structural handle remains invalid.
-pub(crate) fn value_argument<P: ValueKind, B: BindingAddress>(
-    argument: FunctionArgument<P, B>,
-) -> Option<Value<P, B>> {
-    if argument.pending_parameter().is_some() {
-        Some(argument.walker_value().clone())
-    } else {
-        argument.into_value()
-    }
-}
-
 /// Nonrecursive semantic operations private to the kernel. Raw protected
 /// children cannot be passed to callbacks implemented by other core modules.
 pub(super) trait ParserRewrite<B: BindingAddress> {
@@ -633,9 +621,9 @@ mod argument_tests {
             _: DiagnosticSourceLine,
         ) -> Result<Option<FunctionArgument<ParserPlaceholder, RelativeBindingName>>, ParseError>
         {
-            Ok(Some(FunctionArgument::from_value(Value::Concrete(
-                ConcreteValue::Int(2),
-            ))))
+            Ok(Some(FunctionArgument::from_value(
+                crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::Int(2)))?,
+            )))
         }
     }
 
@@ -644,7 +632,8 @@ mod argument_tests {
         let value = AuthoredValue::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::length,
             args: vec![FunctionArgument::from_value(
-                AuthoredValue::Concrete(ConcreteValue::Int(1)).into_secret(),
+                crate::resource::PublicValue::admit(AuthoredValue::Concrete(ConcreteValue::Int(1)))
+                    .unwrap(),
             )],
             source_line: DiagnosticSourceLine::authored(1),
         });

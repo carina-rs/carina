@@ -1,5 +1,6 @@
 ---
 source: carina-cli/tests/identity_probe.rs
+assertion_line: 635
 expression: first
 ---
 {
@@ -1212,25 +1213,10 @@ expression: first
           "status": "available"
         },
         {
-          "inputs": [
-            {
-              "boundary": "secret-material",
-              "context": [
-                "secret-payload-hash"
-              ],
-              "feature_count": null,
-              "finishes": [],
-              "writes": [
-                {
-                  "hex": "226b6e6f776e2d6122",
-                  "operation": "canonical-json"
-                }
-              ]
-            }
-          ],
           "path": "known",
           "producer": "secret-payload-hash",
-          "status": "available"
+          "reason": "secret is not known offline",
+          "status": "unavailable"
         },
         {
           "path": "unknown",

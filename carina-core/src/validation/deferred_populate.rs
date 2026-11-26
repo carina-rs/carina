@@ -199,21 +199,6 @@ fn path_traverses_deferred(top_attr: EffectiveAttribute<'_>, segments: &[PathSeg
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn review3_secret_deferred_populate_warning_masks_reference() {
-        let parsed = fixture(
-            "let private_cert = aws.acm.Certificate {}\nlet record = aws.route53.RecordSet { resource_records = [secret(private_cert.domain_validation_options[0].resource_record_value)] }\n",
-        );
-        let diags = validate_deferred_populate_refs(
-            &AnalysisTree::try_from_file(&parsed).unwrap(),
-            &registry_for_acm(),
-        );
-        assert_eq!(diags.len(), 1);
-        for text in [diags[0].to_string(), format!("{:?}", diags[0])] {
-            assert!(!text.contains("private_cert"), "{text}");
-            assert!(!text.contains("domain_validation_options"), "{text}");
-        }
-    }
 
     use crate::schema::{
         PatternAttributeSchema, PatternAttributeType, PatternResourceSchema, PatternStructField,

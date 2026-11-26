@@ -170,10 +170,13 @@ pub fn provider_directory(providers: &str, values: &str) -> ResolvedProviderConf
                         .map(|(key, value)| {
                             (
                                 key.clone(),
-                                value
-                                    .to_expanded()
-                                    .and_then(Value::try_into_address_free_absolute)
-                                    .unwrap(),
+                                crate::resource::PublicValue::admit(
+                                    value
+                                        .to_expanded()
+                                        .and_then(Value::try_into_address_free_absolute)
+                                        .unwrap(),
+                                )
+                                .expect("fixture configuration is public"),
                             )
                         })
                         .collect(),

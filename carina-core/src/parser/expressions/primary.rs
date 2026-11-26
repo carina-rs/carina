@@ -175,7 +175,10 @@ pub(crate) fn apply_postfix_path_segment(
 ) -> Result<EvalValue, ParseError> {
     let line = location.span().start_line();
     let base = match value {
-        EvalValue::User(base) => base,
+        EvalValue::User(base) => base.into_value(),
+        EvalValue::InvalidPublic(error) => {
+            return Err(ParseError::from_resolution(error.into(), line));
+        }
         EvalValue::UnexpandedStructuralHandle(handle) => {
             return handle
                 .select_access(step, location)
@@ -198,13 +201,18 @@ pub(crate) fn apply_postfix_path_segment(
                 });
             }
             let selected_metadata = metadata.select(&step);
-            return apply_value_path_segment(base, step, line, AccessMissPolicy::Error)
-                .and_then(ValuePathSegmentResult::into_value)
-                .map(|value| EvalValue::computed(value, selected_metadata))
-                .map_err(|error| ParseError::InvalidExpression {
-                    line,
-                    message: error.to_string(),
-                });
+            return apply_value_path_segment(
+                base.into_value(),
+                step,
+                line,
+                AccessMissPolicy::Error,
+            )
+            .and_then(ValuePathSegmentResult::into_value)
+            .map(|value| EvalValue::computed(value, selected_metadata))
+            .map_err(|error| ParseError::InvalidExpression {
+                line,
+                message: error.to_string(),
+            });
         }
         EvalValue::DeferredForValue { binding, slot } => {
             return Ok(EvalValue::from_value(
@@ -267,8 +275,7 @@ enum AccessProvenanceMode {
     Primary(Rule),
 }
 
-/// Postfix selection preserves secret wrappers, so its selected access can sit
-/// below one or more payloads. Stamp the selected node through the same boundary.
+/// Stamp the public selected node with its authored access provenance.
 fn with_access_provenance(
     mut value: Value,
     locations: &impl Fn() -> crate::parser::AccessLocations,
@@ -281,17 +288,6 @@ fn with_access_provenance(
         )
     };
     match &mut value {
-        Value::Deferred(DeferredValue::Secret(payload)) => {
-            *payload = payload
-                .try_map(|inner| {
-                    Ok::<_, std::convert::Infallible>(with_access_provenance(
-                        inner.clone(),
-                        locations,
-                        mode,
-                    ))
-                })
-                .unwrap();
-        }
         Value::Deferred(DeferredValue::Access(access)) => {
             let stamp = match mode {
                 AccessProvenanceMode::Postfix { has_steps } => has_steps,
@@ -371,8 +367,8 @@ pub(crate) fn parse_postfix_eval_with_mode(
                 ctx.record_retained_eval(&syntax, &result);
             }
             Ok(match result {
-                EvalValue::User(value) => EvalValue::User(with_access_provenance(
-                    value,
+                EvalValue::User(value) => EvalValue::from_value(with_access_provenance(
+                    value.into_value(),
                     &|| ctx.access_locations(&syntax),
                     AccessProvenanceMode::Postfix { has_steps },
                 )),
@@ -441,7 +437,9 @@ fn parse_namespaced_id_value(
         }
         return Ok(match value {
             EvalValue::User(value) => EvalValue::from_value(
-                value.with_reference_locations(&ctx.reference_locations(&pair)),
+                value
+                    .into_value()
+                    .with_reference_locations(&ctx.reference_locations(&pair)),
             ),
             other => other,
         });
@@ -570,8 +568,8 @@ pub(crate) fn parse_primary_eval_with_mode(
                 | EvaluationForm::Other => parse_primary_eval_with_mode_inner(pair, ctx, mode),
             }?;
             Ok(match result {
-                EvalValue::User(value) => EvalValue::User(with_access_provenance(
-                    value,
+                EvalValue::User(value) => EvalValue::from_value(with_access_provenance(
+                    value.into_value(),
                     &|| ctx.access_locations(&syntax),
                     AccessProvenanceMode::Primary(syntax.as_rule()),
                 )),

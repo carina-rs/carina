@@ -228,7 +228,7 @@ async fn plan_admission_checks_the_host_default_tag_merge_on_both_write_kinds() 
         attributes: Default::default(),
         default_tags: (indexmap::IndexMap::<String, _>::from([(
             "AWS:private-key".into(),
-            string("secret-default-value"),
+            carina_core::resource::PublicValue::admit(string("secret-default-value")).unwrap(),
         )]))
         .into(),
         source: None,
@@ -331,7 +331,9 @@ fn secret_map_keys_are_checked_without_printing_keys_or_values() {
     let registry = registry(InputRuleScope::EveryWrite);
     let mut resource = desired(&registry, Some("AWS:private")).into_inner();
     let tags = Value::Deferred(carina_core::resource::DeferredValue::Secret(
-        Box::new(resource.attributes.shift_remove("tags").unwrap()).into(),
+        carina_core::resource::SecretPayload::from_observation(
+            resource.attributes.shift_remove("tags").unwrap(),
+        ),
     ));
     resource.attributes.insert("tags".into(), tags);
     let mut plan = Plan::new();

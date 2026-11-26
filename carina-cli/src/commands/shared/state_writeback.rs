@@ -2847,10 +2847,9 @@ mod apply_state_save_tests {
 
     fn secret_string(value: &str) -> Value {
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                value.to_string().into(),
-            )))
-            .into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String(value.to_string().into()),
+            )),
         ))
     }
 
@@ -7199,10 +7198,9 @@ mod apply_state_save_tests {
                 .with_attribute(
                     "password",
                     Value::Deferred(DeferredValue::Secret(
-                        Box::new(Value::Concrete(ConcreteValue::String(
-                            "plain-secret".into(),
-                        )))
-                        .into(),
+                        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                            ConcreteValue::String("plain-secret".into()),
+                        )),
                     )),
                 );
         let applied_state =
@@ -7986,10 +7984,9 @@ mod apply_state_save_tests {
         let persisted_secret = PersistedValue::encode_provider_value(
             &Value::<carina_core::resource::NoPlaceholder>::Deferred(
                 carina_core::resource::DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String(
-                        "previously-secret".into(),
-                    )))
-                    .into(),
+                    carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::String("previously-secret".into()),
+                    )),
                 ),
             ),
             None,
@@ -8389,7 +8386,7 @@ mod export_writeback_tests {
         .expect("post-apply export resolution should succeed");
 
         assert!(matches!(
-            &values.as_slice()[0].value,
+            values.as_slice()[0].value.as_ref().map(|value| value.as_value()),
             Some(Value::Deferred(DeferredValue::Unknown(
                 ApplyTimeUnknown::PendingReRead(pending)
             ))) if pending == &PendingReRead::incomplete(
@@ -8511,13 +8508,16 @@ mod export_writeback_tests {
             Value::Deferred(DeferredValue::FunctionCall {
                 name: carina_core::builtins::BuiltinFunction::join,
                 args: vec![
-                    Value::Concrete(ConcreteValue::String("-".into())).into(),
+                    Value::Concrete(ConcreteValue::String("-".into()))
+                        .try_into()
+                        .unwrap(),
                     Value::Concrete(ConcreteValue::List(vec![Value::Deferred(
                         DeferredValue::ResourceRef {
                             path: AuthoredAccessPath::new("missing", "value"),
                         },
                     )]))
-                    .into(),
+                    .try_into()
+                    .unwrap(),
                 ],
                 source_line: 0.into(),
             }),
@@ -8703,7 +8703,9 @@ mod stage4_unknown_err_tests {
     #[test]
     fn secret_returns_an_error() {
         let v = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("password".into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("password".into()),
+            )),
         ));
         let error = PersistedExportValue::encode(&v).expect_err("secret export must be rejected");
         assert!(

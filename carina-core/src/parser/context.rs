@@ -79,7 +79,14 @@ pub(super) enum ParsedKey {
 pub(super) enum ParseBinding {
     Value {
         value: Box<EvalValue>,
-        shared_value: OnceCell<Arc<Value>>,
+        shared_value: OnceCell<
+            Arc<
+                crate::resource::PublicValue<
+                    crate::resource::ParserPlaceholder,
+                    RelativeBindingName,
+                >,
+            >,
+        >,
         source_line: usize,
         declaration: crate::schema::BindingKind,
         declared_type: Option<Arc<TypeExpr>>,
@@ -109,6 +116,8 @@ pub(crate) struct ParseContext<'cfg, Source = AuthoredDiagnosticSource> {
     /// as disjoint variants. Value bindings carry `EvalValue` because partial
     /// applications can live until a later pipe finishes the application.
     pub(super) bindings: IndexMap<String, ParseBinding>,
+    pub(super) allowed_secret_positions:
+        Arc<Vec<crate::validation::secret_uses::AllowedSecretPosition>>,
     /// Inherited resources are immutable in a lexical child. Sharing the table
     /// avoids copying every earlier resource and its judged slots per block.
     pub(super) resource_bindings: Arc<HashMap<String, Resource>>,
@@ -498,6 +507,7 @@ impl<'cfg, Source: EvaluationSource> ParseContext<'cfg, Source> {
     ) -> Self {
         Self {
             bindings: IndexMap::new(),
+            allowed_secret_positions: Arc::default(),
             resource_bindings: Arc::default(),
             imported_modules: HashMap::new(),
             user_functions: Arc::new(IndexMap::new()),
@@ -753,7 +763,12 @@ impl<'cfg, Source: EvaluationSource> ParseContext<'cfg, Source> {
         }
     }
 
-    fn shared_binding_value(&self, name: &str) -> Option<Arc<Value>> {
+    fn shared_binding_value(
+        &self,
+        name: &str,
+    ) -> Option<
+        Arc<crate::resource::PublicValue<crate::resource::ParserPlaceholder, RelativeBindingName>>,
+    > {
         let ParseBinding::Value {
             value,
             shared_value,
@@ -765,7 +780,7 @@ impl<'cfg, Source: EvaluationSource> ParseContext<'cfg, Source> {
         if let Some(value) = shared_value.get() {
             return Some(Arc::clone(value));
         }
-        let value = Arc::new(value.as_ref().clone().into_value().ok()?);
+        let value = Arc::new(value.as_ref().clone().into_public_value().ok()?);
         let _ = shared_value.set(Arc::clone(&value));
         Some(value)
     }
@@ -831,6 +846,12 @@ struct ExpressionSink<'a> {
 }
 
 impl ExpressionMode<'_> {
+    pub(super) fn is_resource_input(&self) -> bool {
+        self.sink
+            .as_ref()
+            .is_some_and(|sink| matches!(sink.owner, BindingUseOwner::Resource(_)))
+    }
+
     pub(super) const fn untyped() -> Self {
         Self {
             sink: None,

@@ -752,34 +752,39 @@ fn eval_as_binding_name(
                 Err(ParseError::InvalidExpression { line, message })
             }
         }
-        EvalValue::User(Value::Deferred(DeferredValue::Placeholder(
-            crate::resource::ParserPlaceholder::ModuleArgument {
-                name,
-                diagnostic: _,
-            },
-        ))) => Err(ParseError::InvalidExpression {
-            line,
-            message: format!(
-                "directives.provider: module parameter '{name}' cannot be used as a provider instance"
-            ),
-        }),
-        EvalValue::User(Value::Deferred(DeferredValue::BindingRef { binding })) => {
-            Ok(binding.into_string())
-        }
         EvalValue::ProvisionalReference { binding } => Ok(binding.into_string()),
-        EvalValue::User(Value::Concrete(ConcreteValue::EnumIdentifier(name))) => {
-            Ok(name.to_string())
-        }
-        EvalValue::User(Value::Deferred(DeferredValue::ResourceRef { path })) => {
-            Err(ParseError::InvalidExpression {
+        EvalValue::User(value) => match value.into_value() {
+            Value::Deferred(DeferredValue::Placeholder(
+                crate::resource::ParserPlaceholder::ModuleArgument {
+                    name,
+                    diagnostic: _,
+                },
+            )) => Err(ParseError::InvalidExpression {
                 line,
                 message: format!(
-                    "directives.{context} must be a bare binding identifier, not an attribute \
-                     selector (got `{}`)",
-                    path.binding(),
+                    "directives.provider: module parameter '{name}' cannot be used as a provider instance"
                 ),
-            })
-        }
+            }),
+            Value::Deferred(DeferredValue::BindingRef { binding }) => Ok(binding.into_string()),
+            Value::Concrete(ConcreteValue::EnumIdentifier(name)) => Ok(name.to_string()),
+            Value::Deferred(DeferredValue::ResourceRef { path }) => {
+                Err(ParseError::InvalidExpression {
+                    line,
+                    message: format!(
+                        "directives.{context} must be a bare binding identifier, not an attribute \
+                     selector (got `{}`)",
+                        path.binding(),
+                    ),
+                })
+            }
+            value => Err(ParseError::InvalidExpression {
+                line,
+                message: format!(
+                    "directives.{context} must be a binding identifier, got {}",
+                    crate::validation::typecheck::value_kind_name(&value)
+                ),
+            }),
+        },
         other => Err(ParseError::InvalidExpression {
             line,
             message: format!(

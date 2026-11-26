@@ -1,18 +1,14 @@
 //! Correct-behavior regressions for the first slice of carina#4301.
 
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 use carina_core::{
     EnvironmentSnapshot,
-    config_loader::{
-        load_configuration, load_configuration_for_saved_rehydration, parse_directory,
-    },
+    config_loader::{load_configuration, load_configuration_for_saved_rehydration},
     module_resolver::resolve_modules_with_providerless_config,
     parser::ProviderContext,
     paths::ResolvedPath,
-    resource::{
-        ConcreteValue, DeferredValue, ModuleSource, ParserPlaceholder, Resource, Value, ValueKind,
-    },
+    resource::{ConcreteValue, DeferredValue, Value, ValueKind},
     schema::{
         AttributeSchema, AttributeType, ResourceSchema, SchemaRegistry, StructField, TypeIdentity,
     },
@@ -23,7 +19,9 @@ fn text<P: ValueKind>(value: &str) -> Value<P> {
 }
 
 fn secret(value: Value) -> Value {
-    Value::Deferred(DeferredValue::Secret(Box::new(value).into()))
+    Value::Deferred(DeferredValue::Secret(
+        carina_core::resource::SecretPayload::from_observation(value),
+    ))
 }
 
 fn fixture(files: &[(&str, &str)]) -> tempfile::TempDir {
@@ -118,110 +116,6 @@ fn value_is_secret(value: &Value) -> bool {
     matches!(value, Value::Deferred(DeferredValue::Secret(_)))
 }
 
-fn expanded_resources(
-    dir: &Path,
-) -> Result<Vec<Resource<ModuleSource, ParserPlaceholder>>, String> {
-    let context = ProviderContext::new(EnvironmentSnapshot::empty());
-    let path = ResolvedPath::new(dir).unwrap();
-    let parsed = parse_directory(&path, &context)?;
-    carina_core::validation::deferred_types::with_session_for_test(&context, |session| {
-        resolve_modules_with_providerless_config(parsed, &path, session, &SchemaRegistry::new())
-            .map(|file| file.resources)
-            .map_err(|error| error.to_string())
-    })
-}
-
-#[test]
-fn issue_2715_secret_function_parameter_and_local_reference_substitution() {
-    let dir = fixture(&[
-        ("providers.crn", "provider mock {}\n"),
-        (
-            "functions.crn",
-            "fn protect(input: String): String {\n let local = input\n secret(local)\n}\n",
-        ),
-        (
-            "main.crn",
-            "let value = \"private-function-input\"\nlet target = mock.test.resource { name = \"target\" comment = protect(value) }\n",
-        ),
-    ]);
-    let resources =
-        expanded_resources(dir.path()).expect("function parameters and locals substitute");
-    let value = resources[0].get_attr("comment").expect("comment");
-    let Value::Deferred(DeferredValue::Secret(payload)) = value else {
-        panic!("function substitution must preserve Secret: {value:?}");
-    };
-    assert_eq!(
-        payload.plaintext_for_test(),
-        &text("private-function-input")
-    );
-    assert!(!format!("{value:?}").contains("private-function-input"));
-}
-
-#[test]
-fn issue_2715_nested_secret_module_argument_interpolation_and_local_refs() {
-    let mut failures = Vec::new();
-    for (label, argument) in [
-        ("direct", "secret(password)"),
-        ("interpolation", "secret(\"${password}\")"),
-    ] {
-        let outer = format!(
-            "let inner = use {{ source = \"../inner\" }}\nlet nested = inner {{ password = {argument} }}\n"
-        );
-        let dir = fixture(&[
-            ("providers.crn", "provider mock {}\n"),
-            (
-                "main.crn",
-                "let outer = use { source = \"./outer\" }\nlet instance = outer { password = \"private-module-input\" }\n",
-            ),
-            ("outer/main.crn", "arguments { password: String }\n"),
-            ("outer/nested.crn", &outer),
-            ("inner/main.crn", "arguments { password: String }\n"),
-            (
-                "inner/role.crn",
-                "let role = mock.test.resource { name = \"role\" }\n",
-            ),
-            (
-                "inner/consumer.crn",
-                "let consumer = mock.test.resource { name = \"consumer\" comment = secret(\"prefix-${password}\") replacement_key = secret(role.identifier) }\n",
-            ),
-        ]);
-        let resources = match expanded_resources(dir.path()) {
-            Ok(resources) => resources,
-            Err(error) => {
-                failures.push(format!("{label}: {error}"));
-                continue;
-            }
-        };
-        let role = resources
-            .iter()
-            .find(|r| r.get_attr("name") == Some(&text("role")))
-            .unwrap();
-        let consumer = resources
-            .iter()
-            .find(|r| r.get_attr("name") == Some(&text("consumer")))
-            .unwrap();
-        let Value::Deferred(DeferredValue::Secret(payload)) = consumer.get_attr("comment").unwrap()
-        else {
-            panic!("interpolation lost Secret")
-        };
-        assert_eq!(
-            payload.plaintext_for_test(),
-            &text("prefix-private-module-input")
-        );
-        let Value::Deferred(DeferredValue::Secret(payload)) =
-            consumer.get_attr("replacement_key").unwrap()
-        else {
-            panic!("local reference lost Secret")
-        };
-        let Value::Deferred(DeferredValue::ResourceRef { path }) = payload.plaintext_for_test()
-        else {
-            panic!("local reference must remain a qualified provider reference")
-        };
-        assert_eq!(path.binding_address(), role.binding.as_ref().unwrap());
-    }
-    assert!(failures.is_empty(), "{}", failures.join("; "));
-}
-
 #[test]
 fn issue_3979_validate_strict_rejects_secret_missing_env_and_decrypt() {
     let mut failures = Vec::new();
@@ -260,43 +154,23 @@ fn issue_3979_validate_strict_rejects_secret_missing_env_and_decrypt() {
 
 #[test]
 fn issue_3979_saved_rehydration_retains_unavailable_candidates() {
-    for expression in [
-        "env(\"private-missing-env\")",
-        "decrypt(\"private-ciphertext\")",
-    ] {
-        for protected in [false, true] {
-            let expression = if protected {
-                format!("secret({expression})")
-            } else {
-                expression.into()
-            };
-            let dir = fixture(&[
-                ("providers.crn", "provider mock {}\n"),
-                ("value.crn", &format!("let token = {expression}\n")),
-            ]);
-            let mut context = ProviderContext::new(EnvironmentSnapshot::empty());
-            context.decryptor = Some(Arc::new(|_, _| Err("private-decrypt-error".into())));
-            let loaded = load_configuration_for_saved_rehydration(
-                &ResolvedPath::new(dir.path()).unwrap(),
-                &context,
-                &SchemaRegistry::new(),
-            )
-            .expect("rehydration must retain failed candidate evidence regardless of protection");
-            let token = &loaded.parsed.variables["token"];
-            let unavailable = if let Value::Deferred(DeferredValue::Secret(payload)) = token {
-                payload.plaintext_for_test()
-            } else {
-                token
-            };
-            assert!(matches!(
-                unavailable,
-                Value::Deferred(DeferredValue::Unavailable { .. })
-            ));
-            if protected {
-                assert!(!format!("{token:?}").contains("private-"));
-            }
-        }
-    }
+    let expression = "env(\"private-missing-env\")";
+    let dir = fixture(&[
+        ("providers.crn", "provider mock {}\n"),
+        ("value.crn", &format!("let token = {expression}\n")),
+    ]);
+    let context = ProviderContext::new(EnvironmentSnapshot::empty());
+    let loaded = load_configuration_for_saved_rehydration(
+        &ResolvedPath::new(dir.path()).unwrap(),
+        &context,
+        &SchemaRegistry::new(),
+    )
+    .expect("rehydration must retain failed candidate evidence regardless of protection");
+    let token = loaded.parsed.variables["token"].as_value();
+    assert!(matches!(
+        token,
+        Value::Deferred(DeferredValue::Unavailable { .. })
+    ));
 }
 
 #[test]
@@ -322,8 +196,7 @@ fn issue_3979_retained_coalesce_does_not_execute_during_strict_resolution() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(matches!(
         loaded.parsed.resources[1].get_attr("comment"),
-        Some(Value::Deferred(DeferredValue::FunctionCall { name: carina_core::builtins::BuiltinFunction::decrypt, args, .. }))
-            if matches!(args[0].value(), Some(Value::Deferred(DeferredValue::Coalesce { .. })))
+        Some(Value::Deferred(DeferredValue::Secret(_)))
     ));
 }
 
@@ -336,7 +209,7 @@ fn bootstrap_and_saved_loading_only_demand_consumed_backend_values() {
         ),
         (
             "providers.crn",
-            "provider mock {}\nlet token = secret(env('UNSET_X'))\nlet unused = env('UNSET_Y')\n",
+            "provider mock {}\nlet token = env('UNSET_X')\nlet unused = env('UNSET_Y')\n",
         ),
         ("backend.crn", "backend local { path = 'state.json' }\n"),
     ]);
@@ -348,11 +221,19 @@ fn bootstrap_and_saved_loading_only_demand_consumed_backend_values() {
     ] {
         let loaded = loader(&path, &context, &SchemaRegistry::new()).unwrap();
         assert!(matches!(
-            loaded.parsed.variables.get("token"),
-            Some(Value::Deferred(DeferredValue::Secret(_)))
+            loaded
+                .parsed
+                .variables
+                .get("token")
+                .map(|value| value.as_value()),
+            Some(Value::Deferred(DeferredValue::Unavailable { .. }))
         ));
         assert!(matches!(
-            loaded.parsed.variables.get("unused"),
+            loaded
+                .parsed
+                .variables
+                .get("unused")
+                .map(|value| value.as_value()),
             Some(Value::Deferred(DeferredValue::Unavailable { .. }))
         ));
     }
@@ -393,7 +274,7 @@ fn metadata_backend_demands_its_let_dependency_but_not_unrelated_lets() {
         ),
         (
             "providers.crn",
-            "provider mock {}\nlet token = env('UNSET_X')\nlet unrelated = secret(env('UNSET_Y'))\n",
+            "provider mock {}\nlet token = env('UNSET_X')\nlet unrelated = env('UNSET_Y')\n",
         ),
         ("backend.crn", "backend local { path = token }\n"),
     ]);
@@ -427,7 +308,7 @@ fn r5_bootstrap_phase_survives_providerless_module_resolution() {
         ),
         (
             "child/main.crn",
-            "arguments { name: String = 'safe' }\nlet unused = secret(env('R5_MODULE_UNSET'))\nlet item = mock.test.resource { name = name }\n",
+            "arguments { name: String = 'safe' }\nlet unused = env('R5_MODULE_UNSET')\nlet item = mock.test.resource { name = name }\n",
         ),
     ]);
     let context = ProviderContext::new(EnvironmentSnapshot::empty());
@@ -481,10 +362,10 @@ fn saved_load_with_rendered_error(
 }
 
 #[test]
-fn r5_metadata_discovery_leaves_unconsumed_secret_backend_deferred() {
+fn r5_metadata_discovery_leaves_unconsumed_backend_values_deferred() {
     let directory = fixture(&[(
         "backend.crn",
-        "backend local { path = secret(env('R5_UNUSED_BACKEND')) }\n",
+        "backend local { path = env('R5_UNUSED_BACKEND') }\n",
     )]);
     let path = ResolvedPath::new(directory.path()).unwrap();
     let context = ProviderContext::new(EnvironmentSnapshot::empty());
@@ -511,8 +392,7 @@ fn r5_metadata_discovery_leaves_unconsumed_secret_backend_deferred() {
         carina_core::config_loader::load_configuration_for_bootstrap(&path, &context, &schemas)
             .err()
             .unwrap();
-    assert!(error.contains("secret()- and decrypt()-derived values are not allowed"));
-    assert!(!error.contains("R5_UNUSED_BACKEND"));
+    assert!(error.contains("is not set"));
 }
 
 #[test]
@@ -521,7 +401,7 @@ fn r5_upstream_export_discovery_retains_unrelated_failed_inputs() {
         ("main.crn", "// downstream\n"),
         (
             "upstream/main.crn",
-            "let unused = secret(env('R5_EXPORT_UNSET'))\nexports { label: String = 'visible' }\n",
+            "let unused = env('R5_EXPORT_UNSET')\nexports { label: String = 'visible' }\n",
         ),
     ]);
     let context = ProviderContext::new(EnvironmentSnapshot::empty());

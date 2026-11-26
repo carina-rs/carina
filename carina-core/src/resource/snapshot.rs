@@ -1,7 +1,6 @@
 //! Historical value trees. Hash leaves provide evidence, never evaluation input.
 
 use super::*;
-use std::convert::Infallible;
 
 /// A leaf in a historical tree. The expression arm preserves real deferred
 /// expressions and loop slots without treating a digest as pending work.
@@ -223,13 +222,13 @@ impl<P: PlaceholderKind, B: BindingAddress> Value<P, B> {
 
 impl<P: PlaceholderKind, B: BindingAddress> From<Value<P, B>> for SnapshotValue<P, B> {
     fn from(value: Value<P, B>) -> Self {
-        match value.try_map_placeholder::<SnapshotLeaf<P>, Infallible>(&mut |leaf| {
+        match value.try_map_placeholder::<SnapshotLeaf<P>, SecretInPublicPosition>(&mut |leaf| {
             Ok(Value::Deferred(DeferredValue::Placeholder(
                 SnapshotLeaf::Expression(leaf),
             )))
         }) {
             Ok(value) => value,
-            Err(never) => match never {},
+            Err(_) => unreachable!("snapshot leaf mapping preserves public function arguments"),
         }
     }
 }
@@ -334,7 +333,9 @@ impl<P: PlaceholderKind> SnapshotValue<P> {
         material: &Value<P>,
     ) -> Result<bool, crate::value::SerializationError> {
         match self.secret_hash() {
-            Some(hash) => super::SecretPayload::from(Box::new(material.clone())).verify_hash(hash),
+            Some(hash) => {
+                crate::resource::SecretPayload::from_observation(material.clone()).verify_hash(hash)
+            }
             None => Ok(false),
         }
     }
@@ -520,13 +521,13 @@ impl StateValueLeaf for SnapshotLeaf {
 pub(crate) fn state_value_snapshot<P: StateValueLeaf>(value: &Value<P>) -> SnapshotValue {
     match value
         .clone()
-        .try_map_placeholder::<SnapshotLeaf, Infallible>(&mut |leaf| {
+        .try_map_placeholder::<SnapshotLeaf, SecretInPublicPosition>(&mut |leaf| {
             Ok(Value::Deferred(DeferredValue::Placeholder(
                 leaf.snapshot_leaf(),
             )))
         }) {
         Ok(value) => value,
-        Err(never) => match never {},
+        Err(_) => unreachable!("snapshot leaf mapping preserves public function arguments"),
     }
 }
 
@@ -635,43 +636,10 @@ pub(crate) fn apply_snapshot_path_segment<P: PlaceholderKind, B: BindingAddress>
     source_line: usize,
     miss_policy: AccessMissPolicy,
 ) -> Result<ValuePathSegmentResult<SnapshotLeaf<P>, B>, ValueAccessError> {
-    if let Value::Deferred(DeferredValue::Secret(payload)) = &base {
-        let mut deferred = false;
-        let selected = payload.try_map(|value| {
-            match apply_snapshot_path_segment(value.clone(), step, source_line, miss_policy)
-                .map_err(|error| SecretSelectionError {
-                    error,
-                    deferred_miss: false,
-                })? {
-                ValuePathSegmentResult::Resolved(value) => Ok(value),
-                ValuePathSegmentResult::Deferred(value) => {
-                    deferred = true;
-                    Ok(value)
-                }
-                ValuePathSegmentResult::DeferredMiss(error) => Err(SecretSelectionError {
-                    error,
-                    deferred_miss: true,
-                }),
-            }
+    if matches!(&base, Value::Deferred(DeferredValue::Secret(_))) {
+        return Err(ValueAccessError::Classification {
+            error: Box::new(SecretInPublicPosition.into()),
         });
-        return match selected {
-            Ok(payload) => {
-                let value = Value::Deferred(DeferredValue::Secret(payload));
-                Ok(if deferred {
-                    ValuePathSegmentResult::Deferred(value)
-                } else {
-                    ValuePathSegmentResult::Resolved(value)
-                })
-            }
-            Err(SecretSelectionError {
-                error,
-                deferred_miss: true,
-            }) => Ok(ValuePathSegmentResult::DeferredMiss(error)),
-            Err(SecretSelectionError {
-                error,
-                deferred_miss: false,
-            }) => Err(error),
-        };
     }
     let selected = match base {
         Value::Deferred(DeferredValue::ResourceRef { path }) => {
@@ -790,4 +758,10 @@ pub(crate) fn apply_snapshot_path_segment<P: PlaceholderKind, B: BindingAddress>
     };
 
     Ok(ValuePathSegmentResult::Resolved(selected))
+}
+
+impl From<SecretInPublicPosition> for UnavailableSecretError {
+    fn from(_: SecretInPublicPosition) -> Self {
+        Self { path: None }
+    }
 }

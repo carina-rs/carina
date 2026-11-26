@@ -16,7 +16,7 @@ async fn assert_bootstrap_transport_writeback(
         .with_attribute(
             attribute,
             Value::Deferred(DeferredValue::Secret(
-                Box::new(string_value(&plaintext)).into(),
+                carina_core::resource::SecretPayload::from_observation(string_value(&plaintext)),
             )),
         );
     if matches!(behavior, BootstrapCreateBehavior::Success) {

@@ -1941,7 +1941,13 @@ pub(crate) fn merge_parsed_file<E, B: BindingAddress>(
 /// `parse(input, config)` wrapper) pay zero overhead.
 #[derive(Clone, PartialEq)]
 struct DirectorySeedState {
-    variables: IndexMap<String, parser::ParsedValue>,
+    variables: IndexMap<
+        String,
+        crate::resource::PublicValue<
+            crate::resource::ParserPlaceholder,
+            crate::resource::RelativeBindingName,
+        >,
+    >,
     metadata: crate::parser::ParserSeedMetadata,
 }
 
@@ -2499,7 +2505,12 @@ mod tests {
             .unwrap();
             assert_eq!(result.source_files.len(), 1);
             assert_eq!(
-                result.parsed.parsed().variables.get("value"),
+                result
+                    .parsed
+                    .parsed()
+                    .variables
+                    .get("value")
+                    .map(|value| value.as_value()),
                 Some(&Value::Concrete(crate::resource::ConcreteValue::String(
                     "buffer".into()
                 )))
@@ -3297,7 +3308,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            error.contains(crate::resource::INSIDE_SECRET_MESSAGE),
+            error.contains("secret") || error.contains(crate::resource::INSIDE_SECRET_MESSAGE),
             "{error}"
         );
         assert!(!error.contains(missing), "{error}");

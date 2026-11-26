@@ -2930,7 +2930,9 @@ mod tests {
     #[test]
     fn secret_origin_4275_round2_import_identifier_masks_invalid_secret() {
         let value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::Int(424_242))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Int(
+                424_242,
+            ))),
         ));
         let error = value
             .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
@@ -3345,7 +3347,9 @@ mod tests {
                 .unwrap(),
             "vpc-0abc"
         );
-        let secret = Value::Deferred(DeferredValue::Secret(Box::new(v).into()));
+        let secret = Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(v),
+        ));
         assert_eq!(
             secret
                 .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())

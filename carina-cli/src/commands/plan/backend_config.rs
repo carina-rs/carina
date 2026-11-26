@@ -94,6 +94,12 @@ mod read_origin_serialization_tests {
                 ),
             )]
             .into_iter()
+            .map(|(key, value)| {
+                (
+                    key,
+                    carina_core::resource::PublicValue::admit(value).unwrap(),
+                )
+            })
             .collect(),
             attribute_spans: Default::default(),
         }
@@ -161,6 +167,12 @@ mod saved_backend_serde_tests {
                 ),
             )]
             .into_iter()
+            .map(|(key, value)| {
+                (
+                    key,
+                    carina_core::resource::PublicValue::admit(value).unwrap(),
+                )
+            })
             .collect(),
             attribute_spans: Default::default(),
         };

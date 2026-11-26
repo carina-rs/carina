@@ -273,12 +273,16 @@ fn ignored_map_leaf_under_opaque_hash_beside_desired_secret_remains_writable() {
     let state_path = scenario.project.path().join("carina.state.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     let material: carina_core::resource::ExpandedValue = carina_core::resource::Value::Deferred(
-        carina_core::resource::DeferredValue::Secret(Box::new(carina_core::resource::Value::Concrete(
-            carina_core::resource::ConcreteValue::Map(indexmap::indexmap! {
-                "retained".into() => carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::String(scenario.marker.clone().into())),
-                "changing".into() => carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::String("before".into())),
-            })
-        )).into())
+        carina_core::resource::DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(
+                carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::Map(
+                    indexmap::indexmap! {
+                        "retained".into() => carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::String(scenario.marker.clone().into())),
+                        "changing".into() => carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::String("before".into())),
+                    },
+                )),
+            ),
+        ),
     );
     state["resources"][0]["current"]["attributes"]["tags"] =
         carina_core::value::value_to_json(&material).unwrap();

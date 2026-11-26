@@ -1688,7 +1688,11 @@ mod provider_config_tests {
         let resource = Resource::with_provider("test", "widget", "example", None).with_attribute(
             "password",
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::root_resource_ref("producer", "private_attr", vec![])).into(),
+                crate::resource::SecretPayload::from_observation(Value::root_resource_ref(
+                    "producer",
+                    "private_attr",
+                    vec![],
+                )),
             )),
         );
         let bindings = ResolvedBindings::default();
@@ -3119,7 +3123,10 @@ mod provider_config_tests {
         #[tokio::test]
         async fn issue_4304_3a_normalized_tag_keeps_its_origin_beside_valid_defaults() {
             let (mut file, schemas) = tag_fixture("value_length", value_bounded_tags());
-            file.providers[0].default_tags.insert("Owner", text("core"));
+            file.providers[0].default_tags.insert(
+                "Owner",
+                crate::resource::PublicValue::admit(text("core")).unwrap(),
+            );
             let resource = file
                 .resources
                 .iter()
@@ -3911,7 +3918,7 @@ mod provider_config_tests {
         let error = validate_and_canonicalize_provider_config(
             &factory,
             "owner",
-            &((attributes.clone()).into()),
+            &((attributes.clone()).try_into().unwrap()),
         )
         .unwrap_err();
         assert!(matches!(
@@ -4191,7 +4198,7 @@ mod provider_config_tests {
         validate_and_canonicalize_provider_config(
             &factory,
             "owner",
-            &((attributes.clone()).into()),
+            &((attributes.clone()).try_into().unwrap()),
         )
         .expect("the owning factory must validate its decoded refined config type");
 
@@ -4211,7 +4218,7 @@ mod provider_config_tests {
         validate_and_canonicalize_provider_config(
             &factory,
             "display-alias",
-            &((attributes.clone()).into()),
+            &((attributes.clone()).try_into().unwrap()),
         )
         .expect("the already-selected factory is the provider-config routing authority");
 
@@ -4308,7 +4315,7 @@ mod provider_config_tests {
     fn resolved_configs(attributes: IndexMap<String, Value>) -> ResolvedProviderConfigs {
         ResolvedProviderConfigs::from_test_configs(vec![crate::parser::ProviderConfig {
             name: "test".to_string(),
-            attributes: (attributes).into(),
+            attributes: (attributes).try_into().unwrap(),
             default_tags: Default::default(),
             source: None,
             version: None,
@@ -4472,9 +4479,12 @@ mod provider_config_tests {
             )),
         )]);
 
-        let canonical =
-            validate_parser_provider_config(&factory, "test", &((attributes.clone()).into()))
-                .expect("placeholder leaves are unknown during parser-stage validation");
+        let canonical = validate_parser_provider_config(
+            &factory,
+            "test",
+            &((attributes.clone()).try_into().unwrap()),
+        )
+        .expect("placeholder leaves are unknown during parser-stage validation");
 
         assert!(canonical.attributes().is_empty());
         assert_eq!(factory.validate_calls.load(Ordering::SeqCst), 1);
@@ -4542,56 +4552,11 @@ mod provider_config_tests {
     }
 
     #[test]
-    fn prepare_provider_ready_config_masks_plugin_errors_for_secrets() {
-        let plaintext = "plaintext-must-not-leak";
-        let factory = ConfigFactory::failing(plaintext);
-        let attributes = config(Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("good-secret".into()))).into(),
-        )));
-        let resolved = resolved_configs(attributes);
-
-        let error = prepare_provider_ready_config(&factory, resolved.iter().next().unwrap())
-            .expect_err("plugin config validation must fail preparation");
-        let message = error.to_string();
-
-        assert!(message.contains("provider test"), "{message}");
-        assert!(message.contains("secret"), "{message}");
-        assert!(!message.contains(plaintext), "{message}");
-    }
-
-    #[test]
-    fn secret_error_redaction_preserves_provider_error_kind() {
-        let plaintext = "plaintext-timeout-must-not-leak";
-        let factory = ConfigFactory::timing_out(plaintext);
-        let attributes = config(Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("good-secret".into()))).into(),
-        )));
-        let resolved = resolved_configs(attributes);
-
-        let error = prepare_provider_ready_config(&factory, resolved.iter().next().unwrap())
-            .expect_err("plugin config validation must fail preparation");
-        let provider_error = error
-            .provider_error()
-            .expect("provider validation errors retain their typed error");
-
-        assert_eq!(
-            provider_error.kind(),
-            crate::provider::ProviderErrorKind::Timeout
-        );
-        assert!(matches!(
-            provider_error.detail().host_cause(),
-            Some(crate::provider::HostErrorCause::ValidationSuspended(_))
-        ));
-        assert!(!error.to_string().contains(plaintext));
-    }
-
-    #[test]
     fn provider_wire_projects_secret_builtin_results_to_plaintext() {
         let value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "prefix-decrypted:ciphertext-suffix".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("prefix-decrypted:ciphertext-suffix".into()),
+            )),
         ));
         let ready = crate::provider_wire::WireReady::try_new(
             IndexMap::from([("password".into(), value.clone())]),
@@ -4680,7 +4645,9 @@ mod provider_config_tests {
     fn provider_boundary_rejects_unresolved_secret_coalesce() {
         let secret = |value: &str| {
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(value.into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String(value.into()),
+                )),
             ))
         };
         let value = Value::Deferred(DeferredValue::Coalesce {
@@ -4695,5 +4662,20 @@ mod provider_config_tests {
                 .and_then(crate::resource::require_known_value),
             Err(crate::value::SerializationError::UnresolvedCoalesce { .. })
         ));
+    }
+
+    #[test]
+    fn provider_config_timeout_preserves_its_kind_with_public_inputs() {
+        let factory = ConfigFactory::timing_out("public validation timeout");
+        let configs = resolved_configs(config(Value::Concrete(ConcreteValue::String(
+            "good-tokyo".into(),
+        ))));
+        let error =
+            prepare_provider_ready_config(&factory, configs.iter().next().unwrap()).unwrap_err();
+        assert_eq!(
+            error.provider_error().unwrap().kind(),
+            crate::provider::ProviderErrorKind::Timeout
+        );
+        assert_eq!(factory.validate_calls.load(Ordering::SeqCst), 1);
     }
 }

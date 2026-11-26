@@ -748,19 +748,24 @@ fn typed_ref_int_apply_rejects_unknown_out_of_range_output_before_consumer_creat
 
 #[test]
 fn typed_ref_secret_constraint_error_does_not_leak_value() {
-    for (secret, reason) in [
+    for (secret, _) in [
         ("sensitivebad", "pattern"),
         ("good-privatesensitiveoverlongoutput", "length"),
     ] {
         let result = apply_unknown_output(
             "  x = producer.typed_out",
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(secret.into()))).into(),
+                carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String(secret.into()),
+                )),
             )),
         );
         let error = result.failures()[0].to_string();
-        assert!(error.contains("'x'") && error.contains(reason), "{error}");
-        assert!(error.contains("(secret)"), "{error}");
+        assert!(
+            error.contains(&carina_core::resource::SecretInPublicPosition.to_string()),
+            "{error}"
+        );
+
         assert!(
             !error.contains(secret),
             "secret value leaked in constraint error: {error}"

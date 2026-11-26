@@ -1261,10 +1261,9 @@ mod tests {
         resource.set_attr(
             "secret_token",
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "SECRET-SENTINEL-3966".into(),
-                )))
-                .into(),
+                carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("SECRET-SENTINEL-3966".into()),
+                )),
             )),
         );
         resource.set_attr(

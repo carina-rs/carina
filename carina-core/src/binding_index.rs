@@ -2260,6 +2260,43 @@ impl<P: PlaceholderKind, B: BindingAddress> Default for ResolvedBindings<P, B> {
     }
 }
 
+impl ResolvedBindings {
+    /// Diagnose an authored pending payload before reporting a source-contract
+    /// failure. This provisional snapshot never escapes or installs bindings.
+    pub(crate) fn check_authored_payloads_for_snapshot(
+        binding: &str,
+        values: &BTreeMap<String, Value>,
+        authored: &[Value],
+        context: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+    ) -> Result<(), crate::resolver::ResolutionError> {
+        let provisional = Self {
+            by_name: HashMap::from([(
+                binding.to_owned(),
+                ResolvedBinding {
+                    attributes: values
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.to_snapshot()))
+                        .collect(),
+                    source: BindingValueSource::Upstream,
+                    completeness: BindingCompleteness::Complete,
+                    definitive_attributes: HashSet::new(),
+                    changed_attributes: HashSet::new(),
+                    refreshable_attributes: HashSet::new(),
+                    removed_sensitive_attributes: HashSet::new(),
+                },
+            )]),
+        };
+        for value in authored {
+            if let Err(error) = crate::resolver::resolve_ref_value(value, &provisional, context)
+                && error.is_public_boundary_error()
+            {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<P: PlaceholderKind, B: BindingAddress> ResolvedBindings<P, B> {
     pub fn get(
         &self,
@@ -4162,9 +4199,9 @@ mod tests {
                 arguments: indexmap::IndexMap::new(),
                 attributes: indexmap::indexmap! {
                     "target_group_arn".to_string() => LiveCompositionAttribute::from_value(
-                        Value::Concrete(ConcreteValue::String(
+                        crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
                             "arn:example".into(),
-                        )),
+                        ))).unwrap(),
                         None,
                     ),
                 },
@@ -4589,7 +4626,12 @@ let vpc = aws.ec2.Vpc {
         output.signature.attributes.insert(
             "cidr".to_string(),
             LiveCompositionAttribute::from_value(
-                Value::resource_ref("vpc".to_string(), "cidr_block", vec![]),
+                crate::resource::PublicValue::admit(Value::resource_ref(
+                    "vpc".to_string(),
+                    "cidr_block",
+                    vec![],
+                ))
+                .unwrap(),
                 None,
             ),
         );
@@ -4623,7 +4665,12 @@ let vpc = aws.ec2.Vpc {
         output.signature.attributes.insert(
             "cidr".to_string(),
             LiveCompositionAttribute::from_value_with_static_type(
-                Value::resource_ref("vpc".to_string(), "cidr_block", vec![]),
+                crate::resource::PublicValue::admit(Value::resource_ref(
+                    "vpc".to_string(),
+                    "cidr_block",
+                    vec![],
+                ))
+                .unwrap(),
                 Some(crate::validation::resolve_consumer_static_type(
                     &TypeExpr::DottedUnresolved(ResourceTypePath::new("some", "unnameable.Type")),
                     &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
@@ -4809,7 +4856,12 @@ let vpc = aws.ec2.Vpc {
                 middle.signature.attributes.insert(
                     "value".to_string(),
                     LiveCompositionAttribute::from_value(
-                        Value::resource_ref("source".to_string(), "value", vec![]),
+                        crate::resource::PublicValue::admit(Value::resource_ref(
+                            "source".to_string(),
+                            "value",
+                            vec![],
+                        ))
+                        .unwrap(),
                         Some(consumer_type(declaration.clone())),
                     ),
                 );
@@ -5196,7 +5248,7 @@ let vpc = aws.ec2.Vpc {
                 arguments: indexmap::IndexMap::new(),
                 attributes: indexmap::indexmap! {
                     "out".to_string() => LiveCompositionAttribute::from_value(
-                        Value::resource_ref(target.to_string(), "out", vec![]),
+                        crate::resource::PublicValue::admit(Value::resource_ref(target.to_string(), "out", vec![])).unwrap(),
                         None,
                     ),
                 },
@@ -5873,7 +5925,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         let resource_attrs = HashMap::from([(
             "comment".to_string(),
             Value::Deferred(crate::resource::DeferredValue::Secret(
-                Box::new(plaintext.clone()).into(),
+                crate::resource::SecretPayload::from_observation(plaintext.clone()),
             )),
         )]);
         let state = State {
@@ -5901,7 +5953,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                 .and_then(|attrs| attrs.get("comment")),
             Some(
                 &(Value::Deferred(crate::resource::DeferredValue::Secret(
-                    Box::new(plaintext).into()
+                    crate::resource::SecretPayload::from_observation(plaintext)
                 )))
                 .to_snapshot()
             )

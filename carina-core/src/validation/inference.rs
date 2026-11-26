@@ -1025,9 +1025,12 @@ mod tests {
             .push(crate::parser::ParsedExportParam::new_in_source(
                 "unregistered".into(),
                 Some(TypeExpr::String),
-                Some(crate::parser::BoundaryExpression::Value(Value::Concrete(
-                    crate::resource::ConcreteValue::String("ok".into()),
-                ))),
+                Some(crate::parser::BoundaryExpression::Value(
+                    crate::resource::PublicValue::admit(Value::Concrete(
+                        crate::resource::ConcreteValue::String("ok".into()),
+                    ))
+                    .unwrap(),
+                )),
                 crate::parser::SourceSpan::dummy(),
                 crate::parser::ModuleCallId::test_dummy_in("unregistered.crn")
                     .declaration_location()
@@ -1379,12 +1382,24 @@ mod tests {
 
     #[test]
     fn secret_inferred_as_string() {
-        let r = judged_binding_type(
-            "let result = secret('hidden')",
-            &SchemaRegistry::new(),
-            &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+        let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let parsed = crate::parser::parse(
+            "mock.test.fixture { value = secret('private-type-fixture') }",
+            &context,
+        )
+        .unwrap();
+        let report =
+            crate::parser::retained::judge_expressions(&parsed, &SchemaRegistry::new(), &context);
+        let location = parsed
+            .parser_binding_metadata
+            .syntax()
+            .secret_uses()
+            .allowed_positions()[0]
+            .location();
+        assert_eq!(
+            report.expression(location).unwrap().static_type(),
+            Ok(&TypeExpr::String)
         );
-        assert_eq!(r, Ok(TypeExpr::String));
     }
 
     #[test]

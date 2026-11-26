@@ -11,7 +11,7 @@ pub struct PrefixFileRead<'f, E, P: PlaceholderKind, T: PlaceholderKind, D, B: B
     pub providers: &'f [ProviderConfig<P, B>],
     pub resources: &'f [Resource<ModuleSource, P, B>],
     pub compositions: &'f [crate::resource::LiveComposition<P, B>],
-    pub variables: &'f IndexMap<String, Value<P, B>>,
+    pub variables: &'f IndexMap<String, crate::resource::PublicValue<P, B>>,
     pub arguments: &'f [crate::parser::ArgumentParameter<TypeExpr, P, B>],
     pub attribute_params: &'f [AttributeParameter<TypeExpr, P, B>],
     pub export_params: &'f [E],

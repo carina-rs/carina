@@ -164,12 +164,13 @@ pub(in crate::parser) fn parse_provider_block(
 
     Ok(ProviderConfig {
         name,
-        attributes,
-        default_tags,
+        attributes: attributes.into_try_map(crate::resource::PublicValue::admit)?,
+        default_tags: default_tags.into_try_map(crate::resource::PublicValue::admit)?,
         source,
         version,
         revision,
-        unresolved_attributes,
+        unresolved_attributes: unresolved_attributes
+            .into_try_map(crate::resource::PublicValue::admit)?,
         binding: None,
     })
 }

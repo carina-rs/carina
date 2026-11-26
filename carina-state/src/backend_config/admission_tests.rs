@@ -137,6 +137,12 @@ fn configured_locate_error_includes_file_context() {
             Value::Concrete(ConcreteValue::String("bad\0state".into())),
         )]
         .into_iter()
+        .map(|(key, value)| {
+            (
+                key,
+                carina_core::resource::PublicValue::admit(value).unwrap(),
+            )
+        })
         .collect(),
         attribute_spans: Default::default(),
     };

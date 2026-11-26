@@ -2348,7 +2348,12 @@ mod tests {
         virt_attrs.insert(
             "parent_id".to_string(),
             crate::resource::LiveCompositionAttribute::from_value(
-                Value::root_resource_ref("parent", "id", vec![]),
+                crate::resource::PublicValue::admit(Value::root_resource_ref(
+                    "parent",
+                    "id",
+                    vec![],
+                ))
+                .unwrap(),
                 None,
             ),
         );
@@ -2470,7 +2475,12 @@ mod tests {
         virt_attrs.insert(
             "role_name".to_string(),
             crate::resource::LiveCompositionAttribute::from_value(
-                Value::root_resource_ref("bootstrap.role", "role_name", vec![]),
+                crate::resource::PublicValue::admit(Value::root_resource_ref(
+                    "bootstrap.role",
+                    "role_name",
+                    vec![],
+                ))
+                .unwrap(),
                 None,
             ),
         );
@@ -2558,7 +2568,9 @@ mod review2_inventory_tests {
             crate::resource::DataSource::with_provider("mock", "query", "read", None)
                 .with_attribute(
                     "query",
-                    Value::Deferred(DeferredValue::Secret(Box::new(reference).into())),
+                    Value::Deferred(DeferredValue::Secret(
+                        crate::resource::SecretPayload::from_observation(reference),
+                    )),
                 );
         let inputs = super::super::unresolved_data_source_inputs(&resource);
         let rendered = format!("{} {inputs:?}", format_unresolved_read_inputs(&inputs));

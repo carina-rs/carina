@@ -478,7 +478,9 @@ fn assert_secret_hash(value: &Value) {
 
 fn valid_legacy_marker_shaped_string(plaintext: &str) -> String {
     let secret = CoreValue::Deferred(DeferredValue::Secret(
-        Box::new(CoreValue::Concrete(ConcreteValue::String(plaintext.into()))).into(),
+        carina_core::resource::SecretPayload::from_observation(CoreValue::Concrete(
+            ConcreteValue::String(plaintext.into()),
+        )),
     ));
     let encoded = PersistedValue::encode_provider_value(&secret, None)
         .expect("test secret must be persistable");
@@ -1064,8 +1066,7 @@ fn provider_config_secret_is_rejected_before_saving_plan() {
         "SAVED_PLAN_PROVIDER_TOKEN_3861",
         r#"{"fixture":{"Ok":{"Resolved":"SHARED_POSITION_SECRET_3861"}}}"#,
     )];
-    let scenario = Scenario::new_with_wasm_provider(
-        r#"backend local { path = "carina.state.json" }
+    let rejected_configuration = r#"backend local { path = "carina.state.json" }
 provider mock {
   source = "file://provider.wasm"
   reference_table = secret(env("SAVED_PLAN_PROVIDER_TOKEN_3861"))
@@ -1075,9 +1076,22 @@ mock.test.creation_constrained {
   name    = "provider-secret"
   comment = secret(env("SAVED_PLAN_PROVIDER_TOKEN_3861"))
 }
+"#;
+    let scenario = Scenario::new_with_wasm_provider(
+        r#"backend local { path = "carina.state.json" }
+provider mock {
+  source = "file://provider.wasm"
+  reference_table = "bootstrap"
+}
+
+mock.test.creation_constrained {
+  name    = "provider-secret"
+  comment = "bootstrap"
+}
 "#,
         ENV,
     );
+    scenario.write_root_file("main.crn", rejected_configuration);
 
     let rejected = scenario.plan_with_env(ENV);
     assert!(
@@ -1085,9 +1099,8 @@ mock.test.creation_constrained {
         "misplaced provider secret must be rejected"
     );
     assert!(
-        output_text(&rejected).contains(
-            carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
-        )
+        output_text(&rejected)
+            .contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string())
     );
     assert_output_has_no_plaintext(
         "position rejection",
@@ -1106,8 +1119,7 @@ fn provider_config_secret_rejection_hides_payload_before_provider_call() {
         "SAVED_PLAN_PROVIDER_ONLY_3861",
         r#"{"fixture":{"Ok":{"Resolved":"ORIGINAL_PROVIDER_3861"}}}"#,
     )];
-    let scenario = Scenario::new_with_wasm_provider(
-        r#"backend local { path = "carina.state.json" }
+    let rejected_configuration = r#"backend local { path = "carina.state.json" }
 provider mock {
   source = "file://provider.wasm"
   reference_table = secret(env("SAVED_PLAN_PROVIDER_ONLY_3861"))
@@ -1116,9 +1128,21 @@ provider mock {
 mock.test.creation_constrained {
   name = "provider-only-secret"
 }
+"#;
+    let scenario = Scenario::new_with_wasm_provider(
+        r#"backend local { path = "carina.state.json" }
+provider mock {
+  source = "file://provider.wasm"
+  reference_table = "bootstrap"
+}
+
+mock.test.creation_constrained {
+  name = "provider-only-secret"
+}
 "#,
         ORIGINAL,
     );
+    scenario.write_root_file("main.crn", rejected_configuration);
 
     let rejected = scenario.plan_with_env(ORIGINAL);
     assert!(
@@ -1126,9 +1150,8 @@ mock.test.creation_constrained {
         "misplaced provider secret must be rejected"
     );
     assert!(
-        output_text(&rejected).contains(
-            carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
-        )
+        output_text(&rejected)
+            .contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string())
     );
     assert_output_has_no_plaintext("position rejection", &rejected, &["ORIGINAL_PROVIDER_3861"]);
     assert!(
@@ -2198,11 +2221,8 @@ mock.test.resource { name = "backend-secret" }
             args[0],
         );
         assert!(
-            rendered.contains("backend")
-                && rendered.contains("path")
-                && rendered.contains("line 2")
-                && rendered.contains("secret")
-                && rendered.contains("plain string"),
+            rendered
+                .contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string()),
             "carina {} must explain that backend.path cannot be secret-derived:\n{rendered}",
             args[0],
         );
@@ -2254,8 +2274,7 @@ mock.test.resource {
 fn provider_default_tag_secret_is_rejected_before_saving_plan() {
     const ENV_NAME: &str = "SAVED_PLAN_DEFAULT_TAG_SECRET_3861";
     const PLAINTEXT: &str = "DEFAULT_TAG_PLAINTEXT_3861";
-    let scenario = Scenario::new_with_env(
-        r#"backend local { path = "carina.state.json" }
+    let rejected_configuration = r#"backend local { path = "carina.state.json" }
 provider mock {
   default_tags = {
     SecretTag = secret(env("SAVED_PLAN_DEFAULT_TAG_SECRET_3861"))
@@ -2263,9 +2282,20 @@ provider mock {
 }
 
 mock.test.resource { name = "default-tag-secret" }
+"#;
+    let scenario = Scenario::new_with_env(
+        r#"backend local { path = "carina.state.json" }
+provider mock {
+  default_tags = {
+    SecretTag = "bootstrap"
+  }
+}
+
+mock.test.resource { name = "default-tag-secret" }
 "#,
         &[(ENV_NAME, PLAINTEXT)],
     );
+    scenario.write_root_file("main.crn", rejected_configuration);
 
     let rejected = scenario.plan_with_env(&[(ENV_NAME, PLAINTEXT)]);
     assert!(
@@ -2273,9 +2303,8 @@ mock.test.resource { name = "default-tag-secret" }
         "misplaced provider secret must be rejected"
     );
     assert!(
-        output_text(&rejected).contains(
-            carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
-        )
+        output_text(&rejected)
+            .contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string())
     );
     assert_output_has_no_plaintext("position rejection", &rejected, &[PLAINTEXT]);
     assert!(
@@ -2314,10 +2343,9 @@ mock.test.resource {{
     state["resources"][0]["current"]["attributes"]["comment"] =
         PersistedValue::encode_provider_value(
             &CoreValue::Deferred(DeferredValue::Secret(
-                Box::new(CoreValue::Concrete(ConcreteValue::String(
-                    "ANONYMOUS_RECONCILE_OLD_3861".into(),
-                )))
-                .into(),
+                carina_core::resource::SecretPayload::from_observation(CoreValue::Concrete(
+                    ConcreteValue::String("ANONYMOUS_RECONCILE_OLD_3861".into()),
+                )),
             )),
             None,
         )
@@ -2798,8 +2826,7 @@ mock.test.resource {
 fn provider_default_tag_secret_is_rejected_before_provider_call() {
     const ENV_NAME: &str = "SAVED_PLAN_DEFAULT_TAG_CHANGED_3861";
     const PLANNED: &str = "DEFAULT_TAG_PLANNED_SECRET_3861";
-    let scenario = Scenario::new_with_env(
-        r#"backend local { path = "carina.state.json" }
+    let rejected_configuration = r#"backend local { path = "carina.state.json" }
 provider mock {
   default_tags = {
     SecretTag = secret(env("SAVED_PLAN_DEFAULT_TAG_CHANGED_3861"))
@@ -2807,18 +2834,28 @@ provider mock {
 }
 
 mock.test.resource { name = "default-tag-change" }
+"#;
+    let scenario = Scenario::new_with_env(
+        r#"backend local { path = "carina.state.json" }
+provider mock {
+  default_tags = {
+    SecretTag = "bootstrap"
+  }
+}
+
+mock.test.resource { name = "default-tag-change" }
 "#,
         &[(ENV_NAME, PLANNED)],
     );
+    scenario.write_root_file("main.crn", rejected_configuration);
     let rejected = scenario.plan_with_env(&[(ENV_NAME, PLANNED)]);
     assert!(
         !rejected.status.success(),
         "misplaced provider secret must be rejected"
     );
     assert!(
-        output_text(&rejected).contains(
-            carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
-        )
+        output_text(&rejected)
+            .contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string())
     );
     assert_output_has_no_plaintext("position rejection", &rejected, &[PLANNED]);
     assert!(

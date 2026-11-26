@@ -2017,7 +2017,10 @@ fn source_override_never_written_buffer_is_visible_from_sibling() {
         .semantic_file(&directory.root.path().join("sibling.crn"))
         .unwrap();
     assert_eq!(
-        sibling.variables.get("observed"),
+        sibling
+            .variables
+            .get("observed")
+            .map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String(
             "from buffer".into()
         )))
@@ -2057,7 +2060,10 @@ fn source_override_merged_buffer_reuses_pinned_base() {
         .semantic_file(&alias.join("sibling.crn"))
         .unwrap();
     assert_eq!(
-        sibling.variables.get("observed"),
+        sibling
+            .variables
+            .get("observed")
+            .map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String(
             "pinned buffer".into()
         )))
@@ -2652,11 +2658,11 @@ fn closure_module_attribute_owns_inline_name_and_value() {
 }
 
 #[test]
-fn r5_provider_finalization_survives_unrelated_failed_secret_let() {
+fn r5_provider_finalization_survives_unrelated_failed_let() {
     let directory = Directory::new(&[
         (
             "main.crn",
-            "let tag_values = 'bad'\nlet unused = secret(env('R5_FINALIZE_UNSET'))\n",
+            "let tag_values = 'bad'\nlet unused = env('R5_FINALIZE_UNSET')\n",
         ),
         (
             "sibling.crn",

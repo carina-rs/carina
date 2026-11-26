@@ -577,13 +577,17 @@ fn review_b1_scalar_secrets_preserve_http_status_through_executor() {
                 raw.attributes.insert(
                     "numeric".into(),
                     Value::Deferred(carina_core::resource::DeferredValue::Secret(
-                        Box::new(Value::Concrete(ConcreteValue::Int(3))).into(),
+                        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                            ConcreteValue::Int(3),
+                        )),
                     )),
                 );
                 raw.attributes.insert(
                     "boolean".into(),
                     Value::Deferred(carina_core::resource::DeferredValue::Secret(
-                        Box::new(Value::Concrete(ConcreteValue::Bool(true))).into(),
+                        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                            ConcreteValue::Bool(true),
+                        )),
                     )),
                 );
                 let instance = fixture::text_fixtures::initialized_for_desired(
@@ -758,8 +762,8 @@ fn round4_short_secrets_keep_missing_attribute_and_unknown_on_next_plan() {
         || {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
             let mut raw = resource(SECRET, true).as_resource().clone();
-            raw.attributes.insert("numeric".into(), Value::Deferred(carina_core::resource::DeferredValue::Secret(Box::new(Value::Concrete(ConcreteValue::Int(1))).into())));
-            raw.attributes.insert("boolean".into(), Value::Deferred(carina_core::resource::DeferredValue::Secret(Box::new(Value::Concrete(ConcreteValue::Bool(true))).into())));
+            raw.attributes.insert("numeric".into(), Value::Deferred(carina_core::resource::DeferredValue::Secret(carina_core::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Int(1))))));
+            raw.attributes.insert("boolean".into(), Value::Deferred(carina_core::resource::DeferredValue::Secret(carina_core::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Bool(true))))));
             raw.attributes.insert("subnet_1_id".into(), Value::Concrete(ConcreteValue::String("wanted".into())));
             let desired = ResolvedResource::new(raw);
             let provider = fixture::text_fixtures::initialized_for_desired(Box::new(EchoMock::new(Failure::ShortMissing)), std::slice::from_ref(desired.as_resource()));

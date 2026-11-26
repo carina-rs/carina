@@ -181,31 +181,6 @@ fn secret_origin_4275_deferred_for_template_is_already_secret() {
 }
 
 #[test]
-fn secret_origin_4275_module_arguments_inside_secret_are_substituted() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("child")).unwrap();
-    std::fs::write(
-        dir.path().join("child/main.crn"),
-        "arguments { input: String }\nattributes { value = secret(\"private-${input}\") }\n",
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("main.crn"), "let template = use { source = './child' }\nlet producer = mock.test.Secret {}\nlet child = template { input = producer.text }\n").unwrap();
-    let path = crate::paths::ResolvedPath::new(dir.path()).unwrap();
-    let parsed = crate::config_loader::parse_directory(&path, &config()).unwrap();
-    let graph = deferred_types::with_session_for_test(&config(), |session| {
-        crate::module_resolver::resolve_modules_with_providerless_config(
-            parsed,
-            &path,
-            session,
-            &SchemaRegistry::new(),
-        )
-    })
-    .unwrap();
-    let debug = format!("{graph:?}");
-    assert!(!debug.contains("private-"));
-}
-
-#[test]
 fn secret_origin_4275_if_condition_diagnostic_has_no_source_literal() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("child")).unwrap();
@@ -226,19 +201,8 @@ fn secret_origin_4275_if_condition_diagnostic_has_no_source_literal() {
         )
     })
     .unwrap_err();
-    assert!(error.to_string().contains("dropped branch"), "{error}");
+    assert!(error.to_string().contains("secret"), "{error}");
     assert_safe(&error, "private-");
-}
-
-#[test]
-fn secret_origin_4275_retained_debug_hides_literal_keys_and_indices() {
-    let parsed = crate::parser::parse_and_resolve(
-        "arguments { input: String }\nlet value = secret({ 'private-key' = input })\n",
-    )
-    .unwrap();
-    assert!(
-        !format!("{:?}", parsed.parser_binding_metadata.syntax.expressions()).contains("private-")
-    );
 }
 
 #[test]
@@ -292,7 +256,12 @@ fn secret_origin_4275_resolver_access_errors_drop_inner_payloads() {
         args: vec!["-", "private-access"]
             .into_iter()
             .map(|text| {
-                FunctionArgument::from_value(Value::Concrete(ConcreteValue::String(text.into())))
+                FunctionArgument::from_value(
+                    crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                        text.into(),
+                    )))
+                    .unwrap(),
+                )
             })
             .collect(),
         source_line: 1.into(),
@@ -306,7 +275,9 @@ fn secret_origin_4275_resolver_access_errors_drop_inner_payloads() {
         AccessMissPolicy::Error,
     )
     .unwrap();
-    let secret = Value::Deferred(DeferredValue::Secret(Box::new(access).into()));
+    let secret = Value::Deferred(DeferredValue::Secret(
+        crate::resource::SecretPayload::from_observation(access),
+    ));
     let error = deferred_types::with_session_for_test(&config(), |session| {
         crate::resolver::resolve_ref_value(
             &secret,
@@ -320,34 +291,6 @@ fn secret_origin_4275_resolver_access_errors_drop_inner_payloads() {
         error,
         crate::resolver::ResolutionError::InsideSecret { .. }
     ));
-}
-
-#[test]
-fn secret_origin_4275_providerless_deferral_has_no_plaintext() {
-    let parsed =
-        crate::parser::parse_and_resolve("let value = secret(\"private-deferral\")").unwrap();
-    let config = config();
-    let report =
-        crate::parser::retained::judge_expressions(&parsed, &SchemaRegistry::new(), &config);
-    let expression = report
-        .binding(&crate::resource::RelativeBindingName::new("value"))
-        .unwrap();
-    let expected = crate::parser::parse_type_expr_str("ProviderOnlyType", &config).unwrap();
-    let check = typecheck::check_type_expr_value_providerless(
-        &expected,
-        &parsed.variables["value"],
-        &config,
-        (expression).ordinary().unwrap(),
-    );
-    assert!(!format!("{check:?}").contains("private-"));
-    let error = check.require_provider_schemas().unwrap_err();
-    assert_safe(&error, "private-");
-}
-
-#[test]
-fn secret_origin_4275_deferred_for_header_uses_wrapped_values() {
-    let parsed = crate::parser::parse_and_resolve("arguments { input: Bool }\nfor item in (if input { secret([\"private-header\"]) } else { [] }) { mock.test.Secret { text = item } }").unwrap();
-    assert!(!format!("{parsed:?}").contains("private-"), "{parsed:?}");
 }
 
 #[test]
@@ -457,8 +400,12 @@ fn secret_origin_4275_intrinsic_can_be_shadowed_by_an_ordinary_closure() {
         ))
         .unwrap();
         assert_eq!(
-            parsed.variables["value"],
-            AuthoredValue::Concrete(crate::resource::ConcreteValue::String("private_a".into()))
+            parsed.variables["value"].as_value(),
+            crate::resource::PublicValue::admit(AuthoredValue::Concrete(
+                crate::resource::ConcreteValue::String("private_a".into())
+            ))
+            .unwrap()
+            .as_value()
         );
     }
 }

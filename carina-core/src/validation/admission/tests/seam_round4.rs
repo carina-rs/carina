@@ -204,7 +204,7 @@ fn round4_parens_hooks_match_live_and_discarded_navigation() {
 #[test]
 fn round4_secret_hooks_match_live_and_discarded_navigation() {
     same_navigation(trace(
-        "mock.Sink { input = if true { secret(('live')) } else { secret(('dead')) } }",
+        "mock.Sink { input = secret(if true { ('live') } else { ('dead') }) }",
         AttributeType::string(),
         false,
     ));

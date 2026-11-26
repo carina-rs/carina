@@ -617,13 +617,14 @@ mod tests {
         let value = Value::Concrete(ConcreteValue::Map(IndexMap::from([(
             "\x1b[2J".into(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::Map(IndexMap::from([(
-                    "private.key".into(),
-                    Value::Concrete(ConcreteValue::Duration(std::time::Duration::from_secs(
-                        u64::MAX,
-                    ))),
-                )]))))
-                .into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::Map(IndexMap::from([(
+                        "private.key".into(),
+                        Value::Concrete(ConcreteValue::Duration(std::time::Duration::from_secs(
+                            u64::MAX,
+                        ))),
+                    )])),
+                )),
             )),
         )])));
         let error = WireReady::try_new(
@@ -644,13 +645,14 @@ mod tests {
     fn wire_errors_do_not_reveal_paths_inside_secrets() {
         let secret = || {
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::Map(IndexMap::from([(
-                    "private.secret.key".into(),
-                    Value::Concrete(ConcreteValue::Duration(std::time::Duration::from_secs(
-                        u64::MAX,
-                    ))),
-                )]))))
-                .into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::Map(IndexMap::from([(
+                        "private.secret.key".into(),
+                        Value::Concrete(ConcreteValue::Duration(std::time::Duration::from_secs(
+                            u64::MAX,
+                        ))),
+                    )])),
+                )),
             ))
         };
         for (value, expected_path) in [

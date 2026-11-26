@@ -465,7 +465,7 @@ fn inspect_arguments<'v, P: ValueKind, B: BindingAddress, A: Algebra<Inspect>>(
                 output,
             )?;
             value_index += 1;
-            Ok(())
+            Ok::<_, WalkError>(())
         })?;
     }
     Ok(())

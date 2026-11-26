@@ -62,9 +62,9 @@ The internal BoundTransform adapter consumes values and rebuilds typed fields.
 A value operation returns Value, an argument operation FunctionArgument, and a
 definition operation UserFunction; only summaries share a vector. Scalar, leaf
 and whole-argument replacement stop at the replacement. There is no preliminary
-inventory of discarded arguments. Normal Secret completion restores its wrapper
-and retains per-site error protection. SecretPayload's existing owned adapter
-copies its child because there is no consuming payload accessor. Other operands
+inventory of discarded arguments. Normal Secret completion preserves the payload's
+sealed or pending authority and retains per-site error protection. SecretPayload's
+existing owned adapter copies its child because there is no consuming payload accessor. Other operands
 move through their owning adapters; integer operands retain post-validation
 checks. Change flags do not depend on Value equality.
 
@@ -210,7 +210,7 @@ impl Algebra<Inspect> for Count {
     fn placeholder<P: ValueKind, B: BindingAddress>(&mut self, _: &At<'_>, v: ScopedLeaf<'_, Inspect, P, B>) -> Step<Inspect, usize, P, B> { v.finish(0) }
     fn secret<P: ValueKind, B: BindingAddress>(&mut self, _: &SecretAt<'_>, v: SecretChild<'_, Inspect, P, B>) -> SecretStep<Inspect, usize, P, B> { v.inspect(self) }
 }
-let value: Value = Value::Deferred(DeferredValue::Secret(Box::new(Value::Concrete(ConcreteValue::Int(5))).into()));
+let value: Value = Value::Deferred(DeferredValue::Secret(carina_core::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Int(5)))));
 assert_eq!(inspect(WalkRoot::syntactic(), &value, &mut Count)?, 1);
 # Ok::<(), WalkError>(())
 ```

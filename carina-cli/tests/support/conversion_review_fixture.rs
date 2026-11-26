@@ -204,15 +204,17 @@ impl ProviderFactory for MeasuringFactory {
                         "rules",
                         AttributeType::list(AttributeType::struct_(
                             "Rule",
-                            vec![StructField::optional(
-                                "conditions",
-                                AttributeType::list(AttributeType::struct_(
-                                    "Condition",
-                                    vec![StructField::optional("name", named()).build()],
-                                )),
-                            )
-                            .with_block_name("condition")
-                            .build()],
+                            vec![
+                                StructField::optional(
+                                    "conditions",
+                                    AttributeType::list(AttributeType::struct_(
+                                        "Condition",
+                                        vec![StructField::optional("name", named()).build()],
+                                    )),
+                                )
+                                .with_block_name("condition")
+                                .build(),
+                            ],
                         )),
                     )
                     .with_block_name("rule")
@@ -224,19 +226,22 @@ impl ProviderFactory for MeasuringFactory {
         schemas.push(
             ResourceSchema::new("StructUnionQuery")
                 .as_data_source()
-                .attribute(AttributeSchema::optional(
-                    "attr",
-                    AttributeType::union(vec![
-                        AttributeType::struct_(
-                            "A",
-                            vec![StructField::required("a", AttributeType::string()).build()],
-                        ),
-                        AttributeType::struct_(
-                            "B",
-                            vec![StructField::optional("b", named()).build()],
-                        ),
-                    ]),
-                ).build())
+                .attribute(
+                    AttributeSchema::optional(
+                        "attr",
+                        AttributeType::union(vec![
+                            AttributeType::struct_(
+                                "A",
+                                vec![StructField::required("a", AttributeType::string()).build()],
+                            ),
+                            AttributeType::struct_(
+                                "B",
+                                vec![StructField::optional("b", named()).build()],
+                            ),
+                        ]),
+                    )
+                    .build(),
+                )
                 .validate()
                 .unwrap(),
         );
@@ -477,7 +482,8 @@ impl Fixture {
                 "path".to_string(),
                 Value::Concrete(ConcreteValue::String("carina.state.json".into())),
             )])
-            .into(),
+            .try_into()
+            .unwrap(),
             attribute_spans: Default::default(),
         };
         BackendLock::for_config(Some(&backend))

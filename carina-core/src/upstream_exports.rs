@@ -1052,7 +1052,7 @@ pub fn resolve_upstream_exports_from_parsed(
                                     config.catalog(),
                                 ),
                             ),
-                            value: e.value,
+                            value: e.value.map(crate::resource::PublicValue::into_value),
                         },
                     )
                 })
@@ -1082,7 +1082,9 @@ pub fn resolve_upstream_exports_from_parsed(
                     UpstreamExportEntry {
                         static_type,
                         value: e.value.and_then(|expression| match expression {
-                            crate::parser::BoundaryExpression::Value(value) => Some(value),
+                            crate::parser::BoundaryExpression::Value(value) => {
+                                Some(value.into_value())
+                            }
                             crate::parser::BoundaryExpression::Handle(_handle) => None,
                         }),
                     },
@@ -3145,7 +3147,10 @@ mod tests {
         // Whitebox: the bare-binding seed surfaces as `BindingRef`,
         // not `ResourceRef`. The type itself proves the seeded shape
         // can no longer impersonate an attribute reference.
-        let bootstrap_var = parsed.variables.get("bootstrap");
+        let bootstrap_var = parsed
+            .variables
+            .get("bootstrap")
+            .map(|value| value.as_value());
         assert!(
             matches!(
                 bootstrap_var,

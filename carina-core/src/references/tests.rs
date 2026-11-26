@@ -10,17 +10,19 @@ type TableResult = Result<wire::ReferenceOutcome, wire::ReferenceError>;
 
 fn parsed_secret(raw: &str) -> Value {
     let source = format!(
-        "let result = secret({})",
+        "let fixture = mock.test.resource {{ result = secret({}) }}",
         crate::parser::display_string_literal(raw)
     );
-    crate::parser::parse(
+    (crate::parser::parse(
         &source,
         &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap()
-    .variables
+    .resources
+    .remove(0)
+    .attributes
     .shift_remove("result")
-    .unwrap()
+    .unwrap())
     .resolve_root(&crate::resource::RootScope::new())
     .into_expanded()
     .unwrap()

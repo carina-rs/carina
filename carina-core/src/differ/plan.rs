@@ -2255,7 +2255,7 @@ mod review3_tests {
             Some("private_source.token")
         );
         let secret = Value::Deferred(crate::resource::DeferredValue::Secret(
-            Box::new(reference).into(),
+            crate::resource::SecretPayload::from_observation(reference),
         ));
         assert_eq!(
             cascade_ref_hint(&secret, "private_source").as_deref(),

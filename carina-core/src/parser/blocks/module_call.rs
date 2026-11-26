@@ -62,7 +62,7 @@ pub(crate) fn parse_module_call(
                 _ => {
                     let access_base = eval.module_argument_access_base();
                     let value = eval
-                        .into_value()
+                        .into_public_value()
                         .map_err(|error| ParseError::from_eval_value(error, value_line))?;
                     match access_base {
                         Some(access_base) => ModuleArgument::with_access_base(value, access_base),

@@ -228,7 +228,7 @@ fn failed_guard_is_a_failure_even_under_negation_and_after_authored_projection()
     let function = Value::Deferred(DeferredValue::FunctionCall {
         name: BuiltinFunction::length,
         args: vec![crate::resource::FunctionArgument::from_value(
-            failed.clone(),
+            crate::resource::PublicValue::admit(failed.clone()).unwrap(),
         )],
         source_line: DiagnosticSourceLine::default(),
     });

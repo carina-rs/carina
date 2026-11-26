@@ -43,7 +43,10 @@ fn retained<B: BindingAddress>(
 ) -> Value<NoPlaceholder, B> {
     Value::Deferred(DeferredValue::FunctionCall {
         name: super::BuiltinFunction::flatten,
-        args: vec![collection.source_value().into()],
+        args: vec![crate::resource::FunctionArgument::from_value(
+            crate::resource::PublicValue::admit(collection.source_value())
+                .expect("flatten source is public"),
+        )],
         source_line,
     })
 }
@@ -52,37 +55,6 @@ fn retained<B: BindingAddress>(
 mod tests {
     use crate::builtins::evaluate_builtin_to_value_for_tests as evaluate_builtin;
     use crate::resource::{ExpandedConcreteValue as ConcreteValue, ExpandedValue as Value};
-
-    #[test]
-    fn flatten_retains_a_pending_secret_item() {
-        use crate::resource::knowledge::{Classification, KnowledgeContext, PlanIterable};
-        let source = Value::Concrete(ConcreteValue::List(vec![
-            Value::root_resource_ref("producer", "identifier", vec![]).into_secret(),
-        ]));
-        let Classification::ShapeKnown(shape) = source
-            .knowledge(&KnowledgeContext::validation())
-            .unwrap()
-            .into_classification()
-        else {
-            panic!("outer membership is known");
-        };
-        let iterable = PlanIterable::from_shape(shape).unwrap();
-        let result = super::builtin_flatten(
-            &iterable,
-            crate::resource::DiagnosticSourceLine::synthetic(),
-        )
-        .unwrap();
-        assert!(
-            matches!(
-                result,
-                Value::Deferred(crate::resource::DeferredValue::FunctionCall {
-                    name: crate::builtins::BuiltinFunction::flatten,
-                    ..
-                })
-            ),
-            "pending protected inner shape must retain flatten"
-        );
-    }
 
     #[test]
     fn retained_flatten_keeps_the_authored_line() {

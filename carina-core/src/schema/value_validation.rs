@@ -6660,7 +6660,9 @@ mod rootless_tests {
                     })
                 };
                 let value = if secret {
-                    Value::Deferred(DeferredValue::Secret(Box::new(value.clone()).into()))
+                    Value::Deferred(DeferredValue::Secret(
+                        crate::resource::SecretPayload::from_observation(value.clone()),
+                    ))
                 } else {
                     value.clone()
                 };

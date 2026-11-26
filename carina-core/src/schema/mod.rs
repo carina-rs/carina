@@ -12553,13 +12553,23 @@ fn project_write_only_leaves<'schema, R: PatternForm, P: crate::resource::ValueK
     defs: &'schema BTreeMap<String, PatternAttributeType<R>>,
     path: &mut Vec<LeafPathSegment>,
     ref_chain: &mut Vec<&'schema str>,
-    inherited_secret: bool,
+    inherited_secret: Option<
+        &crate::resource::SecretPayload<P, crate::resource::AbsoluteBindingAddress>,
+    >,
     leaves: &mut Vec<(LeafPath, Value<P>, &'schema PatternAttributeType<R>)>,
 ) {
     if let Value::Deferred(DeferredValue::Secret(inner)) = value {
         inner
             .try_project_plaintext(|value| {
-                project_write_only_leaves(attr_type, value, defs, path, ref_chain, true, leaves);
+                project_write_only_leaves(
+                    attr_type,
+                    value,
+                    defs,
+                    path,
+                    ref_chain,
+                    Some(inner),
+                    leaves,
+                );
                 Ok::<_, std::convert::Infallible>(())
             })
             .unwrap();
@@ -12635,10 +12645,14 @@ fn project_write_only_leaves<'schema, R: PatternForm, P: crate::resource::ValueK
                 };
                 path.push(LeafPathSegment::StructField(field.name.clone()));
                 if field.write_only {
-                    let projected = if inherited_secret
+                    let projected = if let Some(payload) = inherited_secret
                         && !matches!(field_value, Value::Deferred(DeferredValue::Secret(_)))
                     {
-                        Value::Deferred(DeferredValue::Secret(Box::new(field_value.clone()).into()))
+                        Value::Deferred(DeferredValue::Secret(
+                            payload
+                                .try_map(|_| Ok::<_, std::convert::Infallible>(field_value.clone()))
+                                .unwrap(),
+                        ))
                     } else {
                         field_value.clone()
                     };
@@ -16520,7 +16534,7 @@ impl<R: PatternForm> PatternResourceSchema<R> {
             &self.defs,
             &mut Vec::new(),
             &mut Vec::new(),
-            false,
+            None,
             &mut leaves,
         );
         leaves.sort_by(|(left, _, _), (right, _, _)| left.cmp(right));

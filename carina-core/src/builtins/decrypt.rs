@@ -4,82 +4,30 @@
 //! The CLI wires in the concrete implementation (e.g., AWS KMS) via `ProviderContext::decryptor`
 //! before parsing begins.
 
-use crate::parser::ProviderContext;
-use crate::resource::{
-    BindingAddress, ConcreteValue, DeferredValue, NoPlaceholder, Value, ValueString,
-};
-
-use super::value_type_name;
-
-/// `decrypt()` implementation that uses the decryptor from [`ProviderContext`].
-pub(crate) fn builtin_decrypt_with_config<B: BindingAddress>(
-    args: &[crate::resource::knowledge::KnownValue<'_, NoPlaceholder, B>],
-    config: &ProviderContext,
-) -> Result<Value<NoPlaceholder, B>, String> {
-    let values = args
-        .iter()
-        .map(|value| value.to_value())
-        .collect::<Vec<_>>();
-    let args = values.as_slice();
-    let (ciphertext, key) = parse_decrypt_args(args)?;
-    let decryptor = config.decryptor.as_ref().ok_or_else(|| {
-        "decrypt() requires a configured provider with encryption support. \
-         Ensure a provider (e.g., awscc) is configured and credentials are available."
-            .to_string()
-    })?;
-    let plaintext = decryptor(
-        ciphertext.expose_plaintext(),
-        key.map(ValueString::expose_plaintext),
-    )?;
-    Ok(Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(plaintext.into()))).into(),
-    )))
-}
-
-/// Parse and validate arguments for `decrypt()`.
-///
-/// Returns `(ciphertext, optional_key)` or an error.
-fn parse_decrypt_args<B: BindingAddress>(
-    args: &[Value<NoPlaceholder, B>],
-) -> Result<(&ValueString, Option<&ValueString>), String> {
-    if args.is_empty() || args.len() > 2 {
-        return Err(format!(
-            "decrypt() expects 1 or 2 arguments (ciphertext[, key]), got {}",
-            args.len()
-        ));
-    }
-
-    let ciphertext = match &args[0] {
-        Value::Concrete(ConcreteValue::String(s)) => s,
-        other => {
-            return Err(format!(
-                "decrypt() first argument must be a string (ciphertext), got {}",
-                value_type_name(other)
-            ));
-        }
-    };
-
-    let key = if args.len() == 2 {
-        match &args[1] {
-            Value::Concrete(ConcreteValue::String(s)) => Some(s),
-            other => {
-                return Err(format!(
-                    "decrypt() second argument must be a string (key), got {}",
-                    value_type_name(other)
-                ));
-            }
-        }
-    } else {
-        None
-    };
-
-    Ok((ciphertext, key))
-}
-
 #[cfg(test)]
 mod tests {
 
-    use crate::builtins::evaluate_builtin_with_config_to_value as evaluate_builtin_with_config;
+    fn evaluate_builtin_with_config(
+        name: &str,
+        args: &[Value],
+        config: &ProviderContext,
+    ) -> Result<Value, crate::resolver::ResolutionError> {
+        assert_eq!(name, "decrypt");
+        let inventory = crate::parser::parse_syntax_inventory(
+            "mock.Resource { comment = decrypt('ciphertext') }",
+            std::path::Path::new("test.crn"),
+        )
+        .unwrap();
+        let position = &inventory.syntax().secret_uses().allowed_positions()[0];
+        let args = args
+            .iter()
+            .cloned()
+            .map(crate::resource::PublicValue::admit)
+            .collect::<Result<Vec<_>, _>>()?;
+        position
+            .decrypt(args, config)
+            .map(|payload| Value::Deferred(DeferredValue::Secret(payload)))
+    }
     use crate::parser::ProviderContext;
     use crate::resource::{
         ExpandedConcreteValue as ConcreteValue, ExpandedDeferredValue as DeferredValue,
@@ -95,7 +43,7 @@ mod tests {
     }
 
     #[test]
-    fn parsed_secret_decryptor_failures_use_payload_boundary() {
+    fn misplaced_decryptor_calls_never_run() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -125,10 +73,11 @@ mod tests {
                 Ok(parsed)
             })
             .unwrap_err();
-            assert!(called.load(Ordering::Relaxed));
-            assert_eq!(
-                error.to_string(),
-                "test.crn:1:5: Invalid expression at line 1: decrypt(): invalid value inside secret(...)"
+            assert!(!called.load(Ordering::Relaxed));
+            assert!(
+                error
+                    .to_string()
+                    .contains(crate::resource::INSIDE_SECRET_MESSAGE)
             );
             assert!(!format!("{error:?} {error}").contains(private_literal));
         }
@@ -145,10 +94,9 @@ mod tests {
         assert_eq!(
             result,
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "decrypted:AQICAHh".into()
-                )))
-                .into()
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("decrypted:AQICAHh".into())
+                ))
             ))
         );
     }
@@ -168,10 +116,9 @@ mod tests {
         assert_eq!(
             result,
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "decrypted:AQICAHh:key=alias/my-key".into()
-                )))
-                .into()
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("decrypted:AQICAHh:key=alias/my-key".into())
+                ))
             ))
         );
     }
@@ -198,24 +145,13 @@ mod tests {
             "decrypt",
             &(args)
                 .iter()
-                .map(|value| {
-                    value
-                        .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
-                        .map(|proof| proof.into_classification())
-                        .unwrap()
-                        .into_known()
-                        .unwrap()
-                })
+                .cloned()
+                .map(|value| crate::resource::PublicValue::admit(value).unwrap())
                 .collect::<Vec<_>>(),
             &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
         );
         assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("requires a configured provider")
-        );
+        assert!(result.unwrap_err().to_string().contains("secret-position"));
     }
 
     #[test]
@@ -224,7 +160,12 @@ mod tests {
         let args: Vec<Value> = vec![];
         let result = evaluate_builtin_with_config("decrypt", &args, &config);
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("expects 1 or 2 arguments"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("expects 1 or 2 arguments")
+        );
     }
 
     #[test]
@@ -237,7 +178,12 @@ mod tests {
         ];
         let result = evaluate_builtin_with_config("decrypt", &args, &config);
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("expects 1 or 2 arguments"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("expects 1 or 2 arguments")
+        );
     }
 
     #[test]
@@ -249,7 +195,8 @@ mod tests {
         assert!(
             result
                 .unwrap_err()
-                .contains("first argument must be a string")
+                .to_string()
+                .contains("arguments must be strings")
         );
     }
 
@@ -265,35 +212,8 @@ mod tests {
         assert!(
             result
                 .unwrap_err()
-                .contains("second argument must be a string")
-        );
-    }
-
-    #[test]
-    fn secret_decrypt_composition() {
-        let config = mock_config(std::sync::Arc::new(|_ciphertext, _key| {
-            Ok("my-secret-password".to_string())
-        }));
-
-        // decrypt() is already secret; wrapping it again is idempotent.
-        let decrypted = evaluate_builtin_with_config(
-            "decrypt",
-            &[Value::Concrete(ConcreteValue::String("cipher".into()))],
-            &config,
-        )
-        .unwrap();
-        let secret =
-            evaluate_builtin_with_config("secret", std::slice::from_ref(&decrypted), &config)
-                .unwrap();
-        assert_eq!(secret, decrypted);
-        assert_eq!(
-            secret,
-            Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "my-secret-password".into()
-                )))
-                .into()
-            ))
+                .to_string()
+                .contains("arguments must be strings")
         );
     }
 }

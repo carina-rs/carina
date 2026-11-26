@@ -406,6 +406,39 @@ impl std::fmt::Debug for AttributeKey {
     }
 }
 
+impl<P: crate::resource::ValueShape, B: crate::resource::BindingAddress, K: Into<AttributeKey>>
+    TryFrom<indexmap::IndexMap<K, crate::resource::Value<P, B>>>
+    for ConfigurationAttributes<crate::resource::PublicValue<P, B>>
+{
+    type Error = crate::resource::SecretInPublicPosition;
+    fn try_from(
+        values: indexmap::IndexMap<K, crate::resource::Value<P, B>>,
+    ) -> Result<Self, Self::Error> {
+        values
+            .into_iter()
+            .map(|(key, value)| {
+                crate::resource::PublicValue::admit(value).map(|value| (key, value))
+            })
+            .collect()
+    }
+}
+impl<P: crate::resource::ValueShape, B: crate::resource::BindingAddress, K: Into<AttributeKey>>
+    TryFrom<std::collections::HashMap<K, crate::resource::Value<P, B>>>
+    for ConfigurationAttributes<crate::resource::PublicValue<P, B>>
+{
+    type Error = crate::resource::SecretInPublicPosition;
+    fn try_from(
+        values: std::collections::HashMap<K, crate::resource::Value<P, B>>,
+    ) -> Result<Self, Self::Error> {
+        values
+            .into_iter()
+            .map(|(key, value)| {
+                crate::resource::PublicValue::admit(value).map(|value| (key, value))
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,11 +510,15 @@ mod tests {
                     value.clone(),
                 )
             })
+            .map(|(key, value)| (key, crate::resource::PublicValue::admit(value).unwrap()))
             .collect();
         let provider: super::super::ProviderConfig<NoPlaceholder, AbsoluteBindingAddress> =
             super::super::ProviderConfig {
                 name: "mock".into(),
-                attributes: attributes.clone(),
+                attributes: attributes
+                    .clone()
+                    .into_try_map(crate::resource::PublicValue::admit)
+                    .unwrap(),
                 default_tags: Default::default(),
                 source: None,
                 version: None,

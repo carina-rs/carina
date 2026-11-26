@@ -39,8 +39,11 @@ impl<E: ExportParamLike> ExportParamLike for ExportView<'_, E> {
     fn type_check_location(&self) -> &super::super::DeclarationLocation {
         self.original.type_check_location()
     }
-    fn replace_value(&mut self, value: S<RelativeBindingName>) {
-        self.value = Some(value);
+    fn replace_value(
+        &mut self,
+        value: crate::resource::PublicValue<ParserPlaceholder, RelativeBindingName>,
+    ) {
+        self.value = Some(value.into_value());
     }
     fn type_expr_opt(&self) -> Option<&super::super::TypeExpr> {
         self.type_expr.as_ref()

@@ -54,7 +54,8 @@ fn check_callback_before_factory(compact: bool, string_or_list: bool) {
         }
     });
     if compact {
-        let Value::Concrete(ConcreteValue::List(values)) = &attributes["endpoints"] else {
+        let Value::Concrete(ConcreteValue::List(values)) = attributes["endpoints"].as_value()
+        else {
             panic!("sibling binding must resolve to a list")
         };
         let strings = values
@@ -66,7 +67,10 @@ fn check_callback_before_factory(compact: bool, string_or_list: bool) {
             .collect();
         attributes.insert(
             "endpoints",
-            Value::Concrete(ConcreteValue::StringList(strings)),
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::StringList(
+                strings,
+            )))
+            .unwrap(),
         );
     }
     let configs = crate::parser::ResolvedProviderConfigs::from_test_configs(vec![

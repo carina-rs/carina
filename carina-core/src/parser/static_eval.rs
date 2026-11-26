@@ -151,7 +151,7 @@ pub(crate) fn is_static_eval(value: &EvalValue) -> bool {
             .map(|proof| proof.into_classification())
             .is_ok_and(|knowledge| knowledge.permits_static_evaluation()),
         EvalValue::UnexpandedStructuralHandle(_) => true,
-        EvalValue::PendingValue(_) => false,
+        EvalValue::PendingValue(_) | EvalValue::InvalidPublic(_) => false,
         EvalValue::ProvisionalReference { .. } => false,
         EvalValue::ComputedWithUnexpandedStructuralHandles { value, .. } => (value)
             .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
@@ -406,7 +406,7 @@ mod condition_dependency_tests {
         )
         .unwrap();
         assert_eq!(
-            evaluate_static_value(parsed.variables["result"].clone(), &config).unwrap(),
+            evaluate_static_value(parsed.variables["result"].as_value().clone(), &config).unwrap(),
             Value::Concrete(ConcreteValue::Int(1))
         );
     }

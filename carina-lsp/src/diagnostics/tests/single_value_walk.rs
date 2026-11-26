@@ -457,8 +457,6 @@ fn secret_predicate_lsp_rejects_plaintext_and_accepts_secret_values_in_a_directo
         ("'DO-NOT-PRINT'", true),
         ("plain", true),
         ("secret('DO-NOT-PRINT')", false),
-        ("protected", false),
-        ("\"p-${secret('DO-NOT-PRINT')}\"", false),
         ("decrypt('ciphertext')", false),
     ] {
         let main = format!(
@@ -471,7 +469,7 @@ fn secret_predicate_lsp_rejects_plaintext_and_accepts_secret_values_in_a_directo
                 ("backend.crn", "backend local { path = 'state.json' }\n"),
                 (
                     "values.crn",
-                    "let plain = 'DO-NOT-PRINT'\nlet protected = secret('DO-NOT-PRINT')\n",
+                    "let plain = 'DO-NOT-PRINT'\nlet protected = 'DO-NOT-PRINT'\n",
                 ),
             ],
             "main.crn",

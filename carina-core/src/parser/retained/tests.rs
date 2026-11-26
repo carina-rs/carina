@@ -36,7 +36,7 @@ fn heterogeneous_record_keeps_its_field_constraint_checks() {
     );
     let error = check_type_expr_value_providerless(
         &expected,
-        &parsed.variables["value"],
+        parsed.variables["value"].as_value(),
         &config,
         (expression).ordinary().unwrap(),
     )
@@ -411,12 +411,15 @@ fn single_reference_interpolation_preserves_child_judgement_and_literal_folding(
                 );
             }
             if matches!(
-                (parsed.variables["direct"])
+                (parsed.variables["direct"].as_value())
                     .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
                     .map(|proof| proof.into_classification()),
                 Ok(crate::resource::knowledge::Classification::Known(_))
             ) {
-                assert_eq!(parsed.variables["wrapped"], parsed.variables["direct"]);
+                assert_eq!(
+                    parsed.variables["wrapped"].as_value(),
+                    parsed.variables["direct"].as_value()
+                );
             }
         }
     }
@@ -449,8 +452,12 @@ fn single_reference_interpolation_stringifies_non_string_scalars() {
         assert!(admit_expression(wrapped, &TypeExpr::Int).is_err());
         if let Some(expected) = expected {
             assert_eq!(
-                parsed.variables["wrapped"],
-                Value::Concrete(crate::resource::ConcreteValue::String(expected.into())),
+                parsed.variables["wrapped"].as_value(),
+                crate::resource::PublicValue::admit(Value::Concrete(
+                    crate::resource::ConcreteValue::String(expected.into())
+                ))
+                .unwrap()
+                .as_value(),
                 "{definition}"
             );
         }
@@ -530,7 +537,7 @@ fn literal_access_preserves_interpolation_judgement() {
         assert_eq!(
             check_type_expr_value_providerless(
                 &sink,
-                &parsed.variables["result"],
+                parsed.variables["result"].as_value(),
                 &config(),
                 (result).ordinary().unwrap()
             )
@@ -658,7 +665,7 @@ fn composite_collections_preserve_child_interpolation_judgements() {
             let expression = report.binding(&RelativeBindingName::new("result")).unwrap();
             let result = check_type_expr_value_providerless(
                 &sink,
-                &parsed.variables["result"],
+                parsed.variables["result"].as_value(),
                 &config(),
                 (expression).ordinary().unwrap(),
             )
@@ -998,7 +1005,7 @@ fn boundary_value_check_enforces_binding_owned_admission() {
     let checked = crate::validation::typecheck::TypecheckProviderContext::providerless(&context)
         .check_boundary_values_at(
             &TypeExpr::String,
-            &parsed.variables["result"],
+            parsed.variables["result"].as_value(),
             result.ordinary().unwrap(),
             crate::validation::deferred_types::ProviderTypeCheckSite::new(
                 location,
@@ -1042,7 +1049,6 @@ fn issue_4282_deferred_builtin_construction_matches_interpolation_admission() {
         "replace('a', 'b', src.name)",
         "trim(src.name)",
         "cidr_subnet(src.name, 4, 1)",
-        "secret(join('', [src.name, '-suffix']))",
         "split(',', src.name)[0]",
     ] {
         let (_, report) = source_schema_report(&format!(

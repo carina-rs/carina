@@ -2513,7 +2513,9 @@ mod tests {
                 (
                     index.to_string(),
                     Value::Deferred(DeferredValue::Secret(
-                        Box::new(Value::Concrete(ConcreteValue::String((*value).into()))).into(),
+                        crate::resource::SecretPayload::from_observation(Value::Concrete(
+                            ConcreteValue::String((*value).into()),
+                        )),
                     )),
                 )
             })

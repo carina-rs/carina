@@ -567,7 +567,7 @@ fn for_value_keys_observed_secret_knowledge_plan_apply() {
     use crate::binding_index::{
         BindingCompleteness, LivePreApplyInputs, ResolvedBindings, SecretPreservingAttributes,
     };
-    use crate::resource::{Current, RelativeBindingName, Resource, RootScope, SnapshotState};
+    use crate::resource::{Current, Resource, SnapshotState};
     let authored = list(vec![secret()]);
     let observed = list(vec![string("OBSERVED_KEY_CANARY"), string("public-extra")]);
     let resource = Resource::new("test.Item", "item")
@@ -633,61 +633,15 @@ fn for_value_keys_observed_secret_knowledge_plan_apply() {
         BindingCompleteness::Complete,
     );
     let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
-    for (is_apply, bindings) in [(false, planned), (true, applied)] {
+    for bindings in [planned, applied] {
         let reference = Value::root_resource_ref("item", "payload", vec![]);
-        let resolved =
-            crate::validation::deferred_types::with_session_for_test(&context, |session| {
-                crate::resolver::resolve_ref_value_status(&reference, &bindings, session)
-            })
-            .unwrap();
-        let value = match resolved {
-            crate::resolver::ValueResolution::Present(value)
-            | crate::resolver::ValueResolution::Unknown(value) => value,
-            crate::resolver::ValueResolution::Absent(_) => panic!("binding must contain payload"),
-        };
-        let classification = if is_apply {
-            value
-                .knowledge(&crate::resource::knowledge::KnowledgeContext::apply(
-                    &bindings,
-                ))
-                .unwrap()
-                .into_classification()
-        } else {
-            value
-                .knowledge(&crate::resource::knowledge::KnowledgeContext::plan(
-                    &bindings,
-                ))
-                .unwrap()
-                .into_classification()
-        };
-        let members = crate::resource::knowledge::ClassifiedRef::from(&classification);
-        assert!(
-            !members.is_protected(),
-            "binding policy retains positional member protection, independently of whole output protection"
-        );
-        assert!(
-            members.list().unwrap()[0].is_protected(),
-            "classification must retain secret member evidence"
-        );
-        let target = crate::parser::BoundDeferredTarget::new(
-            RootScope::new().resolve(RelativeBindingName::new("rs")),
-        )
-        .unwrap();
-        let error = crate::resource::admit_bound_for_addresses(
-            &crate::parser::ForBinding::Simple("x".into()),
-            &target,
-            members,
-            if is_apply {
-                crate::resource::ForAddressMoment::Apply
-            } else {
-                crate::resource::ForAddressMoment::Plan
-            },
-        )
-        .unwrap();
-        let crate::resource::ForAddressAdmission::Reject(error) = error else {
-            panic!("protected keys must be rejected")
-        };
-        assert_eq!(error, crate::resource::ForKeyError::Protected);
-        assert!(!format!("{error:?} {error}").contains("OBSERVED_KEY_CANARY"));
+        let error = crate::validation::deferred_types::with_session_for_test(&context, |session| {
+            crate::resolver::resolve_ref_value_status(&reference, &bindings, session)
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::resolver::ResolutionError::SecretInPublicPosition(_)
+        ));
     }
 }

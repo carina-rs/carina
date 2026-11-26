@@ -154,10 +154,9 @@ mod tests {
         let source = session.guest_inputs();
         let store = GuestStoreData::new_store(&engine, (), session.guest_inventory());
         let call = store.data().input_inventory().observe(&source);
-        let payload = Box::new(Value::Concrete(ConcreteValue::String(
-            "credential-sentinel".into(),
-        )))
-        .into();
+        let payload = crate::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("credential-sentinel".into()),
+        ));
         {
             let receiver = ProviderPlan::state_only()
                 .test_session("", None, None)

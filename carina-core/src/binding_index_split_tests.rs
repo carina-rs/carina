@@ -128,7 +128,10 @@ fn make_virtual(binding: &'static str, attrs: &[(&str, Value)]) -> LiveCompositi
     for (k, v) in attrs {
         attributes.insert(
             (*k).into(),
-            crate::resource::LiveCompositionAttribute::from_value(v.clone(), None),
+            crate::resource::LiveCompositionAttribute::from_value(
+                crate::resource::PublicValue::admit(v.clone()).unwrap(),
+                None,
+            ),
         );
     }
     LiveComposition {

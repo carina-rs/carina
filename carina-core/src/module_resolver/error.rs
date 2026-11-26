@@ -694,6 +694,12 @@ fn display_source_path_relative_to(path: &Path, root: &Path) -> String {
     relative.display().to_string()
 }
 
+impl From<crate::resource::SecretInPublicPosition> for ModuleError {
+    fn from(error: crate::resource::SecretInPublicPosition) -> Self {
+        Self::Parse(error.into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

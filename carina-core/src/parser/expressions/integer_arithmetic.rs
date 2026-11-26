@@ -153,7 +153,7 @@ fn lower_integer_operand(
 ) -> Result<(Value, Option<UnexpandedStructuralHandleMetadata>), ParseError> {
     match value {
         EvalValue::ComputedWithUnexpandedStructuralHandles { value, metadata } => {
-            Ok((value, Some(metadata)))
+            Ok((value.into_value(), Some(metadata)))
         }
         EvalValue::ProvisionalReference { binding } => {
             let value = Value::Deferred(DeferredValue::BindingRef { binding });

@@ -884,25 +884,18 @@ mod for_key_type_tests {
 
     #[test]
     fn for_value_keys_protected_non_simple_validation_is_unchanged() {
-        let mut failures = Vec::new();
         for header in [
             "for (_, x) in secret(['CONTROL'])",
             "for k, x in secret({ key = 'CONTROL' })",
         ] {
             let source = format!("let rs = {header} {{ mock.test.resource {{ name = x }} }}");
-            let parsed = crate::parser::parse(
+            let error = crate::parser::parse(
                 &source,
                 &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
             )
-            .unwrap();
-            assert_eq!(parsed.parsed_deferred_for_expressions().len(), 1);
-            for deferred in parsed.parsed_deferred_for_expressions() {
-                if let Err(error) = deferred.clone().into_resource_expression(&[]) {
-                    failures.push(format!("{header}: {error:?}"));
-                }
-            }
+            .unwrap_err();
+            assert!(error.protected_failure().is_some());
         }
-        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

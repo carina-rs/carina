@@ -9,6 +9,33 @@ use crate::parser::{
 };
 use crate::resource::{BindingAddress, PathSegment, RelativeBindingName};
 
+/// Permission to evaluate one intrinsic at its judged attribute position.
+///
+/// ```compile_fail
+/// use carina_core::validation::secret_uses::AllowedSecretPosition;
+/// use carina_core::parser::DeclarationLocation;
+/// fn forge(location: DeclarationLocation) -> AllowedSecretPosition {
+///     AllowedSecretPosition { location }
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowedSecretPosition {
+    location: DeclarationLocation,
+}
+
+impl AllowedSecretPosition {
+    pub fn location(&self) -> &DeclarationLocation {
+        &self.location
+    }
+}
+
+/// A module output belongs to an instance, independently of its spelling.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ModuleOutputKey<B> {
+    instance: Option<B>,
+    name: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SecretUseCode {
     SecretPosition,
@@ -156,6 +183,7 @@ type ParameterReads = BTreeSet<(usize, Vec<Selector>)>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SecretUses<B: BindingAddress = RelativeBindingName> {
     positions: Vec<SecretUseFinding>,
+    allowed: Vec<AllowedSecretPosition>,
     payloads: Vec<(NodeId, DeclarationLocation)>,
     leaves: Vec<SecretLeaf<B>>,
     reads: Vec<Read<B>>,
@@ -164,13 +192,14 @@ pub(crate) struct SecretUses<B: BindingAddress = RelativeBindingName> {
     calls: Vec<Call<B>>,
     aliases: BTreeMap<B, B>,
     // Output selectors occupy a separate namespace from module-local lets.
-    module_outputs: BTreeMap<B, B>,
+    module_outputs: BTreeMap<ModuleOutputKey<B>, B>,
 }
 
 impl<B: BindingAddress> Default for SecretUses<B> {
     fn default() -> Self {
         Self {
             positions: Vec::new(),
+            allowed: Vec::new(),
             payloads: Vec::new(),
             leaves: Vec::new(),
             reads: Vec::new(),
@@ -186,6 +215,7 @@ impl<B: BindingAddress> Default for SecretUses<B> {
 impl<B: BindingAddress> SecretUses<B> {
     pub(crate) fn extend(&mut self, other: Self) {
         self.positions.extend(other.positions);
+        self.allowed.extend(other.allowed);
         self.payloads.extend(other.payloads);
         self.leaves.extend(other.leaves);
         self.reads.extend(other.reads);
@@ -204,6 +234,7 @@ impl<B: BindingAddress> SecretUses<B> {
     ) -> SecretUses<C> {
         SecretUses {
             positions: self.positions,
+            allowed: self.allowed,
             payloads: self.payloads,
             leaves: self
                 .leaves
@@ -263,9 +294,36 @@ impl<B: BindingAddress> SecretUses<B> {
             module_outputs: self
                 .module_outputs
                 .into_iter()
-                .map(|(name, target)| (map(name), map(target)))
+                .map(|(key, target)| {
+                    (
+                        ModuleOutputKey {
+                            instance: key.instance.map(&mut *map),
+                            name: key.name,
+                        },
+                        map(target),
+                    )
+                })
                 .collect(),
         }
+    }
+
+    pub(crate) fn allowed_positions(&self) -> &[AllowedSecretPosition] {
+        &self.allowed
+    }
+
+    pub(crate) fn instantiate_outputs(&mut self, instance: B) {
+        self.module_outputs = std::mem::take(&mut self.module_outputs)
+            .into_iter()
+            .map(|(key, target)| {
+                (
+                    ModuleOutputKey {
+                        instance: key.instance.or_else(|| Some(instance.clone())),
+                        name: key.name,
+                    },
+                    target,
+                )
+            })
+            .collect();
     }
 
     pub(crate) fn judge(&self, types: Option<&ExpressionReport<B>>) -> SecretUseReport {
@@ -388,12 +446,10 @@ impl<B: BindingAddress> SecretUses<B> {
         // leaf. Each link consumes a selector, so no evaluation/depth limit is
         // involved, including for nested module handle outputs.
         while let Some(Selector::Key(name)) = path.first() {
-            let prefix = format!("{}.{name}", binding.as_str());
-            let Some((_, target)) = self
-                .module_outputs
-                .iter()
-                .find(|(output, _)| output.as_str() == prefix.as_str())
-            else {
+            let Some(target) = self.module_outputs.get(&ModuleOutputKey {
+                instance: Some(binding.clone()),
+                name: name.clone(),
+            }) else {
                 break;
             };
             binding = self.follow_alias(target);
@@ -706,17 +762,29 @@ impl Collector {
         let intrinsic = matches!(kind, ExprKind::Secret)
             || matches!(kind, ExprKind::Call(name) if name == "decrypt");
         if intrinsic {
-            if !context.position || child_facts.iter().any(|facts| facts.literal_collection) {
+            if !context.position {
                 self.out.positions.push(SecretUseFinding {
                     location: node.authored_operator_location().clone(),
                     code: SecretUseCode::SecretPosition,
                 });
             } else if let Some(mut leaf) = context.spine.clone() {
+                // Position authority does not certify the payload's type.
+                // Retain the static collection finding while allowing parsing
+                // in phases that do not demand resource values yet.
+                if child_facts.iter().any(|facts| facts.literal_collection) {
+                    self.out.positions.push(SecretUseFinding {
+                        location: node.authored_operator_location().clone(),
+                        code: SecretUseCode::SecretPosition,
+                    });
+                }
                 if let Some(payload) = children.first() {
                     self.out
                         .payloads
                         .push((payload.node_id(), node.authored_operator_location().clone()));
                 }
+                self.out.allowed.push(AllowedSecretPosition {
+                    location: node.location().clone(),
+                });
                 leaf.location = node.authored_operator_location().clone();
                 self.out.leaves.push(leaf);
             }
@@ -759,9 +827,13 @@ impl Collector {
             }) = &facts.selected
             && path.is_empty()
         {
-            self.out
-                .module_outputs
-                .insert(RelativeBindingName::new(name), target.clone());
+            self.out.module_outputs.insert(
+                ModuleOutputKey {
+                    instance: None,
+                    name: name.to_string(),
+                },
+                target.clone(),
+            );
         }
         if !matches!(kind, ExprKind::Declaration) {
             self.record_read(&facts, node, context);

@@ -601,9 +601,11 @@ mod tests {
         vec![Resource::new("mock", "example").with_attribute(
             "rules",
             Value::Concrete(ConcreteValue::List(vec![
-                Value::Deferred(DeferredValue::Secret(Box::new(Value::Concrete(
-                    ConcreteValue::String("never-in-wire".into()),
-                )).into())),
+                Value::Deferred(DeferredValue::Secret(
+                    crate::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::String("never-in-wire".into()),
+                    )),
+                )),
                 Value::Concrete(ConcreteValue::String("known".into())),
             ])),
         )]
@@ -685,7 +687,7 @@ mod tests {
 
     fn dispatch_marked_string(text: &str) -> crate::resource::ValueString {
         let source = format!(
-            "let value = secret({})",
+            "let fixture = mock.test.resource {{ value = secret({}) }}",
             crate::parser::display_string_literal(text)
         );
         let parsed = crate::parser::parse(
@@ -693,8 +695,7 @@ mod tests {
             &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
         )
         .unwrap();
-        let value = parsed.variables["value"]
-            .clone()
+        let value = (parsed.resources[0].attributes["value"].clone())
             .resolve_root(&crate::resource::RootScope::new())
             .into_expanded()
             .unwrap();
@@ -1251,11 +1252,12 @@ mod tests {
     #[test]
     fn secret_containers_and_other_deferred_expressions_remain_single_opaque_leaves() {
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::Map(IndexMap::from([(
-                "private-key".into(),
-                Value::Concrete(ConcreteValue::String("private-content".into())),
-            )]))))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Map(
+                IndexMap::from([(
+                    "private-key".into(),
+                    Value::Concrete(ConcreteValue::String("private-content".into())),
+                )]),
+            ))),
         ));
         let expression = Value::Deferred(DeferredValue::Coalesce {
             value: Box::new(Value::Concrete(ConcreteValue::String(

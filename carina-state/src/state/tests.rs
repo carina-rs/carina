@@ -1175,7 +1175,9 @@ fn structural_secret_digest(value: &serde_json::Value) -> &str {
 
 fn valid_legacy_marker_shaped_string(plaintext: &str) -> String {
     let secret: Value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(plaintext.into()))).into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String(plaintext.into()),
+        )),
     ));
     let encoded = PersistedValue::encode_provider_value(&secret, None)
         .expect("test secret must be persistable");
@@ -3054,10 +3056,9 @@ fn carried_list_with_secret_field_still_pairs_by_ordinary_identity_fields() {
         fields.insert(
             "token".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    token.to_string().into(),
-                )))
-                .into(),
+                carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String(token.to_string().into()),
+                )),
             )),
         );
         Value::Concrete(ConcreteValue::Map(fields))
@@ -6387,7 +6388,9 @@ fn desired_redacted_secret_is_rejected_consistently_when_provider_omits_attribut
         (
             "a".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("x".into()))).into(),
+                carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("x".into()),
+                )),
             )),
         ),
         ("b".to_string(), redacted),
@@ -6417,7 +6420,9 @@ fn accepted_write_only_rejects_desired_redacted_secret() {
         (
             "a".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("x".into()))).into(),
+                carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("x".into()),
+                )),
             )),
         ),
         ("b".to_string(), redacted),
@@ -6499,7 +6504,9 @@ fn accepted_write_only_does_not_overwrite_protected_provider_value() {
     resource.set_attr(
         "some_attr".to_string(),
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("desired".into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("desired".into()),
+            )),
         )),
     );
 
@@ -6599,7 +6606,9 @@ fn test_from_provider_state_secret_stored_as_hash() {
     resource.set_attr(
         "master_password".to_string(),
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("my-password".into()),
+            )),
         )),
     );
 
@@ -6650,7 +6659,9 @@ fn applied_previous_secret_hash_authority_requires_known_public_desired() {
     };
 
     let old = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String("old".into()))).into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("old".into()),
+        )),
     ));
     let previous_value = PersistedValue::encode_desired_value(&old, None).unwrap();
     let secret_attributes = IndexMap::from([(
@@ -6691,7 +6702,9 @@ fn applied_previous_secret_hash_authority_requires_known_public_desired() {
             "call",
             Value::Deferred(DeferredValue::FunctionCall {
                 name: carina_core::builtins::BuiltinFunction::lower,
-                args: vec![FunctionArgument::from_value(reference.clone())],
+                args: vec![FunctionArgument::from_value(
+                    carina_core::resource::PublicValue::admit(reference.clone()).unwrap(),
+                )],
                 source_line: 1.into(),
             }),
         ),
@@ -6727,10 +6740,9 @@ fn applied_previous_secret_hash_authority_requires_known_public_desired() {
         (
             "resolved secret",
             Some(Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    ["resolved", "fixture"].join("-").into(),
-                )))
-                .into(),
+                carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String(["resolved", "fixture"].join("-").into()),
+                )),
             ))),
             true,
         ),
@@ -6888,7 +6900,9 @@ fn previous_secret_hash_unsent_update_requires_provider_equality() {
         Value::Concrete(ConcreteValue::String("public".into())),
     )]);
     let old = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String("prior".into()))).into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("prior".into()),
+        )),
     ));
     let previous = PersistedAttributes::from_persisted_values(BTreeMap::from([(
         "computed".into(),
@@ -6939,8 +6953,11 @@ fn previous_secret_hash_desired_secret_sibling_fixture(
     SelectedStateAttributes,
 ) {
     let public = |text: &str| Value::Concrete(ConcreteValue::String(text.into()));
-    let protected =
-        |text: &str| Value::Deferred(DeferredValue::Secret(Box::new(public(text)).into()));
+    let protected = |text: &str| {
+        Value::Deferred(DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(public(text)),
+        ))
+    };
     let previous_tags = Value::Concrete(ConcreteValue::Map(IndexMap::from([
         ("other".into(), protected("fixture-secret-4570-other")),
         ("retained".into(), protected("fixture-secret-4570")),
@@ -7080,8 +7097,11 @@ fn previous_secret_hash_unsent_update_beside_desired_secret_keeps_retained_leaf(
 
 fn previous_secret_hash_sent_map_row() -> ResourceState {
     let public = |text: &str| Value::Concrete(ConcreteValue::String(text.into()));
-    let protected =
-        |text: &str| Value::Deferred(DeferredValue::Secret(Box::new(public(text)).into()));
+    let protected = |text: &str| {
+        Value::Deferred(DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(public(text)),
+        ))
+    };
     let previous_tags = Value::Concrete(ConcreteValue::Map(IndexMap::from([
         ("retained".into(), protected("fixture-secret-4570")),
         ("other".into(), protected("fixture-secret-4570")),
@@ -7157,8 +7177,11 @@ fn previous_secret_hash_grafted_leaf_with_desired_secret_sibling_is_protected() 
     use carina_core::schema::{LeafPath, LeafPathSegment};
 
     let public = |text: &str| Value::Concrete(ConcreteValue::String(text.into()));
-    let protected =
-        |text: &str| Value::Deferred(DeferredValue::Secret(Box::new(public(text)).into()));
+    let protected = |text: &str| {
+        Value::Deferred(DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(public(text)),
+        ))
+    };
     let marker = "fixture-secret-4570";
     let previous_tags = PersistedValue::encode_desired_value(
         &Value::Concrete(ConcreteValue::Map(IndexMap::from([
@@ -7251,7 +7274,7 @@ fn previous_secret_hash_grafted_nested_dollar_key_is_leaf_precise() {
     use carina_core::schema::{LeafPath, LeafPathSegment};
     let text = |text: &str| Value::Concrete(ConcreteValue::String(text.into()));
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(text("fixture-secret-4570")).into(),
+        carina_core::resource::SecretPayload::from_observation(text("fixture-secret-4570")),
     ));
     let nested = |retained, other| {
         Value::Concrete(ConcreteValue::Map(IndexMap::from([(
@@ -7287,7 +7310,7 @@ fn previous_secret_hash_grafted_subtree_reuses_list_alignment_policy() {
     use carina_core::schema::{LeafPath, LeafPathSegment};
     let text = |text: &str| Value::Concrete(ConcreteValue::String(text.into()));
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(text("fixture-secret-4570")).into(),
+        carina_core::resource::SecretPayload::from_observation(text("fixture-secret-4570")),
     ));
     let item = |anchor: &str, payload| {
         Value::Concrete(ConcreteValue::Map(IndexMap::from([
@@ -7408,7 +7431,9 @@ fn previous_secret_hash_grafted_leaf_under_opaque_ancestor_keeps_whole_hash() {
         ])))
     };
     let row = previous_secret_hash_grafted_map_row(
-        Value::Deferred(DeferredValue::Secret(Box::new(map("before")).into())),
+        Value::Deferred(DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(map("before")),
+        )),
         map("after"),
         vec![LeafPath::from_segments([LeafPathSegment::MapKey(
             "retained".into(),
@@ -7437,7 +7462,11 @@ fn previous_secret_hash_opaque_ancestor_with_desired_secret_sibling_is_protected
     use carina_core::schema::{LeafPath, LeafPathSegment};
 
     let public = |text: &str| Value::Concrete(ConcreteValue::String(text.into()));
-    let protected = |value: Value| Value::Deferred(DeferredValue::Secret(Box::new(value).into()));
+    let protected = |value: Value| {
+        Value::Deferred(DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(value),
+        ))
+    };
     let map = |retained, other, changing: &str| {
         Value::Concrete(ConcreteValue::Map(IndexMap::from([
             ("retained".into(), retained),
@@ -7524,7 +7553,7 @@ fn previous_secret_hash_wholly_ignored_key_is_protected() {
     let public = |text: &str| Value::Concrete(ConcreteValue::String(text.into()));
     let previous = PersistedValue::encode_desired_value(
         &Value::Deferred(DeferredValue::Secret(
-            Box::new(public("fixture-secret-4570")).into(),
+            carina_core::resource::SecretPayload::from_observation(public("fixture-secret-4570")),
         )),
         None,
     )
@@ -7585,11 +7614,15 @@ fn previous_secret_hash_decision_matrix() {
     });
     let call = Value::Deferred(DeferredValue::FunctionCall {
         name: carina_core::builtins::BuiltinFunction::lower,
-        args: vec![FunctionArgument::from_value(reference.clone())],
+        args: vec![FunctionArgument::from_value(
+            carina_core::resource::PublicValue::admit(reference.clone()).unwrap(),
+        )],
         source_line: 1.into(),
     });
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String("prior".into()))).into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("prior".into()),
+        )),
     ));
     let previous_value = PersistedValue::encode_desired_value(&secret, None).unwrap();
     let previous = PersistedAttributes::from_persisted_values(BTreeMap::from([(
@@ -7604,7 +7637,9 @@ fn previous_secret_hash_decision_matrix() {
     .unwrap();
     let retained_hash = PersistedValue::encode_desired_value(
         &Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("public".into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("public".into()),
+            )),
         )),
         None,
     )
@@ -7620,7 +7655,9 @@ fn previous_secret_hash_decision_matrix() {
                 (
                     "hidden".into(),
                     Value::Deferred(DeferredValue::Secret(
-                        Box::new(Value::Concrete(ConcreteValue::String("prior".into()))).into(),
+                        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                            ConcreteValue::String("prior".into()),
+                        )),
                     )),
                 ),
                 (
@@ -7696,7 +7733,9 @@ fn previous_secret_hash_decision_matrix() {
             Some(Value::Concrete(ConcreteValue::Map(IndexMap::from([(
                 "leaf".into(),
                 Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String("public".into()))).into(),
+                    carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::String("public".into()),
+                    )),
                 )),
             )])))),
             Some(PersistedValue::encode_desired_value(&public_map, None).unwrap()),
@@ -7829,7 +7868,9 @@ fn previous_secret_hash_carried_imported_release_uses_only_final_desired() {
     let public = Value::Concrete(ConcreteValue::String("public".into()));
     let previous = PersistedValue::encode_desired_value(
         &Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("prior".into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("prior".into()),
+            )),
         )),
         None,
     )
@@ -7879,7 +7920,9 @@ fn previous_secret_hash_unsent_update_uses_final_plan_desired() {
     let public = Value::Concrete(ConcreteValue::String("public".into()));
     let previous = PersistedValue::encode_desired_value(
         &Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("prior".into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("prior".into()),
+            )),
         )),
         None,
     )
@@ -7935,7 +7978,9 @@ fn observation_previous_secret_hashes_without_final_desired_always_protect() {
     );
     let previous_value = PersistedValue::encode_desired_value(
         &Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("prior".into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("prior".into()),
+            )),
         )),
         None,
     )
@@ -7975,12 +8020,16 @@ fn previous_secret_hash_is_kept_when_provider_omits_reference_or_call() {
     });
     let call = Value::Deferred(DeferredValue::FunctionCall {
         name: carina_core::builtins::BuiltinFunction::lower,
-        args: vec![FunctionArgument::from_value(reference.clone())],
+        args: vec![FunctionArgument::from_value(
+            carina_core::resource::PublicValue::admit(reference.clone()).unwrap(),
+        )],
         source_line: 1.into(),
     });
     let previous_value = PersistedValue::encode_desired_value(
         &Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("prior".into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("prior".into()),
+            )),
         )),
         None,
     )
@@ -8027,7 +8076,9 @@ fn retained_write_only_previous_hash_cannot_prove_plaintext_equality() {
     );
     let previous_value = PersistedValue::encode_desired_value(
         &Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("public".into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("public".into()),
+            )),
         )),
         None,
     )
@@ -8105,7 +8156,9 @@ fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 3] {
         string("consumed")
     };
     let dropped = if secret {
-        Value::Deferred(DeferredValue::Secret(Box::new(dropped).into()))
+        Value::Deferred(DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(dropped),
+        ))
     } else {
         dropped
     };
@@ -8349,7 +8402,9 @@ fn in_flight_create_explicit_matches_applied_after_request_canonicalization() {
         .with_attribute("name_prefix", string("generated-"))
         .with_attribute(
             "password",
-            Value::Deferred(DeferredValue::Secret(Box::new(password).into())),
+            Value::Deferred(DeferredValue::Secret(
+                carina_core::resource::SecretPayload::from_observation(password),
+            )),
         );
     // Canonicalization consumes the authored companion, and provider defaults
     // introduce a request-only key. Preparation strips the secret wrapper from
@@ -8502,7 +8557,9 @@ fn observation_previous_secret_hashes_release_only_equal_public_values() {
     );
     let previous_value = PersistedValue::encode_desired_value(
         &Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("prior".into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("prior".into()),
+            )),
         )),
         None,
     )
@@ -8700,10 +8757,9 @@ fn with_attributes_from_state_reuses_matching_secret_digest() {
 
     let id = ResourceId::with_provider_identity("mock", "test.resource", "stable", None);
     let secret: Value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
-            "stable-secret".into(),
-        )))
-        .into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("stable-secret".into()),
+        )),
     ));
     let provider_state = State::existing(id, HashMap::from([("comment".to_string(), secret)]));
     let first =
@@ -8821,7 +8877,9 @@ fn nested_write_only_state_fixture(
         (
             "client_secret".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(secret.into()))).into(),
+                carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String(secret.into()),
+                )),
             )),
         ),
     ])));
@@ -8981,17 +9039,18 @@ fn nested_write_only_record_hashes_leaf_under_secret_wrapped_struct() {
     };
 
     let config = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::Map(IndexMap::from([
-            (
-                "issuer".to_string(),
-                Value::Concrete(ConcreteValue::String("https://issuer.example.com".into())),
-            ),
-            (
-                "client_secret".to_string(),
-                Value::Concrete(ConcreteValue::String("wrapped-secret".into())),
-            ),
-        ]))))
-        .into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::Map(IndexMap::from([
+                (
+                    "issuer".to_string(),
+                    Value::Concrete(ConcreteValue::String("https://issuer.example.com".into())),
+                ),
+                (
+                    "client_secret".to_string(),
+                    Value::Concrete(ConcreteValue::String("wrapped-secret".into())),
+                ),
+            ])),
+        )),
     ));
     let resource = Resource::with_provider("mock", "test.Resource", "nested", None)
         .with_attribute("config", config);
@@ -9416,7 +9475,11 @@ fn identified_create_records_nested_leaf_from_desired_under_ancestor_secret_wrap
             )])),
         )]))
     };
-    let secret = |value: Value| Value::Deferred(DeferredValue::Secret(Box::new(value).into()));
+    let secret = |value: Value| {
+        Value::Deferred(DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(value),
+        ))
+    };
 
     for (persisted_envelope, wrap_default_actions) in
         [(false, false), (false, true), (true, false), (true, true)]
@@ -9644,7 +9707,9 @@ fn from_provider_state_imported_demotion_releases_only_equal_public_value() {
         Value::Concrete(ConcreteValue::String("public".into())),
     );
     let old = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String("prior".into()))).into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("prior".into()),
+        )),
     ));
     let previous_value = PersistedValue::encode_desired_value(&old, None).unwrap();
     let existing = ResourceState::try_applied("test.resource", "sink", "mock", "sink-id")
@@ -10138,10 +10203,9 @@ fn test_from_provider_state_secret_in_map_stored_as_hash() {
     tags_map.insert(
         "SecretTag".to_string(),
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "super-secret-value".into(),
-            )))
-            .into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("super-secret-value".into()),
+            )),
         )),
     );
     resource.set_attr(
@@ -10216,10 +10280,9 @@ fn test_from_provider_state_secret_in_map_preserves_provider_extra_keys() {
     tags_map.insert(
         "SecretTag".to_string(),
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "super-secret-value".into(),
-            )))
-            .into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("super-secret-value".into()),
+            )),
         )),
     );
     resource.set_attr(
@@ -10302,7 +10365,9 @@ fn test_from_provider_state_secret_in_list_stored_as_hash() {
         Value::Concrete(ConcreteValue::List(vec![
             Value::Concrete(ConcreteValue::String("public".into())),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("secret-item".into()))).into(),
+                carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("secret-item".into()),
+                )),
             )),
         ])),
     );
@@ -11167,7 +11232,9 @@ async fn loaded_observation_authority_survives_an_omitted_mutable_file_view() {
     let authored: Value = Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([(
         "original".into(),
         Value::Deferred(carina_core::resource::DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("authored".into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("authored".into()),
+            )),
         )),
     )])));
     let persisted = PersistedValue::encode_provider_value(&authored, None).unwrap();
@@ -11219,7 +11286,9 @@ async fn loaded_observation_authority_survives_an_omitted_mutable_file_view() {
 #[tokio::test]
 async fn current_observation_authority_loads_resolved_dependencies_and_plans_normally() {
     let secret: Value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String("private".into()))).into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("private".into()),
+        )),
     ));
     let persisted = PersistedValue::encode_provider_value(&secret, None).unwrap();
     let temp = tempfile::tempdir().unwrap();
@@ -11415,7 +11484,9 @@ async fn observation_load_keeps_the_state_json_error_source() {
 #[test]
 fn previous_secret_hash_omitted_public_value_keeps_root_and_nested_hashes() {
     let string = |raw: &str| Value::Concrete(ConcreteValue::String(raw.into()));
-    let secret = Value::Deferred(DeferredValue::Secret(Box::new(string("prior")).into()));
+    let secret = Value::Deferred(DeferredValue::Secret(
+        carina_core::resource::SecretPayload::from_observation(string("prior")),
+    ));
     let resource = resolved(
         &Resource::with_provider("mock", "test.resource", "sink", None)
             .with_attribute("computed", string("public")),
@@ -11476,7 +11547,9 @@ fn deposed_public_desired_cannot_release_previous_secret_hash() {
         ),
     );
     let old = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String("prior".into()))).into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("prior".into()),
+        )),
     ));
     let previous = PersistedAttributes::from_persisted_values(BTreeMap::from([(
         "computed".into(),
@@ -11512,7 +11585,9 @@ fn previous_secret_hash_carried_float_uses_fresh_plan_numeric_comparison() {
             .with_attribute("computed", desired.clone()),
     );
     let old = PersistedValue::encode_desired_value(
-        &Value::Deferred(DeferredValue::Secret(Box::new(desired.clone()).into())),
+        &Value::Deferred(DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(desired.clone()),
+        )),
         None,
     )
     .unwrap();
@@ -11657,7 +11732,9 @@ fn previous_secret_hash_release_follows_fresh_plan_comparison() {
                 .unwrap()
         });
         let previous = PersistedValue::encode_desired_value(
-            &Value::Deferred(DeferredValue::Secret(Box::new(string("prior")).into())),
+            &Value::Deferred(DeferredValue::Secret(
+                carina_core::resource::SecretPayload::from_observation(string("prior")),
+            )),
             None,
         )
         .unwrap();
@@ -11866,7 +11943,9 @@ fn previous_secret_hash_release_uses_prepared_final_comparison() {
         },
     );
     let old = PersistedValue::encode_desired_value(
-        &Value::Deferred(DeferredValue::Secret(Box::new(desired).into())),
+        &Value::Deferred(DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(desired),
+        )),
         None,
     )
     .unwrap();

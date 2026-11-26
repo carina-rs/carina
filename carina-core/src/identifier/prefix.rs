@@ -1317,7 +1317,7 @@ fn resolve_resource<P: PlaceholderKind, B: BindingAddress>(
     schemas: &SchemaRegistry,
     suffix: SuffixSource,
     expressions: &crate::parser::retained::Expressions<B>,
-    variables: &IndexMap<String, Value<P, B>>,
+    variables: &IndexMap<String, crate::resource::PublicValue<P, B>>,
     references: &PrefixReferenceMetadata<B>,
 ) -> PrefixJudgements {
     let Some(schema) = schemas.get_for(resource) else {
@@ -1615,7 +1615,7 @@ struct PrefixSource<'a, P: PlaceholderKind, B: BindingAddress> {
     declaration: Option<&'a crate::parser::DeclarationProvenance>,
     slots: Option<&'a crate::parser::retained::AuthoredSlots<B>>,
     expressions: &'a crate::parser::retained::Expressions<B>,
-    variables: &'a IndexMap<String, Value<P, B>>,
+    variables: &'a IndexMap<String, crate::resource::PublicValue<P, B>>,
     references: &'a PrefixReferenceMetadata<B>,
     schemas: &'a SchemaRegistry,
     module_source: Option<&'a ModuleSource>,

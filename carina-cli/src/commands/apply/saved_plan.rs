@@ -1710,7 +1710,10 @@ mod tests {
         config.source = None;
         config.attributes.insert(
             "regoin",
-            Value::Concrete(ConcreteValue::String("ap-northeast-1".into())),
+            carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "ap-northeast-1".into(),
+            )))
+            .unwrap(),
         );
         let plan = plan_recorded_with(&context, vec![config]);
         let bytes = serde_json::to_vec(&plan).unwrap();
@@ -2244,7 +2247,9 @@ mod tests {
             data_source.id.clone(),
             HashMap::from([(
                 "token".to_string(),
-                Value::Deferred(DeferredValue::Secret(Box::new(plaintext.clone()).into())),
+                Value::Deferred(DeferredValue::Secret(
+                    carina_core::resource::SecretPayload::from_observation(plaintext.clone()),
+                )),
             )]),
         );
         let redacted = crate::test_support::protected_observation(&state_with_secret.to_snapshot())
@@ -2414,7 +2419,7 @@ mod tests {
 
     #[tokio::test]
     async fn saved_plan_provider_and_normalizer_receive_only_recorded_fields() {
-        for with_secret in [false, true] {
+        for with_token in [false, true] {
             for has_default in [false, true] {
                 let bindings = if has_default {
                     vec![None, Some("secondary")]
@@ -2427,19 +2432,20 @@ mod tests {
                     config.binding = binding.map(str::to_owned);
                     config.attributes.insert(
                         "setting",
-                        Value::Concrete(ConcreteValue::String(
-                            format!("recorded-{}", binding.unwrap_or("default")).into(),
-                        )),
+                        carina_core::resource::PublicValue::admit(Value::Concrete(
+                            ConcreteValue::String(
+                                format!("recorded-{}", binding.unwrap_or("default")).into(),
+                            ),
+                        ))
+                        .unwrap(),
                     );
-                    if with_secret {
+                    if with_token {
                         config.attributes.insert(
                             "token",
-                            Value::Deferred(DeferredValue::Secret(
-                                Box::new(Value::Concrete(ConcreteValue::String(
-                                    "verified-token".into(),
-                                )))
-                                .into(),
-                            )),
+                            carina_core::resource::PublicValue::admit(Value::Concrete(
+                                ConcreteValue::String("verified-token".into()),
+                            ))
+                            .unwrap(),
                         );
                     }
                     recorded.push(config);
@@ -2470,11 +2476,17 @@ mod tests {
                 for config in &mut parsed.providers {
                     config.attributes.insert(
                         "setting",
-                        Value::Concrete(ConcreteValue::String("unrecorded-current-setting".into())),
+                        carina_core::resource::PublicValue::admit(Value::Concrete(
+                            ConcreteValue::String("unrecorded-current-setting".into()),
+                        ))
+                        .unwrap(),
                     );
                     config.attributes.insert(
                         "current_only",
-                        Value::Concrete(ConcreteValue::String("must-not-reach-factory".into())),
+                        carina_core::resource::PublicValue::admit(Value::Concrete(
+                            ConcreteValue::String("must-not-reach-factory".into()),
+                        ))
+                        .unwrap(),
                     );
                 }
                 let base = carina_core::paths::ResolvedPath::new(".").unwrap();
@@ -2510,9 +2522,14 @@ mod tests {
                 let received = received.lock().unwrap();
                 for event in received.iter() {
                     assert!(
-                        recorded
-                            .iter()
-                            .any(|config| config.attributes == event.attributes),
+                        recorded.iter().any(|config| config
+                            .attributes
+                            .clone()
+                            .into_try_map(|value| Ok::<_, std::convert::Infallible>(
+                                value.into_value()
+                            ))
+                            .unwrap()
+                            == event.attributes),
                         "{event:?}"
                     );
                     if event.phase != "validate" {
@@ -2523,6 +2540,11 @@ mod tests {
                                 .find(|config| config.binding == event.binding)
                                 .unwrap()
                                 .attributes
+                                .clone()
+                                .into_try_map(|value| Ok::<_, std::convert::Infallible>(
+                                    value.into_value()
+                                ))
+                                .unwrap()
                         );
                     }
                 }

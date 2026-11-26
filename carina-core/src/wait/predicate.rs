@@ -653,7 +653,9 @@ mod tests {
             Value::Concrete(ConcreteValue::StringList(vec![
                 "${secret('CANARY_4386')}".into(),
             ])),
-            Value::Deferred(DeferredValue::Secret(Box::new(interpolation).into())),
+            Value::Deferred(DeferredValue::Secret(
+                crate::resource::SecretPayload::from_observation(interpolation),
+            )),
             Value::Deferred(DeferredValue::BindingRef {
                 binding: crate::resource::RootScope::new()
                     .resolve(crate::resource::RelativeBindingName::new("r")),
@@ -728,10 +730,9 @@ mod tests {
     #[test]
     fn secret_origin_4275_wait_enum_identifier_keeps_its_scope() {
         let value: Value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::enum_identifier(
-                "private-enum",
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::enum_identifier("private-enum"),
+            )),
         ));
         let error = WaitPredicateValue::try_from(value).unwrap_err();
         assert!(!format!("{error} {error:?}").contains("private-enum"));

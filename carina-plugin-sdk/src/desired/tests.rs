@@ -31,7 +31,9 @@ fn string(value: &str) -> Value {
     Value::Concrete(ConcreteValue::String(value.into()))
 }
 fn secret(value: &str) -> Value {
-    Value::Deferred(DeferredValue::Secret(Box::new(string(value)).into()))
+    Value::Deferred(DeferredValue::Secret(
+        carina_core::resource::SecretPayload::from_observation(string(value)),
+    ))
 }
 fn reference() -> Value {
     Value::Deferred(DeferredValue::ResourceRef {
@@ -967,6 +969,12 @@ async fn provider_ready_inputs_are_infallible_and_preserve_checked_scalar_and_se
             attributes: Default::default(),
             default_tags: [("unread_secret", secret("private-late-tag"))]
                 .into_iter()
+                .map(|(key, value)| {
+                    (
+                        key,
+                        carina_core::resource::PublicValue::admit(value).unwrap(),
+                    )
+                })
                 .collect(),
             source: None,
             version: None,
@@ -1043,7 +1051,7 @@ async fn provider_ready_inputs_preserve_dispatched_secret_strings() {
         carina_core::parser::resolve_resource_refs_with_config(&mut parsed, &config).unwrap();
         let mut source = carina_core::resource::DataSource::with_provider("test", "lookup", "protected", None);
         for name in ["token", "nested", "list", "string_list"] {
-            source.attributes.insert(name.into(), parsed.variables[name].clone()
+            source.attributes.insert(name.into(), parsed.variables[name].as_value().clone()
                 .resolve_root_for_test()
                 .into_expanded().unwrap());
         }

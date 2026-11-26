@@ -1043,6 +1043,12 @@ mod tests {
             attributes: Default::default(),
             default_tags: [("Owner", reference.clone()), ("Team", reference)]
                 .into_iter()
+                .map(|(key, value)| {
+                    (
+                        key,
+                        carina_core::resource::PublicValue::admit(value).unwrap(),
+                    )
+                })
                 .collect(),
             source: None,
             version: None,

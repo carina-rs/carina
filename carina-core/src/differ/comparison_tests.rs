@@ -565,12 +565,12 @@ fn differ_treats_saved_function_call_and_fresh_unavailable_as_equal() {
     let argument = Value::Concrete(ConcreteValue::String("X".into()));
     let saved = Value::Deferred(DeferredValue::FunctionCall {
         name: crate::builtins::BuiltinFunction::env,
-        args: vec![argument.clone().into()],
+        args: vec![argument.clone().try_into().unwrap()],
         source_line: 0.into(),
     });
     let fresh = Value::Deferred(DeferredValue::Unavailable {
         name: crate::builtins::BuiltinFunction::env,
-        args: vec![argument.into()],
+        args: vec![argument.try_into().unwrap()],
         reason: crate::resource::UnavailableReason::from_builtin_error(
             "environment variable 'X' is not set".to_string(),
         ),
@@ -1432,10 +1432,9 @@ fn oidc_listener_with_matching_nested_write_only_provenance_converges() {
         .attribute(AttributeSchema::optional("ssl_policy", AttributeType::string()).build());
 
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
             "oidc-client-secret".into(),
-        )))
-        .into(),
+        ))),
     ));
     let action = |client_secret: Option<Value>| {
         let mut config = IndexMap::from([(
@@ -1545,7 +1544,9 @@ fn oidc_listener_diff_fixture(
             config.insert(
                 "client_secret".to_string(),
                 Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String(secret.into()))).into(),
+                    crate::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::String(secret.into()),
+                    )),
                 )),
             );
         }
@@ -1734,7 +1735,11 @@ fn secret_wrapped_oidc_listener_fixture(
             ))),
         ]))
     }
-    let secret = |value: Value| Value::Deferred(DeferredValue::Secret(Box::new(value).into()));
+    let secret = |value: Value| {
+        Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(value),
+        ))
+    };
 
     let (desired_actions, current_actions) = if wrap_default_actions {
         let desired = secret(action(desired_config));
@@ -1834,10 +1839,9 @@ fn entirely_write_only_struct_absent_from_read_converges_with_matching_record() 
         Value::Concrete(ConcreteValue::Map(IndexMap::from([(
             "password".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "accepted-secret".into(),
-                )))
-                .into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("accepted-secret".into()),
+                )),
             )),
         )]))),
     )]);
@@ -1896,10 +1900,9 @@ fn omitted_read_with_empty_observable_string_list_converges() {
             (
                 "password".to_string(),
                 Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String(
-                        "accepted-secret".into(),
-                    )))
-                    .into(),
+                    crate::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::String("accepted-secret".into()),
+                    )),
                 )),
             ),
         ]))),
@@ -1950,11 +1953,12 @@ fn entirely_write_only_secret_wrapped_struct_absent_from_read_converges() {
     let desired = HashMap::from([(
         "creds".to_string(),
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::Map(IndexMap::from([(
-                "password".to_string(),
-                Value::Concrete(ConcreteValue::String("accepted-secret".into())),
-            )]))))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Map(
+                IndexMap::from([(
+                    "password".to_string(),
+                    Value::Concrete(ConcreteValue::String("accepted-secret".into())),
+                )]),
+            ))),
         )),
     )]);
     let current: HashMap<String, Value> = HashMap::new();
@@ -2212,7 +2216,9 @@ fn secret_unchanged_same_hash() {
     use crate::value::value_to_json;
 
     let secret_value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
+            "my-password".into(),
+        ))),
     ));
     // Compute the hash that would be stored in state
     let hash_json = value_to_json(&secret_value).unwrap();
@@ -2237,16 +2243,14 @@ fn secret_changed_different_hash() {
     use crate::value::value_to_json;
 
     let old_secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
             "old-password".into(),
-        )))
-        .into(),
+        ))),
     ));
     let new_secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
             "new-password".into(),
-        )))
-        .into(),
+        ))),
     ));
     // Compute the hash for the OLD secret (stored in state)
     let old_hash_json = value_to_json(&old_secret).unwrap();
@@ -2264,7 +2268,9 @@ fn secret_in_find_changed_attributes_no_change() {
     use crate::value::value_to_json;
 
     let secret_value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
+            "my-password".into(),
+        ))),
     ));
     let hash_json = value_to_json(&secret_value).unwrap();
     let desired = HashMap::from([("password".to_string(), secret_value)]);
@@ -2290,16 +2296,14 @@ fn secret_in_find_changed_attributes_changed() {
     use crate::value::value_to_json;
 
     let old_secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
             "old-password".into(),
-        )))
-        .into(),
+        ))),
     ));
     let new_secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
             "new-password".into(),
-        )))
-        .into(),
+        ))),
     ));
     let old_hash_json = value_to_json(&old_secret).unwrap();
     let desired = HashMap::from([("password".to_string(), new_secret)]);
@@ -2440,10 +2444,9 @@ fn dependent_nested_post_create_read_unknown_cannot_force_replacement() {
 fn secret_in_map_no_change_when_hash_matches() {
     // Desired: tags map with a secret value
     let secret_value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
             "super-secret".into(),
-        )))
-        .into(),
+        ))),
     ));
     let desired_tags = Value::Concrete(ConcreteValue::Map(IndexMap::from([
         (
@@ -2488,7 +2491,9 @@ fn secret_in_map_no_change_when_hash_matches() {
 #[test]
 fn secret_with_embedded_salt_no_change_when_hash_matches() {
     let secret_value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
+            "my-password".into(),
+        ))),
     ));
     let hash_json = value_to_json(&secret_value).unwrap();
     let desired = HashMap::from([("master_password".to_string(), secret_value)]);
@@ -2512,16 +2517,14 @@ fn secret_with_embedded_salt_no_change_when_hash_matches() {
 #[test]
 fn secret_with_embedded_salt_detects_change() {
     let old_secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
             "old-password".into(),
-        )))
-        .into(),
+        ))),
     ));
     let new_secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
             "new-password".into(),
-        )))
-        .into(),
+        ))),
     ));
     let hash_json = value_to_json(&old_secret).unwrap();
     let desired = HashMap::from([("master_password".to_string(), new_secret)]);
@@ -2544,10 +2547,9 @@ fn secret_with_embedded_salt_detects_change() {
 #[test]
 fn equal_plaintexts_get_distinct_digests_that_both_verify() {
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
             "shared-password".into(),
-        )))
-        .into(),
+        ))),
     ));
 
     let hash1 = value_to_json(&secret).unwrap();
@@ -2586,11 +2588,12 @@ fn provider_null_fields_do_not_create_a_secret_diff() {
     let desired = HashMap::from([(
         "config".to_string(),
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::Map(IndexMap::from([(
-                "a".to_string(),
-                Value::Concrete(ConcreteValue::String("x".into())),
-            )]))))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Map(
+                IndexMap::from([(
+                    "a".to_string(),
+                    Value::Concrete(ConcreteValue::String("x".into())),
+                )]),
+            ))),
         )),
     )]);
 
@@ -2614,7 +2617,9 @@ fn provider_null_fields_do_not_create_a_secret_diff() {
 #[test]
 fn secret_matches_plain_text_state_value() {
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
+            "my-password".into(),
+        ))),
     ));
     let plain = Value::Concrete(ConcreteValue::String("my-password".into()));
     assert!(
@@ -2641,7 +2646,9 @@ fn secret_matches_plain_text_state_value() {
 #[test]
 fn secret_does_not_match_different_plain_text() {
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
+            "my-password".into(),
+        ))),
     ));
     let plain = Value::Concrete(ConcreteValue::String("other-password".into()));
     assert!(
@@ -2675,10 +2682,9 @@ fn secret_in_map_with_refresh_no_false_diff() {
         (
             "SecretTag".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "super-secret-value".into(),
-                )))
-                .into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("super-secret-value".into()),
+                )),
             )),
         ),
     ])));
@@ -4335,10 +4341,14 @@ fn find_changed_attributes_keeps_nested_legacy_unrecorded_list_element_in_desire
 #[test]
 fn review2_f2_repeated_secret_wrapping_has_no_phantom_state_diff() {
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String("t".into()))).into(),
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
+            "t".into(),
+        ))),
     ));
     let state = persisted_secret(&value_to_json(&secret).unwrap());
-    let resolved = Value::Deferred(DeferredValue::Secret(Box::new(secret).into()));
+    let resolved = Value::Deferred(DeferredValue::Secret(
+        crate::resource::SecretPayload::from_observation(secret),
+    ));
     assert!(type_aware_equal(
         &resolved,
         &state,
@@ -4362,7 +4372,7 @@ fn review3_payload_string_marking_preserves_diff_results() {
     let payload: crate::resource::SecretPayload<
         crate::resource::NoPlaceholder,
         crate::resource::AbsoluteBindingAddress,
-    > = Box::new(plain.clone()).into();
+    > = crate::resource::SecretPayload::from_observation(plain.clone());
     let marked = payload.expose_plaintext();
     let desired = HashMap::from([("attr".into(), marked.clone())]);
     let current = HashMap::from([("attr".into(), plain.clone())]);

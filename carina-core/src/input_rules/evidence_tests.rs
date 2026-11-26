@@ -11,7 +11,7 @@ use crate::{
 // carina#4440: secrecy is node evidence, independent of the plaintext payload.
 mod secret_predicate_tests {
     use super::*;
-    use crate::resource::{FunctionArgument, InterpolationPart};
+    use crate::resource::InterpolationPart;
 
     fn text(value: &str) -> Value {
         Value::Concrete(ConcreteValue::String(value.into()))
@@ -46,12 +46,7 @@ mod secret_predicate_tests {
 
     #[test]
     fn secret_predicate_proves_known_and_pending_secret_payloads() {
-        let decrypt = Value::Deferred(DeferredValue::FunctionCall {
-            name: BuiltinFunction::decrypt,
-            args: vec![FunctionArgument::from_value(text("ciphertext"))],
-            source_line: DiagnosticSourceLine::default(),
-        });
-        for payload in [text("DO-NOT-PRINT"), pending(), decrypt] {
+        for payload in [text("DO-NOT-PRINT"), pending()] {
             assert_eq!(verdict(payload.into_secret()), InputVerdict::Proven);
         }
     }
@@ -177,7 +172,7 @@ mod secret_predicate_tests {
         )]));
         config.decryptor = Some(std::sync::Arc::new(|_, _| Ok("DO-NOT-PRINT".into())));
         let source = format!(
-            "provider mock {{}}\nlet clear = 'DO-NOT-PRINT'\nlet protected = secret('DO-NOT-PRINT')\nlet example = mock.Review {{ type = 'secure_string' value = {expression} }}\n"
+            "provider mock {{}}\nlet clear = 'DO-NOT-PRINT'\nlet example = mock.Review {{ type = 'secure_string' value = {expression} }}\n"
         );
         let parsed =
             crate::parser::parse_file(&source, std::path::Path::new("main.crn"), &config).unwrap();
@@ -208,22 +203,11 @@ mod secret_predicate_tests {
     }
 
     #[test]
-    fn secret_predicate_preserves_secret_let_and_known_interpolation_provenance() {
-        for expression in [
-            "secret('DO-NOT-PRINT')",
-            "protected",
-            "\"p-${secret('DO-NOT-PRINT')}\"",
-            "decrypt('ciphertext')",
-        ] {
-            let report = authored_report(expression);
-            assert!(report.preparation_errors().is_empty());
-            assert!(
-                report.findings().is_empty(),
-                "{expression}: {:?}",
-                report.findings()
-            );
-            assert!(report.pending().is_empty(), "{expression}");
-        }
+    fn secret_predicate_preserves_secret_attribute_provenance() {
+        let report = authored_report("secret('private-rule-fixture')");
+        assert!(report.preparation_errors().is_empty());
+        assert!(report.findings().is_empty());
+        assert!(report.pending().is_empty());
     }
 
     #[test]
@@ -2081,11 +2065,12 @@ fn possible_default_tags_keep_authored_absence_conditions_pending() {
     .unwrap();
     file.providers[0].default_tags.insert(
         "app",
-        Value::resource_ref(
+        crate::resource::PublicValue::admit(Value::resource_ref(
             crate::resource::RelativeBindingName::new("producer"),
             "value",
             vec![],
-        ),
+        ))
+        .unwrap(),
     );
     let report = check_authored_inputs(&AuthoredInputs::for_test(&file), &schemas);
     assert!(
@@ -2111,7 +2096,8 @@ fn possible_default_tags_keep_plan_absence_conditions_pending() {
             "app".into(),
             Value::root_resource_ref("producer", "value", vec![]),
         )]))
-        .into(),
+        .try_into()
+        .unwrap(),
         source: None,
         version: None,
         revision: None,
@@ -2162,7 +2148,8 @@ fn default_tag_membership_is_shared_by_presence_predicates_and_conditions() {
                 "app".into(),
                 Value::root_resource_ref("producer", "value", vec![]),
             )]))
-            .into(),
+            .try_into()
+            .unwrap(),
             source: None,
             version: None,
             revision: None,

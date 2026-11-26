@@ -45,63 +45,67 @@ pub(in crate::parser) fn parse_dependency_operand(
             };
             Ok(UnexpandedDependencyOperand::Handle(handle))
         }
-        EvalValue::User(Value::Deferred(DeferredValue::ResourceRef { path }))
-            if path.segments().is_empty() =>
-        {
-            Ok(UnexpandedDependencyOperand::AttributeSelection {
-                binding: path.binding_address().clone(),
-                attribute: path.attribute().to_string(),
-            })
-        }
-        EvalValue::User(Value::Deferred(DeferredValue::BindingRef { binding }))
-        | EvalValue::ProvisionalReference { binding } => {
+        EvalValue::ProvisionalReference { binding } => {
             Ok(UnexpandedDependencyOperand::BareBinding(binding))
         }
-        EvalValue::User(Value::Concrete(ConcreteValue::EnumIdentifier(name))) => Ok(
-            UnexpandedDependencyOperand::BareBinding(name.as_str().into()),
-        ),
-        EvalValue::User(Value::Deferred(DeferredValue::Placeholder(
-            ParserPlaceholder::ModuleArgument { name, .. },
-        ))) => match ctx.lookup_binding(&name) {
-            ParseBindingRef::Value {
-                declared_type: Some(declared_type),
+        EvalValue::InvalidPublic(error) => Err(ParseError::from_resolution(error.into(), line)),
+        EvalValue::User(value) => match value.into_value() {
+            Value::Deferred(DeferredValue::ResourceRef { path }) if path.segments().is_empty() => {
+                Ok(UnexpandedDependencyOperand::AttributeSelection {
+                    binding: path.binding_address().clone(),
+                    attribute: path.attribute().to_string(),
+                })
+            }
+            Value::Deferred(DeferredValue::BindingRef { binding }) => {
+                Ok(UnexpandedDependencyOperand::BareBinding(binding))
+            }
+            Value::Concrete(ConcreteValue::EnumIdentifier(name)) => Ok(
+                UnexpandedDependencyOperand::BareBinding(name.as_str().into()),
+            ),
+            Value::Deferred(DeferredValue::Placeholder(ParserPlaceholder::ModuleArgument {
+                name,
                 ..
-            } => match declared_type.as_ref() {
-                TypeExpr::DottedUnresolved(_) | TypeExpr::UnloadedSchemaType(_) => {
-                    Ok(UnexpandedDependencyOperand::BareBinding(name.into()))
+            })) => match ctx.lookup_binding(&name) {
+                ParseBindingRef::Value {
+                    declared_type: Some(declared_type),
+                    ..
+                } => match declared_type.as_ref() {
+                    TypeExpr::DottedUnresolved(_) | TypeExpr::UnloadedSchemaType(_) => {
+                        Ok(UnexpandedDependencyOperand::BareBinding(name.into()))
+                    }
+                    TypeExpr::String
+                    | TypeExpr::Bool
+                    | TypeExpr::Int
+                    | TypeExpr::Float
+                    | TypeExpr::Duration
+                    | TypeExpr::Simple(_)
+                    | TypeExpr::List(_)
+                    | TypeExpr::Map(_)
+                    | TypeExpr::SchemaType { .. }
+                    | TypeExpr::Struct { .. }
+                    | TypeExpr::StringLiteral(_)
+                    | TypeExpr::Union(_) => {
+                        Err(invalid_operand(line, boundary, declared_type.as_ref()))
+                    }
+                    TypeExpr::Ref(_) => unreachable!(
+                        "resource-typed module arguments are registered as structural bindings"
+                    ),
+                },
+                ParseBindingRef::Value {
+                    declared_type: None,
+                    ..
                 }
-                TypeExpr::String
-                | TypeExpr::Bool
-                | TypeExpr::Int
-                | TypeExpr::Float
-                | TypeExpr::Duration
-                | TypeExpr::Simple(_)
-                | TypeExpr::List(_)
-                | TypeExpr::Map(_)
-                | TypeExpr::SchemaType { .. }
-                | TypeExpr::Struct { .. }
-                | TypeExpr::StringLiteral(_)
-                | TypeExpr::Union(_) => {
-                    Err(invalid_operand(line, boundary, declared_type.as_ref()))
-                }
-                TypeExpr::Ref(_) => unreachable!(
-                    "resource-typed module arguments are registered as structural bindings"
+                | ParseBindingRef::Unbound => Err(invalid_operand(line, boundary, "unknown value")),
+                ParseBindingRef::Structural(_) => unreachable!(
+                    "a structural binding cannot evaluate to a value-shaped module placeholder"
                 ),
             },
-            ParseBindingRef::Value {
-                declared_type: None,
-                ..
-            }
-            | ParseBindingRef::Unbound => Err(invalid_operand(line, boundary, "unknown value")),
-            ParseBindingRef::Structural(_) => unreachable!(
-                "a structural binding cannot evaluate to a value-shaped module placeholder"
-            ),
+            value => Err(invalid_operand(
+                line,
+                boundary,
+                crate::validation::typecheck::value_kind_name(&value),
+            )),
         },
-        EvalValue::User(value) => Err(invalid_operand(
-            line,
-            boundary,
-            crate::validation::typecheck::value_kind_name(&value),
-        )),
         EvalValue::DeferredForValue { binding, slot: _ } => {
             Ok(UnexpandedDependencyOperand::BareBinding(binding.into()))
         }

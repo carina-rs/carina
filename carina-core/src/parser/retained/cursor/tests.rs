@@ -639,7 +639,7 @@ fn round1_seam_expansion_records_a_decision_without_a_parse_projection() {
 
 #[test]
 fn cursor_api_children_and_edges_share_the_judged_snapshot() {
-    let slot = slot("let input = secret(('text'))");
+    let slot = slot("let input = ('text')");
     let mut usage = slot.cursor().unwrap();
     assert_eq!(usage.edge(), EdgeRole::SlotRoot);
     loop {
@@ -832,10 +832,7 @@ fn walk(source: &str, declaration: crate::schema::AttributeType) -> Vec<Visit> {
 #[test]
 fn seam_walk_literal_children_parens_and_secret_edges() {
     use crate::schema::AttributeType as T;
-    let visits = walk(
-        "mock.Test { input = [secret(('x'))] }",
-        T::list(T::string()),
-    );
+    let visits = walk("mock.Test { input = [('x')] }", T::list(T::string()));
     assert!(
         visits
             .iter()

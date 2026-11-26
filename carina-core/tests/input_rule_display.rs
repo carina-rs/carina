@@ -378,7 +378,7 @@ fn input_rule_display_pins_every_predicate_and_shares_violation_requirements() {
                 let value = case.rejected.clone().map(|value| {
                     if protected {
                         Value::Deferred(carina_core::resource::DeferredValue::Secret(
-                            Box::new(value).into(),
+                            carina_core::resource::SecretPayload::from_observation(value),
                         ))
                     } else {
                         value

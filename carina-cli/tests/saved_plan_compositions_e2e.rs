@@ -248,10 +248,9 @@ fn run_in_checkout(checkout: &Path, args: &[&str]) -> Output {
 fn seed_legacy_composition_secret(path: &Path) {
     use carina_core::resource::{ConcreteValue, DeferredValue, Value as CoreValue};
     let value = CoreValue::Deferred(DeferredValue::Secret(
-        Box::new(CoreValue::Concrete(ConcreteValue::String(
-            "legacy-public-value".into(),
-        )))
-        .into(),
+        carina_core::resource::SecretPayload::from_observation(CoreValue::Concrete(
+            ConcreteValue::String("legacy-public-value".into()),
+        )),
     ));
     let placeholder =
         serde_json::to_value(carina_core::value::redact_secrets_in_value(&value).unwrap()).unwrap();

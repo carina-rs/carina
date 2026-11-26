@@ -104,7 +104,7 @@ async fn issue_4304_3a_review2_read_only_validation_preserves_authored_defaults(
     .unwrap();
     let authored = &validated.resources().providers[0].default_tags;
     assert_eq!(
-        authored.get("Owner"),
+        authored.get("Owner").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String("carina".into())))
     );
     assert_eq!(
@@ -472,7 +472,9 @@ fn review3_resolved_constraint_origins_mask_secret_paths() {
     );
     let protected = IndexMap::from([(
         "attr".into(),
-        Value::Deferred(DeferredValue::Secret(Box::new(reference).into())),
+        Value::Deferred(DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(reference),
+        )),
     )]);
     let (_, origins) = resolved_constraint_context(&error, &protected, schema.as_schema());
     assert_eq!(origins, vec!["(secret)"]);
@@ -581,11 +583,12 @@ fn state_block_import_propagates_unavailable_historical_secret() {
     let mut source: Resource = Resource::with_provider("mock", "test.resource", "source", None);
     source.binding = Some(absolute_binding("source"));
     let target: Resource = Resource::with_provider("mock", "test.resource", "target", None);
-    let historical =
-        carina_core::value::redact_secrets_in_value(&Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("secret-id".into()))).into(),
-        )))
-        .expect("capture historical secret");
+    let historical = carina_core::value::redact_secrets_in_value(&Value::Deferred(
+        DeferredValue::Secret(carina_core::resource::SecretPayload::from_observation(
+            Value::Concrete(ConcreteValue::String("secret-id".into())),
+        )),
+    ))
+    .expect("capture historical secret");
     let state = carina_core::resource::SnapshotState::existing(
         source.id.clone(),
         HashMap::from([("password".into(), historical)]),
@@ -3025,17 +3028,16 @@ fn tied_union_error_ignores_failures_without_an_attribute() {
 
 #[tokio::test]
 async fn shared_desired_pipeline_runs_host_default_tag_normalization() {
-    let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
-            "test-only-default-tag-secret".into(),
-        )))
-        .into(),
-    ));
+    let public_tag = Value::Concrete(ConcreteValue::String("test-only-default-tag-secret".into()));
     let provider_config: carina_core::parser::ExpandedProviderConfig = ProviderConfig {
         name: BUILTIN_PROVIDER_NAME.to_string(),
         attributes: Default::default(),
-        default_tags: (IndexMap::<String, _>::from([("SecretTag".to_string(), secret.clone())]))
-            .into(),
+        default_tags: (IndexMap::<String, _>::from([(
+            "SecretTag".to_string(),
+            public_tag.clone(),
+        )]))
+        .try_into()
+        .unwrap(),
         source: None,
         version: None,
         revision: None,
@@ -3072,7 +3074,7 @@ async fn shared_desired_pipeline_runs_host_default_tag_normalization() {
     else {
         panic!("merged tags must be a map")
     };
-    assert_eq!(tags.get("SecretTag"), Some(&secret));
+    assert_eq!(tags.get("SecretTag"), Some(&public_tag));
 }
 
 #[tokio::test]
@@ -5534,7 +5536,8 @@ fn normalize_state_with_ctx_prepares_config_inside_time_enabled_multithread_runt
             "region".to_string(),
             Value::Concrete(ConcreteValue::String("resolved-region".into())),
         )]))
-        .into(),
+        .try_into()
+        .unwrap(),
         default_tags: Default::default(),
         source: None,
         version: None,
@@ -5666,7 +5669,8 @@ fn state_bucket_config_prefers_default_then_first_named_then_implicit_empty() {
             "region".to_string(),
             Value::Concrete(ConcreteValue::String(region.to_string().into())),
         )]))
-        .into(),
+        .try_into()
+        .unwrap(),
         default_tags: Default::default(),
         source: None,
         version: None,
@@ -5852,7 +5856,7 @@ fn test_merge_default_tags_prevents_false_diff() {
     let config = ProviderConfig {
         name: "awscc".to_string(),
         attributes: Default::default(),
-        default_tags: (default_tags).into(),
+        default_tags: (default_tags).try_into().unwrap(),
         source: None,
         version: None,
         revision: None,
@@ -11494,7 +11498,7 @@ fn region_provider_config(raw_region: &str) -> carina_core::parser::ExpandedProv
             let attributes: indexmap::IndexMap<String, Value> = indexmap::indexmap! {
                 "region".to_string() => Value::Concrete(ConcreteValue::enum_identifier(raw_region)),
             };
-            attributes.into()
+            attributes.try_into().unwrap()
         },
         default_tags: Default::default(),
         source: None,
@@ -15024,9 +15028,17 @@ mod resolved_value_constraint_gate {
     fn into_plan_errors(error: PlanPreparationError) -> Vec<carina_core::plan::PlanError> {
         match error {
             PlanPreparationError::Plan(errors) => errors.into_vec(),
-            error @ PlanPreparationError::Knowledge { .. } => {
-                panic!("unexpected knowledge error: {error}")
-            }
+            PlanPreparationError::Knowledge {
+                resource,
+                attribute,
+                error,
+            } => vec![carina_core::plan::PlanError {
+                resource_id: *resource,
+                kind: carina_core::plan::PlanErrorKind::Knowledge {
+                    attribute,
+                    error: Box::new(error),
+                },
+            }],
             PlanPreparationError::ModuleConstraint(error) => {
                 panic!("unexpected constraint resolution error: {error:?}")
             }
@@ -15040,7 +15052,8 @@ mod resolved_value_constraint_gate {
         consumer_type: &str,
         producer_value: Value,
         expression: Value,
-    ) -> (OverrideAwareResources, Vec<Resource>) {
+    ) -> Result<(OverrideAwareResources, Vec<Resource>), carina_core::resolver::ResolutionError>
+    {
         let producer = Resource::with_provider("test", "source", "producer", None)
             .with_absolute_binding(absolute_binding("producer"))
             .with_attribute("value", producer_value);
@@ -15070,10 +15083,9 @@ mod resolved_value_constraint_gate {
                 ),
                 wait_aliases: &wait_aliases,
             },
-        )
-        .expect("test references resolve");
+        )?;
         let origins = resources.paired_unresolved_resources();
-        (resources, origins)
+        Ok((resources, origins))
     }
 
     async fn prepare_managed(
@@ -15097,7 +15109,22 @@ mod resolved_value_constraint_gate {
         );
         let ctx = wiring.context();
         let (mut resources, origins) =
-            managed_expression_resources(consumer_type, producer_value, expression);
+            managed_expression_resources(consumer_type, producer_value, expression).map_err(
+                |error| {
+                    vec![carina_core::plan::PlanError {
+                        resource_id: ResourceId::with_provider_identity(
+                            "mock",
+                            consumer_type,
+                            "consumer",
+                            None,
+                        ),
+                        kind: carina_core::plan::PlanErrorKind::ValueResolution {
+                            attribute: "value".into(),
+                            error: Box::new(error),
+                        },
+                    }]
+                },
+            )?;
         let compositions = Vec::new();
         let module_gate =
             carina_core::executor::ModuleConstraintGate::from_live_compositions(&compositions);
@@ -15141,7 +15168,7 @@ mod resolved_value_constraint_gate {
                         (
                             name.to_string(),
                             carina_core::resource::LiveCompositionArgument::from_value(
-                                value,
+                                carina_core::resource::PublicValue::admit(value).unwrap(),
                                 carina_core::validation::resolve_consumer_static_type_for_signature(
                                     &carina_core::parser::TypeExpr::String,
                                     &carina_core::parser::ProviderContext::new(
@@ -15277,7 +15304,9 @@ mod resolved_value_constraint_gate {
     async fn resolved_secret_reference_constraint_fails_masked_before_normalization() {
         let plaintext = "plan-time-plaintext";
         let normalizer = RewritingNormalizer::default();
-        let secret = Value::Deferred(DeferredValue::Secret(Box::new(text(plaintext)).into()));
+        let secret = Value::Deferred(DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(text(plaintext)),
+        ));
 
         let errors = prepare_managed("consumer.Pattern", secret, &normalizer)
             .await
@@ -15288,7 +15317,10 @@ mod resolved_value_constraint_gate {
             .collect::<Vec<_>>()
             .join("\n");
 
-        assert!(rendered.contains("(secret)"), "errors: {rendered}");
+        assert!(
+            rendered.contains(&carina_core::resource::SecretInPublicPosition.to_string()),
+            "errors: {rendered}"
+        );
         assert!(
             !rendered.contains(plaintext),
             "secret leaked in plan error: {rendered}"
@@ -15778,14 +15810,19 @@ exports { team_prefix: String = "x" }"#,
             "value must not be bad".to_string(),
         );
         let mut composition = pending_composition(vec![("value", ref_value())], constraint);
-        let secret = Value::Deferred(DeferredValue::Secret(Box::new(text("bad")).into()));
+        let secret = Value::Deferred(DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(text("bad")),
+        ));
 
         let errors = prepare_composition(vec![("value", secret)], &mut composition)
             .await
             .expect_err("invalid secret value must fail without disclosure");
         let rendered = render_plan_error(&errors[0]);
 
-        assert!(rendered.contains("(secret)"), "{rendered}");
+        assert!(
+            rendered.contains(&carina_core::resource::SecretInPublicPosition.to_string()),
+            "{rendered}"
+        );
         assert!(!rendered.contains("\"bad\""), "{rendered}");
         assert!(!rendered.contains("Secret("), "{rendered}");
     }

@@ -1003,6 +1003,7 @@ fn parse_with_seeded_bindings_inner(
 
     let mut ctx = ParseContext::new(config, source_file, Arc::clone(&preprocessed_file));
     ctx.set_authored_nodes(syntax.expressions().captured_nodes());
+    ctx.allowed_secret_positions = Arc::new(syntax.secret_uses().allowed_positions().to_vec());
     ctx.defer_provisional_static_conditions = !bindings_fully_classified;
     ctx.extend_warnings(single_quote_warnings);
     seed_bindings(&mut ctx, seeds);
@@ -1437,7 +1438,7 @@ fn parse_with_seeded_bindings_inner(
         if matches!(declaration, crate::schema::BindingKind::Argument) {
             continue;
         }
-        match (*eval).into_value() {
+        match (*eval).into_public_value() {
             Ok(value) => {
                 variables.insert(name, value);
             }
@@ -1445,7 +1446,7 @@ fn parse_with_seeded_bindings_inner(
                 // Partial applications are evaluator-only bindings. A later
                 // pipe/call already consumed them if they were used.
             }
-            Err(error @ EvalValueError::BareStructuralHandle(_)) => {
+            Err(error @ (EvalValueError::Secret(_) | EvalValueError::BareStructuralHandle(_))) => {
                 return Err((ParseError::from_eval_value(error, source_line)).into());
             }
             Err(error @ EvalValueError::PendingValue(_)) => {
@@ -1674,9 +1675,13 @@ pub(crate) fn parse_expression_in_sink(
         .evaluate(|| {
             let line = pair.line_col().0;
             ctx.evaluate_retained_sink(pair.clone(), || {
-                parse_expression_eval_with_mode(pair, ctx, mode)?
-                    .into_sink_value()
-                    .map_err(|error| ParseError::from_eval_value(error, line))
+                if mode.is_resource_input() {
+                    super::expressions::attributes::evaluate(pair, ctx, mode)
+                } else {
+                    parse_expression_eval_with_mode(pair, ctx, mode)?
+                        .into_sink_value()
+                        .map_err(|error| ParseError::from_eval_value(error, line))
+                }
             })
         })
         .map_err(Into::into)
