@@ -328,6 +328,10 @@ fn error_diagnostics(error: &AppError) -> Vec<Diagnostic> {
                 })
                 .collect();
         }
+        AppError::SecretUse(finding) => Diagnostic {
+            code: Some(finding.code().to_string()),
+            ..Diagnostic::located(finding.message().to_string(), finding.location())
+        },
         AppError::Secrecy(finding) => Diagnostic {
             related: finding
                 .call_site()

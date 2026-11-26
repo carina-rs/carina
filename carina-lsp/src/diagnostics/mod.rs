@@ -401,6 +401,51 @@ fn analyzed_range(
     ))
 }
 
+fn render_secret_use(
+    doc: &Document,
+    finding: &carina_core::validation::secret_uses::SecretUseFinding,
+    open_sources: &[(PathBuf, Arc<str>)],
+    analyzed_sources: &carina_core::config_loader::SourceOverrides,
+) -> Option<(PathBuf, Diagnostic)> {
+    let authored = finding.location();
+    let is_current =
+        PathIdentity::new(authored.file().path()) == PathIdentity::new(doc.source_file());
+    if !is_current
+        && authored.file().path().parent().map(PathIdentity::new)
+            == doc.source_file().parent().map(PathIdentity::new)
+    {
+        return None;
+    }
+    let mut diagnostic = if is_current {
+        render_merged(
+            doc,
+            &carina_core::parser::Located::new(authored.clone(), ()),
+            DiagnosticSeverity::ERROR,
+            finding.message().to_string(),
+        )?
+    } else {
+        Diagnostic {
+            range: analyzed_range(authored, open_sources, analyzed_sources)?,
+            severity: Some(DiagnosticSeverity::ERROR),
+            source: Some("carina".into()),
+            message: finding.message().to_string(),
+            ..Default::default()
+        }
+    };
+    diagnostic.code = Some(tower_lsp::lsp_types::NumberOrString::String(
+        finding.code().to_string(),
+    ));
+    Some((
+        if is_current {
+            doc.source_file()
+        } else {
+            authored.file().path()
+        }
+        .to_path_buf(),
+        diagnostic,
+    ))
+}
+
 fn render_secrecy(
     doc: &Document,
     finding: &carina_core::secrecy::Finding,
@@ -1843,6 +1888,19 @@ impl DiagnosticRun<'_> {
             .map(|parsed| &parsed.parser_binding_metadata)
             .or(recovered_metadata.as_ref());
         if let Some(metadata) = buffer_metadata {
+            for finding in metadata.syntax().secret_use_findings().findings() {
+                if let Some(mut diagnostic) = render_merged(
+                    doc,
+                    &carina_core::parser::Located::new(finding.location().clone(), ()),
+                    DiagnosticSeverity::ERROR,
+                    finding.message().to_string(),
+                ) {
+                    diagnostic.code = Some(tower_lsp::lsp_types::NumberOrString::String(
+                        finding.code().to_string(),
+                    ));
+                    diagnostics.push(diagnostic);
+                }
+            }
             for finding in carina_core::validation::resource_directive_findings(metadata) {
                 if let Some(diagnostic) = render_merged(
                     doc,
@@ -2505,6 +2563,44 @@ impl DiagnosticRun<'_> {
                         .analyzed_source(path)
                         .is_some_and(|source| source.as_ref() == buffer.as_ref())
                 });
+            let secret_use_report = expanded_configuration.as_ref().map_or_else(
+                || pre_expansion_configuration.judged().secret_uses(),
+                |configuration| configuration.judged().secret_uses(),
+            );
+            for finding in secret_use_report.findings() {
+                if !current_root_context
+                    && finding
+                        .location()
+                        .file()
+                        .path()
+                        .parent()
+                        .map(PathIdentity::new)
+                        != root_directory
+                {
+                    continue;
+                }
+                if let Some((path, diagnostic)) =
+                    render_secret_use(doc, finding, self.open_sources, &overrides)
+                {
+                    if path == doc.source_file() {
+                        if !diagnostics
+                            .iter()
+                            .any(|existing| same_diagnostic(existing, &diagnostic))
+                        {
+                            diagnostics.push(diagnostic);
+                        }
+                    } else {
+                        let mut routed = self.routed_findings.borrow_mut();
+                        let findings = routed.entry(path).or_default();
+                        if !findings
+                            .iter()
+                            .any(|existing| same_diagnostic(existing, &diagnostic))
+                        {
+                            findings.push(diagnostic);
+                        }
+                    }
+                }
+            }
             for finding in secrecy_report.findings() {
                 if !current_root_context
                     && finding

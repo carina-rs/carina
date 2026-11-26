@@ -307,7 +307,7 @@ fn issue_3979_retained_coalesce_does_not_execute_during_strict_resolution() {
         ("providers.crn", "provider mock {}\n"),
         (
             "main.crn",
-            "let origin = mock.test.resource { name = \"origin\" }\nlet target = mock.test.resource { name = \"target\" comment = origin.comment ?? secret(decrypt(origin.identifier)) }\n",
+            "let origin = mock.test.resource { name = \"origin\" }\nlet target = mock.test.resource { name = \"target\" comment = decrypt(origin.comment ?? origin.identifier) }\n",
         ),
     ]);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -322,7 +322,8 @@ fn issue_3979_retained_coalesce_does_not_execute_during_strict_resolution() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(matches!(
         loaded.parsed.resources[1].get_attr("comment"),
-        Some(Value::Deferred(DeferredValue::Coalesce { .. }))
+        Some(Value::Deferred(DeferredValue::FunctionCall { name: carina_core::builtins::BuiltinFunction::decrypt, args, .. }))
+            if matches!(args[0].value(), Some(Value::Deferred(DeferredValue::Coalesce { .. })))
     ));
 }
 

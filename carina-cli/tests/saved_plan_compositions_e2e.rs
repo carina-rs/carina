@@ -194,7 +194,7 @@ let wrapper = outer { label = "public" }
 let inner = use { source = '../inner' }
 
 let nested = inner {
-  value = secret("PORTABLE_NESTED_SECRET_4041")
+  value = "public"
 }
 "#,
     )
@@ -207,7 +207,7 @@ let nested = inner {
 
 let item = mock.test.resource {
   name    = "portable-nested"
-  comment = value
+  comment = secret("PORTABLE_NESTED_SECRET_4041")
 }
 "#,
     )
@@ -629,7 +629,7 @@ provider mock {}
 
 let component = use { source = "./module" }
 let instance = component {
-  value = secret("RELATIVE_PROJECT_SECRET_4041")
+  value = "public"
 }
 "#,
     )
@@ -642,7 +642,7 @@ let instance = component {
 
 let item = mock.test.resource {
   name    = "relative-project"
-  comment = value
+  comment = secret("RELATIVE_PROJECT_SECRET_4041")
 }
 "#,
     )

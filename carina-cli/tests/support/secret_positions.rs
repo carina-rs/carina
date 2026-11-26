@@ -55,6 +55,100 @@ pub fn source(body: &str) -> String {
 macro_rules! secret_position_cases {
     ($case:ident) => {
         $case!(
+            q1_ancestor_assignment,
+            false,
+            Fixture::new(
+                source(r#"tags = { k = secret("PXold9") pub = "pubA" }"#)
+                    + &resource("tags = src.tags")
+            )
+        );
+        $case!(
+            q1_ancestor_keys,
+            false,
+            Fixture::new(
+                source(r#"tags = { k = secret("PXold9") pub = "pubA" }"#)
+                    + &resource("items = keys(src.tags)")
+            )
+        );
+        $case!(
+            q1_ancestor_values,
+            false,
+            Fixture::new(
+                source(r#"tags = { k = secret("PXold9") pub = "pubA" }"#)
+                    + &resource("items = values(src.tags)")
+            )
+        );
+        $case!(
+            q1_ancestor_iteration,
+            false,
+            Fixture::new(
+                source(r#"tags = { k = secret("PXold9") pub = "pubA" }"#)
+                    + "for k, v in src.tags { mock.test.resource { name = k comment = v } }"
+            )
+        );
+        $case!(
+            q1_public_ancestor,
+            true,
+            Fixture::new(source(r#"tags = { pub = "pubA" }"#) + &resource("tags = src.tags"))
+        );
+        $case!(
+            q2_pipe_at_attribute,
+            true,
+            Fixture::resource(r#"comment = "PXold9" |> secret()"#)
+        );
+        $case!(
+            q2_pipe_into_function,
+            false,
+            Fixture::resource(r#"comment = "PXold9" |> secret() |> upper()"#)
+        );
+        $case!(
+            q3_known_map_alias,
+            false,
+            Fixture::new(
+                "let pw = { k = \"PXold9\" }\n".to_string() + &resource("tags = secret(pw)")
+            )
+        );
+        $case!(
+            q3_known_list_alias,
+            false,
+            Fixture::new("let pw = [\"PXold9\"]\n".to_string() + &resource("items = secret(pw)"))
+        );
+        $case!(
+            q3_known_list_function,
+            false,
+            Fixture::new(
+                "fn pw(): list(String) { [\"PXold9\"] }\n".to_string()
+                    + &resource("items = secret(pw())")
+            )
+        );
+        $case!(
+            q3_known_list_builtin,
+            false,
+            Fixture::resource(r#"items = secret(split(",", "PXold9"))"#)
+        );
+        $case!(
+            q3_known_map_module_output,
+            false,
+            Fixture::new(
+                "let m = use { source = \"./m\" }\nlet inst = m {}\n".to_string()
+                    + &resource("tags = secret(inst.out)")
+            )
+            .file(
+                "m/main.crn",
+                "attributes { out: map(String) = { k = \"PXold9\" } }\n"
+            )
+        );
+        $case!(
+            q4_list_literal_field,
+            true,
+            Fixture::resource(r#"rules = [{ action = secret("PXold9") }]"#)
+        );
+        $case!(
+            q4_list_element,
+            false,
+            Fixture::resource(r#"items = [secret("PXold9")]"#)
+        );
+        $case!(
             a_attr,
             true,
             Fixture::resource(r#"  comment = secret("PXold9")"#)
@@ -138,6 +232,11 @@ macro_rules! secret_position_cases {
             e_list_element,
             false,
             Fixture::resource(r#"  domain_validation_options = ["pubA", secret("PXold9")]"#)
+        );
+        $case!(
+            nested_secret,
+            false,
+            Fixture::resource(r#"  comment = secret(secret("PXold9"))"#)
         );
         $case!(
             f_whole_map,

@@ -1,6 +1,9 @@
 //! Executable form of the #4589 case table confirmed 2026-11-22; reject rows fail until the position rule lands.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use carina_provider_mock::{ConfiguredBuiltinMock, MockBehavior, MockScope};
 use tower_lsp::lsp_types::DiagnosticSeverity;
@@ -13,7 +16,7 @@ const SECRET_TOKEN: &str = "PXold9";
 
 // The injection seam is private to diagnostics unit tests. Never send these
 // fixtures to the CLI binary, whose decryptor calls real AWS KMS.
-fn assert_decrypt_position(main: &str, module: bool, accepts: bool) {
+fn assert_decrypt_position(name: &str, main: &str, module: bool, accepts: bool) {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
     let mut files = vec!["backend.crn", "providers.crn", "main.crn"];
@@ -49,9 +52,12 @@ fn assert_decrypt_position(main: &str, module: bool, accepts: bool) {
         .with_runtime(providers.provider_context());
     let mut engine = DiagnosticEngine::new(providers, vec!["mock".into()]);
     engine.provider_context = DiagnosticProviderContext::Loaded(context);
+    let decrypt_calls = Arc::new(AtomicUsize::new(0));
+    let recorded_calls = Arc::clone(&decrypt_calls);
     engine
         .provider_context
-        .set_decryptor_for_test(Arc::new(|ciphertext, key| {
+        .set_decryptor_for_test(Arc::new(move |ciphertext, key| {
+            recorded_calls.fetch_add(1, Ordering::SeqCst);
             assert_eq!(ciphertext, "AQICAHh");
             assert!(key.is_none());
             Ok(SECRET_TOKEN.to_string())
@@ -86,13 +92,21 @@ fn assert_decrypt_position(main: &str, module: bool, accepts: bool) {
         has_error, !accepts,
         "LSP must report an Error exactly for reject rows: {rendered}"
     );
+    if !accepts {
+        // Run 1 retains the existing evaluator. Record its calls to distinguish
+        // syntax-only judgement from any earlier parser-side decryption.
+        eprintln!(
+            "{name}: misplaced-decrypt test decryptor calls = {}",
+            decrypt_calls.load(Ordering::SeqCst)
+        );
+    }
 }
 
 macro_rules! case {
     ($name:ident, $accepts:literal, $module:literal, $main:literal) => {
         #[test]
         fn $name() {
-            assert_decrypt_position($main, $module, $accepts);
+            assert_decrypt_position(stringify!($name), $main, $module, $accepts);
         }
     };
 }
@@ -114,4 +128,10 @@ case!(
     false,
     true,
     "let m = use { source = \"./m\" }\nlet inst = m { pw = decrypt(\"AQICAHh\") }\n"
+);
+case!(
+    nested_secret_decrypt,
+    false,
+    false,
+    "mock.test.resource {\n  name = \"dst\"\n  comment = secret(decrypt(\"AQICAHh\"))\n}\n"
 );

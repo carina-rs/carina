@@ -39,8 +39,8 @@ pub fn shapes_for(target: AttributeType) -> Vec<(&'static str, AttributeType, &'
         ("secret", target.clone(), "secret(r.key)"),
         (
             "secret_list",
-            AttributeType::list(target.clone()),
-            "secret([r.key])",
+            AttributeType::list(record()),
+            "value { field = secret(r.key) }",
         ),
         ("ref", AttributeType::ref_("Target"), "r.key"),
         (
@@ -199,6 +199,9 @@ pub fn directory(main: &str, source: &str) -> tempfile::TempDir {
 }
 
 pub fn consumer(value: &str) -> String {
+    if value.starts_with("value {") {
+        return format!("mock.test.recovery_probe {{\n  {value}\n}}\n");
+    }
     format!("mock.test.recovery_probe {{\n  value = {value}\n}}\n")
 }
 

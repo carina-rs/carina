@@ -12833,7 +12833,6 @@ fn parse_decrypt_uses_config_decryptor() {
         let my_bucket = aws.s3_bucket {
             name   = "test-bucket"
             secret = decrypt("AQICAHh")
-            wrapped = secret(decrypt("AQICAHh"))
         }
     "#;
     let mut parsed = parse(input, &config).unwrap();
@@ -12848,11 +12847,6 @@ fn parse_decrypt_uses_config_decryptor() {
             )))
             .into()
         ))
-    );
-    let wrapped_val = parsed.resources[0].get_attr("wrapped").unwrap();
-    assert_eq!(
-        wrapped_val, secret_val,
-        "secret(decrypt(...)) must be idempotent"
     );
     assert_eq!(crate::value::format_value(secret_val), "(secret)");
     let state_value = crate::value::value_to_json(&expanded_value(secret_val)).unwrap();

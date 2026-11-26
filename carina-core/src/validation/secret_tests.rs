@@ -95,13 +95,12 @@ fn secret_origin_4275_calls_pipes_closures_and_composition_wrap_immediately() {
     for expression in [
         "secret(\"private-${producer.text}\")",
         "\"private-${producer.text}\" |> secret()",
-        "secret(secret(\"private-${producer.text}\"))",
     ] {
         let parsed = crate::parser::parse_and_resolve(&format!(
-            "let producer = mock.test.Secret {{}}\nlet value = {expression}\n"
+            "let producer = mock.test.Secret {{}}\nmock.test.Secret {{ text = {expression} }}\n"
         ))
         .unwrap();
-        let value = &parsed.variables["value"];
+        let value = &parsed.resources[1].attributes["text"];
         assert!(
             !format!("{value:?}").contains("private-"),
             "{expression}: {value:?}"

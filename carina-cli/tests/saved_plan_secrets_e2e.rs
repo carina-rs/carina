@@ -1272,7 +1272,7 @@ let nested = mock.test.resource {
 
 let interpolated = mock.test.resource {
   name    = "interpolated"
-  comment = "prefix-${secret("INTERPOLATED_PLAINTEXT_3861")}-suffix"
+  comment = secret("prefix-INTERPOLATED_PLAINTEXT_3861-suffix")
 }
 "#,
     );
@@ -1353,7 +1353,7 @@ let origin = mock.test.resource {
 
 let dependent = mock.test.resource {
   name    = "dependent"
-  comment = "${secret("RUNTIME_INTERPOLATION_PLAINX_3861")}-${origin.identifier}"
+  comment = secret("RUNTIME_INTERPOLATION_PLAINX_3861-${origin.identifier}")
 }
 "#,
     );
@@ -1385,7 +1385,7 @@ fn saved_plan_rehydrates_secret_inside_builtin_with_runtime_reference() {
     const PLAINTEXT: &str = "builtin_secret_plaintext_3974";
     let scenario = issue_3974_scenario(
         "builtin",
-        r#"upper("${origin.identifier}-${secret(env("SAVED_PLAN_BUILTIN_SECRET_3974"))}")"#,
+        r#"secret(upper("${origin.identifier}-${env("SAVED_PLAN_BUILTIN_SECRET_3974")}"))"#,
         PLAINTEXT,
     );
 
@@ -1420,7 +1420,7 @@ fn saved_plan_rehydrates_secret_inside_builtin_with_deferred_coalesce() {
     const PLAINTEXT: &str = "coalesce_secret_plaintext_3974";
     let scenario = issue_3974_scenario(
         "coalesce",
-        r#"upper(secret(origin.comment ?? env("SAVED_PLAN_BUILTIN_SECRET_3974")))"#,
+        r#"secret(upper(origin.comment ?? env("SAVED_PLAN_BUILTIN_SECRET_3974")))"#,
         PLAINTEXT,
     );
 
@@ -1454,11 +1454,11 @@ fn saved_plan_builtin_wrapped_deferred_secrets_reject_changed_values() {
     for (label, expression) in [
         (
             "changed-interpolation",
-            r#"upper("${origin.identifier}-${secret(env("SAVED_PLAN_BUILTIN_SECRET_3974"))}")"#,
+            r#"secret(upper("${origin.identifier}-${env("SAVED_PLAN_BUILTIN_SECRET_3974")}"))"#,
         ),
         (
             "changed-coalesce",
-            r#"upper(secret(origin.comment ?? env("SAVED_PLAN_BUILTIN_SECRET_3974")))"#,
+            r#"secret(upper(origin.comment ?? env("SAVED_PLAN_BUILTIN_SECRET_3974")))"#,
         ),
     ] {
         let scenario = issue_3974_scenario(label, expression, PLANNED);
@@ -1486,13 +1486,13 @@ fn saved_plan_builtin_wrapped_deferred_secrets_reject_unavailable_values() {
     for (label, expression, expected, unexpected) in [
         (
             "unavailable-interpolation",
-            r#"upper("${origin.identifier}-${secret(env("SAVED_PLAN_BUILTIN_SECRET_3974"))}")"#,
+            r#"secret(upper("${origin.identifier}-${env("SAVED_PLAN_BUILTIN_SECRET_3974")}"))"#,
             "current secret could not be evaluated",
             "current configuration could not be evaluated",
         ),
         (
             "unavailable-coalesce",
-            r#"upper(secret(origin.comment ?? env("SAVED_PLAN_BUILTIN_SECRET_3974")))"#,
+            r#"secret(upper(origin.comment ?? env("SAVED_PLAN_BUILTIN_SECRET_3974")))"#,
             "current secret could not be evaluated",
             "current configuration could not be evaluated",
         ),
@@ -1535,7 +1535,7 @@ provider mock {}
 let r = mock.test.resource { name = "unselected-coalesce-origin" }
 let dependent = mock.test.resource {
   name    = "unselected-coalesce-dependent"
-  comment = upper(secret(r.comment ?? env("SAVED_PLAN_BUILTIN_SECRET_3974")))
+  comment = secret(upper(r.comment ?? env("SAVED_PLAN_BUILTIN_SECRET_3974")))
 }
 "#,
         &[(ISSUE_3974_ENV, PLANNED)],
@@ -2655,7 +2655,7 @@ fn old_secret_is_masked_when_update_replaces_it_with_public_text() {
 provider mock {}
 let item = mock.test.resource {
   name    = "secret-to-public-output"
-  comment = "pre-${secret("PUBLIC_REPLACEMENT_OLD_SECRET_PLAINABC_3861")}-post"
+  comment = secret("pre-PUBLIC_REPLACEMENT_OLD_SECRET_PLAINABC_3861-post")
 }
 "#,
     );
@@ -2756,7 +2756,7 @@ fn old_secret_is_masked_when_replacement_uses_public_text() {
 provider mock {}
 let item = mock.test.resource {
   name    = "secret-replace-old"
-  comment = "pre-${secret("PUBLIC_REPLACE_OLD_SECRET_PLAINABC_3861")}-post"
+  comment = secret("pre-PUBLIC_REPLACE_OLD_SECRET_PLAINABC_3861-post")
 }
 "#,
     );

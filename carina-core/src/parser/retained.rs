@@ -333,6 +333,9 @@ struct AuthoredExpr<P: ValueKind, B: BindingAddress> {
     location: ExpressionLocation,
     kind: ExprKind<B>,
     roles: AuthoredChildRoles,
+    pipe_call: bool,
+    module_arguments: Vec<(String, NodeId)>,
+    module_output: Option<String>,
     secrecy_operator: Option<DeclarationLocation>,
     first_conversion: Option<Arc<ConversionSite>>,
     parse_ownership: ParseOwnership,
@@ -709,6 +712,38 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
         self.authored.id
     }
 
+    pub(crate) fn authored_kind(&self) -> &ExprKind<B> {
+        &self.authored.kind
+    }
+
+    pub(crate) fn authored_module_arguments(&self) -> &[(String, NodeId)] {
+        &self.authored.module_arguments
+    }
+    pub(crate) fn authored_module_output(&self) -> Option<&str> {
+        self.authored.module_output.as_deref()
+    }
+
+    pub(crate) fn authored_children(&self) -> &[Self] {
+        &self.authored.children
+    }
+
+    pub(crate) fn authored_operator_location(&self) -> &DeclarationLocation {
+        self.authored
+            .secrecy_operator
+            .as_ref()
+            .unwrap_or(self.location())
+    }
+
+    pub(crate) fn authored_attribute_value(&self) -> Option<&Self> {
+        match self.authored.roles {
+            AuthoredChildRoles::Sink {
+                placement: SinkPlacement::Value,
+                ..
+            } => self.authored.sink_value(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn secrecy_kind(&self) -> &ExprKind<B> {
         &self.authored.kind
     }
@@ -852,6 +887,9 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
             location: authored.location.clone(),
             kind,
             roles: authored.roles.clone(),
+            pipe_call: authored.pipe_call,
+            module_arguments: authored.module_arguments.clone(),
+            module_output: authored.module_output.clone(),
             secrecy_operator: authored.secrecy_operator.clone(),
             first_conversion: authored.first_conversion.clone(),
             parse_ownership: authored.parse_ownership,
@@ -1186,6 +1224,12 @@ impl<B: BindingAddress> Expressions<B> {
 
     pub fn roots(&self) -> &[ExprValue<ParserPlaceholder, B>] {
         &self.roots
+    }
+
+    pub(crate) fn authored_definitions(
+        &self,
+    ) -> impl Iterator<Item = (&B, &ExprValue<ParserPlaceholder, B>)> {
+        self.definitions.iter()
     }
 
     pub(crate) fn authored_binding_name(&self, binding: &B) -> Option<&RelativeBindingName> {
@@ -1529,6 +1573,7 @@ pub struct JudgedFile<'a, E, D, B: BindingAddress = RelativeBindingName> {
     file: super::File<E, ParserPlaceholder, ParserPlaceholder, D, B>,
     schemas: &'a crate::schema::SchemaRegistry,
     secrecy: OnceLock<crate::secrecy::SecrecyReport>,
+    secret_uses: OnceLock<crate::validation::secret_uses::SecretUseReport>,
 }
 
 impl<'a, E, D, B: BindingAddress> JudgedFile<'a, E, D, B> {
@@ -1540,6 +1585,15 @@ impl<'a, E, D, B: BindingAddress> JudgedFile<'a, E, D, B> {
     }
     pub fn schemas(&self) -> &'a crate::schema::SchemaRegistry {
         self.schemas
+    }
+    pub fn secret_uses(&self) -> &crate::validation::secret_uses::SecretUseReport {
+        self.secret_uses.get_or_init(|| {
+            self.file
+                .parser_binding_metadata
+                .syntax()
+                .secret_uses()
+                .judge(Some(self.report()))
+        })
     }
     pub fn has_user_functions(&self) -> bool {
         self.report()
@@ -1605,6 +1659,7 @@ where
             file,
             schemas,
             secrecy: OnceLock::new(),
+            secret_uses: OnceLock::new(),
         }
     }
 }
@@ -1992,6 +2047,9 @@ fn node_at_with_roles(
             location: ExpressionLocation::new(ExpressionInstance::Root, &location),
             kind,
             roles,
+            pipe_call: false,
+            module_arguments: Vec::new(),
+            module_output: None,
             secrecy_operator: None,
             first_conversion,
             parse_ownership,
@@ -2025,6 +2083,9 @@ fn lower_blocks(children: Vec<ExprValue>) -> Vec<ExprValue> {
                     location: ExpressionLocation::new(ExpressionInstance::Root, &headers[&name]),
                     kind: ExprKind::List,
                     roles: AuthoredChildRoles::Positional,
+                    pipe_call: false,
+                    module_arguments: Vec::new(),
+                    module_output: None,
                     secrecy_operator: None,
                     first_conversion: records
                         .iter()
@@ -2052,6 +2113,9 @@ fn lower_blocks(children: Vec<ExprValue>) -> Vec<ExprValue> {
                             key: None,
                             placement: SinkPlacement::Value,
                         },
+                        pipe_call: false,
+                        module_arguments: Vec::new(),
+                        module_output: None,
                         secrecy_operator: None,
                         first_conversion: groups[name].authored.first_conversion.clone(),
                         parse_ownership: ParseOwnership::Ordinary,
@@ -2567,6 +2631,7 @@ fn compile_remaining_form(
             for function in parts {
                 let mut call = compile(function, file, source, scope, captures);
                 let authored = Arc::make_mut(&mut call.authored);
+                authored.pipe_call = true;
                 if matches!(authored.kind, ExprKind::Secret) {
                     // The piped input is part of the intrinsic's protected subtree.
                     authored.location = ExpressionLocation::new(
@@ -3135,9 +3200,42 @@ fn compile_remaining_form(
                 .filter(|part| part.as_rule() == Rule::expression)
                 .map(|part| compile(part, file, source, scope, captures))
                 .collect();
-            node(&pair, ExprKind::Declaration, values, file, source)
+            let mut expression = node(&pair, ExprKind::Declaration, values, file, source);
+            if pair.as_rule() == Rule::attributes_param {
+                Arc::make_mut(&mut expression.authored).module_output = Some(
+                    pair.clone()
+                        .into_inner()
+                        .next()
+                        .expect("module output name")
+                        .as_str()
+                        .to_string(),
+                );
+            }
+            expression
         }
-        Rule::module_call => node(&pair, ExprKind::ModuleCall, children(), file, source),
+        Rule::module_call => {
+            let children = children();
+            let arguments = pair
+                .clone()
+                .into_inner()
+                .zip(&children)
+                .filter_map(|(part, child)| {
+                    (part.as_rule() == Rule::module_call_arg).then(|| {
+                        (
+                            part.into_inner()
+                                .next()
+                                .expect("module argument name")
+                                .as_str()
+                                .to_string(),
+                            child.node_id(),
+                        )
+                    })
+                })
+                .collect();
+            let mut expression = node(&pair, ExprKind::ModuleCall, children, file, source);
+            Arc::make_mut(&mut expression.authored).module_arguments = arguments;
+            expression
+        }
         Rule::nested_block => {
             let name_pair = pair.clone().into_inner().next().expect("nested block name");
             let name = super::AttributeKey::authored_in_file(name_pair.clone(), file);
@@ -5077,6 +5175,21 @@ mod judgement {
     }
 
     impl<B: BindingAddress> ExpressionReport<B> {
+        /// Collection evidence for authored payloads, including every expanded
+        /// module instance. Unresolved or missing inference supplies no evidence.
+        pub(crate) fn collection_node_ids(&self) -> std::collections::HashSet<NodeId> {
+            self.nodes
+                .iter()
+                .filter_map(|((_, id), expression)| {
+                    matches!(
+                        expression.static_type(),
+                        Ok(TypeExpr::Map(_) | TypeExpr::List(_) | TypeExpr::Struct { .. })
+                    )
+                    .then_some(*id)
+                })
+                .collect()
+        }
+
         pub(super) fn node(
             &self,
             instance: &ExpressionInstance,

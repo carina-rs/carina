@@ -534,6 +534,24 @@ impl<'s> ResolvedConfig<'s> {
     }
 }
 
+fn extend_secret_use_errors(
+    errors: &mut carina_core::validation::ConversionValidation<AppError>,
+    report: &carina_core::validation::secret_uses::SecretUseReport,
+) {
+    let mut seen = errors
+        .client_findings()
+        .filter_map(|error| match error {
+            AppError::SecretUse(finding) => Some(finding.as_ref().clone()),
+            _ => None,
+        })
+        .collect::<std::collections::HashSet<_>>();
+    for finding in report.findings() {
+        if seen.insert(finding.clone()) {
+            errors.push(AppError::SecretUse(Box::new(finding.clone())));
+        }
+    }
+}
+
 fn extend_secrecy_errors(
     errors: &mut impl Extend<AppError>,
     report: &carina_core::secrecy::SecrecyReport,
@@ -977,6 +995,7 @@ fn validate_and_resolve_configuration<'s>(
     );
     let expression_report = configuration.judged().report();
     extend_secrecy_errors(secrecy_errors, configuration.judged().secrecy());
+    extend_secret_use_errors(errors, configuration.judged().secret_uses());
     errors.extend(
         expression_report
             .findings()
@@ -1038,6 +1057,7 @@ fn validate_and_resolve_configuration<'s>(
             ctx.schemas(),
             enriched_context.catalog(),
         );
+        extend_secret_use_errors(errors, configuration.judged().secret_uses());
         let report = carina_core::validation::check_bare_binding_uses(
             &enriched_context.type_context(configuration.judged(), &module_signatures),
         );
@@ -1141,6 +1161,7 @@ fn validate_and_resolve_configuration<'s>(
         );
         secrecy_errors.clear();
         extend_secrecy_errors(secrecy_errors, configuration.judged().secrecy());
+        extend_secret_use_errors(errors, configuration.judged().secret_uses());
         errors.include_file(graph);
     }
     // The completed module graph (or the complete root index on failure) owns

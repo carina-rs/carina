@@ -19,6 +19,7 @@ pub use presentation::{
     merge_function_promise_diagnostics,
 };
 pub mod routing;
+pub mod secret_uses;
 pub mod typecheck;
 pub use parameter_findings::{ParameterValueError, ParameterValueFinding};
 pub mod wait;
@@ -902,6 +903,8 @@ pub enum ResolveFileError {
     Expression(Box<crate::parser::Located<inference::InferenceError>>),
     #[error(transparent)]
     Secrecy(Box<crate::secrecy::Finding>),
+    #[error(transparent)]
+    SecretUse(Box<secret_uses::SecretUseFinding>),
     #[error(transparent)]
     TemplateSecrecy(#[from] crate::secrecy::TemplateAdmissionError),
     #[error(transparent)]
@@ -2452,6 +2455,9 @@ fn finish_binding_resolution<E: crate::parser::IntoExpandedExportParam<AbsoluteB
         return Err(report.into());
     }
 
+    if let Some(finding) = judged.secret_uses().findings().first() {
+        return Err(ResolveFileError::SecretUse(Box::new(finding.clone())));
+    }
     if let Some(finding) = judged.secrecy().findings().first() {
         return Err(ResolveFileError::Secrecy(Box::new(finding.clone())));
     }

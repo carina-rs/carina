@@ -207,12 +207,10 @@ mod tests {
         };
         let name = Value::Concrete(ConcreteValue::String("SECRET_NAME".into()));
         let expected = secret(Value::Concrete(ConcreteValue::String("captured".into())));
-        for argument in [secret(name.clone()), secret(secret(name))] {
-            assert_eq!(
-                evaluate_builtin("env", &[argument], &config).unwrap(),
-                expected
-            );
-        }
+        assert_eq!(
+            evaluate_builtin("env", &[secret(name)], &config).unwrap(),
+            expected
+        );
         let missing = secret(Value::Concrete(ConcreteValue::String(
             "MISSING_SECRET_NAME".into(),
         )));

@@ -1610,6 +1610,9 @@ pub enum AppError {
     #[error(transparent)]
     Secrecy(Box<carina_core::secrecy::Finding>),
 
+    #[error(transparent)]
+    SecretUse(Box<carina_core::validation::secret_uses::SecretUseFinding>),
+
     #[error("{0}")]
     DependsOn(
         Box<carina_core::parser::Located<carina_core::validation::depends_on::DependsOnDiagnostic>>,

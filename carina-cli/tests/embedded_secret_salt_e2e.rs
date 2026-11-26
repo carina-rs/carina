@@ -169,10 +169,11 @@ let mapped = mock.test.resource {
   }
 }
 
-let listed = mock.example.consumer {
-  list = [
-    secret("NESTED_EQUAL_PLAIN"),
-    secret("NESTED_EQUAL_PLAIN"),
+let listed = mock.test.resource {
+  name = "nested-list-secrets"
+  rules = [
+    { action = secret("NESTED_EQUAL_PLAIN") },
+    { action = secret("NESTED_EQUAL_PLAIN") },
   ]
 }
 "#,
@@ -190,12 +191,12 @@ let listed = mock.example.consumer {
     assert_digest_verifies(map_x, "NESTED_EQUAL_PLAIN");
     assert_digest_verifies(map_y, "NESTED_EQUAL_PLAIN");
 
-    let list = resource_by_identity(&state, "listed")["attributes"]["list"]
+    let list = resource_by_identity(&state, "listed")["attributes"]["rules"]
         .as_array()
         .expect("secret list");
     assert_ne!(list[0], list[1], "equal list secrets leaked equality");
-    assert_digest_verifies(secret_digest(&list[0]), "NESTED_EQUAL_PLAIN");
-    assert_digest_verifies(secret_digest(&list[1]), "NESTED_EQUAL_PLAIN");
+    assert_digest_verifies(secret_digest(&list[0]["action"]), "NESTED_EQUAL_PLAIN");
+    assert_digest_verifies(secret_digest(&list[1]["action"]), "NESTED_EQUAL_PLAIN");
 }
 
 #[test]

@@ -100,7 +100,7 @@ fn deferred_resource_events_mask_dispatched_secret_paths() {
         || {
             apply_case(
                 &format!(
-                    "let producer = mock.test.resource {{ name = 'producer' password = 'public' tags = {{ one = 'public' }} }}\nlet children = for key, _ in producer.tags {{ mock.test.resource {{ name = key password = secret('{SECRET}') strings = secret(['{SECRET}']) }} }}\n"
+                    "let producer = mock.test.resource {{ name = 'producer' password = 'public' tags = {{ one = 'public' }} }}\nlet children = for key, _ in producer.tags {{ mock.test.resource {{ name = key password = secret('{SECRET}') strings = secret('{SECRET}') }} }}\n"
                 ),
                 "provider mock {}\n",
                 Failure::CreateEvents,
@@ -116,8 +116,10 @@ fn default_tag_events_mask_dispatched_secret_paths() {
         &["warn [mock] mock.test.resource.probe tags.Private: (secret)"],
         || {
             apply_case(
-                "let probe = mock.test.resource { name = 'probe' password = 'public' }\n",
-                &format!("provider mock {{ default_tags = {{ Private = secret('{SECRET}') }} }}\n"),
+                &format!(
+                    "let probe = mock.test.resource {{ name = 'probe' password = 'public' tags = {{ Private = secret('{SECRET}') }} }}\n"
+                ),
+                "provider mock {}\n",
                 Failure::TagEvents,
             )
         },
@@ -131,8 +133,10 @@ fn resumed_create_events_mask_dispatched_secret_paths() {
         &["warn [mock] mock.test.resource.probe tags.Private: (secret)"],
         || {
             apply_case(
-                "let probe = mock.test.resource { name = 'probe' password = 'public' }\n",
-                &format!("provider mock {{ default_tags = {{ Private = secret('{SECRET}') }} }}\n"),
+                &format!(
+                    "let probe = mock.test.resource {{ name = 'probe' password = 'public' tags = {{ Private = secret('{SECRET}') }} }}\n"
+                ),
+                "provider mock {}\n",
                 Failure::ResumeTagEvents,
             )
         },

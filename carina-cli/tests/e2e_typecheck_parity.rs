@@ -537,7 +537,7 @@ fn authored_expression_coalesce_cli_lsp_directory_parity() {
             "\"${a ?? 42}\"",
             "secret(a ?? 42)",
         ] {
-            let main = format!("let b = {expression}\n");
+            let main = format!("test.r.typed {{ plain = {expression} }}\n");
             let origin = if reverse {
                 "z-origin.crn"
             } else {
@@ -8460,8 +8460,8 @@ fn failed_secret_attribute_matches_unwrapped_strict_cli_and_lsp_findings() {
         if !protected {
             let path = fixture.path().join("main.crn");
             let text = std::fs::read_to_string(&path).unwrap().replace(
-                &format!("secret(env(\"{MISSING}\"))"),
-                &format!("env(\"{MISSING}\")"),
+                &format!("secret(\"x-${{env(\"{MISSING}\")}}\")"),
+                &format!("\"x-${{env(\"{MISSING}\")}}\""),
             );
             std::fs::write(path, text).unwrap();
         }
@@ -8556,7 +8556,7 @@ fn invalid_sibling_attributes_are_both_reported_without_failed_input() {
     let fixture = round2_attribute_fixture("multi_attribute");
     let path = fixture.path().join("main.crn");
     let text = std::fs::read_to_string(&path).unwrap().replace(
-        r#""x-${secret(env("CARINA_KNOWLEDGE_MISSING_INPUT"))}""#,
+        "secret(\"x-${env(\"CARINA_KNOWLEDGE_MISSING_INPUT\")}\")",
         r#""available-parent""#,
     );
     assert!(!text.contains("env("), "{text}");

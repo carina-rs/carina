@@ -1299,7 +1299,7 @@ fn ref_walker_does_not_inherit_function_result_sink_for_arguments() {
     );
 }
 
-fn validate_resource_ref_types_for_test<
+pub(super) fn validate_resource_ref_types_for_test<
     E: crate::parser::ExportParamLike<ParserPlaceholder, RelativeBindingName> + Clone,
 >(
     parsed: &crate::parser::File<E>,
@@ -3956,17 +3956,13 @@ fn secret_preserves_its_argument_type_through_postfix_access() {
         Value::Concrete(ConcreteValue::String("unused".into())),
         PatternAttributeType::string(),
     );
-    for collection in [
-        r#"secret(split("-", q.identifier))"#,
-        r#"secret(secret(split("-", q.identifier)))"#,
-        "private_values",
-    ] {
+    for collection in [r#"split("-", q.identifier)"#, "private_values"] {
         let parsed = crate::parser::parse(
             &format!(
                 r#"
                     let q = mock.test.Queue {{ identifier = "a-b" }}
-                    let private_values = secret(split("-", q.identifier))
-                    mock.test.Consumer {{ value = {collection}[0] }}
+                    let private_values = split("-", q.identifier)
+                    mock.test.Consumer {{ value = secret({collection}[0]) }}
                 "#,
             ),
             &ProviderContext::new(crate::EnvironmentSnapshot::empty()),

@@ -77,6 +77,16 @@ impl Scenario {
         }
     }
 
+    // Release/equality tests need previous hashes, without a carried reference.
+    fn for_hash_release() -> Self {
+        let scenario = Self::new(false, "secret('prefix-__MARKER__')");
+        let text = fs::read_to_string(&scenario.source)
+            .unwrap()
+            .replace("prefix-${r.computed}", "prefix-${x}");
+        fs::write(&scenario.source, text).unwrap();
+        scenario
+    }
+
     fn command(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_carina"))
             .current_dir(self.project.path())
@@ -390,7 +400,7 @@ fn refresh_secret_reference_keeps_previous_hash() {
 
 #[test]
 fn refresh_unequal_public_reference_keeps_hash_until_accepted_apply_releases_it() {
-    let scenario = Scenario::new(false, RETAINED_CALL);
+    let scenario = Scenario::for_hash_release();
     let old_material = format!("prefix-{}", scenario.marker);
     let before = scenario.apply_and_plan(&old_material);
     let state = scenario.state();
@@ -407,7 +417,10 @@ fn refresh_unequal_public_reference_keeps_hash_until_accepted_apply_releases_it(
     // the old secret. Equality must not release that different provider value.
     fs::write(
         &scenario.source,
-        source.replace(RETAINED_CALL, "src.identifier"),
+        source.replace(
+            &format!("secret('prefix-{}')", scenario.marker),
+            "src.identifier",
+        ),
     )
     .unwrap();
     let (after, _) = scenario.refresh_hash(&old_material);
@@ -435,10 +448,14 @@ fn refresh_unequal_public_reference_keeps_hash_until_accepted_apply_releases_it(
 
 #[test]
 fn refresh_unequal_public_literal_keeps_hash_until_accepted_apply_releases_it() {
-    let scenario = Scenario::new(false, RETAINED_CALL);
+    let scenario = Scenario::for_hash_release();
     scenario.apply_and_plan(&format!("prefix-{}", scenario.marker));
     let source = fs::read_to_string(&scenario.source).unwrap();
-    fs::write(&scenario.source, source.replace(RETAINED_CALL, "'public'")).unwrap();
+    fs::write(
+        &scenario.source,
+        source.replace(&format!("secret('prefix-{}')", scenario.marker), "'public'"),
+    )
+    .unwrap();
     scenario.set_provider_computed("sink", "provider-public");
     scenario.run(&["state", "refresh", "."]);
     scenario.assert_hash(&scenario.state(), "sink", "provider-public");
@@ -938,7 +955,7 @@ fn refresh_equal_public_literal_reports_hash_release_as_update() {
 
 #[test]
 fn public_reference_equal_to_provider_converges_at_refresh() {
-    let scenario = Scenario::new(false, RETAINED_CALL);
+    let scenario = Scenario::for_hash_release();
     scenario.apply_and_plan(&format!("prefix-{}", scenario.marker));
     let state = scenario.state();
     let identifier = state["resources"]
@@ -952,7 +969,10 @@ fn public_reference_equal_to_provider_converges_at_refresh() {
     let source = fs::read_to_string(&scenario.source).unwrap();
     fs::write(
         &scenario.source,
-        source.replace(RETAINED_CALL, "src.identifier"),
+        source.replace(
+            &format!("secret('prefix-{}')", scenario.marker),
+            "src.identifier",
+        ),
     )
     .unwrap();
     scenario.set_provider_computed("sink", identifier);

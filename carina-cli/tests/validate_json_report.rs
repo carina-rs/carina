@@ -684,7 +684,7 @@ fn multifile_duplicate_key_redaction_matches_human_json_and_lsp() {
     let bindings_path = fixture.path().join("bindings.crn");
     let providers_path = fixture.path().join("providers.crn");
     let providers = "provider mock {}\n";
-    let context = "mock.test.resource { name = 'redaction-control' tags = hidden }\n";
+    let context = "# separate active document\n";
     std::fs::write(&context_path, context).unwrap();
     std::fs::write(&providers_path, providers).unwrap();
     let factories: Vec<Box<dyn ProviderFactory>> =
@@ -701,12 +701,12 @@ fn multifile_duplicate_key_redaction_matches_human_json_and_lsp() {
 
     for (source, displayed_key, token) in [
         (
-            "let hidden = { 'public-key' = 'a' 'public-key' = 'b' }\n",
+            "mock.test.resource { name = 'redaction-control' tags = { 'public-key' = 'a' 'public-key' = 'b' } }\n",
             "public-key",
             "'public-key'",
         ),
         (
-            "let hidden = secret({ 'private-key' = 'a' 'private-key' = 'b' })\n",
+            "mock.test.resource { name = 'redaction-control' comment = secret(lookup({ 'private-key' = 'a' 'private-key' = 'b' }, 'private-key', 'x')) }\n",
             "<redacted>",
             "secret",
         ),
@@ -806,19 +806,22 @@ fn multifile_duplicate_key_redaction_matches_human_json_and_lsp() {
 
 #[test]
 fn duplicate_secret_keys_are_redacted_and_anchored_outside_the_secret() {
-    assert_secret_duplicate("let hidden = secret({ 'private-key' = 'a' 'private-key' = 'b' })\n");
+    assert_secret_duplicate(
+        "mock.test.resource { comment = secret(lookup({ 'private-key' = 'a' 'private-key' = 'b' }, 'private-key', 'x')) name = \"duplicate-key-report\" }\n",
+    );
 }
 
 #[test]
 fn piped_secret_keys_are_redacted_and_anchored_outside_the_secret() {
     assert_secret_duplicate(
-        "let hidden = { 'private-key' = 'a' 'private-key' = 'b' } |> secret()\n",
+        "mock.test.resource { comment = lookup({ 'private-key' = 'a' 'private-key' = 'b' }, 'private-key', 'x') |> secret() name = \"duplicate-key-report\" }\n",
     );
 }
 
 fn assert_secret_duplicate(source: &str) {
     let fixture = tempfile::tempdir().unwrap();
     std::fs::write(fixture.path().join("main.crn"), source).unwrap();
+    std::fs::write(fixture.path().join("providers.crn"), "provider mock {}\n").unwrap();
     let json = report(&validate(fixture.path(), true), 0, 1);
     let warning = &json["warnings"][0];
     assert!(!json.to_string().contains("private-key"));
@@ -842,11 +845,16 @@ fn assert_secret_duplicate(source: &str) {
         )),
     );
     let snapshot = carina_core::provider::loaded_provider_snapshot_from_factories(
-        Arc::new(Vec::new()),
+        Arc::new(vec![Box::new(
+            carina_provider_mock::ConfiguredBuiltinMock::new(
+                Default::default(),
+                carina_provider_mock::MockScope::memory(),
+            ),
+        )]),
         SchemaRegistry::new(),
         carina_core::EnvironmentSnapshot::empty(),
     );
-    let engine = DiagnosticEngine::new(Arc::new(snapshot), Vec::new());
+    let engine = DiagnosticEngine::new(Arc::new(snapshot), vec!["mock".into()]);
     let lint = engine
         .analyze(&document, Some(&fixture.path().join("main.crn")))
         .into_iter()

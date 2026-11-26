@@ -401,7 +401,7 @@ fn plan_failure_using(failure: Failure, json: bool) {
     .unwrap();
     let source = if matches!(failure, Failure::DataSource | Failure::DataSourceEvents) {
         format!(
-            "let probe = read mock.test.lookup {{ password = secret(\"{SECRET}\") strings = split(',', secret(\"{SECRET}\")) }}\n"
+            "let probe = read mock.test.lookup {{ password = secret(\"{SECRET}\") strings = secret(\"{SECRET}\") }}\n"
         )
     } else {
         format!(

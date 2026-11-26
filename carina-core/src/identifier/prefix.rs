@@ -1205,6 +1205,9 @@ where
     pub fn secrecy(&self) -> &crate::secrecy::SecrecyReport {
         self.file.secrecy()
     }
+    pub fn secret_uses(&self) -> &crate::validation::secret_uses::SecretUseReport {
+        self.file.secret_uses()
+    }
     pub fn validation_context_in_session<'f>(
         &'f self,
         session: &'f dyn crate::validation::deferred_types::ProviderTypeCheckContext,
