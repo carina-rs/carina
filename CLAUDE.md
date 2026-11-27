@@ -561,20 +561,18 @@ type each bullet names; read that type's rustdoc for the details.
   `Replace`. When an Update happens, every other updatable desired attribute
   that is write-only or write-only-bearing is re-sent as `PatchOp::Reassert`
   alongside the change (carina#3981, carina#3984).
-- **Observed secret protection** (carina#4479): `value::SecretProtection`,
-  `ObservationStateAuthority` and `ProtectedObservations` hold the projection
-  and authority rules (private constructors, value_observed_secret_tests).
-  Any crate may decode a state document into an authority; this does not
-  authenticate its bytes or backend origin. Maps match keys one to one:
-  missing keys, including write-only secrets, and extra observed keys never
-  widen protection, and unmatched observed keys stay ordinary.
-  Dispatch rules consume the separate `RuleUpdatePatch` with the existing lenient
-  kind and positional annotation. Diagnostics and `RedactionSet` consume
-  `DiagnosticUpdatePatch` with output protection: enroll every string classified
-  secret in the actual sent patch, including matching leaves and Whole units.
-  Output promotion must not affect reference bindings or ordinary data-source read
-  attributes. Preserve state merge policy and structured event coverage
-  (`Unclassified` for updates).
+- **Observed secret protection** (carina#4479, carina#4589):
+  `validation/secret_uses.rs` judges authored positions and forbidden reads;
+  ordinary expressions, value bindings and module interfaces remain public.
+  `PublicValue::admit` rejects protected values at ordinary expression boundaries.
+  `SecretPayload` has two mint authorities: `AllowedSecretPosition` for authored
+  calls and `SecretPayload::from_observation` for persisted/observed protection.
+  Known map/list payloads fail validation; `AllowedSecretPosition::seal` is the
+  single runtime Q3 seal for unresolved payloads, before live or saved apply.
+  Observation output protection grants no permission to read protected attributes.
+  See the type rustdoc for [AllowedSecretPosition](carina-core/src/validation/secret_uses.rs),
+  [PublicValue](carina-core/src/resource/public_value.rs) and
+  [SecretPayload](carina-core/src/resource/secret_payload.rs).
 - **Provider input wire checks**: `WireReady<T>`, `DesiredInputs::from_provider_ready`,
   `ProviderWireError` and `FinalInput<T>` hold the checked, cached transport
   projection (private fields, compile_fail doctests). `WireReady` does not
@@ -905,27 +903,13 @@ type each bullet names; read that type's rustdoc for the details.
   slots, and create/update still deliver real secret values. Don't reintroduce a top-level deferred-name list
   or let provider code see a deferred leaf's value.
 - **Runtime value knowledge** (carina#4316) is classified by
-  `Value::knowledge()` in `carina-core/src/resource/knowledge.rs`. Its proofs,
-  stage markers (`Knowledge<Plan>` / `Knowledge<Apply>`, `PlanResolved`,
-  `KnownValue::from_apply`) and crate-private visitors are held by sealed
-  traits, private fields and the compile_fail doctests in that module.
-  Knowledge grants no plaintext access or transport permission.
-  `KnownValue::from_apply` takes only `Knowledge<Apply>`, but it is not the
-  only way to obtain `KnownValue` (`Classification::into_known` also yields
-  one).
-  Resource and data-source dispatch classify their final attributes with
-  `KnowledgeContext::apply(bindings)` and obtain proofs through
-  `KnownValue::from_apply`. Structural serialization checks do not replace
-  this dispatch gate.
-  Syntax/type judgement and normalization opacity remain separate policies.
-  Reference timing uses the resolver's shared typed
-  plan-reference decision. Per-attribute validation keeps failed inputs present
-  and continues checking their siblings. Lexical UserFunction body/local
-  analysis shares immutable evidence within one classification, keyed by the
-  existing function Arc identity. The private lookup is discarded on return;
-  arguments and site paths remain specific to each call. Typed plan projection
-  preserves that sharing without reclassifying source values. Saved candidates
-  must be re-admitted by the admission owner.
+  `Value::knowledge()`; see the [Knowledge type rustdoc](carina-core/src/resource/knowledge.rs).
+  It proves evaluation timing and collection shape, granting neither plaintext
+  access nor transport permission. Authored secret positions are judged separately
+  in `validation/secret_uses.rs`; ordinary expressions use `PublicValue::admit`.
+  Runtime payload resolution returns to `AllowedSecretPosition::seal`.
+  Resource and data-source dispatch still require `KnowledgeContext::apply`
+  and `KnownValue::from_apply`; saved candidates must be re-admitted.
 - **LSP integration**: when adding Struct validation, update
   `carina-lsp/src/diagnostics/validation.rs` to validate nested fields;
   completion should work recursively for struct fields.

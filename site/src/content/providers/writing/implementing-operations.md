@@ -609,7 +609,19 @@ Treat "already gone" as success. Carina does not special-case a `NotFound` error
 
 ## Secrets
 
-Create, update and data-source input attributes reach the provider in plain text, including values the configuration wrapped in `secret(...)`. Desired normalization keeps secret leaves opaque, as described below. Carina masks them in plan output and stores only a hash in state, but inside the provider they are ordinary strings. Return API errors as typed causes so Carina can bind their text to the provider's input-secret inventory before rendering. Avoid copying raw attribute values into logs or pending tokens; tokens are written to state. Carina redacts carried context, causes and provider metadata together, including after cloning and nested composition.
+Create, update and data-source input attributes reach the provider in plain text,
+including scalars authored with `secret(...)` or `decrypt(...)` directly at a
+resource attribute or a literal map/struct field along its literal path. These
+calls cannot appear in ordinary expressions or provider configuration, and
+cannot wrap a map/list payload. See the
+[allowed and rejected forms](/reference/dsl/built-in-functions/#secret).
+Desired normalization keeps secret leaves opaque, as described below. Carina
+masks them in plan output and stores only a hash in state; the provider receives
+ordinary input values. Return API errors as typed causes so Carina can bind
+their text to the provider's input-secret inventory before rendering. Avoid
+copying raw attribute values into logs or pending tokens; tokens are written to
+state. Carina redacts carried context, causes and provider metadata together,
+including after cloning and nested composition.
 
 ## Data sources
 

@@ -76,7 +76,7 @@ split('::', 'a::b::c')   # => ['a', 'b', 'c']
 
 ### `join`
 
-Joins list elements into a string using a separator. Elements must be scalars (strings, numbers, bools, enum values, or durations); if any element is secret, the result is secret.
+Joins public scalar list elements (strings, numbers, bools, enum values, or durations) into a string using a separator. To protect the resulting resource attribute, write `secret(join(...))` at that attribute's value.
 
 ```
 join(separator: String, list: list(Any)) -> String
@@ -284,7 +284,8 @@ Reads an environment variable. Returns an error if the variable is not set.
 
 `env()` returns an ordinary string that can appear in diagnostics and plan output
 and is stored as plaintext in state. An environment variable that must stay hidden
-is written `secret(env('NAME'))`; this masks the value and hashes it in state.
+is written `secret(env('NAME'))` directly at a resource attribute or literal
+map/struct field value; this masks the value and hashes it in state.
 
 ```
 env(name: String) -> String
@@ -293,16 +294,224 @@ env(name: String) -> String
 ```crn
 let home = env('HOME')
 let db_host = env('DB_HOST')
-let password = secret(env('DB_PASSWORD'))
+
+mock.test.resource {
+  name = 'database'
+  password = secret(env('DB_PASSWORD'))
+}
 ```
 
 ## Security Functions
 
 ### `secret`
 
-Marks a value as secret. The value is sent to the provider, and plan output displays `(secret)` instead of the actual value. The serialized representation of `Secret` in resource state is an Argon2id hash rather than plaintext. Applying `secret()` to an already-secret value is idempotent.
+Protects one scalar resource input. The provider receives its plaintext, plan
+output displays `(secret)`, and state stores an Argon2id hash.
 
-Secret values become available when their inputs do. For example, `upper(secret(resource.identifier))` waits for the identifier while keeping the result protected.
+`secret()` and `decrypt()` may appear only as the complete value of a resource
+attribute, or of a literal map/struct field reached through that attribute's
+literal maps, structs and lists. A field in a literal list of structs is allowed;
+a bare list element is not. An intervening function call, conditional,
+interpolation or other expression ends that literal path.
+
+The argument inside `secret()` may be an ordinary expression, such as
+`upper(env('DOC_SECRET'))` or `upper(producer.identifier)`. It cannot itself
+contain `secret()` or `decrypt()`, or read an attribute authored with either call.
+
+The examples in this section use `provider mock {}` in `providers.crn` and an
+environment variable named `DOC_SECRET`. Rejected examples are independent
+`main.crn` files. Their error comments quote messages from actual
+`carina validate .` runs; source locations are omitted.
+
+Allowed attribute values and literal fields:
+
+```crn
+let public_part = "public-label"
+mock.test.resource {
+  name = "example"
+  comment = secret(upper(env("DOC_SECRET")))
+  password = env("DOC_SECRET") |> secret()
+  tags = { private = secret(env("DOC_SECRET")) public = public_part }
+  rules = [{ action = secret(env("DOC_SECRET")) }]
+  lifecycle_configuration = {
+    transition = { storage_class = secret(env("DOC_SECRET")) }
+    transitions = [{ storage_class = "public" }]
+  }
+}
+```
+
+Pipe positions are judged after expansion. The `password` pipe above expands to
+`secret(env("DOC_SECRET"))`; adding another stage makes it a function argument
+and is rejected:
+
+```crn
+mock.test.resource {
+  name = "example"
+  comment = env("DOC_SECRET") |> secret() |> upper()
+}
+# carina validate: Invalid expression
+```
+
+Literal fields inside a function argument are outside the attribute's literal
+path as well:
+
+```crn
+mock.test.resource {
+  name = "example"
+  tags = merge({ private = secret(env("DOC_SECRET")) }, {})
+}
+# carina validate: Invalid expression
+```
+
+Calls defining an ordinary `let` value, or inside a function argument or body,
+are rejected even when the binding or function is unused. A resource bound with
+`let` may still author calls at its own attribute values:
+
+```crn
+let password = secret(env("DOC_SECRET"))
+mock.test.resource {
+  name = "example"
+  comment = password
+}
+# carina validate: Invalid expression
+```
+
+```crn
+mock.test.resource {
+  name = "example"
+  comment = upper(secret(env("DOC_SECRET")))
+}
+# carina validate: Invalid expression
+```
+
+```crn
+fn protect(x: String): String { secret(x) }
+mock.test.resource {
+  name = "example"
+  comment = protect(env("DOC_SECRET"))
+}
+# carina validate: Invalid expression
+```
+
+A call inside a conditional is also rejected, including an unselected branch.
+Put the entire public computation inside the attribute's `secret()` instead:
+
+```crn
+mock.test.resource {
+  name = "example"
+  comment = if true { secret(env("DOC_SECRET")) } else { "public" }
+}
+# carina validate: Invalid expression
+```
+
+```crn
+mock.test.resource {
+  name = "example"
+  comment = secret(if true { upper(env("DOC_SECRET")) } else { "public" })
+}
+```
+
+Nesting calls is rejected. `secret(secret(...))` and `secret(decrypt(...))` are
+both errors:
+
+```crn
+mock.test.resource {
+  name = "example"
+  comment = secret(secret(env("DOC_SECRET")))
+}
+# carina validate: Invalid expression
+```
+
+The payload must be a scalar. Maps and lists, including empty ones and aliases
+or function results of those types, fail validation when their type is known.
+If the type is unresolved, planning checks it when it becomes available and
+rejects a map/list before any provider mutation in live or saved-plan apply.
+
+```crn
+mock.test.resource {
+  name = "example"
+  tags = secret({ private = env("DOC_SECRET") })
+}
+# carina validate: secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list.
+```
+
+```crn
+mock.test.resource {
+  name = "example"
+  domain_validation_options = secret([env("DOC_SECRET")])
+}
+# carina validate: secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list.
+```
+
+A scalar list element is not a literal field value:
+
+```crn
+mock.test.resource {
+  name = "example"
+  domain_validation_options = [secret(env("DOC_SECRET"))]
+}
+# carina validate: Invalid expression
+```
+
+Reading a secret-authored attribute or any node containing one is an error.
+This includes copying a map, iterating over it, and passing it to `keys()` or
+`values()`. Wrapping the read in another `secret()` does not permit it:
+
+```crn
+let source = mock.test.resource {
+  name = "source"
+  comment = secret(env("DOC_SECRET"))
+}
+mock.test.resource {
+  name = "consumer"
+  comment = source.comment
+}
+# carina validate: Invalid expression at line 7: secret-reference: a protected value cannot be used in a public expression
+```
+
+```crn
+let source = mock.test.resource {
+  name = "source"
+  tags = { private = secret(env("DOC_SECRET")) public = "public" }
+}
+mock.test.resource {
+  name = "consumer"
+  tags = source.tags
+}
+# carina validate: Invalid expression at line 7: secret-reference: a protected value cannot be used in a public expression
+```
+
+Move the reusable public part into a `let`. Selecting a public sibling directly
+is also allowed:
+
+```crn
+let public_part = "public"
+let source = mock.test.resource {
+  name = "source"
+  tags = { private = secret(env("DOC_SECRET")) public = public_part }
+}
+mock.test.resource {
+  name = "consumer"
+  comment = source.tags["public"]
+  tags = { public = public_part }
+}
+```
+
+Module arguments, module outputs and exports accept public expressions; see
+[Secrets in modules and exports](/reference/dsl/modules/#secrets-in-modules-and-exports).
+Provider and backend configuration are also outside resource attribute positions:
+
+```crn
+provider mock {
+  default_tags = { private = secret(env("DOC_SECRET")) }
+}
+# carina validate: Invalid expression
+```
+
+```crn
+backend local { path = secret(env("DOC_SECRET")) }
+# carina validate: Invalid expression
+```
 
 `carina plan --out` also stores only an Argon2id hash in a typed secret
 placeholder. `carina apply <plan.json>` re-evaluates the source configuration,
@@ -310,43 +519,33 @@ verifies that the secret is unchanged, and only then restores the plaintext
 for the provider. Change a secret by creating a new saved plan; an existing
 saved plan will refuse to apply it.
 
-Values derived from `secret()` or `decrypt()` cannot be published through `exports`; `carina validate` and `carina plan` report `export '<name>' cannot hold a secret value`.
-
-Backend attributes also cannot use secret-derived values. Backends accept only
-ordinary configuration values, so validation rejects `secret()` and
-`decrypt()` results in a `backend` block.
-
-Carina decides whether a value is secret from the configuration as written: it follows references, operands, interpolation, user-function results and module outputs back to a `secret()` or `decrypt()` call. Values returned by a provider or exported from an upstream configuration are public values; wrap them with `secret()` where you use them if they must be protected. The alternatives of `??`, and the candidates and default of a `lookup()` whose map is known from the configuration, must be all secret or all public. Mixing them is a validation error, because the plan could not tell whether the selected value is a secret. Wrap the public alternatives in `secret()` to fix it. An empty list or map agrees with either kind.
-
-To make that decision, Carina follows at most 127 references in a chain from an attribute and at most 4096 reference lookups per attribute. The same limits apply to each let binding, module argument, output, export and function body. A longer chain, or one that needs more lookups, is a validation error. Only references count toward the chain: functions, lists, maps, `??`, `if` and interpolation around a reference do not. Passing a value through a module output counts two references for each module, its argument and its output, so a chain of modules reaches the limit at 64 modules.
-
-```
-secret(value: Any) -> Secret
-```
-
-```crn
-let password = secret(env('DB_PASSWORD'))
-```
-
 ### `decrypt`
 
-Decrypts ciphertext using the configured provider's encryption service (e.g., AWS KMS). The key argument is optional when the key identifier is embedded in the ciphertext.
+Decrypts base64 ciphertext through host-side AWS KMS and protects the resulting
+scalar resource input. The optional key is unnecessary when the ciphertext
+includes its key identifier. It obeys exactly the same authored-position and
+read restrictions as `secret()`.
 
 ```
-decrypt(ciphertext: String, key?: String) -> Secret
+decrypt(ciphertext: String, key?: String)
 ```
 
 ```crn
-# Key embedded in ciphertext (e.g., AWS KMS encrypted blob)
-let password = decrypt('AQICAHh...')
-
-# Explicit key
-let password = decrypt('AQICAHh...', 'alias/my-key')
-
-# The decrypted result is already secret (ciphertext is a placeholder)
-let decrypted_password = decrypt('AQICAHh...')
+# Ciphertext and key are placeholders; these examples are not executed.
+mock.test.resource {
+  name = "database"
+  password = decrypt("BASE64_CIPHERTEXT_PLACEHOLDER")
+  oidc_config = {
+    issuer = "https://example.invalid"
+    client_secret = decrypt("BASE64_CIPHERTEXT_PLACEHOLDER", "alias/example")
+  }
+}
 ```
 
-The result is automatically masked as `(secret)` in plans, and providers receive the plaintext. Wrapping it in `secret()` is harmless but unnecessary.
+Plans display `(secret)`, providers receive plaintext, and state stores a hash.
+Assigning `decrypt()` to a `let`, using it in another expression, or nesting it
+inside `secret()` is a validation error.
 
-Requires a configured provider with encryption support. An error is raised if no provider is configured or credentials are unavailable.
+CLI evaluation, including `carina validate`, can contact real AWS KMS and
+requires suitable credentials and key permissions. The mock provider does not
+replace the decryptor; the placeholder examples above must not be run as fixtures.
