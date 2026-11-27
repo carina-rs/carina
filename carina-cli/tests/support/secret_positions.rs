@@ -7,6 +7,7 @@ pub const SECRET_TOKEN: &str = "PXold9";
 pub struct Fixture {
     directory: tempfile::TempDir,
     pub files: Vec<PathBuf>,
+    pub expected_code: Option<&'static str>,
 }
 
 impl Fixture {
@@ -14,6 +15,7 @@ impl Fixture {
         Self {
             directory: tempfile::tempdir().unwrap(),
             files: Vec::new(),
+            expected_code: None,
         }
         .file(
             "backend.crn",
@@ -40,6 +42,11 @@ impl Fixture {
     pub fn path(&self) -> &Path {
         self.directory.path()
     }
+
+    pub fn secret_reference(mut self) -> Self {
+        self.expected_code = Some("secret-reference");
+        self
+    }
 }
 
 pub fn resource(body: &str) -> String {
@@ -54,6 +61,38 @@ pub fn source(body: &str) -> String {
 // Keep authored expressions here identical for CLI and LSP.
 macro_rules! secret_position_cases {
     ($case:ident) => {
+        $case!(
+            ref_block_alias_leaf,
+            false,
+            Fixture::new(
+                source(r#"rule { action = secret("PXold9") }"#)
+                    + &resource("comment = src.rules[0].action")
+            ).secret_reference()
+        );
+        $case!(
+            ref_block_alias_ancestor,
+            false,
+            Fixture::new(
+                source(r#"rule { action = secret("PXold9") }"#)
+                    + &resource("rules = src.rules")
+            ).secret_reference()
+        );
+        $case!(
+            ref_nested_block_alias_leaf,
+            false,
+            Fixture::new(
+                source(r#"lifecycle_configuration = { transition { storage_class = secret("PXold9") } }"#)
+                    + &resource("comment = src.lifecycle_configuration.transitions[0].storage_class")
+            ).secret_reference()
+        );
+        $case!(
+            ref_nested_block_alias_ancestor,
+            false,
+            Fixture::new(
+                source(r#"lifecycle_configuration = { transition { storage_class = secret("PXold9") } }"#)
+                    + &resource("lifecycle_configuration = { transitions = src.lifecycle_configuration.transitions }")
+            ).secret_reference()
+        );
         $case!(
             q1_ancestor_assignment,
             false,

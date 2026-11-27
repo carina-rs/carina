@@ -44,6 +44,14 @@ macro_rules! case {
                 );
             }
             let report = inventory.secret_uses().judge(None);
+            if let Some(code) = fixture.expected_code {
+                assert!(
+                    report
+                        .findings()
+                        .iter()
+                        .any(|finding| finding.code() == code)
+                );
+            }
             // This collector has no type report. Nonliteral Q3 payloads are
             // decided by the typed judgement, covered below and by CLI/LSP.
             let syntax_accepts = $accepts || stringify!($name).starts_with("q3_known_");
@@ -345,7 +353,7 @@ fn annotations_and_summaries_are_collected_without_projections() {
     let uses = inventory.secret_uses();
     assert_eq!(uses.leaves.len(), 1);
     assert_eq!(
-        uses.leaves[0].path,
+        uses.leaves[0].path.resolve(None).0,
         vec![
             Selector::Key("tags".into()),
             Selector::Key("private".into())
@@ -375,7 +383,15 @@ fn named_module_handle_arguments_resolve_through_syntax() {
         "arguments { r: mock.test.resource }\nmock.test.resource { comment = r.comment }",
         "module/main.crn",
     );
-    inventory.extend(template.map_bindings(&mut |binding| scope.resolve(binding)));
+    let mut template = template.map_bindings(&mut |binding| scope.resolve(binding));
+    let call = &inventory.secret_uses().pending_module_arguments[0].call;
+    template.instantiate_secret_arguments(
+        inventory.secret_uses(),
+        call,
+        scope.binding_identity(),
+        [("r".into(), scope.resolve(RelativeBindingName::new("r")))],
+    );
+    inventory.extend(template);
     let report = inventory.secret_uses().judge(None);
     assert_eq!(report.findings().len(), 1);
     assert_eq!(report.findings()[0].code(), "secret-reference");
@@ -535,4 +551,280 @@ fn literal_list_map_and_struct_fields_are_valid_with_core_built_schema() {
     assert!(judged.secret_uses().findings().is_empty());
     crate::validation::tests::validate_resource_ref_types_for_test(judged.file(), &schemas)
         .unwrap();
+}
+
+// Core cannot depend on the mock provider. Mirror its block aliases here;
+// the shared CLI/LSP rows below exercise the provider's actual schemas.
+fn block_alias_schemas() -> crate::schema::SchemaRegistry {
+    use crate::schema::{
+        PatternAttributeSchema as Attr, PatternAttributeType as Ty, PatternResourceSchema,
+        PatternStructField as Field, SchemaRegistry,
+    };
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "mock",
+        PatternResourceSchema::new("test.resource")
+            .attribute(Attr::required("name", Ty::string()).build())
+            .attribute(Attr::optional("comment", Ty::string()).build())
+            .attribute(
+                Attr::optional(
+                    "rules",
+                    Ty::list(Ty::struct_(
+                        "Rule",
+                        vec![
+                            Field::optional("action", Ty::string()).build(),
+                            Field::optional(
+                                "conditions",
+                                Ty::list(Ty::struct_(
+                                    "Condition",
+                                    vec![Field::optional("value", Ty::string()).build()],
+                                )),
+                            )
+                            .with_block_name("condition")
+                            .build(),
+                        ],
+                    )),
+                )
+                .with_block_name("rule")
+                .build(),
+            )
+            .attribute(
+                Attr::optional(
+                    "lifecycle_configuration",
+                    Ty::struct_(
+                        "LifecycleConfiguration",
+                        vec![
+                            Field::optional(
+                                "transitions",
+                                Ty::list(Ty::struct_(
+                                    "Transition",
+                                    vec![Field::optional("storage_class", Ty::string()).build()],
+                                )),
+                            )
+                            .with_block_name("transition")
+                            .build(),
+                            Field::optional(
+                                "transition",
+                                Ty::struct_(
+                                    "Transition",
+                                    vec![Field::optional("storage_class", Ty::string()).build()],
+                                ),
+                            )
+                            .build(),
+                        ],
+                    ),
+                )
+                .build(),
+            )
+            .validate()
+            .unwrap(),
+    );
+    schemas
+}
+
+fn assert_block_alias_read(body: &str, destination: &str, loaded: bool, rejects: bool) {
+    let config = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    let parsed = crate::parser::parse(&(source(body) + &resource(destination)), &config).unwrap();
+    let schemas = if loaded {
+        block_alias_schemas()
+    } else {
+        crate::schema::SchemaRegistry::new()
+    };
+    let judged = crate::parser::retained::JudgedFile::new(parsed, &schemas, &config);
+    let codes = judged
+        .secret_uses()
+        .findings()
+        .iter()
+        .map(SecretUseFinding::code)
+        .collect::<Vec<_>>();
+    let expected = if rejects {
+        vec!["secret-reference"]
+    } else {
+        vec![]
+    };
+    assert_eq!(codes, expected);
+}
+
+macro_rules! block_alias_read {
+    ($name:ident, $body:literal, $destination:literal, $loaded:literal, $rejects:literal) => {
+        #[test]
+        fn $name() {
+            assert_block_alias_read($body, $destination, $loaded, $rejects);
+        }
+    };
+}
+
+block_alias_read!(
+    block_alias_top_level_leaf,
+    r#"rule { action = secret("x") }"#,
+    "comment = src.rules[0].action",
+    true,
+    true
+);
+block_alias_read!(
+    block_alias_top_level_ancestor,
+    r#"rule { action = secret("x") }"#,
+    "rules = src.rules",
+    true,
+    true
+);
+block_alias_read!(
+    block_alias_nested_condition_leaf,
+    r#"rule { condition { value = secret("x") } }"#,
+    "comment = src.rules[0].conditions[0].value",
+    true,
+    true
+);
+block_alias_read!(
+    block_alias_nested_struct_leaf,
+    r#"lifecycle_configuration = { transition { storage_class = secret("x") } }"#,
+    "comment = src.lifecycle_configuration.transitions[0].storage_class",
+    true,
+    true
+);
+block_alias_read!(
+    block_alias_nested_struct_ancestor,
+    r#"lifecycle_configuration = { transition { storage_class = secret("x") } }"#,
+    "lifecycle_configuration = src.lifecycle_configuration",
+    true,
+    true
+);
+block_alias_read!(
+    block_alias_nested_struct_attribute_ancestor,
+    r#"lifecycle_configuration = { transition { storage_class = secret("x") } }"#,
+    "lifecycle_configuration = { transitions = src.lifecycle_configuration.transitions }",
+    true,
+    true
+);
+block_alias_read!(
+    block_alias_unloaded_schema_ancestor,
+    r#"rule { action = secret("x") }"#,
+    "rules = src.rules",
+    false,
+    true
+);
+block_alias_read!(
+    block_alias_public_sibling,
+    r#"rule { action = secret("x") condition { value = "public" } }"#,
+    "comment = src.rules[0].conditions[0].value",
+    true,
+    false
+);
+block_alias_read!(
+    block_alias_assigned_singular_field_keeps_its_identity,
+    r#"lifecycle_configuration = { transition = { storage_class = secret("x") } }"#,
+    "comment = src.lifecycle_configuration.transitions[0].storage_class",
+    true,
+    false
+);
+block_alias_read!(
+    block_alias_unloaded_schema_leaf,
+    r#"rule { action = secret("x") }"#,
+    "comment = src.rules[0].action",
+    false,
+    true
+);
+block_alias_read!(
+    block_alias_unloaded_schema_nested_leaf,
+    r#"lifecycle_configuration = { transition { storage_class = secret("x") } }"#,
+    "comment = src.lifecycle_configuration.transitions[0].storage_class",
+    false,
+    true
+);
+
+fn expanded_fixture_report(fixture: &Fixture) -> SecretUseReport {
+    let mut config = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    config
+        .resource_types
+        .insert(("mock".into(), "test.resource".into()));
+    let schemas = block_alias_schemas();
+    let path = crate::paths::ResolvedPath::new(fixture.path()).unwrap();
+    let loaded = crate::config_loader::load_configuration_with_config(&path, &config, &schemas)
+        .expect("module argument fixture loads");
+    let expanded = crate::validation::deferred_types::with_session_for_test(&config, |session| {
+        crate::module_resolver::resolve_modules_with_providerless_config(
+            loaded.parsed,
+            &path,
+            session,
+            &schemas,
+        )
+    })
+    .expect("resource handle argument expands");
+    let judged = crate::parser::retained::JudgedFile::new(expanded, &schemas, &config);
+    judged.secret_uses().clone()
+}
+
+fn assert_expanded_module_handle_argument(binding: &str) {
+    let fixture = Fixture::new(
+        source(r#"comment = secret("x")"#)
+            + &format!("let m = use {{ source = \"./m\" }}\n{binding}m {{ r = src }}\n"),
+    )
+    .file("m/arguments.crn", "arguments { r: mock.test.resource }\n")
+    .file("m/main.crn", &resource("comment = r.comment"));
+    let report = expanded_fixture_report(&fixture);
+    let findings = report.findings();
+    assert_eq!(
+        findings.len(),
+        1,
+        "module must reject the secret attribute read"
+    );
+    assert_eq!(findings[0].code(), "secret-reference");
+    assert_eq!(
+        findings[0].location().file().path(),
+        fixture.path().join("m/main.crn")
+    );
+}
+
+#[test]
+fn expanded_anonymous_module_handle_argument_rejects_secret_read() {
+    assert_expanded_module_handle_argument("");
+}
+
+#[test]
+fn expanded_let_bound_module_handle_argument_rejects_secret_read() {
+    assert_expanded_module_handle_argument("let inst = ");
+}
+
+#[test]
+fn expanded_module_handle_arguments_keep_instances_distinct() {
+    for calls in [
+        "m { r = src }\nm { r = public }",
+        "let first = m { r = src }\nlet second = m { r = public }",
+    ] {
+        let fixture = Fixture::new(
+            source(r#"comment = secret("x")"#)
+                + "let public = mock.test.resource { name = \"public\" comment = \"public\" }\n"
+                + "let m = use { source = \"./m\" }\n"
+                + calls,
+        )
+        .file("m/arguments.crn", "arguments { r: mock.test.resource }\n")
+        .file("m/main.crn", &resource("comment = r.comment"));
+        let report = expanded_fixture_report(&fixture);
+        assert_eq!(report.findings().len(), 1);
+        assert_eq!(report.findings()[0].code(), "secret-reference");
+    }
+}
+
+#[test]
+fn expanded_nested_anonymous_module_handle_argument_rejects_secret_read() {
+    let fixture = Fixture::new(
+        source(r#"comment = secret("x")"#) + "let m = use { source = \"./m\" }\nm { r = src }\n",
+    )
+    .file("m/arguments.crn", "arguments { r: mock.test.resource }\n")
+    .file(
+        "m/main.crn",
+        "let child = use { source = \"./child\" }\nchild { r = r }\n",
+    )
+    .file(
+        "m/child/arguments.crn",
+        "arguments { r: mock.test.resource }\n",
+    )
+    .file("m/child/main.crn", &resource("comment = r.comment"));
+    let report = expanded_fixture_report(&fixture);
+    assert_eq!(report.findings().len(), 1);
+    assert_eq!(report.findings()[0].code(), "secret-reference");
+    assert_eq!(
+        report.findings()[0].location().file().path(),
+        fixture.path().join("m/child/main.crn")
+    );
 }

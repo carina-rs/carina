@@ -552,7 +552,7 @@ impl<P: ValueKind, B: BindingAddress> AuthoredExpr<P, B> {
             | ExprKind::Wait
             | ExprKind::Compose
             | ExprKind::DynamicAccess
-            | ExprKind::ModuleCall
+            | ExprKind::ModuleCall { .. }
             | ExprKind::Boolean
             | ExprKind::Declaration
             | ExprKind::RequireCondition
@@ -678,7 +678,9 @@ pub(crate) enum ExprKind<B: BindingAddress> {
     Wait,
     Compose,
     DynamicAccess,
-    ModuleCall,
+    ModuleCall {
+        call: Arc<super::ModuleCallId>,
+    },
     Boolean,
     Declaration,
     ProviderDeclaration,
@@ -835,7 +837,7 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
             ExprKind::Wait => ExprKind::Wait,
             ExprKind::Compose => ExprKind::Compose,
             ExprKind::DynamicAccess => ExprKind::DynamicAccess,
-            ExprKind::ModuleCall => ExprKind::ModuleCall,
+            ExprKind::ModuleCall { call } => ExprKind::ModuleCall { call },
             ExprKind::Boolean => ExprKind::Boolean,
             ExprKind::Declaration => ExprKind::Declaration,
             ExprKind::ProviderDeclaration => ExprKind::ProviderDeclaration,
@@ -1362,7 +1364,7 @@ impl<'a, E, D, B: BindingAddress> JudgedFile<'a, E, D, B> {
                 .parser_binding_metadata
                 .syntax()
                 .secret_uses()
-                .judge(Some(self.report()))
+                .judge_with_schemas(Some(self.report()), Some(self.schemas))
         })
     }
     pub fn has_user_functions(&self) -> bool {
@@ -1789,7 +1791,7 @@ fn node_at_with_roles(
         | ExprKind::For { .. }
         | ExprKind::Wait
         | ExprKind::Compose
-        | ExprKind::ModuleCall
+        | ExprKind::ModuleCall { .. }
         | ExprKind::Boolean
         | ExprKind::Declaration
         | ExprKind::RequireCondition
@@ -2988,7 +2990,15 @@ fn compile_remaining_form(
                     })
                 })
                 .collect();
-            let mut expression = node(&pair, ExprKind::ModuleCall, children, file, source);
+            let mut expression = node(
+                &pair,
+                ExprKind::ModuleCall {
+                    call: Arc::new(super::ModuleCallId::from_pair(&pair, file, source)),
+                },
+                children,
+                file,
+                source,
+            );
             Arc::make_mut(&mut expression.authored).module_arguments = arguments;
             expression
         }
@@ -5812,7 +5822,7 @@ mod judgement {
                 | ExprKind::Wait
                 | ExprKind::Compose
                 | ExprKind::DynamicAccess
-                | ExprKind::ModuleCall
+                | ExprKind::ModuleCall { .. }
                 | ExprKind::Boolean
                 | ExprKind::Declaration
                 | ExprKind::RequireCondition
@@ -6204,7 +6214,7 @@ mod judgement {
                 | ExprKind::Wait
                 | ExprKind::Compose
                 | ExprKind::DynamicAccess
-                | ExprKind::ModuleCall
+                | ExprKind::ModuleCall { .. }
                 | ExprKind::Boolean
                 | ExprKind::Declaration
                 | ExprKind::RequireCondition
@@ -6220,7 +6230,7 @@ mod judgement {
                 ExprKind::Resource { .. }
                     | ExprKind::For { .. }
                     | ExprKind::Wait
-                    | ExprKind::ModuleCall
+                    | ExprKind::ModuleCall { .. }
             ) {
                 result.data_mut().structural_source = true;
             }
@@ -7476,7 +7486,7 @@ mod judgement {
                     result
                 }
                 ExprKind::NestedBlock { .. } => InferredExpr::from(&children[0]),
-                ExprKind::ModuleCall => {
+                ExprKind::ModuleCall { .. } => {
                     let mut result = value_dependent("module call result requires its signature");
                     result.report_at(FailureOwner::Boundary);
                     result

@@ -5,6 +5,7 @@ mod fixtures;
 
 use std::process::Command;
 
+use carina_core::validation::secret_uses::SecretUseCode;
 use fixtures::{Fixture, SECRET_TOKEN, resource, source};
 
 fn assert_validate(fixture: Fixture, accepts: bool) {
@@ -41,6 +42,20 @@ fn assert_validate(fixture: Fixture, accepts: bool) {
             .contains(&SECRET_TOKEN.to_ascii_lowercase()),
         "CLI output disclosed the secret token (case-insensitive)"
     );
+    if let Some(code) = fixture.expected_code {
+        let message = [
+            SecretUseCode::SecretPosition,
+            SecretUseCode::SecretReference,
+        ]
+        .into_iter()
+        .find(|candidate| candidate.code() == code)
+        .expect("known secret-use code")
+        .message();
+        assert!(
+            text.contains(message),
+            "validate must report {code}: {text}"
+        );
+    }
     if accepts {
         assert!(
             output.status.success(),

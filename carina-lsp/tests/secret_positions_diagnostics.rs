@@ -11,7 +11,7 @@ use carina_core::{
 use carina_lsp::{diagnostics::DiagnosticEngine, document::Document};
 use carina_provider_mock::{ConfiguredBuiltinMock, MockBehavior, MockScope};
 use fixtures::{Fixture, SECRET_TOKEN, resource, source};
-use tower_lsp::lsp_types::DiagnosticSeverity;
+use tower_lsp::lsp_types::{DiagnosticSeverity, NumberOrString};
 
 fn assert_diagnostics(fixture: Fixture, accepts: bool) {
     let providers = Arc::new(loaded_provider_snapshot_from_factories(
@@ -43,6 +43,15 @@ fn assert_diagnostics(fixture: Fixture, accepts: bool) {
             .contains(&SECRET_TOKEN.to_ascii_lowercase()),
         "LSP diagnostics disclosed the secret token (case-insensitive)"
     );
+    if let Some(code) = fixture.expected_code {
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.severity == Some(DiagnosticSeverity::ERROR)
+                    && diagnostic.code == Some(NumberOrString::String(code.into()))
+            }),
+            "LSP must report {code}"
+        );
+    }
     let has_error = diagnostics
         .iter()
         .any(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR));
@@ -61,4 +70,9 @@ macro_rules! case {
     };
 }
 
-fixtures::secret_position_cases!(case);
+// Keep the shared rows under the name selected by `test(secret_positions)`.
+mod secret_positions {
+    use super::*;
+
+    fixtures::secret_position_cases!(case);
+}

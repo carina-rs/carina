@@ -53,7 +53,7 @@ impl PlacementRole {
             ExprKind::Sink { .. } => Self::Transport(T::AttributeSlot),
             ExprKind::Sequence => Self::Transport(T::SequenceResult),
             ExprKind::Function { .. }
-            | ExprKind::ModuleCall
+            | ExprKind::ModuleCall { .. }
             | ExprKind::Declaration
             | ExprKind::ProviderDeclaration => Self::Boundary,
             ExprKind::Secret => Self::SecretArgument,

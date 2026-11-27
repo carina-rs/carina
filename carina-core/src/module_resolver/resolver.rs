@@ -902,12 +902,13 @@ struct UpstreamRefCheckedModuleGraph<'parsed, 'cfg, E> {
 }
 
 /// Private capability produced only by `ModuleResolver::validate_reference_types`.
-pub(super) struct RefCheckWitness(
-    pub(super)  std::collections::HashMap<
+pub(super) struct RefCheckWitness {
+    pub(super) judgements: std::collections::HashMap<
         crate::parser::DeclarationLocation,
         crate::parser::retained::JudgedExpr,
     >,
-);
+    pub(super) secret_uses: crate::validation::secret_uses::SecretUses<AbsoluteBindingAddress>,
+}
 
 /// Compile-time policy for resolving type annotations in loaded modules.
 pub(crate) trait TypeResolutionPolicy {
@@ -1211,7 +1212,15 @@ impl<'cfg, P: TypeResolutionPolicy> ModuleResolver<'cfg, P> {
             &imported_modules,
             &bindings,
         )
-        .map(|()| RefCheckWitness(parsed.expression_report().locations()))
+        .map(|()| RefCheckWitness {
+            judgements: parsed.expression_report().locations(),
+            secret_uses: parsed
+                .parser_binding_metadata
+                .syntax()
+                .secret_uses()
+                .clone()
+                .map_bindings(&mut |binding| RootScope::new().resolve(binding)),
+        })
         .map_err(ModuleError::ReferenceType)
     }
 

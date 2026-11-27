@@ -438,7 +438,7 @@ impl<'s, B: BindingAddress> AuthoredUse<'s, B> {
             | ExprKind::Wait
             | ExprKind::Compose
             | ExprKind::DynamicAccess
-            | ExprKind::ModuleCall
+            | ExprKind::ModuleCall { .. }
             | ExprKind::Boolean
             | ExprKind::Declaration
             | ExprKind::RequireCondition
@@ -1542,7 +1542,7 @@ impl<B: BindingAddress> ExpressionReport<B> {
                 | ExprKind::For { .. }
                 | ExprKind::Wait
                 | ExprKind::Compose
-                | ExprKind::ModuleCall
+                | ExprKind::ModuleCall { .. }
                 | ExprKind::Boolean
                 | ExprKind::Declaration
                 | ExprKind::ProviderDeclaration

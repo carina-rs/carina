@@ -2,6 +2,7 @@
 //! reference rewriting.
 
 use crate::resource::ValueKind;
+use crate::validation::secret_uses::SecretUses;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -115,6 +116,7 @@ struct ModuleExpansionSource<'a> {
     parent_call_path: Option<&'a crate::resource::ExpandedCompositionCallPath>,
     caller_judgements:
         &'a HashMap<crate::parser::DeclarationLocation, crate::parser::retained::JudgedExpr>,
+    caller_secret_uses: Arc<SecretUses<AbsoluteBindingAddress>>,
 }
 
 impl<'a> ModuleExpansionSource<'a> {
@@ -123,6 +125,7 @@ impl<'a> ModuleExpansionSource<'a> {
             crate::parser::DeclarationLocation,
             crate::parser::retained::JudgedExpr,
         >,
+        caller_secret_uses: &SecretUses<AbsoluteBindingAddress>,
     ) -> Self {
         Self {
             module: None,
@@ -131,6 +134,7 @@ impl<'a> ModuleExpansionSource<'a> {
             scope: None,
             parent_call_path: None,
             caller_judgements,
+            caller_secret_uses: Arc::new(caller_secret_uses.clone()),
         }
     }
 }
@@ -176,6 +180,7 @@ struct ExpansionInput<'a> {
     scope: ModuleInstanceScope,
     parent_call_path: Option<crate::resource::ExpandedCompositionCallPath>,
     caller_judgements: ExpansionJudgements<'a>,
+    caller_secret_uses: Arc<SecretUses<AbsoluteBindingAddress>>,
     binding_index: Option<ExpansionBindings<'a>>,
 }
 
@@ -259,7 +264,7 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
                 instance_prefix,
                 binding_index,
                 resolved_bindings,
-                ModuleExpansionSource::imported(&ref_check.0),
+                ModuleExpansionSource::imported(&ref_check.judgements, &ref_check.secret_uses),
             )
             .map_err(|error| error.with_failing_call(call.id().clone()))?;
         if let Some(error) =
@@ -286,7 +291,7 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
                 instance_prefix,
                 binding_index,
                 resolved_bindings,
-                ModuleExpansionSource::imported(&ref_check.0),
+                ModuleExpansionSource::imported(&ref_check.judgements, &ref_check.secret_uses),
             )
             .map_err(|error| vec![error.with_failing_call(call.id().clone())])?;
         let errors = super::resolver::deferred_for_body_errors(&expanded)
@@ -335,6 +340,7 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
             scope,
             parent_call_path: expansion_source.parent_call_path.cloned(),
             caller_judgements: ExpansionJudgements::Borrowed(expansion_source.caller_judgements),
+            caller_secret_uses: expansion_source.caller_secret_uses,
             binding_index: binding_index.map(ExpansionBindings::Borrowed),
         };
         #[cfg(feature = "test-utils")]
@@ -463,6 +469,7 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
             scope: Some(&input.scope),
             parent_call_path: input.parent_call_path.as_ref(),
             caller_judgements: input.caller_judgements.get(),
+            caller_secret_uses: Arc::clone(&input.caller_secret_uses),
         };
         let call_source_file = call.source_file();
         let call_source_path = crate::utils::normalize_source_path(call_source_file)
@@ -1027,6 +1034,21 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
         instance
             .parser_binding_metadata
             .syntax
+            .instantiate_secret_arguments(
+                &input.caller_secret_uses,
+                authored_call.id(),
+                module_instance_scope.binding_identity(),
+                module.arguments.iter().map(|argument| {
+                    (
+                        argument.name.clone(),
+                        module_instance_scope
+                            .resolve(RelativeBindingName::new(argument.name.as_str())),
+                    )
+                }),
+            );
+        instance
+            .parser_binding_metadata
+            .syntax
             .expressions_mut()
             .bind_arguments(
                 &module_instance_scope,
@@ -1141,6 +1163,14 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
             scope: child_scope,
             parent_call_path: Some(prepared.expanded_call_path.clone()),
             caller_judgements: ExpansionJudgements::Shared(prepared.instance_judgements.clone()),
+            caller_secret_uses: Arc::new(
+                prepared
+                    .instance
+                    .parser_binding_metadata
+                    .syntax()
+                    .secret_uses()
+                    .clone(),
+            ),
             binding_index: Some(ExpansionBindings::Shared(
                 prepared.nested_binding_index.clone(),
             )),
@@ -1632,8 +1662,9 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
             call,
             &expanded_call,
             instance_prefix,
-            &super::resolver::RefCheckWitness(
-                call.arguments()
+            &super::resolver::RefCheckWitness {
+                judgements: call
+                    .arguments()
                     .filter_map(|(name, _)| {
                         call.id().argument_value_location(name).map(|location| {
                             (
@@ -1643,7 +1674,8 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
                         })
                     })
                     .collect(),
-            ),
+                secret_uses: SecretUses::default(),
+            },
             None,
             None,
         )
@@ -4981,7 +5013,7 @@ mod tests {
                         "instance",
                         None,
                         None,
-                        ModuleExpansionSource::imported(&HashMap::new()),
+                        ModuleExpansionSource::imported(&HashMap::new(), &SecretUses::default()),
                     )
                     .unwrap();
                 let DeferredForBody::ModuleCall(call) =

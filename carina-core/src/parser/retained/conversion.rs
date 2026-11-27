@@ -539,7 +539,7 @@ fn rejection<B: BindingAddress>(
             | ExprKind::Wait
             | ExprKind::Compose
             | ExprKind::DynamicAccess
-            | ExprKind::ModuleCall
+            | ExprKind::ModuleCall { .. }
             | ExprKind::Boolean
             | ExprKind::Declaration
             | ExprKind::RequireCondition
@@ -935,7 +935,7 @@ pub(crate) fn check<K: AssignmentKind, P: crate::resource::PlaceholderKind, B: B
         | ExprKind::Wait
         | ExprKind::Compose
         | ExprKind::DynamicAccess
-        | ExprKind::ModuleCall
+        | ExprKind::ModuleCall { .. }
         | ExprKind::Boolean
         | ExprKind::Declaration
         | ExprKind::RequireCondition

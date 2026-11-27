@@ -1067,6 +1067,16 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
     pub(crate) fn instantiate_secret_outputs(&mut self, instance: B) {
         self.secret_uses.instantiate_outputs(instance);
     }
+    pub(crate) fn instantiate_secret_arguments(
+        &mut self,
+        caller: &crate::validation::secret_uses::SecretUses<B>,
+        call: &super::ModuleCallId,
+        instance: B,
+        parameters: impl IntoIterator<Item = (String, B)>,
+    ) {
+        self.secret_uses
+            .instantiate_arguments(caller, call, instance, parameters);
+    }
     pub(crate) fn expressions_mut(&mut self) -> &mut super::retained::Expressions<B> {
         &mut self.expressions
     }

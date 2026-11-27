@@ -13298,10 +13298,10 @@ impl fmt::Display for BlockNameConflict {
 
 #[derive(Clone, Copy)]
 pub(crate) struct BlockFieldRef<'a> {
-    name: &'a str,
+    pub(crate) name: &'a str,
     block_name: Option<&'a str>,
-    field_type: &'a CompiledAttributeType,
-    child_ancestry: FieldAncestry,
+    pub(crate) field_type: &'a CompiledAttributeType,
+    pub(crate) child_ancestry: FieldAncestry,
 }
 
 pub(crate) struct BlockFields<'a> {
@@ -13357,7 +13357,7 @@ impl<'a> BlockFields<'a> {
         self.selected_field(key, is_list, defs)
             .map(|field| field.name)
     }
-    fn selected_field(
+    pub(crate) fn selected_field(
         &self,
         key: &str,
         is_list: bool,

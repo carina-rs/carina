@@ -4,10 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::parser::{
-    DeclarationLocation,
+    DeclarationLocation, ModuleCallId,
     retained::{ExprKind, ExprValue, ExpressionReport, Expressions, NodeId},
 };
 use crate::resource::{BindingAddress, PathSegment, RelativeBindingName};
+use crate::schema::{
+    BlockFields, CompiledAttributeType, CompiledResourceSchema, FieldAncestry, RawShape,
+    SchemaKind, SchemaRegistry,
+};
 
 /// Permission to evaluate one intrinsic at its judged attribute position.
 ///
@@ -34,6 +38,20 @@ impl AllowedSecretPosition {
 struct ModuleOutputKey<B> {
     instance: Option<B>,
     name: String,
+}
+
+/// Argument names and instance identities never share a string namespace.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ModuleArgumentKey<B> {
+    instance: B,
+    name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingModuleArgument<B> {
+    call: ModuleCallId,
+    name: String,
+    target: B,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -161,11 +179,110 @@ struct Read<B> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SecretLeaf<B> {
+struct SecretLeaf<B, P = AuthoredSecretPath> {
     binding: Option<B>,
     resource: DeclarationLocation,
-    path: Vec<Selector>,
+    path: P,
     location: DeclarationLocation,
+}
+
+/// Authored fields cannot participate in overlap checks. Only schema resolution
+/// can produce the canonical path accepted by that comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthoredSecretPath {
+    provider: String,
+    resource_type: String,
+    kind: SchemaKind,
+    segments: Vec<AuthoredSelector>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AuthoredSelector {
+    Field { name: String, is_list: bool },
+    Index(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CanonicalSecretPath(Vec<Selector>);
+
+enum PathSchema<'a> {
+    Resource(&'a CompiledResourceSchema),
+    Value(&'a CompiledAttributeType, FieldAncestry),
+    Unavailable,
+}
+
+impl AuthoredSecretPath {
+    fn resolve(&self, schemas: Option<&SchemaRegistry>) -> CanonicalSecretPath {
+        let schema = schemas
+            .and_then(|schemas| schemas.get(&self.provider, &self.resource_type, self.kind))
+            .map(|bound| bound.schema().as_schema());
+        let empty_defs = BTreeMap::new();
+        let defs = schema.map_or(&empty_defs, CompiledResourceSchema::defs);
+        let mut cursor = schema.map_or(PathSchema::Unavailable, PathSchema::Resource);
+        let mut path = Vec::with_capacity(self.segments.len());
+        for segment in &self.segments {
+            let fields = match cursor {
+                PathSchema::Resource(schema) => Some(BlockFields::for_resource(schema)),
+                PathSchema::Value(ty, ancestry) => {
+                    match ty.resolve_refs_with_defs(defs).as_attr().raw_shape() {
+                        RawShape::Struct { fields, .. } => {
+                            Some(BlockFields::for_struct(fields, ancestry))
+                        }
+                        _ => None,
+                    }
+                }
+                PathSchema::Unavailable => None,
+            };
+            let (selector, next) = match segment {
+                AuthoredSelector::Field { name, is_list } => {
+                    if let Some(field) = fields
+                        .as_ref()
+                        .and_then(|fields| fields.selected_field(name, *is_list, defs))
+                    {
+                        (
+                            Selector::Key(field.name.to_string()),
+                            PathSchema::Value(field.field_type, field.child_ancestry),
+                        )
+                    } else if let PathSchema::Value(ty, ancestry) = cursor
+                        && let RawShape::Map { value, .. } =
+                            ty.resolve_refs_with_defs(defs).as_attr().raw_shape()
+                    {
+                        (
+                            Selector::Key(name.clone()),
+                            PathSchema::Value(value, ancestry),
+                        )
+                    } else {
+                        // Without a field schema, any list-valued authored key
+                        // could be a block alias. Keep its canonical identity
+                        // unknown rather than comparing the authored spelling.
+                        let key = if *is_list {
+                            Selector::Dynamic
+                        } else {
+                            Selector::Key(name.clone())
+                        };
+                        (key, PathSchema::Unavailable)
+                    }
+                }
+                AuthoredSelector::Index(index) => {
+                    let next = match cursor {
+                        PathSchema::Value(ty, ancestry) => {
+                            match ty.resolve_refs_with_defs(defs).as_attr().raw_shape() {
+                                RawShape::List { element_type, .. } => {
+                                    PathSchema::Value(element_type, ancestry)
+                                }
+                                _ => PathSchema::Unavailable,
+                            }
+                        }
+                        _ => PathSchema::Unavailable,
+                    };
+                    (Selector::Index(*index), next)
+                }
+            };
+            path.push(selector);
+            cursor = next;
+        }
+        CanonicalSecretPath(path)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +310,9 @@ pub(crate) struct SecretUses<B: BindingAddress = RelativeBindingName> {
     aliases: BTreeMap<B, B>,
     // Output selectors occupy a separate namespace from module-local lets.
     module_outputs: BTreeMap<ModuleOutputKey<B>, B>,
+    pending_module_arguments: Vec<PendingModuleArgument<B>>,
+    module_arguments: BTreeMap<ModuleArgumentKey<B>, B>,
+    module_parameters: BTreeMap<B, ModuleArgumentKey<B>>,
 }
 
 impl<B: BindingAddress> Default for SecretUses<B> {
@@ -208,6 +328,9 @@ impl<B: BindingAddress> Default for SecretUses<B> {
             calls: Vec::new(),
             aliases: BTreeMap::new(),
             module_outputs: BTreeMap::new(),
+            pending_module_arguments: Vec::new(),
+            module_arguments: BTreeMap::new(),
+            module_parameters: BTreeMap::new(),
         }
     }
 }
@@ -226,6 +349,10 @@ impl<B: BindingAddress> SecretUses<B> {
         self.calls.extend(other.calls);
         self.aliases.extend(other.aliases);
         self.module_outputs.extend(other.module_outputs);
+        self.pending_module_arguments
+            .extend(other.pending_module_arguments);
+        self.module_arguments.extend(other.module_arguments);
+        self.module_parameters.extend(other.module_parameters);
     }
 
     pub(crate) fn map_bindings<C: BindingAddress>(
@@ -304,6 +431,41 @@ impl<B: BindingAddress> SecretUses<B> {
                     )
                 })
                 .collect(),
+            pending_module_arguments: self
+                .pending_module_arguments
+                .into_iter()
+                .map(|argument| PendingModuleArgument {
+                    call: argument.call,
+                    name: argument.name,
+                    target: map(argument.target),
+                })
+                .collect(),
+            module_arguments: self
+                .module_arguments
+                .into_iter()
+                .map(|(key, target)| {
+                    (
+                        ModuleArgumentKey {
+                            instance: map(key.instance),
+                            name: key.name,
+                        },
+                        map(target),
+                    )
+                })
+                .collect(),
+            module_parameters: self
+                .module_parameters
+                .into_iter()
+                .map(|(binding, key)| {
+                    (
+                        map(binding),
+                        ModuleArgumentKey {
+                            instance: map(key.instance),
+                            name: key.name,
+                        },
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -326,7 +488,49 @@ impl<B: BindingAddress> SecretUses<B> {
             .collect();
     }
 
+    pub(crate) fn instantiate_arguments(
+        &mut self,
+        caller: &Self,
+        call: &ModuleCallId,
+        instance: B,
+        parameters: impl IntoIterator<Item = (String, B)>,
+    ) {
+        for (name, binding) in parameters {
+            let key = ModuleArgumentKey {
+                instance: instance.clone(),
+                name,
+            };
+            if let Some(argument) = caller
+                .pending_module_arguments
+                .iter()
+                .find(|argument| &argument.call == call && argument.name == key.name)
+            {
+                self.module_arguments
+                    .insert(key.clone(), argument.target.clone());
+            }
+            self.module_parameters.insert(binding, key);
+        }
+    }
+
     pub(crate) fn judge(&self, types: Option<&ExpressionReport<B>>) -> SecretUseReport {
+        self.judge_with_schemas(types, None)
+    }
+
+    pub(crate) fn judge_with_schemas(
+        &self,
+        types: Option<&ExpressionReport<B>>,
+        schemas: Option<&SchemaRegistry>,
+    ) -> SecretUseReport {
+        let leaves = self
+            .leaves
+            .iter()
+            .map(|leaf| SecretLeaf {
+                binding: leaf.binding.clone(),
+                resource: leaf.resource.clone(),
+                path: leaf.path.resolve(schemas),
+                location: leaf.location.clone(),
+            })
+            .collect::<Vec<_>>();
         let mut summaries = self.parameters.clone();
         // The language rejects recursive functions. Ignore cyclic forwarding
         // edges in recovery inventories too, so malformed syntax cannot grow
@@ -396,7 +600,7 @@ impl<B: BindingAddress> SecretUses<B> {
             );
         }
         for read in &self.reads {
-            self.check_read(&read.selected, &read.location, &mut findings);
+            self.check_read(&read.selected, &read.location, &leaves, &mut findings);
         }
         for call in &self.calls {
             let Some(reads) = summaries.get(self.follow_alias(&call.callee)) else {
@@ -407,7 +611,7 @@ impl<B: BindingAddress> SecretUses<B> {
                     continue;
                 };
                 selected.path.extend(path.iter().cloned());
-                self.check_read(&selected, &call.location, &mut findings);
+                self.check_read(&selected, &call.location, &leaves, &mut findings);
             }
         }
         let mut seen = HashSet::new();
@@ -435,6 +639,7 @@ impl<B: BindingAddress> SecretUses<B> {
         &self,
         selected: &SelectedPath<B>,
         location: &DeclarationLocation,
+        leaves: &[SecretLeaf<B, CanonicalSecretPath>],
         findings: &mut Vec<SecretUseFinding>,
     ) {
         let ReadRoot::Binding(binding) = &selected.root else {
@@ -459,8 +664,7 @@ impl<B: BindingAddress> SecretUses<B> {
         if path.is_empty() {
             return;
         }
-        if self
-            .leaves
+        if leaves
             .iter()
             .any(|leaf| leaf.binding.as_ref() == Some(binding) && paths_overlap(path, &leaf.path))
         {
@@ -474,7 +678,11 @@ impl<B: BindingAddress> SecretUses<B> {
     fn follow_alias<'a>(&'a self, mut binding: &'a B) -> &'a B {
         let mut seen = HashSet::new();
         while seen.insert(binding) {
-            let Some(target) = self.aliases.get(binding) else {
+            let Some(target) = self.aliases.get(binding).or_else(|| {
+                self.module_parameters
+                    .get(binding)
+                    .and_then(|key| self.module_arguments.get(key))
+            }) else {
                 break;
             };
             binding = target;
@@ -506,9 +714,9 @@ impl<B: BindingAddress> SecretUses<B> {
     }
 }
 
-fn paths_overlap(read: &[Selector], secret: &[Selector]) -> bool {
+fn paths_overlap(read: &[Selector], secret: &CanonicalSecretPath) -> bool {
     read.iter()
-        .zip(secret)
+        .zip(&secret.0)
         .all(|(a, b)| a == b || matches!(a, Selector::Dynamic) || matches!(b, Selector::Dynamic))
 }
 
@@ -640,11 +848,24 @@ impl Collector {
                     ExprKind::Access(_) | ExprKind::DynamicAccess if index == 0 => {
                         next.selected_operand = true
                     }
-                    ExprKind::Resource { .. } if child.authored_attribute_value().is_some() => {
+                    ExprKind::Resource {
+                        provider,
+                        resource_type,
+                        read,
+                    } if child.authored_attribute_value().is_some() => {
                         next.spine = Some(SecretLeaf {
                             binding: context.binding.clone(),
                             resource: node.location().clone(),
-                            path: Vec::new(),
+                            path: AuthoredSecretPath {
+                                provider: provider.clone(),
+                                resource_type: resource_type.clone(),
+                                kind: if *read {
+                                    SchemaKind::DataSource
+                                } else {
+                                    SchemaKind::Resource
+                                },
+                                segments: Vec::new(),
+                            },
                             location: node.location().clone(),
                         });
                     }
@@ -657,7 +878,8 @@ impl Collector {
                             .as_mut()
                             .expect("literal spine")
                             .path
-                            .push(Selector::Index(index as i64));
+                            .segments
+                            .push(AuthoredSelector::Index(index as i64));
                     }
                     ExprKind::Sink { name } if context.spine.is_some() => {
                         if node
@@ -669,7 +891,11 @@ impl Collector {
                                 .as_mut()
                                 .expect("literal spine")
                                 .path
-                                .push(Selector::Key(name.transport_identity().to_string()));
+                                .segments
+                                .push(AuthoredSelector::Field {
+                                    name: name.transport_identity().to_string(),
+                                    is_list: literal_list(child),
+                                });
                             next.position = true;
                         }
                     }
@@ -799,9 +1025,7 @@ impl Collector {
                 location: node.location().clone(),
             });
         }
-        if matches!(kind, ExprKind::ModuleCall)
-            && let Some(instance) = &context.binding
-        {
+        if let ExprKind::ModuleCall { call } = kind {
             for (name, id) in node.authored_module_arguments() {
                 if let Some(Facts {
                     selected:
@@ -813,10 +1037,13 @@ impl Collector {
                 }) = self.facts.get(id)
                     && path.is_empty()
                 {
-                    self.out.aliases.insert(
-                        RelativeBindingName::new(format!("{}.{name}", instance.as_str())),
-                        target.clone(),
-                    );
+                    self.out
+                        .pending_module_arguments
+                        .push(PendingModuleArgument {
+                            call: call.as_ref().clone(),
+                            name: name.clone(),
+                            target: target.clone(),
+                        });
                 }
             }
         }
@@ -864,6 +1091,15 @@ impl Collector {
             }
         }
     }
+}
+
+fn literal_list(mut node: &ExprValue) -> bool {
+    while matches!(node.authored_kind(), ExprKind::Alias | ExprKind::Parens)
+        && let Some(child) = node.authored_children().first()
+    {
+        node = child;
+    }
+    matches!(node.authored_kind(), ExprKind::List)
 }
 
 #[cfg(test)]
