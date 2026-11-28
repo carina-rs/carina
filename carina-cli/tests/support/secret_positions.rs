@@ -188,6 +188,22 @@ macro_rules! secret_position_cases {
             Fixture::resource(r#"items = [secret("PXold9")]"#)
         );
         $case!(
+            ref_public_attr_of_list_field_secret,
+            true,
+            Fixture::new(
+                source(r#"rules = [{ action = secret("PXold9") }]"#)
+                    + &resource("comment = src.name")
+            )
+        );
+        $case!(
+            ref_secret_leaf_of_list_field_secret,
+            false,
+            Fixture::new(
+                source(r#"rules = [{ action = secret("PXold9") }]"#)
+                    + &resource("comment = src.rules[0].action")
+            ).secret_reference()
+        );
+        $case!(
             a_attr,
             true,
             Fixture::resource(r#"  comment = secret("PXold9")"#)

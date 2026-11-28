@@ -561,14 +561,29 @@ type each bullet names; read that type's rustdoc for the details.
   `Replace`. When an Update happens, every other updatable desired attribute
   that is write-only or write-only-bearing is re-sent as `PatchOp::Reassert`
   alongside the change (carina#3981, carina#3984).
-- **Observed secret protection** (carina#4479, carina#4589):
+- **Observed secret protection** (carina#4479): `value::SecretProtection`,
+  `ObservationStateAuthority` and `ProtectedObservations` hold the projection
+  and authority rules (private constructors, value_observed_secret_tests).
+  Any crate may decode a state document into an authority; this does not
+  authenticate its bytes or backend origin. Maps match keys one to one:
+  missing keys, including write-only secrets, and extra observed keys never
+  widen protection, and unmatched observed keys stay ordinary.
+  Dispatch rules consume the separate `RuleUpdatePatch` with the existing lenient
+  kind and positional annotation. Diagnostics and `RedactionSet` consume
+  `DiagnosticUpdatePatch` with output protection: enroll every string classified
+  secret in the actual sent patch, including matching leaves and Whole units.
+  Output promotion must not affect reference bindings or ordinary data-source read
+  attributes. Preserve state merge policy and structured event coverage
+  (`Unclassified` for updates).
+- **Authored secret positions** (carina#4589):
   `validation/secret_uses.rs` judges authored positions and forbidden reads;
   ordinary expressions, value bindings and module interfaces remain public.
   `PublicValue::admit` rejects protected values at ordinary expression boundaries.
   `SecretPayload` has two mint authorities: `AllowedSecretPosition` for authored
   calls and `SecretPayload::from_observation` for persisted/observed protection.
   Known map/list payloads fail validation; `AllowedSecretPosition::seal` is the
-  single runtime Q3 seal for unresolved payloads, before live or saved apply.
+  single runtime check rejecting map/list payloads whose type was unknown at
+  validate, before live or saved apply.
   Observation output protection grants no permission to read protected attributes.
   See the type rustdoc for [AllowedSecretPosition](carina-core/src/validation/secret_uses.rs),
   [PublicValue](carina-core/src/resource/public_value.rs) and

@@ -865,7 +865,10 @@ mod secret_duplicate_tests {
                 crate::parser::parse_syntax_inventory(&source, std::path::Path::new("test.crn"))
                     .unwrap()
                     .syntax()
-                    .secret_use_findings();
+                    .judge_with_schemas(
+                        None,
+                        crate::validation::secret_uses::SecretUseSchemaSource::Unavailable,
+                    );
             assert!(
                 positions
                     .findings()

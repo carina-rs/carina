@@ -1773,19 +1773,6 @@ impl DiagnosticRun<'_> {
             .map(|parsed| &parsed.parser_binding_metadata)
             .or(recovered_metadata.as_ref());
         if let Some(metadata) = buffer_metadata {
-            for finding in metadata.syntax().secret_use_findings().findings() {
-                if let Some(mut diagnostic) = render_merged(
-                    doc,
-                    &carina_core::parser::Located::new(finding.location().clone(), ()),
-                    DiagnosticSeverity::ERROR,
-                    finding.message().to_string(),
-                ) {
-                    diagnostic.code = Some(tower_lsp::lsp_types::NumberOrString::String(
-                        finding.code().to_string(),
-                    ));
-                    diagnostics.push(diagnostic);
-                }
-            }
             for finding in carina_core::validation::resource_directive_findings(metadata) {
                 if let Some(diagnostic) = render_merged(
                     doc,
@@ -2220,6 +2207,33 @@ impl DiagnosticRun<'_> {
                 DiagnosticSeverity::ERROR,
                 finding.detail().to_string(),
             ));
+        }
+
+        // A failed semantic parse has no retained judgement. Recover through
+        // the same judge with the engine's schema registry, never a provisional
+        // schema-less judgement before directory analysis.
+        if current_parsed.is_none()
+            && let Some(metadata) = buffer_metadata
+        {
+            let report = metadata.syntax().judge_with_schemas(
+                None,
+                carina_core::validation::secret_uses::SecretUseSchemaSource::Available(
+                    &self.schemas,
+                ),
+            );
+            for finding in report.findings() {
+                if let Some(mut diagnostic) = render_merged(
+                    doc,
+                    &carina_core::parser::Located::new(finding.location().clone(), ()),
+                    DiagnosticSeverity::ERROR,
+                    finding.message().to_string(),
+                ) {
+                    diagnostic.code = Some(tower_lsp::lsp_types::NumberOrString::String(
+                        finding.code().to_string(),
+                    ));
+                    diagnostics.push(diagnostic);
+                }
+            }
         }
 
         // Semantic analysis on parsed file

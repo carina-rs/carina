@@ -1363,8 +1363,10 @@ impl<'a, E, D, B: BindingAddress> JudgedFile<'a, E, D, B> {
             self.file
                 .parser_binding_metadata
                 .syntax()
-                .secret_uses()
-                .judge_with_schemas(Some(self.report()), Some(self.schemas))
+                .judge_with_schemas(
+                    Some(self.report()),
+                    crate::validation::secret_uses::SecretUseSchemaSource::Available(self.schemas),
+                )
         })
     }
     pub fn has_user_functions(&self) -> bool {

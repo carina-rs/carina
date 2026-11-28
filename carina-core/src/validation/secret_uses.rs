@@ -127,6 +127,139 @@ impl SecretUseReport {
     }
 }
 
+/// The caller must state which schemas own a secret-use judgement.
+/// Missing resource schemas retain conservative, unknown block-alias selectors.
+#[derive(Clone, Copy)]
+pub enum SecretUseSchemaSource<'a> {
+    Available(&'a SchemaRegistry),
+    Unavailable,
+}
+
+impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
+    /// Judge authored positions and reads without evaluating expressions.
+    /// CLI and editor analysis consume this through `JudgedFile::secret_uses`;
+    /// recovery callers must also state their schema source explicitly.
+    pub fn judge_with_schemas(
+        &self,
+        types: Option<&ExpressionReport<B>>,
+        schemas: SecretUseSchemaSource<'_>,
+    ) -> SecretUseReport {
+        let uses = self.secret_uses();
+        let leaves = uses
+            .leaves
+            .iter()
+            .map(|leaf| SecretLeaf {
+                binding: leaf.binding.clone(),
+                resource: leaf.resource.clone(),
+                path: leaf.path.resolve(schemas),
+                location: leaf.location.clone(),
+            })
+            .collect::<Vec<_>>();
+        let mut summaries = uses.parameters.clone();
+        // The language rejects recursive functions. Ignore cyclic forwarding
+        // edges in recovery inventories too, so malformed syntax cannot grow
+        // selectors forever. No evaluation or activation/depth budget is used.
+        let cyclic = |caller: &B, callee: &B| {
+            let mut pending = vec![uses.follow_alias(callee)];
+            let mut seen = HashSet::new();
+            while let Some(function) = pending.pop() {
+                if function == caller {
+                    return true;
+                }
+                if seen.insert(function) {
+                    pending.extend(
+                        uses.calls
+                            .iter()
+                            .filter(|call| call.caller.as_ref() == Some(function))
+                            .map(|call| uses.follow_alias(&call.callee)),
+                    );
+                }
+            }
+            false
+        };
+        let edges = uses
+            .calls
+            .iter()
+            .filter(|call| {
+                call.caller
+                    .as_ref()
+                    .is_some_and(|caller| !cyclic(caller, &call.callee))
+            })
+            .collect::<Vec<_>>();
+        loop {
+            let mut changed = false;
+            for call in &edges {
+                let Some(callee) = summaries.get(uses.follow_alias(&call.callee)).cloned() else {
+                    continue;
+                };
+                for (index, path) in callee {
+                    let Some(argument) = uses.call_argument(call, index) else {
+                        continue;
+                    };
+                    if let ReadRoot::Parameter(parameter) = argument.root {
+                        let mut selected = argument.path.clone();
+                        selected.extend(path);
+                        changed |= summaries
+                            .entry(call.caller.clone().expect("forwarding edge"))
+                            .or_default()
+                            .insert((parameter, selected));
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut findings = uses.positions.clone();
+        if let Some(types) = types {
+            let collections = types.collection_node_ids();
+            findings.extend(
+                uses.payloads
+                    .iter()
+                    .filter(|(id, _)| collections.contains(id))
+                    .map(|(_, location)| SecretUseFinding {
+                        location: location.clone(),
+                        code: SecretUseCode::SecretPosition,
+                    }),
+            );
+        }
+        for read in &uses.reads {
+            uses.check_read(&read.selected, &read.location, &leaves, &mut findings);
+        }
+        for call in &uses.calls {
+            let Some(reads) = summaries.get(uses.follow_alias(&call.callee)) else {
+                continue;
+            };
+            for (index, path) in reads {
+                let Some(mut selected) = uses.call_argument(call, *index) else {
+                    continue;
+                };
+                selected.path.extend(path.iter().cloned());
+                uses.check_read(&selected, &call.location, &leaves, &mut findings);
+            }
+        }
+        let mut seen = HashSet::new();
+        findings.retain(|finding| seen.insert(finding.clone()));
+        findings.sort_by(|a, b| {
+            let a_span = a.location.span();
+            let b_span = b.location.span();
+            (
+                a.location.file().path(),
+                a_span.start_line(),
+                a_span.start_column(),
+                a.code(),
+            )
+                .cmp(&(
+                    b.location.file().path(),
+                    b_span.start_line(),
+                    b_span.start_column(),
+                    b.code(),
+                ))
+        });
+        SecretUseReport { findings }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Selector {
     Key(String),
@@ -212,10 +345,13 @@ enum PathSchema<'a> {
 }
 
 impl AuthoredSecretPath {
-    fn resolve(&self, schemas: Option<&SchemaRegistry>) -> CanonicalSecretPath {
-        let schema = schemas
-            .and_then(|schemas| schemas.get(&self.provider, &self.resource_type, self.kind))
-            .map(|bound| bound.schema().as_schema());
+    fn resolve(&self, schemas: SecretUseSchemaSource<'_>) -> CanonicalSecretPath {
+        let schema = match schemas {
+            SecretUseSchemaSource::Available(schemas) => schemas
+                .get(&self.provider, &self.resource_type, self.kind)
+                .map(|bound| bound.schema().as_schema()),
+            SecretUseSchemaSource::Unavailable => None,
+        };
         let empty_defs = BTreeMap::new();
         let defs = schema.map_or(&empty_defs, CompiledResourceSchema::defs);
         let mut cursor = schema.map_or(PathSchema::Unavailable, PathSchema::Resource);
@@ -510,129 +646,6 @@ impl<B: BindingAddress> SecretUses<B> {
             }
             self.module_parameters.insert(binding, key);
         }
-    }
-
-    pub(crate) fn judge(&self, types: Option<&ExpressionReport<B>>) -> SecretUseReport {
-        self.judge_with_schemas(types, None)
-    }
-
-    pub(crate) fn judge_with_schemas(
-        &self,
-        types: Option<&ExpressionReport<B>>,
-        schemas: Option<&SchemaRegistry>,
-    ) -> SecretUseReport {
-        let leaves = self
-            .leaves
-            .iter()
-            .map(|leaf| SecretLeaf {
-                binding: leaf.binding.clone(),
-                resource: leaf.resource.clone(),
-                path: leaf.path.resolve(schemas),
-                location: leaf.location.clone(),
-            })
-            .collect::<Vec<_>>();
-        let mut summaries = self.parameters.clone();
-        // The language rejects recursive functions. Ignore cyclic forwarding
-        // edges in recovery inventories too, so malformed syntax cannot grow
-        // selectors forever. No evaluation or activation/depth budget is used.
-        let cyclic = |caller: &B, callee: &B| {
-            let mut pending = vec![self.follow_alias(callee)];
-            let mut seen = HashSet::new();
-            while let Some(function) = pending.pop() {
-                if function == caller {
-                    return true;
-                }
-                if seen.insert(function) {
-                    pending.extend(
-                        self.calls
-                            .iter()
-                            .filter(|call| call.caller.as_ref() == Some(function))
-                            .map(|call| self.follow_alias(&call.callee)),
-                    );
-                }
-            }
-            false
-        };
-        let edges = self
-            .calls
-            .iter()
-            .filter(|call| {
-                call.caller
-                    .as_ref()
-                    .is_some_and(|caller| !cyclic(caller, &call.callee))
-            })
-            .collect::<Vec<_>>();
-        loop {
-            let mut changed = false;
-            for call in &edges {
-                let Some(callee) = summaries.get(self.follow_alias(&call.callee)).cloned() else {
-                    continue;
-                };
-                for (index, path) in callee {
-                    let Some(argument) = self.call_argument(call, index) else {
-                        continue;
-                    };
-                    if let ReadRoot::Parameter(parameter) = argument.root {
-                        let mut selected = argument.path.clone();
-                        selected.extend(path);
-                        changed |= summaries
-                            .entry(call.caller.clone().expect("forwarding edge"))
-                            .or_default()
-                            .insert((parameter, selected));
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        let mut findings = self.positions.clone();
-        if let Some(types) = types {
-            let collections = types.collection_node_ids();
-            findings.extend(
-                self.payloads
-                    .iter()
-                    .filter(|(id, _)| collections.contains(id))
-                    .map(|(_, location)| SecretUseFinding {
-                        location: location.clone(),
-                        code: SecretUseCode::SecretPosition,
-                    }),
-            );
-        }
-        for read in &self.reads {
-            self.check_read(&read.selected, &read.location, &leaves, &mut findings);
-        }
-        for call in &self.calls {
-            let Some(reads) = summaries.get(self.follow_alias(&call.callee)) else {
-                continue;
-            };
-            for (index, path) in reads {
-                let Some(mut selected) = self.call_argument(call, *index) else {
-                    continue;
-                };
-                selected.path.extend(path.iter().cloned());
-                self.check_read(&selected, &call.location, &leaves, &mut findings);
-            }
-        }
-        let mut seen = HashSet::new();
-        findings.retain(|finding| seen.insert(finding.clone()));
-        findings.sort_by(|a, b| {
-            let a_span = a.location.span();
-            let b_span = b.location.span();
-            (
-                a.location.file().path(),
-                a_span.start_line(),
-                a_span.start_column(),
-                a.code(),
-            )
-                .cmp(&(
-                    b.location.file().path(),
-                    b_span.start_line(),
-                    b_span.start_column(),
-                    b.code(),
-                ))
-        });
-        SecretUseReport { findings }
     }
 
     fn check_read(

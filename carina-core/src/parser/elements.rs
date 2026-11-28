@@ -1060,10 +1060,6 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
     pub(crate) fn secret_uses(&self) -> &crate::validation::secret_uses::SecretUses<B> {
         &self.secret_uses
     }
-    /// Syntax-only findings remain available when semantic parsing recovers.
-    pub fn secret_use_findings(&self) -> crate::validation::secret_uses::SecretUseReport {
-        self.secret_uses.judge(None)
-    }
     pub(crate) fn instantiate_secret_outputs(&mut self, instance: B) {
         self.secret_uses.instantiate_outputs(instance);
     }

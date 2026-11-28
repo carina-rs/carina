@@ -1833,7 +1833,10 @@ mod assert_known_attribute_tests {
         let rendered = crate::executor::render_error_chain(error.as_error());
         assert!(!rendered.contains("private_"), "{rendered}");
         assert!(!format!("{error:?}").contains("private_"));
-        assert!(!rendered.is_empty());
+        assert_eq!(
+            rendered,
+            "Attribute 'password': invalid value inside secret(...)\ncaused by: invalid value inside secret(...)"
+        );
     }
 
     #[test]

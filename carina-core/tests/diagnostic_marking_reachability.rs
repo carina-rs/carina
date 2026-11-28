@@ -6,6 +6,7 @@ use carina_core::{
         ProviderContext, parse_file, parse_syntax_inventory, resolve_resource_refs_with_config,
     },
     resource::{DeferredValue, Value},
+    validation::secret_uses::SecretUseSchemaSource,
 };
 
 #[test]
@@ -71,7 +72,9 @@ fn real_secret_expression_shapes_preserve_diagnostic_boundaries() {
         let source =
             format!("fn identity(x) {{ x }}\nmock.test.resource {{ comment = {expression} }}\n");
         let syntax = parse_syntax_inventory(&source, std::path::Path::new("main.crn")).unwrap();
-        let findings = syntax.syntax().secret_use_findings();
+        let findings = syntax
+            .syntax()
+            .judge_with_schemas(None, SecretUseSchemaSource::Unavailable);
         if !findings.findings().is_empty() {
             assert!(
                 findings

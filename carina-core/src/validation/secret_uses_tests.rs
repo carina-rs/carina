@@ -14,7 +14,7 @@ fn syntax(source: &str, path: &str) -> SyntaxInventory {
 }
 
 fn report(source: &str) -> SecretUseReport {
-    syntax(source, "main.crn").secret_uses().judge(None)
+    syntax(source, "main.crn").judge_with_schemas(None, SecretUseSchemaSource::Unavailable)
 }
 
 fn assert_codes(source: &str, codes: &[&str]) {
@@ -43,7 +43,9 @@ macro_rules! case {
                         .clone(),
                 );
             }
-            let report = inventory.secret_uses().judge(None);
+            let schemas = block_alias_schemas();
+            let report =
+                inventory.judge_with_schemas(None, SecretUseSchemaSource::Available(&schemas));
             if let Some(code) = fixture.expected_code {
                 assert!(
                     report
@@ -67,6 +69,30 @@ macro_rules! case {
 }
 
 fixtures::secret_position_cases!(case);
+
+#[test]
+fn unavailable_schemas_match_retained_judgement_with_an_empty_registry() {
+    let config = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    let schemas = crate::schema::SchemaRegistry::new();
+    for read in ["src.name", "src.rules[0].action"] {
+        let text = source(r#"rules = [{ action = secret("x") }]"#)
+            + &resource(&format!("comment = {read}"));
+        let parsed = crate::parser::parse(&text, &config).unwrap();
+        let unavailable = parsed
+            .parser_binding_metadata
+            .syntax()
+            .judge_with_schemas(None, SecretUseSchemaSource::Unavailable);
+        let retained = crate::config_loader::load_buffer_configuration(&parsed, &schemas, &config);
+        assert_eq!(
+            unavailable.findings(),
+            retained.judged().secret_uses().findings()
+        );
+        // With no schema, a list-valued field might be a block alias. Both
+        // paths conservatively reject an overlapping read, even of src.name.
+        assert_eq!(unavailable.findings().len(), 1);
+        assert_eq!(unavailable.findings()[0].code(), "secret-reference");
+    }
+}
 
 #[test]
 fn unused_function_and_unselected_branch_are_walked() {
@@ -218,7 +244,7 @@ fn parameter_reads_reach_a_fixed_point_across_sibling_functions() {
         &(source(r#"comment = secret("x")"#) + &resource("comment = outer(src)")),
         "main.crn",
     ));
-    let report = inventory.secret_uses().judge(None);
+    let report = inventory.judge_with_schemas(None, SecretUseSchemaSource::Unavailable);
     assert_eq!(report.findings().len(), 1);
     assert_eq!(report.findings()[0].code(), "secret-reference");
     assert_eq!(
@@ -287,7 +313,7 @@ fn module_instances_keep_distinct_resource_and_function_identities() {
                 .map_bindings(&mut |binding| scope.resolve(binding)),
         );
     }
-    let report = expanded.secret_uses().judge(None);
+    let report = expanded.judge_with_schemas(None, SecretUseSchemaSource::Unavailable);
     // Source diagnostics deduplicate identical module-template locations.
     assert_eq!(report.findings().len(), 1);
     assert_eq!(report.findings()[0].code(), "secret-reference");
@@ -353,7 +379,10 @@ fn annotations_and_summaries_are_collected_without_projections() {
     let uses = inventory.secret_uses();
     assert_eq!(uses.leaves.len(), 1);
     assert_eq!(
-        uses.leaves[0].path.resolve(None).0,
+        uses.leaves[0]
+            .path
+            .resolve(SecretUseSchemaSource::Unavailable)
+            .0,
         vec![
             Selector::Key("tags".into()),
             Selector::Key("private".into())
@@ -392,7 +421,7 @@ fn named_module_handle_arguments_resolve_through_syntax() {
         [("r".into(), scope.resolve(RelativeBindingName::new("r")))],
     );
     inventory.extend(template);
-    let report = inventory.secret_uses().judge(None);
+    let report = inventory.judge_with_schemas(None, SecretUseSchemaSource::Unavailable);
     assert_eq!(report.findings().len(), 1);
     assert_eq!(report.findings()[0].code(), "secret-reference");
 }
@@ -422,7 +451,7 @@ fn module_handle_outputs_select_public_and_private_siblings() {
             "main.crn",
         ).map_bindings(&mut |binding| root.resolve(binding));
         inventory.extend(template.clone());
-        let report = inventory.secret_uses().judge(None);
+        let report = inventory.judge_with_schemas(None, SecretUseSchemaSource::Unavailable);
         assert_eq!(report.findings().len(), usize::from(rejects), "{report:?}");
     }
     // A public output named `src` must not redirect a module-local read of
@@ -437,7 +466,7 @@ fn module_handle_outputs_select_public_and_private_siblings() {
     ).map_bindings(&mut |binding| scope.resolve(binding));
     collision_template.instantiate_secret_outputs(scope.binding_identity());
     inventory.extend(collision_template);
-    let report = inventory.secret_uses().judge(None);
+    let report = inventory.judge_with_schemas(None, SecretUseSchemaSource::Unavailable);
     assert_eq!(report.findings().len(), 1, "{report:?}");
     assert_eq!(
         report.findings()[0].location().file().path(),
@@ -507,8 +536,7 @@ fn known_collection_payloads_are_rejected_by_type_without_evaluation() {
         let report = parsed
             .parser_binding_metadata
             .syntax()
-            .secret_uses()
-            .judge(Some(&types));
+            .judge_with_schemas(Some(&types), SecretUseSchemaSource::Unavailable);
         assert_eq!(report.findings().len(), 1, "{report:?}");
         assert_eq!(report.findings()[0].code(), "secret-position");
     }
