@@ -7380,11 +7380,20 @@ let selected = parts[secret("hunter2")]
     std::fs::write(directory.path().join("main.crn"), source).unwrap();
 
     let diagnostics = analyze_with_buffer(&test_engine(), directory.path(), "main.crn", source);
-    assert!(
-        diagnostics.iter().any(|diagnostic| diagnostic
-            .message
-            .contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string())),
-        "missing invalid-subscript diagnostic: {diagnostics:#?}",
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    assert_eq!(
+        diagnostics[0].code,
+        Some(tower_lsp::lsp_types::NumberOrString::String(
+            "secret-position".into()
+        ))
+    );
+    assert_eq!(
+        diagnostics[0].message,
+        carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
+    );
+    assert_eq!(
+        diagnostics[0].range,
+        Range::new(Position::new(2, 21), Position::new(2, 38))
     );
     assert!(
         diagnostics
@@ -11857,9 +11866,23 @@ fn lsp_nested_secret_value_constraint_diagnostic_is_masked() {
         .collect::<Vec<_>>()
         .join("\n");
 
-    assert!(
-        rendered.contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string()),
-        "diagnostics: {rendered}"
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    assert_eq!(
+        diagnostics[0].code,
+        Some(tower_lsp::lsp_types::NumberOrString::String(
+            "secret-position".into()
+        ))
+    );
+    assert_eq!(
+        diagnostics[0].message,
+        carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
+    );
+    assert_eq!(
+        diagnostics[0].range,
+        Range::new(
+            Position::new(1, 15),
+            Position::new(1, 15 + format!("secret('{plaintext}')").len() as u32)
+        )
     );
     assert!(
         !rendered.contains(plaintext),

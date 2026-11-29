@@ -537,8 +537,13 @@ mod condition_timing {
     fn secret_condition_is_rejected_before_evaluation() {
         let error = parse("if_secret_runtime").unwrap_err();
         assert!(
-            error.contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string())
+            error.contains(&format!(
+                "main.crn:2:17: [secret-position] {}",
+                carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
+            )),
+            "{error}"
         );
+        assert!(!error.contains("secret(role.identifier)"));
     }
     #[test]
     fn immediate_env_failure_keeps_main_evaluation_diagnostic() {

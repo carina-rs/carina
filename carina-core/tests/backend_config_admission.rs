@@ -85,8 +85,8 @@ fn backend_config_directory_admits_before_concrete_extraction() {
         ("backend gcs {}", "Unsupported backend type: gcs"),
         ("backend local { path = missing.path }", "Type mismatch"),
         (
-            "backend local { path = secret('do-not-show') }",
-            "Type mismatch",
+            "backend local { path = 42 }",
+            "Type mismatch: expected String, got Int",
         ),
         (
             "backend s3 { bucket = 'b' key = 'k' encrypt = missing.flag region = missing.region }",
@@ -97,8 +97,7 @@ fn backend_config_directory_admits_before_concrete_extraction() {
             ("backend.crn", source),
             ("values.crn", "let ordinary_value = 'value'\n"),
         ]);
-        // Exercise raw-candidate admission too: the directory resolver already
-        // rejects secret-derived fields before this boundary can see them.
+        // Exercise admission before concrete value extraction.
         let path = root.path().join("backend.crn");
         let parsed = carina_core::parser::parse_file(
             &std::fs::read_to_string(&path).unwrap(),

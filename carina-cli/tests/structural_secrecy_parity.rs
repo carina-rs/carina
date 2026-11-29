@@ -40,7 +40,7 @@ fn secret_position_does_not_hide_default_tag_diagnostics_or_duplicate_findings()
     std::fs::write(
         fixture.path().join("main.crn"),
         format!(
-            "let seed = mock.test.resource {{ name = \"seed\" comment = secret({payload:?}) }}\nlet misplaced = secret({payload:?})\n"
+            "let seed = mock.test.resource {{ name = \"seed\" comment = secret({payload:?}) }}\nfn read_comment(): String {{ seed.comment }}\n"
         ),
     )
     .unwrap();
@@ -56,7 +56,7 @@ fn secret_position_does_not_hide_default_tag_diagnostics_or_duplicate_findings()
             assert_eq!(
                 errors
                     .iter()
-                    .filter(|error| error["code"] == "secret-position")
+                    .filter(|error| error["code"] == "secret-reference")
                     .count(),
                 1
             );
@@ -79,7 +79,7 @@ fn secret_position_does_not_hide_default_tag_diagnostics_or_duplicate_findings()
         } else {
             let text = String::from_utf8(output.stderr).unwrap();
             assert!(text.contains(
-                carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
+                carina_core::validation::secret_uses::SecretUseCode::SecretReference.message()
             ));
             assert!(text.contains("default_tags"));
         }
@@ -104,7 +104,7 @@ fn ordinary_root_errors_still_collect_module_secret_reference_findings() {
     .unwrap();
     std::fs::write(
         fixture.path().join("component/main.crn"),
-        format!("attributes {{ ready: Bool = true }}\nlet src = mock.test.resource {{ name = \"source\" comment = secret({payload:?}) }}\nlet sink = mock.test.resource {{ name = \"reader\" comment = src.comment }}\n"),
+        format!("attributes {{ ready: Bool = true }}\nlet src = mock.test.resource {{ name = \"source\" comment = secret({payload:?}) }}\nlet sink = mock.test.resource {{ name = \"reader\" comment = \"public\" }}\nfn read_comment(): String {{ src.comment }}\n"),
     )
     .unwrap();
     let output = validate(fixture.path(), true);

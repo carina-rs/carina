@@ -1619,6 +1619,25 @@ impl DiagnosticRun<'_> {
         doc: &Document,
         current_file_path: Option<&Path>,
     ) -> Vec<Diagnostic> {
+        if let Some(carina_core::parser::ParseFailureKind::SecretPositions(report)) = doc
+            .parse_error()
+            .and_then(ParseError::protected_failure)
+            .map(|failure| failure.kind())
+        {
+            return report
+                .findings()
+                .iter()
+                .filter_map(|finding| {
+                    render_secret_use(
+                        doc,
+                        finding,
+                        self.open_sources,
+                        &self.analysis_sources.borrow(),
+                    )
+                    .map(|(_, diagnostic)| diagnostic)
+                })
+                .collect();
+        }
         let mut conversion_validation: carina_core::validation::ConversionValidation<
             OrdinaryDiagnostic,
         > = match doc.parsed_buffer() {

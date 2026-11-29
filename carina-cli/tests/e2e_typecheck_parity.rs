@@ -7654,26 +7654,45 @@ exports {
     let engine = engine_with_schemas(SchemaRegistry::new());
 
     let lsp = lsp_diagnostics(&engine, &fixture, "main.crn");
-    let cli = cli_diagnostics(vec![], &fixture);
-
-    let expected = carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message();
-    assert_eq!(
-        lsp.iter()
-            .filter(|d| d.message == expected && d.severity == Some(DiagnosticSeverity::ERROR))
-            .count(),
-        6
+    let cli = carina_cli::commands::validate::validate_diagnostics_with_factories(
+        &carina_core::paths::ResolvedPath::new(fixture.path()).unwrap(),
+        vec![],
+        Default::default(),
     );
-    assert_eq!(cli.iter().filter(|d| d.contains(expected)).count(), 6);
-
+    assert!(!cli.errors.is_empty(), "CLI must reject protected exports");
+    let errors = cli.json["errors"].as_array().unwrap();
+    let expected = carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message();
+    assert_eq!(lsp.len(), 6, "{lsp:#?}");
+    assert_eq!(errors.len(), lsp.len(), "{}", cli.json);
+    for (lsp, cli) in lsp.iter().zip(errors) {
+        assert_eq!(lsp.severity, Some(DiagnosticSeverity::ERROR));
+        assert_eq!(lsp.message, expected);
+        assert_eq!(cli["code"], "secret-position");
+        assert_eq!(serde_json::to_value(&lsp.code).unwrap(), cli["code"]);
+        assert_eq!(lsp.message, cli["message"]);
+        assert_eq!(
+            cli["location"]["range"],
+            serde_json::json!({
+                "start": { "line": lsp.range.start.line + 1, "column": lsp.range.start.character + 1 },
+                "end": { "line": lsp.range.end.line + 1, "column": lsp.range.end.character + 1 },
+            })
+        );
+    }
     assert!(
         lsp.iter()
             .all(|diagnostic| !diagnostic.message.contains("topsecretXYZ")),
         "LSP leaked secret: {lsp:#?}",
     );
     assert!(
-        cli.iter()
-            .all(|diagnostic| !diagnostic.contains("topsecretXYZ")),
-        "CLI leaked secret: {cli:#?}",
+        cli.errors.iter().all(|diagnostic| {
+            !carina_cli::error::format_error_with_source_chain(diagnostic).contains("topsecretXYZ")
+        }),
+        "CLI human diagnostics leaked secret",
+    );
+    assert!(
+        !cli.json.to_string().contains("topsecretXYZ"),
+        "CLI leaked secret: {}",
+        cli.json,
     );
 }
 

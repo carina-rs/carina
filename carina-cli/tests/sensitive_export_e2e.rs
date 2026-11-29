@@ -97,46 +97,53 @@ fn env_derived_export_writes_plaintext_and_replan_is_stable() {
 
 #[test]
 fn validate_and_plan_reject_secret_export_shapes_without_plaintext() {
-    let fixture = tempfile::tempdir().expect("tempdir");
-    fs::write(
-        fixture.path().join("backend.crn"),
-        "backend local { path = 'carina.state.json' }\n",
-    )
-    .expect("backend fixture");
-    fs::write(
-        fixture.path().join("exports.crn"),
-        r#"provider mock {}
-let r = mock.test.resource { name = "export-source" comment = secret("topsecretXYZ") }
-
-exports {
-  direct: String = r.comment
-  builtin: String = upper(r.comment)
-  interpolated: String = "x-${r.comment}"
-  inline_interpolated = "x-${secret("topsecretXYZ")}"
-  nested_list: list(String) = [r.comment]
-  nested_map: map(String) = { key = r.comment }
-}
-"#,
-    )
-    .expect("exports fixture");
-
-    for args in [["validate", "."], ["plan", "."]] {
-        let output = run(fixture.path(), "unused", &args);
-        let text = output_text(&output);
-        assert!(
-            !output.status.success(),
-            "{args:?} unexpectedly passed:\n{text}"
-        );
-        assert!(text.contains("Cannot read an attribute or leaf containing secret() or decrypt()"));
-        assert!(text.contains("allowed only as complete attribute"));
-
-        assert!(
-            !text.contains("topsecretXYZ"),
-            "{args:?} leaked secret plaintext:\n{text}",
-        );
+    for (assignment, position) in [
+        ("direct: String = r.comment", false),
+        ("builtin: String = upper(r.comment)", false),
+        ("interpolated: String = \"x-${r.comment}\"", false),
+        (
+            "inline_interpolated = \"x-${secret(\"topsecretXYZ\")}\"",
+            true,
+        ),
+        ("nested_list: list(String) = [r.comment]", false),
+        ("nested_map: map(String) = { key = r.comment }", false),
+    ] {
+        let fixture = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            fixture.path().join("backend.crn"),
+            "backend local { path = 'carina.state.json' }\n",
+        )
+        .expect("backend fixture");
+        fs::write(
+            fixture.path().join("exports.crn"),
+            format!(
+                "provider mock {{}}\nlet r = mock.test.resource {{ name = \"export-source\" comment = secret(\"topsecretXYZ\") }}\nexports {{\n  {assignment}\n}}\n"
+            ),
+        )
+        .expect("exports fixture");
+        for args in [["validate", "."], ["plan", "."]] {
+            let output = run(fixture.path(), "unused", &args);
+            let text = output_text(&output);
+            assert!(
+                !output.status.success(),
+                "{assignment}, {args:?} unexpectedly passed:\n{text}"
+            );
+            let expected = if position {
+                carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
+            } else if assignment.starts_with("builtin:") || assignment.starts_with("interpolated:")
+            {
+                "secret-reference: a protected value cannot be used in a public expression"
+            } else {
+                carina_core::validation::secret_uses::SecretUseCode::SecretReference.message()
+            };
+            assert!(text.contains(expected), "{assignment}, {args:?}: {text}");
+            assert!(
+                !text.contains("topsecretXYZ"),
+                "{args:?} leaked secret plaintext:\n{text}",
+            );
+        }
     }
 }
-
 #[test]
 fn commands_reject_secrets_reached_through_resource_and_module_attributes() {
     struct Case<'a> {
@@ -213,7 +220,20 @@ exports { x: String = inst.out }
         for (relative, contents) in case.files {
             write_file(fixture.path(), relative, contents);
         }
-        initialize(fixture.path());
+        let init = run(fixture.path(), "unused", &["init", "."]);
+        let text = output_text(&init);
+        if case.name == "resource attribute" {
+            assert!(init.status.success(), "{text}");
+        } else {
+            assert_eq!(init.status.code(), Some(1), "{text}");
+            assert!(
+                text.contains(
+                    carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
+                ),
+                "{text}"
+            );
+        }
+        assert!(!text.contains("hunter2SECRET"), "init leaked plaintext");
 
         let commands: &[&[&str]] = &[
             &["validate", "."],
@@ -229,8 +249,12 @@ exports { x: String = inst.out }
                 case.name,
             );
             assert!(
-                rendered.contains("secret()") || rendered.contains("decrypt()"),
-                "shared secret-use error required"
+                rendered.contains(if case.name == "resource attribute" {
+                    carina_core::validation::secret_uses::SecretUseCode::SecretReference.message()
+                } else {
+                    carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
+                }),
+                "shared secret-use error required: {rendered}"
             );
             assert!(
                 !rendered.contains("hunter2SECRET"),

@@ -37,6 +37,15 @@ impl Fixture {
         fixture
     }
 
+    fn with_deferred_secret_reference() -> Self {
+        let fixture = Self::new(true);
+        let source = std::fs::read_to_string(fixture.path("component/main.crn")).unwrap();
+        let source = source.replace("comment = src.comment", "comment = \"public\"")
+            + "fn read_comment(): String { src.comment }\n";
+        fixture.write("component/main.crn", &source);
+        fixture
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.directory.path().join(name)
     }
@@ -104,7 +113,7 @@ fn secret_position_and_default_tag_diagnostics_are_both_reported() {
     fixture.write(
         "main.crn",
         &format!(
-            "let seed = mock.test.resource {{ name = \"seed\" comment = secret({0:?}) }}\nlet misplaced = secret({0:?})\n",
+            "let seed = mock.test.resource {{ name = \"seed\" comment = secret({0:?}) }}\nfn read_comment(): String {{ seed.comment }}\n",
             fixture.payload
         ),
     );
@@ -121,7 +130,7 @@ fn secret_position_and_default_tag_diagnostics_are_both_reported() {
         })
         .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
         .collect::<Vec<_>>();
-    assert_eq!(diagnostics.len(), 2);
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:#?}");
     assert_eq!(secret_findings(&diagnostics).len(), 1);
     assert_eq!(
         diagnostics
@@ -135,7 +144,7 @@ fn secret_position_and_default_tag_diagnostics_are_both_reported() {
 
 #[test]
 fn ordinary_root_errors_still_collect_module_secret_reference_findings() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::with_deferred_secret_reference();
     let path = fixture.path("main.crn");
     let source = std::fs::read_to_string(&path).unwrap()
         + "let root = mock.test.resource { name = \"root\" unexpected_attribute = true }\n";
@@ -193,13 +202,13 @@ fn dirty_sibling_findings_are_owned_only_by_the_siblings_buffer_analysis() {
 
 #[test]
 fn dirty_module_buffer_is_not_routed_until_the_analyzed_text_matches() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::with_deferred_secret_reference();
     let root_path = fixture.path("main.crn");
     let module_path = fixture.path("component/main.crn");
     let root = fixture.document("main.crn");
     let edited = std::fs::read_to_string(&module_path)
         .unwrap()
-        .replace("\"reader\"", "\"🦀reader\"");
+        .replace("{ src.comment }", "{ /* 🦀 reader */ src.comment }");
     let module = document(&module_path, edited.clone());
     let engine = engine();
     let dirty = engine.analyze_document_set(&root, Some(&root_path), &[&module]);
@@ -227,7 +236,7 @@ fn unrelated_open_buffers_do_not_override_directory_checks() {
 
 #[test]
 fn dirty_root_buffers_share_module_findings_from_the_current_snapshot() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::with_deferred_secret_reference();
     let calls = std::fs::read_to_string(fixture.path("main.crn"))
         .unwrap()
         .replacen("provider mock {}\n", "", 1);
@@ -305,7 +314,7 @@ fn reference_findings_use_the_current_buffer_instead_of_disk() {
 #[tokio::test]
 async fn publication_routes_module_findings_and_clears_the_last_callers_context() {
     use tower_lsp::lsp_types::{PublishDiagnosticsParams, Url};
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::with_deferred_secret_reference();
     let root_path = fixture.path("main.crn");
     let module_path = fixture.path("component/main.crn");
     let root_uri = Url::from_file_path(&root_path).unwrap();

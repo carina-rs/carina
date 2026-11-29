@@ -651,10 +651,32 @@ require r["${secret('CANARY_4386')}"] == 'x', 'bad operand' }"#,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(
-            rendered.contains("index access key must be an integer or string, got secret"),
-            "{rendered}"
-        );
+        let expected =
+            carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message();
+        if args.contains(&"--json") {
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(
+                report["errors"].as_array().unwrap().iter().any(|error| {
+                    error["code"] == "secret-position"
+                        && error["message"] == expected
+                        && error["location"]["file"] == "checked/main.crn"
+                        && error["location"]["range"]
+                            == json!({
+                                "start": { "line": 2, "column": 14 },
+                                "end": { "line": 2, "column": 35 },
+                            })
+                }),
+                "{rendered}"
+            );
+        } else {
+            assert!(
+                rendered.contains(&format!(
+                    "checked/main.crn:2:14: [secret-position] {expected}"
+                )),
+                "{rendered}"
+            );
+        }
+        assert!(!rendered.contains(CANARY), "{rendered}");
     }
     assert!(!fixture.project.join("plan.bin").exists());
     fixture.assert_no_written_canary();

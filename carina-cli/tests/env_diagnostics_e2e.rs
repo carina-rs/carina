@@ -435,14 +435,6 @@ fn real_secret_directory_reachability_preserves_diagnostic_boundaries() {
             } else {
                 "secret-position"
             };
-            // These syntax guards run before an authored expression can be judged.
-            let early_rejection = match label {
-                "secret_subscript" => {
-                    Some("index access key must be an integer or string, got secret")
-                }
-                "backend_attribute" => Some("must be a plain string or other non-secret value"),
-                _ => None,
-            };
             let originals = std::fs::read_dir(directory.path())
                 .unwrap()
                 .map(Result::unwrap)
@@ -498,32 +490,33 @@ fn real_secret_directory_reachability_preserves_diagnostic_boundaries() {
                         .contains(&CANARY.to_ascii_lowercase()),
                     "{label}: rejected payload must stay hidden"
                 );
-                let expected = early_rejection.unwrap_or_else(|| {
-                    if code == "secret-reference" {
-                        carina_core::validation::secret_uses::SecretUseCode::SecretReference
-                            .message()
-                    } else {
-                        carina_core::validation::secret_uses::SecretUseCode::SecretPosition
-                            .message()
-                    }
-                });
+                let expected = if code == "secret-reference" {
+                    carina_core::validation::secret_uses::SecretUseCode::SecretReference.message()
+                } else if matches!(
+                    label,
+                    "provider_attribute"
+                        | "default_tags"
+                        | "backend_attribute"
+                        | "provider_deferred_subscript"
+                        | "default_tag_value"
+                ) {
+                    carina_core::validation::secret_uses::SecretPositionKind::ConfigurationAttribute
+                        .message()
+                } else {
+                    carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
+                };
                 assert!(
                     text.contains(expected),
-                    "{label}: expected rejection category is missing"
+                    "{label}: expected rejection category is missing: {text}"
                 );
                 if args[0] == "validate" {
                     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
                     assert!(
-                        report["errors"].as_array().unwrap().iter().any(|error| {
-                            if let Some(message) = early_rejection {
-                                error["code"].is_null()
-                                    && error["message"]
-                                        .as_str()
-                                        .is_some_and(|text| text.contains(message))
-                            } else {
-                                error["code"] == code
-                            }
-                        }),
+                        report["errors"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|error| { error["code"] == code }),
                         "{label}: typed rejection code required"
                     );
                 }
@@ -551,10 +544,8 @@ fn real_secret_directory_reachability_preserves_diagnostic_boundaries() {
             }
             assert!(
                 findings.iter().any(|finding| {
-                    let expected = early_rejection
-                        .is_some_and(|message| finding.message.contains(message))
-                        || finding.code
-                            == Some(tower_lsp::lsp_types::NumberOrString::String(code.into()));
+                    let expected = finding.code
+                        == Some(tower_lsp::lsp_types::NumberOrString::String(code.into()));
                     expected
                         && finding.severity == Some(tower_lsp::lsp_types::DiagnosticSeverity::ERROR)
                 }),

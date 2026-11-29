@@ -75,6 +75,76 @@ fn round_three_diagnostics(source: &str, path: &Path) -> Vec<tower_lsp::lsp_type
 }
 
 #[test]
+fn secret_position_parse_failure_matches_cli_and_lsp_diagnostic_sets() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("main.crn");
+    for (source, line, column) in [
+        (
+            "test.test.SecretHolder {\n  passwords = [secret('<P>')]\n}\n",
+            2,
+            16,
+        ),
+        (
+            "\nlet parts = [\"a\", \"b\"]\nlet selected = parts[secret(\"<P>\")]\n",
+            3,
+            22,
+        ),
+    ] {
+        std::fs::write(&path, source).unwrap();
+        let output = validate(fixture.path(), true);
+        let json = report(&output, 1, 0);
+        let cli = json["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|finding| {
+                serde_json::json!({
+                    "code": finding["code"],
+                    "message": finding["message"],
+                    "range": finding["location"]["range"],
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            cli,
+            [serde_json::json!({
+                "code": "secret-position",
+                "message": carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message(),
+                "range": {
+                    "start": { "line": line, "column": column },
+                    "end": { "line": line, "column": column + 13 },
+                },
+            })]
+        );
+        let diagnostics = round_three_diagnostics(source, &path);
+        let lsp = diagnostics
+            .iter()
+            .map(|finding| {
+                assert_eq!(finding.severity, Some(DiagnosticSeverity::ERROR));
+                serde_json::json!({
+                    "code": finding.code,
+                    "message": finding.message,
+                    "range": {
+                        "start": {
+                            "line": finding.range.start.line + 1,
+                            "column": finding.range.start.character + 1,
+                        },
+                        "end": {
+                            "line": finding.range.end.line + 1,
+                            "column": finding.range.end.character + 1,
+                        },
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(lsp, cli);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("<P>"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("<P>"));
+        assert!(!serde_json::to_string(&diagnostics).unwrap().contains("<P>"));
+    }
+}
+
+#[test]
 fn issue_4304_3a_merge_validate_json_reports_every_unknown_default_tag() {
     let fixture = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -649,7 +719,7 @@ fn unused_bindings_survive_unrelated_validation_failures() {
 fn public_tag_style_ignores_secret_population_on_human_and_lsp() {
     let fixture = tempfile::tempdir().unwrap();
     let path = fixture.path().join("main.crn");
-    let source = "provider mock {}\nmock.test.resource {\n name = 'dst'\n tags = {\n Public = 'x'\n one = 'x'\n two = 'x'\n }\n}\nlet hidden = secret({\n tags = {\n A = 'x'\n B = 'x'\n C = 'x'\n }\n})\n";
+    let source = "provider mock {}\nmock.test.resource {\n name = 'dst'\n tags = {\n Public = 'x'\n one = 'x'\n two = 'x'\n }\n}\nmock.test.resource {\n name = 'hidden'\n comment = secret(keys({\n tags = {\n A = 'x'\n B = 'x'\n C = 'x'\n }\n}) |> join(''))\n}\n";
     std::fs::write(&path, source).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_carina"))
         .arg("lint")
