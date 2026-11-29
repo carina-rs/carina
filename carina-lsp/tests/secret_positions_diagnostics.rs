@@ -7,10 +7,11 @@ use std::sync::Arc;
 
 use carina_core::{
     EnvironmentSnapshot, provider::loaded_provider_snapshot_from_factories, schema::SchemaRegistry,
+    validation::secret_uses::SecretUseCode,
 };
 use carina_lsp::{diagnostics::DiagnosticEngine, document::Document};
 use carina_provider_mock::{ConfiguredBuiltinMock, MockBehavior, MockScope};
-use fixtures::{Fixture, SECRET_TOKEN, resource, source};
+use fixtures::{Fixture, SECRET_TOKEN, ValidateExpectation, resource, source};
 use tower_lsp::lsp_types::{DiagnosticSeverity, NumberOrString};
 
 fn diagnostic_engine() -> (DiagnosticEngine, Arc<carina_core::parser::ProviderContext>) {
@@ -28,6 +29,7 @@ fn diagnostic_engine() -> (DiagnosticEngine, Arc<carina_core::parser::ProviderCo
 }
 
 fn assert_diagnostics(fixture: Fixture, accepts: bool) {
+    let expected = fixture.expectation(accepts);
     let (engine, context) = diagnostic_engine();
     let mut diagnostics = Vec::new();
     // Check every sibling and module file, including routed module diagnostics.
@@ -66,13 +68,21 @@ fn assert_diagnostics(fixture: Fixture, accepts: bool) {
             .contains(&SECRET_TOKEN.to_ascii_lowercase()),
         "LSP diagnostics disclosed the secret token (case-insensitive)"
     );
-    if let Some(code) = fixture.expected_code {
+    if !accepts {
         assert!(
             diagnostics.iter().any(|diagnostic| {
                 diagnostic.severity == Some(DiagnosticSeverity::ERROR)
-                    && diagnostic.code == Some(NumberOrString::String(code.into()))
+                    && match expected {
+                        ValidateExpectation::Judgement(code) => {
+                            diagnostic.code == Some(NumberOrString::String(code.code().into()))
+                        }
+                        ValidateExpectation::TypeLayer | ValidateExpectation::Other(_) => {
+                            diagnostic.message.contains(expected.message())
+                        }
+                        ValidateExpectation::Accept => false,
+                    }
             }),
-            "LSP must report {code}"
+            "LSP must report {expected:?}: {rendered}"
         );
     }
     let has_error = diagnostics

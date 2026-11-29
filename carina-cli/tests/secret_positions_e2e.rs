@@ -3,14 +3,18 @@
 #[path = "support/secret_positions.rs"]
 mod fixtures;
 
-use std::process::Command;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
 
 use carina_core::validation::secret_uses::SecretUseCode;
-use fixtures::{Fixture, SECRET_TOKEN, resource, source};
+use fixtures::{Fixture, SECRET_TOKEN, TYPE_LAYER_MESSAGE, resource, source};
 
-fn assert_validate(fixture: Fixture, accepts: bool) {
+fn run(fixture: &Fixture, args: &[&str]) -> Output {
     let home = fixture.path().join("home");
-    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_carina"));
     // Inherited mock controls must not change a row or write outside its fixture.
     for (name, _) in std::env::vars_os() {
@@ -18,10 +22,9 @@ fn assert_validate(fixture: Fixture, accepts: bool) {
             command.env_remove(name);
         }
     }
-    let output = command
+    command
         .current_dir(fixture.path())
-        .arg("validate")
-        .arg(fixture.path())
+        .args(args)
         .env("HOME", &home)
         .env("CARINA_TEST_HOME", &home)
         .env("CARINA_TRUST_RECORD_DIR", home.join(".carina/trust"))
@@ -30,30 +33,77 @@ fn assert_validate(fixture: Fixture, accepts: bool) {
         .env("NO_COLOR", "1")
         .env_remove("CLICOLOR_FORCE")
         .output()
-        .expect("run the real carina validate binary");
-    let text = format!(
+        .expect("run the real carina binary")
+}
+
+fn assert_redacted(bytes: &[u8]) {
+    assert!(
+        !bytes
+            .windows(SECRET_TOKEN.len())
+            .any(|window| window.eq_ignore_ascii_case(SECRET_TOKEN.as_bytes())),
+        "CLI output or generated file disclosed the secret token (case-insensitive)"
+    );
+}
+
+fn output_text(output: &Output) -> String {
+    assert_redacted(&output.stdout);
+    assert_redacted(&output.stderr);
+    format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn assert_generated_files_redacted(directory: &Path, inputs: &BTreeMap<PathBuf, Vec<u8>>) {
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            assert_generated_files_redacted(&path, inputs);
+        } else {
+            let bytes = std::fs::read(&path).unwrap();
+            // Unchanged authored fixtures deliberately contain the secret token.
+            if inputs.get(&path) != Some(&bytes) {
+                assert_redacted(&bytes);
+            }
+        }
+    }
+}
+
+fn assert_rejected_at_plan(fixture: &Fixture) {
+    let inputs = fixture
+        .files
+        .iter()
+        .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+        .collect();
+    let init = run(fixture, &["init", "."]);
+    let text = output_text(&init);
+    // Include state, plan, locks and the isolated home's mock-state.json, if written.
+    assert_generated_files_redacted(fixture.path(), &inputs);
+    assert!(init.status.success(), "init must succeed: {text}");
+
+    let plan = run(fixture, &["plan", "--out", "plan.json", "."]);
+    let text = output_text(&plan);
+    assert_generated_files_redacted(fixture.path(), &inputs);
+    assert!(
+        plan.status.code().is_some_and(|code| code != 0),
+        "plan must reject this row with a non-zero exit code: {text}"
     );
     assert!(
-        !text
-            .to_ascii_lowercase()
-            .contains(&SECRET_TOKEN.to_ascii_lowercase()),
-        "CLI output disclosed the secret token (case-insensitive)"
+        text.contains(TYPE_LAYER_MESSAGE),
+        "plan must report the type-layer rejection: {text}"
     );
-    if let Some(code) = fixture.expected_code {
-        let message = [
-            SecretUseCode::SecretPosition,
-            SecretUseCode::SecretReference,
-        ]
-        .into_iter()
-        .find(|candidate| candidate.code() == code)
-        .expect("known secret-use code")
-        .message();
+}
+
+fn assert_validate(fixture: Fixture, accepts: bool) {
+    let expected = fixture.expectation(accepts);
+    let output = run(&fixture, &["validate", "."]);
+    let text = output_text(&output);
+    if !accepts {
         assert!(
-            text.contains(message),
-            "validate must report {code}: {text}"
+            text.contains(expected.message()),
+            "validate must report {expected:?}: {text}"
         );
     }
     if accepts {
@@ -66,6 +116,10 @@ fn assert_validate(fixture: Fixture, accepts: bool) {
             output.status.code().is_some_and(|code| code != 0),
             "validate must reject this row with a non-zero exit code: {text}"
         );
+    }
+    if fixture.reject_at_plan {
+        assert!(accepts, "plan-only rejection rows must pass validate");
+        assert_rejected_at_plan(&fixture);
     }
 }
 

@@ -2,12 +2,37 @@
 
 use std::path::{Path, PathBuf};
 
+use carina_core::validation::secret_uses::SecretUseCode;
+
 pub const SECRET_TOKEN: &str = "PXold9";
+pub const TYPE_LAYER_MESSAGE: &str =
+    "secret-reference: a protected value cannot be used in a public expression";
+
+#[derive(Clone, Copy, Debug)]
+pub enum ValidateExpectation {
+    Accept,
+    Judgement(SecretUseCode),
+    TypeLayer,
+    Other(&'static str),
+}
+
+impl ValidateExpectation {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Accept => panic!("accepting rows have no rejection message"),
+            Self::Judgement(code) => code.message(),
+            Self::TypeLayer => TYPE_LAYER_MESSAGE,
+            Self::Other(message) => message,
+        }
+    }
+}
 
 pub struct Fixture {
     directory: tempfile::TempDir,
     pub files: Vec<PathBuf>,
-    pub expected_code: Option<&'static str>,
+    expected: ValidateExpectation,
+    #[allow(dead_code)] // Only the CLI consumer runs plans.
+    pub reject_at_plan: bool,
 }
 
 impl Fixture {
@@ -15,7 +40,8 @@ impl Fixture {
         Self {
             directory: tempfile::tempdir().unwrap(),
             files: Vec::new(),
-            expected_code: None,
+            expected: ValidateExpectation::Accept,
+            reject_at_plan: false,
         }
         .file(
             "backend.crn",
@@ -43,8 +69,33 @@ impl Fixture {
         self.directory.path()
     }
 
-    pub fn secret_reference(mut self) -> Self {
-        self.expected_code = Some("secret-reference");
+    pub fn judgement(mut self, code: SecretUseCode) -> Self {
+        self.expected = ValidateExpectation::Judgement(code);
+        self
+    }
+
+    pub fn type_layer(mut self) -> Self {
+        self.expected = ValidateExpectation::TypeLayer;
+        self
+    }
+
+    pub fn other(mut self, message: &'static str) -> Self {
+        assert!(!message.is_empty(), "rejection messages must not be empty");
+        self.expected = ValidateExpectation::Other(message);
+        self
+    }
+
+    pub fn expectation(&self, accepts: bool) -> ValidateExpectation {
+        assert_eq!(
+            matches!(self.expected, ValidateExpectation::Accept),
+            accepts,
+            "rejecting rows must declare a rejection layer; accepting rows must not"
+        );
+        self.expected
+    }
+
+    pub fn rejected_at_plan(mut self) -> Self {
+        self.reject_at_plan = true;
         self
     }
 }
@@ -67,7 +118,8 @@ macro_rules! secret_position_cases {
             Fixture::new(
                 source(r#"rule { action = secret("PXold9") }"#)
                     + &resource("comment = src.rules[0].action")
-            ).secret_reference()
+            )
+            .judgement(SecretUseCode::SecretReference)
         );
         $case!(
             ref_block_alias_ancestor,
@@ -75,7 +127,8 @@ macro_rules! secret_position_cases {
             Fixture::new(
                 source(r#"rule { action = secret("PXold9") }"#)
                     + &resource("rules = src.rules")
-            ).secret_reference()
+            )
+            .judgement(SecretUseCode::SecretReference)
         );
         $case!(
             ref_nested_block_alias_leaf,
@@ -83,7 +136,8 @@ macro_rules! secret_position_cases {
             Fixture::new(
                 source(r#"lifecycle_configuration = { transition { storage_class = secret("PXold9") } }"#)
                     + &resource("comment = src.lifecycle_configuration.transitions[0].storage_class")
-            ).secret_reference()
+            )
+            .judgement(SecretUseCode::SecretReference)
         );
         $case!(
             ref_nested_block_alias_ancestor,
@@ -91,7 +145,8 @@ macro_rules! secret_position_cases {
             Fixture::new(
                 source(r#"lifecycle_configuration = { transition { storage_class = secret("PXold9") } }"#)
                     + &resource("lifecycle_configuration = { transitions = src.lifecycle_configuration.transitions }")
-            ).secret_reference()
+            )
+            .judgement(SecretUseCode::SecretReference)
         );
         $case!(
             q1_ancestor_assignment,
@@ -100,6 +155,7 @@ macro_rules! secret_position_cases {
                 source(r#"tags = { k = secret("PXold9") pub = "pubA" }"#)
                     + &resource("tags = src.tags")
             )
+            .type_layer()
         );
         $case!(
             q1_ancestor_keys,
@@ -108,6 +164,7 @@ macro_rules! secret_position_cases {
                 source(r#"tags = { k = secret("PXold9") pub = "pubA" }"#)
                     + &resource("items = keys(src.tags)")
             )
+            .type_layer()
         );
         $case!(
             q1_ancestor_values,
@@ -116,6 +173,7 @@ macro_rules! secret_position_cases {
                 source(r#"tags = { k = secret("PXold9") pub = "pubA" }"#)
                     + &resource("items = values(src.tags)")
             )
+            .type_layer()
         );
         $case!(
             q1_ancestor_iteration,
@@ -124,6 +182,7 @@ macro_rules! secret_position_cases {
                 source(r#"tags = { k = secret("PXold9") pub = "pubA" }"#)
                     + "for k, v in src.tags { mock.test.resource { name = k comment = v } }"
             )
+            .judgement(SecretUseCode::SecretReference)
         );
         $case!(
             q1_public_ancestor,
@@ -139,6 +198,7 @@ macro_rules! secret_position_cases {
             q2_pipe_into_function,
             false,
             Fixture::resource(r#"comment = "PXold9" |> secret() |> upper()"#)
+            .other("Invalid expression")
         );
         $case!(
             q3_known_map_alias,
@@ -146,11 +206,13 @@ macro_rules! secret_position_cases {
             Fixture::new(
                 "let pw = { k = \"PXold9\" }\n".to_string() + &resource("tags = secret(pw)")
             )
+            .judgement(SecretUseCode::SecretPosition)
         );
         $case!(
             q3_known_list_alias,
             false,
             Fixture::new("let pw = [\"PXold9\"]\n".to_string() + &resource("items = secret(pw)"))
+            .judgement(SecretUseCode::SecretPosition)
         );
         $case!(
             q3_known_list_function,
@@ -159,11 +221,13 @@ macro_rules! secret_position_cases {
                 "fn pw(): list(String) { [\"PXold9\"] }\n".to_string()
                     + &resource("items = secret(pw())")
             )
+            .judgement(SecretUseCode::SecretPosition)
         );
         $case!(
             q3_known_list_builtin,
             false,
             Fixture::resource(r#"items = secret(split(",", "PXold9"))"#)
+            .judgement(SecretUseCode::SecretPosition)
         );
         $case!(
             q3_known_map_module_output,
@@ -176,6 +240,7 @@ macro_rules! secret_position_cases {
                 "m/main.crn",
                 "attributes { out: map(String) = { k = \"PXold9\" } }\n"
             )
+            .judgement(SecretUseCode::SecretPosition)
         );
         $case!(
             q4_list_literal_field,
@@ -186,6 +251,7 @@ macro_rules! secret_position_cases {
             q4_list_element,
             false,
             Fixture::resource(r#"items = [secret("PXold9")]"#)
+            .other("Invalid expression")
         );
         $case!(
             ref_public_attr_of_list_field_secret,
@@ -201,7 +267,8 @@ macro_rules! secret_position_cases {
             Fixture::new(
                 source(r#"rules = [{ action = secret("PXold9") }]"#)
                     + &resource("comment = src.rules[0].action")
-            ).secret_reference()
+            )
+            .judgement(SecretUseCode::SecretReference)
         );
         $case!(
             a_attr,
@@ -266,6 +333,40 @@ macro_rules! secret_position_cases {
                     + &resource(r#"  comment = src.tags["pub"]"#)
             )
         );
+        // carina#4617: bound module resource outputs pass validate but fail plan.
+        $case!(
+            gap_4617_module_for_bound_secret_output,
+            true,
+            Fixture::new(
+                "let m = use { source = \"./m\" }\nlet i = m { n = \"a\" }\n".to_string()
+                    + &resource("comment = i.pw")
+            )
+            .file(
+                "m/main.crn",
+                r#"arguments { n: String }
+let children = for k in ["a"] { mock.test.resource { name = n password = secret("PXold9") } }
+attributes { pw: String = children["a"].password }
+"#
+            )
+            .rejected_at_plan()
+        );
+        // carina#4617: bound module resource outputs pass validate but fail plan.
+        $case!(
+            gap_4617_module_if_bound_secret_output,
+            true,
+            Fixture::new(
+                "let m = use { source = \"./m\" }\nlet i = m { n = \"a\" }\n".to_string()
+                    + &resource("comment = i.pw")
+            )
+            .file(
+                "m/main.crn",
+                r#"arguments { n: String }
+let child = if true { mock.test.resource { name = n password = secret("PXold9") } } else { mock.test.resource { name = n password = "p" } }
+attributes { pw: String = child.password }
+"#
+            )
+            .rejected_at_plan()
+        );
         $case!(
             ref_public_attr_of_secret_resource,
             true,
@@ -287,21 +388,25 @@ macro_rules! secret_position_cases {
             e_list_element,
             false,
             Fixture::resource(r#"  domain_validation_options = ["pubA", secret("PXold9")]"#)
+            .other("Invalid expression")
         );
         $case!(
             nested_secret,
             false,
             Fixture::resource(r#"  comment = secret(secret("PXold9"))"#)
+            .other("Invalid expression")
         );
         $case!(
             f_whole_map,
             false,
             Fixture::resource(r#"  tags = secret({ k = "PXold9"  pub = "pubA" })"#)
+            .judgement(SecretUseCode::SecretPosition)
         );
         $case!(
             g_whole_list,
             false,
             Fixture::resource(r#"  domain_validation_options = secret(["pubA", "PXold9"])"#)
+            .judgement(SecretUseCode::SecretPosition)
         );
         $case!(
             h_default_tags,
@@ -310,6 +415,7 @@ macro_rules! secret_position_cases {
                 "providers.crn",
                 "provider mock {\n  default_tags = { SecretTag = secret(\"PXold9\") }\n}\n"
             )
+            .other("Invalid expression")
         );
         $case!(
             h_default_tags_no_tags,
@@ -318,16 +424,19 @@ macro_rules! secret_position_cases {
                 "providers.crn",
                 "provider mock {\n  default_tags = { SecretTag = secret(\"PXold9\") }\n}\n"
             )
+            .other("Invalid expression")
         );
         $case!(
             let_rhs,
             false,
             Fixture::new("let pw = secret(\"PXold9\")\n".to_string() + &resource("  comment = pw"))
+            .other("Invalid expression")
         );
         $case!(
             let_sibling_file,
             false,
             Fixture::resource("  comment = pw").file("locals.crn", "let pw = secret(\"PXold9\")\n")
+            .other("Invalid expression")
         );
         $case!(
             let_chain,
@@ -336,6 +445,7 @@ macro_rules! secret_position_cases {
                 "let pw = secret(\"PXold9\")\nlet pw2 = pw\n".to_string()
                     + &resource("  comment = pw2")
             )
+            .other("Invalid expression")
         );
         $case!(
             let_unused,
@@ -343,6 +453,7 @@ macro_rules! secret_position_cases {
             Fixture::new(
                 "let pw = secret(\"PXold9\")\n".to_string() + &resource(r#"  comment = "x""#)
             )
+            .other("Invalid expression")
         );
         $case!(
             module_arg,
@@ -352,6 +463,7 @@ macro_rules! secret_position_cases {
             )
             .file("m/arguments.crn", "arguments {\n  pw: String\n}\n")
             .file("m/resources.crn", &resource("  comment = pw"))
+            .other("Invalid expression")
         );
         $case!(
             module_attributes_out,
@@ -369,26 +481,31 @@ macro_rules! secret_position_cases {
                 "m/resources.crn",
                 "mock.test.resource {\n  name = \"inner\"\n  comment = \"x\"\n}\n"
             )
+            .other("Invalid expression")
         );
         $case!(
             interpolation,
             false,
             Fixture::resource(r#"  comment = "pre-${secret("PXold9")}""#)
+            .other("Invalid expression")
         );
         $case!(
             builtin_arg,
             false,
             Fixture::resource(r#"  comment = upper(secret("PXold9"))"#)
+            .other("Invalid expression")
         );
         $case!(
             builtin_list_arg,
             false,
             Fixture::resource(r#"  comment = join("-", ["a", secret("PXold9")])"#)
+            .other("Invalid expression")
         );
         $case!(
             coalesce_operand,
             false,
             Fixture::resource(r#"  comment = secret("PXold9") ?? "x""#)
+            .other("Invalid expression")
         );
         $case!(
             user_fn_arg,
@@ -397,6 +514,7 @@ macro_rules! secret_position_cases {
                 "fn wrap(x: String): String {\n  \"w-${x}\"\n}\n".to_string()
                     + &resource(r#"  comment = wrap(secret("PXold9"))"#)
             )
+            .other("Invalid expression")
         );
         $case!(
             user_fn_body,
@@ -405,6 +523,7 @@ macro_rules! secret_position_cases {
                 "fn prot(x: String): String {\n  secret(x)\n}\n".to_string()
                     + &resource(r#"  comment = prot("PXold9")"#)
             )
+            .other("Invalid expression")
         );
         $case!(
             exports_direct,
@@ -412,6 +531,7 @@ macro_rules! secret_position_cases {
             Fixture::new(
                 resource(r#"  comment = "x""#) + "exports {\n  e: String = secret(\"PXold9\")\n}\n"
             )
+            .other("Invalid expression")
         );
         $case!(
             ref_secret_attr,
@@ -419,6 +539,7 @@ macro_rules! secret_position_cases {
             Fixture::new(
                 source(r#"  comment = secret("PXold9")"#) + &resource("  comment = src.comment")
             )
+            .type_layer()
         );
         $case!(
             ref_secret_map_leaf,
@@ -427,6 +548,7 @@ macro_rules! secret_position_cases {
                 source(r#"  tags = { k = secret("PXold9")  pub = "pubA" }"#)
                     + &resource(r#"  comment = src.tags["k"]"#)
             )
+            .judgement(SecretUseCode::SecretReference)
         );
         $case!(
             ref_secret_attr_wrapped,
@@ -435,6 +557,7 @@ macro_rules! secret_position_cases {
                 source(r#"  comment = secret("PXold9")"#)
                     + &resource("  comment = secret(src.comment)")
             )
+            .type_layer()
         );
         $case!(
             ref_exports_secret_attr,
@@ -444,6 +567,7 @@ macro_rules! secret_position_cases {
                     + &resource(r#"  comment = "x""#)
                     + "exports {\n  e: String = src.comment\n}\n"
             )
+            .judgement(SecretUseCode::SecretReference)
         );
         $case!(
             fn_reads_secret_attr,
@@ -453,6 +577,27 @@ macro_rules! secret_position_cases {
                     + "fn pick(r: mock.test.resource): String {\n  r.comment\n}\n"
                     + &resource("  comment = pick(src)")
             )
+            .type_layer()
+        );
+        $case!(
+            ref_root_if_bound_secret_attr,
+            false,
+            Fixture::new(
+                r#"let src = if true { mock.test.resource { name = "s" comment = secret("PXold9") } } else { mock.test.resource { name = "t" comment = "x" } }
+mock.test.resource { name = "dst" comment = src.comment }
+"#
+            )
+            .type_layer()
+        );
+        $case!(
+            ref_root_for_bound_secret_attr,
+            false,
+            Fixture::new(
+                r#"let children = for k in ["a"] { mock.test.resource { name = k password = secret("PXold9") } }
+mock.test.resource { name = "dst" comment = children["a"].password }
+"#
+            )
+            .type_layer()
         );
     };
 }
