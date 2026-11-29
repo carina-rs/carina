@@ -32,20 +32,52 @@ type Value<B = RelativeBindingName> = GenericValue<ParserPlaceholder, B>;
 /// Evidence that a named structural handle is a loop group. Only a `For`
 /// handle can construct this view; collection shapes are not addressing authority.
 pub(crate) struct LoopGroupRef<'a, B: BindingAddress> {
-    handle: &'a UnexpandedStructuralHandle<B>,
+    binding: &'a B,
     pattern: &'a crate::parser::ForBinding,
 }
 
 impl<'a, B: BindingAddress> LoopGroupRef<'a, B> {
     pub(crate) fn binding(&self) -> &'a B {
-        self.handle.canonical_binding()
+        self.binding
     }
 
     fn new(handle: &'a UnexpandedStructuralHandle<B>) -> Option<Self> {
         let UnexpandedStructuralHandleKind::For(pattern) = handle.kind() else {
             return None;
         };
-        Some(Self { handle, pattern })
+        Some(Self {
+            binding: handle.canonical_binding(),
+            pattern,
+        })
+    }
+}
+
+/// A direct `for` declaration carries its addressing pattern structurally.
+/// It cannot be a resource, module, parameter or alias handle.
+#[derive(Debug, Clone)]
+pub(crate) struct ForExprHeader {
+    binding: RelativeBindingName,
+    pattern: crate::parser::ForBinding,
+}
+impl ForExprHeader {
+    pub(crate) fn new(binding: &str, pattern: crate::parser::ForBinding) -> Self {
+        Self {
+            binding: RelativeBindingName::new(binding),
+            pattern,
+        }
+    }
+    pub(crate) fn loop_group(&self) -> LoopGroupRef<'_, RelativeBindingName> {
+        LoopGroupRef {
+            binding: &self.binding,
+            pattern: &self.pattern,
+        }
+    }
+    pub(crate) fn into_handle(self) -> UnexpandedStructuralHandle {
+        UnexpandedStructuralHandle {
+            reference: UnexpandedStructuralReference::Addressable(self.binding),
+            kind: UnexpandedStructuralHandleKind::For(self.pattern),
+            resource_type: None,
+        }
     }
 }
 
@@ -120,10 +152,8 @@ pub(crate) fn select_dot<B: BindingAddress>(
             {
                 let subscript = Subscript::Str { key: field.into() };
                 return Ok(SelectedLoopChild {
-                    lookup: crate::resource::binding_address::BindingLookup::new(
-                        group.handle.canonical_binding(),
-                    )
-                    .select(&subscript),
+                    lookup: crate::resource::binding_address::BindingLookup::new(group.binding())
+                        .select(&subscript),
                     subscript,
                 });
             }

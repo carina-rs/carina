@@ -170,6 +170,8 @@ pub enum InferenceError {
         actual: String,
         operator_span: crate::integer_arithmetic::IntegerOperatorSpan,
     },
+    #[error(transparent)]
+    FunctionBodyLoopScope(Box<crate::parser::retained::FunctionBodyLoopScopeFinding>),
     #[error("unknown binding `{binding}`", binding = crate::provider_text::DiagnosticText::new(binding))]
     UnknownBinding { binding: String },
     #[error("unknown attribute `{attribute}` on `{binding}`", binding = crate::provider_text::DiagnosticText::new(binding), attribute = crate::provider_text::DiagnosticText::new(attribute))]

@@ -72,11 +72,61 @@ pub(crate) fn structural_handle(
     ))
 }
 
-pub(crate) fn for_structural_handle(binding_name: &str, binding: super::ForBinding) -> EvalValue {
-    EvalValue::structural_handle(UnexpandedStructuralHandle::new(
-        UnexpandedStructuralHandleKind::For(binding),
-        binding_name,
-    ))
+/// One RHS classification for body authority and real structural lowering.
+/// An operator may consume a loop operand without declaring a loop result.
+pub(super) struct LetRhs<'i> {
+    descent: super::util::ExpressionDescent<'i>,
+    loop_header: Option<LoopRhs>,
+}
+
+enum LoopRhs {
+    Direct(crate::eval_value::ForExprHeader),
+    Operand(crate::eval_value::ForExprHeader),
+}
+
+impl LetRhs<'_> {
+    pub(super) fn into_body_loop_header(self) -> Option<crate::eval_value::ForExprHeader> {
+        match self.loop_header {
+            Some(LoopRhs::Direct(header)) => Some(header),
+            Some(LoopRhs::Operand(_)) | None => None,
+        }
+    }
+}
+
+pub(super) fn descend_let_rhs<'i>(
+    binding_name: &str,
+    pair: pest::iterators::Pair<'i, Rule>,
+) -> Result<Option<LetRhs<'i>>, ParseError> {
+    let Some(descent) = descend_expression(pair, false) else {
+        return Ok(None);
+    };
+    let primary = first_inner(descent.primary(), "primary", "let binding")?;
+    let loop_header = if primary.as_rule() == Rule::for_expr {
+        let header = parse_for_header(binding_name, primary)?;
+        Some(if descent.is_direct() {
+            LoopRhs::Direct(header)
+        } else {
+            LoopRhs::Operand(header)
+        })
+    } else {
+        None
+    };
+    Ok(Some(LetRhs {
+        descent,
+        loop_header,
+    }))
+}
+
+fn parse_for_header(
+    binding_name: &str,
+    pair: pest::iterators::Pair<Rule>,
+) -> Result<crate::eval_value::ForExprHeader, ParseError> {
+    let binding = super::expressions::for_expr::parse_for_binding(first_inner(
+        pair,
+        "binding pattern",
+        "for expression",
+    )?)?;
+    Ok(crate::eval_value::ForExprHeader::new(binding_name, binding))
 }
 
 fn upstream_state_structural_handle(binding_name: &str) -> EvalValue {
@@ -258,11 +308,15 @@ fn parse_expression_with_resource_or_module(
     let evaluation = ctx.evaluation_site(&pair);
     evaluation
         .evaluate(|| {
-            let descent =
-                descend_expression(pair, false).ok_or_else(|| ParseError::InternalError {
+            let LetRhs {
+                descent,
+                loop_header,
+            } = descend_let_rhs(binding_name.as_str(), pair)?.ok_or_else(|| {
+                ParseError::InternalError {
                     expected: "expression precedence chain ending in a primary".to_string(),
                     context: "let-binding right-hand side".to_string(),
-                })?;
+                }
+            })?;
             let primary = descent.primary();
             let let_mode = ExpressionMode::with_source(source_file, preprocessed_file);
             let integer_operand = let_mode.for_integer_operand();
@@ -282,6 +336,7 @@ fn parse_expression_with_resource_or_module(
                 preprocessed_file,
                 source_file,
                 primary_mode,
+                loop_header,
             )?;
             let is_declaration = parsed_rhs_is_declaration(&parsed_primary);
             let (
@@ -460,6 +515,7 @@ fn parse_primary_with_resource_or_module(
     preprocessed_file: &PreprocessedFile,
     source_file: &std::path::Path,
     fallback_mode: &ExpressionMode<'_>,
+    loop_header: Option<LoopRhs>,
 ) -> Result<LetBindingRhs, ParseError> {
     let evaluation = ctx.evaluation_site(&pair);
     evaluation
@@ -472,6 +528,7 @@ fn parse_primary_with_resource_or_module(
                 preprocessed_file,
                 source_file,
                 fallback_mode,
+                loop_header,
             )
         })
         .map_err(Into::into)
@@ -489,6 +546,14 @@ pub(crate) fn parse_integer_operand_primary(
     let mut operand_ctx = ctx.clone();
     let operand_mode =
         ExpressionMode::with_source(source_file, preprocessed_file).for_integer_operand();
+    let loop_header = if inner.as_rule() == Rule::for_expr {
+        Some(LoopRhs::Operand(parse_for_header(
+            binding_name.as_str(),
+            inner.clone(),
+        )?))
+    } else {
+        None
+    };
     let parsed = parse_primary_inner_with_resource_or_module(
         inner,
         &mut operand_ctx,
@@ -496,6 +561,7 @@ pub(crate) fn parse_integer_operand_primary(
         preprocessed_file,
         source_file,
         &operand_mode,
+        loop_header,
     )?;
     if parsed_rhs_is_declaration(&parsed) {
         return Err(arithmetic_on_declaration_error(line));
@@ -510,6 +576,7 @@ fn parse_primary_inner_with_resource_or_module(
     preprocessed_file: &PreprocessedFile,
     source_file: &std::path::Path,
     fallback_mode: &ExpressionMode<'_>,
+    loop_header: Option<LoopRhs>,
 ) -> Result<LetBindingRhs, ParseError> {
     let binding_name_str = binding_name.as_str();
     if inner.as_rule() == Rule::variable_ref {
@@ -634,16 +701,20 @@ fn parse_primary_inner_with_resource_or_module(
             ))
         }
         Rule::for_expr => {
-            let binding = super::expressions::for_expr::parse_for_binding(first_inner(
-                inner.clone(),
-                "binding pattern",
-                "for expression",
-            )?)?;
+            let header = match loop_header {
+                Some(LoopRhs::Direct(header) | LoopRhs::Operand(header)) => header,
+                None => {
+                    return Err(ParseError::InternalError {
+                        expected: "classified loop RHS".into(),
+                        context: "for expression".into(),
+                    });
+                }
+            };
             let target = LoopParseTarget::bound(binding_name);
             let (resources, data_sources, module_calls) =
                 parse_for_expr(inner, ctx, target, preprocessed_file, source_file)?;
             Ok((
-                for_structural_handle(binding_name_str, binding),
+                EvalValue::structural_handle(header.into_handle()),
                 resources,
                 data_sources,
                 module_calls,

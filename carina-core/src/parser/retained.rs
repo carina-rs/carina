@@ -15,7 +15,7 @@ use crate::resource::{
 use indexmap::IndexMap;
 use pest::iterators::{Pair, Pairs};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::Path,
     sync::{Arc, OnceLock},
 };
@@ -360,9 +360,6 @@ enum AuthoredChildRoles {
         condition: NodeId,
     },
     Computed,
-    Function {
-        body: NodeId,
-    },
     Sequence {
         result: Option<NodeId>,
     },
@@ -482,7 +479,6 @@ impl<P: ValueKind, B: BindingAddress> AuthoredExpr<P, B> {
             } => conversion::flow::PlacementRole::Boundary,
             AuthoredChildRoles::Positional
             | AuthoredChildRoles::If { .. }
-            | AuthoredChildRoles::Function { .. }
             | AuthoredChildRoles::Sequence { .. }
             | AuthoredChildRoles::Sink {
                 placement: SinkPlacement::Value,
@@ -498,7 +494,6 @@ impl<P: ValueKind, B: BindingAddress> AuthoredExpr<P, B> {
                 .position(|child| child.node_id() == condition),
             AuthoredChildRoles::Positional
             | AuthoredChildRoles::Computed
-            | AuthoredChildRoles::Function { .. }
             | AuthoredChildRoles::Sequence { .. }
             | AuthoredChildRoles::Sink { .. } => None,
         }
@@ -517,7 +512,6 @@ impl<P: ValueKind, B: BindingAddress> AuthoredExpr<P, B> {
             AuthoredChildRoles::Positional
             | AuthoredChildRoles::If { .. }
             | AuthoredChildRoles::Computed
-            | AuthoredChildRoles::Function { .. }
             | AuthoredChildRoles::Sink { .. } => None,
         }
     }
@@ -577,7 +571,6 @@ impl<P: ValueKind, B: BindingAddress> AuthoredExpr<P, B> {
             AuthoredChildRoles::Positional
             | AuthoredChildRoles::If { .. }
             | AuthoredChildRoles::Computed
-            | AuthoredChildRoles::Function { .. }
             | AuthoredChildRoles::Sequence { .. } => None,
         }
     }
@@ -692,6 +685,7 @@ pub(crate) enum ExprKind<B: BindingAddress> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct FunctionSignature {
+    body: NodeId,
     parameters: Vec<(String, Option<TypeExpr>)>,
     return_type: Option<TypeExpr>,
     pub(crate) parameter_nodes: Vec<NodeId>,
@@ -731,21 +725,48 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
         self.authored.condition_index()
     }
     pub(crate) fn secrecy_function_body(&self) -> Option<&Self> {
-        match self.authored.roles {
-            AuthoredChildRoles::Function { body } => self
+        match &self.authored.kind {
+            ExprKind::Function { signature, .. } => self
                 .authored
                 .children
                 .iter()
-                .find(|child| child.node_id() == body),
-            AuthoredChildRoles::Positional
-            | AuthoredChildRoles::If { condition: _ }
-            | AuthoredChildRoles::Computed
-            | AuthoredChildRoles::Sequence { result: _ }
-            | AuthoredChildRoles::Sink {
-                value: _,
-                key: _,
-                placement: _,
-            } => None,
+                .find(|child| child.node_id() == signature.body),
+            ExprKind::Convert { .. }
+            | ExprKind::Scalar(_)
+            | ExprKind::RequireCondition
+            | ExprKind::Binding { .. }
+            | ExprKind::Reference { .. }
+            | ExprKind::Parameter(_)
+            | ExprKind::LoopSlot(_)
+            | ExprKind::UntypedParameter
+            | ExprKind::List
+            | ExprKind::Map(_)
+            | ExprKind::NestedBlock { .. }
+            | ExprKind::Interpolation { .. }
+            | ExprKind::EmptyInterpolation
+            | ExprKind::Secret
+            | ExprKind::Call(_)
+            | ExprKind::Sequence
+            | ExprKind::Access(_)
+            | ExprKind::Integer { .. }
+            | ExprKind::Coalesce
+            | ExprKind::Element
+            | ExprKind::Iterable
+            | ExprKind::Resource { .. }
+            | ExprKind::Sink { .. }
+            | ExprKind::If
+            | ExprKind::For { .. }
+            | ExprKind::Wait
+            | ExprKind::Compose
+            | ExprKind::DynamicAccess
+            | ExprKind::ModuleCall
+            | ExprKind::Boolean
+            | ExprKind::Declaration
+            | ExprKind::ProviderDeclaration
+            | ExprKind::Unsupported(_)
+            | ExprKind::Alias
+            | ExprKind::Parens
+            | ExprKind::Definition => None,
         }
     }
 
@@ -1051,6 +1072,8 @@ pub struct Expressions<B: BindingAddress = RelativeBindingName> {
     captures: Arc<CapturedNodes>,
     projections: Arc<IndexMap<(ExpressionInstance, NodeId), Value<ParserPlaceholder, B>>>,
     template_placements: crate::ConversionChannel,
+    body_loop_handles:
+        Arc<IndexMap<(ExpressionInstance, NodeId), super::context::FunctionBodyLoopHandle<B>>>,
 }
 
 impl<B: BindingAddress> PartialEq for Expressions<B> {
@@ -1071,6 +1094,7 @@ impl<B: BindingAddress> PartialEq for Expressions<B> {
             captures: _,
             projections: _,
             template_placements: _,
+            body_loop_handles: _,
         } = self;
         roots == &other.roots
             && definitions == &other.definitions
@@ -1112,6 +1136,7 @@ impl<B: BindingAddress> Default for Expressions<B> {
             captures: Arc::default(),
             projections: Arc::default(),
             template_placements: Default::default(),
+            body_loop_handles: Arc::default(),
         }
     }
 }
@@ -1291,6 +1316,8 @@ impl<B: BindingAddress> Expressions<B> {
         self.secrecy_argument_roots
             .extend(other.secrecy_argument_roots);
         self.secrecy_calls.extend(other.secrecy_calls);
+        Arc::make_mut(&mut self.body_loop_handles)
+            .extend(Arc::unwrap_or_clone(other.body_loop_handles));
         self.template_placements.append(other.template_placements);
         Arc::make_mut(&mut self.projections).extend(Arc::unwrap_or_clone(other.projections));
         Arc::make_mut(&mut self.report).extend(Arc::unwrap_or_clone(other.report));
@@ -1314,6 +1341,12 @@ impl<B: BindingAddress> Expressions<B> {
                 .collect(),
             secrecy_argument_roots: self.secrecy_argument_roots,
             secrecy_calls: self.secrecy_calls,
+            body_loop_handles: Arc::new(
+                self.body_loop_handles
+                    .iter()
+                    .map(|(id, selection)| (id.clone(), selection.clone().map_bindings(map)))
+                    .collect(),
+            ),
             template_placements: self.template_placements,
             captures: Arc::default(),
             projections: Arc::new(
@@ -1395,6 +1428,12 @@ impl<B: BindingAddress> Expressions<B> {
         arguments: impl IntoIterator<Item = (B, TypeExpr)>,
     ) {
         self.instance = ExpressionInstance::for_scope(scope);
+        self.body_loop_handles = Arc::new(
+            self.body_loop_handles
+                .iter()
+                .map(|((_, id), selection)| ((self.instance.clone(), *id), selection.clone()))
+                .collect(),
+        );
         self.projections = Arc::new(
             self.projections
                 .iter()
@@ -1714,7 +1753,14 @@ fn prepare_slots<E, D, B: BindingAddress>(
                 }
                 source.authored_slots.synchronize(&source.attributes);
             }
-            super::ResourceMut::Deferred { .. } | super::ResourceMut::LiveComposition(_) => {}
+            super::ResourceMut::Deferred {
+                attributes,
+                authored_slots,
+                ..
+            } => {
+                authored_slots.synchronize(attributes);
+            }
+            super::ResourceMut::LiveComposition(_) => {}
         }
     }
     for (id, slots) in file.deferred_for_phase.authored_slots_mut() {
@@ -1755,6 +1801,15 @@ fn attach_slot_reports<E, D, B: BindingAddress>(
 
 impl Expressions {
     pub(in crate::parser) fn finish_captures(&mut self) {
+        self.body_loop_handles = Arc::new(
+            self.captures
+                .body_loop_handles
+                .read()
+                .expect("retained body selections lock")
+                .iter()
+                .map(|(id, selection)| ((self.instance.clone(), *id), selection.clone()))
+                .collect(),
+        );
         self.projections = Arc::new(
             self.captures
                 .values
@@ -1935,8 +1990,7 @@ fn node_at_with_roles(
                 .map_or(ParseOwnership::Ordinary, |child| {
                     child.authored.parse_ownership
                 }),
-            AuthoredChildRoles::Function { .. }
-            | AuthoredChildRoles::Sequence { .. }
+            AuthoredChildRoles::Sequence { .. }
             | AuthoredChildRoles::Computed
             | AuthoredChildRoles::Positional
             | AuthoredChildRoles::If { .. } => ParseOwnership::Ordinary,
@@ -1953,7 +2007,6 @@ fn node_at_with_roles(
             AuthoredChildRoles::Positional
             | AuthoredChildRoles::If { .. }
             | AuthoredChildRoles::Computed
-            | AuthoredChildRoles::Function { .. }
             | AuthoredChildRoles::Sink { .. } => None,
         }
         .map_or(ParseOwnership::Ordinary, |child| {
@@ -2098,6 +2151,7 @@ pub(in crate::parser) struct CapturedNodes {
     resource_declarations: HashMap<NodeId, SlotDeclarationId>,
     values: std::sync::RwLock<IndexMap<NodeId, Value<ParserPlaceholder, RelativeBindingName>>>,
     conditions: ConditionRecorder,
+    body_loop_handles: std::sync::RwLock<IndexMap<NodeId, super::context::FunctionBodyLoopHandle>>,
 }
 impl std::fmt::Debug for CapturedNodes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2105,6 +2159,18 @@ impl std::fmt::Debug for CapturedNodes {
     }
 }
 impl CapturedNodes {
+    pub(in crate::parser) fn record_function_body_loop_handle(
+        &self,
+        pair: &Pair<'_, Rule>,
+        handle: super::context::FunctionBodyLoopHandle,
+    ) {
+        if let Some(id) = self.node_id(pair) {
+            self.body_loop_handles
+                .write()
+                .expect("retained body selections lock")
+                .insert(id, handle);
+        }
+    }
     fn condition_snapshot(&self) -> ConditionSnapshot {
         self.conditions.snapshot()
     }
@@ -2934,6 +3000,7 @@ fn compile_remaining_form(
                         .as_str()
                         .to_string(),
                     signature: Arc::new(FunctionSignature {
+                        body,
                         parameters,
                         return_type,
                         parameter_nodes,
@@ -2941,7 +3008,7 @@ fn compile_remaining_form(
                     }),
                 },
                 children,
-                AuthoredChildRoles::Function { body },
+                AuthoredChildRoles::Positional,
                 file,
                 source,
             )
@@ -3337,9 +3404,10 @@ use judgement::ConversionEvidence;
 pub(in crate::parser) use judgement::unjudged as missing_judgement;
 pub(crate) use judgement::{AdmissionContext, admit_ordinary_with_context, admit_with_context};
 pub use judgement::{
-    CollectionKind, ExpressionAdmission, ExpressionCheckOwner, ExpressionReport, JudgedExpr,
-    JudgedExprData, NoConversion, NoTypeProjection, OrdinaryJudgedExpr,
-    ProviderAuthorityUnavailable, SinkJudgedExpr, TypeProjection, admit_expression,
+    CollectionKind, ExpressionAdmission, ExpressionCheckOwner, ExpressionReport,
+    FunctionBodyLoopScopeFinding, JudgedExpr, JudgedExprData, NoConversion, NoTypeProjection,
+    OrdinaryJudgedExpr, ProviderAuthorityUnavailable, SinkJudgedExpr, TypeProjection,
+    admit_expression,
 };
 pub(crate) use judgement::{judge_expressions, judge_expressions_with_upstream};
 /// One authored loop's iterable evidence, independent of expansion timing.
@@ -3750,8 +3818,66 @@ mod judgement {
 
     /// Minted only by a rejected typed loop selection. This ownership follows
     /// the failure through containing expressions and shared export checks.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct LoopSelectorFailure;
+    #[derive(Debug, Clone)]
+    enum LoopSelectorFailure {
+        Access {
+            location: Arc<DeclarationLocation>,
+        },
+        Scope {
+            location: Arc<DeclarationLocation>,
+            source: (ExpressionInstance, NodeId),
+            scope: DiagnosticScope,
+        },
+    }
+    impl LoopSelectorFailure {
+        fn location(&self) -> &DeclarationLocation {
+            match self {
+                Self::Access { location } | Self::Scope { location, .. } => location,
+            }
+        }
+    }
+    // Source node/instance IDs are transient lookup authority, just like the
+    // report's other node identities. Keep the existing location equality.
+    impl PartialEq for LoopSelectorFailure {
+        fn eq(&self, other: &Self) -> bool {
+            self.location() == other.location()
+        }
+    }
+    impl Eq for LoopSelectorFailure {}
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct BodySelectorFinding<B: BindingAddress> {
+        function: (ExpressionInstance, String),
+        publication: BodyPublication<B>,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum BodyPublication<B: BindingAddress> {
+        Selector(Located<InferenceError>),
+        Reference(Located<DemandedBodyReference<B>>),
+    }
+
+    /// A demanded body contributes a reference to the ordinary scope checker,
+    /// including when its caller is an unexpanded loop template.
+    #[derive(Clone, PartialEq)]
+    pub(in crate::parser) struct DemandedBodyReference<B: BindingAddress> {
+        binding: B,
+        finding: super::super::analysis::UndefinedLoopChild,
+        scope: DiagnosticScope,
+    }
+    impl<B: BindingAddress> std::fmt::Debug for DemandedBodyReference<B> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.error().fmt(f)
+        }
+    }
+    impl<B: BindingAddress> DemandedBodyReference<B> {
+        pub(in crate::parser) fn identity(&self) -> crate::resource::DependencyKey<String> {
+            crate::resource::DependencyKey::new(self.binding.as_str().to_owned())
+        }
+        pub(in crate::parser) fn error(&self) -> super::super::ParseError {
+            self.scope.protect_error(self.finding.error())
+        }
+    }
 
     #[doc(hidden)]
     #[derive(Clone)]
@@ -5024,6 +5150,17 @@ mod judgement {
         }
     }
 
+    /// A source-owned missing body-loop child. Only the body judgement can
+    /// construct this diagnostic; runtime resolution cannot reclassify errors.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct FunctionBodyLoopScopeFinding(super::super::analysis::UndefinedLoopChild);
+    impl std::fmt::Display for FunctionBodyLoopScopeFinding {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+    impl std::error::Error for FunctionBodyLoopScopeFinding {}
+
     #[derive(Clone)]
     pub struct ExpressionReport<B: BindingAddress = RelativeBindingName> {
         bindings: Arc<IndexMap<B, JudgedExpr>>,
@@ -5038,6 +5175,8 @@ mod judgement {
         pub(super) projections:
             Arc<IndexMap<(ExpressionInstance, NodeId), Value<ParserPlaceholder, B>>>,
         findings: Arc<Vec<Located<InferenceError>>>,
+        source_findings: Arc<Vec<Located<InferenceError>>>,
+        demanded_body_references: Arc<Vec<Located<DemandedBodyReference<B>>>>,
         function_errors: Arc<Vec<Located<InferenceError>>>,
         operands: Arc<HashMap<ExpressionLocation, [JudgedExpr; 2]>>,
         module_attributes: Arc<IndexMap<(B, String), JudgedExpr>>,
@@ -5058,6 +5197,8 @@ mod judgement {
             self.bindings == other.bindings
                 && self.expressions == other.expressions
                 && self.findings == other.findings
+                && self.source_findings == other.source_findings
+                && self.demanded_body_references == other.demanded_body_references
                 && self.function_errors == other.function_errors
                 && self.operands == other.operands
                 && self.module_attributes == other.module_attributes
@@ -5113,6 +5254,8 @@ mod judgement {
                 definitions: Arc::default(),
                 projections: Arc::default(),
                 findings: Arc::default(),
+                source_findings: Arc::default(),
+                demanded_body_references: Arc::default(),
                 function_errors: Arc::default(),
                 operands: Arc::default(),
                 module_attributes: Arc::default(),
@@ -5145,6 +5288,10 @@ mod judgement {
             Arc::make_mut(&mut self.definitions).extend(Arc::unwrap_or_clone(other.definitions));
             Arc::make_mut(&mut self.projections).extend(Arc::unwrap_or_clone(other.projections));
             Arc::make_mut(&mut self.findings).extend(Arc::unwrap_or_clone(other.findings));
+            Arc::make_mut(&mut self.source_findings)
+                .extend(Arc::unwrap_or_clone(other.source_findings));
+            Arc::make_mut(&mut self.demanded_body_references)
+                .extend(Arc::unwrap_or_clone(other.demanded_body_references));
             Arc::make_mut(&mut self.function_errors)
                 .extend(Arc::unwrap_or_clone(other.function_errors));
             Arc::make_mut(&mut self.operands).extend(Arc::unwrap_or_clone(other.operands));
@@ -5233,6 +5380,22 @@ mod judgement {
                         .collect(),
                 ),
                 findings: self.findings.clone(),
+                source_findings: self.source_findings.clone(),
+                demanded_body_references: Arc::new(
+                    self.demanded_body_references
+                        .iter()
+                        .map(|reference| {
+                            Located::new(
+                                reference.location().clone(),
+                                DemandedBodyReference {
+                                    binding: map(reference.detail().binding.clone()),
+                                    finding: reference.detail().finding.clone(),
+                                    scope: reference.detail().scope,
+                                },
+                            )
+                        })
+                        .collect(),
+                ),
                 function_errors: self.function_errors.clone(),
                 operands: self.operands.clone(),
                 module_attributes: self
@@ -5546,12 +5709,16 @@ mod judgement {
         pub(crate) fn has_authored_judgement(&self) -> bool {
             self.authored
         }
+        fn record_finding(&mut self, finding: Located<InferenceError>) {
+            Arc::make_mut(&mut self.source_findings).push(finding.clone());
+            Arc::make_mut(&mut self.findings).push(finding);
+        }
+
         pub(super) fn admit_sink(&mut self, location: &DeclarationLocation, sink: &TypeExpr) {
             let expression = match self.expression(location) {
                 Ok(expression) => expression,
                 Err(error) => {
-                    Arc::make_mut(&mut self.findings)
-                        .push(Located::new(location.clone(), error.into()));
+                    self.record_finding(Located::new(location.clone(), error.into()));
                     return;
                 }
             };
@@ -5566,8 +5733,7 @@ mod judgement {
                 };
                 let owner = expression.sink_owner(sink);
                 let owner = if owner == FailureOwner::Expression {
-                    Arc::make_mut(&mut self.findings)
-                        .push(Located::new(location.clone(), error.clone()));
+                    self.record_finding(Located::new(location.clone(), error.clone()));
                     FailureOwner::Reported
                 } else {
                     owner
@@ -5757,8 +5923,10 @@ mod judgement {
                             );
                         }
                         Err(error) => {
-                            Arc::make_mut(&mut self.findings)
-                                .push(Located::new(declaration.location().clone(), error.into()));
+                            self.record_finding(Located::new(
+                                declaration.location().clone(),
+                                error.into(),
+                            ));
                         }
                     }
                 }
@@ -5833,8 +6001,19 @@ mod judgement {
                 .ok_or_else(|| MissingEvidence::new("access location"))?;
             self.expression(location.expression_location())
         }
+        pub(in crate::parser) fn demanded_body_references(
+            &self,
+        ) -> &[Located<DemandedBodyReference<B>>] {
+            &self.demanded_body_references
+        }
+
         pub fn findings(&self) -> &[Located<InferenceError>] {
             &self.findings
+        }
+        /// Source diagnostics also inspect dormant function bodies. Runtime
+        /// admission instead demands their selectors through a called value.
+        pub fn diagnostic_findings(&self) -> impl Iterator<Item = &Located<InferenceError>> {
+            self.source_findings.iter()
         }
         pub(crate) fn first_function_error(&self) -> Option<super::super::ParseError> {
             first_error(&self.function_errors)
@@ -5973,7 +6152,7 @@ mod judgement {
             }
         }
         let mut functions = HashMap::new();
-        let mut function_nodes = std::collections::HashSet::new();
+        let mut function_nodes = HashMap::new();
         for expression in authored.values() {
             if let ExprKind::Function {
                 name, signature, ..
@@ -5983,20 +6162,58 @@ mod judgement {
                 functions
                     .entry((expression.authored.location.instance.clone(), name.clone()))
                     .or_insert_with(|| signature.clone());
-                pending.extend(expression.authored.children.iter());
-                while let Some(child) = pending.pop() {
-                    if function_nodes
-                        .insert((child.authored.location.instance.clone(), child.node_id()))
-                    {
-                        pending.extend(child.authored.children.iter());
+                let function =
+                    Arc::new((expression.authored.location.instance.clone(), name.clone()));
+                for root in &expression.authored.children {
+                    let scope = if root.node_id() == signature.body {
+                        FunctionExpressionScope::Body {
+                            function: function.clone(),
+                        }
+                    } else {
+                        FunctionExpressionScope::Default {
+                            function: function.clone(),
+                            root: root.node_id(),
+                        }
+                    };
+                    pending.push(root);
+                    while let Some(child) = pending.pop() {
+                        if function_nodes
+                            .insert(
+                                (child.authored.location.instance.clone(), child.node_id()),
+                                scope.clone(),
+                            )
+                            .is_none()
+                        {
+                            pending.extend(child.authored.children.iter());
+                        }
                     }
                 }
             }
         }
         let authority = Arc::new(config.clone());
+        let authored_by_node = authored
+            .values()
+            .map(|expression| {
+                (
+                    (
+                        expression.authored.location.instance.clone(),
+                        expression.node_id(),
+                    ),
+                    *expression,
+                )
+            })
+            .collect();
+        let mut scope_bindings = file
+            .structural_binding_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        scope_bindings.extend(file.variables.keys().cloned());
         let mut judge = Judge {
             authority: authority.clone(),
             authored,
+            authored_by_node,
+            scope_bindings,
             expressions,
             bindings: &bindings,
             structural_handles: file.parser_binding_metadata.structural_handles(),
@@ -6033,6 +6250,9 @@ mod judgement {
             syntax_nodes: IndexMap::new(),
             visiting: Vec::new(),
             findings: Vec::new(),
+            body_selector_findings: Vec::new(),
+            source_findings: Vec::new(),
+            demanded_body_references: Vec::new(),
             placements: conversion::flow::PlacementFindings::new(
                 expressions.template_placements.clone(),
             ),
@@ -6048,6 +6268,8 @@ mod judgement {
         for expression in &expressions.roots {
             judge.judge(expression);
         }
+        judge.collect_body_selector_findings();
+        judge.demand_called_body_selectors();
         let module_attributes = expressions
             .report
             .module_attributes
@@ -6071,6 +6293,8 @@ mod judgement {
             definitions: Arc::new(expressions.definitions.clone()),
             projections: expressions.projections.clone(),
             findings: Arc::new(judge.findings),
+            source_findings: Arc::new(judge.source_findings),
+            demanded_body_references: Arc::new(judge.demanded_body_references),
             function_errors: Arc::new(judge.function_errors),
             operands: Arc::new(judge.operands),
             module_attributes: Arc::new(module_attributes),
@@ -6218,9 +6442,23 @@ mod judgement {
         Ordinary,
     }
 
+    #[derive(Clone)]
+    enum FunctionExpressionScope {
+        Default {
+            function: Arc<(ExpressionInstance, String)>,
+            root: NodeId,
+        },
+        Body {
+            function: Arc<(ExpressionInstance, String)>,
+        },
+    }
+
     struct Judge<'a, B: BindingAddress> {
         authority: Arc<super::super::ProviderContext>,
         authored: IndexMap<ExpressionLocation, &'a ExprValue<ParserPlaceholder, B>>,
+        authored_by_node:
+            HashMap<(ExpressionInstance, NodeId), &'a ExprValue<ParserPlaceholder, B>>,
+        scope_bindings: BTreeSet<String>,
         expressions: &'a Expressions<B>,
         bindings: &'a InferenceBindings,
         structural_handles: &'a IndexMap<B, crate::eval_value::UnexpandedStructuralHandle<B>>,
@@ -6229,8 +6467,7 @@ mod judgement {
             &'a crate::eval_value::UnexpandedStructuralHandle<B>,
         >,
         functions: HashMap<(ExpressionInstance, String), Arc<FunctionSignature>>,
-        // Function bodies and defaults retain main's ordinary reference rules.
-        function_nodes: std::collections::HashSet<(ExpressionInstance, NodeId)>,
+        function_nodes: HashMap<(ExpressionInstance, NodeId), FunctionExpressionScope>,
         inferred_export_nodes: std::collections::HashSet<(ExpressionInstance, NodeId)>,
         schemas: &'a crate::schema::SchemaRegistry,
         config: &'a super::super::ProviderContext,
@@ -6247,6 +6484,9 @@ mod judgement {
         syntax_nodes: AuthoredNodes<B>,
         visiting: Vec<usize>,
         findings: Vec<Located<InferenceError>>,
+        body_selector_findings: Vec<BodySelectorFinding<B>>,
+        source_findings: Vec<Located<InferenceError>>,
+        demanded_body_references: Vec<Located<DemandedBodyReference<B>>>,
         placements: conversion::flow::PlacementFindings,
         function_errors: Vec<Located<InferenceError>>,
         operands: HashMap<ExpressionLocation, [JudgedExpr; 2]>,
@@ -6255,6 +6495,202 @@ mod judgement {
     }
 
     impl<'a, B: BindingAddress> Judge<'a, B> {
+        /// Only loop-authorized syntax needs a lexical body judged before its
+        /// call. Follow calls transitively, including defaults only when used.
+        fn uses_body_loop_authority(&self, root: &AuthoredExpr<ParserPlaceholder, B>) -> bool {
+            let mut pending = vec![root];
+            let mut visited = HashSet::new();
+            while let Some(node) = pending.pop() {
+                let key = (node.location.instance.clone(), node.id);
+                if !visited.insert(key.clone()) {
+                    continue;
+                }
+                if self.expressions.body_loop_handles.contains_key(&key) {
+                    return true;
+                }
+                pending.extend(node.children.iter().map(|child| child.authored.as_ref()));
+                if let ExprKind::Call(name) = &node.kind
+                    && let Some(signature) = self.functions.get(&(key.0.clone(), name.clone()))
+                {
+                    for id in std::iter::once(signature.body).chain(
+                        signature
+                            .default_nodes
+                            .iter()
+                            .skip(node.children.len())
+                            .flatten()
+                            .copied(),
+                    ) {
+                        if let Some(input) = self.authored_by_node.get(&(key.0.clone(), id)) {
+                            pending.push(input.authored.as_ref());
+                        }
+                    }
+                }
+            }
+            false
+        }
+
+        fn body_loop_call_inputs(
+            &self,
+            node: &AuthoredExpr<ParserPlaceholder, B>,
+        ) -> Vec<Arc<AuthoredExpr<ParserPlaceholder, B>>> {
+            let ExprKind::Call(name) = &node.kind else {
+                return Vec::new();
+            };
+            let Some(signature) = self
+                .functions
+                .get(&(node.location.instance.clone(), name.clone()))
+            else {
+                return Vec::new();
+            };
+            std::iter::once(signature.body)
+                .chain(
+                    signature
+                        .default_nodes
+                        .iter()
+                        .skip(node.children.len())
+                        .flatten()
+                        .copied(),
+                )
+                .filter_map(|id| {
+                    self.authored_by_node
+                        .get(&(node.location.instance.clone(), id))
+                })
+                .filter(|input| self.uses_body_loop_authority(&input.authored))
+                .map(|input| input.authored.clone())
+                .collect()
+        }
+
+        /// Each declaration owns its body finding once, after all judgement
+        /// demands have completed. Evaluation of a grammar wrapper cannot
+        /// republish the same declaration failure.
+        fn collect_body_selector_findings(&mut self) {
+            for expression in self.authored.values() {
+                let root = &expression.authored;
+                let ExprKind::Function { name, signature } = &root.kind else {
+                    continue;
+                };
+                let Some(syntax) = root
+                    .children
+                    .iter()
+                    .find(|child| child.node_id() == signature.body)
+                else {
+                    continue;
+                };
+                let Some(body) = self
+                    .by_node
+                    .get(&(root.location.instance.clone(), signature.body))
+                else {
+                    continue;
+                };
+                let Some(selector) = &body.selector_failure else {
+                    continue;
+                };
+                let Some((error, owner)) = body.failure() else {
+                    continue;
+                };
+                let location = match owner {
+                    FailureOwner::BindingIndex | FailureOwner::BindingScope => selector.location(),
+                    FailureOwner::Boundary | FailureOwner::Expression => syntax
+                        .authored
+                        .result_index()
+                        .and_then(|index| syntax.authored.children.get(index))
+                        .map_or(syntax.location(), ExprValue::location),
+                    FailureOwner::Reported => continue,
+                };
+                let publication = match selector {
+                    LoopSelectorFailure::Scope { source, scope, .. } => {
+                        let reference = self
+                            .body_loop_scope_reference(source, *scope)
+                            .expect("a body scope failure owns a selected reference projection");
+                        BodyPublication::Reference(Located::new(location.clone(), reference))
+                    }
+                    LoopSelectorFailure::Access { .. } => {
+                        let diagnostic = Located::new(location.clone(), error.clone());
+                        self.source_findings.push(diagnostic.clone());
+                        BodyPublication::Selector(diagnostic)
+                    }
+                };
+                self.body_selector_findings.push(BodySelectorFinding {
+                    function: (root.location.instance.clone(), name.clone()),
+                    publication,
+                });
+            }
+        }
+
+        /// A captured call demands its lexical body and any calls in that body.
+        /// Defaults become demanded only when the caller omitted their argument.
+        /// Promote each declaration-owned finding when its body is demanded.
+        fn demand_called_body_selectors(&mut self) {
+            type Function = (ExpressionInstance, String);
+            type Call = (Function, usize);
+            let mut pending = Vec::<Call>::new();
+            let mut nested = HashMap::<Function, Vec<(Option<NodeId>, Call)>>::new();
+            // A call and its grammar wrappers can share a source location.
+            // Node identity keeps each captured call visible to demand.
+            for (key, expression) in &self.syntax_nodes {
+                let ExprKind::Call(name) = &expression.kind else {
+                    continue;
+                };
+                if !self.expressions.projections.contains_key(key) {
+                    continue;
+                }
+                let call = ((key.0.clone(), name.clone()), expression.children.len());
+                match self.function_nodes.get(key) {
+                    None => pending.push(call),
+                    Some(FunctionExpressionScope::Body { function }) => {
+                        nested
+                            .entry(function.as_ref().clone())
+                            .or_default()
+                            .push((None, call));
+                    }
+                    Some(FunctionExpressionScope::Default { function, root }) => {
+                        nested
+                            .entry(function.as_ref().clone())
+                            .or_default()
+                            .push((Some(*root), call));
+                    }
+                }
+            }
+            let mut visited = HashSet::new();
+            while let Some((function, supplied)) = pending.pop() {
+                if !visited.insert((function.clone(), supplied)) {
+                    continue;
+                }
+                self.body_selector_findings.retain(|finding| {
+                    if finding.function != function {
+                        return true;
+                    }
+                    match &finding.publication {
+                        BodyPublication::Selector(diagnostic) => {
+                            self.findings.push(diagnostic.clone())
+                        }
+                        BodyPublication::Reference(reference) => {
+                            self.demanded_body_references.push(reference.clone())
+                        }
+                    }
+                    false
+                });
+                if let Some(calls) = nested.get(&function) {
+                    pending.extend(
+                        calls
+                            .iter()
+                            .filter(|(root, _)| {
+                                root.is_none_or(|root| {
+                                    self.functions.get(&function).is_some_and(|signature| {
+                                        signature
+                                            .default_nodes
+                                            .iter()
+                                            .skip(supplied)
+                                            .any(|node| *node == Some(root))
+                                    })
+                                })
+                            })
+                            .map(|(_, call)| call.clone()),
+                    );
+                }
+            }
+        }
+
         fn is_list_literal(mut expression: &ExprValue<ParserPlaceholder, B>) -> bool {
             while matches!(
                 expression.authored.kind,
@@ -6363,11 +6799,13 @@ mod judgement {
                 {
                     continue;
                 }
+                let call_inputs = self.body_loop_call_inputs(&item.node);
                 if item.node.children.is_empty()
                     && !matches!(
                         item.node.kind,
                         ExprKind::Binding { .. } | ExprKind::Reference { .. }
                     )
+                    && call_inputs.is_empty()
                 {
                     self.scope = item.scope;
                     self.demand = item.demand;
@@ -6403,6 +6841,15 @@ mod judgement {
                     owner: item.owner,
                     finish: true,
                 });
+                for input in call_inputs {
+                    work.push(JudgeWork {
+                        node: input,
+                        scope: DiagnosticScope::Public,
+                        demand: JudgementDemand::Value,
+                        owner: None,
+                        finish: false,
+                    });
+                }
                 // Push dependencies directly in reverse execution order;
                 // a temporary Vec for every parent adds no traversal state.
                 if let ExprKind::Reference {
@@ -6735,7 +7182,7 @@ mod judgement {
                 };
                 result.mark_failed(error.clone(), owner);
                 result.data_mut().boundary_owner = failed.boundary_owner.clone();
-                result.data_mut().selector_failure = failed.selector_failure;
+                result.data_mut().selector_failure = failed.selector_failure.clone();
             }
             if result.loop_selector_owns_failure()
                 && self
@@ -6902,7 +7349,9 @@ mod judgement {
                 .iter()
                 .any(|finding| finding.location() == &location && finding.detail() == &error)
             {
-                self.findings.push(Located::new(location, error));
+                let finding = Located::new(location, error);
+                self.source_findings.push(finding.clone());
+                self.findings.push(finding);
             }
         }
 
@@ -7105,6 +7554,41 @@ mod judgement {
                 })
         }
 
+        /// Resolve every authored dot head under its lexical authority. A
+        /// body sees direct loop declarations; defaults keep isolated lookup.
+        fn expression_head(
+            &self,
+            expression: &ExprValue<ParserPlaceholder, B>,
+            binding: &B,
+        ) -> ResolvedHead<'a, B> {
+            match self.function_nodes.get(&(
+                expression.authored.location.instance.clone(),
+                expression.node_id(),
+            )) {
+                None => self.resolve_head(binding),
+                Some(FunctionExpressionScope::Body { .. }) => self
+                    .expressions
+                    .body_loop_handles
+                    .get(&(
+                        expression.authored.location.instance.clone(),
+                        expression.node_id(),
+                    ))
+                    .map(|selection| Self::head_for_handle(selection.handle(), binding))
+                    .unwrap_or_else(|| Self::isolated_head(binding)),
+                Some(FunctionExpressionScope::Default { .. }) => Self::isolated_head(binding),
+            }
+        }
+
+        fn isolated_head(binding: &B) -> ResolvedHead<'a, B> {
+            ResolvedHead::Binding {
+                reference: NonLoopHead {
+                    binding: binding.clone(),
+                },
+                lookup: crate::resource::binding_address::BindingLookup::new(binding),
+                kind: BindingHeadKind::Ordinary,
+            }
+        }
+
         /// Only loop groups and selections descended from them use the
         /// selector/module-output path. Other heads retain generic access.
         fn loop_access_head(
@@ -7113,12 +7597,6 @@ mod judgement {
         ) -> Option<ResolvedHead<'a, B>> {
             use crate::resource::binding_address::BindingLookup;
             let root = &expression.authored;
-            if self
-                .function_nodes
-                .contains(&(root.location.instance.clone(), root.id))
-            {
-                return None;
-            }
             if let Some(group) = self
                 .structural_definitions
                 .get(&(root.location.instance.clone(), root.id))
@@ -7127,10 +7605,12 @@ mod judgement {
                 return Some(ResolvedHead::LoopGroup(group));
             }
             match &root.kind {
-                ExprKind::Binding { binding, .. } => match self.resolve_head(binding) {
-                    head @ ResolvedHead::LoopGroup(_) => Some(head),
-                    ResolvedHead::Binding { .. } => None,
-                },
+                ExprKind::Binding { binding, .. } => {
+                    match self.expression_head(expression, binding) {
+                        head @ ResolvedHead::LoopGroup(_) => Some(head),
+                        ResolvedHead::Binding { .. } => None,
+                    }
+                }
                 ExprKind::Definition | ExprKind::Alias | ExprKind::Parens => {
                     self.loop_access_head(root.children.first()?)
                 }
@@ -7161,7 +7641,8 @@ mod judgement {
                     segments,
                     ..
                 } if segments.is_empty() => {
-                    let ResolvedHead::LoopGroup(group) = self.resolve_head(binding) else {
+                    let ResolvedHead::LoopGroup(group) = self.expression_head(expression, binding)
+                    else {
                         return None;
                     };
                     let child = crate::eval_value::select_dot(group, attribute).ok()?;
@@ -7176,14 +7657,16 @@ mod judgement {
             group: crate::eval_value::LoopGroupRef<'_, B>,
             field: &str,
             base: &JudgedExprData,
+            location: &DeclarationLocation,
         ) -> Result<crate::eval_value::SelectedLoopChild<B>, InferredExpr> {
             crate::eval_value::select_dot(group, field)
-                .map_err(|rejected| Self::loop_dot_failure(rejected, base))
+                .map_err(|rejected| Self::loop_dot_failure(rejected, base, location))
         }
 
         fn loop_dot_failure(
             rejected: crate::eval_value::InvalidLoopDot,
             base: &JudgedExprData,
+            location: &DeclarationLocation,
         ) -> InferredExpr {
             let member_type = base
                 .member
@@ -7191,7 +7674,9 @@ mod judgement {
                 .map(|member| member.type_description())
                 .unwrap_or_else(|| "value-dependent expression".into());
             let mut failure = declared(Err(rejected.error(&member_type).into()), false);
-            failure.data_mut().selector_failure = Some(LoopSelectorFailure);
+            failure.data_mut().selector_failure = Some(LoopSelectorFailure::Access {
+                location: Arc::new(location.clone()),
+            });
             failure
         }
 
@@ -7206,6 +7691,67 @@ mod judgement {
                 .fold(base, |base, step| self.access(&base, Some(step), binding))
         }
 
+        fn body_loop_scope_reference(
+            &self,
+            key: &(ExpressionInstance, NodeId),
+            scope: DiagnosticScope,
+        ) -> Option<DemandedBodyReference<B>> {
+            if !matches!(
+                self.function_nodes.get(key),
+                Some(FunctionExpressionScope::Body { .. })
+            ) {
+                return None;
+            }
+            let Value::Deferred(crate::resource::DeferredValue::ResourceRef { path }) =
+                self.expressions.projections.get(key)?
+            else {
+                return None;
+            };
+            let group = super::super::analysis::selected_loop_child_group(
+                path.binding_address(),
+                self.structural_handles,
+            )?;
+            let binding_scope =
+                crate::resource::binding_address::decompose_binding_address(group.as_str())
+                    .and_then(|address| address.candidate_ancestors().last());
+            let finding = super::super::analysis::undefined_loop_child(
+                path.binding(),
+                self.scope_bindings.iter().map(String::as_str),
+                binding_scope,
+            )?;
+            Some(DemandedBodyReference {
+                binding: path.binding_address().clone(),
+                finding,
+                scope,
+            })
+        }
+
+        fn body_loop_scope_failure(
+            &self,
+            expression: &ExprValue<ParserPlaceholder, B>,
+        ) -> Option<InferredExpr> {
+            let key = (
+                expression.authored.location.instance.clone(),
+                expression.node_id(),
+            );
+            let reference = self.body_loop_scope_reference(&key, self.scope)?;
+            let mut failure =
+                declared(
+                    Err(InferenceError::FunctionBodyLoopScope(Box::new(
+                        FunctionBodyLoopScopeFinding(reference.finding),
+                    ))
+                    .into()),
+                    false,
+                );
+            failure.data_mut().selector_failure = Some(LoopSelectorFailure::Scope {
+                location: Arc::new(expression.location().clone()),
+                source: key,
+                scope: self.scope,
+            });
+            failure.report_at(FailureOwner::BindingScope);
+            Some(failure)
+        }
+
         fn reference(
             &mut self,
             expression: &ExprValue<ParserPlaceholder, B>,
@@ -7213,20 +7759,30 @@ mod judgement {
             attribute: &str,
             segments: &[PathSegment],
         ) -> InferredExpr {
-            let mut result = if self.function_nodes.contains(&(
-                expression.authored.location.instance.clone(),
-                expression.node_id(),
-            )) {
-                self.unselected_reference(binding, attribute, segments)
-            } else {
-                match self.resolve_head(binding) {
-                    head @ ResolvedHead::LoopGroup(_) => {
-                        return self.reference_from_head(binding, head, attribute, segments);
-                    }
-                    head @ ResolvedHead::Binding { .. } => {
-                        self.reference_from_head(binding, head, attribute, segments)
+            let mut result = match self.expression_head(expression, binding) {
+                head @ ResolvedHead::LoopGroup(_) => {
+                    let result = self.reference_from_head(
+                        binding,
+                        head,
+                        attribute,
+                        segments,
+                        expression.location(),
+                    );
+                    match self.function_nodes.get(&(
+                        expression.authored.location.instance.clone(),
+                        expression.node_id(),
+                    )) {
+                        Some(FunctionExpressionScope::Body { .. }) => result,
+                        None | Some(FunctionExpressionScope::Default { .. }) => return result,
                     }
                 }
+                head @ ResolvedHead::Binding { .. } => self.reference_from_head(
+                    binding,
+                    head,
+                    attribute,
+                    segments,
+                    expression.location(),
+                ),
             };
             if matches!(
                 result.judgement,
@@ -7251,6 +7807,7 @@ mod judgement {
             head: ResolvedHead<'a, B>,
             attribute: &str,
             segments: &[PathSegment],
+            location: &DeclarationLocation,
         ) -> InferredExpr {
             let group = match head {
                 ResolvedHead::LoopGroup(group) => group,
@@ -7269,7 +7826,7 @@ mod judgement {
             };
             let child = match selection {
                 Ok(child) => child,
-                Err(rejected) => return Self::loop_dot_failure(rejected, &base),
+                Err(rejected) => return Self::loop_dot_failure(rejected, &base, location),
             };
             let selected = self.access(&base, Some(&child.step()), binding.as_str());
             if let Some((PathSegment::Field { name }, rest)) = segments.split_first() {
@@ -7288,7 +7845,13 @@ mod judgement {
                         }
                     ))
                 {
-                    return self.reference_from_head(child.binding(), child_head, name, rest);
+                    return self.reference_from_head(
+                        child.binding(),
+                        child_head,
+                        name,
+                        rest,
+                        location,
+                    );
                 }
             }
             self.access_path(selected, segments, child.binding().as_str())
@@ -7390,6 +7953,11 @@ mod judgement {
         ) -> InferredExpr {
             let root = &expression.authored;
             let ordinary = declared;
+            if matches!(root.kind, ExprKind::Reference { .. } | ExprKind::Access(_))
+                && let Some(failure) = self.body_loop_scope_failure(expression)
+            {
+                return failure;
+            }
             let child_type = |index: usize| {
                 children.get(index).map_or_else(
                     || incomplete("operand").static_type().cloned(),
@@ -7573,14 +8141,11 @@ mod judgement {
                     result
                 }
                 ExprKind::Function { name, signature } => {
-                    let AuthoredChildRoles::Function { body } = root.roles else {
-                        return incomplete("named function body");
-                    };
                     let Some((syntax, body)) = root
                         .children
                         .iter()
                         .zip(children)
-                        .find(|(syntax, _)| syntax.node_id() == body)
+                        .find(|(syntax, _)| syntax.node_id() == signature.body)
                     else {
                         return incomplete("named function body judgement");
                     };
@@ -7634,6 +8199,27 @@ mod judgement {
                     if let Some(failure) = argument_failure {
                         return failure;
                     }
+                    if let Some(signature) = &signature {
+                        let demanded = std::iter::once(signature.body).chain(
+                            signature
+                                .default_nodes
+                                .iter()
+                                .skip(children.len())
+                                .flatten()
+                                .copied(),
+                        );
+                        for node in demanded {
+                            if let Some(input) =
+                                self.by_node.get(&(root.location.instance.clone(), node))
+                                && input.loop_selector_owns_failure()
+                                && input.failed()
+                            {
+                                let mut failure = InferredExpr::from(input);
+                                failure.report_at(FailureOwner::Reported);
+                                return failure;
+                            }
+                        }
+                    }
                     if let Some(ty) = signature
                         .as_ref()
                         .and_then(|signature| signature.return_type.as_ref())
@@ -7655,7 +8241,12 @@ mod judgement {
                         match head {
                             ResolvedHead::LoopGroup(group) => {
                                 let binding = group.binding().as_str();
-                                return match self.loop_dot(group, name, &children[0]) {
+                                return match self.loop_dot(
+                                    group,
+                                    name,
+                                    &children[0],
+                                    &root.location.authored,
+                                ) {
                                     Ok(child) => {
                                         self.access(&children[0], Some(&child.step()), binding)
                                     }
@@ -7689,6 +8280,7 @@ mod judgement {
                                         },
                                         name,
                                         &[],
+                                        &root.location.authored,
                                     );
                                 }
                             }

@@ -371,18 +371,8 @@ impl<S, P: ValueKind, B: BindingAddress, D> DeferredForTemplateResource<S, P, B,
         &mut self.resource.directives
     }
 
-    pub(crate) fn id_and_attributes_mut(
-        &mut self,
-    ) -> (
-        &ResourceId,
-        &mut IndexMap<String, Value<P, B>>,
-        &mut super::DeclarationProvenance,
-    ) {
-        (
-            &self.resource.id,
-            &mut self.resource.attributes,
-            &mut self.resource.declaration,
-        )
+    pub(crate) fn as_resource_mut(&mut self) -> &mut Resource<S, P, B, D> {
+        &mut self.resource
     }
 
     pub(crate) fn resolve_ignore_changes(
@@ -2185,6 +2175,7 @@ pub enum ResourceMut<
         id: &'a ResourceId,
         attributes: &'a mut IndexMap<String, Value<T, B>>,
         declaration: &'a mut super::DeclarationProvenance,
+        authored_slots: &'a mut super::retained::AuthoredSlots<B>,
     },
 }
 
@@ -6754,11 +6745,12 @@ impl<P: ValueKind, B: BindingAddress> DeferredForPhaseTraversal<P, P, B>
                 .iter_mut()
                 .filter_map(|deferred| match &mut deferred.body {
                     DeferredForBody::Resource(resource) => {
-                        let (id, attributes, declaration) = resource.id_and_attributes_mut();
+                        let resource = resource.as_resource_mut();
                         Some(ResourceMut::Deferred {
-                            id,
-                            attributes,
-                            declaration,
+                            id: &resource.id,
+                            attributes: &mut resource.attributes,
+                            declaration: &mut resource.declaration,
+                            authored_slots: &mut resource.authored_slots,
                         })
                     }
                     DeferredForBody::Read(_) | DeferredForBody::ModuleCall(_) => None,
@@ -6864,11 +6856,12 @@ impl<P: ValueKind, T: ValueKind, B: BindingAddress> DeferredForPhaseTraversal<P,
 
     fn resource_muts(&mut self) -> Box<dyn Iterator<Item = ResourceMut<'_, P, T, B>> + '_> {
         Box::new(self.expressions.iter_mut().map(|deferred| {
-            let (id, attributes, declaration) = deferred.template_resource.id_and_attributes_mut();
+            let resource = deferred.template_resource.as_resource_mut();
             ResourceMut::Deferred {
-                id,
-                attributes,
-                declaration,
+                id: &resource.id,
+                attributes: &mut resource.attributes,
+                declaration: &mut resource.declaration,
+                authored_slots: &mut resource.authored_slots,
             }
         }))
     }

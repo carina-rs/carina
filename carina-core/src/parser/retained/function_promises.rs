@@ -756,13 +756,10 @@ fn body_verdict<B: BindingAddress>(
     let ExprKind::Function { signature, name } = &declaration.kind else {
         unreachable!()
     };
-    let AuthoredChildRoles::Function { body } = declaration.roles else {
-        unreachable!()
-    };
     let body = declaration
         .children
         .iter()
-        .find(|child| child.node_id() == body)
+        .find(|child| child.node_id() == signature.body)
         .expect("authored function body");
     let mut verdict = BodyVerdict::default();
     if let Some(ty) = &signature.return_type

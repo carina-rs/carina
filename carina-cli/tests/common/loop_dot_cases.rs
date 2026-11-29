@@ -2,6 +2,9 @@
 
 use std::path::Path;
 
+#[path = "fn_body_dot_cases.rs"]
+pub mod function_body;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     NoLoop,
@@ -50,6 +53,14 @@ pub const POSITIONS: &[&str] = &[
 
 pub fn inferred_selector_export(row: &Row, position: &str) -> bool {
     position == "export plain" && matches!(row.id, "2-3" | "2-10" | "2-11" | "2-12" | "2-13")
+}
+
+pub fn keeps_main_function_record(row: &Row, position: &str) -> bool {
+    // Indexed interpolation/coalesce bodies already reject at the body on main.
+    // Preserve those complete records along with defaults and whole-group calls.
+    !position.ends_with("function body")
+        || (row.kind == Kind::Indexed
+            && (position == "deferred function body" || row.reader.ends_with("?? 'p'")))
 }
 
 pub fn rows() -> Vec<Row> {

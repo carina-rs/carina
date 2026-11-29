@@ -5441,6 +5441,11 @@ pub(crate) fn validate_module_internal_ref_types(
         );
         let expression_report = configuration.judged().report();
         errors.extend(
+            carina_core::parser::check_function_body_reference_scope(configuration.parsed())
+                .into_iter()
+                .map(|error| AppError::Parse(Box::new(error))),
+        );
+        errors.extend(
             expression_report
                 .findings()
                 .iter()
