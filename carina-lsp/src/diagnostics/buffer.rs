@@ -253,7 +253,6 @@ fn parse_error_to_diagnostic(error: &ParseError) -> Diagnostic {
             )
         }
         ParseError::InsideSecret { line }
-        | ParseError::SecretPosition { line }
         | ParseError::SecretInConstraint { line }
         | ParseError::InvalidExpression { line, .. }
         | ParseError::InvalidAuthoredExpression { line, .. }

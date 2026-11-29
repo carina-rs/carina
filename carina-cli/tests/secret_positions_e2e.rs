@@ -179,6 +179,69 @@ fn failed_secret_position_is_located_and_redacted_in_text_and_json() {
     assert_eq!(errors[0]["location"]["range"]["start"]["column"], 9);
 }
 
+fn assert_failed_secret_position(args: &[&str], file: &str) {
+    let source = format!("let x = secret(\"{SECRET_TOKEN}\")\n");
+    let fixture = Fixture::new("").file(file, &source);
+    let output = run(&fixture, args);
+    let text = assert_no_source(&output, &source);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    if args.contains(&"--json") {
+        assert!(output.stderr.is_empty());
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let errors = report["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["code"], SecretUseCode::SecretPosition.code());
+        assert_eq!(
+            errors[0]["message"],
+            SecretUseCode::SecretPosition.message()
+        );
+        assert!(
+            errors[0]["location"]["file"]
+                .as_str()
+                .unwrap()
+                .ends_with(file)
+        );
+        assert_eq!(errors[0]["location"]["range"]["start"]["line"], 1);
+        assert_eq!(errors[0]["location"]["range"]["start"]["column"], 9);
+    } else {
+        assert!(
+            text.contains(&format!(
+                "{file}:1:9: [secret-position] {}",
+                SecretUseCode::SecretPosition.message()
+            )),
+            "the parse failure must carry its fixed explanation and authored location: {text}"
+        );
+    }
+}
+
+#[test]
+fn failed_secret_position_validate_displays_carried_findings() {
+    assert_failed_secret_position(&["validate", "."], "main.crn");
+    assert_failed_secret_position(&["validate", "--json", "."], "main.crn");
+}
+
+#[test]
+fn failed_secret_position_plan_displays_carried_findings() {
+    assert_failed_secret_position(&["plan", "."], "main.crn");
+}
+
+#[test]
+fn failed_secret_position_init_displays_carried_findings() {
+    for file in ["backend.crn", "providers.crn"] {
+        assert_failed_secret_position(&["init", "."], file);
+    }
+}
+
+#[test]
+fn failed_secret_position_apply_displays_carried_findings() {
+    assert_failed_secret_position(&["apply", "--auto-approve", "."], "main.crn");
+}
+
+#[test]
+fn failed_secret_position_destroy_displays_carried_findings() {
+    assert_failed_secret_position(&["destroy", "--auto-approve", "."], "main.crn");
+}
+
 #[test]
 fn valid_secret_position_with_unrelated_syntax_error_stays_masked() {
     let source =

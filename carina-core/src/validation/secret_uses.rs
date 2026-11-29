@@ -149,6 +149,26 @@ impl SecretUseReport {
     }
 }
 
+impl std::fmt::Display for SecretUseReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, finding) in self.findings.iter().enumerate() {
+            if index > 0 {
+                writeln!(f)?;
+            }
+            write!(
+                f,
+                "{}:{}:{}: [{}] {}",
+                finding.location().file().path().display(),
+                finding.location().span().start_line(),
+                finding.location().span().start_column(),
+                finding.code(),
+                finding.message()
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// The caller must state which schemas own a secret-use judgement.
 /// Missing resource schemas retain conservative, unknown block-alias selectors.
 #[derive(Clone, Copy)]

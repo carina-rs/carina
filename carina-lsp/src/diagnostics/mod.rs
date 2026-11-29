@@ -2214,7 +2214,17 @@ impl DiagnosticRun<'_> {
         if current_parsed.is_none()
             && let Some(metadata) = buffer_metadata
         {
-            let report = metadata.syntax().judge_failed_parse();
+            let recovered_report;
+            let report = match doc
+                .parse_error()
+                .and_then(ParseError::secret_position_report)
+            {
+                Some(report) => report,
+                None => {
+                    recovered_report = metadata.syntax().judge_failed_parse();
+                    &recovered_report
+                }
+            };
             for finding in report.findings() {
                 if let Some(mut diagnostic) = render_merged(
                     doc,

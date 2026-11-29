@@ -1,5 +1,5 @@
 //! Admission of evaluation errors at their grammar-owned protection boundary.
-use super::{ParseError, ParseFailureKind, PreprocessedFile, ProtectedParseFailure, Rule};
+use super::{ParseError, PreprocessedFile, ProtectedParseFailure, Rule};
 use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
 /// Retained by deferred checks as well as immediate AST lowering. Positions are
@@ -142,15 +142,14 @@ impl EvaluationSite {
         match &self.scope {
             Scope::Public => evaluate().map_err(|error| EvaluationError(Failure::Public(error))),
             Scope::Protected { positions, anchor } => {
-                // This branch cannot return or retain an arbitrary ParseError.
-                // New parser variants are discarded without formatting them.
-                protected_evaluation(evaluate, |kind| {
+                // Only source-free position findings survive intact. Other
+                // parser variants are discarded without formatting them.
+                protected_evaluation(evaluate, || {
                     let start = positions.original_position(anchor.start);
                     let end = positions.original_position(anchor.end);
                     ProtectedParseFailure::expression(
                         (start.line(), start.column()),
                         (end.line(), end.column()),
-                        kind,
                     )
                 })
                 .map_err(|error| EvaluationError(Failure::Protected(error)))
@@ -161,14 +160,14 @@ impl EvaluationSite {
 
 fn protected_evaluation<T>(
     evaluate: impl FnOnce() -> Result<T, ParseError>,
-    failure: impl FnOnce(ParseFailureKind) -> ProtectedParseFailure,
+    failure: impl FnOnce() -> ProtectedParseFailure,
 ) -> Result<T, ProtectedParseFailure> {
     evaluate().map_err(|error| {
-        failure(if error.is_secret_position_failure() {
-            ParseFailureKind::SecretPosition
+        if let Some(report) = error.secret_position_report() {
+            ProtectedParseFailure::secret_positions(report.clone())
         } else {
-            ParseFailureKind::InvalidExpression
-        })
+            failure()
+        }
     })
 }
 

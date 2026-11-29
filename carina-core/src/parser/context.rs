@@ -31,6 +31,19 @@ type Resource = GenericResource<ModuleSource, ParserPlaceholder, RelativeBinding
 pub(crate) struct AuthoredDiagnosticSource {
     path: std::path::PathBuf,
     file: Arc<super::PreprocessedFile>,
+    syntax: Option<Arc<super::SyntaxInventory>>,
+    secret_positions: Arc<std::sync::OnceLock<crate::validation::secret_uses::SecretUseReport>>,
+}
+
+impl AuthoredDiagnosticSource {
+    fn new(path: std::path::PathBuf, file: Arc<super::PreprocessedFile>) -> Self {
+        Self {
+            path,
+            file,
+            syntax: None,
+            secret_positions: Arc::default(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -232,10 +245,7 @@ impl<'cfg> ParseContext<'cfg, AuthoredDiagnosticSource> {
         Self::with_source(
             config,
             source_file.to_path_buf(),
-            AuthoredDiagnosticSource {
-                path: source_file.to_path_buf(),
-                file: preprocessed_file,
-            },
+            AuthoredDiagnosticSource::new(source_file.to_path_buf(), preprocessed_file),
         )
     }
 
@@ -246,10 +256,44 @@ impl<'cfg> ParseContext<'cfg, AuthoredDiagnosticSource> {
     ) {
         self.binding_scope = BindingScopeId::root(source_file);
         self.binding_scope_source_file = source_file.to_path_buf();
-        self.diagnostic_source = AuthoredDiagnosticSource {
-            path: source_file.to_path_buf(),
-            file: preprocessed_file,
-        };
+        self.diagnostic_source =
+            AuthoredDiagnosticSource::new(source_file.to_path_buf(), preprocessed_file);
+    }
+
+    pub(super) fn set_syntax_inventory(&mut self, syntax: super::SyntaxInventory) {
+        self.set_authored_nodes(syntax.expressions().captured_nodes());
+        self.allowed_secret_positions = Arc::new(syntax.secret_uses().allowed_positions().to_vec());
+        self.diagnostic_source.syntax = Some(Arc::new(syntax));
+    }
+
+    pub(super) fn take_syntax_inventory(&mut self) -> super::SyntaxInventory {
+        Arc::unwrap_or_clone(
+            self.diagnostic_source
+                .syntax
+                .take()
+                .expect("file lowering retains its syntax inventory"),
+        )
+    }
+
+    pub(super) fn secret_position_report(&self) -> crate::validation::secret_uses::SecretUseReport {
+        let source = &self.diagnostic_source;
+        source
+            .secret_positions
+            .get_or_init(|| {
+                if let Some(syntax) = &source.syntax {
+                    return syntax.judge_failed_parse();
+                }
+                // Declaration-only prepasses have no retained inventory yet.
+                // Recover it from the same in-memory file, only on rejection.
+                let pairs = source
+                    .file
+                    .parse()
+                    .expect("semantic lowering has valid syntax");
+                let (syntax, _) =
+                    super::SyntaxInventory::from_pairs(pairs, &source.file, &source.path);
+                syntax.judge_failed_parse()
+            })
+            .clone()
     }
 
     pub(super) fn isolated(&self) -> Self {

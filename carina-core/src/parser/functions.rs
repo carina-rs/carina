@@ -1127,14 +1127,16 @@ pub(crate) fn lower_function_arguments(
 pub(crate) fn construct_builtin_call(
     builtin: crate::builtins::Builtin,
     args: Vec<EvalValue>,
-    _ctx: &ParseContext<'_, impl super::context::EvaluationSource>,
+    ctx: &ParseContext,
     line: usize,
 ) -> Result<EvalValue, ParseError> {
     reject_builtin_handle_arguments(&args, line)
         .map_err(|error| builtin.protect_parse_error(error, line))?;
     let args = lower_function_arguments(args, line)
         .map_err(|error| builtin.protect_parse_error(error, line))?;
-    builtin.call(args, line.into()).map(EvalValue::from_value)
+    builtin
+        .call(args, line.into(), || ctx.secret_position_report())
+        .map(EvalValue::from_value)
 }
 
 pub(super) fn record_deferred_function_type_check<Source: super::context::EvaluationSource>(

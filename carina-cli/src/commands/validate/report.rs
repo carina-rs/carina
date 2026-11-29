@@ -4,7 +4,7 @@ use std::path::Path;
 use carina_core::config_loader::{ConfigurationLoadDiagnostic, load_configuration_report};
 use carina_core::parser::{DeclarationLocation, ParseWarning, ProviderContext, SourceSpan};
 use carina_core::paths::{DisplayPath, ResolvedPath};
-use carina_core::validation::{merge_function_promise_diagnostics, secret_uses::SecretUseCode};
+use carina_core::validation::merge_function_promise_diagnostics;
 use serde::Serialize;
 
 use crate::error::{AppError, format_error_with_source_chain};
@@ -442,24 +442,15 @@ fn parse_diagnostics(
     error: &carina_core::parser::ParseError,
     file: Option<&Path>,
 ) -> Vec<Diagnostic> {
-    // Match the parser's typed rejection before inspecting authored positions.
-    // Other failures retain their original masking even if this file has secrets.
-    if error.is_secret_position_failure()
-        && let Some(file) = error.source_file().or(file)
-        && let Ok(source) = std::fs::read_to_string(file)
-        && let Ok(metadata) = carina_core::parser::parse_syntax_inventory(&source, file)
-    {
-        let report = metadata.syntax().judge_failed_parse();
-        if !report.findings().is_empty() {
-            return report
-                .findings()
-                .iter()
-                .map(|finding| Diagnostic {
-                    code: Some(finding.code().to_string()),
-                    ..Diagnostic::located(finding.message().to_string(), finding.location())
-                })
-                .collect();
-        }
+    if let Some(report) = error.secret_position_report() {
+        return report
+            .findings()
+            .iter()
+            .map(|finding| Diagnostic {
+                code: Some(finding.code().to_string()),
+                ..Diagnostic::located(finding.message().to_string(), finding.location())
+            })
+            .collect();
     }
     vec![parse_diagnostic(error, file)]
 }
@@ -685,31 +676,6 @@ impl ValidateReport {
                         error,
                         crate::error::PresentedAppError::Ordinary(AppError::Interrupted)
                     ) {
-                        continue;
-                    }
-                    let diagnostics = presented_error_diagnostics(error);
-                    // Preserve the established rendering of retained judgements.
-                    // Other secret-position diagnostics come from typed parse recovery.
-                    if !matches!(
-                        error,
-                        crate::error::PresentedAppError::Ordinary(AppError::SecretUse(_))
-                    ) && diagnostics.iter().any(|diagnostic| {
-                        diagnostic.code.as_deref() == Some(SecretUseCode::SecretPosition.code())
-                    }) {
-                        for diagnostic in diagnostics {
-                            write!(stderr, "{prefix} ")?;
-                            if let Some(location) = &diagnostic.location {
-                                write!(stderr, "{}:", location.file)?;
-                                if let Some(range) = &location.range {
-                                    write!(stderr, "{}:{}:", range.start.line, range.start.column)?;
-                                }
-                                write!(stderr, " ")?;
-                            }
-                            if let Some(code) = &diagnostic.code {
-                                write!(stderr, "[{code}] ")?;
-                            }
-                            writeln!(stderr, "{}", diagnostic.message)?;
-                        }
                         continue;
                     }
                     for line in error.diagnostic_text().lines() {
@@ -1074,6 +1040,40 @@ pub(super) fn test_inventory(report: ValidateReport) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use carina_core::validation::secret_uses::SecretUseCode;
+
+    #[test]
+    fn failed_secret_position_json_uses_parse_snapshot_after_file_removal() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("removed.crn");
+        let payload = "PXold9";
+        let source = format!("let x = secret(\"{payload}\")\n");
+        std::fs::write(&path, &source).unwrap();
+        let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+        let error = carina_core::parser::parse_file(&source, &path, &context).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+
+        let diagnostics = parse_diagnostics(&error, Some(&path));
+        let json = serde_json::to_string(&diagnostics).unwrap();
+        assert!(
+            !json
+                .to_ascii_lowercase()
+                .contains(&payload.to_ascii_lowercase())
+        );
+        assert!(!json.contains(source.trim()));
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 1);
+        assert_eq!(json[0]["code"], SecretUseCode::SecretPosition.code());
+        assert_eq!(json[0]["message"], SecretUseCode::SecretPosition.message());
+        assert!(
+            json[0]["location"]["file"]
+                .as_str()
+                .unwrap()
+                .ends_with("removed.crn")
+        );
+        assert_eq!(json[0]["location"]["range"]["start"]["line"], 1);
+        assert_eq!(json[0]["location"]["range"]["start"]["column"], 9);
+    }
 
     #[test]
     fn issue_4304_3a_merge_provider_config_findings_are_individual_json_diagnostics() {

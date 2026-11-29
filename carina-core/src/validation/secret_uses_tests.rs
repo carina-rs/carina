@@ -103,6 +103,66 @@ fn failed_parse_secret_positions_require_the_rejected_intrinsic_kind() {
     }
 }
 
+#[test]
+fn failed_secret_position_error_carries_every_finding_without_source() {
+    let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    for text in [
+        format!(
+            "let x = secret(\"{}\")\nlet y = secret(\"{}\")",
+            fixtures::SECRET_TOKEN,
+            fixtures::SECRET_TOKEN
+        ),
+        format!("let x = decrypt(\"{}\")", fixtures::SECRET_TOKEN),
+        format!(
+            "mock.test.resource {{ comment = secret(secret(\"{}\")) }}",
+            fixtures::SECRET_TOKEN
+        ),
+        format!(
+            "fn hidden(x: String): String {{ secret(\"{}\") }}",
+            fixtures::SECRET_TOKEN
+        ),
+    ] {
+        let path = Path::new("not-on-disk.crn");
+        let expected = syntax(&text, "not-on-disk.crn").judge_failed_parse();
+        assert!(!expected.findings().is_empty());
+        let error = crate::parser::parse_file(&text, path, &context).unwrap_err();
+        assert!(error.is_secret_position_failure());
+        let protected = error
+            .protected_failure()
+            .expect("findings remain protected");
+        let displays = [
+            error.to_string(),
+            error.diagnostic_message(),
+            protected.to_string(),
+            protected.kind().to_string(),
+        ];
+        for display in &displays {
+            for finding in expected.findings() {
+                let span = finding.location().span();
+                assert!(
+                    display.contains(&format!(
+                        "{}:{}:{}: [{}] {}",
+                        path.display(),
+                        span.start_line(),
+                        span.start_column(),
+                        finding.code(),
+                        finding.message()
+                    )),
+                    "the typed failure must retain every authored finding: {display}"
+                );
+            }
+        }
+        for rendered in displays.into_iter().chain([format!("{error:?}")]) {
+            assert!(
+                !rendered
+                    .to_ascii_lowercase()
+                    .contains(&fixtures::SECRET_TOKEN.to_ascii_lowercase())
+            );
+            assert!(!text.lines().any(|line| rendered.contains(line)));
+        }
+    }
+}
+
 macro_rules! case {
     ($name:ident, $accepts:literal, $fixture:expr) => {
         #[test]

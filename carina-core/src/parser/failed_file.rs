@@ -47,37 +47,55 @@ impl std::fmt::Debug for FailedFileText<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum ParseFailureKind {
     Syntax,
     UnterminatedHeredoc,
     InvalidExpression,
-    SecretPosition,
+    SecretPositions(crate::validation::secret_uses::SecretUseReport),
 }
 impl std::fmt::Display for ParseFailureKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Syntax => "Syntax error",
-            Self::UnterminatedHeredoc => "Unterminated heredoc",
-            Self::InvalidExpression | Self::SecretPosition => "Invalid expression",
-        })
+        match self {
+            Self::Syntax => f.write_str("Syntax error"),
+            Self::UnterminatedHeredoc => f.write_str("Unterminated heredoc"),
+            Self::InvalidExpression => f.write_str("Invalid expression"),
+            Self::SecretPositions(report) => std::fmt::Display::fmt(report, f),
+        }
     }
 }
 
-/// Only static kind and parser coordinates survive a protected failure.
+/// Protected failures retain only a static kind, parser coordinates, or fixed
+/// position findings. They never retain source or payload text.
 #[derive(Debug, Clone)]
 pub struct ProtectedParseFailure {
     kind: ParseFailureKind,
     range: ParseWarningSpan,
 }
 impl ProtectedParseFailure {
-    pub(super) fn expression(
-        start: (usize, usize),
-        end: (usize, usize),
-        kind: ParseFailureKind,
+    pub(crate) fn secret_positions(
+        report: crate::validation::secret_uses::SecretUseReport,
     ) -> Self {
+        let span = report
+            .findings()
+            .first()
+            .expect("a rejected intrinsic has authored position findings")
+            .location()
+            .span();
         Self {
-            kind,
+            kind: ParseFailureKind::SecretPositions(report),
+            range: ParseWarningSpan {
+                start_line: span.start_line(),
+                start_column: span.start_column(),
+                end_line: span.end_line(),
+                end_column: span.end_column(),
+            },
+        }
+    }
+
+    pub(super) fn expression(start: (usize, usize), end: (usize, usize)) -> Self {
+        Self {
+            kind: ParseFailureKind::InvalidExpression,
             range: ParseWarningSpan {
                 start_line: start.0,
                 start_column: start.1,
@@ -115,12 +133,23 @@ impl ProtectedParseFailure {
     pub fn range(&self) -> &ParseWarningSpan {
         &self.range
     }
-    pub fn kind(&self) -> ParseFailureKind {
-        self.kind
+    pub fn kind(&self) -> &ParseFailureKind {
+        &self.kind
+    }
+    pub fn secret_position_report(
+        &self,
+    ) -> Option<&crate::validation::secret_uses::SecretUseReport> {
+        match &self.kind {
+            ParseFailureKind::SecretPositions(report) => Some(report),
+            _ => None,
+        }
     }
 }
 impl std::fmt::Display for ProtectedParseFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(report) = self.secret_position_report() {
+            return std::fmt::Display::fmt(report, f);
+        }
         write!(
             f,
             "{} at line {}, column {}",

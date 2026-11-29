@@ -67,11 +67,12 @@ impl Builtin {
         self,
         args: Vec<crate::resource::FunctionArgument<P, B>>,
         source_line: crate::resource::DiagnosticSourceLine,
+        rejected_positions: impl FnOnce() -> crate::validation::secret_uses::SecretUseReport,
     ) -> Result<Value<P, B>, crate::parser::ParseError> {
         let Self::Function(name) = self else {
-            return Err(crate::parser::ParseError::SecretPosition {
-                line: source_line.get().unwrap_or(0),
-            });
+            return Err(crate::parser::ParseError::ProtectedFile(
+                crate::parser::ProtectedParseFailure::secret_positions(rejected_positions()),
+            ));
         };
         Ok(Value::Deferred(DeferredValue::FunctionCall {
             name,

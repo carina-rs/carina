@@ -5,6 +5,7 @@
 use super::SourceSpan;
 use crate::eval_value::EvalValueError;
 use crate::resource::InsideSecret;
+use crate::validation::secret_uses::SecretUseReport;
 use std::path::{Path, PathBuf};
 
 const REQUIRE_OUTSIDE_ARGUMENTS_MESSAGE: &str =
@@ -231,8 +232,6 @@ pub enum ParseError {
     #[error("Invalid expression at line {line}: {message}")]
     InvalidExpression { line: usize, message: String },
 
-    #[error("Invalid expression at line {line}: {}: {}", crate::validation::secret_uses::SecretUseCode::SecretPosition.code(), crate::validation::secret_uses::SecretUseCode::SecretPosition.message())]
-    SecretPosition { line: usize },
     #[error("{0}")]
     ForKey(ForKeyDiagnostic),
 
@@ -525,14 +524,16 @@ impl ParseError {
     /// Whether this failure rejected an intrinsic outside its authored position.
     /// Protection preserves this classification without retaining error text.
     pub fn is_secret_position_failure(&self) -> bool {
+        self.secret_position_report().is_some()
+    }
+
+    /// The parser's original position judgement, without source or payload text.
+    pub fn secret_position_report(&self) -> Option<&SecretUseReport> {
         match self {
-            Self::SecretPosition { .. } => true,
-            Self::ProtectedFile(failure) => {
-                matches!(failure.kind(), super::ParseFailureKind::SecretPosition)
-            }
-            Self::Located { error, .. } => error.is_secret_position_failure(),
-            Self::AtElement(finding) => finding.detail().is_secret_position_failure(),
-            _ => false,
+            Self::ProtectedFile(failure) => failure.secret_position_report(),
+            Self::Located { error, .. } => error.secret_position_report(),
+            Self::AtElement(finding) => finding.detail().secret_position_report(),
+            _ => None,
         }
     }
 
@@ -640,11 +641,6 @@ impl ParseError {
             Self::Syntax(error) => format!("Syntax error: {}", error.variant.message()),
             Self::RequireOutsideArguments { .. } => REQUIRE_OUTSIDE_ARGUMENTS_MESSAGE.to_string(),
             Self::ProtectedFile(failure) => failure.kind().to_string(),
-            Self::SecretPosition { .. } => format!(
-                "{}: {}",
-                crate::validation::secret_uses::SecretUseCode::SecretPosition.code(),
-                crate::validation::secret_uses::SecretUseCode::SecretPosition.message(),
-            ),
             Self::InsideSecret { .. } => crate::resource::INSIDE_SECRET_MESSAGE.to_string(),
             Self::InterpolationInConstraintString { kind, .. } => {
                 format!("interpolation is not supported in a {kind}")
@@ -727,7 +723,9 @@ impl ParseError {
     }
 
     pub(crate) fn in_file(self, path: impl Into<PathBuf>) -> Self {
-        if matches!(self, Self::Located { .. } | Self::AtElement(_)) {
+        if matches!(self, Self::Located { .. } | Self::AtElement(_))
+            || self.is_secret_position_failure()
+        {
             self
         } else {
             Self::Located {
@@ -806,6 +804,10 @@ impl ParseError {
         match self {
             Self::Located { path, .. } => Some(path),
             Self::AtElement(finding) => Some(finding.location().file().path()),
+            Self::ProtectedFile(failure) => failure
+                .secret_position_report()
+                .and_then(|report| report.findings().first())
+                .map(|finding| finding.location().file().path()),
             _ => None,
         }
     }

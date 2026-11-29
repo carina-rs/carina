@@ -990,7 +990,7 @@ fn parse_with_seeded_bindings_inner(
 ) -> Result<ParsedFile, super::resolve::RootInputFailure> {
     let preprocessed_file = Arc::new(super::preprocess_file(input)?);
     let pairs = preprocessed_file.parse()?;
-    let (mut syntax, directive_findings) =
+    let (syntax, directive_findings) =
         super::SyntaxInventory::from_pairs(pairs.clone(), &preprocessed_file, source_file);
     // Bootstrap passes use provisional sibling names and exist only to
     // classify declarations. The final pass both emits source warnings and
@@ -1002,8 +1002,7 @@ fn parse_with_seeded_bindings_inner(
     };
 
     let mut ctx = ParseContext::new(config, source_file, Arc::clone(&preprocessed_file));
-    ctx.set_authored_nodes(syntax.expressions().captured_nodes());
-    ctx.allowed_secret_positions = Arc::new(syntax.secret_uses().allowed_positions().to_vec());
+    ctx.set_syntax_inventory(syntax);
     ctx.defer_provisional_static_conditions = !bindings_fully_classified;
     ctx.extend_warnings(single_quote_warnings);
     seed_bindings(&mut ctx, seeds);
@@ -1463,6 +1462,7 @@ fn parse_with_seeded_bindings_inner(
 
     let parsed_binding_uses = ctx.take_parsed_binding_uses();
     let warnings = ctx.take_warnings();
+    let mut syntax = ctx.take_syntax_inventory();
     let mut user_functions = Arc::unwrap_or_clone(ctx.user_functions);
     user_functions.retain(|name, _| !ctx.seeded_user_functions.contains(name));
 

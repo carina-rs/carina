@@ -316,6 +316,8 @@ pub(crate) fn same_parse_error(
     if std::mem::discriminant(a) != std::mem::discriminant(b)
         || a.diagnostic_range() != b.diagnostic_range()
         || a.source_file() != b.source_file()
+        || a.secret_position_report().map(|report| report.findings())
+            != b.secret_position_report().map(|report| report.findings())
         || a.diagnostic_message() != b.diagnostic_message()
         || chain(a) != chain(b)
     {
@@ -328,7 +330,6 @@ pub(crate) fn same_parse_error(
         }};
     }
     match a {
-        ParseError::SecretPosition { line } => same_fields!(SecretPosition { line }),
         ParseError::ValueKeyedSubscript { span } => {
             matches!(b, ParseError::ValueKeyedSubscript { span: other } if span == other)
         }
