@@ -54,17 +54,6 @@ pub enum ParseFailureKind {
     InvalidExpression,
     SecretPositions(crate::validation::secret_uses::SecretUseReport),
 }
-impl std::fmt::Display for ParseFailureKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Syntax => f.write_str("Syntax error"),
-            Self::UnterminatedHeredoc => f.write_str("Unterminated heredoc"),
-            Self::InvalidExpression => f.write_str("Invalid expression"),
-            Self::SecretPositions(report) => std::fmt::Display::fmt(report, f),
-        }
-    }
-}
-
 /// Protected failures retain only a static kind, parser coordinates, or fixed
 /// position findings. They never retain source or payload text.
 #[derive(Debug, Clone)]
@@ -141,19 +130,37 @@ impl ProtectedParseFailure {
     ) -> Option<&crate::validation::secret_uses::SecretUseReport> {
         match &self.kind {
             ParseFailureKind::SecretPositions(report) => Some(report),
-            _ => None,
+            ParseFailureKind::Syntax
+            | ParseFailureKind::UnterminatedHeredoc
+            | ParseFailureKind::InvalidExpression => None,
         }
     }
 }
 impl std::fmt::Display for ProtectedParseFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(report) = self.secret_position_report() {
-            return std::fmt::Display::fmt(report, f);
-        }
+        let label = match &self.kind {
+            ParseFailureKind::SecretPositions(_) => {
+                let error = super::ParseError::ProtectedFile(self.clone());
+                for (index, diagnostic) in error
+                    .diagnostics(None, super::ParseDiagnosticStyle::Machine)
+                    .iter()
+                    .enumerate()
+                {
+                    if index > 0 {
+                        writeln!(f)?;
+                    }
+                    write!(f, "{diagnostic}")?;
+                }
+                return Ok(());
+            }
+            ParseFailureKind::Syntax => "Syntax error",
+            ParseFailureKind::UnterminatedHeredoc => "Unterminated heredoc",
+            ParseFailureKind::InvalidExpression => "Invalid expression",
+        };
         write!(
             f,
-            "{} at line {}, column {}",
-            self.kind, self.range.start_line, self.range.start_column
+            "{label} at line {}, column {}",
+            self.range.start_line, self.range.start_column
         )
     }
 }

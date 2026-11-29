@@ -410,56 +410,69 @@ fn round8_deferred_headers_keep_parsed_context_on_all_surfaces() {
         );
     }
 
-    let source = "let cert = mock.example.consumer { name = 'cert' }\n\
-                  let records = for item in secret(cert.list) { read mock.iam.Roles { name_regex = item } }\n";
-    std::fs::write(&path, source).unwrap();
-    let message = "Protected values cannot be value keys. Use `for (i, x) in ...`.";
-    let human = validate(fixture.path(), false);
-    assert_eq!(human.status.code(), Some(1));
-    assert!(human.stdout.is_empty());
-    assert_eq!(
-        String::from_utf8_lossy(&human.stderr),
-        format!("Error: {}:2:27: {message}\n", path.display())
-    );
-    let json_output = validate(fixture.path(), true);
-    let json = report(&json_output, 1, 0);
-    assert_eq!(json["errors"][0]["message"], message);
-    assert_eq!(
-        json["errors"][0]["location"],
-        serde_json::json!({
-            "file": path.display().to_string(),
-            "range": {
-                "start": { "line": 2, "column": 27 },
-                "end": { "line": 2, "column": 44 },
-            },
-        })
-    );
-    let diagnostics = round_three_diagnostics(source, &path);
-    let finding = diagnostics
-        .iter()
-        .find(|diagnostic| diagnostic.message == message)
-        .unwrap_or_else(|| panic!("{diagnostics:?}"));
-    assert_eq!(finding.severity, Some(DiagnosticSeverity::ERROR));
-    assert_eq!(
-        finding.range,
-        tower_lsp::lsp_types::Range::new(
-            tower_lsp::lsp_types::Position::new(1, 26),
-            tower_lsp::lsp_types::Position::new(1, 43),
-        )
-    );
-    let surfaces = format!(
-        "{}{}{}{} {diagnostics:?}",
-        String::from_utf8_lossy(&human.stdout),
-        String::from_utf8_lossy(&human.stderr),
-        String::from_utf8_lossy(&json_output.stdout),
-        String::from_utf8_lossy(&json_output.stderr),
-    );
-    assert!(!surfaces.contains("cert.list"), "{surfaces}");
+    for (binding, start, end) in [("item", 27, 44), ("(i, item)", 32, 49)] {
+        let source = format!(
+            "let cert = mock.example.consumer {{ name = 'cert' }}\n\
+             let records = for {binding} in secret(cert.list) {{ read mock.iam.Roles {{ name_regex = item }} }}\n"
+        );
+        std::fs::write(&path, &source).unwrap();
+        let code = "secret-position";
+        let message = "secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list.";
+        let human = validate(fixture.path(), false);
+        assert_eq!(human.status.code(), Some(1));
+        assert!(human.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&human.stderr),
+            format!(
+                "Error: {file}:2:{start}: [{code}] {message}\n",
+                file = path.display()
+            )
+        );
+        let json_output = validate(fixture.path(), true);
+        let json = report(&json_output, 1, 0);
+        assert_eq!(
+            json["errors"][0],
+            serde_json::json!({
+                "code": code,
+                "message": message,
+                "severity": "error",
+                "location": {
+                    "file": path.display().to_string(),
+                    "range": {
+                        "start": { "line": 2, "column": start },
+                        "end": { "line": 2, "column": end },
+                    },
+                },
+            })
+        );
+        let diagnostics = round_three_diagnostics(&source, &path);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        let finding = &diagnostics[0];
+        assert_eq!(finding.message, message);
+        assert_eq!(finding.code, Some(NumberOrString::String(code.into())));
+        assert_eq!(finding.severity, Some(DiagnosticSeverity::ERROR));
+        assert_eq!(
+            finding.range,
+            tower_lsp::lsp_types::Range::new(
+                tower_lsp::lsp_types::Position::new(1, start - 1),
+                tower_lsp::lsp_types::Position::new(1, end - 1),
+            )
+        );
+        let surfaces = format!(
+            "{}{}{}{} {diagnostics:?}",
+            String::from_utf8_lossy(&human.stdout),
+            String::from_utf8_lossy(&human.stderr),
+            String::from_utf8_lossy(&json_output.stdout),
+            String::from_utf8_lossy(&json_output.stderr),
+        );
+        assert!(!surfaces.contains("cert.list"), "{surfaces}");
+    }
 
+    // Keep the indexed header and unused-binding warning covered during module expansion.
     let source = "let cert = mock.example.consumer { name = 'cert' }\n\
-                  let records = for (i, item) in secret(cert.list) { read mock.iam.Roles { name_regex = item } }\n";
+                  let records = for (i, item) in cert.list { read mock.iam.Roles { name_regex = item } }\n";
     std::fs::write(&path, source).unwrap();
-    let message = "Deferred `for` expression `for (i, item) in secret(<redacted>)` at line 2 cannot use read `mock.iam.Roles`: its iterable \
+    let message = "Deferred `for` expression `for (i, item) in cert.list` at line 2 cannot use read `mock.iam.Roles`: its iterable \
                    is still unresolved after module expansion, and only a managed resource body can be \
                    deferred until apply. Iterate over a value known before module expansion, or put \
                    managed resources directly in the loop body";
@@ -467,33 +480,55 @@ fn round8_deferred_headers_keep_parsed_context_on_all_surfaces() {
     let human = validate(fixture.path(), false);
     assert_eq!(human.status.code(), Some(1));
     assert_eq!(human.stdout, b"Validating...\n");
-    let human_text = String::from_utf8(human.stderr).unwrap();
-    assert!(human_text.contains(message));
-    assert!(human_text.contains(warning));
-    assert!(
-        human_text.contains(
-            carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
+    assert_eq!(
+        String::from_utf8_lossy(&human.stderr),
+        format!(
+            "  ⚠ {}:2: {warning}\n\
+             Error: Module resolution error: Parse error in main.crn: main.crn:2:15: {message}\n",
+            path.display()
         )
     );
-    let json = report(&validate(fixture.path(), true), 2, 1);
+    let json = report(&validate(fixture.path(), true), 1, 1);
     assert_eq!(json["errors"][0]["message"], message);
+    assert_eq!(json["errors"][0]["code"], Value::Null);
+    assert_eq!(
+        json["errors"][0]["location"],
+        serde_json::json!({
+            "file": path.display().to_string(),
+            "range": {
+                "start": { "line": 2, "column": 15 },
+                "end": { "line": 2, "column": 87 },
+            },
+        })
+    );
     assert_eq!(json["warnings"][0]["message"], warning);
-    assert!(
-        json["errors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|finding| finding["code"] == "secret-position")
+    assert_eq!(json["warnings"][0]["code"], Value::Null);
+    assert_eq!(
+        json["warnings"][0]["location"],
+        serde_json::json!({ "file": path.display().to_string(), "range": null })
     );
 
     let diagnostics = round_three_diagnostics(source, &path);
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
     let lsp_message = format!("Parse error in main.crn: main.crn:2:15: {message}");
-    assert!(
-        diagnostics
+    for (message, severity, start, end) in [
+        (lsp_message.as_str(), DiagnosticSeverity::ERROR, 14, 86),
+        (warning, DiagnosticSeverity::WARNING, 19, 20),
+    ] {
+        let finding = diagnostics
             .iter()
-            .any(|diagnostic| diagnostic.message == lsp_message),
-        "{diagnostics:?}"
-    );
+            .find(|diagnostic| diagnostic.message == message)
+            .unwrap_or_else(|| panic!("{diagnostics:?}"));
+        assert_eq!(finding.code, None);
+        assert_eq!(finding.severity, Some(severity));
+        assert_eq!(
+            finding.range,
+            tower_lsp::lsp_types::Range::new(
+                tower_lsp::lsp_types::Position::new(1, start),
+                tower_lsp::lsp_types::Position::new(1, end),
+            )
+        );
+    }
 }
 
 #[test]
@@ -505,22 +540,63 @@ fn round7_configuration_key_diagnostics_remain_typed_on_all_surfaces() {
     let human = validate(fixture.path(), false);
     assert_eq!(human.status.code(), Some(1));
     let json_output = validate(fixture.path(), true);
-    let json = report(&json_output, 1, 0);
-    let diagnostics = round_three_diagnostics(source, &path);
+    let mut diagnostics = round_three_diagnostics(source, &path);
     let all = format!(
-        "{}{}{} {diagnostics:?}",
+        "{}{}{}{} {diagnostics:?}",
         String::from_utf8_lossy(&human.stdout),
         String::from_utf8_lossy(&human.stderr),
-        String::from_utf8_lossy(&json_output.stdout)
+        String::from_utf8_lossy(&json_output.stdout),
+        String::from_utf8_lossy(&json_output.stderr),
     );
-    assert!(!all.contains("CANARY"), "{all}");
-    let message = json["errors"][0]["message"].as_str().unwrap();
-    assert!(message.contains("secret(<redacted>)"), "{message}");
-    assert!(
-        diagnostics
-            .iter()
-            .any(|finding| finding.message.contains("secret(<redacted>)"))
+    for canary in ["CANARY", "VALUE_CANARY"] {
+        assert!(
+            !all.contains(canary),
+            "a diagnostic surface disclosed a canary"
+        );
+    }
+
+    let code = "secret-position";
+    let message = "secret() and decrypt() cannot be used in provider or backend configuration.";
+    let positions = [(20, 36), (41, 63)];
+    let json = report(&json_output, positions.len(), 0);
+    let expected = positions.map(|(start, end)| {
+        serde_json::json!({
+            "code": code,
+            "message": message,
+            "severity": "error",
+            "location": {
+                "file": path.display().to_string(),
+                "range": {
+                    "start": { "line": 1, "column": start },
+                    "end": { "line": 1, "column": end },
+                },
+            },
+        })
+    });
+    assert_eq!(json["errors"], serde_json::json!(expected));
+
+    assert!(human.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&human.stderr),
+        positions
+            .map(|(start, _)| format!("Error: {}:1:{start}: [{code}] {message}\n", path.display()))
+            .concat()
     );
+
+    diagnostics.sort_by_key(|finding| (finding.range.start.line, finding.range.start.character));
+    assert_eq!(diagnostics.len(), positions.len(), "{diagnostics:?}");
+    for (finding, (start, end)) in diagnostics.iter().zip(positions) {
+        assert_eq!(finding.code, Some(NumberOrString::String(code.into())));
+        assert_eq!(finding.message, message);
+        assert_eq!(finding.severity, Some(DiagnosticSeverity::ERROR));
+        assert_eq!(
+            finding.range,
+            tower_lsp::lsp_types::Range::new(
+                tower_lsp::lsp_types::Position::new(0, start - 1),
+                tower_lsp::lsp_types::Position::new(0, end - 1),
+            )
+        );
+    }
 }
 
 #[test]
@@ -1658,11 +1734,7 @@ fn invalid_upstream_source_expressions_do_not_expose_secrets_on_any_surface() {
             )),
         );
         let diagnostics = engine.analyze(&document, Some(&path));
-        assert_eq!(
-            diagnostics.len(),
-            if expression.contains("secret(") { 2 } else { 1 },
-            "{diagnostics:?}"
-        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
         if let Some(forbidden) = forbidden {
             assert!(
                 !human_stdout.contains(forbidden)

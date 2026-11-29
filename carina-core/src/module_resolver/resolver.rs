@@ -189,6 +189,10 @@ impl ResidualModuleResolutionError {
         self.0.display_relative_to(root)
     }
 
+    pub fn diagnostics_relative_to(&self, root: &Path) -> Vec<crate::parser::ParseDiagnostic> {
+        self.0.diagnostics(Some(root))
+    }
+
     pub fn file_diagnostic(
         &self,
         base: &crate::paths::ResolvedPath,

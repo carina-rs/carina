@@ -1094,13 +1094,22 @@ pub fn load_configuration_for_bootstrap(
     config: &ProviderContext,
     schemas: &SchemaRegistry,
 ) -> Result<LoadedConfig, String> {
+    load_configuration_for_bootstrap_report(path, config, schemas)
+        .map_err(|error| error.to_string())
+}
+
+/// Bootstrap loading with the original diagnostic causes retained.
+pub fn load_configuration_for_bootstrap_report(
+    path: &ResolvedPath,
+    config: &ProviderContext,
+    schemas: &SchemaRegistry,
+) -> Result<LoadedConfig, ConfigurationLoadFailure> {
     load_configuration_in_context(
         path,
         config,
         schemas,
         ResolutionContext::issue(ResolutionPhase::Bootstrap),
     )
-    .map_err(|error| error.to_string())
 }
 
 /// Load only typed declaration metadata; no current value root is consumed.
@@ -1163,6 +1172,15 @@ pub enum ConfigurationLoadFailureKind {
 }
 
 impl ConfigurationLoadFailure {
+    /// Terminal context belongs to ordinary failures. Carried position findings
+    /// already render complete lines using each finding's own file.
+    pub fn display_with_context<'a>(&'a self, context: &'a str) -> impl fmt::Display + 'a {
+        ConfigurationLoadContext {
+            failure: self,
+            context,
+        }
+    }
+
     pub fn diagnostics(&self) -> &[ConfigurationLoadDiagnostic] {
         &self.diagnostics
     }
@@ -1214,6 +1232,27 @@ impl ConfigurationLoadFailure {
 
     pub fn kind(&self) -> ConfigurationLoadFailureKind {
         self.kind
+    }
+}
+
+struct ConfigurationLoadContext<'a> {
+    failure: &'a ConfigurationLoadFailure,
+    context: &'a str,
+}
+
+impl fmt::Display for ConfigurationLoadContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let carried_positions =
+            parser::ParseError::omit_display_context(self.failure.diagnostics().iter().map(
+                |diagnostic| match diagnostic {
+                    ConfigurationLoadDiagnostic::Parse { error, .. } => Some(error.as_ref()),
+                    ConfigurationLoadDiagnostic::Message { .. } => None,
+                },
+            ));
+        if !carried_positions {
+            write!(f, "{}: ", self.context)?;
+        }
+        fmt::Display::fmt(self.failure, f)
     }
 }
 impl From<String> for ConfigurationLoadFailure {
@@ -1547,8 +1586,8 @@ enum DirectoryParseFailureKind {
     #[error(transparent)]
     SourceRead(DirectorySourceReadFailure),
     #[error(transparent)]
-    Element(Box<parser::Located<parser::ParseError>>),
-    #[error("{location}: {error}")]
+    Element(Box<parser::ParseError>),
+    #[error("{}", .error.display_in_file(location))]
     Parse {
         location: PathBuf,
         source_file: Option<PathBuf>,
@@ -1564,8 +1603,8 @@ impl DirectoryParseFailure {
                 location,
                 source_file,
             } => match *error {
-                parser::ParseError::AtElement(finding) => {
-                    DirectoryParseFailureKind::Element(finding)
+                error @ parser::ParseError::AtElement(_) => {
+                    DirectoryParseFailureKind::Element(Box::new(error))
                 }
                 error => DirectoryParseFailureKind::Parse {
                     error: Box::new(error),
@@ -1584,8 +1623,8 @@ impl DirectoryParseFailure {
 
     fn from_parse_error(error: parser::ParseError) -> Self {
         match error {
-            parser::ParseError::AtElement(finding) => {
-                Self::new(DirectoryParseFailureKind::Element(finding))
+            error @ parser::ParseError::AtElement(_) => {
+                Self::new(DirectoryParseFailureKind::Element(Box::new(error)))
             }
             parser::ParseError::Located { path, error } => {
                 Self::new(DirectoryParseFailureKind::Parse {
@@ -1601,7 +1640,7 @@ impl DirectoryParseFailure {
     pub fn source_file(&self) -> Option<&Path> {
         match &self.kind {
             DirectoryParseFailureKind::Parse { source_file, .. } => source_file.as_deref(),
-            DirectoryParseFailureKind::Element(finding) => Some(finding.location().file().path()),
+            DirectoryParseFailureKind::Element(error) => error.source_file(),
             DirectoryParseFailureKind::SourceRead(failure) => Some(failure.file.as_path()),
             DirectoryParseFailureKind::Message(_) | DirectoryParseFailureKind::Discovery(_) => None,
         }
@@ -1631,16 +1670,58 @@ impl DirectoryParseFailure {
     pub fn parse_error(&self) -> Option<&parser::ParseError> {
         match &self.kind {
             DirectoryParseFailureKind::Parse { error, .. } => Some(error.as_ref()),
-            DirectoryParseFailureKind::Element(finding) => Some(finding.detail()),
+            // Preserve AtElement so the shared projection receives its range.
+            DirectoryParseFailureKind::Element(error) => Some(error.as_ref()),
             DirectoryParseFailureKind::Message(_)
             | DirectoryParseFailureKind::Discovery(_)
             | DirectoryParseFailureKind::SourceRead(_) => None,
         }
     }
 
+    /// Preserve the historical directory context only on parser messages.
+    pub(crate) fn diagnostics(&self) -> Vec<parser::ParseDiagnostic> {
+        match &self.kind {
+            DirectoryParseFailureKind::Element(error) => {
+                error.diagnostics(error.source_file(), parser::ParseDiagnosticStyle::Display)
+            }
+            DirectoryParseFailureKind::Parse {
+                location,
+                source_file,
+                error,
+            } => {
+                let mut diagnostics = error.diagnostics(
+                    source_file.as_deref(),
+                    parser::ParseDiagnosticStyle::Display,
+                );
+                for diagnostic in &mut diagnostics {
+                    match diagnostic {
+                        parser::ParseDiagnostic::Finding(_) => {}
+                        parser::ParseDiagnostic::Parser(parser) => {
+                            parser.map_message(|message| {
+                                format!("{}: {message}", location.display())
+                            });
+                        }
+                    }
+                }
+                diagnostics
+            }
+            DirectoryParseFailureKind::Message(_)
+            | DirectoryParseFailureKind::Discovery(_)
+            | DirectoryParseFailureKind::SourceRead(_) => vec![parser::ParseDiagnostic::Parser(
+                parser::ParserDiagnostic::new(
+                    self.to_string(),
+                    parser::ParseDiagnosticLocation::Source {
+                        file: self.source_file().map(Path::to_path_buf),
+                        range: None,
+                    },
+                ),
+            )],
+        }
+    }
+
     pub fn element_diagnostic(&self) -> Option<&parser::Located<parser::ParseError>> {
         match &self.kind {
-            DirectoryParseFailureKind::Element(finding) => Some(finding),
+            DirectoryParseFailureKind::Element(error) => error.element_diagnostic(),
             _ => None,
         }
     }
@@ -2007,6 +2088,12 @@ impl LocatedParseError {
     }
 
     fn render(&self, fallback: &Path) -> String {
+        if parser::ParseError::omit_display_context([Some(self.error.as_ref())]) {
+            return self
+                .error
+                .display_in_file(self.source_file.as_deref().unwrap_or(fallback))
+                .to_string();
+        }
         if let Some(finding) = self.error.element_diagnostic() {
             let location = finding.location();
             let span = location.span();

@@ -135,6 +135,129 @@ mod secret_positions {
 
     fixtures::secret_position_cases!(case);
 
+    fn assert_validate_parity(fixture: &Fixture, file: &str, count: usize) -> serde_json::Value {
+        let cli = carina_cli::commands::validate::validate_diagnostics_with_factories(
+            &carina_core::paths::ResolvedPath::new(fixture.path()).unwrap(),
+            carina_cli::wiring::LoadedProviderFactory::for_test(vec![Box::new(
+                ConfiguredBuiltinMock::new(MockBehavior::default(), MockScope::memory()),
+            )]),
+            Default::default(),
+        );
+        let cli_errors = cli.json["errors"].as_array().unwrap();
+        assert_eq!(cli_errors.len(), count, "{}", cli.json);
+        let (engine, context) = diagnostic_engine();
+        let path = fixture.path().join(file);
+        let document = Document::new_with_path(
+            std::fs::read_to_string(&path).unwrap(),
+            path.clone(),
+            context,
+        );
+        let report = engine.analyze_document_set(&document, Some(&path), &[]);
+        let lsp_errors = report
+            .values()
+            .flatten()
+            .filter(|finding| finding.severity == Some(DiagnosticSeverity::ERROR))
+            .map(|finding| {
+                serde_json::json!({
+                    "code": finding.code,
+                    "message": finding.message,
+                    "range": {
+                        "start": {"line": finding.range.start.line + 1,
+                                  "column": finding.range.start.character + 1},
+                        "end": {"line": finding.range.end.line + 1,
+                                "column": finding.range.end.character + 1},
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        let expected = cli_errors
+            .iter()
+            .map(|finding| {
+                serde_json::json!({
+                    "code": finding["code"],
+                    "message": finding["message"],
+                    "range": finding["location"]["range"],
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lsp_errors, expected,
+            "LSP and validate must publish the same set"
+        );
+        cli.json
+    }
+
+    #[test]
+    fn directory_secret_positions_match_validate() {
+        let fixture = Fixture::new("")
+            .file("a.crn", "fn helper(): String { \"x\" }\n")
+            .file(
+                "b.crn",
+                &format!("let y = helper()\nlet x = secret(\"{SECRET_TOKEN}\")\n"),
+            );
+        let cli = assert_validate_parity(&fixture, "b.crn", 1);
+        assert_eq!(cli["errors"][0]["code"], "secret-position");
+        assert_eq!(
+            cli["errors"][0]["message"],
+            SecretUseCode::SecretPosition.message()
+        );
+        assert_eq!(cli["errors"][0]["location"]["range"]["start"]["line"], 2);
+        assert_eq!(cli["errors"][0]["location"]["range"]["start"]["column"], 9);
+    }
+
+    #[test]
+    fn unrelated_parse_failure_secret_positions_match_validate() {
+        let fixture = Fixture::new(format!(
+            "let broken = unknown_function()\nlet hidden = secret(\"{SECRET_TOKEN}\")\n"
+        ));
+        let cli = assert_validate_parity(&fixture, "main.crn", 1);
+        assert!(cli["errors"][0]["code"].is_null());
+        assert_eq!(
+            cli["errors"][0]["message"],
+            "Unknown function 'unknown_function'"
+        );
+    }
+
+    #[test]
+    fn multiple_secret_positions_match_validate() {
+        let fixture = Fixture::new(format!(
+            "let x = secret(\"{SECRET_TOKEN}\")\nlet y = secret(\"{SECRET_TOKEN}\")\n"
+        ));
+        assert_validate_parity(&fixture, "main.crn", 2);
+    }
+
+    #[test]
+    fn module_secret_positions_match_validate() {
+        let fixture = Fixture::new("let m = use { source = \"./m\" }\nlet inst = m {}\n").file(
+            "m/main.crn",
+            &format!("let x = secret(\"{SECRET_TOKEN}\")\n"),
+        );
+        assert_validate_parity(&fixture, "main.crn", 1);
+    }
+
+    #[test]
+    fn upstream_secret_positions_match_validate() {
+        let fixture = Fixture::new("let up = upstream_state { source = \"./up\" }\n").file(
+            "up/main.crn",
+            &format!("let x = secret(\"{SECRET_TOKEN}\")\n"),
+        );
+        assert_validate_parity(&fixture, "main.crn", 1);
+    }
+
+    #[test]
+    fn upstream_module_secret_positions_match_validate() {
+        let fixture = Fixture::new("let up = upstream_state { source = \"./up\" }\n")
+            .file(
+                "up/main.crn",
+                "let m = use { source = \"./m\" }\nlet inst = m {}\n",
+            )
+            .file(
+                "up/m/main.crn",
+                &format!("let x = secret(\"{SECRET_TOKEN}\")\n"),
+            );
+        assert_validate_parity(&fixture, "main.crn", 1);
+    }
+
     #[test]
     fn failed_semantic_parse_recovers_only_secret_positions() {
         let (engine, context) = diagnostic_engine();
@@ -142,6 +265,7 @@ mod secret_positions {
             let fixture = Fixture::new(
                 source(r#"rules = [{ action = secret("x") }]"#)
                     + &resource(&format!("comment = {read}"))
+                    + &format!("let hidden = secret(\"{SECRET_TOKEN}\")\n")
                     + "let invalid = unknown_function()\n",
             );
             let path = fixture.path().join("main.crn");
@@ -152,6 +276,19 @@ mod secret_positions {
             );
             assert!(document.parsed().is_none());
             let report = engine.analyze_document_set(&document, Some(&path), &[]);
+            let positions = report[&path]
+                .iter()
+                .filter(|diagnostic| {
+                    diagnostic.code == Some(NumberOrString::String("secret-position".into()))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(positions.len(), 1, "{positions:?}");
+            assert_eq!(
+                positions[0].message,
+                SecretUseCode::SecretPosition.message()
+            );
+            assert_eq!(positions[0].range.start.line, 8);
+            assert_eq!(positions[0].range.start.character, 13);
             let findings = report[&path]
                 .iter()
                 .filter(|diagnostic| {

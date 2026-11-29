@@ -126,6 +126,17 @@ fn assert_validate(fixture: Fixture, accepts: bool) {
     if fixture.expected_position_kind.is_some() {
         let code = fixture.expected_code.unwrap();
         assert!(text.contains(code), "validate must report {code}: {text}");
+        let (file, line, column) = fixture.finding_location.unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("Error:"))
+                .collect::<Vec<_>>(),
+            [format!(
+                "Error: ./{file}:{line}:{column}: [{code}] {}",
+                fixture.expected_message()
+            )],
+            "validate must render the complete finding line: {text}"
+        );
         let json = run(&fixture, &["validate", "--json", "."]);
         let text = output_text(&json);
         assert_eq!(json.status.code(), Some(1), "{text}");
@@ -183,7 +194,15 @@ fn failed_secret_position_is_located_and_redacted_in_text_and_json() {
     assert_eq!(human.status.code(), Some(1));
     assert!(text.contains(SecretUseCode::SecretPosition.message()));
     assert!(text.contains(SecretUseCode::SecretPosition.code()));
-    assert!(text.contains("main.crn:1:9:"));
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains("[secret-position]"))
+            .collect::<Vec<_>>(),
+        [format!(
+            "Error: ./main.crn:1:9: [secret-position] {}",
+            SecretUseCode::SecretPosition.message()
+        )]
+    );
 
     let json = run(&fixture, &["validate", "--json", "."]);
     assert_no_source(&json, &source);
@@ -226,11 +245,14 @@ fn assert_failed_secret_position(args: &[&str], file: &str) {
         assert_eq!(errors[0]["location"]["range"]["start"]["line"], 1);
         assert_eq!(errors[0]["location"]["range"]["start"]["column"], 9);
     } else {
-        assert!(
-            text.contains(&format!(
-                "{file}:1:9: [secret-position] {}",
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.contains("[secret-position]"))
+                .collect::<Vec<_>>(),
+            [format!(
+                "Error: ./{file}:1:9: [secret-position] {}",
                 SecretUseCode::SecretPosition.message()
-            )),
+            )],
             "the parse failure must carry its fixed explanation and authored location: {text}"
         );
     }
@@ -262,6 +284,72 @@ fn failed_secret_position_apply_displays_carried_findings() {
 #[test]
 fn failed_secret_position_destroy_displays_carried_findings() {
     assert_failed_secret_position(&["destroy", "--auto-approve", "."], "main.crn");
+}
+
+#[test]
+fn failed_secret_position_text_uses_only_each_findings_own_path() {
+    let rejected = format!("let x = secret(\"{SECRET_TOKEN}\")\n");
+    let fixtures = [
+        (Fixture::new(&rejected), ".", "./main.crn"),
+        (Fixture::new("").file("a.crn", &rejected), ".", "./a.crn"),
+        (
+            Fixture::new("let m = use { source = \"./m\" }\nlet inst = m {}\n")
+                .file("m/main.crn", &rejected),
+            ".",
+            "./m/main.crn",
+        ),
+        (
+            Fixture::new("let up = upstream_state { source = \"./up\" }\n")
+                .file("up/main.crn", &rejected),
+            ".",
+            "./up/main.crn",
+        ),
+    ];
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (fixture, input, file) in fixtures {
+        for command in ["validate", "plan"] {
+            let output = run(&fixture, &[command, input]);
+            let text = assert_no_source(&output, &rejected);
+            assert_eq!(output.status.code(), Some(1), "{text}");
+            actual.push(
+                text.lines()
+                    .filter(|line| line.starts_with("Error:"))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            );
+            expected.push(vec![format!(
+                "Error: {file}:1:9: [secret-position] {}",
+                SecretUseCode::SecretPosition.message()
+            )]);
+        }
+    }
+    assert_eq!(
+        actual, expected,
+        "every wrapper must preserve only the finding's own location"
+    );
+}
+
+#[test]
+fn failed_secret_positions_text_preserves_each_finding() {
+    let fixture = Fixture::new(format!(
+        "let x = secret(\"{SECRET_TOKEN}\")\nlet y = secret(\"{SECRET_TOKEN}\")\n"
+    ));
+    for command in ["validate", "plan"] {
+        let output = run(&fixture, &[command, "."]);
+        let text = output_text(&output);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("Error:"))
+                .collect::<Vec<_>>(),
+            [1, 2].map(|line| format!(
+                "Error: ./main.crn:{line}:9: [secret-position] {}",
+                SecretUseCode::SecretPosition.message()
+            )),
+            "each finding must keep its own complete line: {text}"
+        );
+    }
 }
 
 #[test]

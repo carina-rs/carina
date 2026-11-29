@@ -262,16 +262,10 @@ fn error_diagnostics(error: &AppError) -> Vec<Diagnostic> {
             return module_error_diagnostics(failure.individual_errors());
         }
         AppError::UpstreamResolution(finding) => {
-            if let Some(error) = finding.detail().parse_failure() {
-                if let Some(element) = error.element_diagnostic() {
-                    return vec![Diagnostic::located(
-                        element.detail().diagnostic_message(),
-                        element.location(),
-                    )];
-                }
-                if let Some(parse) = error.parse_error() {
-                    return parse_diagnostics(parse, error.source_file());
-                }
+            if let Some(error) = finding.detail().parse_failure()
+                && let Some(parse) = error.parse_error()
+            {
+                return parse_diagnostics(parse, error.source_file());
             }
             if let Some((_, error)) = finding.detail().module_failure() {
                 return module_error_diagnostics(error.individual_errors());
@@ -378,7 +372,27 @@ fn error_diagnostics(error: &AppError) -> Vec<Diagnostic> {
         AppError::AnalysisInvariant(error) => analysis_invariant_diagnostic(error),
         AppError::AnalysisResolution(error) => match error.as_ref() {
             carina_core::parser::AnalysisResolutionError::Diagnostic(finding) => {
-                Diagnostic::located(finding.detail().diagnostic_message(), finding.location())
+                return finding
+                    .detail()
+                    .diagnostics(
+                        Some(finding.location().file().path()),
+                        carina_core::parser::ParseDiagnosticStyle::Machine,
+                    )
+                    .into_iter()
+                    .map(|diagnostic| {
+                        use carina_core::parser::{ParseDiagnostic, ParseDiagnosticLocation};
+                        let diagnostic = match diagnostic {
+                            ParseDiagnostic::Finding(finding) => ParseDiagnostic::Finding(finding),
+                            ParseDiagnostic::Parser(mut parser) => {
+                                parser.set_location(ParseDiagnosticLocation::Authored(
+                                    finding.location().clone(),
+                                ));
+                                ParseDiagnostic::Parser(parser)
+                            }
+                        };
+                        parse_diagnostic(diagnostic)
+                    })
+                    .collect();
             }
             carina_core::parser::AnalysisResolutionError::Invariant(error) => {
                 analysis_invariant_diagnostic(error)
@@ -442,42 +456,39 @@ fn parse_diagnostics(
     error: &carina_core::parser::ParseError,
     file: Option<&Path>,
 ) -> Vec<Diagnostic> {
-    if let Some(report) = error.secret_position_report() {
-        return report
-            .findings()
-            .iter()
-            .map(|finding| Diagnostic {
-                code: Some(finding.code().to_string()),
-                ..Diagnostic::located(finding.message().to_string(), finding.location())
-            })
-            .collect();
-    }
-    vec![parse_diagnostic(error, file)]
+    error
+        .diagnostics(file, carina_core::parser::ParseDiagnosticStyle::Machine)
+        .into_iter()
+        .map(parse_diagnostic)
+        .collect()
 }
 
-fn parse_diagnostic(error: &carina_core::parser::ParseError, file: Option<&Path>) -> Diagnostic {
-    use carina_core::parser::ParseError;
-    if let ParseError::Located { path, error, .. } = error {
-        return parse_diagnostic(error, Some(path));
-    }
-    if let Some(finding) = error.element_diagnostic() {
-        return Diagnostic::located(finding.detail().diagnostic_message(), finding.location());
-    }
-    Diagnostic {
-        location: file.map(|file| Location {
-            file: DisplayPath::for_diagnostics(file),
-            range: error.diagnostic_range().map(|span| Range {
-                start: Position {
-                    line: span.start_line,
-                    column: span.start_column,
-                },
-                end: Position {
-                    line: span.end_line,
-                    column: span.end_column,
-                },
-            }),
+fn parse_diagnostic(finding: carina_core::parser::ParseDiagnostic) -> Diagnostic {
+    use carina_core::parser::ParseDiagnostic;
+    let location = finding.file().map(|file| Location {
+        file: DisplayPath::for_diagnostics(file),
+        range: finding.range().map(|span| Range {
+            start: Position {
+                line: span.start_line,
+                column: span.start_column,
+            },
+            end: Position {
+                line: span.end_line,
+                column: span.end_column,
+            },
         }),
-        ..Diagnostic::new(error.diagnostic_message(), "error")
+    });
+    let (message, code) = match finding {
+        ParseDiagnostic::Finding(finding) => (
+            finding.message().to_string(),
+            Some(finding.code().to_owned()),
+        ),
+        ParseDiagnostic::Parser(parser) => (parser.into_parts().0, None),
+    };
+    Diagnostic {
+        code,
+        location,
+        ..Diagnostic::new(message, "error")
     }
 }
 

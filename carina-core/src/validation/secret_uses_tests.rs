@@ -92,7 +92,7 @@ fn failed_parse_secret_positions_share_authored_judgement_locations() {
         let positions = full
             .findings()
             .iter()
-            .filter(|finding| finding.code == SecretUseCode::SecretPosition)
+            .filter(|finding| matches!(finding.kind, SecretUseKind::Position(_)))
             .cloned()
             .collect::<Vec<_>>();
         assert!(!positions.is_empty());
@@ -119,7 +119,7 @@ fn failed_parse_secret_positions_exclude_reads() {
             .judge_with_schemas(None, SecretUseSchemaSource::Unavailable)
             .findings()
             .iter()
-            .any(|finding| finding.code == SecretUseCode::SecretReference)
+            .any(|finding| finding.kind == SecretUseKind::Reference)
     );
     assert!(inventory.judge_failed_parse().findings().is_empty());
 }
@@ -176,12 +176,31 @@ fn failed_secret_position_error_carries_every_finding_without_source() {
         let protected = error
             .protected_failure()
             .expect("findings remain protected");
-        let displays = [
-            error.to_string(),
-            error.diagnostic_message(),
-            protected.to_string(),
-            protected.kind().to_string(),
-        ];
+        let diagnostics = error.diagnostics(None, crate::parser::ParseDiagnosticStyle::Machine);
+        assert_eq!(diagnostics.len(), expected.findings().len());
+        for (diagnostic, finding) in diagnostics.iter().zip(expected.findings()) {
+            match diagnostic {
+                crate::parser::ParseDiagnostic::Finding(actual) => {
+                    assert_eq!(actual.code(), finding.code())
+                }
+                crate::parser::ParseDiagnostic::Parser(parser) => {
+                    panic!("expected authored finding: {parser:?}")
+                }
+            }
+            assert_eq!(diagnostic.message(), finding.message());
+            assert_eq!(diagnostic.file(), Some(path));
+            let range = diagnostic.range().unwrap();
+            let span = finding.location().span();
+            assert_eq!(
+                (range.start_line, range.start_column),
+                (span.start_line(), span.start_column())
+            );
+            assert_eq!(
+                (range.end_line, range.end_column),
+                (span.end_line(), span.end_column())
+            );
+        }
+        let displays = [error.to_string(), protected.to_string()];
         for display in &displays {
             for finding in expected.findings() {
                 let span = finding.location().span();

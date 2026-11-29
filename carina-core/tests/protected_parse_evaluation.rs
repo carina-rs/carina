@@ -23,11 +23,12 @@ fn round13_protected_ast_evaluation_retains_only_kind_and_position() {
         "let hidden = { CANARY = 1 } + 1 |> secret() ?? 1",
     ] {
         let error = parse_error(source);
-        for rendered in [
-            error.to_string(),
-            error.diagnostic_message(),
-            format!("{error:?}"),
-        ] {
+        for rendered in [error.to_string(), format!("{error:?}")].into_iter().chain(
+            error
+                .diagnostics(None, carina_core::parser::ParseDiagnosticStyle::Machine)
+                .into_iter()
+                .map(|diagnostic| diagnostic.message().to_owned()),
+        ) {
             assert!(!rendered.contains("CANARY"), "{rendered}");
             assert!(!rendered.contains("private"), "{rendered}");
         }
@@ -73,11 +74,12 @@ fn round13_deferred_function_secret_evaluation_has_no_authored_payload() {
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         )
         .unwrap_err();
-        for text in [
-            error.to_string(),
-            format!("{error:?}"),
-            error.diagnostic_message(),
-        ] {
+        for text in [error.to_string(), format!("{error:?}")].into_iter().chain(
+            error
+                .diagnostics(None, carina_core::parser::ParseDiagnosticStyle::Machine)
+                .into_iter()
+                .map(|diagnostic| diagnostic.message().to_owned()),
+        ) {
             assert!(
                 !text.contains("CANARY") && !text.contains("private"),
                 "{text}"

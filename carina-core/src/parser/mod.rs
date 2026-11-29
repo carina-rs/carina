@@ -31,6 +31,10 @@ mod config;
 mod context;
 mod deferred_if;
 mod dependencies;
+mod diagnostics;
+pub use diagnostics::{
+    ParseDiagnostic, ParseDiagnosticLocation, ParseDiagnosticStyle, ParserDiagnostic,
+};
 #[cfg(test)]
 mod element_tests;
 mod elements;

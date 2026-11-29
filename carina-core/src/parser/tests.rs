@@ -160,7 +160,7 @@ fn constraint_interpolation_is_rejected_without_retaining_authored_text() {
         );
         let error = result.unwrap_err();
         assert_eq!(
-            error.diagnostic_message(),
+            error.diagnostics(None, crate::parser::ParseDiagnosticStyle::Machine)[0].message(),
             format!("interpolation is not supported in a {position}")
         );
         assert_eq!(
@@ -22366,7 +22366,7 @@ mod for_value_keys_rejections {
                 "key errors retain their declaration at construction"
             );
             assert_eq!(
-                error.diagnostic_message(),
+                error.diagnostics(None, crate::parser::ParseDiagnosticStyle::Machine)[0].message(),
                 "Element 1 must be a String. Rewrite as strings or use `for (i, x) in ...`.",
                 "{iterable}"
             );
@@ -22484,7 +22484,7 @@ fn for_value_keys_integer_subscript_diagnostic() {
         )
         .expect_err("numeric access requires an indexed binding");
         assert_eq!(
-            error.diagnostic_message(),
+            error.diagnostics(None, crate::parser::ParseDiagnosticStyle::Machine)[0].message(),
             "This loop is value-keyed; use a string subscript, or `for (i, x) in ...` for index addressing.",
             "{error}"
         );

@@ -385,7 +385,7 @@ mod tests {
             let file = preprocess_file(source).unwrap();
             let error = file.parse().unwrap_err();
             assert_eq!(
-                error.diagnostic_message(),
+                error.diagnostics(None, crate::parser::ParseDiagnosticStyle::Machine)[0].message(),
                 "`require` must be written inside an `arguments` block"
             );
             let range = error.diagnostic_range().unwrap();
@@ -426,8 +426,8 @@ mod tests {
         let error = file.parse().unwrap_err();
         assert!(matches!(error, ParseError::Syntax(_)), "{error}");
         assert!(
-            error
-                .diagnostic_message()
+            error.diagnostics(None, crate::parser::ParseDiagnosticStyle::Machine)[0]
+                .message()
                 .starts_with("Syntax error: expected")
         );
     }

@@ -65,7 +65,13 @@ pub(super) fn parse_preprocessed(
     if let Err(error @ crate::parser::ParseError::RequireOutsideArguments { .. }) = syntax {
         let range = error.diagnostic_range().expect("syntax keyword range");
         return Err(FormatParseError {
-            message: error.diagnostic_message(),
+            message: error
+                .diagnostics(None, crate::parser::ParseDiagnosticStyle::Machine)
+                .into_iter()
+                .next()
+                .expect("one require keyword diagnostic")
+                .message()
+                .to_owned(),
             line: range.start_line,
             column: range.start_column,
         });

@@ -1907,6 +1907,19 @@ impl AppError {
 /// boundary. Keeping traversal here also lets collected validation errors
 /// retain the same source detail as directly returned command errors.
 pub fn format_error_with_source_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    if let Some(error) = error.downcast_ref::<AppError>()
+        && let Some(failures) = parse_failures_for_display(error)
+        && carina_core::parser::ParseError::omit_display_context(failures.iter().copied().map(Some))
+    {
+        return failures
+            .into_iter()
+            .flat_map(|error| {
+                error.diagnostics(None, carina_core::parser::ParseDiagnosticStyle::Machine)
+            })
+            .map(|diagnostic| diagnostic.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
     if let Some(AppError::AnalysisInvariant(error)) = error.downcast_ref::<AppError>() {
         return error.diagnostic().to_string();
     }
@@ -1928,6 +1941,196 @@ pub fn format_error_with_source_chain(error: &(dyn std::error::Error + 'static))
         messages.push(format!("Re-run `{command}` to create a new plan."));
     }
     messages.join("\n")
+}
+
+/// Inspect typed wrapper causes before adding terminal context. Position
+/// diagnostics already carry their own files, including in modules/upstreams.
+fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::parser::ParseError>> {
+    use carina_core::module_resolver::ModuleError;
+
+    fn module_errors(
+        errors: Vec<carina_core::module_resolver::ModuleErrorDiagnostic<'_>>,
+    ) -> Option<Vec<&carina_core::parser::ParseError>> {
+        errors
+            .into_iter()
+            .map(|finding| match finding.error {
+                ModuleError::Parse(error) => Some(error),
+                ModuleError::ParseInFile { error, .. } => Some(error.as_ref()),
+                ModuleError::AnalysisInvariant(_)
+                | ModuleError::WithProviderTypeWarnings { .. }
+                | ModuleError::Multiple(_)
+                | ModuleError::OwnedByCalls { .. }
+                | ModuleError::AtCall { .. }
+                | ModuleError::NotFound(_)
+                | ModuleError::CircularImport(_)
+                | ModuleError::MissingArgument { .. }
+                | ModuleError::InvalidArgumentType { .. }
+                | ModuleError::BareStructuralHandleArgument { .. }
+                | ModuleError::ArgumentValueAccess { .. }
+                | ModuleError::DroppedConditionalBinding { .. }
+                | ModuleError::UnexpandedModuleTemplate { .. }
+                | ModuleError::ReferenceType(_)
+                | ModuleError::Io(_)
+                | ModuleError::TypeResolution(_)
+                | ModuleError::UnknownArgument { .. }
+                | ModuleError::UnknownModule(_)
+                | ModuleError::ProviderInModule
+                | ModuleError::StateBlockInModule
+                | ModuleError::BackendInModule
+                | ModuleError::UpstreamStateInModule
+                | ModuleError::ExportsInModule
+                | ModuleError::Constraint(_)
+                | ModuleError::NotADirectory { .. } => None,
+            })
+            .collect()
+    }
+    match error {
+        AppError::Parse(error) => Some(vec![error]),
+        AppError::AnalysisResolution(error) => match error.as_ref() {
+            carina_core::parser::AnalysisResolutionError::Diagnostic(finding) => {
+                Some(vec![finding.detail()])
+            }
+            carina_core::parser::AnalysisResolutionError::Invariant(_) => None,
+        },
+        AppError::ConfigurationLoad(failure) => failure
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| match diagnostic {
+                carina_core::config_loader::ConfigurationLoadDiagnostic::Parse {
+                    error, ..
+                } => Some(error.as_ref()),
+                carina_core::config_loader::ConfigurationLoadDiagnostic::Message { .. } => None,
+            })
+            .collect(),
+        AppError::ModuleResolution(failure) => module_errors(failure.individual_errors()),
+        AppError::UpstreamResolution(finding) => {
+            if let Some(failure) = finding.detail().parse_failure() {
+                return failure.parse_error().map(|error| vec![error]);
+            }
+            finding
+                .detail()
+                .module_failure()
+                .and_then(|(_, error)| module_errors(error.individual_errors()))
+        }
+        AppError::ProviderTypeCheck(_)
+        | AppError::UpstreamReference(_)
+        | AppError::AttributePrefix(_)
+        | AppError::ProviderConfiguration(_)
+        | AppError::SavedPlanProviderConfiguration(_)
+        | AppError::ParameterReference { .. }
+        | AppError::ParameterValue { .. }
+        | AppError::UpstreamSource(_)
+        | AppError::ValidationFileRead { .. }
+        | AppError::InputFinding(_)
+        | AppError::InputPreparation(_)
+        | AppError::ResourceAdmission(_)
+        | AppError::FinalProviderInput(_)
+        | AppError::UpstreamSnapshotChanged(_)
+        | AppError::UpstreamSourceResolution { .. }
+        | AppError::TypeCheckDiagnostics(_)
+        | AppError::UpstreamExportAdmission(_)
+        | AppError::PlanPreparation(_)
+        | AppError::CommandInput(_)
+        | AppError::ExportBoundary(_)
+        | AppError::ValueResolution(_)
+        | AppError::Serialization(_)
+        | AppError::DeferredForExpansion(_)
+        | AppError::Init(_)
+        | AppError::UserDirs(_)
+        | AppError::UnverifiedOfficialProvider(_)
+        | AppError::TrustedLocalGrant(_)
+        | AppError::ResourceIdentity(_)
+        | AppError::CompositionSourceIdentity(_)
+        | AppError::InvalidStateBucketIdentity { .. }
+        | AppError::InvalidStateBucketProviderIdentifier { .. }
+        | AppError::PendingResourceIdentity(_)
+        | AppError::DestroyPlan(_)
+        | AppError::DeleteSchedule(_)
+        | AppError::ExpandedGraphResolution(_)
+        | AppError::ResolvedResource(_)
+        | AppError::ReplacementAdmission(_)
+        | AppError::CurrentMoveRouting(_)
+        | AppError::MoveSourceNotLoaded { .. }
+        | AppError::DetectedMoveConflict { .. }
+        | AppError::ResolvedMove(_)
+        | AppError::BackendAttribute(_)
+        | AppError::UnlocatedBackend(_)
+        | AppError::UnsupportedBackend(_)
+        | AppError::Backend(_)
+        | AppError::StateForget(_)
+        | AppError::LockedStateReload(_)
+        | AppError::ResourceStateEncoding(_)
+        | AppError::PersistedDirectiveTargetMissingFromDesired { .. }
+        | AppError::PersistedDirectiveTargetMissingFromLockedState { .. }
+        | AppError::ProjectBackend(_)
+        | AppError::UpstreamStateSource(_)
+        | AppError::Provider(_)
+        | AppError::ReferencePreparation(_)
+        | AppError::PlanComparison(_)
+        | AppError::Comparison(_)
+        | AppError::AwsCredentials(_)
+        | AppError::ComparisonResolution(_)
+        | AppError::AnonymousIdentifierReconciliation(_)
+        | AppError::ModuleConstraint(_)
+        | AppError::DestroyDependencyAnalysis(_)
+        | AppError::ResolvedResourceOriginIndex(_)
+        | AppError::ProviderPreparation(_)
+        | AppError::ProviderConfigPreparation(_)
+        | AppError::EnumCanonicalization(_)
+        | AppError::ProviderConfigCanonicalization(_)
+        | AppError::SourceProviderKindMismatch { .. }
+        | AppError::SourceProviderTrustMismatch { .. }
+        | AppError::ProviderAttributeResolution(_)
+        | AppError::ProviderInputResolution(_)
+        | AppError::ProviderConfigInvariant(_)
+        | AppError::ProviderReferencedUpstream { .. }
+        | AppError::SavedProviderConfig { .. }
+        | AppError::ValueWalk { .. }
+        | AppError::SavedPlanSecretVerification(_)
+        | AppError::StateBucketPreparation(_)
+        | AppError::StateBucketCreate(_)
+        | AppError::StateBucketSeed(_)
+        | AppError::LockConstraint(_)
+        | AppError::PlanImage(_)
+        | AppError::Tui(_)
+        | AppError::BindingUse(_)
+        | AppError::BindingUseReport(_)
+        | AppError::LeftoverPlaceholder(_)
+        | AppError::LeftoverPlaceholders(_)
+        | AppError::Expansion(_)
+        | AppError::ModuleCall(_)
+        | AppError::TypeResolution(_)
+        | AppError::AnalysisInvariant(_)
+        | AppError::ExpressionType(_)
+        | AppError::SecretUse(_)
+        | AppError::DependsOn(_)
+        | AppError::ResourceDirective(_)
+        | AppError::Wait(_)
+        | AppError::DeferredPopulate(_)
+        | AppError::ProviderRouting(_)
+        | AppError::Validation(_)
+        | AppError::Config(_)
+        | AppError::ExecutionFailed(_)
+        | AppError::AnonymousIdentity(_)
+        | AppError::ApplyInputNotFound { .. }
+        | AppError::ApplyInputDanglingSymlink { .. }
+        | AppError::ApplyInputInspection { .. }
+        | AppError::InvalidPlanFile { .. }
+        | AppError::UnreadableJsonPlanFile { .. }
+        | AppError::PlanFileRead { .. }
+        | AppError::UnsupportedPlanVersion { .. }
+        | AppError::CorruptPlanFile(_)
+        | AppError::SavedPlanSourceChanged { .. }
+        | AppError::SavedPlanSourceResolution(_)
+        | AppError::SavedPlanProviderEvidence(_)
+        | AppError::SavedPlanSchemaMismatch(_)
+        | AppError::SavedPlanProviderArtifactMismatch(_)
+        | AppError::SavedPlanProviderScopeMismatch(_)
+        | AppError::SavedPlanDirectiveChangesMismatch(_)
+        | AppError::PartialSuccess(_)
+        | AppError::Interrupted
+        | AppError::StateLockLost { .. } => None,
+    }
 }
 
 impl From<carina_core::resource::ResolvedResourceError> for AppError {

@@ -933,40 +933,57 @@ impl DiagnosticRun<'_> {
         if let Some(error) = residual.analysis_invariant() {
             return render_analysis_invariant(doc, error).into_iter().collect();
         }
-        let message = residual.display_relative_to(&base.source_label());
-        let element = residual.element_diagnostic();
-        let mut diagnostics = element
-            .and_then(|finding| {
-                render_merged(doc, finding, DiagnosticSeverity::ERROR, message.clone())
-            })
+        use carina_core::parser::ParseDiagnostic;
+        residual
+            .diagnostics_relative_to(&base.source_label())
             .into_iter()
-            .collect::<Vec<_>>();
-        if matches!(
-            residual.call_source(),
-            carina_core::module_resolver::ModuleErrorCallSource::Unavailable
-        ) && element.is_none()
-            && let Some(finding) = residual.file_diagnostic(base)
-        {
-            return render_parse(doc, &finding, DiagnosticSeverity::ERROR, message)
-                .into_iter()
-                .collect();
-        }
-        diagnostics.extend(
-            residual
-                .call_diagnostics(tree)
-                .iter()
-                // Keep caller-owned failures, but prefer the precise semantic
-                // element when a call and its error share the current file.
-                .filter(|finding| {
-                    element.is_none_or(|element| {
-                        finding.location().file() != element.location().file()
-                    })
-                })
-                .filter_map(|finding| {
-                    render_merged(doc, finding, DiagnosticSeverity::ERROR, message.clone())
-                }),
-        );
-        diagnostics
+            .flat_map(|diagnostic| match diagnostic {
+                ParseDiagnostic::Finding(finding) => {
+                    self.render_parse_diagnostics(doc, vec![ParseDiagnostic::Finding(finding)])
+                }
+                ParseDiagnostic::Parser(parser) => {
+                    let message = parser.into_parts().0;
+                    let element = residual.element_diagnostic();
+                    let mut diagnostics = element
+                        .and_then(|finding| {
+                            render_merged(doc, finding, DiagnosticSeverity::ERROR, message.clone())
+                        })
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    if matches!(
+                        residual.call_source(),
+                        carina_core::module_resolver::ModuleErrorCallSource::Unavailable
+                    ) && element.is_none()
+                        && let Some(finding) = residual.file_diagnostic(base)
+                    {
+                        return render_parse(doc, &finding, DiagnosticSeverity::ERROR, message)
+                            .into_iter()
+                            .collect();
+                    }
+                    diagnostics.extend(
+                        residual
+                            .call_diagnostics(tree)
+                            .iter()
+                            // Keep caller-owned failures, but prefer the precise semantic
+                            // element when a call and its error share the current file.
+                            .filter(|finding| {
+                                element.is_none_or(|element| {
+                                    finding.location().file() != element.location().file()
+                                })
+                            })
+                            .filter_map(|finding| {
+                                render_merged(
+                                    doc,
+                                    finding,
+                                    DiagnosticSeverity::ERROR,
+                                    message.clone(),
+                                )
+                            }),
+                    );
+                    diagnostics
+                }
+            })
+            .collect()
     }
 
     /// Check tag-key casing against the directory-wide CLI population while
@@ -1143,20 +1160,30 @@ impl DiagnosticRun<'_> {
         tree: &carina_core::parser::AnalysisTree<'_>,
         exports: &carina_core::upstream_exports::UpstreamExports,
         resolve_errors: &[carina_core::parser::Located<
-            carina_core::upstream_exports::UpstreamResolveError,
+            carina_core::upstream_exports::UpstreamResolveFailure,
         >],
     ) -> Vec<Diagnostic> {
-        let mut diagnostics: Vec<_> = resolve_errors
-            .iter()
-            .filter_map(|finding| {
-                render_merged(
-                    doc,
-                    finding,
-                    DiagnosticSeverity::ERROR,
-                    finding.detail().to_string(),
-                )
-            })
-            .collect();
+        let mut diagnostics = Vec::new();
+        for finding in resolve_errors {
+            for diagnostic in finding.detail().diagnostics() {
+                match diagnostic {
+                    carina_core::parser::ParseDiagnostic::Finding(finding) => {
+                        diagnostics.extend(self.render_parse_diagnostics(
+                            doc,
+                            vec![carina_core::parser::ParseDiagnostic::Finding(finding)],
+                        ))
+                    }
+                    carina_core::parser::ParseDiagnostic::Parser(parser) => {
+                        diagnostics.extend(render_merged(
+                            doc,
+                            finding,
+                            DiagnosticSeverity::ERROR,
+                            parser.into_parts().0,
+                        ))
+                    }
+                }
+            }
+        }
         macro_rules! render_references {
             ($check:ident) => {
                 diagnostics.extend(

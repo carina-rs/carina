@@ -467,13 +467,12 @@ fn assert_upstream_syntax_error(condition: &str) {
                 .unwrap()
                 .ends_with("upstream/guards.crn")
         );
-        assert!(
-            cause
-                .parse_error()
-                .unwrap()
-                .diagnostic_message()
-                .contains(REQUIRE_PLACEMENT_ERROR)
-        );
+        let diagnostics = cause
+            .parse_error()
+            .unwrap()
+            .diagnostics(None, carina_core::parser::ParseDiagnosticStyle::Machine);
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].message().contains(REQUIRE_PLACEMENT_ERROR));
         assert_eq!(
             carina_cli::error::format_error_with_source_chain(failure),
             failure.to_string()

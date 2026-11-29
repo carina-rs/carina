@@ -8,7 +8,7 @@ use crate::resource::InsideSecret;
 use crate::validation::secret_uses::SecretUseReport;
 use std::path::{Path, PathBuf};
 
-const REQUIRE_OUTSIDE_ARGUMENTS_MESSAGE: &str =
+pub(super) const REQUIRE_OUTSIDE_ARGUMENTS_MESSAGE: &str =
     "`require` must be written inside an `arguments` block";
 
 pub const SINGLE_QUOTED_INTERPOLATION_WARNING_MESSAGE: &str = "single-quoted string contains '${...}' which is not interpolated; use double quotes (\"...\") for interpolation, or keep single quotes if the literal text is intended";
@@ -207,7 +207,7 @@ pub enum ParseError {
     /// A semantic parse/evaluation error whose expression is owned by another
     /// file in the same directory. The inner error retains the precise line;
     /// this wrapper retains which document that line belongs to.
-    #[error("{path}: {error}")]
+    #[error("{}", .error.display_in_file(path))]
     #[non_exhaustive]
     Located {
         path: PathBuf,
@@ -533,7 +533,39 @@ impl ParseError {
             Self::ProtectedFile(failure) => failure.secret_position_report(),
             Self::Located { error, .. } => error.secret_position_report(),
             Self::AtElement(finding) => finding.detail().secret_position_report(),
-            _ => None,
+            Self::DeferredForBodyTemplate { error, .. } => error.secret_position_report(),
+            Self::RetainedEvidence(_)
+            | Self::InsideSecret { .. }
+            | Self::SecretInConstraint { .. }
+            | Self::InterpolationInConstraintString { .. }
+            | Self::UnavailableSecret(_)
+            | Self::ValueWalk(_)
+            | Self::Syntax(_)
+            | Self::RequireOutsideArguments { .. }
+            | Self::InvalidExpression { .. }
+            | Self::ForKey(_)
+            | Self::ValueKeyedSubscript { .. }
+            | Self::ForIterableShape { .. }
+            | Self::InvalidAuthoredExpression { .. }
+            | Self::Evaluation { .. }
+            | Self::InvalidFloatLiteral { .. }
+            | Self::IntegerArithmetic { .. }
+            | Self::UnboundLoopRead { .. }
+            | Self::DeferredForBodyUnsupported(_)
+            | Self::UnresolvedDeclarationType { .. }
+            | Self::UnknownFunction { .. }
+            | Self::ReservedResourceAttribute { .. }
+            | Self::SecretDerivedBackendAttribute { .. }
+            | Self::InterpolationNotAllowedInLiteralString { .. }
+            | Self::InvalidResourceIdentity { .. }
+            | Self::InvalidResourceType(_)
+            | Self::DuplicateBinding { .. }
+            | Self::UndefinedIdentifier { .. }
+            | Self::UndefinedDeferredIterable { .. }
+            | Self::InternalError { .. }
+            | Self::RecursiveFunction(_)
+            | Self::CyclicLetBinding { .. }
+            | Self::UserFunctionError(_) => None,
         }
     }
 
@@ -628,44 +660,6 @@ impl ParseError {
                 span: Some(span), ..
             } => Some(from_span(**span)),
             _ => None,
-        }
-    }
-
-    /// Safe diagnostic wording, separate from terminal location presentation.
-    pub fn diagnostic_message(&self) -> String {
-        match self {
-            Self::Located { error, .. } => error.diagnostic_message(),
-            Self::AtElement(finding) => finding.detail().diagnostic_message(),
-            // Pest's Display includes the source line. Keep authored text out
-            // of machine diagnostics, including malformed secret expressions.
-            Self::Syntax(error) => format!("Syntax error: {}", error.variant.message()),
-            Self::RequireOutsideArguments { .. } => REQUIRE_OUTSIDE_ARGUMENTS_MESSAGE.to_string(),
-            Self::ProtectedFile(failure) => failure.kind().to_string(),
-            Self::InsideSecret { .. } => crate::resource::INSIDE_SECRET_MESSAGE.to_string(),
-            Self::InterpolationInConstraintString { kind, .. } => {
-                format!("interpolation is not supported in a {kind}")
-            }
-            Self::InvalidAuthoredExpression { diagnostic, .. } => diagnostic.to_string(),
-            Self::InvalidExpression { message, .. }
-            | Self::IntegerArithmetic { message, .. }
-            | Self::UnresolvedDeclarationType { message, .. } => message.clone(),
-            Self::Evaluation { error, .. } => error.to_string(),
-            Self::InvalidFloatLiteral { source, .. } => format!(
-                "Invalid float literal: {}",
-                crate::executor::render_error_chain(source)
-            ),
-            Self::UnknownFunction { name, .. } => format!("Unknown function '{name}'"),
-            Self::ReservedResourceAttribute { attribute, .. } => format!(
-                "Reserved attribute name '{attribute}': names starting with '_' are reserved for Carina"
-            ),
-            Self::InterpolationNotAllowedInLiteralString { .. } => {
-                "interpolation is not allowed in this string literal".to_string()
-            }
-            Self::InvalidResourceIdentity { error, .. } => error.to_string(),
-            Self::DuplicateBinding { name, .. } => format!("Duplicate binding: {name}"),
-            Self::UserFunctionError(message) => message.clone(),
-            Self::RetainedEvidence(error) => error.to_string(),
-            _ => crate::executor::render_error_chain(self),
         }
     }
 

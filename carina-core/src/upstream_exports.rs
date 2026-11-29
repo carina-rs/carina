@@ -581,6 +581,37 @@ impl UpstreamResolveFailure {
             _ => None,
         }
     }
+    /// Retain each authored finding before applying the upstream context to
+    /// ordinary parser messages. No parse-bearing cause enters Display here.
+    pub fn diagnostics(&self) -> Vec<crate::parser::ParseDiagnostic> {
+        use crate::parser::{ParseDiagnostic, ParseDiagnosticLocation, ParserDiagnostic};
+        let mut diagnostics = match &self.cause {
+            UpstreamResolveCause::Parse(failure) => failure.diagnostics(),
+            UpstreamResolveCause::Module { error, .. } => error.diagnostics(None),
+            UpstreamResolveCause::Message | UpstreamResolveCause::Boundaries(_) => {
+                return vec![ParseDiagnostic::Parser(ParserDiagnostic::new(
+                    self.legacy.to_string(),
+                    ParseDiagnosticLocation::Source {
+                        file: None,
+                        range: None,
+                    },
+                ))];
+            }
+        };
+        for diagnostic in &mut diagnostics {
+            match diagnostic {
+                ParseDiagnostic::Finding(_) => {}
+                ParseDiagnostic::Parser(parser) => parser.map_message(|message| {
+                    format!(
+                        "upstream_state `{}`: failed to parse source `{}`: {message}",
+                        self.legacy.binding,
+                        self.legacy.source.display(),
+                    )
+                }),
+            }
+        }
+        diagnostics
+    }
     fn into_legacy(mut self) -> UpstreamResolveError {
         // Only the explicit compatibility API requests a location-free String
         // container. Diagnostic callers retain typed causes via the accessors.
@@ -719,7 +750,7 @@ where
     D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
     let (exports, findings) =
-        resolve_upstream_export_report_inner(base_dir, tree, config, schemas, overrides)?;
+        resolve_upstream_exports_report_with_overrides(base_dir, tree, config, schemas, overrides)?;
     Ok((
         exports,
         findings
@@ -744,10 +775,16 @@ pub fn resolve_upstream_exports_report<D, B: BindingAddress, E>(
 where
     D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
-    resolve_upstream_export_report_inner(base_dir, tree, config, schemas, &Default::default())
+    resolve_upstream_exports_report_with_overrides(
+        base_dir,
+        tree,
+        config,
+        schemas,
+        &Default::default(),
+    )
 }
 
-fn resolve_upstream_export_report_inner<D, B: BindingAddress, E>(
+pub fn resolve_upstream_exports_report_with_overrides<D, B: BindingAddress, E>(
     base_dir: &ResolvedPath,
     tree: &UpstreamAnalysis<'_, D, B, E>,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
@@ -1896,7 +1933,7 @@ mod tests {
         let project = upstream_project(&[upstream("prior", "./upstream")]);
         let context = ctx();
         crate::validation::deferred_types::with_session_for_test(&context, |session| {
-            let (_, errors) = super::resolve_upstream_export_report_inner(
+            let (_, errors) = super::resolve_upstream_exports_report_with_overrides(
                 &ResolvedPath::new(directory.path()).unwrap(),
                 &AnalysisTree::try_from_file(&project).unwrap(),
                 session,
@@ -1908,16 +1945,18 @@ mod tests {
             let failure = errors[0].detail().parse_failure().unwrap();
             assert_eq!(failure.source_file(), Some(guard.as_path()));
             let error = failure.parse_error().unwrap();
+            let diagnostics = error.diagnostics(None, crate::parser::ParseDiagnosticStyle::Machine);
+            assert_eq!(diagnostics.len(), 1);
             assert!(
-                error
-                    .diagnostic_message()
+                diagnostics[0]
+                    .message()
                     .contains("`require` must be written inside an `arguments` block")
             );
             let location = error.diagnostic_range().unwrap();
             assert_eq!(location.start_line, 1);
             assert!(errors[0].detail().to_string().contains("upstream"));
             if physical {
-                let (_, errors) = super::resolve_upstream_export_report_inner(
+                let (_, errors) = super::resolve_upstream_exports_report_with_overrides(
                     &ResolvedPath::new(directory.path()).unwrap(),
                     &AnalysisTree::try_from_file(&project).unwrap(),
                     session,

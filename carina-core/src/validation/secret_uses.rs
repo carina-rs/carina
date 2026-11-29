@@ -99,12 +99,34 @@ impl SecretPositionKind {
     }
 }
 
+/// A finding has exactly one reason; reference findings cannot carry a position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SecretUseKind {
+    Position(SecretPositionKind),
+    Reference,
+}
+
+impl SecretUseKind {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Position(_) => SecretUseCode::SecretPosition.code(),
+            Self::Reference => SecretUseCode::SecretReference.code(),
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Position(kind) => kind.message(),
+            Self::Reference => SecretUseCode::SecretReference.message(),
+        }
+    }
+}
+
 /// Diagnostics carry authored locations and typed reasons, never expression values.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SecretUseFinding {
     location: DeclarationLocation,
-    code: SecretUseCode,
-    position_kind: Option<SecretPositionKind>,
+    kind: SecretUseKind,
 }
 
 impl SecretUseFinding {
@@ -113,16 +135,22 @@ impl SecretUseFinding {
     }
 
     pub fn code(&self) -> &'static str {
-        self.code.code()
+        self.kind.code()
     }
 
     pub fn message(&self) -> &'static str {
-        self.position_kind
-            .map_or_else(|| self.code.message(), SecretPositionKind::message)
+        self.kind.message()
     }
 
     pub fn position_kind(&self) -> Option<SecretPositionKind> {
-        self.position_kind
+        match self.kind {
+            SecretUseKind::Position(kind) => Some(kind),
+            SecretUseKind::Reference => None,
+        }
+    }
+
+    pub fn kind(&self) -> SecretUseKind {
+        self.kind
     }
 }
 
@@ -292,8 +320,7 @@ impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
                     .filter(|(id, _)| collections.contains(id))
                     .map(|(_, location)| SecretUseFinding {
                         location: location.clone(),
-                        code: SecretUseCode::SecretPosition,
-                        position_kind: Some(SecretPositionKind::Expression),
+                        kind: SecretUseKind::Position(SecretPositionKind::Expression),
                     }),
             );
         }
@@ -739,8 +766,7 @@ impl<B: BindingAddress> SecretUses<B> {
         {
             findings.push(SecretUseFinding {
                 location: location.clone(),
-                code: SecretUseCode::SecretReference,
-                position_kind: None,
+                kind: SecretUseKind::Reference,
             });
         }
     }
@@ -1067,8 +1093,7 @@ impl Collector {
             if !context.position {
                 self.out.positions.push(SecretUseFinding {
                     location: node.authored_operator_location().clone(),
-                    code: SecretUseCode::SecretPosition,
-                    position_kind: Some(context.position_kind),
+                    kind: SecretUseKind::Position(context.position_kind),
                 });
             } else if let Some(mut leaf) = context.spine.clone() {
                 // Position authority does not certify the payload's type.
@@ -1077,8 +1102,7 @@ impl Collector {
                 if child_facts.iter().any(|facts| facts.literal_collection) {
                     self.out.positions.push(SecretUseFinding {
                         location: node.authored_operator_location().clone(),
-                        code: SecretUseCode::SecretPosition,
-                        position_kind: Some(SecretPositionKind::Expression),
+                        kind: SecretUseKind::Position(SecretPositionKind::Expression),
                     });
                 }
                 if let Some(payload) = children.first() {

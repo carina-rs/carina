@@ -1,6 +1,9 @@
 //! Module resolution error type.
 
-use crate::parser::{ModuleCallId, ParseError};
+use crate::parser::{
+    ModuleCallId, ParseDiagnostic, ParseDiagnosticLocation, ParseDiagnosticStyle, ParseError,
+    ParserDiagnostic,
+};
 use crate::validation::typecheck::TypeExprValueError;
 use std::path::{Path, PathBuf};
 
@@ -567,6 +570,136 @@ impl ModuleError {
         }
     }
 
+    /// Project parse causes before adding resolver context. Context belongs
+    /// only to parser messages; authored findings remain separate values.
+    pub(crate) fn diagnostics(&self, relative_to: Option<&Path>) -> Vec<ParseDiagnostic> {
+        let display_path = |path: &Path| {
+            relative_to.map_or_else(
+                || path.display().to_string(),
+                |root| display_source_path_relative_to(path, root),
+            )
+        };
+        let style = match relative_to {
+            Some(_) => ParseDiagnosticStyle::ErrorChain { relative_to },
+            None => ParseDiagnosticStyle::Display,
+        };
+        match self {
+            Self::WithProviderTypeWarnings { error, warnings } => {
+                map_parser_messages(error.diagnostics(relative_to), |message| {
+                    format!("{message}\n{}", render_provider_type_warnings(warnings))
+                })
+            }
+            Self::Multiple(errors) => {
+                let mut findings = Vec::new();
+                let mut messages = Vec::new();
+                for diagnostic in errors
+                    .iter()
+                    .flat_map(|error| error.diagnostics(relative_to))
+                {
+                    match diagnostic {
+                        ParseDiagnostic::Finding(finding) => {
+                            findings.push(ParseDiagnostic::Finding(finding))
+                        }
+                        ParseDiagnostic::Parser(parser) => messages.push(parser.into_parts().0),
+                    }
+                }
+                if !messages.is_empty() {
+                    findings.insert(
+                        0,
+                        ParseDiagnostic::Parser(ParserDiagnostic::new(
+                            messages.join("\n"),
+                            ParseDiagnosticLocation::Source {
+                                file: None,
+                                range: None,
+                            },
+                        )),
+                    );
+                }
+                findings
+            }
+            Self::AtCall { call, error } => {
+                let diagnostics = error.diagnostics(relative_to);
+                if relative_to.is_some() && error.is_deferred_for_body_rejection() {
+                    map_parser_messages(diagnostics, |message| {
+                        format!(
+                            "module call in {} at line {}: {message}",
+                            display_path(call.source_file()),
+                            call.call_span().start_line(),
+                        )
+                    })
+                } else {
+                    diagnostics
+                }
+            }
+            Self::OwnedByCalls { calls, error } => {
+                let diagnostics = error.diagnostics(relative_to);
+                if relative_to.is_some()
+                    && !calls.is_empty()
+                    && error.is_deferred_for_body_rejection()
+                {
+                    let owners = calls
+                        .iter()
+                        .map(|call| {
+                            format!(
+                                "{} at line {}",
+                                display_path(call.source_file()),
+                                call.call_span().start_line(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    map_parser_messages(diagnostics, |message| {
+                        format!("module call in {owners}: {message}")
+                    })
+                } else {
+                    diagnostics
+                }
+            }
+            Self::Parse(ParseError::Located { path, error }) if relative_to.is_some() => {
+                map_parser_messages(error.diagnostics(Some(path), style), |message| {
+                    format!("Parse error in {}: {message}", display_path(path))
+                })
+            }
+            Self::Parse(error) => {
+                map_parser_messages(error.diagnostics(error.source_file(), style), |message| {
+                    format!("Parse error: {message}")
+                })
+            }
+            Self::ParseInFile { path, error } => {
+                map_parser_messages(error.diagnostics(Some(path), style), |message| {
+                    format!("Parse error in {}: {message}", display_path(path))
+                })
+            }
+            Self::AnalysisInvariant(_)
+            | Self::NotFound(_)
+            | Self::CircularImport(_)
+            | Self::MissingArgument { .. }
+            | Self::InvalidArgumentType { .. }
+            | Self::BareStructuralHandleArgument { .. }
+            | Self::ArgumentValueAccess { .. }
+            | Self::DroppedConditionalBinding { .. }
+            | Self::UnexpandedModuleTemplate { .. }
+            | Self::ReferenceType(_)
+            | Self::Io(_)
+            | Self::TypeResolution(_)
+            | Self::UnknownArgument { .. }
+            | Self::UnknownModule(_)
+            | Self::ProviderInModule
+            | Self::StateBlockInModule
+            | Self::BackendInModule
+            | Self::UpstreamStateInModule
+            | Self::ExportsInModule
+            | Self::Constraint(_)
+            | Self::NotADirectory { .. } => vec![ParseDiagnostic::Parser(ParserDiagnostic::new(
+                relative_to.map_or_else(|| self.to_string(), |root| self.display_relative_to(root)),
+                ParseDiagnosticLocation::Source {
+                    file: None,
+                    range: None,
+                },
+            ))],
+        }
+    }
+
     fn is_deferred_for_body_rejection(&self) -> bool {
         match self.root_cause() {
             Self::WithProviderTypeWarnings { error, .. } => error.is_deferred_for_body_rejection(),
@@ -602,6 +735,19 @@ impl ModuleError {
             | Self::NotADirectory { .. } => false,
         }
     }
+}
+
+fn map_parser_messages(
+    mut diagnostics: Vec<ParseDiagnostic>,
+    map: impl Fn(&str) -> String,
+) -> Vec<ParseDiagnostic> {
+    for diagnostic in &mut diagnostics {
+        match diagnostic {
+            ParseDiagnostic::Finding(_) => {}
+            ParseDiagnostic::Parser(parser) => parser.map_message(&map),
+        }
+    }
+    diagnostics
 }
 
 fn render_provider_type_warnings(warnings: &[crate::parser::ParseWarning]) -> String {
@@ -704,6 +850,85 @@ impl From<crate::resource::SecretInPublicPosition> for ModuleError {
 mod tests {
     use super::*;
     use crate::parser::ProviderContext;
+
+    #[test]
+    fn parse_error_diagnostic_projection_preserves_public_module_context() {
+        let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let parsed = crate::parser::parse_file(
+            "let child = use { source = './child' }\nchild {}\n",
+            Path::new("/project/main.crn"),
+            &context,
+        )
+        .unwrap();
+        let location = parsed.module_calls[0].id().module_name_location().clone();
+        let error = ModuleError::AtCall {
+            call: parsed.module_calls[0].id().clone(),
+            error: Box::new(
+                ModuleError::from_errors(vec![
+                    ModuleError::ParseInFile {
+                        path: "/project/child/main.crn".into(),
+                        error: Box::new(ParseError::AtElement(Box::new(
+                            crate::parser::Located::new(
+                                location,
+                                ParseError::InvalidExpression {
+                                    line: 2,
+                                    message: "public failure".into(),
+                                },
+                            ),
+                        ))),
+                    },
+                    ModuleError::NotFound("other".into()),
+                ])
+                .unwrap(),
+            ),
+        };
+        for root in [None, Some(Path::new("/project"))] {
+            let diagnostics = error.diagnostics(root);
+            assert_eq!(diagnostics.len(), 1);
+            let expected =
+                root.map_or_else(|| error.to_string(), |root| error.display_relative_to(root));
+            match &diagnostics[0] {
+                crate::parser::ParseDiagnostic::Parser(parser) => {
+                    assert_eq!(parser.message(), expected)
+                }
+                crate::parser::ParseDiagnostic::Finding(finding) => {
+                    panic!("public module error became a finding: {finding:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn secret_module_diagnostics_separate_findings_from_public_failures() {
+        let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let error = crate::parser::parse_file(
+            "let first = secret('private')\nlet second = secret('private')\n",
+            Path::new("/project/child/main.crn"),
+            &context,
+        )
+        .unwrap_err();
+        let expected = error.secret_position_report().unwrap().findings().to_vec();
+        let error = ModuleError::from_errors(vec![
+            ModuleError::ParseInFile {
+                path: "/project/child/main.crn".into(),
+                error: Box::new(error),
+            },
+            ModuleError::NotFound("other".into()),
+        ])
+        .unwrap();
+        let mut findings = Vec::new();
+        let mut messages = Vec::new();
+        for diagnostic in error.diagnostics(Some(Path::new("/project"))) {
+            match diagnostic {
+                crate::parser::ParseDiagnostic::Finding(finding) => findings.push(finding),
+                crate::parser::ParseDiagnostic::Parser(parser) => {
+                    messages.push(parser.message().to_owned())
+                }
+            }
+        }
+        assert_eq!(findings, expected);
+        assert_eq!(messages, ["Module not found: other"]);
+    }
 
     #[test]
     fn module_errors_stay_below_clippy_large_error_threshold() {

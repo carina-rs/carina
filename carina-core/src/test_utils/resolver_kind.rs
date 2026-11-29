@@ -318,7 +318,8 @@ pub(crate) fn same_parse_error(
         || a.source_file() != b.source_file()
         || a.secret_position_report().map(|report| report.findings())
             != b.secret_position_report().map(|report| report.findings())
-        || a.diagnostic_message() != b.diagnostic_message()
+        || a.diagnostics(None, crate::parser::ParseDiagnosticStyle::Machine)
+            != b.diagnostics(None, crate::parser::ParseDiagnosticStyle::Machine)
         || chain(a) != chain(b)
     {
         return false;
