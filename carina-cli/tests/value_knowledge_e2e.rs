@@ -684,11 +684,16 @@ mod selection_diagnostics {
     }
     #[test]
     fn attempted_failure_keeps_its_main_cause() {
+        // The shared `interpolation` position case covers the old wrapper;
+        // this complete attribute reaches the failing protected input.
         let dir = fixture("unavailable");
         let output = run(dir.path(), &["plan", "."]);
         assert!(!output.status.success());
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("invalid value inside secret(...)")
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("CARINA_KNOWLEDGE_MISSING_INPUT")
         );
     }
     #[test]

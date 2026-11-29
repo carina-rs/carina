@@ -45,7 +45,9 @@ fn round13_public_ast_evaluation_keeps_its_original_error() {
     for (source, line) in [
         ("let visible = { private = 1 }['CANARY']", 1),
         (
-            "let hidden = secret('safe')\nlet visible = { private = 1 }['CANARY']",
+            // The shared secret-position case `let_unused` covers the rejected
+            // top-level binding; this control must reach the public failure.
+            "mock.test.resource { comment = secret('safe') }\nlet visible = { private = 1 }['CANARY']",
             2,
         ),
     ] {

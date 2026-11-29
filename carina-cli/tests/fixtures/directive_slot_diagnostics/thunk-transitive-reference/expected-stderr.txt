@@ -1,3 +1,2 @@
 Error: mock.test.resource.c: unknown attribute 'directives' on 'b' in reference b.directives
 Error: mock.test.resource.<pending>: unknown attribute 'directives' on 'b' in reference b.directives
-Error: ./main.crn:2:42: secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list.

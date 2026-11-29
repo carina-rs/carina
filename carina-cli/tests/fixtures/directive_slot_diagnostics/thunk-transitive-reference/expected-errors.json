@@ -34,23 +34,5 @@
         }
       }
     }
-  },
-  {
-    "message": "secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list.",
-    "severity": "error",
-    "code": "secret-position",
-    "location": {
-      "file": "main.crn",
-      "range": {
-        "start": {
-          "line": 2,
-          "column": 42
-        },
-        "end": {
-          "line": 2,
-          "column": 53
-        }
-      }
-    }
   }
 ]

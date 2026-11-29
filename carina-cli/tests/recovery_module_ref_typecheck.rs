@@ -448,7 +448,9 @@ fn environment_plaintext_is_shown_across_cli_directory_typecheck_paths() {
                     "SECRET CONTROL PLAINTEXT LEAK: {label}; stdout={stdout:?}; stderr={stderr:?}"
                 );
                 assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
-                assert_eq!(&*stdout, "Validating...\n", "{label}");
+                // Shared cases user_fn_body, q4_list_element, and user_fn_arg
+                // cover these rejected positions before the progress event.
+                assert_eq!(&*stdout, "", "{label}");
                 assert!(
                     stderr.contains("allowed only as complete attribute"),
                     "{label}: shared position finding required"

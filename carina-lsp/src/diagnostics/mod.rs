@@ -1972,7 +1972,11 @@ impl DiagnosticRun<'_> {
                     self.provider_context,
                     Some(carina_core::validation::TypeResolutionParserError::new(
                         current_file_path,
-                        parse_error,
+                        // Coverage matches the parser cause; rendering below
+                        // still needs the enclosing element's authored range.
+                        parse_error
+                            .element_diagnostic()
+                            .map_or(parse_error, |finding| finding.detail()),
                     )),
                 )
                 .1

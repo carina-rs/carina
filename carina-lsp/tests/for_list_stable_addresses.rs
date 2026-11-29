@@ -5,6 +5,8 @@ use carina_core::provider::{ProviderFactory, loaded_provider_snapshot_from_facto
 use carina_lsp::{diagnostics::DiagnosticEngine, document::Document};
 use tower_lsp::lsp_types::{DiagnosticSeverity, Position, Range};
 
+const SECRET_POSITION_MESSAGE: &str = "secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list.";
+
 fn snapshot() -> carina_core::provider::LoadedProviderSnapshot {
     let factories: Vec<Box<dyn ProviderFactory>> =
         vec![Box::new(carina_provider_mock::ConfiguredBuiltinMock::new(
@@ -216,6 +218,8 @@ fn for_value_keys_upstream_authored_diagnostic_parity() {
 
 #[test]
 fn for_value_keys_diagnostic_parity() {
+    use tower_lsp::lsp_types::NumberOrString;
+
     let snapshot = Arc::new(snapshot());
     let engine = DiagnosticEngine::new(Arc::clone(&snapshot), vec!["mock".into()]);
     for (iterable, message) in [
@@ -223,10 +227,7 @@ fn for_value_keys_diagnostic_parity() {
             "['DUPLICATE_CANARY', 'DUPLICATE_CANARY']",
             "Elements 1 and 2 produce the same key. Use `for (i, x) in ...`.",
         ),
-        (
-            "secret(['PROTECTED_CANARY'])",
-            "Protected values cannot be value keys. Use `for (i, x) in ...`.",
-        ),
+        ("secret(['PROTECTED_CANARY'])", SECRET_POSITION_MESSAGE),
         (
             "[producer.tags]",
             "Element type Map cannot be a value key. Rewrite as strings or use `for (i, x) in ...`.",
@@ -276,6 +277,10 @@ fn for_value_keys_diagnostic_parity() {
                 !matching.is_empty(),
                 "unsaved={unsaved}, {iterable}: {diagnostics:#?}"
             );
+            if iterable.starts_with("secret(") {
+                assert!(matching.iter().all(|finding| finding.code
+                    == Some(NumberOrString::String("secret-position".into()))));
+            }
             let expected = Range::new(
                 Position::new(0, 18),
                 Position::new(0, 18 + iterable.len() as u32),
@@ -313,6 +318,8 @@ fn for_value_keys_diagnostic_parity() {
 
 #[test]
 fn for_value_keys_diagnostic_parity_sibling_values() {
+    use tower_lsp::lsp_types::NumberOrString;
+
     let snapshot = Arc::new(snapshot());
     let engine = DiagnosticEngine::new(Arc::clone(&snapshot), vec!["mock".into()]);
     for (iterable, message) in [
@@ -320,10 +327,7 @@ fn for_value_keys_diagnostic_parity_sibling_values() {
             "['SIBLING_CANARY', 'SIBLING_CANARY']",
             "Elements 1 and 2 produce the same key. Use `for (i, x) in ...`.",
         ),
-        (
-            "secret(['SIBLING_CANARY'])",
-            "Protected values cannot be value keys. Use `for (i, x) in ...`.",
-        ),
+        ("secret(['SIBLING_CANARY'])", SECRET_POSITION_MESSAGE),
     ] {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("providers.crn"), "provider mock {}\n").unwrap();
@@ -332,7 +336,10 @@ fn for_value_keys_diagnostic_parity_sibling_values() {
             format!("let items = {iterable}\n"),
         )
         .unwrap();
-        let path = directory.path().join("resources.crn");
+        let secret = iterable.starts_with("secret(");
+        let path = directory
+            .path()
+            .join(if secret { "main.crn" } else { "resources.crn" });
         let source = "let rs = for x in items { mock.test.resource { name = x } }\n";
         std::fs::write(&path, source).unwrap();
         let document = Document::new_with_path(
@@ -340,20 +347,72 @@ fn for_value_keys_diagnostic_parity_sibling_values() {
             path.clone(),
             Arc::new(snapshot.provider_context().as_provider_context().clone()),
         );
-        let diagnostics = engine.analyze(&document, Some(&path));
+        let documents = engine.analyze_document_set(&document, Some(&path), &[]);
+        let (documents, owner) = if secret {
+            let code = Some(NumberOrString::String("secret-position".into()));
+            let owner = directory.path().join("iterable.crn");
+            assert!(
+                !documents.contains_key(&owner),
+                "same-directory findings belong to their own analysis: {documents:#?}"
+            );
+            assert!(documents[&path].iter().all(|finding| finding.code != code));
+            assert!(!format!("{documents:?}").contains("SIBLING_CANARY"));
+            let iterable_document = Document::new_with_path(
+                std::fs::read_to_string(&owner).unwrap(),
+                owner.clone(),
+                Arc::new(snapshot.provider_context().as_provider_context().clone()),
+            );
+            (
+                engine.analyze_document_set(&iterable_document, Some(&owner), &[]),
+                owner,
+            )
+        } else {
+            (documents, path.clone())
+        };
+        let diagnostics = documents
+            .get(&owner)
+            .unwrap_or_else(|| panic!("missing authored document: {documents:#?}"));
         let diagnostic = diagnostics
             .iter()
             .find(|diagnostic| diagnostic.message == message)
             .unwrap_or_else(|| panic!("missing sibling-value finding: {diagnostics:#?}"));
-        assert_eq!(
-            diagnostic.range,
-            Range::new(Position::new(0, 18), Position::new(0, 23)),
-            "the authored iterable owns the failure: {diagnostics:#?}",
-        );
-        assert!(!format!("{diagnostics:?}").contains("SIBLING_CANARY"));
+        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));
+        if secret {
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .filter(|finding| finding.code
+                        == Some(NumberOrString::String("secret-position".into())))
+                    .count(),
+                1,
+                "the declaration must publish exactly one rejection: {documents:#?}"
+            );
+            assert_eq!(
+                diagnostic.code,
+                Some(NumberOrString::String("secret-position".into()))
+            );
+            assert_eq!(
+                diagnostic.range,
+                Range::new(
+                    Position::new(0, 12),
+                    Position::new(0, 12 + iterable.len() as u32)
+                ),
+                "the sibling declaration owns the rejection: {documents:#?}"
+            );
+        } else {
+            assert_eq!(
+                diagnostic.range,
+                Range::new(Position::new(0, 18), Position::new(0, 23)),
+                "the authored iterable owns the failure: {diagnostics:#?}",
+            );
+        }
+        assert!(!format!("{documents:?}").contains("SIBLING_CANARY"));
         let error = checked_configuration(directory.path(), &snapshot)
             .expect_err("sibling values are admitted during validate");
         assert!(error.contains(message), "{error}");
+        if secret {
+            assert!(error.contains("iterable.crn:1:13"), "{error}");
+        }
         assert!(!error.contains("SIBLING_CANARY"), "{error}");
     }
 }
