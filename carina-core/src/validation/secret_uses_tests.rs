@@ -1,10 +1,10 @@
 use super::*;
 use crate::parser::{SyntaxInventory, parse_syntax_inventory};
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 #[path = "../../../carina-cli/tests/support/secret_positions.rs"]
 mod fixtures;
-use fixtures::{Fixture, resource, source};
+use fixtures::{Fixture, ValidateExpectation, resource, source};
 
 fn syntax(source: &str, path: &str) -> SyntaxInventory {
     parse_syntax_inventory(source, Path::new(path))
@@ -29,6 +29,80 @@ fn assert_codes(source: &str, codes: &[&str]) {
     );
 }
 
+#[test]
+fn failed_parse_secret_positions_share_authored_judgement_locations() {
+    let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    for text in [
+        "let hidden = secret(env(\"UNAVAILABLE_SECRET_POSITION_PAYLOAD\"))",
+        "let hidden = decrypt(\"ciphertext\")",
+        "mock.test.resource { comment = secret(secret(\"private\")) }",
+        "mock.test.resource { comment = \"private\" |> secret() |> upper() }",
+    ] {
+        let path = Path::new("failed.crn");
+        assert!(crate::parser::parse_file(text, path, &context).is_err());
+        let inventory = syntax(text, "failed.crn");
+        let report = inventory.judge_failed_parse();
+        let full = inventory.judge_with_schemas(None, SecretUseSchemaSource::Unavailable);
+        let positions = full
+            .findings()
+            .iter()
+            .filter(|finding| finding.code == SecretUseCode::SecretPosition)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(!positions.is_empty());
+        assert_eq!(report.findings(), positions);
+        assert!(
+            report
+                .findings()
+                .iter()
+                .all(|finding| finding.location().file().path() == path)
+        );
+    }
+}
+
+#[test]
+fn failed_parse_secret_positions_exclude_reads() {
+    let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    let text = source(r#"comment = secret("private")"#)
+        + &resource("comment = src.comment")
+        + "let invalid = unknown_function()\n";
+    assert!(crate::parser::parse_file(&text, Path::new("failed.crn"), &context).is_err());
+    let inventory = syntax(&text, "failed.crn");
+    assert!(
+        inventory
+            .judge_with_schemas(None, SecretUseSchemaSource::Unavailable)
+            .findings()
+            .iter()
+            .any(|finding| finding.code == SecretUseCode::SecretReference)
+    );
+    assert!(inventory.judge_failed_parse().findings().is_empty());
+}
+
+#[test]
+fn failed_parse_secret_positions_require_the_rejected_intrinsic_kind() {
+    let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    for (text, expected) in [
+        ("let hidden = secret(\"private\")", true),
+        ("let hidden = decrypt(\"ciphertext\")", true),
+        (
+            "mock.test.resource { comment = secret(secret(\"private\")) }",
+            true,
+        ),
+        (
+            "mock.test.resource { comment = secret(unknown_function()) }",
+            false,
+        ),
+        (
+            "let broken = unknown_function()\nlet hidden = secret(\"private\")",
+            false,
+        ),
+    ] {
+        let error = crate::parser::parse_file(text, Path::new("failed.crn"), &context)
+            .expect_err("fixture must fail semantic parsing");
+        assert_eq!(error.is_secret_position_failure(), expected);
+    }
+}
+
 macro_rules! case {
     ($name:ident, $accepts:literal, $fixture:expr) => {
         #[test]
@@ -46,18 +120,39 @@ macro_rules! case {
             let schemas = block_alias_schemas();
             let report =
                 inventory.judge_with_schemas(None, SecretUseSchemaSource::Available(&schemas));
-            if let Some(code) = fixture.expected_code {
-                assert!(
-                    report
-                        .findings()
-                        .iter()
-                        .any(|finding| finding.code() == code)
-                );
+            let codes = report
+                .findings()
+                .iter()
+                .map(SecretUseFinding::code)
+                .collect::<BTreeSet<_>>();
+            match fixture.expectation($accepts) {
+                ValidateExpectation::Accept => {
+                    assert!(report.findings().is_empty(), "{report:?}");
+                }
+                ValidateExpectation::Judgement(code) => {
+                    assert!(
+                        report
+                            .findings()
+                            .iter()
+                            .any(|finding| finding.code() == code.code()),
+                        "{report:?}"
+                    );
+                }
+                ValidateExpectation::TypeLayer { also_judged } => {
+                    assert_eq!(
+                        codes,
+                        also_judged
+                            .into_iter()
+                            .map(SecretUseCode::code)
+                            .collect::<BTreeSet<_>>(),
+                        "{report:?}"
+                    );
+                }
+                ValidateExpectation::TypedJudgement(_) | ValidateExpectation::Other(_) => {
+                    // CLI and LSP consumers verify the rejection from the other layer.
+                    assert_eq!(codes, BTreeSet::new(), "{report:?}");
+                }
             }
-            // This collector has no type report. Nonliteral Q3 payloads are
-            // decided by the typed judgement, covered below and by CLI/LSP.
-            let syntax_accepts = $accepts || stringify!($name).starts_with("q3_known_");
-            assert_eq!(report.findings().is_empty(), syntax_accepts, "{report:?}");
             let rendered = format!("{report:?}");
             assert!(
                 !rendered

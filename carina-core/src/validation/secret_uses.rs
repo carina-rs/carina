@@ -125,6 +125,28 @@ impl SecretUseReport {
     pub fn findings(&self) -> &[SecretUseFinding] {
         &self.findings
     }
+
+    fn from_findings(mut findings: Vec<SecretUseFinding>) -> Self {
+        let mut seen = HashSet::new();
+        findings.retain(|finding| seen.insert(finding.clone()));
+        findings.sort_by(|a, b| {
+            let a_span = a.location.span();
+            let b_span = b.location.span();
+            (
+                a.location.file().path(),
+                a_span.start_line(),
+                a_span.start_column(),
+                a.code(),
+            )
+                .cmp(&(
+                    b.location.file().path(),
+                    b_span.start_line(),
+                    b_span.start_column(),
+                    b.code(),
+                ))
+        });
+        Self { findings }
+    }
 }
 
 /// The caller must state which schemas own a secret-use judgement.
@@ -136,9 +158,15 @@ pub enum SecretUseSchemaSource<'a> {
 }
 
 impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
+    /// Recover only authored-position findings after semantic parsing fails.
+    /// No schema or evaluated read can be established by a failed file.
+    pub fn judge_failed_parse(&self) -> SecretUseReport {
+        SecretUseReport::from_findings(self.secret_uses().positions.clone())
+    }
+
     /// Judge authored positions and reads without evaluating expressions.
     /// CLI and editor analysis consume this through `JudgedFile::secret_uses`;
-    /// recovery callers must also state their schema source explicitly.
+    /// failed-file recovery uses `judge_failed_parse` instead.
     pub fn judge_with_schemas(
         &self,
         types: Option<&ExpressionReport<B>>,
@@ -210,7 +238,7 @@ impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
                 break;
             }
         }
-        let mut findings = uses.positions.clone();
+        let mut findings = self.judge_failed_parse().findings;
         if let Some(types) = types {
             let collections = types.collection_node_ids();
             findings.extend(
@@ -238,25 +266,7 @@ impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
                 uses.check_read(&selected, &call.location, &leaves, &mut findings);
             }
         }
-        let mut seen = HashSet::new();
-        findings.retain(|finding| seen.insert(finding.clone()));
-        findings.sort_by(|a, b| {
-            let a_span = a.location.span();
-            let b_span = b.location.span();
-            (
-                a.location.file().path(),
-                a_span.start_line(),
-                a_span.start_column(),
-                a.code(),
-            )
-                .cmp(&(
-                    b.location.file().path(),
-                    b_span.start_line(),
-                    b_span.start_column(),
-                    b.code(),
-                ))
-        });
-        SecretUseReport { findings }
+        SecretUseReport::from_findings(findings)
     }
 }
 

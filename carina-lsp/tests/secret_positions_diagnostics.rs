@@ -32,6 +32,7 @@ fn assert_diagnostics(fixture: Fixture, accepts: bool) {
     let expected = fixture.expectation(accepts);
     let (engine, context) = diagnostic_engine();
     let mut diagnostics = Vec::new();
+    let mut found_location = false;
     // Check every sibling and module file, including routed module diagnostics.
     // A single active main.crn buffer can miss a provider/let/module finding.
     for path in &fixture.files {
@@ -41,6 +42,19 @@ fn assert_diagnostics(fixture: Fixture, accepts: bool) {
             Arc::clone(&context),
         );
         let report = engine.analyze_document_set(&document, Some(path), &[]);
+        if let Some((file, line, column)) = fixture.finding_location {
+            found_location |= report.iter().any(|(path, findings)| {
+                path == &fixture.path().join(file)
+                    && findings.iter().any(|finding| {
+                        finding.code
+                            == Some(NumberOrString::String(
+                                SecretUseCode::SecretPosition.code().into(),
+                            ))
+                            && finding.range.start.line as usize + 1 == line
+                            && finding.range.start.character as usize + 1 == column
+                    })
+            });
+        }
         for diagnostics in report.values() {
             let secret_findings = diagnostics
                 .iter()
@@ -68,15 +82,22 @@ fn assert_diagnostics(fixture: Fixture, accepts: bool) {
             .contains(&SECRET_TOKEN.to_ascii_lowercase()),
         "LSP diagnostics disclosed the secret token (case-insensitive)"
     );
+    if let Some(location) = fixture.finding_location {
+        assert!(
+            found_location,
+            "LSP must report the shared finding location {location:?}: {rendered}"
+        );
+    }
     if !accepts {
         assert!(
             diagnostics.iter().any(|diagnostic| {
                 diagnostic.severity == Some(DiagnosticSeverity::ERROR)
                     && match expected {
-                        ValidateExpectation::Judgement(code) => {
+                        ValidateExpectation::Judgement(code)
+                        | ValidateExpectation::TypedJudgement(code) => {
                             diagnostic.code == Some(NumberOrString::String(code.code().into()))
                         }
-                        ValidateExpectation::TypeLayer | ValidateExpectation::Other(_) => {
+                        ValidateExpectation::TypeLayer { .. } | ValidateExpectation::Other(_) => {
                             diagnostic.message.contains(expected.message())
                         }
                         ValidateExpectation::Accept => false,
@@ -110,9 +131,9 @@ mod secret_positions {
     fixtures::secret_position_cases!(case);
 
     #[test]
-    fn failed_semantic_parse_retains_schema_aware_secret_verdicts() {
+    fn failed_semantic_parse_recovers_only_secret_positions() {
         let (engine, context) = diagnostic_engine();
-        for (read, expected_count) in [("src.name", 0), ("src.rules[0].action", 1)] {
+        for read in ["src.name", "src.rules[0].action"] {
             let fixture = Fixture::new(
                 source(r#"rules = [{ action = secret("x") }]"#)
                     + &resource(&format!("comment = {read}"))
@@ -132,7 +153,7 @@ mod secret_positions {
                     diagnostic.code == Some(NumberOrString::String("secret-reference".into()))
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(findings.len(), expected_count, "{findings:?}");
+            assert!(findings.is_empty(), "{findings:?}");
         }
     }
 

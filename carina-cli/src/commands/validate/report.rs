@@ -4,7 +4,7 @@ use std::path::Path;
 use carina_core::config_loader::{ConfigurationLoadDiagnostic, load_configuration_report};
 use carina_core::parser::{DeclarationLocation, ParseWarning, ProviderContext, SourceSpan};
 use carina_core::paths::{DisplayPath, ResolvedPath};
-use carina_core::validation::merge_function_promise_diagnostics;
+use carina_core::validation::{merge_function_promise_diagnostics, secret_uses::SecretUseCode};
 use serde::Serialize;
 
 use crate::error::{AppError, format_error_with_source_chain};
@@ -270,7 +270,7 @@ fn error_diagnostics(error: &AppError) -> Vec<Diagnostic> {
                     )];
                 }
                 if let Some(parse) = error.parse_error() {
-                    return vec![parse_diagnostic(parse, error.source_file())];
+                    return parse_diagnostics(parse, error.source_file());
                 }
             }
             if let Some((_, error)) = finding.detail().module_failure() {
@@ -359,18 +359,18 @@ fn error_diagnostics(error: &AppError) -> Vec<Diagnostic> {
             return failure
                 .diagnostics()
                 .iter()
-                .map(|diagnostic| match diagnostic {
+                .flat_map(|diagnostic| match diagnostic {
                     ConfigurationLoadDiagnostic::Parse { file, error } => {
-                        parse_diagnostic(error, file.as_deref())
+                        parse_diagnostics(error, file.as_deref())
                     }
-                    ConfigurationLoadDiagnostic::Message { file, message } => Diagnostic {
+                    ConfigurationLoadDiagnostic::Message { file, message } => vec![Diagnostic {
                         location: file.as_deref().map(Location::file),
                         ..Diagnostic::new(message.clone(), "error")
-                    },
+                    }],
                 })
                 .collect();
         }
-        AppError::Parse(error) => parse_diagnostic(error, error.source_file()),
+        AppError::Parse(error) => return parse_diagnostics(error, error.source_file()),
         AppError::ValidationFileRead { file, .. } => Diagnostic {
             location: Some(Location::file(file)),
             ..Diagnostic::new(format_error_with_source_chain(error), "error")
@@ -419,10 +419,8 @@ fn module_error_diagnostics(
                 ModuleErrorCallSource::Unavailable => None,
             };
             let mut diagnostics = match finding.error {
-                ModuleError::Parse(error) => vec![parse_diagnostic(error, error.source_file())],
-                ModuleError::ParseInFile { path, error } => {
-                    vec![parse_diagnostic(error, Some(path))]
-                }
+                ModuleError::Parse(error) => parse_diagnostics(error, error.source_file()),
+                ModuleError::ParseInFile { path, error } => parse_diagnostics(error, Some(path)),
                 ModuleError::ReferenceType(errors) => errors
                     .iter()
                     .map(|error| Diagnostic::new(error.to_string(), "error"))
@@ -438,6 +436,32 @@ fn module_error_diagnostics(
             diagnostics
         })
         .collect()
+}
+
+fn parse_diagnostics(
+    error: &carina_core::parser::ParseError,
+    file: Option<&Path>,
+) -> Vec<Diagnostic> {
+    // Match the parser's typed rejection before inspecting authored positions.
+    // Other failures retain their original masking even if this file has secrets.
+    if error.is_secret_position_failure()
+        && let Some(file) = error.source_file().or(file)
+        && let Ok(source) = std::fs::read_to_string(file)
+        && let Ok(metadata) = carina_core::parser::parse_syntax_inventory(&source, file)
+    {
+        let report = metadata.syntax().judge_failed_parse();
+        if !report.findings().is_empty() {
+            return report
+                .findings()
+                .iter()
+                .map(|finding| Diagnostic {
+                    code: Some(finding.code().to_string()),
+                    ..Diagnostic::located(finding.message().to_string(), finding.location())
+                })
+                .collect();
+        }
+    }
+    vec![parse_diagnostic(error, file)]
 }
 
 fn parse_diagnostic(error: &carina_core::parser::ParseError, file: Option<&Path>) -> Diagnostic {
@@ -661,6 +685,31 @@ impl ValidateReport {
                         error,
                         crate::error::PresentedAppError::Ordinary(AppError::Interrupted)
                     ) {
+                        continue;
+                    }
+                    let diagnostics = presented_error_diagnostics(error);
+                    // Preserve the established rendering of retained judgements.
+                    // Other secret-position diagnostics come from typed parse recovery.
+                    if !matches!(
+                        error,
+                        crate::error::PresentedAppError::Ordinary(AppError::SecretUse(_))
+                    ) && diagnostics.iter().any(|diagnostic| {
+                        diagnostic.code.as_deref() == Some(SecretUseCode::SecretPosition.code())
+                    }) {
+                        for diagnostic in diagnostics {
+                            write!(stderr, "{prefix} ")?;
+                            if let Some(location) = &diagnostic.location {
+                                write!(stderr, "{}:", location.file)?;
+                                if let Some(range) = &location.range {
+                                    write!(stderr, "{}:{}:", range.start.line, range.start.column)?;
+                                }
+                                write!(stderr, " ")?;
+                            }
+                            if let Some(code) = &diagnostic.code {
+                                write!(stderr, "[{code}] ")?;
+                            }
+                            writeln!(stderr, "{}", diagnostic.message)?;
+                        }
                         continue;
                     }
                     for line in error.diagnostic_text().lines() {

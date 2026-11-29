@@ -74,11 +74,7 @@ mod tests {
             })
             .unwrap_err();
             assert!(!called.load(Ordering::Relaxed));
-            assert!(
-                error
-                    .to_string()
-                    .contains(crate::resource::INSIDE_SECRET_MESSAGE)
-            );
+            assert!(error.is_secret_position_failure());
             assert!(!format!("{error:?} {error}").contains(private_literal));
         }
     }

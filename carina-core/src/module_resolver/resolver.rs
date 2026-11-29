@@ -535,6 +535,7 @@ impl ResidualModuleResolutionError {
                 | ParseError::RecursiveFunction(_)
                 | ParseError::CyclicLetBinding { chain: _ }
                 | ParseError::InsideSecret { .. }
+                | ParseError::SecretPosition { .. }
                 | ParseError::SecretInConstraint { .. }
                 | ParseError::InterpolationInConstraintString { .. }
                 | ParseError::ValueWalk(_)

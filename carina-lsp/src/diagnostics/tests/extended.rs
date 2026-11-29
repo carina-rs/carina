@@ -14473,7 +14473,7 @@ fn environment_plaintext_is_shown_across_lsp_directory_typecheck_paths() {
 }
 
 #[test]
-fn secret_valued_exports_are_rejected_for_direct_derived_and_nested_shapes() {
+fn secret_valued_exports_are_rejected_for_direct_derived_and_nested_reads() {
     let source = r#"
 let r = mock.test.resource { name = "export-source" comment = secret("topsecretXYZ") }
 
@@ -14481,10 +14481,56 @@ exports {
   direct: String = r.comment
   builtin: String = upper(r.comment)
   interpolated: String = "x-${r.comment}"
-  inline_interpolated = "x-${secret("topsecretXYZ")}"
-  decrypted: String = decrypt("ciphertext-marker")
   nested_list: list(String) = [r.comment]
   nested_map: map(String) = { key = r.comment }
+}
+"#;
+    let temp = write_tag_key_fixture(&[("main.crn", source)]);
+
+    let mut engine = test_engine();
+    engine.schemas = authored_binding_regression_schemas().into();
+    let diagnostics = analyze_with_buffer(&engine, temp.path(), "main.crn", source);
+
+    for name in [
+        "direct",
+        "builtin",
+        "interpolated",
+        "nested_list",
+        "nested_map",
+    ] {
+        let line = source
+            .lines()
+            .position(|line| line.trim_start().starts_with(name))
+            .unwrap() as u32;
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.code
+                == Some(tower_lsp::lsp_types::NumberOrString::String(
+                    "secret-reference".into(),
+                ))
+                && diagnostic.range.start.line == line
+                && diagnostic.severity == Some(DiagnosticSeverity::ERROR)
+        }));
+    }
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.message.contains("topsecretXYZ")),
+        "secret leaked: {diagnostics:#?}",
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.message.contains("decrypted-marker")),
+        "decrypted secret leaked: {diagnostics:#?}",
+    );
+}
+
+#[test]
+fn secret_valued_exports_are_rejected_for_inline_and_decrypted_positions() {
+    let source = r#"
+exports {
+  inline_interpolated = "x-${secret("topsecretXYZ")}"
+  decrypted: String = decrypt("ciphertext-marker")
 }
 "#;
     let temp = write_tag_key_fixture(&[("main.crn", source)]);
@@ -14496,30 +14542,26 @@ exports {
         .set_decryptor_for_test(Arc::new(|_, _| Ok("decrypted-marker".to_string())));
     let diagnostics = analyze_with_buffer(&engine, temp.path(), "main.crn", source);
 
-    for name in [
-        "direct",
-        "builtin",
-        "interpolated",
-        "inline_interpolated",
-        "decrypted",
-        "nested_list",
-        "nested_map",
-    ] {
-        let code = if matches!(name, "decrypted" | "inline_interpolated") {
-            "secret-position"
-        } else {
-            "secret-reference"
-        };
+    for name in ["inline_interpolated", "decrypted"] {
         let line = source
             .lines()
             .position(|line| line.trim_start().starts_with(name))
             .unwrap() as u32;
         assert!(diagnostics.iter().any(|diagnostic| {
-            diagnostic.code == Some(tower_lsp::lsp_types::NumberOrString::String(code.into()))
+            diagnostic.code
+                == Some(tower_lsp::lsp_types::NumberOrString::String(
+                    "secret-position".into(),
+                ))
                 && diagnostic.range.start.line == line
                 && diagnostic.severity == Some(DiagnosticSeverity::ERROR)
         }));
     }
+    assert!(diagnostics.iter().all(|diagnostic| {
+        diagnostic.code
+            != Some(tower_lsp::lsp_types::NumberOrString::String(
+                "secret-reference".into(),
+            ))
+    }));
     assert!(
         diagnostics
             .iter()

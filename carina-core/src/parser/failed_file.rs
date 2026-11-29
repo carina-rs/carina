@@ -52,13 +52,14 @@ pub enum ParseFailureKind {
     Syntax,
     UnterminatedHeredoc,
     InvalidExpression,
+    SecretPosition,
 }
 impl std::fmt::Display for ParseFailureKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Syntax => "Syntax error",
             Self::UnterminatedHeredoc => "Unterminated heredoc",
-            Self::InvalidExpression => "Invalid expression",
+            Self::InvalidExpression | Self::SecretPosition => "Invalid expression",
         })
     }
 }
@@ -70,9 +71,13 @@ pub struct ProtectedParseFailure {
     range: ParseWarningSpan,
 }
 impl ProtectedParseFailure {
-    pub(super) fn expression(start: (usize, usize), end: (usize, usize)) -> Self {
+    pub(super) fn expression(
+        start: (usize, usize),
+        end: (usize, usize),
+        kind: ParseFailureKind,
+    ) -> Self {
         Self {
-            kind: ParseFailureKind::InvalidExpression,
+            kind,
             range: ParseWarningSpan {
                 start_line: start.0,
                 start_column: start.1,

@@ -69,12 +69,8 @@ impl Builtin {
         source_line: crate::resource::DiagnosticSourceLine,
     ) -> Result<Value<P, B>, crate::parser::ParseError> {
         let Self::Function(name) = self else {
-            return Err(crate::parser::ParseError::InvalidExpression {
+            return Err(crate::parser::ParseError::SecretPosition {
                 line: source_line.get().unwrap_or(0),
-                message: format!(
-                    "secret-position: {}",
-                    crate::validation::secret_uses::SecretUseCode::SecretPosition.message()
-                ),
             });
         };
         Ok(Value::Deferred(DeferredValue::FunctionCall {

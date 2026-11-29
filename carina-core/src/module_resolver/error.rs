@@ -645,6 +645,7 @@ fn parse_error_is_deferred_for_body_rejection(error: &ParseError) -> bool {
         | ParseError::ValueKeyedSubscript { .. }
         | ParseError::ForIterableShape { .. }
         | ParseError::InvalidExpression { .. }
+        | ParseError::SecretPosition { .. }
         | ParseError::InvalidAuthoredExpression { .. }
         | ParseError::Evaluation { .. }
         | ParseError::IntegerArithmetic { .. }

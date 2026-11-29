@@ -106,6 +106,12 @@ fn assert_validate(fixture: Fixture, accepts: bool) {
             "validate must report {expected:?}: {text}"
         );
     }
+    if let Some((file, line, column)) = fixture.finding_location {
+        assert!(
+            text.contains(&format!("{file}:{line}:{column}:")),
+            "validate must report the shared finding location {file}:{line}:{column}: {text}"
+        );
+    }
     if accepts {
         assert!(
             output.status.success(),
@@ -134,3 +140,62 @@ macro_rules! case {
 
 // Decrypt rows intentionally never enter this binary suite: its decryptor is KMS.
 fixtures::secret_position_cases!(case);
+
+fn assert_no_source(output: &Output, source: &str) -> String {
+    let text = output_text(output);
+    for line in source.lines().filter(|line| line.trim().len() > 1) {
+        assert!(
+            !text.contains(line),
+            "CLI output disclosed an authored source line"
+        );
+    }
+    text
+}
+
+#[test]
+fn failed_secret_position_is_located_and_redacted_in_text_and_json() {
+    let source = format!("let x = secret(\"{SECRET_TOKEN}\")\n");
+    let fixture = Fixture::new(&source);
+    let human = run(&fixture, &["validate", "."]);
+    let text = assert_no_source(&human, &source);
+    assert_eq!(human.status.code(), Some(1));
+    assert!(text.contains(SecretUseCode::SecretPosition.message()));
+    assert!(text.contains(SecretUseCode::SecretPosition.code()));
+    assert!(text.contains("main.crn:1:9:"));
+
+    let json = run(&fixture, &["validate", "--json", "."]);
+    assert_no_source(&json, &source);
+    assert_eq!(json.status.code(), Some(1));
+    assert!(json.stderr.is_empty());
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let errors = report["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        errors[0]["message"],
+        SecretUseCode::SecretPosition.message()
+    );
+    assert_eq!(errors[0]["code"], SecretUseCode::SecretPosition.code());
+    assert_eq!(errors[0]["location"]["range"]["start"]["line"], 1);
+    assert_eq!(errors[0]["location"]["range"]["start"]["column"], 9);
+}
+
+#[test]
+fn valid_secret_position_with_unrelated_syntax_error_stays_masked() {
+    let source =
+        resource(&format!("  comment = secret(\"{SECRET_TOKEN}\")")) + "let broken = ???\n";
+    let fixture = Fixture::new(&source);
+    for args in [&["validate", "."][..], &["validate", "--json", "."][..]] {
+        let output = run(&fixture, args);
+        let text = assert_no_source(&output, &source);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(text.contains("Syntax error"));
+        assert!(!text.contains(SecretUseCode::SecretPosition.message()));
+        assert!(!text.contains(SecretUseCode::SecretPosition.code()));
+        if args.contains(&"--json") {
+            assert!(output.stderr.is_empty());
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["errors"].as_array().unwrap().len(), 1);
+            assert!(report["errors"][0]["code"].is_null());
+        }
+    }
+}

@@ -1,5 +1,5 @@
 //! Admission of evaluation errors at their grammar-owned protection boundary.
-use super::{ParseError, PreprocessedFile, ProtectedParseFailure, Rule};
+use super::{ParseError, ParseFailureKind, PreprocessedFile, ProtectedParseFailure, Rule};
 use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
 /// Retained by deferred checks as well as immediate AST lowering. Positions are
@@ -144,12 +144,13 @@ impl EvaluationSite {
             Scope::Protected { positions, anchor } => {
                 // This branch cannot return or retain an arbitrary ParseError.
                 // New parser variants are discarded without formatting them.
-                protected_evaluation(evaluate, || {
+                protected_evaluation(evaluate, |kind| {
                     let start = positions.original_position(anchor.start);
                     let end = positions.original_position(anchor.end);
                     ProtectedParseFailure::expression(
                         (start.line(), start.column()),
                         (end.line(), end.column()),
+                        kind,
                     )
                 })
                 .map_err(|error| EvaluationError(Failure::Protected(error)))
@@ -160,9 +161,15 @@ impl EvaluationSite {
 
 fn protected_evaluation<T>(
     evaluate: impl FnOnce() -> Result<T, ParseError>,
-    failure: impl FnOnce() -> ProtectedParseFailure,
+    failure: impl FnOnce(ParseFailureKind) -> ProtectedParseFailure,
 ) -> Result<T, ProtectedParseFailure> {
-    evaluate().map_err(|_| failure())
+    evaluate().map_err(|error| {
+        failure(if error.is_secret_position_failure() {
+            ParseFailureKind::SecretPosition
+        } else {
+            ParseFailureKind::InvalidExpression
+        })
+    })
 }
 
 /// Only this module can construct an admitted result. Its protected arm has

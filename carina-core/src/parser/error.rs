@@ -230,6 +230,9 @@ pub enum ParseError {
 
     #[error("Invalid expression at line {line}: {message}")]
     InvalidExpression { line: usize, message: String },
+
+    #[error("Invalid expression at line {line}: {}: {}", crate::validation::secret_uses::SecretUseCode::SecretPosition.code(), crate::validation::secret_uses::SecretUseCode::SecretPosition.message())]
+    SecretPosition { line: usize },
     #[error("{0}")]
     ForKey(ForKeyDiagnostic),
 
@@ -519,6 +522,20 @@ pub struct ParseWarning {
 }
 
 impl ParseError {
+    /// Whether this failure rejected an intrinsic outside its authored position.
+    /// Protection preserves this classification without retaining error text.
+    pub fn is_secret_position_failure(&self) -> bool {
+        match self {
+            Self::SecretPosition { .. } => true,
+            Self::ProtectedFile(failure) => {
+                matches!(failure.kind(), super::ParseFailureKind::SecretPosition)
+            }
+            Self::Located { error, .. } => error.is_secret_position_failure(),
+            Self::AtElement(finding) => finding.detail().is_secret_position_failure(),
+            _ => false,
+        }
+    }
+
     pub fn protected_failure(&self) -> Option<&super::ProtectedParseFailure> {
         match self {
             Self::ProtectedFile(failure) => Some(failure),
@@ -623,6 +640,11 @@ impl ParseError {
             Self::Syntax(error) => format!("Syntax error: {}", error.variant.message()),
             Self::RequireOutsideArguments { .. } => REQUIRE_OUTSIDE_ARGUMENTS_MESSAGE.to_string(),
             Self::ProtectedFile(failure) => failure.kind().to_string(),
+            Self::SecretPosition { .. } => format!(
+                "{}: {}",
+                crate::validation::secret_uses::SecretUseCode::SecretPosition.code(),
+                crate::validation::secret_uses::SecretUseCode::SecretPosition.message(),
+            ),
             Self::InsideSecret { .. } => crate::resource::INSIDE_SECRET_MESSAGE.to_string(),
             Self::InterpolationInConstraintString { kind, .. } => {
                 format!("interpolation is not supported in a {kind}")
@@ -669,6 +691,7 @@ impl ParseError {
     }
     pub(crate) fn inside_secret_at(self, fallback_line: usize) -> Self {
         match self {
+            error if error.is_secret_position_failure() => error,
             Self::Located { path, error } => Self::Located {
                 path,
                 error: Box::new(error.inside_secret_at(fallback_line)),

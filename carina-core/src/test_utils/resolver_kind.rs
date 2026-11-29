@@ -328,6 +328,7 @@ pub(crate) fn same_parse_error(
         }};
     }
     match a {
+        ParseError::SecretPosition { line } => same_fields!(SecretPosition { line }),
         ParseError::ValueKeyedSubscript { span } => {
             matches!(b, ParseError::ValueKeyedSubscript { span: other } if span == other)
         }
