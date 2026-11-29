@@ -417,7 +417,29 @@ fn parse_namespaced_id_value(
         EvalValue::from_value(Value::Deferred(DeferredValue::ResourceRef { path }))
     };
 
-    let head_binding = ctx.lookup_binding(parts[0]);
+    use super::super::context::DottedBindingRef;
+    let head_binding = match ctx.lookup_dotted_binding(parts[0]) {
+        DottedBindingRef::Lexical(binding) => binding,
+        DottedBindingRef::FunctionBodyLoop(head) => {
+            let Some(child) = head.select(parts[1], &pair, ctx) else {
+                return Ok(as_resource_ref(trailing_segments));
+            };
+            let location = ctx.declaration_location(&pair);
+            return child.map_value(|base| {
+                let mut value = EvalValue::from_value(base);
+                for segment in parts[2..]
+                    .iter()
+                    .map(|field| PathSegment::Field {
+                        name: (*field).to_owned(),
+                    })
+                    .chain(trailing_segments)
+                {
+                    value = apply_postfix_path_segment(value, segment, &location)?;
+                }
+                Ok(value)
+            });
+        }
+    };
 
     if let ParseBindingRef::Structural(handle) = &head_binding
         && let Some(group) = handle.loop_group()
@@ -948,7 +970,8 @@ fn parse_primary_eval_with_mode_inner(
                     ))),
                 }
             } else {
-                match ctx.lookup_binding(first_ident) {
+                let head_binding = ctx.lookup_binding(first_ident);
+                match head_binding {
                     ParseBindingRef::Value { value: bound, .. } => {
                         return apply_postfix_steps(
                             bound.clone().with_reference_source(

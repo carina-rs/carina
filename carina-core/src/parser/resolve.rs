@@ -2356,23 +2356,64 @@ pub fn check_identifier_scope<E: ExportParamLike>(parsed: &File<E>) -> Vec<Parse
 /// validation to pay for both.
 pub use crate::validation::routing::check_provider_instance_routing;
 
+/// Source body inputs use the same identifier-scope owner when preparing a
+/// module template, before resource expansion can discover their references.
+pub fn check_function_body_reference_scope<E: ExportParamLike>(
+    parsed: &File<E>,
+) -> Vec<ParseError> {
+    let known = collect_known_bindings_merged(parsed);
+    let mut checker = UndefinedReferenceChecker::new(&known);
+    checker.demanded_bodies(parsed);
+    checker.errors
+}
+
+struct UndefinedReferenceChecker<'a, 'names> {
+    known: &'a std::collections::HashSet<&'names str>,
+    seen: std::collections::HashSet<crate::resource::DependencyKey<String>>,
+    errors: Vec<ParseError>,
+}
+impl<'a, 'names> UndefinedReferenceChecker<'a, 'names> {
+    fn new(known: &'a std::collections::HashSet<&'names str>) -> Self {
+        Self {
+            known,
+            seen: Default::default(),
+            errors: Vec::new(),
+        }
+    }
+    fn check(
+        &mut self,
+        root: crate::resource::DependencyKey<String>,
+        error: impl FnOnce() -> ParseError,
+    ) {
+        if !root.is_in_strings(self.known) && self.seen.insert(root) {
+            self.errors.push(error());
+        }
+    }
+    fn demanded_bodies(&mut self, parsed: &File<impl ExportParamLike>) {
+        for reference in parsed.expression_report().demanded_body_references() {
+            self.check(reference.detail().identity(), || {
+                reference.detail().error().at(reference.location())
+            });
+        }
+    }
+}
+
 fn accumulate_undefined_reference_errors(
     parsed: &File<impl ExportParamLike>,
     known: &std::collections::HashSet<&str>,
     errors: &mut Vec<ParseError>,
 ) {
-    let mut seen = std::collections::HashSet::new();
-
+    let mut checker = UndefinedReferenceChecker::new(known);
+    checker.demanded_bodies(parsed);
     let mut check = |value: &Value| {
         value.visit_resource_refs_for_diagnostics(&mut |reference, _| {
-            let root = reference.root_identifier_key();
-            if !root.is_in_strings(known) && seen.insert(root) {
-                errors.push(undefined_identifier_error(
+            checker.check(reference.root_identifier_key(), || {
+                undefined_identifier_error(
                     known,
                     reference.root_identifier_path().to_dot_string(),
                     0,
-                ));
-            }
+                )
+            });
         });
     };
 
@@ -2408,6 +2449,7 @@ fn accumulate_undefined_reference_errors(
             check(value);
         }
     }
+    errors.extend(checker.errors);
 }
 
 fn accumulate_deferred_iterable_errors(

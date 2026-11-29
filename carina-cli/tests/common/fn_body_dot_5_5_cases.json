@@ -1,0 +1,557 @@
+{
+  "noarg_single": {
+    "files": {
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nfn pick(): String { 'x' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              name: 'x'\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "noarg_separate": {
+    "files": {
+      "fns.crn": "fn pick(): String { 'x' }\n",
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "fns.crn": [],
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              name: 'x'\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "constant_arg_single": {
+    "files": {
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nfn pick(s: String): String { s }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick('a') } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              name: 'a'\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "constant_arg_separate": {
+    "files": {
+      "fns.crn": "fn pick(s: String): String { s }\n",
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick('a') } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "fns.crn": [],
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              name: 'a'\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "loop_value_single": {
+    "files": {
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nfn pick(s: String): String { s }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick(x) } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              name: (known after source applies)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "loop_value_separate": {
+    "files": {
+      "fns.crn": "fn pick(s: String): String { s }\n",
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick(x) } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "fns.crn": [],
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              name: (known after source applies)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "loop_field_indexed_single": {
+    "files": {
+      "main.crn": "let source = mock.test.server_added_list { name = 'source' }\nfn pick(s: String): String { s }\nlet rs = for (i, x) in source.target_group_attributes { mock.test.resource { name = pick(x.key) } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.server_added_list source\n      name: 'source'\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for (i, x) in source.target_group_attributes\n              name: (known after source applies)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "loop_field_indexed_separate": {
+    "files": {
+      "fns.crn": "fn pick(s: String): String { s }\n",
+      "main.crn": "let source = mock.test.server_added_list { name = 'source' }\nlet rs = for (i, x) in source.target_group_attributes { mock.test.resource { name = pick(x.key) } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "fns.crn": [],
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.server_added_list source\n      name: 'source'\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for (i, x) in source.target_group_attributes\n              name: (known after source applies)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "loop_field_value_single": {
+    "files": {
+      "main.crn": "let source = mock.test.server_added_list { name = 'source' }\nfn pick(s: String): String { s }\nlet rs = for x in source.target_group_attributes { mock.test.resource { name = pick(x.key) } }\n"
+    },
+    "cli_status": 1,
+    "cli_errors": [
+      {
+        "message": "Element type Struct cannot be a value key. Rewrite as strings or use `for (i, x) in ...`.",
+        "severity": "error",
+        "code": null,
+        "location": {
+          "file": "main.crn",
+          "range": {
+            "start": {
+              "line": 3,
+              "column": 19
+            },
+            "end": {
+              "line": 3,
+              "column": 49
+            }
+          }
+        }
+      }
+    ],
+    "lsp_errors": {
+      "main.crn": [
+        {
+          "message": "Element type Struct cannot be a value key. Rewrite as strings or use `for (i, x) in ...`.",
+          "range": {
+            "end": {
+              "character": 48,
+              "line": 2
+            },
+            "start": {
+              "character": 18,
+              "line": 2
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ]
+    }
+  },
+  "loop_field_value_separate": {
+    "files": {
+      "fns.crn": "fn pick(s: String): String { s }\n",
+      "main.crn": "let source = mock.test.server_added_list { name = 'source' }\nlet rs = for x in source.target_group_attributes { mock.test.resource { name = pick(x.key) } }\n"
+    },
+    "cli_status": 1,
+    "cli_errors": [
+      {
+        "message": "Element type Struct cannot be a value key. Rewrite as strings or use `for (i, x) in ...`.",
+        "severity": "error",
+        "code": null,
+        "location": {
+          "file": "main.crn",
+          "range": {
+            "start": {
+              "line": 2,
+              "column": 19
+            },
+            "end": {
+              "line": 2,
+              "column": 49
+            }
+          }
+        }
+      }
+    ],
+    "lsp_errors": {
+      "fns.crn": [],
+      "main.crn": [
+        {
+          "message": "Element type Struct cannot be a value key. Rewrite as strings or use `for (i, x) in ...`.",
+          "range": {
+            "end": {
+              "character": 48,
+              "line": 1
+            },
+            "start": {
+              "character": 18,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ]
+    }
+  },
+  "body_let_single": {
+    "files": {
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet prefix = 'top'\nfn pick(): String { prefix }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 1,
+    "cli_errors": [
+      {
+        "message": "Deferred `for` expression `for x in source.domain_validation_options` at line 4 cannot build its body template because its loop value is not known at plan time: ./main.crn:3:21: User-defined function error: function 'pick': return value: expected String, got enum identifier prefix",
+        "severity": "error",
+        "code": null,
+        "location": {
+          "file": "main.crn",
+          "range": {
+            "start": {
+              "line": 4,
+              "column": 10
+            },
+            "end": {
+              "line": 4,
+              "column": 92
+            }
+          }
+        }
+      }
+    ],
+    "lsp_errors": {
+      "main.crn": [
+        {
+          "message": "Deferred `for` expression `for x in source.domain_validation_options` at line 4 cannot build its body template because its loop value is not known at plan time: $ROOT/main.crn:3:21: User-defined function error: function 'pick': return value: expected String, got enum identifier prefix",
+          "range": {
+            "end": {
+              "character": 91,
+              "line": 3
+            },
+            "start": {
+              "character": 9,
+              "line": 3
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ]
+    }
+  },
+  "body_let_separate": {
+    "files": {
+      "fns.crn": "let prefix = 'top'\nfn pick(): String { prefix }\n",
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 1,
+    "cli_errors": [
+      {
+        "message": "function 'pick': return value: expected String, got enum identifier prefix",
+        "severity": "error",
+        "code": null,
+        "location": {
+          "file": "fns.crn",
+          "range": {
+            "start": {
+              "line": 2,
+              "column": 21
+            },
+            "end": {
+              "line": 2,
+              "column": 27
+            }
+          }
+        }
+      }
+    ],
+    "lsp_errors": {
+      "fns.crn": [
+        {
+          "message": "User-defined function error: function 'pick': return value: expected String, got enum identifier prefix",
+          "range": {
+            "end": {
+              "character": 26,
+              "line": 1
+            },
+            "start": {
+              "character": 20,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ],
+      "main.crn": []
+    }
+  },
+  "body_resource_single": {
+    "files": {
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nfn pick(): String { source.name }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              name: source.name\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "body_resource_separate": {
+    "files": {
+      "fns.crn": "fn pick(): String { source.name }\n",
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "fns.crn": [],
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              name: source.name\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "two_constant_attrs_single": {
+    "files": {
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nfn pick(s: String): String { s }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick('a') comment = pick('b') } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              comment: 'b'\n              name: 'a'\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "two_constant_attrs_separate": {
+    "files": {
+      "fns.crn": "fn pick(s: String): String { s }\n",
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick('a') comment = pick('b') } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "fns.crn": [],
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              comment: 'b'\n              name: 'a'\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "two_value_attrs_single": {
+    "files": {
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nfn pick(s: String): String { s }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick(x) comment = pick(x) } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              comment: (known after source applies)\n              name: (known after source applies)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "two_value_attrs_separate": {
+    "files": {
+      "fns.crn": "fn pick(s: String): String { s }\n",
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick(x) comment = pick(x) } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "fns.crn": [],
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              comment: (known after source applies)\n              name: (known after source applies)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "nested_block_alias_single": {
+    "files": {
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nfn pick(s: String): String { s }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = 'child' rule { action = pick(x) condition { value = pick(x) } } } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              name: 'child'\n              rules: [{action: (known after source applies), conditions: [{value: (known after source applies)}]}]\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "nested_block_alias_separate": {
+    "files": {
+      "fns.crn": "fn pick(s: String): String { s }\n",
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = 'child' rule { action = pick(x) condition { value = pick(x) } } } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "fns.crn": [],
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              name: 'child'\n              rules: [{action: (known after source applies), conditions: [{value: (known after source applies)}]}]\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "server_added_list_single": {
+    "files": {
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nfn pick(s: String): String { s }\nlet rs = for x in source.domain_validation_options { mock.test.server_added_list { name = pick(x) } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.server_added_list rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              name: (known after source applies)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "server_added_list_separate": {
+    "files": {
+      "fns.crn": "fn pick(s: String): String { s }\n",
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.server_added_list { name = pick(x) } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "fns.crn": [],
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.server_added_list rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              name: (known after source applies)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "interpolation_single": {
+    "files": {
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nfn pick(s: String): String { s }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = \"${pick(x)}\" } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              name: \"${(known after source applies)}\"\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "interpolation_separate": {
+    "files": {
+      "fns.crn": "fn pick(s: String): String { s }\n",
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = \"${pick(x)}\" } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "fns.crn": [],
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              name: \"${(known after source applies)}\"\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "pipe_single": {
+    "files": {
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nfn pick(s: String): String { s }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = x |> pick() } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              name: (known after source applies)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "pipe_separate": {
+    "files": {
+      "fns.crn": "fn pick(s: String): String { s }\n",
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = x |> pick() } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "fns.crn": [],
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.resource source\n      name: 'source'\n      identifier: (known after apply)\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for x in source.domain_validation_options\n              name: (known after source applies)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "mock_apply": {
+    "files": {
+      "fns.crn": "fn pick(s: String): String { join('-', ['p', s]) }\n",
+      "main.crn": "let source = mock.test.server_added_list { name = 'source' }\nlet rs = for (i, a) in source.target_group_attributes { mock.test.resource { name = pick(a.key) } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "fns.crn": [],
+      "main.crn": []
+    },
+    "plan_text": "\n  + mock.test.server_added_list source\n      name: 'source'\n        \u2502\n        \u2514\u2500 + mock.test.resource rs[*] (N records after source applies)\n              <- for (i, a) in source.target_group_attributes\n              name: join('-', ['p', (known after source applies)])\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n       N to add after source applies.\n\n"
+  },
+  "promise_outside": {
+    "files": {
+      "fns.crn": "fn n(v: Int): Int { v }\n",
+      "main.crn": "let source = mock.test.server_added_list { name = 'source' }\nlet r = mock.test.resource { name = \"${n(source.target_group_attributes[0].key)}\" }\n"
+    },
+    "cli_status": 1,
+    "cli_errors": [
+      {
+        "message": "function 'n': parameter 'v': expected Int, got String",
+        "severity": "error",
+        "code": null,
+        "location": {
+          "file": "main.crn",
+          "range": {
+            "start": {
+              "line": 2,
+              "column": 42
+            },
+            "end": {
+              "line": 2,
+              "column": 79
+            }
+          }
+        }
+      }
+    ],
+    "lsp_errors": {
+      "fns.crn": [],
+      "main.crn": [
+        {
+          "message": "function 'n': parameter 'v': expected Int, got String",
+          "range": {
+            "end": {
+              "character": 78,
+              "line": 1
+            },
+            "start": {
+              "character": 41,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ]
+    }
+  },
+  "promise_inside": {
+    "files": {
+      "fns.crn": "fn n(v: Int): Int { v }\n",
+      "main.crn": "let source = mock.test.server_added_list { name = 'source' }\nlet rs = for (i, x) in source.target_group_attributes { mock.test.resource { name = \"${n(x.key)}\" } }\n"
+    },
+    "cli_status": 1,
+    "cli_errors": [
+      {
+        "message": "function 'n': parameter 'v': expected Int, got String",
+        "severity": "error",
+        "code": null,
+        "location": {
+          "file": "main.crn",
+          "range": {
+            "start": {
+              "line": 2,
+              "column": 90
+            },
+            "end": {
+              "line": 2,
+              "column": 95
+            }
+          }
+        }
+      }
+    ],
+    "lsp_errors": {
+      "fns.crn": [],
+      "main.crn": [
+        {
+          "message": "function 'n': parameter 'v': expected Int, got String",
+          "range": {
+            "end": {
+              "character": 94,
+              "line": 1
+            },
+            "start": {
+              "character": 89,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ]
+    }
+  }
+}

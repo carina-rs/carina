@@ -479,6 +479,17 @@ impl<'a> CheckedBindingAddress<'a> {
             .map(|&end| &self.spelling[..end])
     }
 
+    /// Remove an actual address ancestor, preserving quoted keys as opaque
+    /// segments. A dot within a key never establishes a scope boundary.
+    pub(crate) fn relative_to(&self, scope: &str) -> Option<&'a str> {
+        self.ends[..self.ends.len() - 1]
+            .iter()
+            .copied()
+            .find(|&end| &self.spelling[..end] == scope)
+            .filter(|&end| self.spelling.as_bytes().get(end) == Some(&b'.'))
+            .map(|end| &self.spelling[end + 1..])
+    }
+
     pub fn is_direct_child_of(&self, parent: &str) -> bool {
         self.ends.len() > 1
             && &self.spelling[..self.ends[self.ends.len() - 2]] == parent

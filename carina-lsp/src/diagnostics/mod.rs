@@ -2403,7 +2403,7 @@ impl DiagnosticRun<'_> {
             let pre_expansion_configuration =
                 canonical_pre_expansion.judge(self.provider_context.catalog());
             let expression_report = pre_expansion_configuration.judged().report();
-            for finding in expression_report.findings() {
+            for finding in expression_report.diagnostic_findings() {
                 if let Some(diagnostic) = render_merged(
                     doc,
                     finding,

@@ -22600,59 +22600,168 @@ fn for_value_keys_bare_handle_hint() {
     }
 }
 
-#[test]
-fn loop_dot_functions_keep_main_unselected_references() {
+// The same fixtures feed the CLI and LSP directory tests.
+#[allow(dead_code)]
+#[path = "../../../carina-cli/tests/common/loop_dot_cases.rs"]
+mod fn_body_loop_cases;
+
+fn fn_body_dot_parse_paths(
+    case: &fn_body_loop_cases::function_body::Case,
+    check: impl FnMut(&ParsedFile, &str),
+) {
+    fn_body_dot_parse_spelling_paths(case, false, check);
+}
+
+fn fn_body_dot_parse_spelling_paths(
+    case: &fn_body_loop_cases::function_body::Case,
+    subscript: bool,
+    mut check: impl FnMut(&ParsedFile, &str),
+) {
     let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
-    for (pattern, iterable) in [
-        ("k, item", "({ a = 'x' })"),
-        ("item", "['a']"),
-        ("(i, item)", "['a']"),
-    ] {
-        for default in [false, true] {
-            let function = if default {
-                "fn selected(value: String = children.a.name): String { value }"
-            } else {
-                "fn selected(): String { children.a.name }"
-            };
-            let source = format!(
-                "let children = for {pattern} in {iterable} {{ mock.test.Source {{ name = item }} }}\n{function}"
-            );
-            let parsed = parse(&source, &config).unwrap();
-            let stored = &parsed.user_functions["selected"];
-            let stored = if default {
-                stored.params[0].default.as_ref().unwrap()
-            } else {
-                &stored.body.value
-            };
-            let called = parse(
-                &format!("{source}\nlet other = mock.test.Source {{ name = selected() }}"),
-                &config,
-            )
-            .unwrap();
-            let other = called
+    let directory = tempfile::tempdir().unwrap();
+    case.write(directory.path(), subscript);
+    let source = std::fs::read_to_string(directory.path().join("main.crn")).unwrap();
+    check(&parse(&source, &config).unwrap(), "single-file");
+    let parsed = crate::config_loader::parse_directory(
+        &crate::paths::ResolvedPath::new(directory.path()).unwrap(),
+        &config,
+    )
+    .unwrap();
+    check(&parsed, "directory");
+}
+
+#[test]
+fn loop_dot_function_bodies_select_keyed_children() {
+    let resource_name = |parsed: &ParsedFile| {
+        parsed
+            .resources
+            .iter()
+            .find(|r| r.binding.as_ref().is_some_and(|name| name.as_str() == "r"))
+            .unwrap()
+            .attributes["name"]
+            .clone()
+    };
+    let mut failures = Vec::new();
+    for row in ["1-1", "1-3", "1-6"] {
+        for case in fn_body_loop_cases::function_body::cases(row) {
+            let mut subscript_names = HashMap::new();
+            if row != "1-6" {
+                fn_body_dot_parse_spelling_paths(&case, true, |parsed, route| {
+                    subscript_names.insert(route.to_owned(), resource_name(parsed));
+                });
+            }
+            fn_body_dot_parse_paths(&case, |parsed, route| {
+                let value = &parsed.user_functions["pick"].body.value;
+                let Value::Deferred(DeferredValue::ResourceRef { path }) = value else {
+                    panic!(
+                        "{}, {route}: expected selected child reference, got {value:?}",
+                        case.label
+                    );
+                };
+                if path.binding() != "children.a"
+                    || path.attribute() != "name"
+                    || !path.segments().is_empty()
+                {
+                    failures.push(format!("{}, {route}: binding {:?}, attribute {:?}, segments {:?}; expected children.a / name / []", case.label, path.binding(), path.attribute(), path.segments()));
+                }
+                if row != "1-6" {
+                    assert_eq!(
+                        resource_name(parsed),
+                        subscript_names[route],
+                        "{}, {route}: r.name must match the subscript spelling",
+                        case.label
+                    );
+                }
+            });
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn loop_dot_parameter_defaults_keep_main_unselected_references() {
+    for case in fn_body_loop_cases::function_body::cases("2-1") {
+        fn_body_dot_parse_paths(&case, |parsed, route| {
+            let stored = parsed.user_functions["pick"].params[0]
+                .default
+                .as_ref()
+                .unwrap();
+            let resource = parsed
                 .resources
                 .iter()
-                .find(|resource| {
-                    resource
-                        .binding
-                        .as_ref()
-                        .is_some_and(|name| name.as_str() == "other")
-                })
+                .find(|r| r.binding.as_ref().is_some_and(|name| name.as_str() == "r"))
                 .unwrap();
-            for value in [stored, &other.attributes["name"]] {
+            for value in [stored, &resource.attributes["name"]] {
                 let Value::Deferred(DeferredValue::ResourceRef { path }) = value else {
-                    panic!("{pattern}, default={default}: main's unselected reference");
+                    panic!(
+                        "{}, {route}: expected main's unselected default",
+                        case.label
+                    );
                 };
-                assert_eq!(path.binding(), "children");
-                assert_eq!(path.attribute(), "a");
+                assert_eq!(path.binding(), "children", "{}, {route}", case.label);
+                assert_eq!(path.attribute(), "a", "{}, {route}", case.label);
                 assert_eq!(
                     path.segments(),
                     &[crate::resource::PathSegment::Field {
-                        name: "name".to_owned(),
-                    }]
+                        name: "name".into()
+                    }],
+                    "{}, {route}",
+                    case.label
                 );
             }
-        }
+        });
+    }
+}
+
+fn assert_fn_body_shadow_value(row: &str, expected: &str) {
+    for case in fn_body_loop_cases::function_body::cases(row) {
+        fn_body_dot_parse_paths(&case, |parsed, route| {
+            let resource = parsed
+                .resources
+                .iter()
+                .find(|r| r.binding.as_ref().is_some_and(|name| name.as_str() == "r"))
+                .unwrap();
+            assert_eq!(
+                resource.attributes["name"],
+                Value::Concrete(ConcreteValue::String(expected.into())),
+                "{}, {route}",
+                case.label
+            );
+        });
+    }
+}
+
+#[test]
+fn fn_body_dot_3_1_parameter_value_wins_in_single_file_and_directory() {
+    assert_fn_body_shadow_value("3-1", "param");
+}
+
+#[test]
+fn fn_body_dot_3_2_local_value_wins_in_single_file_and_directory() {
+    assert_fn_body_shadow_value("3-2", "local");
+}
+
+#[test]
+fn fn_body_dot_3_3_stored_default_stays_rooted_at_parameter() {
+    for case in fn_body_loop_cases::function_body::cases("3-3") {
+        fn_body_dot_parse_paths(&case, |parsed, route| {
+            let value = parsed.user_functions["pick"].params[1]
+                .default
+                .as_ref()
+                .unwrap();
+            let Value::Deferred(DeferredValue::ResourceRef { path }) = value else {
+                panic!("{route}: expected parameter-rooted default, got {value:?}");
+            };
+            assert_eq!(path.binding(), "children", "{route}");
+            assert_eq!(path.attribute(), "a", "{route}");
+            assert_eq!(
+                path.segments(),
+                &[crate::resource::PathSegment::Field {
+                    name: "name".into()
+                }],
+                "{route}"
+            );
+        });
     }
 }
 
