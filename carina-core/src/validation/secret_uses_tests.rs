@@ -30,6 +30,52 @@ fn assert_codes(source: &str, codes: &[&str]) {
 }
 
 #[test]
+fn secret_position_kind_follows_authored_configuration_attributes() {
+    for intrinsic in ["secret", "decrypt"] {
+        for text in [
+            format!("provider mock {{ reference_table = {intrinsic}(\"PXold9\") }}"),
+            format!("let named = provider mock {{ reference_table = {intrinsic}(\"PXold9\") }}"),
+            format!("provider mock {{ default_tags = {{ k = [{intrinsic}(\"PXold9\")] }} }}"),
+            format!("provider mock {{ reference_table = upper(({intrinsic}(\"PXold9\"))) }}"),
+            format!("backend local {{ path = {intrinsic}(\"PXold9\") }}"),
+            format!(
+                "backend github {{ repository = {intrinsic}(\"PXold9\") branch = \"b\" path = \"s.json\" }}"
+            ),
+        ] {
+            let report = report(&text);
+            let [finding] = report.findings() else {
+                panic!("expected one configuration position finding: {report:?}");
+            };
+            assert_eq!(finding.code(), SecretUseCode::SecretPosition.code());
+            assert_eq!(
+                finding.position_kind(),
+                Some(SecretPositionKind::ConfigurationAttribute)
+            );
+            assert_eq!(
+                finding.message(),
+                SecretPositionKind::ConfigurationAttribute.message()
+            );
+            assert!(!format!("{report:?} {report}").contains(fixtures::SECRET_TOKEN));
+        }
+    }
+    for text in [
+        "let hidden = secret(\"PXold9\")\nprovider mock { reference_table = hidden }",
+        "mock.test.resource { comment = upper(secret(\"PXold9\")) }",
+        "exports { out: String = secret(\"PXold9\") }",
+    ] {
+        let report = report(text);
+        let [finding] = report.findings() else {
+            panic!("expected one expression position finding: {report:?}");
+        };
+        assert_eq!(
+            finding.position_kind(),
+            Some(SecretPositionKind::Expression)
+        );
+        assert_eq!(finding.message(), SecretUseCode::SecretPosition.message());
+    }
+}
+
+#[test]
 fn failed_parse_secret_positions_share_authored_judgement_locations() {
     let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
     for text in [

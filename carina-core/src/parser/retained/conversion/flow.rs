@@ -55,7 +55,7 @@ impl PlacementRole {
             ExprKind::Function { .. }
             | ExprKind::ModuleCall { .. }
             | ExprKind::Declaration
-            | ExprKind::ProviderDeclaration => Self::Boundary,
+            | ExprKind::ConfigurationDeclaration => Self::Boundary,
             ExprKind::Secret => Self::SecretArgument,
             ExprKind::Resource { .. } => Self::Resource,
             ExprKind::Scalar(_) | ExprKind::Parameter(_) | ExprKind::UntypedParameter => Self::Leaf,

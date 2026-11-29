@@ -9,7 +9,7 @@ use std::{
     process::{Command, Output},
 };
 
-use carina_core::validation::secret_uses::SecretUseCode;
+use carina_core::validation::secret_uses::{SecretPositionKind, SecretUseCode};
 use fixtures::{Fixture, SECRET_TOKEN, TYPE_LAYER_MESSAGE, resource, source};
 
 fn run(fixture: &Fixture, args: &[&str]) -> Output {
@@ -102,7 +102,7 @@ fn assert_validate(fixture: Fixture, accepts: bool) {
     let text = output_text(&output);
     if !accepts {
         assert!(
-            text.contains(expected.message()),
+            text.contains(fixture.expected_message()),
             "validate must report {expected:?}: {text}"
         );
     }
@@ -122,6 +122,28 @@ fn assert_validate(fixture: Fixture, accepts: bool) {
             output.status.code().is_some_and(|code| code != 0),
             "validate must reject this row with a non-zero exit code: {text}"
         );
+    }
+    if fixture.expected_position_kind.is_some() {
+        let code = fixture.expected_code.unwrap();
+        assert!(text.contains(code), "validate must report {code}: {text}");
+        let json = run(&fixture, &["validate", "--json", "."]);
+        let text = output_text(&json);
+        assert_eq!(json.status.code(), Some(1), "{text}");
+        assert!(json.stderr.is_empty(), "{text}");
+        let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        let errors = report["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{text}");
+        assert_eq!(errors[0]["code"], code);
+        assert_eq!(errors[0]["message"], fixture.expected_message());
+        let (file, line, column) = fixture.finding_location.unwrap();
+        assert!(
+            errors[0]["location"]["file"]
+                .as_str()
+                .unwrap()
+                .ends_with(file)
+        );
+        assert_eq!(errors[0]["location"]["range"]["start"]["line"], line);
+        assert_eq!(errors[0]["location"]["range"]["start"]["column"], column);
     }
     if fixture.reject_at_plan {
         assert!(accepts, "plan-only rejection rows must pass validate");

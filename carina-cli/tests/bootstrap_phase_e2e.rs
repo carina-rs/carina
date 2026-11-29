@@ -132,25 +132,34 @@ fn bootstrap_multifile_metadata_commands_defer_plain_and_secret_lets() {
         "backend local { path = 'state.json' }\n",
     )
     .unwrap();
-    for arguments in [
-        vec!["init", "."],
-        vec!["fmt", "."],
-        vec!["module", "list", "."],
+    for (arguments, accepts) in [
+        (vec!["init", "."], false),
+        (vec!["fmt", "."], true),
+        (vec!["module", "list", "."], false),
     ] {
         let output = project.run(&arguments);
-        assert!(
-            output.status.success(),
-            "{arguments:?}: {}",
-            rendered(&output)
-        );
+        let message = rendered(&output);
+        assert_eq!(output.status.success(), accepts, "{arguments:?}: {message}");
+        if !accepts {
+            assert_eq!(output.status.code(), Some(1), "{arguments:?}: {message}");
+            assert!(
+                message.contains(
+                    carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
+                ),
+                "{arguments:?}: {message}"
+            );
+        }
+        assert!(!message.contains("UNSET_X"), "{arguments:?}: {message}");
+        assert!(!message.contains("UNSET_Y"), "{arguments:?}: {message}");
     }
     for arguments in [["validate", "."], ["plan", "."]] {
         let output = project.run(&arguments);
         let message = rendered(&output);
         assert_eq!(output.status.code(), Some(1), "{message}");
         assert!(
-            message.contains(carina_core::resource::INSIDE_SECRET_MESSAGE)
-                || message.contains("environment variable 'UNSET_Y' is not set"),
+            message.contains(
+                carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
+            ) || message.contains("environment variable 'UNSET_Y' is not set"),
             "{message}"
         );
         assert!(!message.contains("UNSET_X"), "{message}");
@@ -171,7 +180,10 @@ fn bootstrap_backend_secret_failure_is_located_and_masked() {
     assert_eq!(output.status.code(), Some(1), "{message}");
     assert!(message.contains("backend.crn:1:"), "{message}");
     assert!(
-        message.contains("secret()- and decrypt()-derived values are not allowed"),
+        message.contains(
+            carina_core::validation::secret_uses::SecretPositionKind::ConfigurationAttribute
+                .message()
+        ),
         "{message}"
     );
     assert!(!message.contains("UNSET_X"), "{message}");

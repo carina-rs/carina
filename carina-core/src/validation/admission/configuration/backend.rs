@@ -494,7 +494,7 @@ pub fn admit<P: PlaceholderKind, B: BindingAddress>(
                 }
             };
             // Preserve the backend boundary's existing concrete extraction
-            // policy, including rejection of pending and Secret wrappers.
+            // policy, including rejection of pending and wrong scalar shapes.
             if !concrete_setting(ty, &canonical) {
                 errors.push(invalid_shape(kind, key, ty, &canonical));
                 continue;

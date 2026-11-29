@@ -442,7 +442,7 @@ impl<'s, B: BindingAddress> AuthoredUse<'s, B> {
             | ExprKind::Boolean
             | ExprKind::Declaration
             | ExprKind::RequireCondition
-            | ExprKind::ProviderDeclaration
+            | ExprKind::ConfigurationDeclaration
             | ExprKind::Unsupported(_)
             | ExprKind::NestedBlock { .. } => AuthoredForm::Computed,
         }
@@ -1545,7 +1545,7 @@ impl<B: BindingAddress> ExpressionReport<B> {
                 | ExprKind::ModuleCall { .. }
                 | ExprKind::Boolean
                 | ExprKind::Declaration
-                | ExprKind::ProviderDeclaration
+                | ExprKind::ConfigurationDeclaration
                 | ExprKind::Unsupported(_) => usage.edge,
             };
             for index in 0..usage.child_count() {

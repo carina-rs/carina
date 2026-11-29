@@ -1098,10 +1098,9 @@ mock.test.creation_constrained {
         !rejected.status.success(),
         "misplaced provider secret must be rejected"
     );
-    assert!(
-        output_text(&rejected)
-            .contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string())
-    );
+    assert!(output_text(&rejected).contains(
+        carina_core::validation::secret_uses::SecretPositionKind::ConfigurationAttribute.message()
+    ));
     assert_output_has_no_plaintext(
         "position rejection",
         &rejected,
@@ -1149,10 +1148,9 @@ mock.test.creation_constrained {
         !rejected.status.success(),
         "misplaced provider secret must be rejected"
     );
-    assert!(
-        output_text(&rejected)
-            .contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string())
-    );
+    assert!(output_text(&rejected).contains(
+        carina_core::validation::secret_uses::SecretPositionKind::ConfigurationAttribute.message()
+    ));
     assert_output_has_no_plaintext("position rejection", &rejected, &["ORIGINAL_PROVIDER_3861"]);
     assert!(
         !scenario.project.join("plan.json").exists(),
@@ -2221,8 +2219,10 @@ mock.test.resource { name = "backend-secret" }
             args[0],
         );
         assert!(
-            rendered
-                .contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string()),
+            rendered.contains(
+                carina_core::validation::secret_uses::SecretPositionKind::ConfigurationAttribute
+                    .message()
+            ),
             "carina {} must explain that backend.path cannot be secret-derived:\n{rendered}",
             args[0],
         );
@@ -2302,10 +2302,9 @@ mock.test.resource { name = "default-tag-secret" }
         !rejected.status.success(),
         "misplaced provider secret must be rejected"
     );
-    assert!(
-        output_text(&rejected)
-            .contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string())
-    );
+    assert!(output_text(&rejected).contains(
+        carina_core::validation::secret_uses::SecretPositionKind::ConfigurationAttribute.message()
+    ));
     assert_output_has_no_plaintext("position rejection", &rejected, &[PLAINTEXT]);
     assert!(
         !scenario.project.join("plan.json").exists(),
@@ -2853,10 +2852,9 @@ mock.test.resource { name = "default-tag-change" }
         !rejected.status.success(),
         "misplaced provider secret must be rejected"
     );
-    assert!(
-        output_text(&rejected)
-            .contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string())
-    );
+    assert!(output_text(&rejected).contains(
+        carina_core::validation::secret_uses::SecretPositionKind::ConfigurationAttribute.message()
+    ));
     assert_output_has_no_plaintext("position rejection", &rejected, &[PLANNED]);
     assert!(
         !scenario.project.join("plan.json").exists(),

@@ -80,11 +80,31 @@ impl SecretUseCode {
     }
 }
 
-/// Diagnostics carry only authored locations and a code, never expression values.
+/// The authored context of a rejected intrinsic, independent of its payload.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SecretPositionKind {
+    #[default]
+    Expression,
+    ConfigurationAttribute,
+}
+
+impl SecretPositionKind {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Expression => SecretUseCode::SecretPosition.message(),
+            Self::ConfigurationAttribute => {
+                "secret() and decrypt() cannot be used in provider or backend configuration."
+            }
+        }
+    }
+}
+
+/// Diagnostics carry authored locations and typed reasons, never expression values.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SecretUseFinding {
     location: DeclarationLocation,
     code: SecretUseCode,
+    position_kind: Option<SecretPositionKind>,
 }
 
 impl SecretUseFinding {
@@ -97,7 +117,12 @@ impl SecretUseFinding {
     }
 
     pub fn message(&self) -> &'static str {
-        self.code.message()
+        self.position_kind
+            .map_or_else(|| self.code.message(), SecretPositionKind::message)
+    }
+
+    pub fn position_kind(&self) -> Option<SecretPositionKind> {
+        self.position_kind
     }
 }
 
@@ -268,6 +293,7 @@ impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
                     .map(|(_, location)| SecretUseFinding {
                         location: location.clone(),
                         code: SecretUseCode::SecretPosition,
+                        position_kind: Some(SecretPositionKind::Expression),
                     }),
             );
         }
@@ -714,6 +740,7 @@ impl<B: BindingAddress> SecretUses<B> {
             findings.push(SecretUseFinding {
                 location: location.clone(),
                 code: SecretUseCode::SecretReference,
+                position_kind: None,
             });
         }
     }
@@ -766,6 +793,7 @@ fn paths_overlap(read: &[Selector], secret: &CanonicalSecretPath) -> bool {
 #[derive(Clone, Default)]
 struct Context {
     position: bool,
+    position_kind: SecretPositionKind,
     spine: Option<SecretLeaf<RelativeBindingName>>,
     binding: Option<RelativeBindingName>,
     function: Option<RelativeBindingName>,
@@ -871,6 +899,7 @@ impl Collector {
                         child,
                         Context {
                             function: Some(function.clone()),
+                            position_kind: context.position_kind,
                             ..Default::default()
                         },
                         false,
@@ -881,9 +910,13 @@ impl Collector {
             for (index, child) in children.iter().enumerate().rev() {
                 let mut next = Context {
                     function: context.function.clone(),
+                    position_kind: context.position_kind,
                     ..Default::default()
                 };
                 match node.authored_kind() {
+                    ExprKind::ConfigurationDeclaration => {
+                        next.position_kind = SecretPositionKind::ConfigurationAttribute;
+                    }
                     ExprKind::Alias | ExprKind::Parens => {
                         next = context.clone();
                         next.selected_operand = true;
@@ -1035,6 +1068,7 @@ impl Collector {
                 self.out.positions.push(SecretUseFinding {
                     location: node.authored_operator_location().clone(),
                     code: SecretUseCode::SecretPosition,
+                    position_kind: Some(context.position_kind),
                 });
             } else if let Some(mut leaf) = context.spine.clone() {
                 // Position authority does not certify the payload's type.
@@ -1044,6 +1078,7 @@ impl Collector {
                     self.out.positions.push(SecretUseFinding {
                         location: node.authored_operator_location().clone(),
                         code: SecretUseCode::SecretPosition,
+                        position_kind: Some(SecretPositionKind::Expression),
                     });
                 }
                 if let Some(payload) = children.first() {

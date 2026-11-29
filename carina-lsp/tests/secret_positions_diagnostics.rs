@@ -6,8 +6,10 @@ mod fixtures;
 use std::sync::Arc;
 
 use carina_core::{
-    EnvironmentSnapshot, provider::loaded_provider_snapshot_from_factories, schema::SchemaRegistry,
-    validation::secret_uses::SecretUseCode,
+    EnvironmentSnapshot,
+    provider::loaded_provider_snapshot_from_factories,
+    schema::SchemaRegistry,
+    validation::secret_uses::{SecretPositionKind, SecretUseCode},
 };
 use carina_lsp::{diagnostics::DiagnosticEngine, document::Document};
 use carina_provider_mock::{ConfiguredBuiltinMock, MockBehavior, MockScope};
@@ -96,9 +98,12 @@ fn assert_diagnostics(fixture: Fixture, accepts: bool) {
                         ValidateExpectation::Judgement(code)
                         | ValidateExpectation::TypedJudgement(code) => {
                             diagnostic.code == Some(NumberOrString::String(code.code().into()))
+                                && fixture
+                                    .expected_position_kind
+                                    .is_none_or(|kind| diagnostic.message == kind.message())
                         }
                         ValidateExpectation::TypeLayer { .. } | ValidateExpectation::Other(_) => {
-                            diagnostic.message.contains(expected.message())
+                            diagnostic.message.contains(fixture.expected_message())
                         }
                         ValidateExpectation::Accept => false,
                     }

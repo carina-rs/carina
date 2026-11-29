@@ -192,10 +192,6 @@ fn github_admission_rejects_missing_invalid_secret_and_unresolved_fields() {
             "path",
         ),
         (
-            "repository = secret('never-print-token') branch = 'b' path = 's.json'",
-            "repository",
-        ),
-        (
             "repository = pending.repo branch = 'b' path = 's.json'",
             "repository",
         ),
@@ -212,6 +208,26 @@ fn github_admission_rejects_missing_invalid_secret_and_unresolved_fields() {
         assert!(error.to_string().contains(expected), "{source}: {error}");
         assert!(!format!("{error:?} {error}").contains("never-print-token"));
     }
+    let source =
+        "backend github { repository = secret('never-print-token') branch = 'b' path = 's.json' }";
+    let error =
+        carina_core::parser::parse_file(source, std::path::Path::new("backend.crn"), &context)
+            .unwrap_err();
+    assert!(error.is_secret_position_failure());
+    let report = error
+        .protected_failure()
+        .unwrap()
+        .secret_position_report()
+        .unwrap();
+    let [finding] = report.findings() else {
+        panic!("expected one typed secret-position finding: {report:?}");
+    };
+    assert_eq!(finding.code(), "secret-position");
+    assert_eq!(
+        finding.position_kind(),
+        Some(carina_core::validation::secret_uses::SecretPositionKind::ConfigurationAttribute)
+    );
+    assert!(!format!("{error:?} {error}").contains("never-print-token"));
 }
 
 #[test]

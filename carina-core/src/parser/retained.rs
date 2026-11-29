@@ -556,7 +556,7 @@ impl<P: ValueKind, B: BindingAddress> AuthoredExpr<P, B> {
             | ExprKind::Boolean
             | ExprKind::Declaration
             | ExprKind::RequireCondition
-            | ExprKind::ProviderDeclaration
+            | ExprKind::ConfigurationDeclaration
             | ExprKind::Unsupported(_) => false,
         }
     }
@@ -683,7 +683,7 @@ pub(crate) enum ExprKind<B: BindingAddress> {
     },
     Boolean,
     Declaration,
-    ProviderDeclaration,
+    ConfigurationDeclaration,
     Unsupported(String),
 }
 
@@ -840,7 +840,7 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
             ExprKind::ModuleCall { call } => ExprKind::ModuleCall { call },
             ExprKind::Boolean => ExprKind::Boolean,
             ExprKind::Declaration => ExprKind::Declaration,
-            ExprKind::ProviderDeclaration => ExprKind::ProviderDeclaration,
+            ExprKind::ConfigurationDeclaration => ExprKind::ConfigurationDeclaration,
             ExprKind::Unsupported(rule) => ExprKind::Unsupported(rule),
         };
         let authored = Arc::new(AuthoredExpr {
@@ -1797,7 +1797,7 @@ fn node_at_with_roles(
         | ExprKind::Boolean
         | ExprKind::Declaration
         | ExprKind::RequireCondition
-        | ExprKind::ProviderDeclaration
+        | ExprKind::ConfigurationDeclaration
         | ExprKind::Unsupported(_) => ParseOwnership::Ordinary,
     };
     ExprValue {
@@ -3030,9 +3030,9 @@ fn compile_remaining_form(
                 source,
             )
         }
-        Rule::provider_block | Rule::provider_expr => node(
+        Rule::provider_block | Rule::provider_expr | Rule::backend_block => node(
             &pair,
-            ExprKind::ProviderDeclaration,
+            ExprKind::ConfigurationDeclaration,
             children(),
             file,
             source,
@@ -3047,7 +3047,6 @@ fn compile_remaining_form(
         | Rule::validation_error_message_attr
         | Rule::attributes_block
         | Rule::exports_block
-        | Rule::backend_block
         | Rule::require_statement
         | Rule::require_keyword
         | Rule::wait_attr
@@ -5828,7 +5827,7 @@ mod judgement {
                 | ExprKind::Boolean
                 | ExprKind::Declaration
                 | ExprKind::RequireCondition
-                | ExprKind::ProviderDeclaration
+                | ExprKind::ConfigurationDeclaration
                 | ExprKind::Unsupported(_) => None,
             }
         }
@@ -6220,7 +6219,7 @@ mod judgement {
                 | ExprKind::Boolean
                 | ExprKind::Declaration
                 | ExprKind::RequireCondition
-                | ExprKind::ProviderDeclaration
+                | ExprKind::ConfigurationDeclaration
                 | ExprKind::Unsupported(_) => E::Follow {
                     inherited: &inherited,
                     children: &children,
@@ -7493,7 +7492,7 @@ mod judgement {
                     result.report_at(FailureOwner::Boundary);
                     result
                 }
-                ExprKind::Declaration | ExprKind::ProviderDeclaration | ExprKind::Compose => {
+                ExprKind::Declaration | ExprKind::ConfigurationDeclaration | ExprKind::Compose => {
                     declaration()
                 }
                 ExprKind::Unsupported(rule) => {

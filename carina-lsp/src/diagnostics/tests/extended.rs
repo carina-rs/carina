@@ -5084,7 +5084,7 @@ fn secret_derived_backend_attribute_matches_cli_diagnostic() {
     let diagnostics = engine.analyze(&doc, None);
     let diagnostic = diagnostics
         .iter()
-        .find(|diagnostic| { diagnostic.message.contains(&carina_core::parser::ParseFailureKind::InvalidExpression.to_string()) })
+        .find(|diagnostic| { diagnostic.message.contains(carina_core::validation::secret_uses::SecretPositionKind::ConfigurationAttribute.message()) })
         .unwrap_or_else(|| {
             panic!(
         "LSP must surface the same backend secret rejection as validate/plan: {diagnostics:#?}",

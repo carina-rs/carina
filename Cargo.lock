@@ -1156,6 +1156,7 @@ dependencies = [
  "carina-lsp",
  "carina-plugin-host",
  "carina-provider-mock",
+ "carina-provider-protocol",
  "carina-provider-resolver",
  "carina-state",
  "dashmap 6.1.0",

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::SecretUseCode;
+use super::{SecretPositionKind, SecretUseCode};
 
 pub const SECRET_TOKEN: &str = "PXold9";
 pub const TYPE_LAYER_MESSAGE: &str =
@@ -36,6 +36,7 @@ pub struct Fixture {
     directory: tempfile::TempDir,
     pub files: Vec<PathBuf>,
     expected: ValidateExpectation,
+    pub expected_position_kind: Option<SecretPositionKind>,
     #[allow(dead_code)] // The core syntax-only consumer checks judgement codes.
     pub expected_code: Option<&'static str>,
     #[allow(dead_code)] // CLI and LSP consumers check the published coordinates.
@@ -50,6 +51,7 @@ impl Fixture {
             directory: tempfile::tempdir().unwrap(),
             files: Vec::new(),
             expected: ValidateExpectation::Accept,
+            expected_position_kind: None,
             expected_code: None,
             finding_location: None,
             reject_at_plan: false,
@@ -84,6 +86,17 @@ impl Fixture {
         self.expected = ValidateExpectation::Judgement(code);
         self.expected_code = Some(code.code());
         self
+    }
+
+    pub fn configuration_attribute(mut self) -> Self {
+        self.expected_position_kind = Some(SecretPositionKind::ConfigurationAttribute);
+        self
+    }
+
+    #[allow(dead_code)] // The core syntax-only consumer checks judgement codes.
+    pub fn expected_message(&self) -> &'static str {
+        self.expected_position_kind
+            .map_or_else(|| self.expected.message(), SecretPositionKind::message)
     }
 
     pub fn typed_judgement(mut self, code: SecretUseCode) -> Self {
@@ -442,6 +455,39 @@ attributes { pw: String = child.password }
             .judgement(SecretUseCode::SecretPosition)
         );
         $case!(
+            provider_configuration_attribute,
+            false,
+            Fixture::resource("").file(
+                "providers.crn",
+                "provider mock { reference_table = secret(\"PXold9\") }\n"
+            )
+            .judgement(SecretUseCode::SecretPosition)
+            .configuration_attribute()
+            .at("providers.crn", 1, 35)
+        );
+        $case!(
+            backend_local_configuration_attribute,
+            false,
+            Fixture::resource("").file(
+                "backend.crn",
+                "backend local { path = secret(\"PXold9\") }\n"
+            )
+            .judgement(SecretUseCode::SecretPosition)
+            .configuration_attribute()
+            .at("backend.crn", 1, 24)
+        );
+        $case!(
+            backend_github_configuration_attribute,
+            false,
+            Fixture::resource("").file(
+                "backend.crn",
+                "backend github { repository = secret(\"PXold9\") branch = \"b\" path = \"s.json\" }\n"
+            )
+            .judgement(SecretUseCode::SecretPosition)
+            .configuration_attribute()
+            .at("backend.crn", 1, 31)
+        );
+        $case!(
             h_default_tags,
             false,
             Fixture::resource(r#"  tags = { pub = "pubA" }"#).file(
@@ -449,6 +495,7 @@ attributes { pw: String = child.password }
                 "provider mock {\n  default_tags = { SecretTag = secret(\"PXold9\") }\n}\n"
             )
             .judgement(SecretUseCode::SecretPosition)
+            .configuration_attribute()
             .at("providers.crn", 2, 32)
         );
         $case!(
@@ -459,6 +506,7 @@ attributes { pw: String = child.password }
                 "provider mock {\n  default_tags = { SecretTag = secret(\"PXold9\") }\n}\n"
             )
             .judgement(SecretUseCode::SecretPosition)
+            .configuration_attribute()
             .at("providers.crn", 2, 32)
         );
         $case!(
