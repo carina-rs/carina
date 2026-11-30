@@ -10475,7 +10475,10 @@ fn file_type_resolution_parser_error_coverage_ignores_rendered_wording() {
             resolve_file_type_exprs_report(
                 &mut parsed,
                 session,
-                Some(TypeResolutionParserError::new(source_file, &parser_error)),
+                Some(TypeResolutionParserError::new(
+                    Some(source_file),
+                    &parser_error,
+                )),
             )
             .unwrap()
         },
@@ -10488,7 +10491,10 @@ fn file_type_resolution_parser_error_coverage_ignores_rendered_wording() {
             resolve_file_type_exprs_report(
                 &mut parsed,
                 session,
-                Some(TypeResolutionParserError::new(source_file, &parser_error)),
+                Some(TypeResolutionParserError::new(
+                    Some(source_file),
+                    &parser_error,
+                )),
             )
             .unwrap()
         });
@@ -10506,6 +10512,68 @@ fn file_type_resolution_parser_error_coverage_ignores_rendered_wording() {
         diagnostic.to_string(),
         "arguments.crn:2:12: argument 'bad_arg': unknown custom type 'TotallyMadeUpType'",
     );
+}
+
+#[test]
+fn file_type_resolution_parser_error_covers_nested_context_in_authored_file() {
+    use crate::parser::{Located, ParseError};
+
+    let authored_file = std::path::Path::new("child/arguments.crn");
+    let wrapper_file = std::path::Path::new("main.crn");
+    let source = "arguments {\n  bad_arg: TotallyMadeUpType\n}\n";
+    let context = enriched_context_with_iam_policy_arn();
+    let resolve = |file| {
+        let mut parsed = crate::parser::parse_file(
+            source,
+            file,
+            &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+        )
+        .unwrap();
+        crate::validation::deferred_types::with_session_for_test(&context, |session| {
+            resolve_file_type_exprs_report(&mut parsed, session, None).unwrap()
+        })
+    };
+    let authored = resolve(authored_file);
+    let wrapper = resolve(wrapper_file);
+    let cause = || crate::parser::parse_file(source, authored_file, &context).unwrap_err();
+    let nested = || {
+        ParseError::AtElement(Box::new(Located::new(
+            wrapper.diagnostics()[0].location().clone(),
+            ParseError::Located {
+                path: authored_file.to_path_buf(),
+                error: Box::new(cause()),
+            },
+        )))
+    };
+    let errors = [
+        nested(),
+        ParseError::Located {
+            path: wrapper_file.to_path_buf(),
+            error: Box::new(ParseError::AtElement(Box::new(Located::new(
+                authored.diagnostics()[0].location().clone(),
+                cause(),
+            )))),
+        },
+        ParseError::DeferredForBodyTemplate {
+            line: 1,
+            header: crate::parser::AuthoredExpressionText::test_for_header(
+                "arguments { items: list(String) }\nfor x in items { mock.test.resource { name = x } }",
+            ),
+            span: wrapper.diagnostics()[0].location().span(),
+            error: Box::new(nested()),
+        },
+    ];
+    for error in errors {
+        let parser_error = TypeResolutionParserError::new(Some(wrapper_file), &error);
+        assert!(
+            type_resolution_parser_error_is_covered(authored.diagnostics(), parser_error),
+            "the innermost authored file must own the covered cause: {error:?}",
+        );
+        assert!(
+            !type_resolution_parser_error_is_covered(wrapper.diagnostics(), parser_error),
+            "equal type tokens and spans in the wrapper's file must not claim the cause",
+        );
+    }
 }
 
 #[test]

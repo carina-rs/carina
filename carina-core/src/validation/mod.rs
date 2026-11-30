@@ -7969,12 +7969,8 @@ impl TypeResolutionDiagnostic {
 }
 
 impl crate::parser::Located<TypeResolutionDiagnostic> {
-    fn covers_parser_error(
-        &self,
-        source_file: &std::path::Path,
-        parse_error: &crate::parser::ParseError,
-    ) -> bool {
-        let crate::parser::ParseError::UnresolvedDeclarationType { token, .. } = parse_error else {
+    fn covers_parser_error(&self, parser_error: TypeResolutionParserError<'_>) -> bool {
+        let Some((source_file, token)) = parser_error.unresolved_type else {
             return false;
         };
         self.location().file().path() == source_file
@@ -7984,16 +7980,46 @@ impl crate::parser::Located<TypeResolutionDiagnostic> {
 }
 
 /// A parser backstop that may describe the same unresolved declaration as a
-/// contextual type-resolution diagnostic.
+/// contextual type-resolution diagnostic. Only the innermost authored file
+/// and unresolved token survive construction; coverage cannot compare a raw
+/// context wrapper or accidentally use its enclosing file.
 #[derive(Debug, Clone, Copy)]
 pub struct TypeResolutionParserError<'a> {
-    source_file: &'a std::path::Path,
-    error: &'a crate::parser::ParseError,
+    unresolved_type: Option<(&'a std::path::Path, &'a crate::parser::UnresolvedTypeToken)>,
 }
 
 impl<'a> TypeResolutionParserError<'a> {
-    pub fn new(source_file: &'a std::path::Path, error: &'a crate::parser::ParseError) -> Self {
-        Self { source_file, error }
+    /// `source_file` is a fallback for bare causes. A context wrapper closer
+    /// to the cause takes precedence over an enclosing file or call site.
+    pub fn new(
+        mut source_file: Option<&'a std::path::Path>,
+        mut error: &'a crate::parser::ParseError,
+    ) -> Self {
+        use crate::parser::ParseError;
+
+        loop {
+            match error {
+                ParseError::AtElement(finding) => {
+                    source_file = Some(finding.location().file().path());
+                    error = finding.detail();
+                }
+                ParseError::Located { path, error: inner } => {
+                    source_file = Some(path);
+                    error = inner;
+                }
+                ParseError::DeferredForBodyTemplate { error: inner, .. } => error = inner,
+                ParseError::UnresolvedDeclarationType { token, .. } => {
+                    return Self {
+                        unresolved_type: source_file.map(|file| (file, token)),
+                    };
+                }
+                _ => {
+                    return Self {
+                        unresolved_type: None,
+                    };
+                }
+            }
+        }
     }
 }
 
@@ -8003,9 +8029,9 @@ pub(crate) fn type_resolution_parser_error_is_covered<'a>(
     diagnostics: impl IntoIterator<Item = &'a crate::parser::Located<TypeResolutionDiagnostic>>,
     parser_error: TypeResolutionParserError<'_>,
 ) -> bool {
-    diagnostics.into_iter().any(|diagnostic| {
-        diagnostic.covers_parser_error(parser_error.source_file, parser_error.error)
-    })
+    diagnostics
+        .into_iter()
+        .any(|diagnostic| diagnostic.covers_parser_error(parser_error))
 }
 
 /// Core-owned declaration-resolution outcome consumed by CLI and LSP.

@@ -337,9 +337,7 @@ fn for_value_keys_diagnostic_parity_sibling_values() {
         )
         .unwrap();
         let secret = iterable.starts_with("secret(");
-        let path = directory
-            .path()
-            .join(if secret { "main.crn" } else { "resources.crn" });
+        let path = directory.path().join("resources.crn");
         let source = "let rs = for x in items { mock.test.resource { name = x } }\n";
         std::fs::write(&path, source).unwrap();
         let document = Document::new_with_path(
