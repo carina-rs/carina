@@ -416,6 +416,7 @@ mod tests {
                 ExprKind::Function {
                     name: String::new(),
                     signature: Arc::new(FunctionSignature {
+                        body: NodeId::fresh(),
                         parameters: Vec::new(),
                         return_type: None,
                         parameter_nodes: Vec::new(),

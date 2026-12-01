@@ -1,0 +1,570 @@
+{
+  "dot_single_unknown": {
+    "files": {
+      "main.crn": "let children = for k, v in ({ a = 'x' }) { mock.test.resource { name = v } }\nfn pick(): String { children.zzz.name }\nlet source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 1,
+    "cli_errors": [
+      {
+        "message": "Undefined identifier `children.zzz`. Did you mean `children.a`?",
+        "severity": "error",
+        "code": null,
+        "location": {
+          "file": "main.crn",
+          "range": {
+            "start": {
+              "line": 2,
+              "column": 21
+            },
+            "end": {
+              "line": 2,
+              "column": 38
+            }
+          }
+        }
+      }
+    ],
+    "lsp_errors": {
+      "main.crn": [
+        {
+          "message": "Undefined identifier `children.zzz`. Did you mean `children.a`?",
+          "range": {
+            "end": {
+              "character": 32,
+              "line": 1
+            },
+            "start": {
+              "character": 20,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ]
+    }
+  },
+  "dot_single_empty": {
+    "files": {
+      "main.crn": "let children = for k, v in ({ a = 'x' }) { mock.test.resource { name = v } }\nfn pick(): String { children.zzz.name }\nlet rs = for x in [] { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "main.crn": [
+        {
+          "message": "Undefined identifier `children.zzz`. Did you mean `children.a`?",
+          "range": {
+            "end": {
+              "character": 32,
+              "line": 1
+            },
+            "start": {
+              "character": 20,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ]
+    }
+  },
+  "dot_separate_unknown": {
+    "files": {
+      "fns.crn": "let children = for k, v in ({ a = 'x' }) { mock.test.resource { name = v } }\nfn pick(): String { children.zzz.name }\n",
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 1,
+    "cli_errors": [
+      {
+        "message": "Undefined identifier `children.zzz`. Did you mean `children.a`?",
+        "severity": "error",
+        "code": null,
+        "location": {
+          "file": "fns.crn",
+          "range": {
+            "start": {
+              "line": 2,
+              "column": 21
+            },
+            "end": {
+              "line": 2,
+              "column": 38
+            }
+          }
+        }
+      }
+    ],
+    "lsp_errors": {
+      "fns.crn": [
+        {
+          "message": "Undefined identifier `children.zzz`. Did you mean `children.a`?",
+          "range": {
+            "end": {
+              "character": 32,
+              "line": 1
+            },
+            "start": {
+              "character": 20,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ],
+      "main.crn": []
+    }
+  },
+  "dot_separate_empty": {
+    "files": {
+      "fns.crn": "let children = for k, v in ({ a = 'x' }) { mock.test.resource { name = v } }\nfn pick(): String { children.zzz.name }\n",
+      "main.crn": "let rs = for x in [] { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "fns.crn": [
+        {
+          "message": "Undefined identifier `children.zzz`. Did you mean `children.a`?",
+          "range": {
+            "end": {
+              "character": 32,
+              "line": 1
+            },
+            "start": {
+              "character": 20,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ],
+      "main.crn": []
+    }
+  },
+  "subscript_single_unknown": {
+    "files": {
+      "main.crn": "let children = for k, v in ({ a = 'x' }) { mock.test.resource { name = v } }\nfn pick(): String { children['zzz'].name }\nlet source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 1,
+    "cli_errors": [
+      {
+        "message": "Undefined identifier `children.zzz`. Did you mean `children.a`?",
+        "severity": "error",
+        "code": null,
+        "location": {
+          "file": "main.crn",
+          "range": {
+            "start": {
+              "line": 2,
+              "column": 21
+            },
+            "end": {
+              "line": 2,
+              "column": 41
+            }
+          }
+        }
+      }
+    ],
+    "lsp_errors": {
+      "main.crn": [
+        {
+          "message": "Undefined identifier `children.zzz`. Did you mean `children.a`?",
+          "range": {
+            "end": {
+              "character": 40,
+              "line": 1
+            },
+            "start": {
+              "character": 20,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ]
+    }
+  },
+  "subscript_single_empty": {
+    "files": {
+      "main.crn": "let children = for k, v in ({ a = 'x' }) { mock.test.resource { name = v } }\nfn pick(): String { children['zzz'].name }\nlet rs = for x in [] { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "main.crn": [
+        {
+          "message": "Undefined identifier `children.zzz`. Did you mean `children.a`?",
+          "range": {
+            "end": {
+              "character": 40,
+              "line": 1
+            },
+            "start": {
+              "character": 20,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ]
+    }
+  },
+  "subscript_separate_unknown": {
+    "files": {
+      "fns.crn": "let children = for k, v in ({ a = 'x' }) { mock.test.resource { name = v } }\nfn pick(): String { children['zzz'].name }\n",
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 1,
+    "cli_errors": [
+      {
+        "message": "Undefined identifier `children.zzz`. Did you mean `children.a`?",
+        "severity": "error",
+        "code": null,
+        "location": {
+          "file": "fns.crn",
+          "range": {
+            "start": {
+              "line": 2,
+              "column": 21
+            },
+            "end": {
+              "line": 2,
+              "column": 41
+            }
+          }
+        }
+      }
+    ],
+    "lsp_errors": {
+      "fns.crn": [
+        {
+          "message": "Undefined identifier `children.zzz`. Did you mean `children.a`?",
+          "range": {
+            "end": {
+              "character": 40,
+              "line": 1
+            },
+            "start": {
+              "character": 20,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ],
+      "main.crn": []
+    }
+  },
+  "subscript_separate_empty": {
+    "files": {
+      "fns.crn": "let children = for k, v in ({ a = 'x' }) { mock.test.resource { name = v } }\nfn pick(): String { children['zzz'].name }\n",
+      "main.crn": "let rs = for x in [] { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 0,
+    "cli_errors": [],
+    "lsp_errors": {
+      "fns.crn": [
+        {
+          "message": "Undefined identifier `children.zzz`. Did you mean `children.a`?",
+          "range": {
+            "end": {
+              "character": 40,
+              "line": 1
+            },
+            "start": {
+              "character": 20,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ],
+      "main.crn": []
+    }
+  },
+  "indexed_a_single_unknown": {
+    "files": {
+      "main.crn": "let children = for (i, item) in ['a'] { mock.test.resource { name = item } }\nfn pick(): String { children.a.name }\nlet source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 1,
+    "cli_errors": [
+      {
+        "message": "cannot apply access .a to list(mock.test.resource)",
+        "severity": "error",
+        "code": null,
+        "location": {
+          "file": "main.crn",
+          "range": {
+            "start": {
+              "line": 2,
+              "column": 21
+            },
+            "end": {
+              "line": 2,
+              "column": 36
+            }
+          }
+        }
+      }
+    ],
+    "lsp_errors": {
+      "main.crn": [
+        {
+          "message": "cannot apply access .a to list(mock.test.resource)",
+          "range": {
+            "end": {
+              "character": 35,
+              "line": 1
+            },
+            "start": {
+              "character": 20,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ]
+    }
+  },
+  "indexed_a_separate_unknown": {
+    "files": {
+      "fns.crn": "let children = for (i, item) in ['a'] { mock.test.resource { name = item } }\nfn pick(): String { children.a.name }\n",
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 1,
+    "cli_errors": [
+      {
+        "message": "cannot apply access .a to list(mock.test.resource)",
+        "severity": "error",
+        "code": null,
+        "location": {
+          "file": "fns.crn",
+          "range": {
+            "start": {
+              "line": 2,
+              "column": 21
+            },
+            "end": {
+              "line": 2,
+              "column": 36
+            }
+          }
+        }
+      }
+    ],
+    "lsp_errors": {
+      "fns.crn": [
+        {
+          "message": "cannot apply access .a to list(mock.test.resource)",
+          "range": {
+            "end": {
+              "character": 35,
+              "line": 1
+            },
+            "start": {
+              "character": 20,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ],
+      "main.crn": []
+    }
+  },
+  "map_zero_single_unknown": {
+    "files": {
+      "main.crn": "let children = for k, v in ({ a = 'x' }) { mock.test.resource { name = v } }\nfn pick(): String { children.0.name }\nlet source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 1,
+    "cli_errors": [
+      {
+        "message": "cannot apply access .0 to keyed loop group",
+        "severity": "error",
+        "code": null,
+        "location": {
+          "file": "main.crn",
+          "range": {
+            "start": {
+              "line": 2,
+              "column": 21
+            },
+            "end": {
+              "line": 2,
+              "column": 36
+            }
+          }
+        }
+      }
+    ],
+    "lsp_errors": {
+      "main.crn": [
+        {
+          "message": "cannot apply access .0 to keyed loop group",
+          "range": {
+            "end": {
+              "character": 35,
+              "line": 1
+            },
+            "start": {
+              "character": 20,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ]
+    }
+  },
+  "map_zero_separate_unknown": {
+    "files": {
+      "fns.crn": "let children = for k, v in ({ a = 'x' }) { mock.test.resource { name = v } }\nfn pick(): String { children.0.name }\n",
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 1,
+    "cli_errors": [
+      {
+        "message": "cannot apply access .0 to keyed loop group",
+        "severity": "error",
+        "code": null,
+        "location": {
+          "file": "fns.crn",
+          "range": {
+            "start": {
+              "line": 2,
+              "column": 21
+            },
+            "end": {
+              "line": 2,
+              "column": 36
+            }
+          }
+        }
+      }
+    ],
+    "lsp_errors": {
+      "fns.crn": [
+        {
+          "message": "cannot apply access .0 to keyed loop group",
+          "range": {
+            "end": {
+              "character": 35,
+              "line": 1
+            },
+            "start": {
+              "character": 20,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ],
+      "main.crn": []
+    }
+  },
+  "map_3rd_single_unknown": {
+    "files": {
+      "main.crn": "let children = for k, v in ({ a = 'x' }) { mock.test.resource { name = v } }\nfn pick(): String { children.3rd.name }\nlet source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 1,
+    "cli_errors": [
+      {
+        "message": "cannot apply access .3rd to keyed loop group",
+        "severity": "error",
+        "code": null,
+        "location": {
+          "file": "main.crn",
+          "range": {
+            "start": {
+              "line": 2,
+              "column": 21
+            },
+            "end": {
+              "line": 2,
+              "column": 38
+            }
+          }
+        }
+      }
+    ],
+    "lsp_errors": {
+      "main.crn": [
+        {
+          "message": "cannot apply access .3rd to keyed loop group",
+          "range": {
+            "end": {
+              "character": 37,
+              "line": 1
+            },
+            "start": {
+              "character": 20,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ]
+    }
+  },
+  "map_3rd_separate_unknown": {
+    "files": {
+      "fns.crn": "let children = for k, v in ({ a = 'x' }) { mock.test.resource { name = v } }\nfn pick(): String { children.3rd.name }\n",
+      "main.crn": "let source = mock.test.resource { name = 'source' }\nlet rs = for x in source.domain_validation_options { mock.test.resource { name = pick() } }\n"
+    },
+    "cli_status": 1,
+    "cli_errors": [
+      {
+        "message": "cannot apply access .3rd to keyed loop group",
+        "severity": "error",
+        "code": null,
+        "location": {
+          "file": "fns.crn",
+          "range": {
+            "start": {
+              "line": 2,
+              "column": 21
+            },
+            "end": {
+              "line": 2,
+              "column": 38
+            }
+          }
+        }
+      }
+    ],
+    "lsp_errors": {
+      "fns.crn": [
+        {
+          "message": "cannot apply access .3rd to keyed loop group",
+          "range": {
+            "end": {
+              "character": 37,
+              "line": 1
+            },
+            "start": {
+              "character": 20,
+              "line": 1
+            }
+          },
+          "severity": 1,
+          "source": "carina"
+        }
+      ],
+      "main.crn": []
+    }
+  }
+}

@@ -123,6 +123,117 @@ pub(super) enum ParseBindingRef<'a> {
     Unbound,
 }
 
+/// Captured dot authority can only be minted by a function-body loop head.
+/// It records a handle, never a precomputed rejection or diagnostic.
+#[derive(Debug, Clone)]
+pub(super) struct FunctionBodyLoopHandle<B: crate::resource::BindingAddress = RelativeBindingName> {
+    handle: UnexpandedStructuralHandle<B>,
+}
+
+impl<B: crate::resource::BindingAddress> FunctionBodyLoopHandle<B> {
+    pub(super) fn handle(&self) -> &UnexpandedStructuralHandle<B> {
+        &self.handle
+    }
+
+    pub(super) fn map_bindings<C: crate::resource::BindingAddress>(
+        self,
+        map: &mut impl FnMut(B) -> C,
+    ) -> FunctionBodyLoopHandle<C> {
+        FunctionBodyLoopHandle {
+            handle: self.handle.map_bindings(map),
+        }
+    }
+}
+
+pub(super) enum DottedBindingRef<'a> {
+    Lexical(ParseBindingRef<'a>),
+    FunctionBodyLoop(FunctionBodyLoopHead<'a>),
+}
+
+/// A body head exposes selection without exposing an ordinary structural handle.
+pub(super) struct FunctionBodyLoopHead<'a> {
+    header: &'a crate::eval_value::ForExprHeader,
+}
+
+/// Only an accepted child can enter child-reference lowering. A rejected dot
+/// keeps main's ordinary recovery value; its loop authority lives in captured
+/// syntax, and the expression judge owns its selector diagnostic.
+pub(super) struct SelectedBodyLoopChild {
+    child: crate::eval_value::SelectedLoopChild<RelativeBindingName>,
+    locations: super::ReferenceLocations,
+}
+impl FunctionBodyLoopHead<'_> {
+    pub(super) fn select(
+        self,
+        field: &str,
+        pair: &pest::iterators::Pair<'_, Rule>,
+        ctx: &ParseContext<'_>,
+    ) -> Option<SelectedBodyLoopChild> {
+        ctx.authored_nodes.record_function_body_loop_handle(
+            pair,
+            FunctionBodyLoopHandle {
+                handle: self.header.clone().into_handle(),
+            },
+        );
+        crate::eval_value::select_dot(self.header.loop_group(), field)
+            .ok()
+            .map(|child| SelectedBodyLoopChild {
+                child,
+                locations: ctx.reference_locations(pair),
+            })
+    }
+}
+impl SelectedBodyLoopChild {
+    pub(super) fn map_value(
+        self,
+        lower: impl FnOnce(Value) -> Result<EvalValue, ParseError>,
+    ) -> Result<EvalValue, ParseError> {
+        let value = lower(self.child.into_lookup().reference())?;
+        Ok(match value {
+            EvalValue::User(value) => {
+                EvalValue::from_value(value.into_value().with_reference_locations(&self.locations))
+            }
+            other => other,
+        })
+    }
+}
+
+/// Directory-local loop declarations available only to function-body dots.
+/// The private table cannot be used as ordinary binding seeds or defaults.
+#[derive(Clone, Default)]
+pub(super) struct FunctionBodyLoopHeaders {
+    handles: Arc<IndexMap<String, crate::eval_value::ForExprHeader>>,
+}
+
+impl FunctionBodyLoopHeaders {
+    pub(super) fn collect(pairs: pest::iterators::Pairs<'_, Rule>) -> Result<Self, ParseError> {
+        let mut handles = IndexMap::new();
+        for statement in pairs
+            .filter(|pair| pair.as_rule() == Rule::file)
+            .flat_map(|file| file.into_inner())
+            .filter(|pair| pair.as_rule() == Rule::statement)
+            .flat_map(|statement| statement.into_inner())
+            .filter(|pair| pair.as_rule() == Rule::let_binding)
+        {
+            let mut inner = statement.into_inner();
+            let name = next_pair(&mut inner, "binding name", "let binding")?;
+            let rhs = next_pair(&mut inner, "expression", "let binding")?;
+            if let Some(header) = super::let_binding::descend_let_rhs(name.as_str(), rhs)?
+                .and_then(super::let_binding::LetRhs::into_body_loop_header)
+            {
+                handles.insert(name.as_str().to_owned(), header);
+            }
+        }
+        Ok(Self {
+            handles: Arc::new(handles),
+        })
+    }
+
+    pub(super) fn extend(&mut self, other: Self) {
+        Arc::make_mut(&mut self.handles).extend(Arc::unwrap_or_clone(other.handles));
+    }
+}
+
 /// Parse context (variable scope)
 #[derive(Clone)]
 pub(crate) struct ParseContext<'cfg, Source = AuthoredDiagnosticSource> {
@@ -132,6 +243,9 @@ pub(crate) struct ParseContext<'cfg, Source = AuthoredDiagnosticSource> {
     pub(super) bindings: IndexMap<String, ParseBinding>,
     pub(super) allowed_secret_positions:
         Arc<Vec<crate::validation::secret_uses::AllowedSecretPosition>>,
+    /// Dot addressing authority for function bodies; bare names and
+    /// subscripts retain their existing isolated-function interpretation.
+    function_body_loops: FunctionBodyLoopHeaders,
     /// Inherited resources are immutable in a lexical child. Sharing the table
     /// avoids copying every earlier resource and its judged slots per block.
     pub(super) resource_bindings: Arc<HashMap<String, Resource>>,
@@ -295,6 +409,15 @@ impl<'cfg> ParseContext<'cfg, AuthoredDiagnosticSource> {
                 syntax.judge_failed_parse()
             })
             .clone()
+    }
+
+    pub(super) fn for_function_body(
+        &self,
+        body: &super::functions::FunctionBodyContext<'_>,
+    ) -> Self {
+        let mut context = self.isolated();
+        context.function_body_loops = body.loop_headers().clone();
+        context
     }
 
     pub(super) fn isolated(&self) -> Self {
@@ -553,6 +676,7 @@ impl<'cfg, Source: EvaluationSource> ParseContext<'cfg, Source> {
         Self {
             bindings: IndexMap::new(),
             allowed_secret_positions: Arc::default(),
+            function_body_loops: FunctionBodyLoopHeaders::default(),
             resource_bindings: Arc::default(),
             imported_modules: HashMap::new(),
             user_functions: Arc::new(IndexMap::new()),
@@ -796,6 +920,16 @@ impl<'cfg, Source: EvaluationSource> ParseContext<'cfg, Source> {
             },
             Some(ParseBinding::Structural { handle, .. }) => ParseBindingRef::Structural(handle),
             None => ParseBindingRef::Unbound,
+        }
+    }
+
+    pub(super) fn lookup_dotted_binding(&self, name: &str) -> DottedBindingRef<'_> {
+        match self.lookup_binding(name) {
+            ParseBindingRef::Unbound => self.function_body_loops.handles.get(name).map_or(
+                DottedBindingRef::Lexical(ParseBindingRef::Unbound),
+                |header| DottedBindingRef::FunctionBodyLoop(FunctionBodyLoopHead { header }),
+            ),
+            binding => DottedBindingRef::Lexical(binding),
         }
     }
 

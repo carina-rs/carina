@@ -15,7 +15,9 @@ use super::blocks::module_call::parse_module_call;
 use super::blocks::provider::parse_provider_block;
 use super::blocks::resource::parse_anonymous_resource;
 use super::blocks::state::{parse_import_state_block, parse_moved_block, parse_removed_block};
-use super::context::{ExpressionMode, ParseBinding, ParseContext, first_inner};
+use super::context::{
+    ExpressionMode, FunctionBodyLoopHeaders, ParseBinding, ParseContext, first_inner,
+};
 use super::error::{
     ParseError, ParseWarning, ParseWarningSpan, SINGLE_QUOTED_INTERPOLATION_WARNING_MESSAGE,
     WarningKind,
@@ -45,6 +47,13 @@ use std::sync::Arc;
 pub(crate) struct BindingSeed<'a> {
     name: &'a str,
     kind: SeedKind<'a>,
+}
+
+/// Function seeds and their directory's loop syntax travel together through
+/// every parse pass, including reparsing each local function declaration.
+pub(crate) struct FunctionParseScope {
+    functions: IndexMap<String, UserFunction>,
+    loop_headers: FunctionBodyLoopHeaders,
 }
 
 #[derive(Clone, Copy)]
@@ -768,7 +777,7 @@ pub(crate) fn parse_with_seeded_bindings(
 pub(crate) fn top_level_user_functions(
     input: &str,
     config: &ProviderContext,
-) -> Result<IndexMap<String, UserFunction>, ParseError> {
+) -> Result<FunctionParseScope, ParseError> {
     resolve_top_level_user_functions(&[(Path::new("test.crn"), input)], config)
 }
 
@@ -780,7 +789,7 @@ pub(crate) fn top_level_user_functions(
 pub(crate) fn top_level_user_functions_in_files(
     files: &[(PathBuf, String)],
     config: &ProviderContext,
-) -> Result<IndexMap<String, UserFunction>, ParseError> {
+) -> Result<FunctionParseScope, ParseError> {
     let sources = files
         .iter()
         .map(|(path, input)| (path.as_path(), input.as_str()))
@@ -791,16 +800,21 @@ pub(crate) fn top_level_user_functions_in_files(
 fn resolve_top_level_user_functions(
     sources: &[(&Path, &str)],
     config: &ProviderContext,
-) -> Result<IndexMap<String, UserFunction>, ParseError> {
+) -> Result<FunctionParseScope, ParseError> {
     // Preserve the old directory behavior for duplicate names: a later file
     // owns the seed, while two declarations in the same file are an error.
     let mut owners = IndexMap::<String, usize>::new();
+    let mut loop_headers = FunctionBodyLoopHeaders::default();
     for (source_index, (path, input)) in sources.iter().enumerate() {
         let preprocessed_file =
             super::preprocess_file(input).map_err(|error| locate_function_error(error, path))?;
         let pairs = preprocessed_file
             .parse()
             .map_err(|error| locate_function_error(error, path))?;
+        loop_headers.extend(
+            FunctionBodyLoopHeaders::collect(pairs.clone())
+                .map_err(|error| locate_function_error(error, path))?,
+        );
         let mut local_names = HashSet::new();
         for pair in pairs {
             if pair.as_rule() != Rule::file {
@@ -835,7 +849,10 @@ fn resolve_top_level_user_functions(
 
     let mut pending = owners.keys().cloned().collect::<HashSet<_>>();
     let Some((initial_path, initial_input)) = sources.first() else {
-        return Ok(IndexMap::new());
+        return Ok(FunctionParseScope {
+            functions: IndexMap::new(),
+            loop_headers,
+        });
     };
     let initial_file = Arc::new(
         super::preprocess_file(initial_input)
@@ -879,7 +896,13 @@ fn resolve_top_level_user_functions(
 
                     let mut warnings = Vec::new();
                     ctx.set_preprocessed_file(&preprocessed_file);
-                    match parse_fn_def(statement, &ctx, &mut warnings, &preprocessed_file) {
+                    match parse_fn_def(
+                        statement,
+                        &ctx,
+                        &loop_headers,
+                        &mut warnings,
+                        &preprocessed_file,
+                    ) {
                         Ok(mut function) => {
                             function.body.source_file = Some((*path).to_path_buf());
                             ctx.insert_user_function(name.clone(), function.clone());
@@ -920,13 +943,16 @@ fn resolve_top_level_user_functions(
 
     // Resolution follows dependencies. Each name keeps its first declaration's
     // slot in sorted-file order; duplicates use the later file's definition.
-    Ok(owners
-        .into_keys()
-        .map(|name| {
-            let function = functions.remove(&name).expect("resolved function");
-            (name, function)
-        })
-        .collect())
+    Ok(FunctionParseScope {
+        functions: owners
+            .into_keys()
+            .map(|name| {
+                let function = functions.remove(&name).expect("resolved function");
+                (name, function)
+            })
+            .collect(),
+        loop_headers,
+    })
 }
 
 fn locate_function_error(error: ParseError, path: &Path) -> ParseError {
@@ -966,7 +992,7 @@ pub(crate) fn parse_with_directory_context(
     source_file: &std::path::Path,
     config: &ProviderContext,
     seeds: &[BindingSeed<'_>],
-    user_functions: &IndexMap<String, UserFunction>,
+    user_functions: &FunctionParseScope,
     bindings_fully_classified: bool,
 ) -> Result<ParsedFile, super::resolve::RootInputFailure> {
     parse_with_seeded_bindings_inner(
@@ -983,7 +1009,7 @@ fn parse_with_seeded_bindings_inner(
     input: &str,
     config: &ProviderContext,
     seeds: &[BindingSeed<'_>],
-    seeded_user_functions: &IndexMap<String, UserFunction>,
+    seeded_user_functions: &FunctionParseScope,
     bindings_fully_classified: bool,
     source_file: &std::path::Path,
 ) -> Result<ParsedFile, super::resolve::RootInputFailure> {
@@ -1005,9 +1031,9 @@ fn parse_with_seeded_bindings_inner(
     ctx.defer_provisional_static_conditions = !bindings_fully_classified;
     ctx.extend_warnings(single_quote_warnings);
     seed_bindings(&mut ctx, seeds);
-    ctx.extend_user_functions(seeded_user_functions.clone());
+    ctx.extend_user_functions(seeded_user_functions.functions.clone());
     ctx.seeded_user_functions
-        .extend(seeded_user_functions.keys().cloned());
+        .extend(seeded_user_functions.functions.keys().cloned());
     let mut providers = Vec::new();
     let mut resources = Vec::new();
     let mut data_sources: Vec<DataSource> = Vec::new();
@@ -1162,8 +1188,13 @@ fn parse_with_seeded_bindings_inner(
                             Rule::fn_def => {
                                 let user_fn = {
                                     let mut warnings = ctx.take_warnings();
-                                    let result =
-                                        parse_fn_def(stmt, &ctx, &mut warnings, &preprocessed_file);
+                                    let result = parse_fn_def(
+                                        stmt,
+                                        &ctx,
+                                        &seeded_user_functions.loop_headers,
+                                        &mut warnings,
+                                        &preprocessed_file,
+                                    );
                                     ctx.restore_warnings(warnings);
                                     result?
                                 };

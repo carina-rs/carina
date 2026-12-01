@@ -3199,6 +3199,7 @@ fn check_inferred_assignment<P: PlaceholderKind, B: BindingAddress>(
         Ok(actual) => actual,
         Err(crate::static_type::InferenceIssue::Failed(
             error @ (inference::InferenceError::InvalidAccess { .. }
+            | inference::InferenceError::FunctionBodyLoopScope(_)
             | inference::InferenceError::MissingEvidence(_)),
         ))
         | Err(crate::static_type::InferenceIssue::Failed(
@@ -6688,6 +6689,7 @@ fn validate_for_iterable_operand(
             error @ (inference::InferenceError::InsideSecret { .. }
             | inference::InferenceError::SecretAssignmentMismatch { .. }
             | inference::InferenceError::MissingEvidence(_)
+            | inference::InferenceError::FunctionBodyLoopScope(_)
             | inference::InferenceError::IncompatibleCoalesceTypes { .. }
             | inference::InferenceError::HeterogeneousCollection { .. }),
         )) => {

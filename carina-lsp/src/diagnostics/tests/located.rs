@@ -296,7 +296,7 @@ fn loop_dot_review_round1_function_contexts() {
 }
 
 #[test]
-fn loop_dot_function_body_and_default_keep_main_call_site_diagnostics() {
+fn loop_dot_function_body_selects_children_and_default_keeps_main_call_site_diagnostics() {
     let directory = Directory::new(&[
         ("providers.crn", "provider mock {}\n"),
         (
@@ -320,12 +320,46 @@ fn loop_dot_function_body_and_default_keep_main_call_site_diagnostics() {
     let root = directory.root.path();
     for (label, case) in main["direct_calls"].as_object().unwrap() {
         loop_dot_cases::write(root, "main.crn", case["source"].as_str().unwrap());
+        if label.ends_with("default-false") {
+            let expected = if label.starts_with("indexed") {
+                vec![loop_dot_cases::function_body::diagnostic(
+                    loop_dot_cases::function_body::INDEXED,
+                    "main.crn",
+                    Some((2, 21)),
+                )]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                observe_fn_body_lsp(&engine, root, &["main.crn"]),
+                expected,
+                "{label}"
+            );
+            // Keep the pre-existing warning records as well as the new error assertion.
+            let actual = observe_complete_diagnostics(&engine, root, "main.crn");
+            assert_eq!(
+                non_error_records(&actual),
+                non_error_records(&case["lsp"]),
+                "{label}"
+            );
+            continue;
+        }
         assert_eq!(
             observe_complete_diagnostics(&engine, root, "main.crn"),
             case["lsp"],
             "{label}"
         );
     }
+}
+
+fn non_error_records(items: &serde_json::Value) -> Vec<serde_json::Value> {
+    items
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["severity"] != 1)
+        .cloned()
+        .collect()
 }
 
 fn observe_complete_diagnostics(
@@ -600,6 +634,49 @@ fn run_loop_dot_case_table(include: impl Fn(&loop_dot_cases::Row) -> bool) {
         for &position in row.positions {
             let owner = loop_dot_cases::reader(root, position, row.reader);
             if matches!(row.expected, loop_dot_cases::Outcome::MainFunction) {
+                if !loop_dot_cases::keeps_main_function_record(&row, position) {
+                    let dot = observe_fn_body_lsp(&engine, root, &[owner]);
+                    let label = format!("{}, {:?}, {position}, {}", row.id, row.kind, row.reader);
+                    if row.kind == loop_dot_cases::Kind::Indexed {
+                        let source = std::fs::read_to_string(root.join(owner)).unwrap();
+                        let column = if position.starts_with("deferred") {
+                            source.find('"').unwrap() + 1
+                        } else {
+                            source.find(row.reader).unwrap() + 1
+                        };
+                        let expected = vec![loop_dot_cases::function_body::diagnostic(
+                            loop_dot_cases::function_body::INDEXED,
+                            owner,
+                            Some((1, column as u32)),
+                        )];
+                        if dot != expected {
+                            failures
+                                .push(format!("{label}: actual {dot:?}, expected {expected:?}"));
+                        }
+                        let actual = observe_complete_diagnostics(&engine, root, owner);
+                        assert_eq!(
+                            non_error_records(&actual),
+                            non_error_records(
+                                &loop_dot_cases::main_function_record(&row, position)["lsp"]
+                            ),
+                            "{label}"
+                        );
+                    } else {
+                        let complete_dot = observe_complete_diagnostics(&engine, root, owner);
+                        loop_dot_cases::reader(
+                            root,
+                            position,
+                            &row.reader.replace("children.a", "children['a']"),
+                        );
+                        let bracket = observe_complete_diagnostics(&engine, root, owner);
+                        if complete_dot != bracket {
+                            failures.push(format!(
+                                "{label}: dot {complete_dot} != subscript {bracket}"
+                            ));
+                        }
+                    }
+                    continue;
+                }
                 let actual = observe_complete_diagnostics(&engine, root, owner);
                 assert_eq!(
                     actual,
@@ -2708,4 +2785,539 @@ fn r5_provider_finalization_survives_unrelated_failed_let() {
         "default_tags must resolve to a map",
         &[("tag_values", 0)],
     );
+}
+
+// #4599: analyze each opened file with its real sibling files on disk.
+fn observe_fn_body_lsp(
+    engine: &DiagnosticEngine,
+    root: &std::path::Path,
+    owners: &[&str],
+) -> Vec<loop_dot_cases::function_body::Diagnostic> {
+    let mut errors = Vec::new();
+    for &owner in owners {
+        let path = root.join(owner);
+        let source = std::fs::read_to_string(&path).unwrap();
+        for finding in engine.analyze(&create_document_at(&source, path.clone()), Some(&path)) {
+            if finding.severity == Some(DiagnosticSeverity::ERROR) {
+                errors.push(loop_dot_cases::function_body::diagnostic(
+                    &finding.message.replace(root.to_str().unwrap(), "."),
+                    owner,
+                    Some((
+                        finding.range.start.line + 1,
+                        finding.range.start.character + 1,
+                    )),
+                ));
+            }
+        }
+    }
+    errors.sort();
+    errors
+}
+
+fn run_fn_body_dot_row(row: &str) {
+    let engine = DiagnosticEngine::new(
+        loaded_providers_from_factories(vec![Box::new(
+            carina_provider_mock::ConfiguredBuiltinMock::new(
+                Default::default(),
+                carina_provider_mock::MockScope::memory(),
+            ),
+        )]),
+        vec!["mock".into()],
+    );
+    let mut failures = Vec::new();
+    for case in loop_dot_cases::function_body::cases(row) {
+        let directory = Directory::new(&[]);
+        let root = directory.root.path();
+        case.write(root, false);
+        let dot = observe_fn_body_lsp(&engine, root, &case.opened);
+        let mut expected = case.lsp.clone();
+        expected.sort();
+        if dot != expected {
+            failures.push(format!(
+                "{}: dot actual {dot:?}; expected {expected:?}",
+                case.label
+            ));
+        }
+        if case.equivalent.is_some() {
+            case.write(root, true);
+            let bracket = observe_fn_body_lsp(&engine, root, &case.opened);
+            if bracket != expected {
+                failures.push(format!(
+                    "{}: subscript actual {bracket:?}; expected {expected:?}",
+                    case.label
+                ));
+            }
+            if dot != bracket {
+                failures.push(format!(
+                    "{}: dot {dot:?} != subscript {bracket:?}",
+                    case.label
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn fn_body_dot_1_1_called_keyed_children() {
+    run_fn_body_dot_row("1-1");
+}
+
+#[test]
+fn fn_body_dot_1_2_sibling_loop() {
+    run_fn_body_dot_row("1-2");
+}
+
+#[test]
+fn fn_body_dot_1_3_loop_after_caller() {
+    run_fn_body_dot_row("1-3");
+}
+
+#[test]
+fn fn_body_dot_1_4_deferred_argument() {
+    run_fn_body_dot_row("1-4");
+}
+
+#[test]
+fn fn_body_dot_1_5_sibling_deferred_provenance() {
+    run_fn_body_dot_row("1-5");
+}
+
+#[test]
+fn fn_body_dot_1_6_uncalled() {
+    run_fn_body_dot_row("1-6");
+}
+
+#[test]
+fn fn_body_dot_1_7_tag_subscript() {
+    run_fn_body_dot_row("1-7");
+}
+
+#[test]
+fn fn_body_dot_1_8_attribute_named_key() {
+    run_fn_body_dot_row("1-8");
+}
+
+#[test]
+fn fn_body_dot_1_9_bare_child_provenance() {
+    run_fn_body_dot_row("1-9");
+}
+
+#[test]
+fn fn_body_dot_1_10_whole_group_keeps_main() {
+    run_fn_body_dot_row("1-10");
+}
+
+#[test]
+fn fn_body_dot_2_1_called_default_keeps_main() {
+    run_fn_body_dot_row("2-1");
+}
+
+#[test]
+fn fn_body_dot_2_2_uncalled_default_keeps_main() {
+    run_fn_body_dot_row("2-2");
+}
+
+#[test]
+fn fn_body_dot_3_1_parameter_shadows_loop() {
+    run_fn_body_dot_row("3-1");
+}
+
+#[test]
+fn fn_body_dot_3_2_local_shadows_loop() {
+    run_fn_body_dot_row("3-2");
+}
+
+#[test]
+fn fn_body_dot_3_3_parameter_default_keeps_main() {
+    run_fn_body_dot_row("3-3");
+}
+
+#[test]
+fn fn_body_dot_3_4_local_initializer_reads_outer_loop() {
+    run_fn_body_dot_row("3-4");
+}
+
+#[test]
+fn fn_body_dot_3_5_alias_keeps_main() {
+    let engine = DiagnosticEngine::new(
+        loaded_providers_from_factories(vec![Box::new(
+            carina_provider_mock::ConfiguredBuiltinMock::new(
+                Default::default(),
+                carina_provider_mock::MockScope::memory(),
+            ),
+        )]),
+        vec!["mock".into()],
+    );
+    let directory = Directory::new(&[]);
+    let root = directory.root.path();
+    let case = loop_dot_cases::function_body::cases("3-5").remove(0);
+    case.write(root, false);
+    let path = root.join("main.crn");
+    let source = std::fs::read_to_string(&path).unwrap();
+    let actual = engine.analyze(&create_document_at(&source, path.clone()), Some(&path));
+    // Measured with detached main 1939dd134's carina-lsp: no errors, exactly
+    // these two warnings. Preserve the full output, including severity and ranges.
+    let expected = serde_json::json!([
+        {
+            "message": "Unused let binding 'r'. Consider using an anonymous resource instead.",
+            "range": {
+                "start": { "line": 3, "character": 4 },
+                "end": { "line": 3, "character": 5 }
+            },
+            "severity": 2,
+            "source": "carina"
+        },
+        {
+            "message": "for-loop binding 'k' is unused. Rename to '_' to suppress this warning.",
+            "range": {
+                "start": { "line": 0, "character": 19 },
+                "end": { "line": 0, "character": 20 }
+            },
+            "severity": 2,
+            "source": "carina"
+        }
+    ]);
+    assert_eq!(serde_json::to_value(actual).unwrap(), expected);
+}
+
+#[test]
+fn fn_body_dot_4_1_module_scope() {
+    run_fn_body_dot_row("4-1");
+}
+
+#[test]
+fn fn_body_dot_4_2_root_loop_is_not_visible() {
+    run_fn_body_dot_row("4-2");
+}
+
+#[test]
+fn fn_body_dot_5_1_called_rejections() {
+    run_fn_body_dot_row("5-1");
+}
+
+#[test]
+fn fn_body_dot_5_1_deferred_template_rejections() {
+    run_fn_body_dot_row("5-1-deferred-template");
+}
+
+#[test]
+fn fn_body_dot_5_1_sibling_call_rejections() {
+    run_fn_body_dot_row("5-1-sibling-call");
+}
+
+#[test]
+fn fn_body_dot_5_1_module_dotted_key_suggestions() {
+    run_fn_body_dot_row("5-1-dotted-key-module");
+}
+
+#[test]
+fn fn_body_dot_5_2_module_rejections() {
+    run_fn_body_dot_row("5-2");
+}
+
+#[test]
+fn fn_body_dot_5_3_uncalled_rejections() {
+    run_fn_body_dot_row("5-3");
+}
+
+// Row 5-4 opens each buffer with its real sibling files on disk.
+fn observe_fn_body_dot_5_4_lsp(
+    name: &str,
+) -> std::collections::BTreeMap<String, Vec<serde_json::Value>> {
+    let case = loop_dot_cases::function_body::deferred_call_case(name);
+    observe_deferred_call_lsp(name, &case)
+}
+
+fn observe_deferred_call_lsp(
+    name: &str,
+    case: &loop_dot_cases::function_body::DeferredCallCase,
+) -> std::collections::BTreeMap<String, Vec<serde_json::Value>> {
+    let engine = DiagnosticEngine::new(
+        loaded_providers_from_factories(vec![Box::new(
+            carina_provider_mock::ConfiguredBuiltinMock::new(
+                Default::default(),
+                carina_provider_mock::MockScope::memory(),
+            ),
+        )]),
+        vec!["mock".into()],
+    );
+    let directory = Directory::new(&[]);
+    let root = directory.root.path();
+    case.write(root);
+    let mut actual = std::collections::BTreeMap::new();
+    for owner in case.files.keys() {
+        let path = root.join(owner);
+        let source = std::fs::read_to_string(&path).unwrap();
+        let errors = engine
+            .analyze(&create_document_at(&source, path.clone()), Some(&path))
+            .into_iter()
+            .filter(|finding| finding.severity == Some(DiagnosticSeverity::ERROR))
+            .map(|finding| {
+                let mut value = serde_json::to_value(finding).unwrap();
+                // Deferred-template errors can embed the fixture's absolute path.
+                let message = value["message"].as_str().unwrap();
+                value["message"] = message.replace(root.to_str().unwrap(), "$ROOT").into();
+                value
+            })
+            .collect::<Vec<_>>();
+        actual.insert(owner.clone(), errors);
+    }
+    assert_eq!(actual, case.lsp_errors, "{name}");
+    actual
+}
+
+fn observe_fn_body_dot_5_5_lsp(name: &str) {
+    observe_deferred_call_lsp(
+        name,
+        &loop_dot_cases::function_body::deferred_template_case(name),
+    );
+}
+
+fn compare_fn_body_dot_5_4_lsp(layout: &str, iterable: &str) {
+    let mut dot = observe_fn_body_dot_5_4_lsp(&format!("dot_{layout}_{iterable}"));
+    let mut subscript = observe_fn_body_dot_5_4_lsp(&format!("subscript_{layout}_{iterable}"));
+    // Every full diagnostic was checked above. Messages, owners and starts
+    // agree, while the ends retain each expression's measured spelling length.
+    for diagnostics in [&mut dot, &mut subscript] {
+        for error in diagnostics.values_mut().flatten() {
+            error["range"].as_object_mut().unwrap().remove("end");
+        }
+    }
+    assert_eq!(dot, subscript, "{layout}, {iterable}");
+}
+
+#[test]
+fn fn_body_dot_5_4_dot_single_unknown() {
+    observe_fn_body_dot_5_4_lsp("dot_single_unknown");
+}
+
+#[test]
+fn fn_body_dot_5_4_dot_single_empty() {
+    observe_fn_body_dot_5_4_lsp("dot_single_empty");
+}
+
+#[test]
+fn fn_body_dot_5_4_dot_separate_unknown() {
+    observe_fn_body_dot_5_4_lsp("dot_separate_unknown");
+}
+
+#[test]
+fn fn_body_dot_5_4_dot_separate_empty() {
+    observe_fn_body_dot_5_4_lsp("dot_separate_empty");
+}
+
+#[test]
+fn fn_body_dot_5_4_subscript_single_unknown() {
+    observe_fn_body_dot_5_4_lsp("subscript_single_unknown");
+}
+
+#[test]
+fn fn_body_dot_5_4_subscript_single_empty() {
+    observe_fn_body_dot_5_4_lsp("subscript_single_empty");
+}
+
+#[test]
+fn fn_body_dot_5_4_subscript_separate_unknown() {
+    observe_fn_body_dot_5_4_lsp("subscript_separate_unknown");
+}
+
+#[test]
+fn fn_body_dot_5_4_subscript_separate_empty() {
+    observe_fn_body_dot_5_4_lsp("subscript_separate_empty");
+}
+
+#[test]
+fn fn_body_dot_5_4_indexed_a_single_unknown() {
+    observe_fn_body_dot_5_4_lsp("indexed_a_single_unknown");
+}
+
+#[test]
+fn fn_body_dot_5_4_indexed_a_separate_unknown() {
+    observe_fn_body_dot_5_4_lsp("indexed_a_separate_unknown");
+}
+
+#[test]
+fn fn_body_dot_5_4_map_zero_single_unknown() {
+    observe_fn_body_dot_5_4_lsp("map_zero_single_unknown");
+}
+
+#[test]
+fn fn_body_dot_5_4_map_zero_separate_unknown() {
+    observe_fn_body_dot_5_4_lsp("map_zero_separate_unknown");
+}
+
+#[test]
+fn fn_body_dot_5_4_map_3rd_single_unknown() {
+    observe_fn_body_dot_5_4_lsp("map_3rd_single_unknown");
+}
+
+#[test]
+fn fn_body_dot_5_4_map_3rd_separate_unknown() {
+    observe_fn_body_dot_5_4_lsp("map_3rd_separate_unknown");
+}
+
+#[test]
+fn fn_body_dot_5_4_dot_and_subscript_single_unknown() {
+    compare_fn_body_dot_5_4_lsp("single", "unknown");
+}
+
+#[test]
+fn fn_body_dot_5_4_dot_and_subscript_single_empty() {
+    compare_fn_body_dot_5_4_lsp("single", "empty");
+}
+
+#[test]
+fn fn_body_dot_5_4_dot_and_subscript_separate_unknown() {
+    compare_fn_body_dot_5_4_lsp("separate", "unknown");
+}
+
+#[test]
+fn fn_body_dot_5_4_dot_and_subscript_separate_empty() {
+    compare_fn_body_dot_5_4_lsp("separate", "empty");
+}
+
+#[test]
+fn fn_body_dot_5_5_noarg_single() {
+    observe_fn_body_dot_5_5_lsp("noarg_single");
+}
+
+#[test]
+fn fn_body_dot_5_5_noarg_separate() {
+    observe_fn_body_dot_5_5_lsp("noarg_separate");
+}
+
+#[test]
+fn fn_body_dot_5_5_constant_arg_single() {
+    observe_fn_body_dot_5_5_lsp("constant_arg_single");
+}
+
+#[test]
+fn fn_body_dot_5_5_constant_arg_separate() {
+    observe_fn_body_dot_5_5_lsp("constant_arg_separate");
+}
+
+#[test]
+fn fn_body_dot_5_5_loop_value_single() {
+    observe_fn_body_dot_5_5_lsp("loop_value_single");
+}
+
+#[test]
+fn fn_body_dot_5_5_loop_value_separate() {
+    observe_fn_body_dot_5_5_lsp("loop_value_separate");
+}
+
+#[test]
+fn fn_body_dot_5_5_loop_field_indexed_single() {
+    observe_fn_body_dot_5_5_lsp("loop_field_indexed_single");
+}
+
+#[test]
+fn fn_body_dot_5_5_loop_field_indexed_separate() {
+    observe_fn_body_dot_5_5_lsp("loop_field_indexed_separate");
+}
+
+#[test]
+fn fn_body_dot_5_5_loop_field_value_single() {
+    observe_fn_body_dot_5_5_lsp("loop_field_value_single");
+}
+
+#[test]
+fn fn_body_dot_5_5_loop_field_value_separate() {
+    observe_fn_body_dot_5_5_lsp("loop_field_value_separate");
+}
+
+#[test]
+fn fn_body_dot_5_5_body_let_single() {
+    observe_fn_body_dot_5_5_lsp("body_let_single");
+}
+
+#[test]
+fn fn_body_dot_5_5_body_let_separate() {
+    observe_fn_body_dot_5_5_lsp("body_let_separate");
+}
+
+#[test]
+fn fn_body_dot_5_5_body_resource_single() {
+    observe_fn_body_dot_5_5_lsp("body_resource_single");
+}
+
+#[test]
+fn fn_body_dot_5_5_body_resource_separate() {
+    observe_fn_body_dot_5_5_lsp("body_resource_separate");
+}
+
+#[test]
+fn fn_body_dot_5_5_two_constant_attrs_single() {
+    observe_fn_body_dot_5_5_lsp("two_constant_attrs_single");
+}
+
+#[test]
+fn fn_body_dot_5_5_two_constant_attrs_separate() {
+    observe_fn_body_dot_5_5_lsp("two_constant_attrs_separate");
+}
+
+#[test]
+fn fn_body_dot_5_5_two_value_attrs_single() {
+    observe_fn_body_dot_5_5_lsp("two_value_attrs_single");
+}
+
+#[test]
+fn fn_body_dot_5_5_two_value_attrs_separate() {
+    observe_fn_body_dot_5_5_lsp("two_value_attrs_separate");
+}
+
+#[test]
+fn fn_body_dot_5_5_nested_block_alias_single() {
+    observe_fn_body_dot_5_5_lsp("nested_block_alias_single");
+}
+
+#[test]
+fn fn_body_dot_5_5_nested_block_alias_separate() {
+    observe_fn_body_dot_5_5_lsp("nested_block_alias_separate");
+}
+
+#[test]
+fn fn_body_dot_5_5_server_added_list_single() {
+    observe_fn_body_dot_5_5_lsp("server_added_list_single");
+}
+
+#[test]
+fn fn_body_dot_5_5_server_added_list_separate() {
+    observe_fn_body_dot_5_5_lsp("server_added_list_separate");
+}
+
+#[test]
+fn fn_body_dot_5_5_interpolation_single() {
+    observe_fn_body_dot_5_5_lsp("interpolation_single");
+}
+
+#[test]
+fn fn_body_dot_5_5_interpolation_separate() {
+    observe_fn_body_dot_5_5_lsp("interpolation_separate");
+}
+
+#[test]
+fn fn_body_dot_5_5_pipe_single() {
+    observe_fn_body_dot_5_5_lsp("pipe_single");
+}
+
+#[test]
+fn fn_body_dot_5_5_pipe_separate() {
+    observe_fn_body_dot_5_5_lsp("pipe_separate");
+}
+
+#[test]
+fn fn_body_dot_5_5_promise_outside() {
+    observe_fn_body_dot_5_5_lsp("promise_outside");
+}
+
+#[test]
+fn fn_body_dot_5_5_promise_inside() {
+    observe_fn_body_dot_5_5_lsp("promise_inside");
+}
+
+#[test]
+fn fn_body_dot_6_unrelated_errors_keep_main() {
+    run_loop_dot_case_table(|row| matches!(row.id, "2-20" | "2-21" | "2-23" | "2-25"));
 }

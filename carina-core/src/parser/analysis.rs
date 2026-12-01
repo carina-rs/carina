@@ -964,6 +964,66 @@ pub struct AnalysisValueReference<B: BindingAddress = RelativeBindingName> {
     scope: AnalysisValueScope,
 }
 
+/// Shared missing-child wording for ordinary reference diagnostics and the
+/// validate demand on a function body. Scope projection uses parsed addresses.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::parser) struct UndefinedLoopChild {
+    name: String,
+    known: Vec<String>,
+}
+
+impl UndefinedLoopChild {
+    pub(in crate::parser) fn error(&self) -> super::ParseError {
+        super::ParseError::undefined_identifier(self.name.clone(), 0, self.known.clone())
+    }
+}
+
+impl std::fmt::Display for UndefinedLoopChild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error().fmt(f)
+    }
+}
+
+pub(in crate::parser) fn undefined_loop_child<'a>(
+    child: &str,
+    known: impl Iterator<Item = &'a str>,
+    scope: Option<&str>,
+) -> Option<UndefinedLoopChild> {
+    let known = known.collect::<Vec<_>>();
+    if known.contains(&child) {
+        return None;
+    }
+    let local_name = |name: &str| {
+        scope
+            .and_then(|scope| {
+                crate::resource::binding_address::decompose_binding_address(name)
+                    .and_then(|address| address.relative_to(scope))
+            })
+            .unwrap_or(name)
+            .to_owned()
+    };
+    Some(UndefinedLoopChild {
+        name: local_name(child),
+        known: known.into_iter().map(local_name).collect(),
+    })
+}
+
+/// Recognize an already-selected direct child using the loop's address
+/// authority. This does not grant dot authority to an isolated function.
+pub(in crate::parser) fn selected_loop_child_group<'a, B: BindingAddress>(
+    child: &B,
+    handles: &'a indexmap::IndexMap<B, crate::eval_value::UnexpandedStructuralHandle<B>>,
+) -> Option<&'a B> {
+    let address = crate::resource::binding_address::decompose_binding_address(child.as_str())?;
+    handles.values().find_map(|handle| {
+        let group = handle.loop_group()?;
+        let binding = group.binding();
+        let field = address.direct_key_of(binding.as_str())?;
+        let selected = crate::eval_value::select_dot(group, field).ok()?;
+        (selected.binding() == child).then_some(binding)
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AnalysisValueScope {
     Project,
@@ -3015,27 +3075,14 @@ where
         &self,
         reference: &AnalysisReference<B>,
     ) -> Option<crate::resource::SecretDiagnosticError<String>> {
-        let selected = self
-            .file
-            .parser_binding_metadata
-            .structural_handles()
-            .values()
-            .find_map(|handle| {
-                let group = handle.loop_group()?;
-                let prefix = format!("{}.", group.binding());
-                let field = reference.path.binding().strip_prefix(&prefix)?;
-                let child = crate::eval_value::select_dot(group, field).ok()?;
-                (child.binding() == reference.path.binding_address()).then_some(child)
-            })?;
+        selected_loop_child_group(
+            reference.path.binding_address(),
+            self.file.parser_binding_metadata.structural_handles(),
+        )?;
         let mut known = self.file.structural_binding_names();
         known.extend(self.file.variables.keys().map(String::as_str));
-        if known.contains(selected.binding().as_str()) {
-            return None;
-        }
-        Some(reference.render(|_| {
-            super::error::undefined_identifier_error(&known, selected.binding().to_string(), 0)
-                .to_string()
-        }))
+        let finding = undefined_loop_child(reference.path.binding(), known.iter().copied(), None)?;
+        Some(reference.render(|_| finding.to_string()))
     }
     /// A caller's missing-child diagnostic owns the same lookup failure after
     /// argument substitution. Other findings from the module remain independent.

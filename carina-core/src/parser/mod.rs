@@ -63,7 +63,8 @@ pub(crate) use resolve::resolve_resource_refs_in_session_unsealed;
 pub use resolve::{
     AnalysisResolutionError, DEFAULT_TAGS_ATTRIBUTE, PlanPreviewProviderConfigs,
     PlanProviderConfigurations, ProviderConfiguration, ProviderConfigurations,
-    ReadOnlyProviderConfig, ReadOnlyProviderConfigs, finalize_provider_configs_for_analysis,
+    ReadOnlyProviderConfig, ReadOnlyProviderConfigs, check_function_body_reference_scope,
+    finalize_provider_configs_for_analysis,
     resolve_expanded_provider_unresolved_attributes_for_analysis,
     resolve_provider_unresolved_attributes_for_analysis, resolve_resource_refs_from_analysis,
 };
@@ -155,7 +156,7 @@ pub use entry::{
     top_level_upstream_state_spans,
 };
 pub(crate) use entry::{
-    BindingSeed, parse_with_directory_context, top_level_argument_names,
+    BindingSeed, FunctionParseScope, parse_with_directory_context, top_level_argument_names,
     top_level_let_binding_names, top_level_user_functions_in_files,
 };
 #[cfg(test)]

@@ -557,20 +557,13 @@ fn indexed_loop_dot_reader_is_list_access_error_in_every_position() {
 }
 
 #[test]
-fn deferred_loop_function_value_chain_keeps_main_dot_and_subscript_errors() {
+fn deferred_loop_function_value_chain_dot_matches_subscript_provenance_errors() {
     let fixture = loop_reader_fixture("");
-    for (reader, expected, planning_error) in [
-        (
-            "children.a.name",
-            vec!["cannot apply access .a to keyed loop group"],
-            "Error: ./main.crn at line 3\nError: cannot apply access .a to keyed loop group\n",
-        ),
-        (
-            "children['a'].name",
-            vec!["missing dependency edge to children.a provenance in ./main.crn"; 2],
-            "Error: missing dependency edge to children.a provenance in ./main.crn\n",
-        ),
-    ] {
+    // #4597: function-returned references still lose provenance in this chain.
+    for reader in ["children['a'].name", "children.a.name"] {
+        let expected = vec!["missing dependency edge to children.a provenance in ./main.crn"; 2];
+        let planning_error =
+            "Error: missing dependency edge to children.a provenance in ./main.crn\n";
         write_file(
             fixture.path(),
             "main.crn",

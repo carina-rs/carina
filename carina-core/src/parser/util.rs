@@ -182,6 +182,12 @@ pub(crate) struct ExpressionDescent<'i> {
 }
 
 impl<'i> ExpressionDescent<'i> {
+    pub(crate) fn is_direct(&self) -> bool {
+        self.wrappers
+            .iter()
+            .all(|wrapper| wrapper.clone().into_inner().nth(1).is_none())
+    }
+
     pub(crate) fn primary(&self) -> pest::iterators::Pair<'i, Rule> {
         self.primary.clone()
     }

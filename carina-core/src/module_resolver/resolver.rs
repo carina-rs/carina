@@ -1435,6 +1435,12 @@ impl<'cfg, P: TypeResolutionPolicy> ModuleResolver<'cfg, P> {
             self.schemas,
             self.session.catalog(),
         );
+        if let Some(error) = crate::parser::check_function_body_reference_scope(&merged)
+            .into_iter()
+            .next()
+        {
+            return Err(ModuleError::Parse(error));
+        }
         if let Some(error) = merged.expression_report().first_error() {
             return Err(ModuleError::Parse(error));
         }

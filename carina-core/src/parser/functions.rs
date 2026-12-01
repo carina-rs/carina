@@ -3,7 +3,7 @@
 //! Extracted from `parser/mod.rs` per #2263 (part 2/2).
 
 use super::ast::{FnParam, PendingFunctionTypeCheck, TypeExpr, UserFunction, UserFunctionBody};
-use super::context::{ParseContext, next_pair};
+use super::context::{FunctionBodyLoopHeaders, ParseContext, next_pair};
 use super::error::{ParseError, ParseWarning};
 use super::types::parse_type_expr;
 use super::{ParsedFunctionArgument as FunctionArgument, ParsedValue as Value};
@@ -19,10 +19,92 @@ use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Only function parsing can grant the directory's loop authority to a body.
+/// Parameter parsing receives the original context, without this capability.
+pub(super) struct FunctionBodyContext<'a> {
+    headers: &'a FunctionBodyLoopHeaders,
+}
+
+impl<'a> FunctionBodyContext<'a> {
+    fn new(headers: &'a FunctionBodyLoopHeaders) -> Self {
+        Self { headers }
+    }
+
+    pub(super) fn loop_headers(&self) -> &FunctionBodyLoopHeaders {
+        self.headers
+    }
+}
+
+fn parse_fn_params(
+    pair: pest::iterators::Pair<Rule>,
+    name: &str,
+    ctx: &ParseContext,
+    warnings: &mut Vec<ParseWarning>,
+    preprocessed_file: &super::PreprocessedFile,
+) -> Result<Vec<FnParam>, ParseError> {
+    let mut params = Vec::new();
+    for param_pair in pair.into_inner() {
+        if param_pair.as_rule() == Rule::fn_param {
+            let mut param_inner = param_pair.into_inner();
+            let param_name = next_pair(&mut param_inner, "parameter name", "fn_param")?
+                .as_str()
+                .to_string();
+            let mut param_type = None;
+            let mut type_span = None;
+            let mut default = None;
+            for remaining in param_inner {
+                match remaining.as_rule() {
+                    Rule::type_expr => {
+                        type_span =
+                            Some(super::SourceSpan::from_pest(&remaining, preprocessed_file));
+                        param_type = Some(parse_type_expr(
+                            remaining,
+                            ctx.config,
+                            warnings,
+                            Some(preprocessed_file),
+                        )?);
+                    }
+                    _ => {
+                        let mut default_ctx = ctx.isolated();
+                        default_ctx.replace_shared_user_functions(Arc::clone(&ctx.user_functions));
+                        default_ctx
+                            .seeded_user_functions
+                            .extend(ctx.seeded_user_functions.iter().cloned());
+                        default = Some(
+                            crate::resource::PublicValue::admit(
+                                parse_expression(remaining, &default_ctx)?
+                                    .projection()
+                                    .expect("materialized parser expression")
+                                    .clone(),
+                            )
+                            .map_err(|error| ParseError::from_resolution(error.into(), 0))?,
+                        );
+                    }
+                }
+            }
+            if default.is_none() && params.iter().any(|p: &FnParam| p.default.is_some()) {
+                return Err(ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
+                    format!(
+                        "in function '{name}': required parameter '{param_name}' cannot follow optional parameter"
+                    ),
+                )));
+            }
+            params.push(FnParam {
+                name: param_name,
+                param_type,
+                type_span,
+                default,
+            });
+        }
+    }
+    Ok(params)
+}
+
 /// Parse a user-defined function definition
 pub(super) fn parse_fn_def(
     pair: pest::iterators::Pair<Rule>,
     ctx: &ParseContext,
+    loop_headers: &FunctionBodyLoopHeaders,
     warnings: &mut Vec<ParseWarning>,
     preprocessed_file: &super::PreprocessedFile,
 ) -> Result<UserFunction, ParseError> {
@@ -37,65 +119,7 @@ pub(super) fn parse_fn_def(
     let mut params = Vec::new();
     let next = next_pair(&mut inner, "fn_params or fn_body", "fn_def")?;
     let next_token = if next.as_rule() == Rule::fn_params {
-        // Parse parameter list
-        for param_pair in next.into_inner() {
-            if param_pair.as_rule() == Rule::fn_param {
-                let mut param_inner = param_pair.into_inner();
-                let param_name = next_pair(&mut param_inner, "parameter name", "fn_param")?
-                    .as_str()
-                    .to_string();
-                // Parse optional type annotation (: type_expr)
-                let mut param_type = None;
-                let mut type_span = None;
-                let mut default = None;
-                for remaining in param_inner {
-                    match remaining.as_rule() {
-                        Rule::type_expr => {
-                            type_span =
-                                Some(super::SourceSpan::from_pest(&remaining, preprocessed_file));
-                            param_type = Some(parse_type_expr(
-                                remaining,
-                                ctx.config,
-                                warnings,
-                                Some(preprocessed_file),
-                            )?);
-                        }
-                        _ => {
-                            // This is the default expression
-                            let mut default_ctx = ctx.isolated();
-                            default_ctx
-                                .replace_shared_user_functions(Arc::clone(&ctx.user_functions));
-                            default_ctx
-                                .seeded_user_functions
-                                .extend(ctx.seeded_user_functions.iter().cloned());
-                            default = Some(
-                                crate::resource::PublicValue::admit(
-                                    parse_expression(remaining, &default_ctx)?
-                                        .projection()
-                                        .expect("materialized parser expression")
-                                        .clone(),
-                                )
-                                .map_err(|error| ParseError::from_resolution(error.into(), 0))?,
-                            );
-                        }
-                    }
-                }
-                // Validate: required params must come before optional params
-                if default.is_none() && params.iter().any(|p: &FnParam| p.default.is_some()) {
-                    return Err(ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
-                        format!(
-                            "in function '{name}': required parameter '{param_name}' cannot follow optional parameter"
-                        ),
-                    )));
-                }
-                params.push(FnParam {
-                    name: param_name,
-                    param_type,
-                    type_span,
-                    default,
-                });
-            }
-        }
+        params = parse_fn_params(next, &name, ctx, warnings, preprocessed_file)?;
         next_pair(&mut inner, "type_expr or fn_body", "fn_def")?
     } else {
         next
@@ -118,7 +142,8 @@ pub(super) fn parse_fn_def(
 
     // Create a context where parameters are registered as variables
     // so that param references in the body are resolved as variable refs
-    let mut body_ctx = ctx.isolated();
+    let body_context = FunctionBodyContext::new(loop_headers);
+    let mut body_ctx = ctx.for_function_body(&body_context);
     body_ctx.replace_shared_user_functions(Arc::clone(&ctx.user_functions));
     body_ctx
         .seeded_user_functions

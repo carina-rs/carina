@@ -14300,6 +14300,7 @@ fn resolve_file_block_names<
                 id,
                 attributes,
                 declaration,
+                authored_slots: _,
             } => {
                 conflicts.extend(resolve_managed_attribute_block_names(
                     id,
@@ -14407,6 +14408,7 @@ where
                 id,
                 attributes,
                 declaration,
+                authored_slots: _,
             } => {
                 let authored_attributes =
                     managed_resource_by_id(authored, id).map(|resource| &resource.attributes);
