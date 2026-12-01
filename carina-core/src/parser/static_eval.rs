@@ -7,6 +7,7 @@
 use super::ProviderContext;
 use super::error::ParseError;
 use crate::eval_value::EvalValue;
+use crate::parser::ParseErrorLeaf;
 use crate::parser::{ParsedFunctionArgument as FunctionArgument, ParsedValue as Value};
 use crate::resource::{
     AccessMissPolicy, AuthoredConcreteValue as ConcreteValue,
@@ -80,14 +81,14 @@ pub(crate) enum IfConditionDecisionError {
 impl IfConditionDecisionError {
     pub(crate) fn into_parse_error(self, line: usize) -> ParseError {
         match self {
-            Self::Runtime => ParseError::InvalidExpression {
+            Self::Runtime => ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line,
                 message: RUNTIME_IF_CONDITION_MESSAGE.to_string(),
-            },
-            Self::NonBool(description) => ParseError::InvalidExpression {
+            }),
+            Self::NonBool(description) => ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line,
                 message: format!("if condition must be a Bool value, got: {description}"),
-            },
+            }),
             Self::Evaluation(error) => error,
         }
     }
@@ -209,13 +210,13 @@ pub(crate) fn evaluate_static_value(
                 .map(|proof| proof.into_classification())
                 .is_ok_and(|knowledge| knowledge.permits_static_evaluation())
             {
-                return Err(ParseError::InvalidExpression {
+                return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line: 0,
                     message: format!(
                         "for iterable function call '{name}' depends on a runtime value; \
                          all arguments must be statically known at parse time"
                     ),
-                });
+                }));
             }
             // Recursively evaluate any nested FunctionCall arguments
             let evaluated_args: Result<Vec<FunctionArgument>, ParseError> = args
@@ -235,9 +236,11 @@ pub(crate) fn evaluate_static_value(
                 config,
                 source_line,
             )
-            .map_err(|e| ParseError::InvalidExpression {
-                line: 0,
-                message: format!("for iterable function call '{name}' failed: {e}"),
+            .map_err(|e| {
+                ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                    line: 0,
+                    message: format!("for iterable function call '{name}' failed: {e}"),
+                })
             })?;
             result
                 .into_value()
@@ -254,13 +257,13 @@ pub(crate) fn evaluate_static_value(
                 .map(|proof| proof.into_classification())
                 .is_ok_and(|knowledge| knowledge.permits_static_evaluation())
             {
-                return Err(ParseError::InvalidExpression {
+                return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line: source_line.get().unwrap_or(function.body.source_line),
                     message: format!(
                         "for iterable function call '{}' depends on a runtime value; all arguments must be statically known at parse time",
                         function.name
                     ),
-                });
+                }));
             }
             let line = source_line.get().unwrap_or(function.body.source_line);
             let evaluated_args = args
@@ -282,9 +285,11 @@ pub(crate) fn evaluate_static_value(
             let base = evaluate_static_value(access.base().clone(), config)?;
             access
                 .rebuild_with_base(base, AccessMissPolicy::Error)
-                .map_err(|error| ParseError::InvalidExpression {
-                    line: access.source_line(),
-                    message: error.to_string(),
+                .map_err(|error| {
+                    ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                        line: access.source_line(),
+                        message: error.to_string(),
+                    })
                 })
         }
         Value::Deferred(DeferredValue::IntegerArithmetic(expression)) => {
@@ -300,10 +305,10 @@ pub(crate) fn evaluate_static_value(
             reason,
             source_line,
             ..
-        }) => Err(ParseError::InvalidExpression {
+        }) => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: source_line.get().unwrap_or(0),
             message: format!("{name}(): {reason}"),
-        }),
+        })),
         value @ Value::Concrete(
             ConcreteValue::String(_)
             | ConcreteValue::EnumIdentifier(_)

@@ -1,6 +1,7 @@
 //! HEAD's three failure modes and strict deferred-body checks are contracts.
 use super::*;
 use crate::builtins::BuiltinFunction;
+use crate::parser::ParseErrorLeaf;
 use crate::parser::ast::with_user_function_binding_map_count;
 use crate::resource::{FunctionArgument, same_plain_representation};
 
@@ -1474,11 +1475,13 @@ fn inspect_4495_assert_required(value: Value, expected: Option<(usize, &str, boo
             format!("Invalid expression at line {line}: {message}")
         );
         if secret {
-            assert!(matches!(error, ParseError::InsideSecret { line: actual } if actual == line));
+            assert!(
+                matches!(error, ParseError::Leaf(ParseErrorLeaf::InsideSecret { line: actual }) if actual == line)
+            );
             assert!(!format!("{error:?}").contains("private-4495"));
         } else {
             assert!(
-                matches!(error, ParseError::InvalidExpression { line: actual, .. } if actual == line)
+                matches!(error, ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line: actual, .. }) if actual == line)
             );
         }
     } else {
@@ -1638,7 +1641,7 @@ fn inspect_4495_required_interpolation_order_masking_auxiliary_and_coalesce_pins
     );
     assert!(matches!(
         error,
-        ParseError::InvalidExpression { line: 51, .. }
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line: 51, .. })
     ));
 }
 
@@ -1673,7 +1676,7 @@ fn inspect_4495_evaluated_body_failure_and_authored_secret_result_pins() {
     );
     assert!(matches!(
         diagnostic.detail(),
-        ParseError::InvalidExpression { line: 2, .. }
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line: 2, .. })
     ));
     assert_eq!(
         error.to_string(),
@@ -1769,6 +1772,6 @@ fn inspect_4495_required_directory_attempted_input_pin() {
     );
     assert!(matches!(
         first,
-        ParseError::InvalidExpression { line: 2, .. }
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line: 2, .. })
     ));
 }

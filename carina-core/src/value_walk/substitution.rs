@@ -3,6 +3,7 @@
 //! inside the kernel. Owners supply inventories, never protected-child callbacks.
 
 use super::*;
+use crate::parser::ParseErrorLeaf;
 mod functions;
 mod modules;
 use crate::{
@@ -87,10 +88,10 @@ pub(super) trait ParserRewrite<B: BindingAddress> {
         access
             .rebuild_with_base(base, crate::resource::AccessMissPolicy::Error)
             .map_err(|error| {
-                self.error(ParseError::InvalidExpression {
+                self.error(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line: access.source_line(),
                     message: error.to_string(),
-                })
+                }))
             })
     }
     fn arithmetic(
@@ -208,9 +209,10 @@ impl<'a, B: BindingAddress, R: ParserRewrite<B>> ParserTransform<'a, R, R::Error
     }
 
     fn take_error(&mut self, error: WalkError) -> R::Error {
-        self.error
-            .take()
-            .unwrap_or_else(|| self.policy.error(ParseError::ValueWalk(error)))
+        self.error.take().unwrap_or_else(|| {
+            self.policy
+                .error(ParseError::Leaf(ParseErrorLeaf::ValueWalk(error)))
+        })
     }
 
     fn operand(

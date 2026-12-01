@@ -1,3 +1,4 @@
+use crate::parser::ParseErrorLeaf;
 use crate::resource::InsideSecret;
 
 mod refinement_bounds;
@@ -6571,13 +6572,13 @@ fn round8_struct_field_and_binding_suggestions_do_not_invent_id_suffix() {
         vec!["ip_id".to_string()],
     );
     match binding_error {
-        crate::parser::ParseError::UndefinedIdentifier {
+        crate::parser::ParseError::Leaf(ParseErrorLeaf::UndefinedIdentifier {
             name,
             line: _,
             span: _,
             suggestion,
             in_scope,
-        } => {
+        }) => {
             assert_eq!(name, "ip");
             assert_eq!(suggestion, None);
             assert_eq!(in_scope, ["ip_id"]);

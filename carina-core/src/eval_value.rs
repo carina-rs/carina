@@ -20,6 +20,7 @@
 //!
 //! See #2230 for the design discussion.
 
+use crate::parser::ParseErrorLeaf;
 use crate::parser::{PendingValueSlot, ResourceTypePath};
 use crate::resource::{
     AbsoluteBindingAddress, BindingAddress, DiagnosticSourceSpan, LoopSlot, NoPlaceholder,
@@ -498,9 +499,9 @@ impl<B: BindingAddress> UnexpandedStructuralHandle<B> {
             ) && matches!(index, Subscript::Int { .. })
             {
                 return Err(ParseError::AtElement(Box::new(
-                    ParseError::ValueKeyedSubscript {
+                    ParseError::Leaf(ParseErrorLeaf::ValueKeyedSubscript {
                         span: location.span(),
-                    }
+                    })
                     .into_element_at(location),
                 )));
             }
@@ -517,9 +518,11 @@ impl<B: BindingAddress> UnexpandedStructuralHandle<B> {
             crate::resource::AccessMissPolicy::Error,
         )
         .and_then(crate::resource::ValuePathSegmentResult::into_value)
-        .map_err(|error| ParseError::InvalidExpression {
-            line,
-            message: error.to_string(),
+        .map_err(|error| {
+            ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                line,
+                message: error.to_string(),
+            })
         })
     }
 

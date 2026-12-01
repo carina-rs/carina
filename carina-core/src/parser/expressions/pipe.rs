@@ -7,6 +7,7 @@
 //! final `EvalValue` to a `Value` at the type boundary.
 
 use crate::eval_value::EvalValue;
+use crate::parser::ParseErrorLeaf;
 use crate::parser::ParsedValue as Value;
 use crate::parser::context::ExpressionMode;
 use crate::parser::expressions::integer_arithmetic::parse_additive_expr_with_mode;
@@ -97,11 +98,11 @@ pub(crate) fn apply_pipe_step(
             }
 
             let builtin = crate::builtins::Builtin::from_name(&func_name).ok_or_else(|| {
-                ParseError::UnknownFunction {
+                ParseError::Leaf(ParseErrorLeaf::UnknownFunction {
                     name: func_name.clone(),
                     line,
                     column,
-                }
+                })
             })?;
 
             if let Some(arity) = crate::builtins::builtin_arity(&func_name)
@@ -114,9 +115,11 @@ pub(crate) fn apply_pipe_step(
                     ctx.config,
                     line.into(),
                 )
-                .map_err(|message| ParseError::InvalidExpression {
-                    line,
-                    message: format!("{func_name}(): {message}"),
+                .map_err(|message| {
+                    ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                        line,
+                        message: format!("{func_name}(): {message}"),
+                    })
                 });
             }
             crate::parser::functions::construct_builtin_call(builtin, eval_args, ctx, line)
@@ -309,22 +312,22 @@ fn combine_compose_operands_inner(
     rhs: EvalValue,
 ) -> Result<EvalValue, ParseError> {
     if !value.is_closure() {
-        return Err(ParseError::InvalidExpression {
+        return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: 0,
             message: format!(
                 "left side of >> must be a Closure (partially applied function), got {}",
                 eval_type_name(&value)
             ),
-        });
+        }));
     }
     if !rhs.is_closure() {
-        return Err(ParseError::InvalidExpression {
+        return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: 0,
             message: format!(
                 "right side of >> must be a Closure (partially applied function), got {}",
                 eval_type_name(&rhs)
             ),
-        });
+        }));
     }
 
     let functions = if let EvalValue::Closure {
@@ -374,9 +377,11 @@ pub(super) fn parse_public_pipe_prefix<'i>(
             let mut inner = pair.into_inner();
             let compose = next_pair(&mut inner, "compose expression", "pipe expression")?;
             let mut calls = inner.collect::<Vec<_>>();
-            let last = calls.pop().ok_or_else(|| ParseError::InvalidExpression {
-                line,
-                message: "expected a final pipe call".into(),
+            let last = calls.pop().ok_or_else(|| {
+                ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                    line,
+                    message: "expected a final pipe call".into(),
+                })
             })?;
             let mut value = parse_compose_expr_with_mode(compose, ctx, &ExpressionMode::untyped())?;
             for call in calls {

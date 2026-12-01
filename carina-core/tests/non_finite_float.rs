@@ -1,3 +1,4 @@
+use carina_core::parser::ParseErrorLeaf;
 use std::path::Path;
 
 use carina_core::parser::{FloatLiteralError, ParseError, ProviderContext, parse_file};
@@ -33,10 +34,10 @@ fn assert_overflow_rejected(source: &str, literal_line: usize) {
         inner = match inner {
             ParseError::Located { error, .. } => error,
             ParseError::AtElement(finding) => finding.detail(),
-            ParseError::InvalidFloatLiteral {
+            ParseError::Leaf(ParseErrorLeaf::InvalidFloatLiteral {
                 line,
                 source: FloatLiteralError::NonFinite(source),
-            } => {
+            }) => {
                 assert_eq!(*line, literal_line);
                 assert_eq!(*source, expected_category);
                 assert!(

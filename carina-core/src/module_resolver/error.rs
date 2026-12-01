@@ -2,7 +2,7 @@
 
 use crate::parser::{
     ModuleCallId, ParseDiagnostic, ParseDiagnosticLocation, ParseDiagnosticStyle, ParseError,
-    ParseErrorLayer, ParserDiagnostic,
+    ParseErrorLayer, ParseErrorLeaf, ParserDiagnostic,
 };
 use crate::validation::typecheck::TypeExprValueError;
 use std::path::{Path, PathBuf};
@@ -538,7 +538,7 @@ impl ModuleError {
                 ),
                 ParseErrorLayer::AtElement { .. }
                 | ParseErrorLayer::DeferredForBodyTemplate { .. }
-                | ParseErrorLayer::Leaf => format!(
+                | ParseErrorLayer::Leaf(_) => format!(
                     "Parse error: {}",
                     display_parse_error_relative_to(error, root)
                 ),
@@ -668,7 +668,7 @@ impl ModuleError {
                 ParseErrorLayer::Located { .. }
                 | ParseErrorLayer::AtElement { .. }
                 | ParseErrorLayer::DeferredForBodyTemplate { .. }
-                | ParseErrorLayer::Leaf => {
+                | ParseErrorLayer::Leaf(_) => {
                     map_parser_messages(error.diagnostics(error.source_file(), style), |message| {
                         format!("Parse error: {message}")
                     })
@@ -780,11 +780,41 @@ fn parse_error_is_deferred_for_body_rejection(error: &ParseError) -> bool {
             parse_error_is_deferred_for_body_rejection(inner)
         }
         ParseErrorLayer::DeferredForBodyTemplate { .. } => false,
-        ParseErrorLayer::Leaf => matches!(
-            error,
-            ParseError::DeferredForBodyUnsupported(_)
-                | ParseError::UndefinedDeferredIterable { .. }
-        ),
+        ParseErrorLayer::Leaf(leaf) => match leaf {
+            ParseErrorLeaf::DeferredForBodyUnsupported(_)
+            | ParseErrorLeaf::UndefinedDeferredIterable { .. } => true,
+            ParseErrorLeaf::RetainedEvidence(_)
+            | ParseErrorLeaf::InsideSecret { .. }
+            | ParseErrorLeaf::SecretInConstraint { .. }
+            | ParseErrorLeaf::InterpolationInConstraintString { .. }
+            | ParseErrorLeaf::UnavailableSecret(_)
+            | ParseErrorLeaf::ValueWalk(_)
+            | ParseErrorLeaf::ProtectedFile(_)
+            | ParseErrorLeaf::Syntax(_)
+            | ParseErrorLeaf::RequireOutsideArguments { .. }
+            | ParseErrorLeaf::InvalidExpression { .. }
+            | ParseErrorLeaf::ForKey(_)
+            | ParseErrorLeaf::ValueKeyedSubscript { .. }
+            | ParseErrorLeaf::ForIterableShape { .. }
+            | ParseErrorLeaf::InvalidAuthoredExpression { .. }
+            | ParseErrorLeaf::Evaluation { .. }
+            | ParseErrorLeaf::InvalidFloatLiteral { .. }
+            | ParseErrorLeaf::IntegerArithmetic { .. }
+            | ParseErrorLeaf::UnboundLoopRead { .. }
+            | ParseErrorLeaf::UnresolvedDeclarationType { .. }
+            | ParseErrorLeaf::UnknownFunction { .. }
+            | ParseErrorLeaf::ReservedResourceAttribute { .. }
+            | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
+            | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
+            | ParseErrorLeaf::InvalidResourceIdentity { .. }
+            | ParseErrorLeaf::InvalidResourceType(_)
+            | ParseErrorLeaf::DuplicateBinding { .. }
+            | ParseErrorLeaf::UndefinedIdentifier { .. }
+            | ParseErrorLeaf::InternalError { .. }
+            | ParseErrorLeaf::RecursiveFunction(_)
+            | ParseErrorLeaf::CyclicLetBinding { .. }
+            | ParseErrorLeaf::UserFunctionError(_) => false,
+        },
     }
 }
 
@@ -806,7 +836,7 @@ fn display_parse_error_relative_to(error: &ParseError, root: &Path) -> String {
             display_source_path_relative_to(path, root),
             display_parse_error_relative_to(inner, root),
         ),
-        ParseErrorLayer::DeferredForBodyTemplate { .. } | ParseErrorLayer::Leaf => {
+        ParseErrorLayer::DeferredForBodyTemplate { .. } | ParseErrorLayer::Leaf(_) => {
             crate::executor::render_error_chain(error)
         }
     }
@@ -847,10 +877,10 @@ mod tests {
                         error: Box::new(ParseError::AtElement(Box::new(
                             crate::parser::Located::new(
                                 location,
-                                ParseError::InvalidExpression {
+                                ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                                     line: 2,
                                     message: "public failure".into(),
-                                },
+                                }),
                             ),
                         ))),
                     },

@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::ParseErrorLeaf;
 use crate::resource::{BindingAddress, ConcreteValue, DeferredValue, Value, ValueKind};
 
 // Exercise the retained owned engine directly; there is no public Transform root.
@@ -2480,7 +2481,10 @@ fn parser_substitution_keeps_nested_call_error_location_and_protection() {
     )
     .unwrap_err();
     assert!(
-        matches!(error, ParseError::InvalidExpression { line: 29, .. }),
+        matches!(
+            error,
+            ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line: 29, .. })
+        ),
         "{error}"
     );
     let error = crate::value_walk::substitute_function_parameters(
@@ -2585,9 +2589,9 @@ fn parser_policy_selection_preserves_secret_and_does_not_evaluate_inactive_opera
             _: &LeafInput<'_, Transform, ParserPlaceholder, RelativeBindingName>,
             _: RewritePosition,
         ) -> Result<Option<AuthoredValue>, ParseError> {
-            Err(ParseError::UserFunctionError(
+            Err(ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
                 "private-inactive-operand".into(),
-            ))
+            )))
         }
         fn select(
             &mut self,

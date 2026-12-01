@@ -1,6 +1,8 @@
 //! Buffer syntax errors and local style lints. No raw constructor is visible
 //! to analysis checks; merged findings must enter `render_merged`.
 use super::*;
+#[cfg(test)]
+use carina_core::parser::ParseErrorLeaf;
 
 pub(super) fn render_document_parse_errors(doc: &crate::document::Document) -> Vec<Diagnostic> {
     doc.parse_error()
@@ -485,14 +487,14 @@ mod tests {
         >::InvalidStage {
             operation: "known-value projection",
         };
-        let typed = carina_core::parser::ParseError::Evaluation {
+        let typed = carina_core::parser::ParseError::Leaf(ParseErrorLeaf::Evaluation {
             line: 7,
             error: Box::new(cause.into()),
-        };
-        let original = carina_core::parser::ParseError::InvalidExpression {
+        });
+        let original = carina_core::parser::ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: 7,
             message: "known-value projection is not valid at this resolution boundary".into(),
-        };
+        });
         assert_eq!(
             super::parse_error_to_diagnostics(&typed),
             super::parse_error_to_diagnostics(&original)

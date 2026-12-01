@@ -6,6 +6,7 @@
 //! access chains, and value-position `if` expressions.
 
 use crate::eval_value::{EvalValue, UnexpandedStructuralHandleMetadata};
+use crate::parser::ParseErrorLeaf;
 use crate::parser::ParsedValue as Value;
 use crate::parser::context::{ExpressionMode, ParseBindingRef};
 use crate::parser::expressions::if_expr::parse_if_value_expr_with_mode;
@@ -37,12 +38,12 @@ pub(crate) fn parse_duration_secs(src: &str, line: usize) -> Result<u64, ParseEr
     let unit_start = src
         .find(|c: char| !c.is_ascii_digit())
         .expect("grammar guarantees a non-digit unit suffix");
-    let n: u64 = src[..unit_start]
-        .parse()
-        .map_err(|e| ParseError::InvalidExpression {
+    let n: u64 = src[..unit_start].parse().map_err(|e| {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: format!("invalid duration integer in {src:?}: {e}"),
-        })?;
+        })
+    })?;
     let multiplier: u64 = match &src[unit_start..] {
         "s" | "sec" | "second" | "seconds" => 1,
         "m" | "min" | "minute" | "minutes" => 60,
@@ -52,17 +53,18 @@ pub(crate) fn parse_duration_secs(src: &str, line: usize) -> Result<u64, ParseEr
         // a typed parse error rather than a panic so the binary stays
         // up while the developer fills in the multiplier.
         other => {
-            return Err(ParseError::InvalidExpression {
+            return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line,
                 message: format!("duration unit {other:?} is not supported by this build"),
-            });
+            }));
         }
     };
-    n.checked_mul(multiplier)
-        .ok_or_else(|| ParseError::InvalidExpression {
+    n.checked_mul(multiplier).ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: format!("duration {src} overflows u64 seconds"),
         })
+    })
 }
 
 pub(crate) fn parse_duration_literal(src: &str, line: usize) -> Result<Value, ParseError> {
@@ -86,26 +88,28 @@ pub(crate) fn subscript_from_value(
     >,
     line: usize,
 ) -> Result<Subscript, ParseError> {
-    let invalid = || ParseError::InvalidExpression {
-        line,
-        message: format!(
-            "index access key must be an integer or string, got {}",
-            crate::ValueDescription::of(
-                crate::resource::knowledge::ClassifiedRef::<
-                    crate::resource::ParserPlaceholder,
-                    RelativeBindingName,
-                >::Known(value)
-                .diagnostic_value()
-            )
-        ),
+    let invalid = || {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+            line,
+            message: format!(
+                "index access key must be an integer or string, got {}",
+                crate::ValueDescription::of(
+                    crate::resource::knowledge::ClassifiedRef::<
+                        crate::resource::ParserPlaceholder,
+                        RelativeBindingName,
+                    >::Known(value)
+                    .diagnostic_value()
+                )
+            ),
+        })
     };
     value.visit(
         |view| match view {
             crate::resource::knowledge::KnownView::Int(n) if n < 0 => {
-                Err(ParseError::InvalidExpression {
+                Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line,
                     message: format!("index access key must be non-negative, got {n}"),
-                })
+                }))
             }
             crate::resource::knowledge::KnownView::Int(n) => Ok(Subscript::Int { index: n }),
             crate::resource::knowledge::KnownView::String(s) => {
@@ -138,13 +142,13 @@ fn parse_index_subscript(
     {
         return subscript_from_value(&known, line);
     }
-    Err(ParseError::InvalidExpression {
+    Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
         line,
         message: format!(
             "index access key must be an integer or string, got {}",
             crate::ValueDescription::of(value)
         ),
-    })
+    }))
 }
 
 pub(crate) fn parse_postfix_path_segment(
@@ -161,10 +165,10 @@ pub(crate) fn parse_postfix_path_segment(
                 name: ident.as_str().to_string(),
             })
         }
-        other => Err(ParseError::InternalError {
+        other => Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
             expected: "field or index access".to_string(),
             context: format!("postfix expression contained {other:?}"),
-        }),
+        })),
     }
 }
 
@@ -193,12 +197,12 @@ pub(crate) fn apply_postfix_path_segment(
             metadata,
         } => {
             if metadata.is_handle() {
-                return Err(ParseError::InvalidExpression {
+                return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line,
                     message: format!(
                         "cannot apply access {step} to a resource handle inside a computed value"
                     ),
-                });
+                }));
             }
             let selected_metadata = metadata.select(&step);
             return apply_value_path_segment(
@@ -209,9 +213,11 @@ pub(crate) fn apply_postfix_path_segment(
             )
             .and_then(ValuePathSegmentResult::into_value)
             .map(|value| EvalValue::computed(value, selected_metadata))
-            .map_err(|error| ParseError::InvalidExpression {
-                line,
-                message: error.to_string(),
+            .map_err(|error| {
+                ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                    line,
+                    message: error.to_string(),
+                })
             });
         }
         EvalValue::DeferredForValue { binding, slot } => {
@@ -224,21 +230,23 @@ pub(crate) fn apply_postfix_path_segment(
             remaining_arity,
             ..
         } => {
-            return Err(ParseError::InvalidExpression {
+            return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line,
                 message: format!(
                     "cannot apply access {step} to partial application '{name}' \
                      (still needs {remaining_arity} argument(s))"
                 ),
-            });
+            }));
         }
     };
     apply_value_path_segment(base, step, line, AccessMissPolicy::Error)
         .and_then(ValuePathSegmentResult::into_value)
         .map(EvalValue::from_value)
-        .map_err(|error| ParseError::InvalidExpression {
-            line,
-            message: error.to_string(),
+        .map_err(|error| {
+            ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                line,
+                message: error.to_string(),
+            })
         })
 }
 
@@ -727,10 +735,10 @@ fn parse_primary_eval_with_mode_inner(
     match inner.as_rule() {
         Rule::resource_expr => {
             // Resource expressions cannot be used as attribute values (only valid in top-level let bindings)
-            Err(ParseError::InvalidExpression {
+            Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line: 0,
                 message: "Resource expressions can only be used in let bindings".to_string(),
-            })
+            }))
         }
         Rule::namespaced_id => parse_namespaced_id_value(inner, ctx, Vec::new()),
         Rule::subscripted_id => {
@@ -775,13 +783,12 @@ fn parse_primary_eval_with_mode_inner(
             )))
         }
         Rule::number => {
-            let n: i64 = inner
-                .as_str()
-                .parse()
-                .map_err(|e| ParseError::InvalidExpression {
+            let n: i64 = inner.as_str().parse().map_err(|e| {
+                ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line: inner.line_col().0,
                     message: format!("integer literal out of range: {e}"),
-                })?;
+                })
+            })?;
             Ok(EvalValue::from_value(Value::Concrete(ConcreteValue::Int(
                 n,
             ))))
@@ -893,17 +900,19 @@ fn parse_primary_eval_with_mode_inner(
                     ctx.config,
                     line.into(),
                 )
-                .map_err(|e| ParseError::InvalidExpression {
-                    line,
-                    message: format!("{}(): {}", func_name, e),
+                .map_err(|e| {
+                    ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                        line,
+                        message: format!("{}(): {}", func_name, e),
+                    })
                 });
             }
 
-            let builtin = builtin.ok_or(ParseError::UnknownFunction {
+            let builtin = builtin.ok_or(ParseError::Leaf(ParseErrorLeaf::UnknownFunction {
                 name: func_name,
                 line,
                 column,
-            })?;
+            }))?;
 
             crate::parser::functions::construct_builtin_call(builtin, eval_args, ctx, line)
         }
@@ -1012,11 +1021,11 @@ fn parse_primary_eval_with_mode_inner(
                         }
                         Rule::field_access => {
                             if !subscripts.is_empty() {
-                                return Err(ParseError::InvalidExpression {
+                                return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                                     line,
                                     message: "field access after index access is not supported"
                                         .to_string(),
-                                });
+                                }));
                             }
                             in_field_phase = true;
                             let field_ident =
@@ -1065,16 +1074,16 @@ fn parse_primary_eval_with_mode_inner(
         | Rule::upstream_state_expr
         | Rule::provider_expr
         | Rule::for_expr
-        | Rule::module_call => Err(ParseError::InvalidExpression {
+        | Rule::module_call => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: ctx.original_position(&inner)?.line(),
             message: format!(
                 "structural {:?} expression reached ordinary value lowering",
                 inner.as_rule()
             ),
-        }),
-        other => Err(ParseError::InternalError {
+        })),
+        other => Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
             expected: "a supported primary value".to_string(),
             context: format!("primary expression contained {other:?}"),
-        }),
+        })),
     }
 }

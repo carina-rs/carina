@@ -1,5 +1,6 @@
 //! Failed-file text is admitted once. Protected failures retain no authored text.
 use super::{ParseWarningSpan, Rule};
+use crate::parser::ParseErrorLeaf;
 
 /// A public failed file can only be minted by `failed_file_text`.
 ///
@@ -140,7 +141,7 @@ impl std::fmt::Display for ProtectedParseFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let label = match &self.kind {
             ParseFailureKind::SecretPositions(_) => {
-                let error = super::ParseError::ProtectedFile(self.clone());
+                let error = super::ParseError::Leaf(ParseErrorLeaf::ProtectedFile(self.clone()));
                 for (index, diagnostic) in error
                     .diagnostics(None, super::ParseDiagnosticStyle::Machine)
                     .iter()

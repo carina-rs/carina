@@ -166,8 +166,9 @@ pub(crate) use entry::{
 };
 pub use error::{
     DeferredForBodyKind, DeferredForBodyUnsupportedError, DeferredForIterableResolution,
-    FloatLiteralError, ForKeyDiagnostic, ParseError, ParseWarning, ParseWarningSpan,
-    SINGLE_QUOTED_INTERPOLATION_WARNING_MESSAGE, UnresolvedTypeToken, WarningKind,
+    FloatLiteralError, ForKeyDiagnostic, ParseError, ParseErrorLeaf, ParseWarning,
+    ParseWarningSpan, SINGLE_QUOTED_INTERPOLATION_WARNING_MESSAGE, UnresolvedTypeToken,
+    WarningKind,
 };
 pub(crate) use expressions::string_literal::{
     display_double_quoted_literal_part, escape_double_quoted_character, unescape_string,

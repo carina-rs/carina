@@ -7,6 +7,7 @@
 
 use super::resource_body::{AuthoredSlotKind, resource_child_kind};
 use super::{DeclarationLocation, Located, PreprocessedFile, Rule, TypeExpr};
+use crate::parser::ParseErrorLeaf;
 use crate::resource::DiagnosticScope;
 use crate::resource::InsideSecret;
 use crate::resource::{
@@ -5389,10 +5390,10 @@ mod judgement {
 
     fn first_error(findings: &[Located<InferenceError>]) -> Option<super::super::ParseError> {
         findings.first().map(|finding| {
-            super::super::ParseError::InvalidExpression {
+            super::super::ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line: finding.location().span().start_line(),
                 message: finding.detail().to_string(),
-            }
+            })
             .at(finding.location())
         })
     }

@@ -2,6 +2,7 @@
 
 use crate::eval_value::{EvalValue, UnexpandedStructuralHandleMetadata};
 use crate::integer_arithmetic::{IntegerOp, IntegerOperatorSpan, evaluate_integer_values};
+use crate::parser::ParseErrorLeaf;
 use crate::parser::context::ExpressionMode;
 use crate::parser::expressions::primary::parse_postfix_eval_with_mode;
 use crate::parser::{ParseContext, ParseError, Rule, next_pair};
@@ -84,10 +85,10 @@ pub(crate) fn parse_integer_operator(
         Rule::add_op => "additive operator",
         Rule::multiplicative_op => "multiplicative operator",
         other => {
-            return Err(ParseError::InternalError {
+            return Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
                 expected: "named integer operator".to_string(),
                 context: format!("integer expression contained {other:?}"),
-            });
+            }));
         }
     };
     let mut inner = pair.into_inner();
@@ -99,17 +100,17 @@ pub(crate) fn parse_integer_operator(
         Rule::divide_op => IntegerOp::Divide,
         Rule::remainder_op => IntegerOp::Remainder,
         other => {
-            return Err(ParseError::InternalError {
+            return Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
                 expected: "plus, minus, multiply, divide, or remainder operator".to_string(),
                 context: format!("{context} contained {other:?}"),
-            });
+            }));
         }
     };
     if inner.next().is_some() {
-        return Err(ParseError::InternalError {
+        return Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
             expected: "one named integer operator".to_string(),
             context: context.to_string(),
-        });
+        }));
     }
     Ok((op, IntegerOperatorSpan::authored(location).with_node(node)))
 }

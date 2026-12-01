@@ -1,6 +1,7 @@
 //! Module-call expansion, argument substitution, and intra-module
 //! reference rewriting.
 
+use crate::parser::ParseErrorLeaf;
 use crate::resource::ValueKind;
 use crate::validation::secret_uses::SecretUses;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -738,10 +739,10 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
             })
             .collect::<Result<_, _>>()
             .map_err(|error: crate::parser::retained::MissingEvidence| {
-                ModuleError::Parse(ParseError::InvalidExpression {
+                ModuleError::Parse(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line: call_line,
                     message: error.to_string(),
-                })
+                }))
             })?;
 
         // Type-check argument values against declared types
@@ -761,10 +762,10 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
             let Some(resolved_parameter) =
                 crate::validation::resolve_parameter_type_for_check(type_expr, self.config())
                     .map_err(|error| {
-                        ModuleError::Parse(ParseError::InvalidExpression {
+                        ModuleError::Parse(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                             line,
                             message: error.to_string(),
-                        })
+                        }))
                     })?
             else {
                 continue;
@@ -4360,7 +4361,7 @@ impl ArgumentSubstitutionError {
                 parse_error: Some(Box::new(ParseError::AtElement(Box::new(
                     crate::parser::Located::new(
                         location.clone(),
-                        ParseError::InsideSecret { line },
+                        ParseError::Leaf(ParseErrorLeaf::InsideSecret { line }),
                     ),
                 )))),
             },

@@ -1,3 +1,4 @@
+use crate::parser::ParseErrorLeaf;
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -711,11 +712,11 @@ impl UnboundLoopTemplate {
     }
 
     pub(crate) fn unbound_read_error(&self, kind: LoopKind) -> crate::parser::ParseError {
-        crate::parser::ParseError::UnboundLoopRead {
+        crate::parser::ParseError::Leaf(ParseErrorLeaf::UnboundLoopRead {
             kind,
             line: self.source.line(),
             span: self.source.source_span(),
-        }
+        })
     }
 
     pub(crate) fn matches_legacy_binding(&self, binding: &str) -> bool {

@@ -1,3 +1,4 @@
+use crate::parser::ParseErrorLeaf;
 use crate::test_utils::legacy_validate_resources as validate_resources;
 static TEST_OWNER: std::sync::LazyLock<crate::parser::SchemaTypeOwner> =
     std::sync::LazyLock::new(|| crate::parser::SchemaTypeOwner::Provider("test".into()));
@@ -10455,19 +10456,19 @@ fn file_type_resolution_parser_error_coverage_ignores_rendered_wording() {
     let enriched_context = enriched_context_with_iam_policy_arn();
     let strict_error = crate::parser::parse_file(source, source_file, &enriched_context)
         .expect_err("enriched parsing must emit a typed unresolved declaration");
-    let crate::parser::ParseError::UnresolvedDeclarationType {
+    let crate::parser::ParseError::Leaf(ParseErrorLeaf::UnresolvedDeclarationType {
         token,
         line,
         message: _message,
-    } = strict_error
+    }) = strict_error
     else {
         panic!("unexpected strict parser error: {strict_error:?}");
     };
-    let parser_error = crate::parser::ParseError::UnresolvedDeclarationType {
+    let parser_error = crate::parser::ParseError::Leaf(ParseErrorLeaf::UnresolvedDeclarationType {
         token,
         line,
         message: "wording drift must not change typed coverage".to_string(),
-    };
+    });
 
     let bootstrap_report = crate::validation::deferred_types::with_session_for_test(
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),

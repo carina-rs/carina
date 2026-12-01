@@ -8,6 +8,7 @@
 //! resolves.
 
 use crate::eval_value::{EvalValue, UnexpandedStructuralHandleMetadata};
+use crate::parser::ParseErrorLeaf;
 use crate::parser::expressions::primary::parse_postfix_eval;
 use crate::parser::grammar::ParserBindingName;
 use crate::parser::{
@@ -859,13 +860,13 @@ pub(crate) fn parse_for_expr(
                 ForBinding::Simple(_) | ForBinding::Indexed(_, _) => "list",
                 ForBinding::Map(_, _) => "map",
             };
-            return Err(ParseError::InvalidExpression {
+            return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line: for_line,
                 message: format!(
                     "{} — iterable is {} (expected {})",
                     binding_type, iterable_type, expected
                 ),
-            });
+            }));
         }
     }
 
@@ -910,10 +911,10 @@ pub(crate) fn parse_for_binding(
                 .to_string();
             Ok(ForBinding::Map(key, val))
         }
-        _ => Err(ParseError::InternalError {
+        _ => Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
             expected: "for binding pattern".to_string(),
             context: "for expression".to_string(),
-        }),
+        })),
     }
 }
 
@@ -1052,10 +1053,10 @@ pub(crate) fn parse_for_body(
         }
     }
 
-    Err(ParseError::InternalError {
+    Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
         expected: "resource expression or module call".to_string(),
         context: "for body".to_string(),
-    })
+    }))
 }
 
 #[cfg(test)]

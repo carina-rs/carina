@@ -1,6 +1,7 @@
 //! Parser-side lowering for dependency operands shared by resource directives
 //! and waits.
 
+use crate::parser::ParseErrorLeaf;
 use pest::iterators::Pair;
 
 use crate::eval_value::{EvalValue, UnexpandedStructuralHandleKind};
@@ -13,10 +14,10 @@ use crate::resource::{
 };
 
 fn invalid_operand(line: usize, boundary: &str, actual: impl std::fmt::Display) -> ParseError {
-    ParseError::InvalidExpression {
+    ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
         line,
         message: format!("{boundary}: expected a managed resource handle; got {actual}",),
-    }
+    })
 }
 
 /// Lower one authored dependency expression without turning a value into an
@@ -111,9 +112,9 @@ pub(in crate::parser) fn parse_dependency_operand(
         }
         EvalValue::PendingValue(_)
         | EvalValue::ComputedWithUnexpandedStructuralHandles { .. }
-        | EvalValue::Closure { .. } => Err(ParseError::InvalidExpression {
+        | EvalValue::Closure { .. } => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: format!("{boundary}: expected a managed resource handle"),
-        }),
+        })),
     }
 }

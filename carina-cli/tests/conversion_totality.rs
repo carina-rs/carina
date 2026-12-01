@@ -1,5 +1,6 @@
 #[path = "support/conversion_totality.rs"]
 mod fixtures;
+use carina_core::parser::ParseErrorLeaf;
 use carina_core::{
     paths::ResolvedPath, provider::loaded_provider_snapshot_from_factories, schema::SchemaRegistry,
 };
@@ -173,8 +174,11 @@ fn round5_generated_p1_covers_every_grammar_context() {
                         assert!(
                             matches!(
                                 ordinary,
-                                carina_core::parser::ParseError::InvalidExpression { .. }
-                                    | carina_core::parser::ParseError::InvalidAuthoredExpression { .. }
+                                carina_core::parser::ParseError::Leaf(
+                                    ParseErrorLeaf::InvalidExpression { .. }
+                                ) | carina_core::parser::ParseError::Leaf(
+                                    ParseErrorLeaf::InvalidAuthoredExpression { .. }
+                                )
                             ),
                             "{error:?}"
                         );
@@ -580,7 +584,7 @@ fn merge_require_conversions_remain_ordinary_syntax_errors() {
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         );
         assert!(
-            matches!(&parsed, Err(ParseError::Located { error, .. }) if matches!(error.as_ref(), ParseError::Syntax(_))),
+            matches!(&parsed, Err(ParseError::Located { error, .. }) if matches!(error.as_ref(), ParseError::Leaf(ParseErrorLeaf::Syntax(_)))),
             "unexpected token must retain main's ParseError::Syntax class: {parsed:?}"
         );
         let diagnostics = lsp_findings(&generated, directory.path());

@@ -12,6 +12,7 @@ use crate::config_loader::analysis_resolution_context;
 use crate::config_loader::{
     ResolutionContext, diagnostics_resolution_context, strict_resolution_context,
 };
+use crate::parser::ParseErrorLeaf;
 use crate::resource::{
     AbsoluteBindingAddress, AccessMissPolicy, AccessPath, BindingAddress, ConcreteValue,
     ConcreteValue as GenericConcreteValue, DeferredValue, DiagnosticSourceLine, InterpolationPart,
@@ -176,16 +177,11 @@ pub enum AnalysisResolutionError {
 
 impl AnalysisResolutionError {
     pub(crate) fn from_parse_failure(error: ParseError) -> Self {
-        match error.layer() {
-            super::ParseErrorLayer::AtElement { .. } => {
-                let ParseError::AtElement(finding) = error else {
-                    unreachable!("layer identified an element wrapper")
-                };
-                Self::Diagnostic(finding)
-            }
-            super::ParseErrorLayer::Located { .. }
-            | super::ParseErrorLayer::DeferredForBodyTemplate { .. }
-            | super::ParseErrorLayer::Leaf => Self::Invariant(super::AnalysisTreeError::new(
+        match error {
+            ParseError::AtElement(finding) => Self::Diagnostic(finding),
+            error @ (ParseError::Located { .. }
+            | ParseError::DeferredForBodyTemplate { .. }
+            | ParseError::Leaf(_)) => Self::Invariant(super::AnalysisTreeError::new(
                 super::AnalysisTreeErrorKind::MissingSyntaxProvenance {
                     element: format!("semantic failure: {error}"),
                 },
@@ -200,17 +196,14 @@ fn provider_analysis_failure(
     key: &super::AttributeKey,
     error: ParseError,
 ) -> AnalysisResolutionError {
-    match error.layer() {
-        super::ParseErrorLayer::AtElement { .. } => {
-            let ParseError::AtElement(finding) = error else {
-                unreachable!("layer identified an element wrapper")
-            };
+    let error = match error {
+        ParseError::AtElement(finding) => {
             return AnalysisResolutionError::Diagnostic(finding);
         }
-        super::ParseErrorLayer::Located { .. }
-        | super::ParseErrorLayer::DeferredForBodyTemplate { .. }
-        | super::ParseErrorLayer::Leaf => {}
-    }
+        error @ (ParseError::Located { .. }
+        | ParseError::DeferredForBodyTemplate { .. }
+        | ParseError::Leaf(_)) => error,
+    };
     match locations
         .get(index)
         .and_then(|attributes| attributes.get(key))
@@ -1727,18 +1720,18 @@ fn resolve_resource_refs_output<P: ResolveKind, E: ExportParamLike>(
             .map_err(RootInputFailure::Backend)?;
             if resolution.backend_is_demanded() && crate::value::contains_secret(&evaluated) {
                 let span = backend.attribute_spans.get(key).copied().ok_or_else(|| {
-                    ParseError::InternalError {
+                    ParseError::Leaf(ParseErrorLeaf::InternalError {
                         expected: format!("source span for backend attribute '{key}'"),
                         context: "secret-derived backend attribute validation".to_string(),
-                    }
+                    })
                 })?;
-                let error = ParseError::SecretDerivedBackendAttribute {
+                let error = ParseError::Leaf(ParseErrorLeaf::SecretDerivedBackendAttribute {
                     backend_type: backend.backend_type.clone(),
                     attribute: key.clone(),
                     line: span.start_line(),
                     start_column: span.start_column(),
                     end_column: span.end_column(),
-                };
+                });
                 return Err(RootInputFailure::Backend(
                     match syntax
                         .backend_keys()
@@ -2132,7 +2125,7 @@ pub(crate) fn reject_cyclic_let_bindings_in_variables(
     structural: &HashSet<&str>,
 ) -> Result<(), ParseError> {
     if let Some(chain) = find_let_binding_cycle(variables, structural) {
-        return Err(ParseError::CyclicLetBinding { chain });
+        return Err(ParseError::Leaf(ParseErrorLeaf::CyclicLetBinding { chain }));
     }
 
     Ok(())
@@ -3008,7 +3001,9 @@ fn resolve_value_node<P: ResolveKind, B: ProviderAttributeBindingPhase>(
                     count(Event::BuiltinSuccess);
                     result.into_value().map_err(|error| match authored_line {
                         Some(line) => ParseError::from_eval_value(error, line),
-                        None => ParseError::UserFunctionError(error.to_string()),
+                        None => {
+                            ParseError::Leaf(ParseErrorLeaf::UserFunctionError(error.to_string()))
+                        }
                     })
                 }
                 Err(e) => {
@@ -3046,9 +3041,11 @@ fn resolve_value_node<P: ResolveKind, B: ProviderAttributeBindingPhase>(
             count(Event::Access);
             let plain = access
                 .rebuild_with_base(resolved_base, AccessMissPolicy::Error)
-                .map_err(|error| ParseError::InvalidExpression {
-                    line: access.source_line(),
-                    message: error.to_string(),
+                .map_err(|error| {
+                    ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                        line: access.source_line(),
+                        message: error.to_string(),
+                    })
                 })?;
             Ok(P::computed(vec![operand], plain))
         }
@@ -3095,8 +3092,8 @@ fn unavailable_builtin_error(
 ) -> ParseError {
     let message = format!("{name}(): {reason}");
     match source_line.get() {
-        Some(line) => ParseError::InvalidExpression { line, message },
-        None => ParseError::UserFunctionError(message),
+        Some(line) => ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line, message }),
+        None => ParseError::Leaf(ParseErrorLeaf::UserFunctionError(message)),
     }
 }
 
@@ -3764,12 +3761,12 @@ fn provider_default_tags_map<'a, B: BindingAddress>(
 ) -> Result<&'a IndexMap<String, GenericValue<ParserPlaceholder, B>>, ParseError> {
     match value {
         GenericValue::Concrete(GenericConcreteValue::Map(tags)) => Ok(tags),
-        other => Err(ParseError::InvalidExpression {
+        other => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: 0,
             message: format!(
                 "Provider '{name}': {DEFAULT_TAGS_ATTRIBUTE} must resolve to a map, got {other:?}"
             ),
-        }),
+        })),
     }
 }
 

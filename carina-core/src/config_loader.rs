@@ -1,5 +1,6 @@
 //! Configuration loading and .crn file discovery utilities
 
+use crate::parser::ParseErrorLeaf;
 use crate::paths::{CanonicalPath, DisplayPath, ResolvedPath};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -121,16 +122,16 @@ impl DuplicateDeclaration {
     }
 
     pub fn covers_parse_error(&self, error: &parser::ParseError) -> bool {
-        match error.layer() {
+        let leaf = match error.layer() {
             parser::ParseErrorLayer::Located { inner, .. } => {
                 return self.covers_parse_error(inner);
             }
             parser::ParseErrorLayer::AtElement { .. }
             | parser::ParseErrorLayer::DeferredForBodyTemplate { .. } => return false,
-            parser::ParseErrorLayer::Leaf => {}
-        }
-        match error {
-            parser::ParseError::DuplicateBinding { name, .. } => {
+            parser::ParseErrorLayer::Leaf(leaf) => leaf,
+        };
+        match leaf {
+            parser::ParseErrorLeaf::DuplicateBinding { name, .. } => {
                 self.name == *name
                     && self.occurrences.iter().any(|occurrence| {
                         matches!(
@@ -139,14 +140,44 @@ impl DuplicateDeclaration {
                         )
                     })
             }
-            parser::ParseError::UserFunctionError(message) => {
+            parser::ParseErrorLeaf::UserFunctionError(message) => {
                 message == "duplicate function definition in one file"
                     && self
                         .occurrences
                         .iter()
                         .any(|occurrence| occurrence.kind == DeclarationKind::UserFunction)
             }
-            _ => false,
+            parser::ParseErrorLeaf::RetainedEvidence(_)
+            | parser::ParseErrorLeaf::InsideSecret { .. }
+            | parser::ParseErrorLeaf::SecretInConstraint { .. }
+            | parser::ParseErrorLeaf::InterpolationInConstraintString { .. }
+            | parser::ParseErrorLeaf::UnavailableSecret(_)
+            | parser::ParseErrorLeaf::ValueWalk(_)
+            | parser::ParseErrorLeaf::ProtectedFile(_)
+            | parser::ParseErrorLeaf::Syntax(_)
+            | parser::ParseErrorLeaf::RequireOutsideArguments { .. }
+            | parser::ParseErrorLeaf::InvalidExpression { .. }
+            | parser::ParseErrorLeaf::ForKey(_)
+            | parser::ParseErrorLeaf::ValueKeyedSubscript { .. }
+            | parser::ParseErrorLeaf::ForIterableShape { .. }
+            | parser::ParseErrorLeaf::InvalidAuthoredExpression { .. }
+            | parser::ParseErrorLeaf::Evaluation { .. }
+            | parser::ParseErrorLeaf::InvalidFloatLiteral { .. }
+            | parser::ParseErrorLeaf::IntegerArithmetic { .. }
+            | parser::ParseErrorLeaf::UnboundLoopRead { .. }
+            | parser::ParseErrorLeaf::DeferredForBodyUnsupported(_)
+            | parser::ParseErrorLeaf::UnresolvedDeclarationType { .. }
+            | parser::ParseErrorLeaf::UnknownFunction { .. }
+            | parser::ParseErrorLeaf::ReservedResourceAttribute { .. }
+            | parser::ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
+            | parser::ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
+            | parser::ParseErrorLeaf::InvalidResourceIdentity { .. }
+            | parser::ParseErrorLeaf::InvalidResourceType(_)
+            | parser::ParseErrorLeaf::UndefinedIdentifier { .. }
+            | parser::ParseErrorLeaf::UndefinedDeferredIterable { .. }
+            | parser::ParseErrorLeaf::InternalError { .. }
+            | parser::ParseErrorLeaf::RecursiveFunction(_)
+            | parser::ParseErrorLeaf::CyclicLetBinding { .. } => false,
         }
     }
 
@@ -1566,7 +1597,7 @@ pub struct DirectoryParseResult {
 ///
 /// ```compile_fail,E0624
 /// use carina_core::{config_loader::DirectoryParseFailure, parser::ParseError};
-/// let error = ParseError::InvalidExpression { line: 99, message: "error".into() };
+/// let error = ParseError::Leaf(carina_core::parser::ParseErrorLeaf::InvalidExpression { line: 99, message: "error".into() });
 /// let _ = DirectoryParseFailure::from_parse_error(error);
 /// ```
 ///
@@ -1615,7 +1646,7 @@ impl DirectoryParseFailure {
                 }
                 parser::ParseErrorLayer::Located { .. }
                 | parser::ParseErrorLayer::DeferredForBodyTemplate { .. }
-                | parser::ParseErrorLayer::Leaf => DirectoryParseFailureKind::Parse {
+                | parser::ParseErrorLayer::Leaf(_) => DirectoryParseFailureKind::Parse {
                     error,
                     location,
                     source_file,
@@ -1631,22 +1662,19 @@ impl DirectoryParseFailure {
     }
 
     fn from_parse_error(error: parser::ParseError) -> Self {
-        match error.layer() {
-            parser::ParseErrorLayer::AtElement { .. } => {
+        match error {
+            error @ parser::ParseError::AtElement(_) => {
                 Self::new(DirectoryParseFailureKind::Element(Box::new(error)))
             }
-            parser::ParseErrorLayer::Located { .. } => {
-                let parser::ParseError::Located { path, error } = error else {
-                    unreachable!("layer identified a file wrapper")
-                };
+            parser::ParseError::Located { path, error } => {
                 Self::new(DirectoryParseFailureKind::Parse {
                     location: path.clone(),
                     source_file: Some(path),
                     error,
                 })
             }
-            parser::ParseErrorLayer::DeferredForBodyTemplate { .. }
-            | parser::ParseErrorLayer::Leaf => Self::message(error.to_string()),
+            error @ (parser::ParseError::DeferredForBodyTemplate { .. }
+            | parser::ParseError::Leaf(_)) => Self::message(error.to_string()),
         }
     }
 
@@ -2061,25 +2089,19 @@ impl LocatedParseError {
     }
 
     fn in_file(path: &Path, error: parser::ParseError) -> Self {
-        match error.layer() {
-            parser::ParseErrorLayer::AtElement { .. } => Self {
+        match error {
+            error @ parser::ParseError::AtElement(_) => Self {
                 source_file: error.source_file().map(Path::to_path_buf),
                 error: Box::new(error),
                 backend: false,
             },
-            parser::ParseErrorLayer::Located { .. } => {
-                let parser::ParseError::Located { path, error } = error else {
-                    unreachable!("layer identified a file wrapper")
-                };
-                Self {
-                    source_file: Some(path),
-                    error,
-                    backend: false,
-                }
-            }
-
-            parser::ParseErrorLayer::DeferredForBodyTemplate { .. }
-            | parser::ParseErrorLayer::Leaf => Self {
+            parser::ParseError::Located { path, error } => Self {
+                source_file: Some(path),
+                error,
+                backend: false,
+            },
+            error @ (parser::ParseError::DeferredForBodyTemplate { .. }
+            | parser::ParseError::Leaf(_)) => Self {
                 source_file: Some(path.to_path_buf()),
                 error: Box::new(error),
                 backend: false,
@@ -2088,25 +2110,19 @@ impl LocatedParseError {
     }
 
     fn directory_wide(error: parser::ParseError) -> Self {
-        match error.layer() {
-            parser::ParseErrorLayer::AtElement { .. } => Self {
+        match error {
+            error @ parser::ParseError::AtElement(_) => Self {
                 source_file: error.source_file().map(Path::to_path_buf),
                 error: Box::new(error),
                 backend: false,
             },
-            parser::ParseErrorLayer::Located { .. } => {
-                let parser::ParseError::Located { path, error } = error else {
-                    unreachable!("layer identified a file wrapper")
-                };
-                Self {
-                    source_file: Some(path),
-                    error,
-                    backend: false,
-                }
-            }
-
-            parser::ParseErrorLayer::DeferredForBodyTemplate { .. }
-            | parser::ParseErrorLayer::Leaf => Self {
+            parser::ParseError::Located { path, error } => Self {
+                source_file: Some(path),
+                error,
+                backend: false,
+            },
+            error @ (parser::ParseError::DeferredForBodyTemplate { .. }
+            | parser::ParseError::Leaf(_)) => Self {
                 source_file: None,
                 error: Box::new(error),
                 backend: false,
@@ -2281,15 +2297,15 @@ pub(crate) fn parse_directory_files_located_from_root(
     // test because constructing non-monotone seed input requires bypassing
     // the parser internals.
     if !converged {
-        return Err(LocatedParseError::directory_wide(
-            parser::ParseError::InternalError {
+        return Err(LocatedParseError::directory_wide(parser::ParseError::Leaf(
+            ParseErrorLeaf::InternalError {
                 expected: "let resolution fixed point".to_string(),
                 context: format!(
                     "let resolution did not converge after {iteration_cap} iterations; \
                      this is a bug - please file an issue with the offending directory"
                 ),
             },
-        ));
+        )));
     }
 
     let final_seeds = parser::collect_seed_bindings_from_parts(
@@ -3984,7 +4000,7 @@ let orgs = upstream_state {
         assert_eq!(header, "for name in src.list");
         assert!(matches!(
             inner.as_ref(),
-            parser::ParseError::InvalidExpression { message, .. }
+            parser::ParseError::Leaf(ParseErrorLeaf::InvalidExpression { message, .. })
                 if message.contains("index access key must be an integer or string")
         ));
         let message = error.to_string();
@@ -4017,12 +4033,12 @@ let orgs = upstream_state {
         assert!(
             matches!(
                 error.as_ref(),
-                crate::parser::ParseError::UndefinedDeferredIterable {
+                crate::parser::ParseError::Leaf(ParseErrorLeaf::UndefinedDeferredIterable {
                     name,
                     line: 3,
                     suggestion: Some(suggestion),
                     ..
-                } if name == "itmes" && suggestion == "items"
+                }) if name == "itmes" && suggestion == "items"
             ),
             "expected the typed undefined-iterable diagnostic, got {error:?}"
         );
@@ -4067,7 +4083,7 @@ let orgs = upstream_state {
             assert_eq!(finding.location().file().path(), path);
             assert!(matches!(
                 finding.detail(),
-                crate::parser::ParseError::DeferredForBodyUnsupported(details)
+                crate::parser::ParseError::Leaf(ParseErrorLeaf::DeferredForBodyUnsupported(details))
                     if details.line == 3
                         && details.header == "for x in src.list"
                         && details.body == expected_body
@@ -4126,7 +4142,7 @@ let orgs = upstream_state {
         assert!(
             matches!(
                 finding.detail(),
-                crate::parser::ParseError::DeferredForBodyUnsupported(details)
+                crate::parser::ParseError::Leaf(ParseErrorLeaf::DeferredForBodyUnsupported(details))
                     if details.line == 3
                         && details.header == "for name in names"
                         && matches!(
@@ -4183,7 +4199,8 @@ let orgs = upstream_state {
             .element_diagnostic()
             .expect("deferred expression location");
         assert_eq!(finding.location().file().path(), path);
-        let crate::parser::ParseError::DeferredForBodyUnsupported(details) = finding.detail()
+        let crate::parser::ParseError::Leaf(ParseErrorLeaf::DeferredForBodyUnsupported(details)) =
+            finding.detail()
         else {
             panic!("expected a deferred-body error, got {error:?}");
         };
@@ -4313,7 +4330,7 @@ awscc.ec2.SecurityGroup {
         let errs = parser::check_identifier_scope(&parsed);
         assert_eq!(errs.len(), 1, "expected one error, got {errs:?}");
         match &errs[0] {
-            parser::ParseError::UndefinedIdentifier { name, .. } => {
+            parser::ParseError::Leaf(ParseErrorLeaf::UndefinedIdentifier { name, .. }) => {
                 assert_eq!(name, "does_not_exist");
             }
             other => panic!("unexpected error: {other}"),
@@ -4679,7 +4696,7 @@ awscc.ec2.SecurityGroup {
         )
         .expect_err("an argument and let binding share the parser namespace");
         assert!(
-            matches!(error, parser::ParseError::DuplicateBinding { ref name, .. } if name == "a"),
+            matches!(error, parser::ParseError::Leaf(ParseErrorLeaf::DuplicateBinding { ref name, .. }) if name == "a"),
             "expected DuplicateBinding for `a`, got: {error:?}",
         );
     }
@@ -4769,10 +4786,10 @@ awscc.ec2.SecurityGroup {
     fn located_parse_failure_renders_its_body_file_once() {
         let caller = Path::new("q3/main.crn");
         let body = Path::new("q3/fns.crn");
-        let body_error = parser::ParseError::InvalidExpression {
+        let body_error = parser::ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: 1,
             message: "cannot apply access .name to string".to_string(),
-        }
+        })
         .in_file(body);
         let located = LocatedParseError::in_file(caller, body_error);
         let location = located
@@ -4794,10 +4811,10 @@ awscc.ec2.SecurityGroup {
     #[test]
     fn located_parse_failure_does_not_repeat_the_same_file() {
         let file = Path::new("p4/main.crn");
-        let error = parser::ParseError::InvalidExpression {
+        let error = parser::ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: 2,
             message: "bad call".to_string(),
-        }
+        })
         .in_file(file);
         let located = LocatedParseError::in_file(file, error);
         let failure = DirectoryParseFailure::new(DirectoryParseFailureKind::Parse {

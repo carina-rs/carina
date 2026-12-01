@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::ParseErrorLeaf;
 
 #[test]
 fn round5_placement_provenance_expansion_is_linear_across_computed_parents() {
@@ -990,7 +991,7 @@ fn r6_undefined_binding_has_only_its_ordinary_finding() {
     let ordinary = super::super::check_identifier_scope(&parsed);
     assert_eq!(ordinary.len(), 1, "{ordinary:?}");
     assert!(
-        matches!(&ordinary[0], super::super::ParseError::UndefinedDeferredIterable { name, .. } if name == "missing"),
+        matches!(&ordinary[0], super::super::ParseError::Leaf(ParseErrorLeaf::UndefinedDeferredIterable { name, .. }) if name == "missing"),
         "{ordinary:?}"
     );
     assert!(report.findings().is_empty(), "{:?}", report.findings());

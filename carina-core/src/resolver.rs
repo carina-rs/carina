@@ -146,13 +146,10 @@ impl From<ValueAccessError> for ResolutionError {
 
 impl From<crate::parser::ParseError> for ResolutionError {
     fn from(error: crate::parser::ParseError) -> Self {
-        use crate::parser::{ParseError, ParseErrorLayer};
+        use crate::parser::{ParseError, ParseErrorLeaf};
 
-        match error.layer() {
-            ParseErrorLayer::Located { .. } => {
-                let ParseError::Located { path, error } = error else {
-                    unreachable!("layer identified a file wrapper")
-                };
+        let leaf = match error {
+            ParseError::Located { path, error } => {
                 return match Self::from(*error) {
                     Self::Message(message) => {
                         Self::Message(format!("{}: {message}", path.display()))
@@ -167,10 +164,7 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     }
                 };
             }
-            ParseErrorLayer::AtElement { .. } => {
-                let ParseError::AtElement(finding) = error else {
-                    unreachable!("layer identified an element wrapper")
-                };
+            ParseError::AtElement(finding) => {
                 let (location, error) = (*finding).into_parts();
                 return match Self::from(error) {
                     Self::Message(message) => {
@@ -188,18 +182,47 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     }
                 };
             }
-            ParseErrorLayer::DeferredForBodyTemplate { .. } => {
+            error @ ParseError::DeferredForBodyTemplate { .. } => {
                 return Self::Message(error.to_string());
             }
-            ParseErrorLayer::Leaf => {}
-        }
-        match error {
-            crate::parser::ParseError::UnavailableSecret(error) => Self::UnavailableSecret(error),
-            crate::parser::ParseError::InsideSecret { .. } => Self::InsideSecret {},
-            crate::parser::ParseError::Evaluation { line, error } => {
+            ParseError::Leaf(leaf) => leaf,
+        };
+        match leaf {
+            ParseErrorLeaf::UnavailableSecret(error) => Self::UnavailableSecret(error),
+            ParseErrorLeaf::InsideSecret { .. } => Self::InsideSecret {},
+            ParseErrorLeaf::Evaluation { line, error } => {
                 error.with_context(format!("Invalid expression at line {line}: "))
             }
-            error => Self::Message(error.to_string()),
+            error @ (ParseErrorLeaf::RetainedEvidence(_)
+            | ParseErrorLeaf::SecretInConstraint { .. }
+            | ParseErrorLeaf::InterpolationInConstraintString { .. }
+            | ParseErrorLeaf::ValueWalk(_)
+            | ParseErrorLeaf::ProtectedFile(_)
+            | ParseErrorLeaf::Syntax(_)
+            | ParseErrorLeaf::RequireOutsideArguments { .. }
+            | ParseErrorLeaf::InvalidExpression { .. }
+            | ParseErrorLeaf::ForKey(_)
+            | ParseErrorLeaf::ValueKeyedSubscript { .. }
+            | ParseErrorLeaf::ForIterableShape { .. }
+            | ParseErrorLeaf::InvalidAuthoredExpression { .. }
+            | ParseErrorLeaf::InvalidFloatLiteral { .. }
+            | ParseErrorLeaf::IntegerArithmetic { .. }
+            | ParseErrorLeaf::UnboundLoopRead { .. }
+            | ParseErrorLeaf::DeferredForBodyUnsupported(_)
+            | ParseErrorLeaf::UnresolvedDeclarationType { .. }
+            | ParseErrorLeaf::UnknownFunction { .. }
+            | ParseErrorLeaf::ReservedResourceAttribute { .. }
+            | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
+            | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
+            | ParseErrorLeaf::InvalidResourceIdentity { .. }
+            | ParseErrorLeaf::InvalidResourceType(_)
+            | ParseErrorLeaf::DuplicateBinding { .. }
+            | ParseErrorLeaf::UndefinedIdentifier { .. }
+            | ParseErrorLeaf::UndefinedDeferredIterable { .. }
+            | ParseErrorLeaf::InternalError { .. }
+            | ParseErrorLeaf::RecursiveFunction(_)
+            | ParseErrorLeaf::CyclicLetBinding { .. }
+            | ParseErrorLeaf::UserFunctionError(_)) => Self::Message(error.to_string()),
         }
     }
 }
@@ -1898,6 +1921,7 @@ fn resolve_ref_value_in<P: PlaceholderKind, B: BindingAddress>(
 mod tests {
     use super::*;
     use crate::binding_index::{BindingCompleteness, SecretPreservingAttributes};
+    use crate::parser::ParseErrorLeaf;
     use crate::resource::ResourceId;
     use std::collections::HashSet;
 
@@ -2194,7 +2218,7 @@ mod tests {
         let unavailable = snapshot.to_value_at("state.credentials.token").unwrap_err();
         let error = crate::parser::ParseError::AtElement(Box::new(crate::parser::Located::new(
             parsed.user_functions["identity"].body.location.clone(),
-            crate::parser::ParseError::UnavailableSecret(unavailable.clone()),
+            crate::parser::ParseError::Leaf(ParseErrorLeaf::UnavailableSecret(unavailable.clone())),
         )));
         assert_eq!(
             ResolutionError::from(error),

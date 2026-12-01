@@ -316,7 +316,7 @@ impl ResidualModuleResolutionError {
                 }
                 crate::parser::ParseErrorLayer::AtElement { .. }
                 | crate::parser::ParseErrorLayer::DeferredForBodyTemplate { .. }
-                | crate::parser::ParseErrorLayer::Leaf => {
+                | crate::parser::ParseErrorLayer::Leaf(_) => {
                     Some(ResidualModuleResolutionDiagnostic::Parse {
                         source_path: None,
                         error,
@@ -2520,16 +2520,11 @@ fn deferred_for_resource_expression_error(
 }
 
 fn parse_error_to_module_error(error: ParseError) -> ModuleError {
-    match error.layer() {
-        crate::parser::ParseErrorLayer::Located { .. } => {
-            let ParseError::Located { path, error } = error else {
-                unreachable!("layer identified a file wrapper")
-            };
-            ModuleError::ParseInFile { path, error }
-        }
-        crate::parser::ParseErrorLayer::AtElement { .. }
-        | crate::parser::ParseErrorLayer::DeferredForBodyTemplate { .. }
-        | crate::parser::ParseErrorLayer::Leaf => ModuleError::Parse(error),
+    match error {
+        ParseError::Located { path, error } => ModuleError::ParseInFile { path, error },
+        error @ (ParseError::AtElement(_)
+        | ParseError::DeferredForBodyTemplate { .. }
+        | ParseError::Leaf(_)) => ModuleError::Parse(error),
     }
 }
 

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{DeclarationLocation, ParseError, ParseFailureKind, ParseWarningSpan};
+use super::{DeclarationLocation, ParseError, ParseErrorLeaf, ParseFailureKind, ParseWarningSpan};
 use crate::validation::secret_uses::SecretUseFinding;
 
 /// Public syntax errors retain the editor's source excerpt. Machine reports
@@ -190,7 +190,7 @@ impl ParseError {
         file: Option<&Path>,
         style: ParseDiagnosticStyle<'_>,
     ) -> Vec<ParseDiagnostic> {
-        match self.layer() {
+        let leaf = match self.layer() {
             super::ParseErrorLayer::Located { path, inner } => {
                 let mut diagnostics = inner.diagnostics(Some(path), style);
                 for diagnostic in &mut diagnostics {
@@ -266,10 +266,10 @@ impl ParseError {
                 }
                 return diagnostics;
             }
-            super::ParseErrorLayer::Leaf => {}
-        }
-        let message = match self {
-            Self::ProtectedFile(failure) => match failure.kind() {
+            super::ParseErrorLayer::Leaf(leaf) => leaf,
+        };
+        let message = match leaf {
+            ParseErrorLeaf::ProtectedFile(failure) => match failure.kind() {
                 ParseFailureKind::SecretPositions(report) => {
                     return report
                         .findings()
@@ -287,7 +287,7 @@ impl ParseError {
                 ParseFailureKind::UnterminatedHeredoc => "Unterminated heredoc".to_string(),
                 ParseFailureKind::InvalidExpression => "Invalid expression".to_string(),
             },
-            Self::Syntax(error) => match style {
+            ParseErrorLeaf::Syntax(error) => match style {
                 ParseDiagnosticStyle::Machine => {
                     format!("Syntax error: {}", error.variant.message())
                 }
@@ -296,34 +296,50 @@ impl ParseError {
                 | ParseDiagnosticStyle::Display
                 | ParseDiagnosticStyle::ErrorChain { .. } => error.to_string(),
             },
-            Self::RequireOutsideArguments { .. } => {
+            ParseErrorLeaf::RequireOutsideArguments { .. } => {
                 super::error::REQUIRE_OUTSIDE_ARGUMENTS_MESSAGE.to_string()
             }
-            Self::InsideSecret { .. } => crate::resource::INSIDE_SECRET_MESSAGE.to_string(),
-            Self::InterpolationInConstraintString { kind, .. } => {
+            ParseErrorLeaf::InsideSecret { .. } => {
+                crate::resource::INSIDE_SECRET_MESSAGE.to_string()
+            }
+            ParseErrorLeaf::InterpolationInConstraintString { kind, .. } => {
                 format!("interpolation is not supported in a {kind}")
             }
-            Self::InvalidAuthoredExpression { diagnostic, .. } => diagnostic.to_string(),
-            Self::InvalidExpression { message, .. }
-            | Self::IntegerArithmetic { message, .. }
-            | Self::UnresolvedDeclarationType { message, .. } => message.clone(),
-            Self::Evaluation { error, .. } => error.to_string(),
-            Self::InvalidFloatLiteral { source, .. } => format!(
+            ParseErrorLeaf::InvalidAuthoredExpression { diagnostic, .. } => diagnostic.to_string(),
+            ParseErrorLeaf::InvalidExpression { message, .. }
+            | ParseErrorLeaf::IntegerArithmetic { message, .. }
+            | ParseErrorLeaf::UnresolvedDeclarationType { message, .. } => message.clone(),
+            ParseErrorLeaf::Evaluation { error, .. } => error.to_string(),
+            ParseErrorLeaf::InvalidFloatLiteral { source, .. } => format!(
                 "Invalid float literal: {}",
                 crate::executor::render_error_chain(source)
             ),
-            Self::UnknownFunction { name, .. } => format!("Unknown function '{name}'"),
-            Self::ReservedResourceAttribute { attribute, .. } => format!(
+            ParseErrorLeaf::UnknownFunction { name, .. } => format!("Unknown function '{name}'"),
+            ParseErrorLeaf::ReservedResourceAttribute { attribute, .. } => format!(
                 "Reserved attribute name '{attribute}': names starting with '_' are reserved for Carina"
             ),
-            Self::InterpolationNotAllowedInLiteralString { .. } => {
+            ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. } => {
                 "interpolation is not allowed in this string literal".to_string()
             }
-            Self::InvalidResourceIdentity { error, .. } => error.to_string(),
-            Self::DuplicateBinding { name, .. } => format!("Duplicate binding: {name}"),
-            Self::UserFunctionError(message) => message.clone(),
-            Self::RetainedEvidence(error) => error.to_string(),
-            _ => crate::executor::render_error_chain(self),
+            ParseErrorLeaf::InvalidResourceIdentity { error, .. } => error.to_string(),
+            ParseErrorLeaf::DuplicateBinding { name, .. } => format!("Duplicate binding: {name}"),
+            ParseErrorLeaf::UserFunctionError(message) => message.clone(),
+            ParseErrorLeaf::RetainedEvidence(error) => error.to_string(),
+            ParseErrorLeaf::SecretInConstraint { .. }
+            | ParseErrorLeaf::UnavailableSecret(_)
+            | ParseErrorLeaf::ValueWalk(_)
+            | ParseErrorLeaf::ForKey(_)
+            | ParseErrorLeaf::ValueKeyedSubscript { .. }
+            | ParseErrorLeaf::ForIterableShape { .. }
+            | ParseErrorLeaf::UnboundLoopRead { .. }
+            | ParseErrorLeaf::DeferredForBodyUnsupported(_)
+            | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
+            | ParseErrorLeaf::InvalidResourceType(_)
+            | ParseErrorLeaf::UndefinedIdentifier { .. }
+            | ParseErrorLeaf::UndefinedDeferredIterable { .. }
+            | ParseErrorLeaf::InternalError { .. }
+            | ParseErrorLeaf::RecursiveFunction(_)
+            | ParseErrorLeaf::CyclicLetBinding { .. } => crate::executor::render_error_chain(self),
         };
         let message = match style {
             ParseDiagnosticStyle::Display => self.to_string(),
@@ -336,46 +352,70 @@ impl ParseError {
         if style != ParseDiagnosticStyle::Machine {
             // Preserve the editor's historical range for a public pest error
             // and for failures whose parser only retained a line number.
-            match self {
-                Self::Syntax(_) => {
+            match leaf {
+                ParseErrorLeaf::Syntax(_) => {
                     if let Some(range) = &mut range {
                         range.end_line = range.start_line;
                         range.end_column = range.start_column + 1;
                     }
                 }
-                Self::InsideSecret { line }
-                | Self::SecretInConstraint { line }
-                | Self::InvalidExpression { line, .. }
-                | Self::InvalidAuthoredExpression { line, .. }
-                | Self::Evaluation { line, .. }
-                | Self::InvalidFloatLiteral { line, .. }
-                | Self::InterpolationNotAllowedInLiteralString { line }
-                | Self::UnboundLoopRead {
+                ParseErrorLeaf::InsideSecret { line }
+                | ParseErrorLeaf::SecretInConstraint { line }
+                | ParseErrorLeaf::InvalidExpression { line, .. }
+                | ParseErrorLeaf::InvalidAuthoredExpression { line, .. }
+                | ParseErrorLeaf::Evaluation { line, .. }
+                | ParseErrorLeaf::InvalidFloatLiteral { line, .. }
+                | ParseErrorLeaf::UnboundLoopRead {
                     line, span: None, ..
                 }
-                | Self::InvalidResourceIdentity { line, .. }
-                    if range.is_none() =>
-                {
-                    range = Some(ParseWarningSpan {
-                        start_line: *line,
-                        start_column: 1,
-                        end_line: *line,
-                        end_column: 101,
-                    });
+                | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { line }
+                | ParseErrorLeaf::InvalidResourceIdentity { line, .. } => {
+                    if range.is_none() {
+                        range = Some(ParseWarningSpan {
+                            start_line: *line,
+                            start_column: 1,
+                            end_line: *line,
+                            end_column: 101,
+                        });
+                    }
                 }
-                Self::DuplicateBinding { line, .. }
-                | Self::UndefinedIdentifier {
+                ParseErrorLeaf::DuplicateBinding { line, .. }
+                | ParseErrorLeaf::UndefinedIdentifier {
                     line, span: None, ..
-                } if range.is_none() => {
-                    range = Some(ParseWarningSpan {
-                        start_line: *line,
-                        start_column: 1,
-                        end_line: *line,
-                        end_column: 1,
-                    });
+                } => {
+                    if range.is_none() {
+                        range = Some(ParseWarningSpan {
+                            start_line: *line,
+                            start_column: 1,
+                            end_line: *line,
+                            end_column: 1,
+                        });
+                    }
                 }
-                // This branch only retains a range; it never renders a message.
-                _ => {}
+                // These leaves already retain their range or have none.
+                ParseErrorLeaf::RetainedEvidence(_)
+                | ParseErrorLeaf::InterpolationInConstraintString { .. }
+                | ParseErrorLeaf::UnavailableSecret(_)
+                | ParseErrorLeaf::ValueWalk(_)
+                | ParseErrorLeaf::ProtectedFile(_)
+                | ParseErrorLeaf::RequireOutsideArguments { .. }
+                | ParseErrorLeaf::ForKey(_)
+                | ParseErrorLeaf::ValueKeyedSubscript { .. }
+                | ParseErrorLeaf::ForIterableShape { .. }
+                | ParseErrorLeaf::IntegerArithmetic { .. }
+                | ParseErrorLeaf::DeferredForBodyUnsupported(_)
+                | ParseErrorLeaf::UnresolvedDeclarationType { .. }
+                | ParseErrorLeaf::UnknownFunction { .. }
+                | ParseErrorLeaf::ReservedResourceAttribute { .. }
+                | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
+                | ParseErrorLeaf::InvalidResourceType(_)
+                | ParseErrorLeaf::UndefinedDeferredIterable { .. }
+                | ParseErrorLeaf::InternalError { .. }
+                | ParseErrorLeaf::RecursiveFunction(_)
+                | ParseErrorLeaf::CyclicLetBinding { .. }
+                | ParseErrorLeaf::UserFunctionError(_)
+                | ParseErrorLeaf::UnboundLoopRead { span: Some(_), .. }
+                | ParseErrorLeaf::UndefinedIdentifier { span: Some(_), .. } => {}
             }
         }
         vec![ParseDiagnostic::Parser(ParserDiagnostic::new(
@@ -481,10 +521,10 @@ mod tests {
             path: "/project/main.crn".into(),
             error: Box::new(ParseError::AtElement(Box::new(super::super::Located::new(
                 location,
-                ParseError::InvalidExpression {
+                ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line: 2,
                     message: "public failure".into(),
-                },
+                }),
             )))),
         };
         let absolute = error.diagnostics(None, ParseDiagnosticStyle::Display);
@@ -512,12 +552,12 @@ mod tests {
         );
         for inner in [
             error,
-            ParseError::InvalidFloatLiteral {
+            ParseError::Leaf(ParseErrorLeaf::InvalidFloatLiteral {
                 line: 2,
                 source: super::super::FloatLiteralError::Syntax(
                     "invalid".parse::<f64>().unwrap_err(),
                 ),
-            },
+            }),
         ] {
             let template = ParseError::DeferredForBodyTemplate {
                 line: 1,

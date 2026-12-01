@@ -7995,7 +7995,7 @@ impl<'a> TypeResolutionParserError<'a> {
         mut source_file: Option<&'a std::path::Path>,
         mut error: &'a crate::parser::ParseError,
     ) -> Self {
-        use crate::parser::{ParseError, ParseErrorLayer};
+        use crate::parser::{ParseErrorLayer, ParseErrorLeaf};
 
         loop {
             match error.layer() {
@@ -8008,16 +8008,44 @@ impl<'a> TypeResolutionParserError<'a> {
                     error = inner;
                 }
                 ParseErrorLayer::DeferredForBodyTemplate { inner, .. } => error = inner,
-                ParseErrorLayer::Leaf => {
+                ParseErrorLayer::Leaf(leaf) => {
                     return Self {
-                        unresolved_type: if let ParseError::UnresolvedDeclarationType {
-                            token,
-                            ..
-                        } = error
-                        {
-                            source_file.map(|file| (file, token))
-                        } else {
-                            None
+                        unresolved_type: match leaf {
+                            ParseErrorLeaf::UnresolvedDeclarationType { token, .. } => {
+                                source_file.map(|file| (file, token))
+                            }
+                            ParseErrorLeaf::RetainedEvidence(_)
+                            | ParseErrorLeaf::InsideSecret { .. }
+                            | ParseErrorLeaf::SecretInConstraint { .. }
+                            | ParseErrorLeaf::InterpolationInConstraintString { .. }
+                            | ParseErrorLeaf::UnavailableSecret(_)
+                            | ParseErrorLeaf::ValueWalk(_)
+                            | ParseErrorLeaf::ProtectedFile(_)
+                            | ParseErrorLeaf::Syntax(_)
+                            | ParseErrorLeaf::RequireOutsideArguments { .. }
+                            | ParseErrorLeaf::InvalidExpression { .. }
+                            | ParseErrorLeaf::ForKey(_)
+                            | ParseErrorLeaf::ValueKeyedSubscript { .. }
+                            | ParseErrorLeaf::ForIterableShape { .. }
+                            | ParseErrorLeaf::InvalidAuthoredExpression { .. }
+                            | ParseErrorLeaf::Evaluation { .. }
+                            | ParseErrorLeaf::InvalidFloatLiteral { .. }
+                            | ParseErrorLeaf::IntegerArithmetic { .. }
+                            | ParseErrorLeaf::UnboundLoopRead { .. }
+                            | ParseErrorLeaf::DeferredForBodyUnsupported(_)
+                            | ParseErrorLeaf::UnknownFunction { .. }
+                            | ParseErrorLeaf::ReservedResourceAttribute { .. }
+                            | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
+                            | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
+                            | ParseErrorLeaf::InvalidResourceIdentity { .. }
+                            | ParseErrorLeaf::InvalidResourceType(_)
+                            | ParseErrorLeaf::DuplicateBinding { .. }
+                            | ParseErrorLeaf::UndefinedIdentifier { .. }
+                            | ParseErrorLeaf::UndefinedDeferredIterable { .. }
+                            | ParseErrorLeaf::InternalError { .. }
+                            | ParseErrorLeaf::RecursiveFunction(_)
+                            | ParseErrorLeaf::CyclicLetBinding { .. }
+                            | ParseErrorLeaf::UserFunctionError(_) => None,
                         },
                     };
                 }

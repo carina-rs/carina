@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::ParseErrorLeaf;
 use crate::parser::retained::{ExprValue, judge_expressions};
 use crate::parser::{ProviderContext, TypeExpr};
 use crate::schema::SchemaRegistry;
@@ -1709,7 +1710,12 @@ fn seam_live_sink_capture_miss_is_a_typed_correspondence_failure() {
         )))
     });
     assert!(
-        matches!(result, Err(crate::parser::ParseError::RetainedEvidence(_))),
+        matches!(
+            result,
+            Err(crate::parser::ParseError::Leaf(
+                ParseErrorLeaf::RetainedEvidence(_)
+            ))
+        ),
         "a live sink cannot recompile foreign syntax"
     );
     assert!(!reduced.get());

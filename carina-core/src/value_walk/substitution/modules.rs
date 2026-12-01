@@ -1,6 +1,7 @@
 //! Module substitution/evaluation policies are kernel-private. Owners supply
 //! their declaration inventories through concrete operations, never callbacks.
 use super::*;
+use crate::parser::ParseErrorLeaf;
 #[cfg(test)]
 use crate::resource::RelativeBindingName;
 use crate::{
@@ -148,7 +149,9 @@ impl ParserRewrite<AbsoluteBindingAddress> for ExpandedModuleRewrite<'_> {
         }
         let Some((source_file, line)) = location else {
             return Err(function_substitution_error(
-                ParseError::UserFunctionError("module-if condition location is missing".into()),
+                ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
+                    "module-if condition location is missing".into(),
+                )),
                 self.source_line(),
             ));
         };
@@ -522,7 +525,9 @@ impl ParserRewrite<RelativeBindingName> for SelectAuthoredIf<'_> {
         }
         let Some((source_file, line)) = location else {
             return Err(function_substitution_error(
-                ParseError::UserFunctionError("module-if condition location is missing".into()),
+                ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
+                    "module-if condition location is missing".into(),
+                )),
                 self.source_line(),
             ));
         };

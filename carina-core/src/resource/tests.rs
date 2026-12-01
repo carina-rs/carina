@@ -1,5 +1,6 @@
 use super::*;
 use crate::explicit::ExplicitFields;
+use crate::parser::ParseErrorLeaf;
 use crate::parser::{RelativeBindingName, SourceSpan};
 use crate::schema::PatternResourceSchema;
 
@@ -3322,11 +3323,11 @@ fn deserialized_unbound_loop_template_still_rejects_read_without_a_source_span()
     let error = round_trip.unbound_read_error(LoopKind::For);
     assert!(matches!(
         error,
-        crate::parser::ParseError::UnboundLoopRead {
+        crate::parser::ParseError::Leaf(ParseErrorLeaf::UnboundLoopRead {
             kind: LoopKind::For,
             span: None,
             ..
-        }
+        })
     ));
 }
 

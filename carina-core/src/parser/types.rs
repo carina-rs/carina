@@ -3,6 +3,7 @@
 //!
 //! Extracted from `parser/mod.rs` per #2263 (part 2/2).
 
+use crate::parser::ParseErrorLeaf;
 use crate::schema::{TypeIdentity, levenshtein_distance};
 use crate::static_type::StaticTypeResolutionError;
 
@@ -435,13 +436,15 @@ fn parse_type_expr_atom(
                 // Phase C: the transition window for snake_case primitives
                 // and custom types has closed. The parser accepts only
                 // PascalCase type names (naming-conventions design D1).
-                "string" | "bool" | "int" | "float" => Err(ParseError::InvalidExpression {
-                    line,
-                    message: format!(
-                        "unknown type '{text}'; primitive types are PascalCase — use '{}' instead",
-                        snake_to_pascal(text)
-                    ),
-                }),
+                "string" | "bool" | "int" | "float" => {
+                    Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                        line,
+                        message: format!(
+                            "unknown type '{text}'; primitive types are PascalCase — use '{}' instead",
+                            snake_to_pascal(text)
+                        ),
+                    }))
+                }
                 other if other.chars().next().is_some_and(|c| c.is_ascii_uppercase()) => {
                     let snake = pascal_to_snake(other);
                     match resolve_known_bare_custom_type(&snake, config) {
@@ -459,7 +462,7 @@ fn parse_type_expr_atom(
                     }
                 }
 
-                other => Err(ParseError::InvalidExpression {
+                other => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line,
                     message: match suggest_registered_dotted_custom_type(other, config) {
                         Some(suggestion) => format!(
@@ -469,7 +472,7 @@ fn parse_type_expr_atom(
                             "unknown type '{other}'; custom types must use a registered type name"
                         ),
                     },
-                }),
+                })),
             }
         }
         Rule::type_generic => {
@@ -499,11 +502,12 @@ fn parse_type_expr_atom(
             // SchemaType and rejects unknown dotted paths.
             let mut ref_inner = inner.into_inner();
             let path_str = next_pair(&mut ref_inner, "resource type path", "type ref")?.as_str();
-            let path =
-                ResourceTypePath::parse(path_str).ok_or_else(|| ParseError::InternalError {
+            let path = ResourceTypePath::parse(path_str).ok_or_else(|| {
+                ParseError::Leaf(ParseErrorLeaf::InternalError {
                     expected: "resource type path".to_string(),
                     context: "type ref".to_string(),
-                })?;
+                })
+            })?;
             Ok(TypeExpr::DottedUnresolved(path))
         }
         Rule::type_struct => {
@@ -527,8 +531,8 @@ fn parse_type_expr_atom(
                         preprocessed_file,
                     )?;
                     if fields.iter().any(|(existing, _)| existing == &name) {
-                        return Err(ParseError::InvalidResourceType(format!(
-                            "struct has duplicate field name '{name}'"
+                        return Err(ParseError::Leaf(ParseErrorLeaf::InvalidResourceType(
+                            format!("struct has duplicate field name '{name}'"),
                         )));
                     }
                     fields.push((name, ty));

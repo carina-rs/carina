@@ -49,6 +49,7 @@ pub use lookup::builtin_lookup;
 pub use map::builtin_map;
 
 use crate::eval_value::EvalValue;
+use crate::parser::ParseErrorLeaf;
 use crate::parser::ProviderContext;
 use crate::resolver::ResolutionError;
 use crate::resource::{BindingAddress, ConcreteValue, DeferredValue, NoPlaceholder, Value};
@@ -70,8 +71,10 @@ impl Builtin {
         rejected_positions: impl FnOnce() -> crate::validation::secret_uses::SecretUseReport,
     ) -> Result<Value<P, B>, crate::parser::ParseError> {
         let Self::Function(name) = self else {
-            return Err(crate::parser::ParseError::ProtectedFile(
-                crate::parser::ProtectedParseFailure::secret_positions(rejected_positions()),
+            return Err(crate::parser::ParseError::Leaf(
+                ParseErrorLeaf::ProtectedFile(
+                    crate::parser::ProtectedParseFailure::secret_positions(rejected_positions()),
+                ),
             ));
         };
         Ok(Value::Deferred(DeferredValue::FunctionCall {

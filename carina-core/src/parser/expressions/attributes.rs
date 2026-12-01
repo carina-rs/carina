@@ -1,6 +1,7 @@
 //! Attribute evaluation owns the literal spine. Ordinary evaluation never
 //! constructs an intrinsic, including when the syntax inventory cannot see it.
 
+use crate::parser::ParseErrorLeaf;
 use indexmap::IndexMap;
 use pest::iterators::Pair;
 
@@ -84,9 +85,11 @@ pub(crate) fn evaluate(
                 let expression = crate::parser::parse_expression(arg, ctx)?;
                 let value = expression
                     .projection()
-                    .ok_or_else(|| ParseError::InvalidExpression {
-                        line,
-                        message: "expected a public value for the secret payload".into(),
+                    .ok_or_else(|| {
+                        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                            line,
+                            message: "expected a public value for the secret payload".into(),
+                        })
                     })?
                     .clone();
                 // Keep unresolved/unavailable payloads for the normal demand phase.
@@ -112,10 +115,10 @@ pub(crate) fn evaluate(
             position.decrypt(args, ctx.config)
         } else {
             if args.len() != 1 {
-                return Err(ParseError::InvalidExpression {
+                return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line,
                     message: "secret() expects one argument".into(),
-                }
+                })
                 .at(&location));
             }
             position

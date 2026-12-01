@@ -1,6 +1,7 @@
 //! Function substitution stays inside the kernel; no protected child crosses
 //! an owner callback boundary.
 use super::*;
+use crate::parser::ParseErrorLeaf;
 use crate::{
     eval_value::{BareStructuralHandle, UnexpandedStructuralHandleKind},
     resource::Value as GenericValue,
@@ -102,9 +103,11 @@ impl<B: BindingAddress> ParserRewrite<B> for FunctionParameterRewrite<'_, B> {
                 };
                 substitute_reference_path(base.walker_value().clone(), path, source_line)
                     .map(Some)
-                    .map_err(|error| ParseError::InvalidExpression {
-                        line: source_line,
-                        message: error.to_string(),
+                    .map_err(|error| {
+                        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                            line: source_line,
+                            message: error.to_string(),
+                        })
                     })
             }
             LeafInput::BindingRef(_)

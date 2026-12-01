@@ -3,6 +3,7 @@
 //! count, while resolution excludes only a not-yet-selected coalesce default.
 
 use super::*;
+use crate::parser::ParseErrorLeaf;
 use crate::{config_loader::ResolutionContext, parser::ParseError, resource::InsideSecret};
 
 pub(crate) fn find_required_unavailable<P: ValueKind, B: BindingAddress>(
@@ -130,8 +131,10 @@ impl Algebra<Inspect> for UnavailableSearch {
                 } => {
                     let message = format!("{name}(): {reason}");
                     let error = match source_line.get() {
-                        Some(line) => ParseError::InvalidExpression { line, message },
-                        None => ParseError::UserFunctionError(message),
+                        Some(line) => {
+                            ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line, message })
+                        }
+                        None => ParseError::Leaf(ParseErrorLeaf::UserFunctionError(message)),
                     };
                     let handle = self.errors.len();
                     self.errors.push(error);
@@ -196,7 +199,10 @@ mod tests {
                     .is_some_and(|source| source.is::<WalkError>())
             );
         }
-        assert!(matches!(parser, ParseError::ValueWalk(WalkError::Rejected)));
+        assert!(matches!(
+            parser,
+            ParseError::Leaf(ParseErrorLeaf::ValueWalk(WalkError::Rejected))
+        ));
         assert!(matches!(
             secret,
             crate::value::SecretRehydrationError::ValueWalk(WalkError::Rejected)
@@ -351,12 +357,12 @@ mod tests {
                 assert_eq!(error.to_string(), message);
                 if expected.secret {
                     assert!(
-                        matches!(error, ParseError::InsideSecret { line } if line == expected.line)
+                        matches!(error, ParseError::Leaf(ParseErrorLeaf::InsideSecret { line }) if line == expected.line)
                     );
                     assert!(!format!("{error:?}").contains(expected.reason));
                 } else {
                     assert!(
-                        matches!(error, ParseError::InvalidExpression { line, .. } if line == expected.line)
+                        matches!(error, ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line, .. }) if line == expected.line)
                     );
                 }
             }

@@ -5,6 +5,7 @@
 //! substitute_arguments};` re-export there to bring those `pub(super)`
 //! helpers into the `super::*` glob below.
 
+use crate::parser::ParseErrorLeaf;
 use crate::schema::{PatternAttributeSchema, PatternAttributeType, PatternResourceSchema};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -9850,7 +9851,7 @@ let resources = for item in itmes {
     assert!(matches!(
         identifier_scope_errors.as_slice(),
         [crate::parser::ParseError::Located { error, .. }]
-            if matches!(error.as_ref(), crate::parser::ParseError::UndefinedDeferredIterable { name, .. } if name == "itmes")
+            if matches!(error.as_ref(), crate::parser::ParseError::Leaf(ParseErrorLeaf::UndefinedDeferredIterable { name, .. }) if name == "itmes")
     ));
 
     let error = crate::validation::deferred_types::with_session_for_test(
@@ -9871,12 +9872,12 @@ let resources = for item in itmes {
     assert_eq!(path, &source_file);
     assert!(matches!(
         error.as_ref(),
-        crate::parser::ParseError::UndefinedDeferredIterable {
+        crate::parser::ParseError::Leaf(ParseErrorLeaf::UndefinedDeferredIterable {
             name,
             line: 2,
             span,
             ..
-        } if name == "itmes" && span.start_line() == 2 && span.end_line() == 4
+        }) if name == "itmes" && span.start_line() == 2 && span.end_line() == 4
     ));
     assert!(error.to_string().contains("Did you mean `items`"));
 }

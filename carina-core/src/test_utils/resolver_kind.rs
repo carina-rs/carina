@@ -302,7 +302,7 @@ pub(crate) fn same_parse_error(
     a: &crate::parser::ParseError,
     b: &crate::parser::ParseError,
 ) -> bool {
-    use crate::parser::{ParseError, ParseErrorLayer};
+    use crate::parser::{ParseErrorLayer, ParseErrorLeaf};
     use std::error::Error;
     fn chain(error: &dyn Error) -> Vec<String> {
         let mut items = Vec::new();
@@ -324,7 +324,7 @@ pub(crate) fn same_parse_error(
     {
         return false;
     }
-    match a.layer() {
+    let leaf = match a.layer() {
         ParseErrorLayer::Located { path, inner } => {
             let ParseErrorLayer::Located {
                 path: other_path,
@@ -364,102 +364,226 @@ pub(crate) fn same_parse_error(
             return (line, header, span) == (other_line, other_header, other_span)
                 && same_parse_error(inner, other);
         }
-        ParseErrorLayer::Leaf => {}
+        ParseErrorLayer::Leaf(leaf) => leaf,
+    };
+    let ParseErrorLayer::Leaf(other) = b.layer() else {
+        return false;
+    };
+    if std::mem::discriminant(leaf) != std::mem::discriminant(other) {
+        return false;
     }
-    macro_rules! same_fields {
-        ($variant:ident { $($field:ident),* $(,)? }) => {{
-            let fields = ($($field,)*);
-            matches!(b, ParseError::$variant { $($field,)* } if fields == ($($field,)*))
-        }};
-    }
-    match a {
-        ParseError::ValueKeyedSubscript { span } => {
-            matches!(b, ParseError::ValueKeyedSubscript { span: other } if span == other)
+    match leaf {
+        ParseErrorLeaf::ValueKeyedSubscript { span } => {
+            if let ParseErrorLeaf::ValueKeyedSubscript { span: other_span } = other {
+                span == other_span
+            } else {
+                false
+            }
         }
-        ParseError::ForIterableShape { error, span } => {
-            matches!(b, ParseError::ForIterableShape { error: other_error, span: other_span } if error == other_error && span == other_span)
+        ParseErrorLeaf::ForIterableShape { error, span } => {
+            if let ParseErrorLeaf::ForIterableShape {
+                error: other_error,
+                span: other_span,
+            } = other
+            {
+                error == other_error && span == other_span
+            } else {
+                false
+            }
         }
-        ParseError::ForKey(diagnostic) => {
-            matches!(b, ParseError::ForKey(other) if diagnostic == other)
+        ParseErrorLeaf::Evaluation { line, error } => {
+            if let ParseErrorLeaf::Evaluation {
+                line: other_line,
+                error: other_error,
+            } = other
+            {
+                line == other_line && error == other_error
+            } else {
+                false
+            }
         }
-        ParseError::Evaluation { line, error } => same_fields!(Evaluation { line, error }),
-        ParseError::UnavailableSecret(error) => {
-            matches!(b, ParseError::UnavailableSecret(other) if error == other)
+        ParseErrorLeaf::RequireOutsideArguments { span } => {
+            if let ParseErrorLeaf::RequireOutsideArguments { span: other_span } = other {
+                span == other_span
+            } else {
+                false
+            }
         }
-        ParseError::Syntax(error) => {
-            matches!(b, ParseError::Syntax(other) if std::ops::Deref::deref(error) == std::ops::Deref::deref(other))
-        }
-        ParseError::RequireOutsideArguments { span } => {
-            same_fields!(RequireOutsideArguments { span })
-        }
-        ParseError::DeferredForBodyUnsupported(error) => {
-            matches!(b, ParseError::DeferredForBodyUnsupported(other) if error == other)
-        }
-        ParseError::InterpolationInConstraintString {
+        ParseErrorLeaf::InterpolationInConstraintString {
             kind,
             line,
             column,
             span,
-        } => same_fields!(InterpolationInConstraintString {
-            kind,
-            line,
-            column,
-            span
-        }),
-        ParseError::UnboundLoopRead { kind, line, span } => {
-            same_fields!(UnboundLoopRead { kind, line, span })
+        } => {
+            if let ParseErrorLeaf::InterpolationInConstraintString {
+                kind: other_kind,
+                line: other_line,
+                column: other_column,
+                span: other_span,
+            } = other
+            {
+                kind == other_kind
+                    && line == other_line
+                    && column == other_column
+                    && span == other_span
+            } else {
+                false
+            }
         }
-        ParseError::UnresolvedDeclarationType {
+        ParseErrorLeaf::UnboundLoopRead { kind, line, span } => {
+            if let ParseErrorLeaf::UnboundLoopRead {
+                kind: other_kind,
+                line: other_line,
+                span: other_span,
+            } = other
+            {
+                kind == other_kind && line == other_line && span == other_span
+            } else {
+                false
+            }
+        }
+        ParseErrorLeaf::UnresolvedDeclarationType {
             token,
             line,
             message,
-        } => same_fields!(UnresolvedDeclarationType {
-            token,
-            line,
-            message
-        }),
-        ParseError::SecretDerivedBackendAttribute {
+        } => {
+            if let ParseErrorLeaf::UnresolvedDeclarationType {
+                token: other_token,
+                line: other_line,
+                message: other_message,
+            } = other
+            {
+                token == other_token && line == other_line && message == other_message
+            } else {
+                false
+            }
+        }
+        ParseErrorLeaf::SecretDerivedBackendAttribute {
             backend_type,
             attribute,
             line,
             start_column,
             end_column,
-        } => same_fields!(SecretDerivedBackendAttribute {
-            backend_type,
-            attribute,
-            line,
-            start_column,
-            end_column
-        }),
-        ParseError::UndefinedIdentifier {
+        } => {
+            if let ParseErrorLeaf::SecretDerivedBackendAttribute {
+                backend_type: other_backend_type,
+                attribute: other_attribute,
+                line: other_line,
+                start_column: other_start_column,
+                end_column: other_end_column,
+            } = other
+            {
+                backend_type == other_backend_type
+                    && attribute == other_attribute
+                    && line == other_line
+                    && start_column == other_start_column
+                    && end_column == other_end_column
+            } else {
+                false
+            }
+        }
+        ParseErrorLeaf::UndefinedIdentifier {
             name,
             line,
             span,
             suggestion,
             in_scope,
-        } => same_fields!(UndefinedIdentifier {
-            name,
-            line,
-            span,
-            suggestion,
-            in_scope
-        }),
-        ParseError::UndefinedDeferredIterable {
+        } => {
+            if let ParseErrorLeaf::UndefinedIdentifier {
+                name: other_name,
+                line: other_line,
+                span: other_span,
+                suggestion: other_suggestion,
+                in_scope: other_in_scope,
+            } = other
+            {
+                name == other_name
+                    && line == other_line
+                    && span == other_span
+                    && suggestion == other_suggestion
+                    && in_scope == other_in_scope
+            } else {
+                false
+            }
+        }
+        ParseErrorLeaf::UndefinedDeferredIterable {
             name,
             line,
             span,
             suggestion,
             in_scope,
-        } => same_fields!(UndefinedDeferredIterable {
-            name,
-            line,
-            span,
-            suggestion,
-            in_scope
-        }),
-        ParseError::CyclicLetBinding { chain } => same_fields!(CyclicLetBinding { chain }),
+        } => {
+            if let ParseErrorLeaf::UndefinedDeferredIterable {
+                name: other_name,
+                line: other_line,
+                span: other_span,
+                suggestion: other_suggestion,
+                in_scope: other_in_scope,
+            } = other
+            {
+                name == other_name
+                    && line == other_line
+                    && span == other_span
+                    && suggestion == other_suggestion
+                    && in_scope == other_in_scope
+            } else {
+                false
+            }
+        }
+        ParseErrorLeaf::CyclicLetBinding { chain } => {
+            if let ParseErrorLeaf::CyclicLetBinding { chain: other_chain } = other {
+                chain == other_chain
+            } else {
+                false
+            }
+        }
+        ParseErrorLeaf::ForKey(value) => {
+            if let ParseErrorLeaf::ForKey(other_value) = other {
+                value == other_value
+            } else {
+                false
+            }
+        }
+        ParseErrorLeaf::UnavailableSecret(value) => {
+            if let ParseErrorLeaf::UnavailableSecret(other_value) = other {
+                value == other_value
+            } else {
+                false
+            }
+        }
+        ParseErrorLeaf::Syntax(value) => {
+            if let ParseErrorLeaf::Syntax(other_value) = other {
+                std::ops::Deref::deref(value) == std::ops::Deref::deref(other_value)
+            } else {
+                false
+            }
+        }
+        ParseErrorLeaf::DeferredForBodyUnsupported(value) => {
+            if let ParseErrorLeaf::DeferredForBodyUnsupported(other_value) = other {
+                value == other_value
+            } else {
+                false
+            }
+        }
         // Presentation and typed identity above already compare these leaves.
-        _ => true,
+        ParseErrorLeaf::RetainedEvidence(_)
+        | ParseErrorLeaf::InsideSecret { .. }
+        | ParseErrorLeaf::SecretInConstraint { .. }
+        | ParseErrorLeaf::ValueWalk(_)
+        | ParseErrorLeaf::ProtectedFile(_)
+        | ParseErrorLeaf::InvalidExpression { .. }
+        | ParseErrorLeaf::InvalidAuthoredExpression { .. }
+        | ParseErrorLeaf::InvalidFloatLiteral { .. }
+        | ParseErrorLeaf::IntegerArithmetic { .. }
+        | ParseErrorLeaf::UnknownFunction { .. }
+        | ParseErrorLeaf::ReservedResourceAttribute { .. }
+        | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
+        | ParseErrorLeaf::InvalidResourceIdentity { .. }
+        | ParseErrorLeaf::InvalidResourceType(_)
+        | ParseErrorLeaf::DuplicateBinding { .. }
+        | ParseErrorLeaf::InternalError { .. }
+        | ParseErrorLeaf::RecursiveFunction(_)
+        | ParseErrorLeaf::UserFunctionError(_) => true,
     }
 }
 

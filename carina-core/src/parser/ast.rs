@@ -20,6 +20,7 @@ use crate::eval_value::{
     UnexpandedResourceHandle, UnexpandedStructuralHandle, UnexpandedStructuralHandleKind,
     UnexpandedStructuralHandleMetadata,
 };
+use crate::parser::ParseErrorLeaf;
 use crate::provider_source::ProviderSource;
 use crate::resource::{
     AbsoluteBindingAddress, BindingAddress, ConcreteValue, DataSource, DeferredValue, Directives,
@@ -1297,7 +1298,7 @@ impl<B: BindingAddress> ParsedDeferredForExpression<ParserPlaceholder, B> {
                             .location()
                             .expect("deferred for expression must retain parser provenance")
                             .clone(),
-                        ParseError::DeferredForBodyUnsupported(Box::new(
+                        ParseError::Leaf(ParseErrorLeaf::DeferredForBodyUnsupported(Box::new(
                             DeferredForBodyUnsupportedError {
                                 line: location.line(),
                                 header,
@@ -1309,7 +1310,7 @@ impl<B: BindingAddress> ParsedDeferredForExpression<ParserPlaceholder, B> {
                                 phase_detail,
                                 value_keys_pending,
                             },
-                        )),
+                        ))),
                     )),
                 });
             }
@@ -1324,7 +1325,7 @@ impl<B: BindingAddress> ParsedDeferredForExpression<ParserPlaceholder, B> {
                             .location()
                             .expect("deferred for expression must retain parser provenance")
                             .clone(),
-                        ParseError::DeferredForBodyUnsupported(Box::new(
+                        ParseError::Leaf(ParseErrorLeaf::DeferredForBodyUnsupported(Box::new(
                             DeferredForBodyUnsupportedError {
                                 line: location.line(),
                                 header,
@@ -1336,7 +1337,7 @@ impl<B: BindingAddress> ParsedDeferredForExpression<ParserPlaceholder, B> {
                                 phase_detail,
                                 value_keys_pending,
                             },
-                        )),
+                        ))),
                     )),
                 });
             }

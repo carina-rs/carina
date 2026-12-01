@@ -31,6 +31,7 @@ use super::resolve::{
 use crate::eval_value::{
     EvalValue, EvalValueError, UnexpandedStructuralHandle, UnexpandedStructuralHandleMetadata,
 };
+use crate::parser::ParseErrorLeaf;
 use crate::parser::{
     ParsedDataSource as DataSource, ParsedResource as Resource, ParsedValue as Value,
 };
@@ -640,23 +641,21 @@ pub fn top_level_anonymous_resource_spans(
             .into_inner()
             .filter(|pair| pair.as_rule() == Rule::statement)
         {
-            let block = statement
-                .into_inner()
-                .next()
-                .ok_or_else(|| ParseError::InternalError {
+            let block = statement.into_inner().next().ok_or_else(|| {
+                ParseError::Leaf(ParseErrorLeaf::InternalError {
                     expected: "top-level statement body".to_string(),
                     context: "anonymous resource source span collection".to_string(),
-                })?;
+                })
+            })?;
             if block.as_rule() != Rule::anonymous_resource {
                 continue;
             }
-            let type_pair = block
-                .into_inner()
-                .next()
-                .ok_or_else(|| ParseError::InternalError {
+            let type_pair = block.into_inner().next().ok_or_else(|| {
+                ParseError::Leaf(ParseErrorLeaf::InternalError {
                     expected: "anonymous resource type".to_string(),
                     context: "anonymous resource source span collection".to_string(),
-                })?;
+                })
+            })?;
             let full_type = type_pair.as_str();
             let Some((provider, resource_type)) = full_type.split_once('.') else {
                 continue;
@@ -693,13 +692,12 @@ fn top_level_block_spans(
             .into_inner()
             .filter(|pair| pair.as_rule() == Rule::statement)
         {
-            let block = statement
-                .into_inner()
-                .next()
-                .ok_or_else(|| ParseError::InternalError {
+            let block = statement.into_inner().next().ok_or_else(|| {
+                ParseError::Leaf(ParseErrorLeaf::InternalError {
                     expected: "top-level statement body".to_string(),
                     context: "top-level block source span collection".to_string(),
-                })?;
+                })
+            })?;
             let Some(keyword) = keyword_for_statement(&block) else {
                 continue;
             };
@@ -824,9 +822,9 @@ fn resolve_top_level_user_functions(
                     .to_string();
                 if !local_names.insert(name.clone()) {
                     return Err(locate_function_error(
-                        ParseError::UserFunctionError(
+                        ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
                             "duplicate function definition in one file".to_string(),
-                        ),
+                        )),
                         path,
                     ));
                 }
@@ -892,9 +890,10 @@ fn resolve_top_level_user_functions(
                             pending.remove(&name);
                             made_progress = true;
                         }
-                        Err(ParseError::UnknownFunction {
-                            name: dependency, ..
-                        }) if owners.contains_key(&dependency) => {
+                        Err(ParseError::Leaf(ParseErrorLeaf::UnknownFunction {
+                            name: dependency,
+                            ..
+                        })) if owners.contains_key(&dependency) => {
                             // The dependency is declared but has not been parsed
                             // yet. A later pass will retry this body.
                         }
@@ -913,7 +912,7 @@ fn resolve_top_level_user_functions(
                 .expect("non-empty pending function set");
             let source_index = owners[&name];
             return Err(locate_function_error(
-                ParseError::RecursiveFunction(name),
+                ParseError::Leaf(ParseErrorLeaf::RecursiveFunction(name)),
                 sources[source_index].0,
             ));
         }
@@ -1171,17 +1170,21 @@ fn parse_with_seeded_bindings_inner(
                                 let fn_name = user_fn.name.clone();
                                 // Check for shadowing builtins
                                 if crate::builtins::is_known_builtin(&fn_name) {
-                                    return Err((ParseError::UserFunctionError(format!(
-                                        "function '{fn_name}' shadows a built-in function"
-                                    )))
+                                    return Err((ParseError::Leaf(
+                                        ParseErrorLeaf::UserFunctionError(format!(
+                                            "function '{fn_name}' shadows a built-in function"
+                                        )),
+                                    ))
                                     .into());
                                 }
                                 if ctx.user_functions.contains_key(&fn_name)
                                     && !ctx.seeded_user_functions.remove(&fn_name)
                                 {
-                                    return Err((ParseError::UserFunctionError(format!(
-                                        "duplicate function definition: '{fn_name}'"
-                                    )))
+                                    return Err((ParseError::Leaf(
+                                        ParseErrorLeaf::UserFunctionError(format!(
+                                            "duplicate function definition: '{fn_name}'"
+                                        )),
+                                    ))
                                     .into());
                                 }
                                 ctx.insert_user_function(fn_name, user_fn);
@@ -1222,9 +1225,10 @@ fn parse_with_seeded_bindings_inner(
                                         && (ctx.contains_binding(&name)
                                             || ctx.resource_bindings.contains_key(&name))
                                     {
-                                        return Err(
-                                            (ParseError::DuplicateBinding { name, line }).into()
-                                        );
+                                        return Err((ParseError::Leaf(
+                                            ParseErrorLeaf::DuplicateBinding { name, line },
+                                        ))
+                                        .into());
                                     }
                                     if shadows_seed {
                                         ctx.unmark_seeded(&name);
@@ -1236,24 +1240,32 @@ fn parse_with_seeded_bindings_inner(
                                         LetBindingKind::Structural => {
                                             let handle = value
                                                 .into_structural_handle()
-                                                .ok_or_else(|| ParseError::InternalError {
-                                                    expected: "parser structural handle"
-                                                        .to_string(),
-                                                    context: format!(
-                                                        "structural let binding {name:?}"
-                                                    ),
+                                                .ok_or_else(|| {
+                                                    ParseError::Leaf(
+                                                        ParseErrorLeaf::InternalError {
+                                                            expected: "parser structural handle"
+                                                                .to_string(),
+                                                            context: format!(
+                                                                "structural let binding {name:?}"
+                                                            ),
+                                                        },
+                                                    )
                                                 })?;
                                             ctx.set_structural_binding(name.clone(), handle);
                                         }
                                         LetBindingKind::StructuralAlias => {
                                             let handle = value
                                                 .into_structural_handle()
-                                                .ok_or_else(|| ParseError::InternalError {
-                                                    expected: "parser structural handle"
-                                                        .to_string(),
-                                                    context: format!(
-                                                        "structural alias binding {name:?}"
-                                                    ),
+                                                .ok_or_else(|| {
+                                                    ParseError::Leaf(
+                                                        ParseErrorLeaf::InternalError {
+                                                            expected: "parser structural handle"
+                                                                .to_string(),
+                                                            context: format!(
+                                                                "structural alias binding {name:?}"
+                                                            ),
+                                                        },
+                                                    )
                                                 })?;
                                             ctx.set_structural_alias(name.clone(), handle);
                                         }
@@ -1818,7 +1830,7 @@ mod tests {
         let error = top_level_upstream_state_spans("let x = mock.test.Thing {\n  p = <<EOT\nabc\n")
             .expect_err("an unterminated heredoc must be rejected");
 
-        let ParseError::InvalidAuthoredExpression { line, .. } = error else {
+        let ParseError::Leaf(ParseErrorLeaf::InvalidAuthoredExpression { line, .. }) = error else {
             panic!("unexpected error: {error:?}");
         };
         assert_eq!(line, 4);

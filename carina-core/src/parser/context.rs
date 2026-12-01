@@ -15,6 +15,7 @@ use super::error::{ParseError, ParseWarning};
 use super::{ParserProviderConfig as ProviderConfig, ParserWaitBinding as WaitBinding};
 use super::{ProviderContext, Rule};
 use crate::eval_value::{EvalValue, UnexpandedStructuralHandle, UnexpandedStructuralHandleKind};
+use crate::parser::ParseErrorLeaf;
 use crate::resource::{
     DiagnosticSourceSpan, ModuleSource, ParserPlaceholder, RelativeBindingName,
     Resource as GenericResource, ResourceId, Value as GenericValue,
@@ -1196,9 +1197,11 @@ pub(crate) fn next_pair<'a>(
     expected: &str,
     context: &str,
 ) -> Result<pest::iterators::Pair<'a, Rule>, ParseError> {
-    iter.next().ok_or_else(|| ParseError::InternalError {
-        expected: expected.to_string(),
-        context: context.to_string(),
+    iter.next().ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InternalError {
+            expected: expected.to_string(),
+            context: context.to_string(),
+        })
     })
 }
 
@@ -1214,14 +1217,16 @@ pub(crate) fn extract_key_string(
         Rule::identifier => Ok(pair.as_str().to_string()),
         Rule::string => super::expressions::validate_expr::parse_literal_string_pair(pair)
             .map(|literal| literal.as_str().to_owned())
-            .map_err(|_| ParseError::InternalError {
-                expected: "literal string".to_string(),
-                context: "interpolation not supported in map keys".to_string(),
+            .map_err(|_| {
+                ParseError::Leaf(ParseErrorLeaf::InternalError {
+                    expected: "literal string".to_string(),
+                    context: "interpolation not supported in map keys".to_string(),
+                })
             }),
-        _ => Err(ParseError::InternalError {
+        _ => Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
             expected: "identifier or literal string".to_string(),
             context: "map/attribute key".to_string(),
-        }),
+        })),
     }
 }
 
@@ -1231,12 +1236,12 @@ pub(crate) fn first_inner<'a>(
     expected: &str,
     context: &str,
 ) -> Result<pest::iterators::Pair<'a, Rule>, ParseError> {
-    pair.into_inner()
-        .next()
-        .ok_or_else(|| ParseError::InternalError {
+    pair.into_inner().next().ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InternalError {
             expected: expected.to_string(),
             context: context.to_string(),
         })
+    })
 }
 
 #[cfg(test)]

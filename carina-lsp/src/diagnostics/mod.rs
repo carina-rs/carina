@@ -1,7 +1,8 @@
-#[cfg(feature = "test-utils")]
 use crate::admission_coverage::{
     self as replay_coverage, ExpandedDeclineReason, Path as AdmissionPath,
 };
+#[cfg(feature = "test-utils")]
+use carina_core::parser::ParseErrorLeaf;
 
 mod buffer;
 mod checks;
@@ -2449,7 +2450,7 @@ impl DiagnosticRun<'_> {
                     Ok(resolved) => admission_file = resolved,
                     Err(error) => {
                         if matches!(&error, carina_core::parser::AnalysisResolutionError::Diagnostic(finding)
-                                if matches!(finding.detail(), ParseError::SecretDerivedBackendAttribute { .. }))
+                                if matches!(finding.detail(), ParseError::Leaf(ParseErrorLeaf::SecretDerivedBackendAttribute { .. })))
                         {
                             diagnostics.extend(render_analysis_resolution_error(doc, &error));
                         }
@@ -2937,7 +2938,7 @@ impl DiagnosticRun<'_> {
                 Ok(file) => Some(file),
                 Err(error) => {
                     if matches!(&error, carina_core::parser::AnalysisResolutionError::Diagnostic(finding)
-                        if matches!(finding.detail(), ParseError::SecretDerivedBackendAttribute { .. }))
+                        if matches!(finding.detail(), ParseError::Leaf(ParseErrorLeaf::SecretDerivedBackendAttribute { .. })))
                     {
                         diagnostics.extend(render_analysis_resolution_error(doc, &error));
                     }

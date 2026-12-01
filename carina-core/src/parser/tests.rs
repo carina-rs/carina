@@ -1,6 +1,7 @@
 use super::ast::BindingSeedMetadata;
 use super::*;
 use crate::binding_index::{IterableBindings, LivePreDataSourceReadInputs, ResolvedBindings};
+use crate::parser::ParseErrorLeaf;
 use crate::resolver::resolve_refs_for_plan;
 use crate::resource::{
     AbsoluteBindingAddress, AuthoredConcreteValue as ConcreteValue,
@@ -219,10 +220,10 @@ fn constraint_interpolation_error_keeps_only_typed_position_and_authored_range()
     let finding = error.element_diagnostic().expect("authored finding");
     assert!(matches!(
         finding.detail(),
-        ParseError::InterpolationInConstraintString {
+        ParseError::Leaf(ParseErrorLeaf::InterpolationInConstraintString {
             kind: ConstraintStringPosition::RequireCondition,
             ..
-        }
+        })
     ));
     let range = error.diagnostic_range().unwrap();
     assert_eq!((range.start_line, range.start_column), (4, 38));
@@ -655,12 +656,12 @@ fn integer_arithmetic_operator_span_uses_original_line_after_heredoc() {
     )
     .expect_err("division by zero after a heredoc must be rejected");
 
-    let ParseError::IntegerArithmetic {
+    let ParseError::Leaf(ParseErrorLeaf::IntegerArithmetic {
         line,
         column,
         end_column,
         message,
-    } = error
+    }) = error
     else {
         panic!("expected an operator-local arithmetic error, got: {error}");
     };
@@ -906,9 +907,13 @@ fn value_producing_for_body_is_a_syntax_error() {
     )
     .expect_err("for-expression bodies cannot produce ordinary values");
     let is_syntax_error = match &error {
-        ParseError::Syntax(_) => true,
-        ParseError::Located { error, .. } => matches!(error.as_ref(), ParseError::Syntax(_)),
-        _ => false,
+        ParseError::Leaf(ParseErrorLeaf::Syntax(_)) => true,
+        ParseError::Located { error, .. } => {
+            matches!(error.as_ref(), ParseError::Leaf(ParseErrorLeaf::Syntax(_)))
+        }
+        ParseError::AtElement(_)
+        | ParseError::DeferredForBodyTemplate { .. }
+        | ParseError::Leaf(_) => false,
     };
     assert!(
         is_syntax_error,
@@ -1087,7 +1092,7 @@ fn let_rhs_coalesce_errors_keep_the_authored_line() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .expect_err("a closure cannot be a coalesce default value");
-    let ParseError::InvalidExpression { line, .. } = closure_error else {
+    let ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line, .. }) = closure_error else {
         panic!("expected an invalid-expression error, got: {closure_error}");
     };
     assert_eq!(line, 3);
@@ -1097,7 +1102,8 @@ fn let_rhs_coalesce_errors_keep_the_authored_line() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .expect_err("a resource declaration cannot be coalesced as a value");
-    let ParseError::InvalidExpression { line, message } = resource_error else {
+    let ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line, message }) = resource_error
+    else {
         panic!("expected an invalid-expression error, got: {resource_error}");
     };
     assert_eq!(line, 3);
@@ -1108,7 +1114,8 @@ fn let_rhs_coalesce_errors_keep_the_authored_line() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .expect_err("an upstream-state declaration cannot be coalesced as a value");
-    let ParseError::InvalidExpression { line, message } = upstream_error else {
+    let ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line, message }) = upstream_error
+    else {
         panic!("expected an invalid-expression error, got: {upstream_error}");
     };
     assert_eq!(line, 2);
@@ -1950,13 +1957,13 @@ fn parse_rejects_reserved_top_level_resource_attribute_names() {
         .expect_err("reserved top-level resource attribute must be rejected");
         let expected_start_column = input.find("\"_x\"").unwrap() + 1;
         match &error {
-            ParseError::ReservedResourceAttribute {
+            ParseError::Leaf(ParseErrorLeaf::ReservedResourceAttribute {
                 attribute,
                 line,
                 column,
                 end_line,
                 end_column,
-            } => {
+            }) => {
                 assert_eq!(attribute, "_x");
                 assert_eq!(*line, 1);
                 assert_eq!(*column, expected_start_column);
@@ -5184,16 +5191,15 @@ fn duplicate_let_binding_resource_produces_error() {
         result.unwrap()
     );
     let err = result.unwrap_err();
-    match &err {
-        ParseError::DuplicateBinding { name, line } => {
-            assert_eq!(name, "rt");
-            assert_eq!(
-                *line, 6,
-                "Duplicate binding should report the line of the second 'let rt', got line {line}"
-            );
-        }
-        _ => panic!("Expected DuplicateBinding error, got: {err}"),
-    }
+    let ParseError::Leaf(ParseErrorLeaf::DuplicateBinding { name, line }) = &err else {
+        panic!("Expected DuplicateBinding error, got: {err}");
+    };
+    assert_eq!(name, "rt");
+    assert_eq!(
+        *line, 6,
+        "Duplicate binding should report the line of the second 'let rt', got line {line}"
+    );
+
     let err_str = err.to_string();
     assert!(
         err_str.contains("Duplicate") && err_str.contains("rt"),
@@ -5219,16 +5225,15 @@ fn duplicate_let_binding_variable_produces_error() {
         result.unwrap()
     );
     let err = result.unwrap_err();
-    match &err {
-        ParseError::DuplicateBinding { name, line } => {
-            assert_eq!(name, "region");
-            assert_eq!(
-                *line, 3,
-                "Duplicate binding should report the line of the second 'let region', got line {line}"
-            );
-        }
-        _ => panic!("Expected DuplicateBinding error, got: {err}"),
-    }
+    let ParseError::Leaf(ParseErrorLeaf::DuplicateBinding { name, line }) = &err else {
+        panic!("Expected DuplicateBinding error, got: {err}");
+    };
+    assert_eq!(name, "region");
+    assert_eq!(
+        *line, 3,
+        "Duplicate binding should report the line of the second 'let region', got line {line}"
+    );
+
     let err_str = err.to_string();
     assert!(
         err_str.contains("Duplicate") && err_str.contains("region"),
@@ -5264,10 +5269,10 @@ fn distinct_let_bindings_are_accepted() {
 #[test]
 fn parse_error_has_internal_error_variant() {
     // Verify the InternalError variant exists and formats correctly
-    let err = ParseError::InternalError {
+    let err = ParseError::Leaf(ParseErrorLeaf::InternalError {
         expected: "identifier".to_string(),
         context: "provider block".to_string(),
-    };
+    });
     let msg = err.to_string();
     assert!(
         msg.contains("expected identifier in provider block"),
@@ -5908,7 +5913,7 @@ fn resolve_provider_attributes_with_remote_preserves_function_call_line() {
         panic!("expected an authored expression error, got {error:?}")
     };
     assert_eq!(path, tmp.path().join("helpers.crn"));
-    let ParseError::InvalidExpression { line, .. } = *error else {
+    let ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line, .. }) = *error else {
         panic!("expected an authored expression error, got {error:?}")
     };
     assert_eq!(line, 1, "function body line must not be replaced by 0");
@@ -6176,7 +6181,7 @@ fn invalid_provider_source_reports_attribute_line_and_provider() {
     .expect_err("invalid provider source must report its authored line");
 
     match error {
-        ParseError::InvalidExpression { line, message } => {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line, message }) => {
             assert_eq!(line, 4);
             assert!(
                 message.starts_with("Provider 'awscc': Invalid source format: a/b/c/d"),
@@ -6211,7 +6216,7 @@ fn provider_loading_attributes_reject_values_that_would_be_silently_dropped() {
         .expect_err("provider loading attribute must be a plain string literal");
 
         match error {
-            ParseError::InvalidExpression { line, message } => {
+            ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line, message }) => {
                 assert_eq!(line, 2, "unexpected line for {attribute} = {value}");
                 assert_eq!(
                     message,
@@ -8994,7 +8999,7 @@ let choice = if runtime.ready { "yes" } else { "no" }
     assert!(
         matches!(
             error,
-            super::ParseError::InvalidExpression { line: 3, ref message }
+            super::ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line: 3, ref message })
                 if message == "if condition depends on a runtime value; condition must be statically known at parse time"
         ),
         "unexpected module runtime-condition diagnostic: {error}",
@@ -9015,7 +9020,7 @@ fn parse_if_module_argument_value_without_else_is_rejected() {
     assert!(
         matches!(
             error,
-            super::ParseError::InvalidExpression { line: 3, ref message }
+            super::ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line: 3, ref message })
                 if message == "an `if` that produces a value must have an `else` branch, because there is no value to use when the condition is false; add `else { <value> }`"
         ),
         "unexpected missing-else error: {error}",
@@ -9074,7 +9079,7 @@ fn parse_if_module_argument_rejects_mixed_value_and_structural_branches() {
         assert!(
             matches!(
                 error,
-                super::ParseError::InvalidExpression { line: 3, ref message }
+                super::ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line: 3, ref message })
                     if message == expected
             ),
             "unexpected mixed-branch error: {error}",
@@ -9095,7 +9100,7 @@ fn parse_if_static_value_without_else_is_rejected_in_statement_position() {
         assert!(
             matches!(
                 error,
-                super::ParseError::InvalidExpression { line: 1, ref message }
+                super::ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line: 1, ref message })
                     if message == expected
             ),
             "unexpected missing-else error for {condition}: {error}",
@@ -9136,7 +9141,7 @@ fn parse_if_static_rejects_mixed_value_and_structural_branches() {
             assert!(
                 matches!(
                     error,
-                    super::ParseError::InvalidExpression { line: 2, ref message }
+                    super::ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line: 2, ref message })
                         if message == expected
                 ),
                 "unexpected mixed-branch error for {condition}: {error}",
@@ -9176,7 +9181,7 @@ let nested = if flag {
         assert!(
             matches!(
                 error,
-                super::ParseError::InvalidExpression { ref message, .. }
+                super::ParseError::Leaf(ParseErrorLeaf::InvalidExpression { ref message, .. })
                     if message == expected
             ),
             "{label} nested structural-if diagnostic was misleading: {error}",
@@ -9207,7 +9212,7 @@ fn parse_if_rejects_resource_producing_for_branches_for_static_conditions() {
         assert!(
             matches!(
                 error,
-                ParseError::InvalidExpression { line: 1, ref message }
+                ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line: 1, ref message })
                     if message == expected
             ),
             "static `{condition}` reported the wrong diagnostic: {error}",
@@ -9259,7 +9264,7 @@ let selected = if flag {
         assert!(
             matches!(
                 error,
-                ParseError::InvalidExpression { line: 2, ref message }
+                ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line: 2, ref message })
                     if message == expected
             ),
             "{label} reported the wrong diagnostic: {error}",
@@ -9630,11 +9635,11 @@ fn unbound_for_read_requires_let() {
 
     assert!(matches!(
         error,
-        ParseError::UnboundLoopRead {
+        ParseError::Leaf(ParseErrorLeaf::UnboundLoopRead {
             kind: LoopKind::For,
             line: 2,
             ..
-        }
+        })
     ));
     assert!(
         error
@@ -9657,11 +9662,11 @@ fn unbound_if_read_requires_let() {
 
     assert!(matches!(
         error,
-        ParseError::UnboundLoopRead {
+        ParseError::Leaf(ParseErrorLeaf::UnboundLoopRead {
             kind: LoopKind::If,
             line: 2,
             ..
-        }
+        })
     ));
     assert!(
         error
@@ -14866,7 +14871,7 @@ let mod_items = for x in items { child { item = x } }
     let errors = check_identifier_scope(&parsed);
     assert!(matches!(
         errors.as_slice(),
-        [ParseError::UndefinedDeferredIterable { name, .. }] if name == "items"
+        [ParseError::Leaf(ParseErrorLeaf::UndefinedDeferredIterable { name, .. })] if name == "items"
     ));
     let [deferred] = parsed.parsed_deferred_for_expressions() else {
         panic!("expected one deferred loop")
@@ -14895,7 +14900,7 @@ fn deferred_for_read_body_with_bare_unbound_iterable_records_finalization_error(
     let errors = check_identifier_scope(&parsed);
     assert!(matches!(
         errors.as_slice(),
-        [ParseError::UndefinedDeferredIterable { name, .. }] if name == "items"
+        [ParseError::Leaf(ParseErrorLeaf::UndefinedDeferredIterable { name, .. })] if name == "items"
     ));
     let [deferred] = parsed.parsed_deferred_for_expressions() else {
         panic!("expected one deferred loop")
@@ -14939,11 +14944,11 @@ let items = for x in src.list {
     assert_eq!(header, "for x in src.list");
     assert!(matches!(
         error.as_ref(),
-        ParseError::ReservedResourceAttribute {
+        ParseError::Leaf(ParseErrorLeaf::ReservedResourceAttribute {
             attribute,
             line: 5,
             ..
-        } if attribute == "_invalid"
+        }) if attribute == "_invalid"
     ));
 }
 
@@ -15927,7 +15932,7 @@ fn upstream_state_duplicate_binding_is_error() {
     )
     .expect_err("duplicate upstream_state binding must be a parse error");
     match &err {
-        ParseError::DuplicateBinding { name, .. } => {
+        ParseError::Leaf(ParseErrorLeaf::DuplicateBinding { name, .. }) => {
             assert_eq!(name, "orgs");
         }
         other => panic!("Expected DuplicateBinding error, got: {other}"),
@@ -15960,7 +15965,7 @@ fn undefined_identifier_in_for_iterable_is_error() {
     let errs = check_identifier_scope(&parsed);
     assert_eq!(errs.len(), 1, "expected one error, got {errs:?}");
     match &errs[0] {
-        ParseError::UndefinedIdentifier { name, .. } => {
+        ParseError::Leaf(ParseErrorLeaf::UndefinedIdentifier { name, .. }) => {
             assert_eq!(name, "orgs");
         }
         other => panic!("Expected UndefinedIdentifier, got: {other}"),
@@ -16058,7 +16063,7 @@ fn bare_identifier_iterable_is_reported_as_undefined_not_string() {
     let errs = check_identifier_scope(&parsed);
     assert!(matches!(
         errs.as_slice(),
-        [ParseError::UndefinedDeferredIterable { name, .. }] if name == "org"
+        [ParseError::Leaf(ParseErrorLeaf::UndefinedDeferredIterable { name, .. })] if name == "org"
     ));
     let err = crate::validation::deferred_types::with_session_for_test(
         &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
@@ -16077,7 +16082,10 @@ fn bare_identifier_iterable_is_reported_as_undefined_not_string() {
     let err = parse_error;
     let msg = err.to_string();
     assert!(
-        matches!(err, ParseError::UndefinedDeferredIterable { .. }),
+        matches!(
+            err,
+            ParseError::Leaf(ParseErrorLeaf::UndefinedDeferredIterable { .. })
+        ),
         "expected UndefinedDeferredIterable, got: {err:?}"
     );
     assert!(
@@ -16794,7 +16802,7 @@ fn parse_rejects_self_referential_let_binding() {
     let message = err.to_string();
 
     match err {
-        ParseError::CyclicLetBinding { chain } => {
+        ParseError::Leaf(ParseErrorLeaf::CyclicLetBinding { chain }) => {
             assert_eq!(
                 chain
                     .iter()
@@ -16826,7 +16834,7 @@ fn parse_directory_files_rejects_self_referential_let_binding() {
     .expect_err("directory self-referential let must fail");
 
     match err {
-        ParseError::CyclicLetBinding { chain } => {
+        ParseError::Leaf(ParseErrorLeaf::CyclicLetBinding { chain }) => {
             assert_eq!(
                 chain
                     .iter()
@@ -16998,7 +17006,7 @@ fn parse_directory_files_rejects_cyclic_sibling_let_chain() {
     .expect_err("cyclic sibling lets must fail");
 
     match err {
-        ParseError::CyclicLetBinding { chain } => {
+        ParseError::Leaf(ParseErrorLeaf::CyclicLetBinding { chain }) => {
             assert_eq!(
                 chain
                     .iter()
@@ -17031,7 +17039,7 @@ fn parse_directory_files_rejects_resource_ref_let_cycle() {
     .expect_err("ResourceRef let cycle must fail");
 
     match err {
-        ParseError::CyclicLetBinding { chain } => {
+        ParseError::Leaf(ParseErrorLeaf::CyclicLetBinding { chain }) => {
             assert_eq!(
                 chain
                     .iter()
@@ -17064,7 +17072,7 @@ fn parse_directory_files_rejects_function_call_let_cycle() {
     .expect_err("FunctionCall let cycle must fail");
 
     match err {
-        ParseError::CyclicLetBinding { chain } => {
+        ParseError::Leaf(ParseErrorLeaf::CyclicLetBinding { chain }) => {
             assert_eq!(
                 chain
                     .iter()
@@ -17121,7 +17129,7 @@ fn parse_directory_files_rejects_interpolation_let_cycle() {
     .expect_err("Interpolation let cycle must fail");
 
     match err {
-        ParseError::CyclicLetBinding { chain } => {
+        ParseError::Leaf(ParseErrorLeaf::CyclicLetBinding { chain }) => {
             assert_eq!(
                 chain
                     .iter()
@@ -17148,7 +17156,7 @@ fn parse_directory_files_rejects_list_let_cycle() {
     .expect_err("List let cycle must fail");
 
     match err {
-        ParseError::CyclicLetBinding { chain } => {
+        ParseError::Leaf(ParseErrorLeaf::CyclicLetBinding { chain }) => {
             assert_eq!(
                 chain
                     .iter()
@@ -17181,7 +17189,7 @@ fn parse_directory_files_rejects_map_let_cycle() {
     .expect_err("Map let cycle must fail");
 
     match err {
-        ParseError::CyclicLetBinding { chain } => {
+        ParseError::Leaf(ParseErrorLeaf::CyclicLetBinding { chain }) => {
             assert_eq!(
                 chain
                     .iter()
@@ -18170,7 +18178,7 @@ arguments {
     assert!(
         matches!(
             error,
-            ParseError::InterpolationNotAllowedInLiteralString { .. }
+            ParseError::Leaf(ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. })
         ),
         "unexpected error variant: {error:?}"
     );

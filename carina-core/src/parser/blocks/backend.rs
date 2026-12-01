@@ -3,6 +3,7 @@
 //!
 //! Extracted from `parser/mod.rs` per #2263 (part 2/2).
 
+use crate::parser::ParseErrorLeaf;
 use crate::parser::ParserBackendConfig as BackendConfig;
 use crate::parser::Rule;
 use crate::parser::ast::{SourceSpan, UpstreamState};
@@ -83,15 +84,16 @@ pub(in crate::parser) fn parse_upstream_state_expr(
             key if key.matches("source") => {
                 let value_text =
                     crate::parser::AuthoredExpressionText::redact(value_pair.clone(), None);
-                let invalid_source =
-                    |without_interpolation: bool| ParseError::InvalidAuthoredExpression {
+                let invalid_source = |without_interpolation: bool| {
+                    ParseError::Leaf(ParseErrorLeaf::InvalidAuthoredExpression {
                         line: attr_line,
                         diagnostic: crate::parser::AuthoredExpressionDiagnostic::upstream_source(
                             value_text.clone(),
                             binding_name,
                             without_interpolation,
                         ),
-                    };
+                    })
+                };
                 let primary = unwrap_to_primary(value_pair).ok_or_else(|| invalid_source(false))?;
                 let value = first_inner(primary, "string literal", "upstream_state source")?;
                 if value.as_rule() != Rule::string {
@@ -100,29 +102,33 @@ pub(in crate::parser) fn parse_upstream_state_expr(
                 source = Some(parse_string_literal(value).map_err(|error| {
                     let without_interpolation = matches!(
                         error,
-                        ParseError::InterpolationNotAllowedInLiteralString { .. }
+                        ParseError::Leaf(
+                            ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
+                        )
                     );
                     invalid_source(without_interpolation)
                 })?);
             }
             other => {
-                return Err(ParseError::InvalidExpression {
+                return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line: attr_line,
                     message: format!(
                         "unknown attribute '{}' in upstream_state '{}' expression",
                         other, binding_name
                     ),
-                });
+                }));
             }
         }
     }
 
-    let source = source.ok_or_else(|| ParseError::InvalidExpression {
-        line: block_line,
-        message: format!(
-            "upstream_state '{}' requires a 'source' attribute",
-            binding_name
-        ),
+    let source = source.ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+            line: block_line,
+            message: format!(
+                "upstream_state '{}' requires a 'source' attribute",
+                binding_name
+            ),
+        })
     })?;
 
     Ok(UpstreamState {

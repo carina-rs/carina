@@ -1,3 +1,5 @@
+#[cfg(test)]
+use carina_core::parser::ParseErrorLeaf;
 use std::path::Path;
 
 #[cfg(test)]
@@ -614,7 +616,10 @@ backend s3 {
             "the merged parse must contain exactly one scope error: {scope_errors:#?}",
         );
         match &scope_errors[0] {
-            carina_core::parser::ParseError::UndefinedIdentifier { name, .. } => {
+            carina_core::parser::ParseError::Leaf(ParseErrorLeaf::UndefinedIdentifier {
+                name,
+                ..
+            }) => {
                 assert_eq!(name, "does_not_exist");
             }
             other => panic!("unexpected scope error: {other}"),

@@ -18,6 +18,7 @@
 //! itself also covers provider-availability regressions below, including
 //! terminal warnings, error severity, and exit codes on the same input as LSP.
 
+use carina_core::parser::ParseErrorLeaf;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -2832,11 +2833,11 @@ fn standalone_module_type_resolution_keeps_cli_location_and_lsp_range() {
     assert!(directory_failure.parse_error().is_some_and(|error| {
         matches!(
             error,
-            carina_core::parser::ParseError::UnresolvedDeclarationType {
+            carina_core::parser::ParseError::Leaf(ParseErrorLeaf::UnresolvedDeclarationType {
                 token,
                 line,
                 message,
-            } if *line == 2
+            }) if *line == 2
                 && token.name() == "NoSuchType"
                 && message == "unknown custom type 'NoSuchType'"
         )
