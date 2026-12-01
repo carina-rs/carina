@@ -1005,7 +1005,7 @@ fn check_fn_arg_type<Source: super::context::EvaluationSource>(
                 ));
             }
             return Err(ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
-                format!("function '{fn_name}': parameter '{param_name}': {error}",),
+                format!("function '{fn_name}': parameter '{param_name}': {error}"),
             )));
         }
         return Ok(FunctionArgumentTypeCheck::Complete);

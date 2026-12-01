@@ -1,8 +1,7 @@
+#[cfg(feature = "test-utils")]
 use crate::admission_coverage::{
     self as replay_coverage, ExpandedDeclineReason, Path as AdmissionPath,
 };
-#[cfg(feature = "test-utils")]
-use carina_core::parser::ParseErrorLeaf;
 
 mod buffer;
 mod checks;
@@ -26,7 +25,7 @@ use carina_core::identifier::{
     CanonicalAttributeValues, CanonicalResource, PrefixCanonicalized, ResourceProjection,
     SuffixSource, canonicalize_file_prefixes,
 };
-use carina_core::parser::{ParseError, ProviderConfig, SourceSpan, WarningKind};
+use carina_core::parser::{ParseError, ParseErrorLeaf, ProviderConfig, SourceSpan, WarningKind};
 use carina_core::paths::PathIdentity;
 use carina_core::provider::{
     HostErrorCause, LoadedProviderSnapshot, ProviderFactory, SuspendedValidationId,
