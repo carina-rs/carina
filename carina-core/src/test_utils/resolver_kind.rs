@@ -302,7 +302,7 @@ pub(crate) fn same_parse_error(
     a: &crate::parser::ParseError,
     b: &crate::parser::ParseError,
 ) -> bool {
-    use crate::parser::ParseError;
+    use crate::parser::{ParseError, ParseErrorLayer};
     use std::error::Error;
     fn chain(error: &dyn Error) -> Vec<String> {
         let mut items = Vec::new();
@@ -324,6 +324,48 @@ pub(crate) fn same_parse_error(
     {
         return false;
     }
+    match a.layer() {
+        ParseErrorLayer::Located { path, inner } => {
+            let ParseErrorLayer::Located {
+                path: other_path,
+                inner: other,
+            } = b.layer()
+            else {
+                return false;
+            };
+            return path == other_path && same_parse_error(inner, other);
+        }
+        ParseErrorLayer::AtElement { finding, inner } => {
+            let ParseErrorLayer::AtElement {
+                finding: other_finding,
+                inner: other,
+            } = b.layer()
+            else {
+                return false;
+            };
+            return finding.location() == other_finding.location()
+                && same_parse_error(inner, other);
+        }
+        ParseErrorLayer::DeferredForBodyTemplate {
+            line,
+            header,
+            span,
+            inner,
+        } => {
+            let ParseErrorLayer::DeferredForBodyTemplate {
+                line: other_line,
+                header: other_header,
+                span: other_span,
+                inner: other,
+            } = b.layer()
+            else {
+                return false;
+            };
+            return (line, header, span) == (other_line, other_header, other_span)
+                && same_parse_error(inner, other);
+        }
+        ParseErrorLayer::Leaf => {}
+    }
     macro_rules! same_fields {
         ($variant:ident { $($field:ident),* $(,)? }) => {{
             let fields = ($($field,)*);
@@ -339,44 +381,6 @@ pub(crate) fn same_parse_error(
         }
         ParseError::ForKey(diagnostic) => {
             matches!(b, ParseError::ForKey(other) if diagnostic == other)
-        }
-        ParseError::Located { path, error } => {
-            if let ParseError::Located {
-                path: other_path,
-                error: other_error,
-            } = b
-            {
-                path == other_path && same_parse_error(error, other_error)
-            } else {
-                false
-            }
-        }
-        ParseError::AtElement(error) => {
-            if let ParseError::AtElement(other) = b {
-                error.location() == other.location()
-                    && same_parse_error(error.detail(), other.detail())
-            } else {
-                false
-            }
-        }
-        ParseError::DeferredForBodyTemplate {
-            line,
-            header,
-            span,
-            error,
-        } => {
-            if let ParseError::DeferredForBodyTemplate {
-                line: other_line,
-                header: other_header,
-                span: other_span,
-                error: other_error,
-            } = b
-            {
-                (line, header, span) == (other_line, other_header, other_span)
-                    && same_parse_error(error, other_error)
-            } else {
-                false
-            }
         }
         ParseError::Evaluation { line, error } => same_fields!(Evaluation { line, error }),
         ParseError::UnavailableSecret(error) => {
@@ -454,48 +458,8 @@ pub(crate) fn same_parse_error(
             in_scope
         }),
         ParseError::CyclicLetBinding { chain } => same_fields!(CyclicLetBinding { chain }),
-        ParseError::RetainedEvidence(_)
-        | ParseError::InsideSecret { line: _ }
-        | ParseError::SecretInConstraint { line: _ }
-        | ParseError::ValueWalk(_)
-        | ParseError::ProtectedFile(_)
-        | ParseError::InvalidExpression {
-            line: _,
-            message: _,
-        }
-        | ParseError::InvalidAuthoredExpression {
-            line: _,
-            diagnostic: _,
-        }
-        | ParseError::InvalidFloatLiteral { line: _, source: _ }
-        | ParseError::IntegerArithmetic {
-            line: _,
-            column: _,
-            end_column: _,
-            message: _,
-        }
-        | ParseError::UnknownFunction {
-            name: _,
-            line: _,
-            column: _,
-        }
-        | ParseError::ReservedResourceAttribute {
-            attribute: _,
-            line: _,
-            column: _,
-            end_line: _,
-            end_column: _,
-        }
-        | ParseError::InterpolationNotAllowedInLiteralString { line: _ }
-        | ParseError::InvalidResourceIdentity { line: _, error: _ }
-        | ParseError::InvalidResourceType(_)
-        | ParseError::DuplicateBinding { name: _, line: _ }
-        | ParseError::InternalError {
-            expected: _,
-            context: _,
-        }
-        | ParseError::RecursiveFunction(_)
-        | ParseError::UserFunctionError(_) => true,
+        // Presentation and typed identity above already compare these leaves.
+        _ => true,
     }
 }
 

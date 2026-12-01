@@ -307,17 +307,21 @@ impl ResidualModuleResolutionError {
                 line: *line,
             }),
             ModuleError::UnexpandedModuleTemplate { context: _context } => None,
-            ModuleError::Parse(error) => match error {
-                ParseError::Located { path, error } => {
+            ModuleError::Parse(error) => match error.layer() {
+                crate::parser::ParseErrorLayer::Located { path, inner } => {
                     Some(ResidualModuleResolutionDiagnostic::Parse {
                         source_path: Some(path),
+                        error: inner,
+                    })
+                }
+                crate::parser::ParseErrorLayer::AtElement { .. }
+                | crate::parser::ParseErrorLayer::DeferredForBodyTemplate { .. }
+                | crate::parser::ParseErrorLayer::Leaf => {
+                    Some(ResidualModuleResolutionDiagnostic::Parse {
+                        source_path: None,
                         error,
                     })
                 }
-                error => Some(ResidualModuleResolutionDiagnostic::Parse {
-                    source_path: None,
-                    error,
-                }),
             },
             ModuleError::ParseInFile { path, error } => {
                 Some(ResidualModuleResolutionDiagnostic::Parse {
@@ -2516,9 +2520,16 @@ fn deferred_for_resource_expression_error(
 }
 
 fn parse_error_to_module_error(error: ParseError) -> ModuleError {
-    match error {
-        ParseError::Located { path, error } => ModuleError::ParseInFile { path, error },
-        error => ModuleError::Parse(error),
+    match error.layer() {
+        crate::parser::ParseErrorLayer::Located { .. } => {
+            let ParseError::Located { path, error } = error else {
+                unreachable!("layer identified a file wrapper")
+            };
+            ModuleError::ParseInFile { path, error }
+        }
+        crate::parser::ParseErrorLayer::AtElement { .. }
+        | crate::parser::ParseErrorLayer::DeferredForBodyTemplate { .. }
+        | crate::parser::ParseErrorLayer::Leaf => ModuleError::Parse(error),
     }
 }
 

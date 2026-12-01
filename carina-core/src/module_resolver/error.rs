@@ -2,7 +2,7 @@
 
 use crate::parser::{
     ModuleCallId, ParseDiagnostic, ParseDiagnosticLocation, ParseDiagnosticStyle, ParseError,
-    ParserDiagnostic,
+    ParseErrorLayer, ParserDiagnostic,
 };
 use crate::validation::typecheck::TypeExprValueError;
 use std::path::{Path, PathBuf};
@@ -530,15 +530,19 @@ impl ModuleError {
             Self::UnexpandedModuleTemplate { context } => format!(
                 "cannot publish a reusable module template with an unresolved argument-dependent `if` at {context}; instantiate the module with concrete arguments before plan or apply"
             ),
-            Self::Parse(ParseError::Located { path, error }) => format!(
-                "Parse error in {}: {}",
-                display_source_path_relative_to(path, root),
-                display_parse_error_relative_to(error, root),
-            ),
-            Self::Parse(error) => format!(
-                "Parse error: {}",
-                display_parse_error_relative_to(error, root)
-            ),
+            Self::Parse(error) => match error.layer() {
+                ParseErrorLayer::Located { path, inner } => format!(
+                    "Parse error in {}: {}",
+                    display_source_path_relative_to(path, root),
+                    display_parse_error_relative_to(inner, root),
+                ),
+                ParseErrorLayer::AtElement { .. }
+                | ParseErrorLayer::DeferredForBodyTemplate { .. }
+                | ParseErrorLayer::Leaf => format!(
+                    "Parse error: {}",
+                    display_parse_error_relative_to(error, root)
+                ),
+            },
             Self::ParseInFile { path, error } => format!(
                 "Parse error in {}: {}",
                 display_source_path_relative_to(path, root),
@@ -655,16 +659,21 @@ impl ModuleError {
                     diagnostics
                 }
             }
-            Self::Parse(ParseError::Located { path, error }) if relative_to.is_some() => {
-                map_parser_messages(error.diagnostics(Some(path), style), |message| {
-                    format!("Parse error in {}: {message}", display_path(path))
-                })
-            }
-            Self::Parse(error) => {
-                map_parser_messages(error.diagnostics(error.source_file(), style), |message| {
-                    format!("Parse error: {message}")
-                })
-            }
+            Self::Parse(error) => match error.layer() {
+                ParseErrorLayer::Located { path, inner } if relative_to.is_some() => {
+                    map_parser_messages(inner.diagnostics(Some(path), style), |message| {
+                        format!("Parse error in {}: {message}", display_path(path))
+                    })
+                }
+                ParseErrorLayer::Located { .. }
+                | ParseErrorLayer::AtElement { .. }
+                | ParseErrorLayer::DeferredForBodyTemplate { .. }
+                | ParseErrorLayer::Leaf => {
+                    map_parser_messages(error.diagnostics(error.source_file(), style), |message| {
+                        format!("Parse error: {message}")
+                    })
+                }
+            },
             Self::ParseInFile { path, error } => {
                 map_parser_messages(error.diagnostics(Some(path), style), |message| {
                     format!("Parse error in {}: {message}", display_path(path))
@@ -766,56 +775,22 @@ fn render_provider_type_warnings(warnings: &[crate::parser::ParseWarning]) -> St
 }
 
 fn parse_error_is_deferred_for_body_rejection(error: &ParseError) -> bool {
-    match error {
-        ParseError::DeferredForBodyUnsupported(_)
-        | ParseError::UndefinedDeferredIterable { .. } => true,
-        ParseError::Located { path: _, error } => parse_error_is_deferred_for_body_rejection(error),
-        ParseError::AtElement(finding) => {
-            parse_error_is_deferred_for_body_rejection(finding.detail())
+    match error.layer() {
+        ParseErrorLayer::Located { inner, .. } | ParseErrorLayer::AtElement { inner, .. } => {
+            parse_error_is_deferred_for_body_rejection(inner)
         }
-        ParseError::DeferredForBodyTemplate {
-            line: _,
-            header: _,
-            span: _,
-            error: _,
-        }
-        | ParseError::InsideSecret { .. }
-        | ParseError::SecretInConstraint { .. }
-        | ParseError::InterpolationInConstraintString { .. }
-        | ParseError::Syntax(_)
-        | ParseError::RequireOutsideArguments { .. }
-        | ParseError::ProtectedFile(_)
-        | ParseError::UnavailableSecret(_)
-        | ParseError::InvalidFloatLiteral { .. }
-        | ParseError::ForKey(_)
-        | ParseError::ValueKeyedSubscript { .. }
-        | ParseError::ForIterableShape { .. }
-        | ParseError::InvalidExpression { .. }
-        | ParseError::InvalidAuthoredExpression { .. }
-        | ParseError::Evaluation { .. }
-        | ParseError::IntegerArithmetic { .. }
-        | ParseError::UnboundLoopRead { .. }
-        | ParseError::UnresolvedDeclarationType { .. }
-        | ParseError::UnknownFunction { .. }
-        | ParseError::ReservedResourceAttribute { .. }
-        | ParseError::SecretDerivedBackendAttribute { .. }
-        | ParseError::InterpolationNotAllowedInLiteralString { .. }
-        | ParseError::InvalidResourceIdentity { .. }
-        | ParseError::InvalidResourceType(_)
-        | ParseError::DuplicateBinding { .. }
-        | ParseError::UndefinedIdentifier { .. }
-        | ParseError::InternalError { .. }
-        | ParseError::RecursiveFunction(_)
-        | ParseError::CyclicLetBinding { .. }
-        | ParseError::ValueWalk(_)
-        | ParseError::UserFunctionError(_)
-        | ParseError::RetainedEvidence(_) => false,
+        ParseErrorLayer::DeferredForBodyTemplate { .. } => false,
+        ParseErrorLayer::Leaf => matches!(
+            error,
+            ParseError::DeferredForBodyUnsupported(_)
+                | ParseError::UndefinedDeferredIterable { .. }
+        ),
     }
 }
 
 fn display_parse_error_relative_to(error: &ParseError, root: &Path) -> String {
-    match error {
-        ParseError::AtElement(finding) => {
+    match error.layer() {
+        ParseErrorLayer::AtElement { finding, inner } => {
             let location = finding.location();
             let span = location.span();
             format!(
@@ -823,15 +798,17 @@ fn display_parse_error_relative_to(error: &ParseError, root: &Path) -> String {
                 display_source_path_relative_to(location.file().path(), root),
                 span.start_line(),
                 span.start_column(),
-                display_parse_error_relative_to(finding.detail(), root)
+                display_parse_error_relative_to(inner, root)
             )
         }
-        ParseError::Located { path, error } => format!(
+        ParseErrorLayer::Located { path, inner } => format!(
             "{}: {}",
             display_source_path_relative_to(path, root),
-            display_parse_error_relative_to(error, root),
+            display_parse_error_relative_to(inner, root),
         ),
-        _ => crate::executor::render_error_chain(error),
+        ParseErrorLayer::DeferredForBodyTemplate { .. } | ParseErrorLayer::Leaf => {
+            crate::executor::render_error_chain(error)
+        }
     }
 }
 

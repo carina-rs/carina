@@ -176,9 +176,16 @@ pub enum AnalysisResolutionError {
 
 impl AnalysisResolutionError {
     pub(crate) fn from_parse_failure(error: ParseError) -> Self {
-        match error {
-            ParseError::AtElement(finding) => Self::Diagnostic(finding),
-            error => Self::Invariant(super::AnalysisTreeError::new(
+        match error.layer() {
+            super::ParseErrorLayer::AtElement { .. } => {
+                let ParseError::AtElement(finding) = error else {
+                    unreachable!("layer identified an element wrapper")
+                };
+                Self::Diagnostic(finding)
+            }
+            super::ParseErrorLayer::Located { .. }
+            | super::ParseErrorLayer::DeferredForBodyTemplate { .. }
+            | super::ParseErrorLayer::Leaf => Self::Invariant(super::AnalysisTreeError::new(
                 super::AnalysisTreeErrorKind::MissingSyntaxProvenance {
                     element: format!("semantic failure: {error}"),
                 },
@@ -193,8 +200,16 @@ fn provider_analysis_failure(
     key: &super::AttributeKey,
     error: ParseError,
 ) -> AnalysisResolutionError {
-    if let ParseError::AtElement(finding) = error {
-        return AnalysisResolutionError::Diagnostic(finding);
+    match error.layer() {
+        super::ParseErrorLayer::AtElement { .. } => {
+            let ParseError::AtElement(finding) = error else {
+                unreachable!("layer identified an element wrapper")
+            };
+            return AnalysisResolutionError::Diagnostic(finding);
+        }
+        super::ParseErrorLayer::Located { .. }
+        | super::ParseErrorLayer::DeferredForBodyTemplate { .. }
+        | super::ParseErrorLayer::Leaf => {}
     }
     match locations
         .get(index)

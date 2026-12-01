@@ -146,26 +146,33 @@ impl From<ValueAccessError> for ResolutionError {
 
 impl From<crate::parser::ParseError> for ResolutionError {
     fn from(error: crate::parser::ParseError) -> Self {
-        match error {
-            crate::parser::ParseError::UnavailableSecret(error) => Self::UnavailableSecret(error),
-            crate::parser::ParseError::InsideSecret { .. } => Self::InsideSecret {},
-            crate::parser::ParseError::Evaluation { line, error } => {
-                error.with_context(format!("Invalid expression at line {line}: "))
+        use crate::parser::{ParseError, ParseErrorLayer};
+
+        match error.layer() {
+            ParseErrorLayer::Located { .. } => {
+                let ParseError::Located { path, error } = error else {
+                    unreachable!("layer identified a file wrapper")
+                };
+                return match Self::from(*error) {
+                    Self::Message(message) => {
+                        Self::Message(format!("{}: {message}", path.display()))
+                    }
+                    error @ (Self::SecretInPublicPosition(_)
+                    | Self::CollectionPayload(_)
+                    | Self::Knowledge(_)
+                    | Self::AdmissionConstraints(_)
+                    | Self::Context { .. }) => error.with_context(format!("{}: ", path.display())),
+                    unavailable @ (Self::UnavailableSecret(_) | Self::InsideSecret { .. }) => {
+                        unavailable
+                    }
+                };
             }
-            crate::parser::ParseError::Located { path, error } => match Self::from(*error) {
-                Self::Message(message) => Self::Message(format!("{}: {message}", path.display())),
-                error @ (Self::SecretInPublicPosition(_)
-                | Self::CollectionPayload(_)
-                | Self::Knowledge(_)
-                | Self::AdmissionConstraints(_)
-                | Self::Context { .. }) => error.with_context(format!("{}: ", path.display())),
-                unavailable @ (Self::UnavailableSecret(_) | Self::InsideSecret { .. }) => {
-                    unavailable
-                }
-            },
-            crate::parser::ParseError::AtElement(finding) => {
+            ParseErrorLayer::AtElement { .. } => {
+                let ParseError::AtElement(finding) = error else {
+                    unreachable!("layer identified an element wrapper")
+                };
                 let (location, error) = (*finding).into_parts();
-                match Self::from(error) {
+                return match Self::from(error) {
                     Self::Message(message) => {
                         Self::Message(crate::parser::Located::new(location, message).to_string())
                     }
@@ -179,7 +186,18 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     unavailable @ (Self::UnavailableSecret(_) | Self::InsideSecret { .. }) => {
                         unavailable
                     }
-                }
+                };
+            }
+            ParseErrorLayer::DeferredForBodyTemplate { .. } => {
+                return Self::Message(error.to_string());
+            }
+            ParseErrorLayer::Leaf => {}
+        }
+        match error {
+            crate::parser::ParseError::UnavailableSecret(error) => Self::UnavailableSecret(error),
+            crate::parser::ParseError::InsideSecret { .. } => Self::InsideSecret {},
+            crate::parser::ParseError::Evaluation { line, error } => {
+                error.with_context(format!("Invalid expression at line {line}: "))
             }
             error => Self::Message(error.to_string()),
         }

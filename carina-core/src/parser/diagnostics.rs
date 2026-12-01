@@ -190,9 +190,9 @@ impl ParseError {
         file: Option<&Path>,
         style: ParseDiagnosticStyle<'_>,
     ) -> Vec<ParseDiagnostic> {
-        let message = match self {
-            Self::Located { path, error } => {
-                let mut diagnostics = error.diagnostics(Some(path), style);
+        match self.layer() {
+            super::ParseErrorLayer::Located { path, inner } => {
+                let mut diagnostics = inner.diagnostics(Some(path), style);
                 for diagnostic in &mut diagnostics {
                     match diagnostic {
                         ParseDiagnostic::Finding(_) => {}
@@ -207,8 +207,8 @@ impl ParseError {
                 }
                 return diagnostics;
             }
-            Self::AtElement(finding) => {
-                let mut diagnostics = finding.detail().diagnostics(file, style);
+            super::ParseErrorLayer::AtElement { finding, inner } => {
+                let mut diagnostics = inner.diagnostics(file, style);
                 for diagnostic in &mut diagnostics {
                     match diagnostic {
                         ParseDiagnostic::Finding(_) => {}
@@ -241,6 +241,34 @@ impl ParseError {
                 }
                 return diagnostics;
             }
+            super::ParseErrorLayer::DeferredForBodyTemplate {
+                line,
+                header,
+                inner,
+                ..
+            } => {
+                // This wrapper historically embeds its cause's Display text,
+                // including absolute paths, without exposing its source chain.
+                let mut diagnostics = inner.diagnostics(file, ParseDiagnosticStyle::Display);
+                for diagnostic in &mut diagnostics {
+                    match diagnostic {
+                        ParseDiagnostic::Finding(_) => {}
+                        ParseDiagnostic::Parser(parser) => {
+                            parser.map_message(|message| format!(
+                                "Deferred `for` expression `{header}` at line {line} cannot build its body template because its loop value is not known at plan time: {message}"
+                            ));
+                            parser.set_location(ParseDiagnosticLocation::Source {
+                                file: file.map(Path::to_path_buf),
+                                range: self.diagnostic_range(),
+                            });
+                        }
+                    }
+                }
+                return diagnostics;
+            }
+            super::ParseErrorLayer::Leaf => {}
+        }
+        let message = match self {
             Self::ProtectedFile(failure) => match failure.kind() {
                 ParseFailureKind::SecretPositions(report) => {
                     return report
@@ -295,46 +323,7 @@ impl ParseError {
             Self::DuplicateBinding { name, .. } => format!("Duplicate binding: {name}"),
             Self::UserFunctionError(message) => message.clone(),
             Self::RetainedEvidence(error) => error.to_string(),
-            Self::DeferredForBodyTemplate {
-                line,
-                header,
-                error,
-                ..
-            } => {
-                // This wrapper historically embeds its cause's Display text,
-                // including absolute paths, without exposing its source chain.
-                let mut diagnostics = error.diagnostics(file, ParseDiagnosticStyle::Display);
-                for diagnostic in &mut diagnostics {
-                    match diagnostic {
-                        ParseDiagnostic::Finding(_) => {}
-                        ParseDiagnostic::Parser(parser) => {
-                            parser.map_message(|message| format!(
-                                "Deferred `for` expression `{header}` at line {line} cannot build its body template because its loop value is not known at plan time: {message}"
-                            ));
-                            parser.set_location(ParseDiagnosticLocation::Source {
-                                file: file.map(Path::to_path_buf),
-                                range: self.diagnostic_range(),
-                            });
-                        }
-                    }
-                }
-                return diagnostics;
-            }
-            Self::SecretInConstraint { .. }
-            | Self::UnavailableSecret(_)
-            | Self::ValueWalk(_)
-            | Self::ForKey(_)
-            | Self::ValueKeyedSubscript { .. }
-            | Self::ForIterableShape { .. }
-            | Self::UnboundLoopRead { .. }
-            | Self::DeferredForBodyUnsupported(_)
-            | Self::SecretDerivedBackendAttribute { .. }
-            | Self::InvalidResourceType(_)
-            | Self::UndefinedIdentifier { .. }
-            | Self::UndefinedDeferredIterable { .. }
-            | Self::InternalError { .. }
-            | Self::RecursiveFunction(_)
-            | Self::CyclicLetBinding { .. } => crate::executor::render_error_chain(self),
+            _ => crate::executor::render_error_chain(self),
         };
         let message = match style {
             ParseDiagnosticStyle::Display => self.to_string(),

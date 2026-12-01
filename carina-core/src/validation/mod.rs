@@ -7995,27 +7995,30 @@ impl<'a> TypeResolutionParserError<'a> {
         mut source_file: Option<&'a std::path::Path>,
         mut error: &'a crate::parser::ParseError,
     ) -> Self {
-        use crate::parser::ParseError;
+        use crate::parser::{ParseError, ParseErrorLayer};
 
         loop {
-            match error {
-                ParseError::AtElement(finding) => {
+            match error.layer() {
+                ParseErrorLayer::AtElement { finding, inner } => {
                     source_file = Some(finding.location().file().path());
-                    error = finding.detail();
+                    error = inner;
                 }
-                ParseError::Located { path, error: inner } => {
+                ParseErrorLayer::Located { path, inner } => {
                     source_file = Some(path);
                     error = inner;
                 }
-                ParseError::DeferredForBodyTemplate { error: inner, .. } => error = inner,
-                ParseError::UnresolvedDeclarationType { token, .. } => {
+                ParseErrorLayer::DeferredForBodyTemplate { inner, .. } => error = inner,
+                ParseErrorLayer::Leaf => {
                     return Self {
-                        unresolved_type: source_file.map(|file| (file, token)),
-                    };
-                }
-                _ => {
-                    return Self {
-                        unresolved_type: None,
+                        unresolved_type: if let ParseError::UnresolvedDeclarationType {
+                            token,
+                            ..
+                        } = error
+                        {
+                            source_file.map(|file| (file, token))
+                        } else {
+                            None
+                        },
                     };
                 }
             }

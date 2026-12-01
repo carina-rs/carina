@@ -401,6 +401,25 @@ pub enum ParseError {
     UserFunctionError(String),
 }
 
+/// One context layer; callers choose whether to descend into its cause.
+pub(crate) enum ParseErrorLayer<'a> {
+    AtElement {
+        finding: &'a super::Located<ParseError>,
+        inner: &'a ParseError,
+    },
+    Located {
+        path: &'a Path,
+        inner: &'a ParseError,
+    },
+    DeferredForBodyTemplate {
+        line: usize,
+        header: &'a super::AuthoredExpressionText,
+        span: SourceSpan,
+        inner: &'a ParseError,
+    },
+    Leaf,
+}
+
 fn format_cyclic_let_binding(
     chain: &[crate::resource::DiagnosticPath<crate::resource::RelativeBindingName>],
 ) -> String {
@@ -521,25 +540,33 @@ pub struct ParseWarning {
 }
 
 impl ParseError {
-    /// Whether this failure rejected an intrinsic outside its authored position.
-    /// Protection preserves this classification without retaining error text.
-    pub fn is_secret_position_failure(&self) -> bool {
-        self.secret_position_report().is_some()
-    }
-
-    /// The parser's original position judgement, without source or payload text.
-    pub fn secret_position_report(&self) -> Option<&SecretUseReport> {
+    /// Classify exactly one layer, explicitly accounting for every variant so
+    /// a new context wrapper cannot silently become a leaf in any walker.
+    pub(crate) fn layer(&self) -> ParseErrorLayer<'_> {
         match self {
-            Self::ProtectedFile(failure) => failure.secret_position_report(),
-            Self::Located { error, .. } => error.secret_position_report(),
-            Self::AtElement(finding) => finding.detail().secret_position_report(),
-            Self::DeferredForBodyTemplate { error, .. } => error.secret_position_report(),
+            Self::AtElement(finding) => ParseErrorLayer::AtElement {
+                finding,
+                inner: finding.detail(),
+            },
+            Self::Located { path, error } => ParseErrorLayer::Located { path, inner: error },
+            Self::DeferredForBodyTemplate {
+                line,
+                header,
+                span,
+                error,
+            } => ParseErrorLayer::DeferredForBodyTemplate {
+                line: *line,
+                header,
+                span: *span,
+                inner: error,
+            },
             Self::RetainedEvidence(_)
             | Self::InsideSecret { .. }
             | Self::SecretInConstraint { .. }
             | Self::InterpolationInConstraintString { .. }
             | Self::UnavailableSecret(_)
             | Self::ValueWalk(_)
+            | Self::ProtectedFile(_)
             | Self::Syntax(_)
             | Self::RequireOutsideArguments { .. }
             | Self::InvalidExpression { .. }
@@ -565,16 +592,47 @@ impl ParseError {
             | Self::InternalError { .. }
             | Self::RecursiveFunction(_)
             | Self::CyclicLetBinding { .. }
-            | Self::UserFunctionError(_) => None,
+            | Self::UserFunctionError(_) => ParseErrorLayer::Leaf,
+        }
+    }
+
+    /// Whether this failure rejected an intrinsic outside its authored position.
+    /// Protection preserves this classification without retaining error text.
+    pub fn is_secret_position_failure(&self) -> bool {
+        self.secret_position_report().is_some()
+    }
+
+    /// The parser's original position judgement, without source or payload text.
+    pub fn secret_position_report(&self) -> Option<&SecretUseReport> {
+        match self.layer() {
+            ParseErrorLayer::Located { inner, .. }
+            | ParseErrorLayer::AtElement { inner, .. }
+            | ParseErrorLayer::DeferredForBodyTemplate { inner, .. } => {
+                inner.secret_position_report()
+            }
+            ParseErrorLayer::Leaf => {
+                if let Self::ProtectedFile(failure) = self {
+                    failure.secret_position_report()
+                } else {
+                    None
+                }
+            }
         }
     }
 
     pub fn protected_failure(&self) -> Option<&super::ProtectedParseFailure> {
-        match self {
-            Self::ProtectedFile(failure) => Some(failure),
-            Self::Located { error, .. } => error.protected_failure(),
-            Self::AtElement(finding) => finding.detail().protected_failure(),
-            _ => None,
+        match self.layer() {
+            ParseErrorLayer::Located { inner, .. } | ParseErrorLayer::AtElement { inner, .. } => {
+                inner.protected_failure()
+            }
+            ParseErrorLayer::DeferredForBodyTemplate { .. } => None,
+            ParseErrorLayer::Leaf => {
+                if let Self::ProtectedFile(failure) = self {
+                    Some(failure)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -586,9 +644,15 @@ impl ParseError {
             end_line: span.end_line(),
             end_column: span.end_column(),
         };
+        match self.layer() {
+            ParseErrorLayer::Located { inner, .. } => return inner.diagnostic_range(),
+            ParseErrorLayer::AtElement { finding, .. } => {
+                return Some(from_span(finding.location().span()));
+            }
+            ParseErrorLayer::DeferredForBodyTemplate { span, .. } => return Some(from_span(span)),
+            ParseErrorLayer::Leaf => {}
+        }
         match self {
-            Self::Located { error, .. } => error.diagnostic_range(),
-            Self::AtElement(finding) => Some(from_span(finding.location().span())),
             Self::InvalidAuthoredExpression { diagnostic, .. } => diagnostic.range(),
             Self::InterpolationInConstraintString { span, .. }
             | Self::RequireOutsideArguments { span } => Some(from_span(*span)),
@@ -651,8 +715,7 @@ impl ParseError {
                 Some(from_span(*span))
             }
             Self::DeferredForBodyUnsupported(details) => Some(from_span(details.span)),
-            Self::DeferredForBodyTemplate { span, .. }
-            | Self::UnboundLoopRead {
+            Self::UnboundLoopRead {
                 span: Some(span), ..
             } => Some(from_span(*span)),
             Self::UndefinedDeferredIterable { span, .. }
@@ -680,19 +743,37 @@ impl ParseError {
         }
     }
     pub(crate) fn inside_secret_at(self, fallback_line: usize) -> Self {
-        match self {
-            error if error.is_secret_position_failure() => error,
-            Self::Located { path, error } => Self::Located {
-                path,
-                error: Box::new(error.inside_secret_at(fallback_line)),
-            },
-            Self::AtElement(finding) => {
+        if self.is_secret_position_failure() {
+            return self;
+        }
+        match self.layer() {
+            ParseErrorLayer::Located { .. } => {
+                let Self::Located { path, error } = self else {
+                    unreachable!("layer identified a file wrapper")
+                };
+                return Self::Located {
+                    path,
+                    error: Box::new(error.inside_secret_at(fallback_line)),
+                };
+            }
+            ParseErrorLayer::AtElement { .. } => {
+                let Self::AtElement(finding) = self else {
+                    unreachable!("layer identified an element wrapper")
+                };
                 let (location, error) = (*finding).into_parts();
-                Self::AtElement(Box::new(super::Located::new(
+                return Self::AtElement(Box::new(super::Located::new(
                     location,
                     error.inside_secret_at(fallback_line),
-                )))
+                )));
             }
+            ParseErrorLayer::DeferredForBodyTemplate { .. } => {
+                return Self::InsideSecret {
+                    line: fallback_line,
+                };
+            }
+            ParseErrorLayer::Leaf => {}
+        }
+        match self {
             Self::UnavailableSecret(error) => Self::UnavailableSecret(error.inside_secret()),
             Self::Evaluation { line, error } => {
                 Self::from_resolution((*error).inside_secret(), line)
@@ -717,8 +798,10 @@ impl ParseError {
     }
 
     pub(crate) fn in_file(self, path: impl Into<PathBuf>) -> Self {
-        if matches!(self, Self::Located { .. } | Self::AtElement(_))
-            || self.is_secret_position_failure()
+        if matches!(
+            self.layer(),
+            ParseErrorLayer::Located { .. } | ParseErrorLayer::AtElement { .. }
+        ) || self.is_secret_position_failure()
         {
             self
         } else {
@@ -730,12 +813,19 @@ impl ParseError {
     }
 
     pub(in crate::parser) fn at(self, location: &super::DeclarationLocation) -> Self {
-        match self {
-            Self::AtElement(_) => self,
-            Self::Located { path, error } if path == location.file().path() => {
+        match self.layer() {
+            ParseErrorLayer::AtElement { .. } => self,
+            ParseErrorLayer::Located { path, .. } if path == location.file().path() => {
+                let Self::Located { error, .. } = self else {
+                    unreachable!("layer identified a file wrapper")
+                };
                 (*error).at(location)
             }
-            _ => Self::AtElement(Box::new(super::Located::new(location.clone(), self))),
+            ParseErrorLayer::Located { .. }
+            | ParseErrorLayer::DeferredForBodyTemplate { .. }
+            | ParseErrorLayer::Leaf => {
+                Self::AtElement(Box::new(super::Located::new(location.clone(), self)))
+            }
         }
     }
 
@@ -743,9 +833,17 @@ impl ParseError {
         self,
         location: &super::DeclarationLocation,
     ) -> super::Located<Self> {
-        match self.at(location) {
-            Self::AtElement(finding) => *finding,
-            _ => unreachable!("at always supplies element ownership"),
+        let error = self.at(location);
+        match error.layer() {
+            ParseErrorLayer::AtElement { .. } => {
+                let Self::AtElement(finding) = error else {
+                    unreachable!("layer identified an element wrapper")
+                };
+                *finding
+            }
+            ParseErrorLayer::Located { .. }
+            | ParseErrorLayer::DeferredForBodyTemplate { .. }
+            | ParseErrorLayer::Leaf => unreachable!("at always supplies element ownership"),
         }
     }
 
@@ -787,22 +885,28 @@ impl ParseError {
 
     /// Borrow an existing parser-owned finding without constructing provenance.
     pub fn element_diagnostic(&self) -> Option<&super::Located<Self>> {
-        match self {
-            Self::AtElement(finding) => Some(finding),
-            Self::Located { error, .. } => error.element_diagnostic(),
-            _ => None,
+        match self.layer() {
+            ParseErrorLayer::AtElement { finding, .. } => Some(finding),
+            ParseErrorLayer::Located { inner, .. } => inner.element_diagnostic(),
+            ParseErrorLayer::DeferredForBodyTemplate { .. } | ParseErrorLayer::Leaf => None,
         }
     }
 
     pub fn source_file(&self) -> Option<&Path> {
-        match self {
-            Self::Located { path, .. } => Some(path),
-            Self::AtElement(finding) => Some(finding.location().file().path()),
-            Self::ProtectedFile(failure) => failure
-                .secret_position_report()
-                .and_then(|report| report.findings().first())
-                .map(|finding| finding.location().file().path()),
-            _ => None,
+        match self.layer() {
+            ParseErrorLayer::Located { path, .. } => Some(path),
+            ParseErrorLayer::AtElement { finding, .. } => Some(finding.location().file().path()),
+            ParseErrorLayer::DeferredForBodyTemplate { .. } => None,
+            ParseErrorLayer::Leaf => {
+                if let Self::ProtectedFile(failure) = self {
+                    failure
+                        .secret_position_report()
+                        .and_then(|report| report.findings().first())
+                        .map(|finding| finding.location().file().path())
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -910,5 +1014,71 @@ impl crate::resource::InsideSecret for ParseError {
 impl From<crate::resource::SecretInPublicPosition> for ParseError {
     fn from(error: crate::resource::SecretInPublicPosition) -> Self {
         Self::from_resolution(error.into(), 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_error_layer_preserves_one_layer_and_its_metadata() {
+        let context = super::super::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let parsed = super::super::parse_file(
+            "let child = use { source = './child' }\nchild {}\n",
+            Path::new("main.crn"),
+            &context,
+        )
+        .unwrap();
+        let location = parsed.module_calls[0].id().module_name_location().clone();
+        let span = location.span();
+        let header = super::super::AuthoredExpressionText::test_for_header(
+            "for item in missing.items { mock.test.resource {} }",
+        );
+        let expected_header = header.as_str().to_owned();
+        let error = ParseError::AtElement(Box::new(super::super::Located::new(
+            location.clone(),
+            ParseError::Located {
+                path: "child/main.crn".into(),
+                error: Box::new(ParseError::DeferredForBodyTemplate {
+                    line: 23,
+                    header,
+                    span,
+                    error: Box::new(ParseError::InvalidExpression {
+                        line: 24,
+                        message: "invalid body".into(),
+                    }),
+                }),
+            },
+        )));
+
+        let ParseErrorLayer::AtElement { finding, inner } = error.layer() else {
+            panic!("expected the outer element layer")
+        };
+        assert_eq!(finding.location(), &location);
+        assert!(std::ptr::eq(inner, finding.detail()));
+
+        let ParseErrorLayer::Located { path, inner } = inner.layer() else {
+            panic!("expected the file layer, without skipping to its cause")
+        };
+        assert_eq!(path, Path::new("child/main.crn"));
+
+        let ParseErrorLayer::DeferredForBodyTemplate {
+            line,
+            header,
+            span: actual_span,
+            inner,
+        } = inner.layer()
+        else {
+            panic!("expected the template layer")
+        };
+        assert_eq!(line, 23);
+        assert_eq!(header.as_str(), expected_header);
+        assert_eq!(actual_span, span);
+        assert!(matches!(inner.layer(), ParseErrorLayer::Leaf));
+        assert!(matches!(
+            inner,
+            ParseError::InvalidExpression { line: 24, .. }
+        ));
     }
 }

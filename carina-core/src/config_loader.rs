@@ -121,8 +121,15 @@ impl DuplicateDeclaration {
     }
 
     pub fn covers_parse_error(&self, error: &parser::ParseError) -> bool {
+        match error.layer() {
+            parser::ParseErrorLayer::Located { inner, .. } => {
+                return self.covers_parse_error(inner);
+            }
+            parser::ParseErrorLayer::AtElement { .. }
+            | parser::ParseErrorLayer::DeferredForBodyTemplate { .. } => return false,
+            parser::ParseErrorLayer::Leaf => {}
+        }
         match error {
-            parser::ParseError::Located { error, .. } => self.covers_parse_error(error),
             parser::ParseError::DuplicateBinding { name, .. } => {
                 self.name == *name
                     && self.occurrences.iter().any(|occurrence| {
@@ -1602,12 +1609,14 @@ impl DirectoryParseFailure {
                 error,
                 location,
                 source_file,
-            } => match *error {
-                error @ parser::ParseError::AtElement(_) => {
-                    DirectoryParseFailureKind::Element(Box::new(error))
+            } => match error.layer() {
+                parser::ParseErrorLayer::AtElement { .. } => {
+                    DirectoryParseFailureKind::Element(error)
                 }
-                error => DirectoryParseFailureKind::Parse {
-                    error: Box::new(error),
+                parser::ParseErrorLayer::Located { .. }
+                | parser::ParseErrorLayer::DeferredForBodyTemplate { .. }
+                | parser::ParseErrorLayer::Leaf => DirectoryParseFailureKind::Parse {
+                    error,
                     location,
                     source_file,
                 },
@@ -1622,18 +1631,22 @@ impl DirectoryParseFailure {
     }
 
     fn from_parse_error(error: parser::ParseError) -> Self {
-        match error {
-            error @ parser::ParseError::AtElement(_) => {
+        match error.layer() {
+            parser::ParseErrorLayer::AtElement { .. } => {
                 Self::new(DirectoryParseFailureKind::Element(Box::new(error)))
             }
-            parser::ParseError::Located { path, error } => {
+            parser::ParseErrorLayer::Located { .. } => {
+                let parser::ParseError::Located { path, error } = error else {
+                    unreachable!("layer identified a file wrapper")
+                };
                 Self::new(DirectoryParseFailureKind::Parse {
                     location: path.clone(),
                     source_file: Some(path),
                     error,
                 })
             }
-            error => Self::message(error.to_string()),
+            parser::ParseErrorLayer::DeferredForBodyTemplate { .. }
+            | parser::ParseErrorLayer::Leaf => Self::message(error.to_string()),
         }
     }
 
@@ -2048,18 +2061,25 @@ impl LocatedParseError {
     }
 
     fn in_file(path: &Path, error: parser::ParseError) -> Self {
-        match error {
-            error @ parser::ParseError::AtElement(_) => Self {
+        match error.layer() {
+            parser::ParseErrorLayer::AtElement { .. } => Self {
                 source_file: error.source_file().map(Path::to_path_buf),
                 error: Box::new(error),
                 backend: false,
             },
-            parser::ParseError::Located { path, error } => Self {
-                source_file: Some(path),
-                error,
-                backend: false,
-            },
-            error => Self {
+            parser::ParseErrorLayer::Located { .. } => {
+                let parser::ParseError::Located { path, error } = error else {
+                    unreachable!("layer identified a file wrapper")
+                };
+                Self {
+                    source_file: Some(path),
+                    error,
+                    backend: false,
+                }
+            }
+
+            parser::ParseErrorLayer::DeferredForBodyTemplate { .. }
+            | parser::ParseErrorLayer::Leaf => Self {
                 source_file: Some(path.to_path_buf()),
                 error: Box::new(error),
                 backend: false,
@@ -2068,18 +2088,25 @@ impl LocatedParseError {
     }
 
     fn directory_wide(error: parser::ParseError) -> Self {
-        match error {
-            error @ parser::ParseError::AtElement(_) => Self {
+        match error.layer() {
+            parser::ParseErrorLayer::AtElement { .. } => Self {
                 source_file: error.source_file().map(Path::to_path_buf),
                 error: Box::new(error),
                 backend: false,
             },
-            parser::ParseError::Located { path, error } => Self {
-                source_file: Some(path),
-                error,
-                backend: false,
-            },
-            error => Self {
+            parser::ParseErrorLayer::Located { .. } => {
+                let parser::ParseError::Located { path, error } = error else {
+                    unreachable!("layer identified a file wrapper")
+                };
+                Self {
+                    source_file: Some(path),
+                    error,
+                    backend: false,
+                }
+            }
+
+            parser::ParseErrorLayer::DeferredForBodyTemplate { .. }
+            | parser::ParseErrorLayer::Leaf => Self {
                 source_file: None,
                 error: Box::new(error),
                 backend: false,

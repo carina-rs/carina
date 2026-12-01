@@ -47,6 +47,7 @@ pub use elements::{
 mod entry;
 pub(crate) use entry::{AuthoredParse, scope_parse_failure};
 mod error;
+pub(crate) use error::ParseErrorLayer;
 mod evaluation;
 mod expressions;
 pub use expressions::validate_expr::{ConstraintStringPosition, ValidateStringLiteral};
