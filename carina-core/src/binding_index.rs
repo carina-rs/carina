@@ -216,8 +216,9 @@ impl AuthoritativeTypeConstraint {
 /// evidence while keeping the declaration authoritative for consumers.
 #[derive(Debug, Clone)]
 pub struct ResolvedRefType {
-    authoritative: AuthoritativeTypeConstraint,
+    authoritative: Option<AuthoritativeTypeConstraint>,
     evidence: Vec<ResolvedTypeConstraint>,
+    upstream: Vec<crate::validation::upstream_assignment::UpstreamAssignmentSource>,
 }
 
 /// A declared value retains its original reference evidence by construction.
@@ -292,7 +293,19 @@ pub struct RefTypeMismatch {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RefTypeAssignabilityError {
     Mismatch(RefTypeMismatch),
+    UpstreamAssignment(Box<crate::validation::upstream_assignment::UpstreamAssignmentFinding>),
     Unchecked(Box<crate::parser::CustomTypeValidationError>),
+}
+
+impl RefTypeAssignabilityError {
+    fn upstream(
+        finding: crate::validation::upstream_assignment::UpstreamAssignmentFinding,
+    ) -> Self {
+        match finding {
+            crate::validation::upstream_assignment::UpstreamAssignmentFinding::Mismatch { types, source: _ } => Self::Mismatch(RefTypeMismatch::direct(types)),
+            finding @ crate::validation::upstream_assignment::UpstreamAssignmentFinding::AnnotationRequired { .. } => Self::UpstreamAssignment(Box::new(finding)),
+        }
+    }
 }
 
 impl RefTypeMismatch {
@@ -339,43 +352,121 @@ impl ResolvedRefType {
     pub(crate) fn reference_assignment<'a>(
         &'a self,
         sink: crate::schema::AssignmentSink<'a, crate::schema::Compiled>,
+        site: crate::validation::upstream_assignment::UpstreamAssignmentSite<'_>,
         mut judge: impl FnMut(
             TypeInSchema<'a, crate::schema::Compiled>,
         ) -> crate::schema::assignability::AssignmentRelation<'a>,
-    ) -> Result<crate::schema::assignability::AssignmentRelation<'a>, RefTypeMismatch> {
+    ) -> Result<crate::schema::assignability::AssignmentRelation<'a>, RefTypeAssignabilityError>
+    {
         use crate::schema::assignability::AssignmentRelation;
+        for source in &self.upstream {
+            source
+                .check(sink, site)
+                .map_err(RefTypeAssignabilityError::upstream)?;
+        }
         let mut relations = Vec::new();
         for (index, constraint) in self.constraints().enumerate() {
             let relation = judge(constraint);
             if let AssignmentRelation::Mismatch = relation {
-                return Err(RefTypeMismatch {
+                return Err(RefTypeAssignabilityError::Mismatch(RefTypeMismatch {
                     types: crate::schema::MismatchTypeNames::for_types(*sink, constraint),
-                    declared: (index > 0 && self.authoritative.is_declared_composition_attribute())
-                        .then(|| self.display_type_name()),
-                });
+                    declared: (index > 0
+                        && self.authoritative.as_ref().is_some_and(
+                            AuthoritativeTypeConstraint::is_declared_composition_attribute,
+                        ))
+                    .then(|| self.display_type_name()),
+                }));
             }
             relations.push(relation);
+        }
+        if relations.is_empty() {
+            return Ok(AssignmentRelation::NeedsLocal(None));
         }
         Ok(AssignmentRelation::all(relations))
     }
 
     /// Admission must retain both the declaration and every forwarded source.
-    pub(crate) fn constraints(
-        &self,
-    ) -> impl Iterator<Item = TypeInSchema<'_, crate::schema::Compiled>> {
-        std::iter::once(self.authoritative.constraint())
+    fn constraints(&self) -> impl Iterator<Item = TypeInSchema<'_, crate::schema::Compiled>> {
+        self.authoritative
+            .iter()
+            .map(AuthoritativeTypeConstraint::constraint)
             .chain(&self.evidence)
             .map(ResolvedTypeConstraint::type_in_schema)
     }
 
+    pub(crate) fn conversion_constraints(
+        &self,
+        _conversion: crate::parser::retained::conversion::ConversionSourceRead,
+    ) -> impl Iterator<Item = TypeInSchema<'_, crate::schema::Compiled>> {
+        self.constraints()
+    }
+    pub(crate) fn writable_type_name(&self) -> Option<String> {
+        self.constraints().next()?.writable_type_name()
+    }
+    pub(crate) fn static_reference_assignment<'a>(
+        &'a self,
+        sink: crate::schema::AssignmentSink<'a, crate::schema::Compiled>,
+        element: bool,
+    ) -> Result<crate::schema::assignability::ReferenceAssignment<'a>, RefTypeAssignabilityError>
+    {
+        for source in &self.upstream {
+            let projected = element.then(|| source.iterable_element());
+            let source = match &projected {
+                Some(projected) => projected,
+                None => source,
+            };
+            source
+                .check(
+                    sink,
+                    crate::validation::upstream_assignment::UpstreamAssignmentSite::Boundary,
+                )
+                .map_err(|finding| {
+                    RefTypeAssignabilityError::UpstreamAssignment(Box::new(finding))
+                })?;
+        }
+        let mut results = Vec::new();
+        for source in self.constraints() {
+            let source = if element {
+                match source.iterable_element() {
+                    Some(ty) => ty,
+                    None => {
+                        return Ok(crate::schema::assignability::ReferenceAssignment::unproven());
+                    }
+                }
+            } else {
+                source
+            };
+            let result = source.reference_relation_to(sink);
+            if result.is_mismatch() {
+                return Err(RefTypeAssignabilityError::Mismatch(
+                    RefTypeMismatch::direct(crate::schema::MismatchTypeNames::for_types(
+                        *sink, source,
+                    )),
+                ));
+            }
+            results.push(result);
+        }
+        if results.is_empty() {
+            return Ok(crate::schema::assignability::ReferenceAssignment::unproven());
+        }
+        Ok(crate::schema::assignability::ReferenceAssignment::all(
+            results,
+        ))
+    }
     pub(crate) fn mismatch_type_names(
         &self,
         expected: TypeInSchema<'_, crate::schema::Compiled>,
     ) -> crate::schema::MismatchTypeNames {
-        crate::schema::MismatchTypeNames::for_types(
-            expected,
-            self.authoritative.constraint().type_in_schema(),
-        )
+        match &self.authoritative {
+            Some(source) => crate::schema::MismatchTypeNames::for_types(
+                expected,
+                source.constraint().type_in_schema(),
+            ),
+            None => crate::schema::MismatchTypeNames::for_unresolved_reference(
+                expected,
+                self.display_type_name(),
+            ),
+        }
     }
 
     /// Retain the original source at a declared value boundary. Every later
@@ -423,22 +514,32 @@ impl ResolvedRefType {
 
     fn new(attr_type: AttributeType, defs: BTreeMap<String, AttributeType>) -> Self {
         Self {
-            authoritative: AuthoritativeTypeConstraint::Direct(ResolvedTypeConstraint::new(
-                attr_type, defs,
+            authoritative: Some(AuthoritativeTypeConstraint::Direct(
+                ResolvedTypeConstraint::new(attr_type, defs),
             )),
             evidence: Vec::new(),
+            upstream: Vec::new(),
         }
     }
 
     fn with_declared_type(declared: ResolvedTypeConstraint, inferred: Option<Self>) -> Self {
         let mut evidence = Vec::new();
+        let mut upstream = Vec::new();
         if let Some(inferred) = inferred {
-            evidence.push(inferred.authoritative.into_constraint());
+            evidence.extend(
+                inferred
+                    .authoritative
+                    .map(AuthoritativeTypeConstraint::into_constraint),
+            );
             evidence.extend(inferred.evidence);
+            upstream.extend(inferred.upstream);
         }
         Self {
-            authoritative: AuthoritativeTypeConstraint::DeclaredCompositionAttribute(declared),
+            authoritative: Some(AuthoritativeTypeConstraint::DeclaredCompositionAttribute(
+                declared,
+            )),
             evidence,
+            upstream,
         }
     }
 
@@ -448,9 +549,17 @@ impl ResolvedRefType {
         path: &AccessPath<B>,
         invalid_access: InvalidAccessPolicy,
     ) -> Result<Option<Self>, RefTypeError> {
-        let Some(authoritative) = self.authoritative.narrow(segments, path, invalid_access)? else {
-            return Ok(None);
+        let authoritative = match self.authoritative {
+            Some(authoritative) => match authoritative.narrow(segments, path, invalid_access)? {
+                Some(authoritative) => Some(authoritative),
+                None => return Ok(None),
+            },
+            None => None,
         };
+        let mut upstream = self.upstream;
+        for source in &mut upstream {
+            source.extend(segments);
+        }
         let evidence = self
             .evidence
             .into_iter()
@@ -462,6 +571,7 @@ impl ResolvedRefType {
         Ok(Some(Self {
             authoritative,
             evidence,
+            upstream,
         }))
     }
 
@@ -470,10 +580,16 @@ impl ResolvedRefType {
     /// This is for diagnostics only. Call [`Self::is_assignable_to_sink`] for
     /// type compatibility so inferred evidence is not bypassed.
     pub fn display_type_name(&self) -> String {
-        self.authoritative
-            .constraint()
-            .type_in_schema()
-            .resolved_type_name()
+        match &self.authoritative {
+            Some(authoritative) => authoritative
+                .constraint()
+                .type_in_schema()
+                .resolved_type_name(),
+            None => self.upstream.first().map_or_else(
+                || "unavailable reference type".into(),
+                |source| source.display_type(),
+            ),
+        }
     }
 
     /// The managed resource type when this reference is a bare structural
@@ -481,7 +597,7 @@ impl ResolvedRefType {
     /// "handle, not a value" diagnostic instead of presenting the capability
     /// as an ordinary scalar type mismatch.
     pub fn resource_handle_type(&self) -> Option<crate::parser::ResourceTypePath> {
-        match self.authoritative.constraint().attr_type.kind() {
+        match self.authoritative.as_ref()?.constraint().attr_type.kind() {
             AttrTypeKind::ResourceHandle {
                 provider,
                 resource_type,
@@ -521,7 +637,7 @@ impl ResolvedRefType {
         sink: crate::schema::AssignmentSink<'_, crate::schema::Compiled>,
         bindings: &BindingIndex<'_, B>,
     ) -> Result<(), RefTypeAssignabilityError> {
-        self.check_assignment(*sink, |source| bindings.check_type_assignment(source, sink))
+        self.check_assignment(sink, |source| bindings.check_type_assignment(source, sink))
     }
 
     /// Inspect an incoming boundary without consuming or recording deferrals.
@@ -529,7 +645,9 @@ impl ResolvedRefType {
         &self,
         sink: crate::schema::AssignmentSink<'_, crate::schema::Compiled>,
     ) -> bool {
-        std::iter::once(self.authoritative.constraint())
+        self.authoritative
+            .iter()
+            .map(AuthoritativeTypeConstraint::constraint)
             .chain(&self.evidence)
             .any(|source| {
                 matches!(
@@ -541,32 +659,30 @@ impl ResolvedRefType {
 
     pub(crate) fn check_assignment(
         &self,
-        expected: TypeInSchema<'_, crate::schema::Compiled>,
+        sink: crate::schema::AssignmentSink<'_, crate::schema::Compiled>,
         mut judge: impl FnMut(
             TypeInSchema<'_, crate::schema::Compiled>,
         ) -> Result<bool, crate::parser::CustomTypeValidationError>,
     ) -> Result<(), RefTypeAssignabilityError> {
-        let authoritative = self.authoritative.constraint().type_in_schema();
-        if !judge(authoritative)
-            .map_err(|reason| RefTypeAssignabilityError::Unchecked(Box::new(reason)))?
-        {
-            return Err(RefTypeAssignabilityError::Mismatch(RefTypeMismatch {
-                types: crate::schema::MismatchTypeNames::for_types(expected, authoritative),
-                declared: None,
-            }));
+        for source in &self.upstream {
+            source
+                .check(
+                    sink,
+                    crate::validation::upstream_assignment::UpstreamAssignmentSite::Boundary,
+                )
+                .map_err(RefTypeAssignabilityError::upstream)?;
         }
-
-        for evidence in &self.evidence {
-            let evidence = evidence.type_in_schema();
-            if !judge(evidence)
+        for (index, source) in self.constraints().enumerate() {
+            if !judge(source)
                 .map_err(|reason| RefTypeAssignabilityError::Unchecked(Box::new(reason)))?
             {
                 return Err(RefTypeAssignabilityError::Mismatch(RefTypeMismatch {
-                    types: crate::schema::MismatchTypeNames::for_types(expected, evidence),
-                    declared: self
-                        .authoritative
-                        .is_declared_composition_attribute()
-                        .then(|| authoritative.resolved_type_name()),
+                    types: crate::schema::MismatchTypeNames::for_types(*sink, source),
+                    declared: (index > 0
+                        && self.authoritative.as_ref().is_some_and(
+                            AuthoritativeTypeConstraint::is_declared_composition_attribute,
+                        ))
+                    .then(|| self.display_type_name()),
                 }));
             }
         }
@@ -1547,28 +1663,46 @@ impl<'a, B: BindingAddress> BindingIndex<'a, B> {
                             known_exports,
                         });
                     };
-                    let Some(type_expr) = export.static_type.declared_known() else {
-                        visiting.remove(&key);
-                        return RefType::Unchecked;
-                    };
-                    let Some(declared) = self.lift_declared_type(type_expr) else {
-                        visiting.remove(&key);
-                        return RefType::Unchecked;
-                    };
-                    let defs = crate::schema::empty_defs_for_schema_walks();
-                    let rendered_path = path.to_dot_string();
-                    match narrow_type(
-                        &declared,
-                        path.segments(),
-                        defs,
-                        &rendered_path,
-                        invalid_access,
-                    ) {
-                        Ok(Some(attr_type)) => {
-                            RefType::Typed(ResolvedRefType::new(attr_type.clone(), defs.clone()))
+                    let source =
+                        crate::validation::upstream_assignment::UpstreamAssignmentSource::new(
+                            &export.static_type,
+                            path.binding().to_string(),
+                            path.attribute().to_string(),
+                            path.segments().to_vec(),
+                        );
+                    let type_expr = match export.static_type.read_type() {
+                        crate::static_type::UpstreamExportRead::Declared { ty }
+                        | crate::static_type::UpstreamExportRead::Inferred { ty, origin: _ } => {
+                            Some(ty.type_expr())
                         }
-                        Ok(None) => RefType::Unchecked,
-                        Err(error) => RefType::UnknownAttribute(error),
+                        crate::static_type::UpstreamExportRead::ValueDependent { reason: _ }
+                        | crate::static_type::UpstreamExportRead::Unchecked { reason: _ } => None,
+                    };
+                    match type_expr.and_then(|ty| self.lift_declared_type(ty)) {
+                        Some(declared) => {
+                            let defs = crate::schema::empty_defs_for_schema_walks();
+                            match narrow_type(
+                                &declared,
+                                path.segments(),
+                                defs,
+                                &path.to_dot_string(),
+                                invalid_access,
+                            ) {
+                                Ok(Some(attr_type)) => {
+                                    let mut resolved =
+                                        ResolvedRefType::new(attr_type.clone(), defs.clone());
+                                    resolved.upstream.push(source);
+                                    RefType::Typed(resolved)
+                                }
+                                Ok(None) => RefType::Unchecked,
+                                Err(error) => RefType::UnknownAttribute(error),
+                            }
+                        }
+                        None => RefType::Typed(ResolvedRefType {
+                            authoritative: None,
+                            evidence: Vec::new(),
+                            upstream: vec![source],
+                        }),
                     }
                 }
             },
@@ -5080,7 +5214,7 @@ let vpc = aws.ec2.Vpc {
             HashMap::from([(
                 "vpc".to_string(),
                 crate::upstream_exports::UpstreamExportEntry {
-                    static_type: crate::upstream_exports::UpstreamExportType::Static(
+                    static_type: crate::upstream_exports::UpstreamExportType::from_static(
                         crate::static_type::ConsumerExportStaticType::Declared(consumer_type(
                             TypeExpr::SchemaType {
                                 owned: crate::parser::OwnedTypeIdentity::provider(
@@ -5122,7 +5256,7 @@ let vpc = aws.ec2.Vpc {
     }
 
     #[test]
-    fn ref_type_leaves_inferred_but_unannotated_upstream_export_unchecked() {
+    fn issue_4377_ref_type_enforces_inferred_upstream_export() {
         let mut parsed = parse(
             "",
             &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
@@ -5137,7 +5271,7 @@ let vpc = aws.ec2.Vpc {
             HashMap::from([(
                 "opaque".to_string(),
                 crate::upstream_exports::UpstreamExportEntry {
-                    static_type: crate::upstream_exports::UpstreamExportType::Static(
+                    static_type: crate::upstream_exports::UpstreamExportType::from_static(
                         crate::static_type::ConsumerExportStaticType::Inferred(
                             consumer_inferred_type(TypeExpr::String),
                         ),
@@ -5156,7 +5290,7 @@ let vpc = aws.ec2.Vpc {
 
         assert!(matches!(
             index.ref_type(&AccessPath::new("up", "opaque")),
-            RefType::Unchecked
+            RefType::Typed(_)
         ));
     }
 

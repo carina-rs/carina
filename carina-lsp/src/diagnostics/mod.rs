@@ -1330,6 +1330,10 @@ impl DiagnosticRun<'_> {
                                 error,
                             )) => (
                                 match error {
+                                    DeferredAccessTypeError::UpstreamAssignment(finding) => match finding.as_ref() {
+                                        carina_core::validation::upstream_assignment::UpstreamAssignmentFinding::Mismatch { .. } => DiagnosticSeverity::WARNING,
+                                        carina_core::validation::upstream_assignment::UpstreamAssignmentFinding::AnnotationRequired { .. } => DiagnosticSeverity::ERROR,
+                                    },
                                     DeferredAccessTypeError::InvalidAccess { .. } => {
                                         DiagnosticSeverity::ERROR
                                     }
@@ -2566,6 +2570,26 @@ impl DiagnosticRun<'_> {
                 binding_use_report,
                 export_value_bindings,
             } = validation_inputs;
+            let configuration_factories = self
+                .factories
+                .iter()
+                .chain(self.configuration_factories.iter())
+                .map(|factory| factory.as_ref())
+                .collect::<Vec<_>>();
+            for finding in
+                carina_core::validation::admission::configuration::provider::reference_findings(
+                    preferred_tree,
+                    &configuration_factories,
+                    &binding_index,
+                )
+            {
+                diagnostics.extend(render_merged(
+                    doc,
+                    &finding,
+                    DiagnosticSeverity::ERROR,
+                    finding.detail().to_string(),
+                ));
+            }
             let promise_findings = expanded_validation_inputs.as_ref().map_or_else(
                 || {
                     pre_expansion_configuration
@@ -3229,6 +3253,7 @@ impl DiagnosticRun<'_> {
                     doc,
                     configuration.judged(),
                     tree,
+                    &expanded_upstream_exports,
                 ));
             } else if merged
                 .or(if base_path.is_none() {
@@ -3242,6 +3267,7 @@ impl DiagnosticRun<'_> {
                     doc,
                     pre_expansion_configuration.judged(),
                     preferred_tree,
+                    upstream_exports,
                 ));
             }
 

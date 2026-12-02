@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use super::{ResolvedUpstreamSource, SourceSurface, UpstreamExportType};
+#[cfg(test)]
+use super::UpstreamExportType;
+use super::{ResolvedUpstreamSource, SourceSurface};
 use crate::resource::{Value, knowledge::KnowledgeContext};
 use crate::validation::deferred_types::ProviderTypeCheckContext;
 use crate::validation::typecheck::{TypeExprValueError, TypecheckProviderContext};
@@ -179,9 +181,11 @@ impl AdmittedUpstreamExports {
                 })?;
             // None covers both unavailable declarations and an explicit
             // Unchecked declaration/inference result: InstalledWithoutSourceType.
-            let expected = declaration.and_then(|entry| match &entry.static_type {
-                UpstreamExportType::Static(static_type) => static_type.known(),
-                UpstreamExportType::InferenceNotRun => None,
+            let expected = declaration.and_then(|entry| match entry.static_type.read_type() {
+                super::UpstreamExportRead::Declared { ty }
+                | super::UpstreamExportRead::Inferred { ty, origin: _ } => Some(ty.type_expr()),
+                super::UpstreamExportRead::ValueDependent { reason: _ }
+                | super::UpstreamExportRead::Unchecked { reason: _ } => None,
             });
             if let Some(expected) = expected {
                 TypecheckProviderContext::for_session(context)
@@ -278,7 +282,7 @@ mod tests {
         let declarations = HashMap::from([(
             "tokens".into(),
             super::super::UpstreamExportEntry {
-                static_type: UpstreamExportType::Static(ConsumerExportStaticType::Declared(
+                static_type: UpstreamExportType::from_static(ConsumerExportStaticType::Declared(
                     StaticType::Known(ConsumerResolvedType::new(TypeExpr::List(Box::new(
                         TypeExpr::Int,
                     )))),
@@ -326,7 +330,7 @@ mod tests {
         let declarations = HashMap::from([(
             "object".into(),
             super::super::UpstreamExportEntry {
-                static_type: UpstreamExportType::Static(ConsumerExportStaticType::Declared(
+                static_type: UpstreamExportType::from_static(ConsumerExportStaticType::Declared(
                     StaticType::Known(ConsumerResolvedType::new(TypeExpr::Struct {
                         fields: vec![("count".into(), TypeExpr::Int)],
                     })),
@@ -376,7 +380,7 @@ mod tests {
         let declarations = HashMap::from([(
             "broken".into(),
             super::super::UpstreamExportEntry {
-                static_type: UpstreamExportType::Static(
+                static_type: UpstreamExportType::from_static(
                     crate::static_type::ConsumerExportStaticType::Declared(
                         crate::static_type::StaticType::Known(
                             crate::static_type::ConsumerResolvedType::new(TypeExpr::Int),
@@ -443,7 +447,7 @@ mod tests {
 
     #[test]
     fn inference_not_run_installs_without_source_admission() {
-        let installed = install_number(UpstreamExportType::InferenceNotRun);
+        let installed = install_number(UpstreamExportType::inference_not_run());
         assert_eq!(installed["number"], Value::Concrete(ConcreteValue::Int(73)));
     }
 
@@ -484,7 +488,7 @@ mod tests {
             ConsumerInferredUncheckedReason::UnnameableInConsumer(unnameable),
         ];
         for reason in reasons {
-            let installed = install_number(UpstreamExportType::Static(
+            let installed = install_number(UpstreamExportType::from_static(
                 ConsumerExportStaticType::Inferred(StaticType::Unchecked(reason)),
             ));
             assert_eq!(installed["number"], Value::Concrete(ConcreteValue::Int(73)));
@@ -517,7 +521,7 @@ mod tests {
                 TypeExpr::Int,
             ))),
         ] {
-            let installed = install_number(UpstreamExportType::Static(static_type));
+            let installed = install_number(UpstreamExportType::from_static(static_type));
             assert_eq!(installed["number"], Value::Concrete(ConcreteValue::Int(73)));
         }
     }
@@ -529,7 +533,7 @@ mod tests {
         let declarations = HashMap::from([(
             "id".into(),
             super::super::UpstreamExportEntry {
-                static_type: UpstreamExportType::Static(ConsumerExportStaticType::Declared(
+                static_type: UpstreamExportType::from_static(ConsumerExportStaticType::Declared(
                     crate::validation::resolve_consumer_static_type(&expected, &context),
                 )),
                 value: None,

@@ -4164,7 +4164,10 @@ impl PatternAttributeType<Compiled> {
     }
 }
 
-impl<R: PatternForm> TypeInSchema<'_, R> {
+impl<'a, R: PatternForm> TypeInSchema<'a, R> {
+    pub(crate) fn definitions(self) -> &'a BTreeMap<String, PatternAttributeType<R>> {
+        self.defs
+    }
     /// Check if a value of this source type can be assigned to `sink`.
     /// Identity widening is directional. Compatible scalar flows into identity-less
     /// sinks use overlap-or-defer; admitted constraints remain destination checks.
@@ -4256,6 +4259,15 @@ pub struct MismatchTypeNames {
 }
 
 impl MismatchTypeNames {
+    pub(crate) fn for_unresolved_reference(
+        expected: TypeInSchema<'_, Compiled>,
+        actual: String,
+    ) -> Self {
+        Self {
+            expected: expected.resolved_type_name(),
+            actual,
+        }
+    }
     pub fn for_resource_types(
         expected: &crate::parser::ResourceTypePath,
         actual: &crate::parser::ResourceTypePath,

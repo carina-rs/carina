@@ -202,7 +202,10 @@ pub use types::{
     BuiltinTypeName, UnloadedSchemaType, builtin_bare_custom_types, parse_type_expr_str,
     resolve_type_expr_from_schemas,
 };
-pub(crate) use types::{resolve_custom_type_identity, unknown_custom_type_error};
+pub(crate) use types::{
+    resolve_custom_type_identity, resolve_custom_type_identity_from_catalog,
+    unknown_custom_type_error,
+};
 pub(crate) use util::eval_type_name;
 pub use util::{pascal_to_snake, snake_to_pascal};
 

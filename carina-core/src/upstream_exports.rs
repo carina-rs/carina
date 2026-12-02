@@ -27,6 +27,7 @@ use std::path::Path;
 
 #[cfg(test)]
 use crate::config_loader::parse_directory;
+use crate::parser::ExportParamLike;
 use crate::parser::{AnalysisReference, AnalysisTree, Located, TypeExpr, UpstreamState};
 #[cfg(test)]
 use crate::parser::{LoadedProviderContext, ProviderContext};
@@ -36,20 +37,116 @@ use crate::resource::{
 };
 use crate::schema::{SECRET_VALUE_MASK, suggest_similar_name};
 use crate::static_type::ConsumerExportStaticType;
-#[cfg(test)]
-use crate::static_type::StaticType;
+use crate::static_type::{
+    ConsumerInferredUncheckedReason, ExportTypeOrigin, NotInferableReason,
+    StaticType as ReadStaticType, UpstreamValueOrigin,
+};
+pub use crate::static_type::{UpstreamExportRead, UpstreamUncheckedReason};
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum UpstreamExportType {
+pub struct UpstreamExportType {
+    state: UpstreamExportState,
+    origin: UpstreamValueOrigin,
+}
+#[derive(Debug, Clone, PartialEq)]
+enum UpstreamExportState {
     Static(ConsumerExportStaticType),
     InferenceNotRun,
 }
 
 impl UpstreamExportType {
-    pub fn declared_known(&self) -> Option<&TypeExpr> {
-        match self {
-            Self::Static(static_type) => static_type.declared_known(),
-            Self::InferenceNotRun => None,
+    pub(crate) fn from_static(state: ConsumerExportStaticType) -> Self {
+        Self {
+            state: UpstreamExportState::Static(state),
+            origin: UpstreamValueOrigin::Constructed,
+        }
+    }
+    pub(crate) fn inference_not_run() -> Self {
+        Self {
+            state: UpstreamExportState::InferenceNotRun,
+            origin: UpstreamValueOrigin::Unavailable,
+        }
+    }
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(state: ConsumerExportStaticType) -> Self {
+        Self::from_static(state)
+    }
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn inference_not_run_for_test() -> Self {
+        Self::inference_not_run()
+    }
+
+    pub fn read_type(&self) -> UpstreamExportRead<'_> {
+        use UpstreamUncheckedReason as Reason;
+        match &self.state {
+            UpstreamExportState::Static(ConsumerExportStaticType::Declared(
+                ReadStaticType::Known(ty),
+            )) => UpstreamExportRead::Declared { ty },
+            UpstreamExportState::Static(ConsumerExportStaticType::Inferred(
+                ReadStaticType::Known(ty),
+            )) => UpstreamExportRead::Inferred {
+                ty,
+                origin: &self.origin,
+            },
+            UpstreamExportState::Static(ConsumerExportStaticType::Declared(
+                ReadStaticType::Unchecked(reason),
+            )) => UpstreamExportRead::Unchecked {
+                reason: Reason::UnnameableInConsumer {
+                    origin: ExportTypeOrigin::Declared,
+                    reason,
+                },
+            },
+            UpstreamExportState::Static(ConsumerExportStaticType::Inferred(
+                ReadStaticType::Unchecked(reason),
+            )) => match reason {
+                ConsumerInferredUncheckedReason::NoProjection => UpstreamExportRead::Unchecked {
+                    reason: Reason::NoProjection,
+                },
+                ConsumerInferredUncheckedReason::ProhibitedSecret => {
+                    UpstreamExportRead::Unchecked {
+                        reason: Reason::ProhibitedSecret,
+                    }
+                }
+                ConsumerInferredUncheckedReason::InferenceFailed(error) => {
+                    UpstreamExportRead::Unchecked {
+                        reason: Reason::InferenceFailed(error),
+                    }
+                }
+                ConsumerInferredUncheckedReason::UnnameableInConsumer(reason) => {
+                    UpstreamExportRead::Unchecked {
+                        reason: Reason::UnnameableInConsumer {
+                            origin: ExportTypeOrigin::Inferred,
+                            reason,
+                        },
+                    }
+                }
+                ConsumerInferredUncheckedReason::NotInferable(reason) => match reason {
+                    NotInferableReason::ValueDependent { reason } => {
+                        UpstreamExportRead::ValueDependent { reason }
+                    }
+                    NotInferableReason::MissingValue => UpstreamExportRead::Unchecked {
+                        reason: Reason::MissingValue,
+                    },
+                    NotInferableReason::NonInferableBinding { binding } => {
+                        UpstreamExportRead::Unchecked {
+                            reason: Reason::NonInferableBinding { binding },
+                        }
+                    }
+                    NotInferableReason::SchemaUnavailable { binding } => {
+                        UpstreamExportRead::Unchecked {
+                            reason: Reason::SchemaUnavailable { binding },
+                        }
+                    }
+                    NotInferableReason::CustomTypeSchemaUnavailable { identity } => {
+                        UpstreamExportRead::Unchecked {
+                            reason: Reason::CustomTypeSchemaUnavailable { identity },
+                        }
+                    }
+                },
+            },
+            UpstreamExportState::InferenceNotRun => UpstreamExportRead::Unchecked {
+                reason: Reason::InferenceNotRun,
+            },
         }
     }
 }
@@ -1043,15 +1140,78 @@ pub fn resolve_upstream_exports_from_parsed(
                 .export_params
                 .into_iter()
                 .map(|e| {
+                    let secret = e
+                        .judgement()
+                        .is_ok_and(|expression| expression.diagnostic_is_secret())
+                        || e.value.as_ref().is_some_and(crate::value::contains_secret);
+                    let origin = e
+                        .judgement()
+                        .map_or(UpstreamValueOrigin::Unavailable, |expression| {
+                            expression.upstream_value_origin()
+                        });
+                    let origin = if secret {
+                        UpstreamValueOrigin::Unavailable
+                    } else {
+                        match (&origin, &e.value) {
+                            (
+                                UpstreamValueOrigin::Constructed,
+                                Some(crate::resource::Value::Concrete(
+                                    crate::resource::ConcreteValue::String(value),
+                                )),
+                            ) => UpstreamValueOrigin::ConstructedString(
+                                value.expose_plaintext().to_string(),
+                            ),
+                            (
+                                UpstreamValueOrigin::Constructed
+                                | UpstreamValueOrigin::ConstructedString(_)
+                                | UpstreamValueOrigin::ForwardedAttribute
+                                | UpstreamValueOrigin::List(_)
+                                | UpstreamValueOrigin::Map(_)
+                                | UpstreamValueOrigin::Unavailable,
+                                None | Some(_),
+                            ) => origin,
+                        }
+                    };
+                    let producer_type = if matches!(
+                        e.static_type,
+                        crate::static_type::ExportStaticType::Inferred(_)
+                    ) && secret
+                    {
+                        crate::static_type::ExportStaticType::Inferred(ReadStaticType::Unchecked(
+                            crate::static_type::InferredUncheckedReason::ProhibitedSecret,
+                        ))
+                    } else {
+                        e.static_type
+                    };
+                    let mut static_type = UpstreamExportType::from_static(
+                        crate::validation::resolve_export_static_type_for_consumer(
+                            producer_type,
+                            config.catalog(),
+                        ),
+                    );
+                    static_type.origin = match static_type.read_type() {
+                        UpstreamExportRead::Unchecked {
+                            reason: UpstreamUncheckedReason::ProhibitedSecret,
+                        } => UpstreamValueOrigin::Unavailable,
+                        UpstreamExportRead::Declared { .. }
+                        | UpstreamExportRead::Inferred { .. }
+                        | UpstreamExportRead::ValueDependent { .. }
+                        | UpstreamExportRead::Unchecked {
+                            reason:
+                                UpstreamUncheckedReason::NonInferableBinding { .. }
+                                | UpstreamUncheckedReason::SchemaUnavailable { .. }
+                                | UpstreamUncheckedReason::CustomTypeSchemaUnavailable { .. }
+                                | UpstreamUncheckedReason::UnnameableInConsumer { .. }
+                                | UpstreamUncheckedReason::InferenceFailed(_)
+                                | UpstreamUncheckedReason::MissingValue
+                                | UpstreamUncheckedReason::InferenceNotRun
+                                | UpstreamUncheckedReason::NoProjection,
+                        } => origin,
+                    };
                     (
                         e.name,
                         UpstreamExportEntry {
-                            static_type: UpstreamExportType::Static(
-                                crate::validation::resolve_export_static_type_for_consumer(
-                                    e.static_type,
-                                    config.catalog(),
-                                ),
-                            ),
+                            static_type,
                             value: e.value,
                         },
                     )
@@ -1068,14 +1228,14 @@ pub fn resolve_upstream_exports_from_parsed(
             .map(|e| {
                 let static_type = match e.static_type {
                     Some(static_type) => {
-                        UpstreamExportType::Static(ConsumerExportStaticType::Declared(
+                        UpstreamExportType::from_static(ConsumerExportStaticType::Declared(
                             crate::validation::resolve_consumer_static_type(
                                 &static_type,
                                 config.catalog(),
                             ),
                         ))
                     }
-                    None => UpstreamExportType::InferenceNotRun,
+                    None => UpstreamExportType::inference_not_run(),
                 };
                 (
                     e.name,
@@ -1218,6 +1378,7 @@ use crate::validation::walk_type_expr_fields;
 /// instead of letting them blow up at apply time.
 #[derive(Debug, Clone)]
 pub struct UpstreamForIterableShapeError {
+    pub origin: ExportTypeOrigin,
     pub location: String,
     pub binding: String,
     pub field: String,
@@ -1287,9 +1448,13 @@ impl UpstreamForIterableShapeError {
             | TypeExpr::Union(_) => "",
         };
         format!(
-            "upstream_state `{}.{}` is declared as `{}` but `{}` requires a {} iterable{}",
+            "upstream_state `{}.{}` is {} as `{}` but `{}` requires a {} iterable{}",
             self.binding,
             self.field,
+            match self.origin {
+                ExportTypeOrigin::Declared => "declared",
+                ExportTypeOrigin::Inferred => "inferred",
+            },
             self.export_type,
             self.location,
             self.binding_kind.as_str(),
@@ -1358,8 +1523,15 @@ where
                 let Some(entry) = fields.get(path.attribute()) else {
                     return;
                 };
-                let Some(export_type) = entry.static_type.declared_known() else {
-                    return;
+                let (export_type, origin) = match entry.static_type.read_type() {
+                    UpstreamExportRead::Declared { ty } => {
+                        (ty.type_expr(), ExportTypeOrigin::Declared)
+                    }
+                    UpstreamExportRead::Inferred { ty, origin: _ } => {
+                        (ty.type_expr(), ExportTypeOrigin::Inferred)
+                    }
+                    UpstreamExportRead::ValueDependent { reason: _ }
+                    | UpstreamExportRead::Unchecked { reason: _ } => return,
                 };
                 let export_kind = match export_type {
                     TypeExpr::List(_) => Some(ForIterableBindingKind::List),
@@ -1390,6 +1562,7 @@ where
                         binding: path.binding().to_string(),
                         field: path.attribute().to_string(),
                         export_type: export_type.clone(),
+                        origin,
                         binding_kind,
                     }),
                 ));
@@ -1420,6 +1593,7 @@ where
 /// structured diagnostic when the usage doesn't fit.
 #[derive(Debug, Clone)]
 pub struct UpstreamAttributeAccessShapeError {
+    pub origin: ExportTypeOrigin,
     pub location: String,
     pub binding: String,
     pub field: String,
@@ -1444,26 +1618,29 @@ impl UpstreamAttributeAccessShapeError {
             TypeExpr::Struct { fields } => {
                 let known: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
                 format!(
-                    "upstream_state `{}.{}` has no field `{}`; declared fields are: {}",
+                    "upstream_state `{}.{}` has no field `{}`; {} fields are: {}",
                     self.binding,
                     self.field,
                     self.bad_segment,
+                    self.origin,
                     known.join(", "),
                 )
             }
             TypeExpr::List(_) => format!(
-                "upstream_state `{}.{}` is declared as `{}` but `.{}` reads it as a struct; iterate the list with `for x in {}.{}` to access elements",
+                "upstream_state `{}.{}` is {} as `{}` but `.{}` reads it as a struct; iterate the list with `for x in {}.{}` to access elements",
                 self.binding,
                 self.field,
+                self.origin,
                 self.mismatched_at,
                 self.bad_segment,
                 self.binding,
                 self.field,
             ),
             TypeExpr::Map(_) => format!(
-                "upstream_state `{}.{}` is declared as `{}` but `.{}` reads it as a struct; iterate the map with `for k, v in {}.{}` to access entries",
+                "upstream_state `{}.{}` is {} as `{}` but `.{}` reads it as a struct; iterate the map with `for k, v in {}.{}` to access entries",
                 self.binding,
                 self.field,
+                self.origin,
                 self.mismatched_at,
                 self.bad_segment,
                 self.binding,
@@ -1481,8 +1658,8 @@ impl UpstreamAttributeAccessShapeError {
             | TypeExpr::SchemaType { .. }
             | TypeExpr::StringLiteral(_)
             | TypeExpr::Union(_)) => format!(
-                "upstream_state `{}.{}` is declared as `{}` (a scalar), but `.{}` reads it as a struct; scalars have no fields",
-                self.binding, self.field, other, self.bad_segment,
+                "upstream_state `{}.{}` is {} as `{}` (a scalar), but `.{}` reads it as a struct; scalars have no fields",
+                self.binding, self.field, self.origin, other, self.bad_segment,
             ),
         }
     }
@@ -1621,8 +1798,13 @@ fn visit_attribute_access<B: BindingAddress>(
         let Some(entry) = fields.get(attribute) else {
             return;
         };
-        let Some(export_type) = entry.static_type.declared_known() else {
-            return;
+        let (export_type, origin) = match entry.static_type.read_type() {
+            UpstreamExportRead::Declared { ty } => (ty.type_expr(), ExportTypeOrigin::Declared),
+            UpstreamExportRead::Inferred { ty, origin: _ } => {
+                (ty.type_expr(), ExportTypeOrigin::Inferred)
+            }
+            UpstreamExportRead::ValueDependent { reason: _ }
+            | UpstreamExportRead::Unchecked { reason: _ } => return,
         };
         let walk_result = walk_type_expr_fields(export_type, &leading);
         if let Err((mismatched_at, bad_segment)) = walk_result {
@@ -1634,6 +1816,7 @@ fn visit_attribute_access<B: BindingAddress>(
             errors.push(Located::new(
                 reference.prefix_location().clone(),
                 UpstreamDiagnostic::from(UpstreamAttributeAccessShapeError {
+                    origin,
                     location: location.to_string(),
                     binding: binding.to_string(),
                     field: attribute.to_string(),
@@ -1652,6 +1835,7 @@ fn visit_attribute_access<B: BindingAddress>(
 /// string subscript against `list(_)` / `Struct{...}` / scalar.
 #[derive(Debug, Clone)]
 pub struct UpstreamSubscriptShapeError {
+    pub origin: ExportTypeOrigin,
     pub location: String,
     pub binding: String,
     pub field: String,
@@ -1705,8 +1889,8 @@ impl UpstreamSubscriptShapeError {
             | TypeExpr::Union(_) => "",
         };
         format!(
-            "upstream_state `{}` is declared as `{}`; `{}{}` does not fit{}",
-            access, self.mismatched_at, access, bad, suggestion,
+            "upstream_state `{}` is {} as `{}`; `{}{}` does not fit{}",
+            access, self.origin, self.mismatched_at, access, bad, suggestion,
         )
     }
 }
@@ -1815,8 +1999,13 @@ fn visit_subscript_access<B: BindingAddress>(
         let Some(entry) = fields.get(attribute) else {
             return;
         };
-        let Some(export_type) = entry.static_type.declared_known() else {
-            return;
+        let (export_type, origin) = match entry.static_type.read_type() {
+            UpstreamExportRead::Declared { ty } => (ty.type_expr(), ExportTypeOrigin::Declared),
+            UpstreamExportRead::Inferred { ty, origin: _ } => {
+                (ty.type_expr(), ExportTypeOrigin::Inferred)
+            }
+            UpstreamExportRead::ValueDependent { reason: _ }
+            | UpstreamExportRead::Unchecked { reason: _ } => return,
         };
         // If the field path itself doesn't resolve, the
         // attribute-access check will already report it. Skip here so
@@ -1856,6 +2045,7 @@ fn visit_subscript_access<B: BindingAddress>(
                 errors.push(Located::new(
                     reference.prefix_location().clone(),
                     UpstreamDiagnostic::from(UpstreamSubscriptShapeError {
+                        origin,
                         location: location.to_string(),
                         binding: binding.to_string(),
                         field: attribute.to_string(),
@@ -2034,14 +2224,18 @@ mod tests {
         );
         assert!(errors.is_empty(), "{errors:?}");
         for key in ["declared", "inferred"] {
-            let UpstreamExportType::Static(static_type) = &exports["ups"][key].static_type else {
-                panic!("source inference must run for {key}");
-            };
-            assert_eq!(
-                static_type.known().map(ToString::to_string).as_deref(),
-                Some("test.types.Identifier"),
-                "{key}: {static_type:?}"
-            );
+            match exports["ups"][key].static_type.read_type() {
+                UpstreamExportRead::Declared { ty }
+                | UpstreamExportRead::Inferred { ty, origin: _ } => {
+                    assert_eq!(ty.type_expr().to_string(), "test.types.Identifier")
+                }
+                UpstreamExportRead::ValueDependent { reason } => {
+                    panic!("unexpected value dependency: {reason}")
+                }
+                UpstreamExportRead::Unchecked { reason } => {
+                    panic!("unexpected unchecked export: {reason}")
+                }
+            }
         }
     }
 
@@ -2095,8 +2289,10 @@ mod tests {
         });
         let (exports, errors) = round4_directory_discovery(source, &context, &schemas);
         assert!(errors.is_empty(), "{errors:?}");
-        let UpstreamExportType::Static(ExportStaticType::Inferred(StaticType::Known(known))) =
-            &exports["ups"]["identifier"].static_type
+        let UpstreamExportRead::Inferred {
+            ty: known,
+            origin: _,
+        } = exports["ups"]["identifier"].static_type.read_type()
         else {
             panic!("resource argument member must be inferable: {exports:?}");
         };
@@ -2129,17 +2325,6 @@ mod tests {
             &type_expr,
             &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
         )
-    }
-
-    fn consumer_inferred_type(
-        type_expr: TypeExpr,
-    ) -> crate::static_type::ConsumerInferredStaticType {
-        match consumer_type(type_expr) {
-            StaticType::Known(resolved) => StaticType::Known(resolved),
-            StaticType::Unchecked(reason) => StaticType::Unchecked(
-                crate::static_type::ConsumerInferredUncheckedReason::UnnameableInConsumer(reason),
-            ),
-        }
     }
 
     fn upstream_project(states: &[UpstreamState]) -> ParsedFile {
@@ -2222,16 +2407,16 @@ mod tests {
 
     fn inference_not_run_entry() -> UpstreamExportEntry {
         UpstreamExportEntry {
-            static_type: UpstreamExportType::InferenceNotRun,
+            static_type: UpstreamExportType::inference_not_run(),
             value: None,
         }
     }
 
     fn declared_entry(type_expr: TypeExpr) -> UpstreamExportEntry {
         UpstreamExportEntry {
-            static_type: UpstreamExportType::Static(ExportStaticType::Declared(consumer_type(
-                type_expr,
-            ))),
+            static_type: UpstreamExportType::from_static(ExportStaticType::Declared(
+                consumer_type(type_expr),
+            )),
             value: None,
         }
     }
@@ -2256,6 +2441,7 @@ mod tests {
                 suggestion: Some("private_suggestion".into()),
             },
             UpstreamForIterableShapeError {
+                origin: ExportTypeOrigin::Declared,
                 location: "private_location".into(),
                 binding: binding.into(),
                 field: "private_field".into(),
@@ -2263,6 +2449,7 @@ mod tests {
                 binding_kind: ForIterableBindingKind::List,
             },
             UpstreamAttributeAccessShapeError {
+                origin: ExportTypeOrigin::Declared,
                 location: "private_location".into(),
                 binding: binding.into(),
                 field: "private_field".into(),
@@ -2271,6 +2458,7 @@ mod tests {
                 bad_segment: "private_segment".into(),
             },
             UpstreamSubscriptShapeError {
+                origin: ExportTypeOrigin::Declared,
                 location: "private_location".into(),
                 binding: binding.into(),
                 field: "private_field".into(),
@@ -2367,12 +2555,12 @@ mod tests {
         assert!(errors.is_empty(), "unexpected resolve errors: {errors:?}");
         let entry = &exports["up"]["x"];
         assert!(matches!(
-            &entry.static_type,
-            UpstreamExportType::Static(ExportStaticType::Inferred(StaticType::Unchecked(
-                crate::static_type::ConsumerInferredUncheckedReason::InferenceFailed(
+            entry.static_type.read_type(),
+            UpstreamExportRead::Unchecked {
+                reason: UpstreamUncheckedReason::InferenceFailed(
                     crate::static_type::InferenceError::HeterogeneousCollection { .. }
-                )
-            )))
+                ),
+            }
         ));
     }
 
@@ -2653,10 +2841,10 @@ mod tests {
         assert!(errs.is_empty(), "unexpected resolve errors: {errs:?}");
         let keys = got.get("orgs").expect("resolved");
         let entry = keys.get("accounts").expect("accounts export");
-        let ty = entry
-            .static_type
-            .declared_known()
-            .expect("type annotation present");
+        let UpstreamExportRead::Declared { ty } = entry.static_type.read_type() else {
+            panic!("type annotation present");
+        };
+        let ty = ty.type_expr();
         assert!(
             matches!(ty, TypeExpr::Struct { fields } if fields.len() == 2),
             "expected struct with 2 fields, got {ty:?}"
@@ -2701,7 +2889,10 @@ mod tests {
         let entries = got.get("orgs").expect("resolved");
         let entry = entries.get("accounts").expect("accounts export");
         assert!(
-            entry.static_type.declared_known().is_some(),
+            matches!(
+                entry.static_type.read_type(),
+                UpstreamExportRead::Declared { .. }
+            ),
             "type annotation must still be present"
         );
         let value = entry.value.as_ref().expect("export value must be carried");
@@ -5680,6 +5871,7 @@ mod tests {
             suggestion: Some("accounts".to_string()),
         };
         let shape_err = UpstreamForIterableShapeError {
+            origin: ExportTypeOrigin::Declared,
             location: "for-expression `for x in orgs.accounts`".to_string(),
             binding: "orgs".to_string(),
             field: "accounts".to_string(),
@@ -5687,6 +5879,7 @@ mod tests {
             binding_kind: ForIterableBindingKind::List,
         };
         let attr_err = UpstreamAttributeAccessShapeError {
+            origin: ExportTypeOrigin::Declared,
             location: "loc-d".to_string(),
             binding: "orgs".to_string(),
             field: "account".to_string(),
@@ -5697,6 +5890,7 @@ mod tests {
             bad_segment: "bad".to_string(),
         };
         let subscript_err = UpstreamSubscriptShapeError {
+            origin: ExportTypeOrigin::Declared,
             location: "loc-e".to_string(),
             binding: "orgs".to_string(),
             field: "accounts".to_string(),
@@ -5783,12 +5977,13 @@ mod tests {
             .get("ups")
             .and_then(|m| m.get("region"))
             .expect("region should be inferred");
-        assert_eq!(
-            region_entry.static_type,
-            UpstreamExportType::Static(ExportStaticType::Inferred(consumer_inferred_type(
-                TypeExpr::String,
-            )))
-        );
+        let inferred = match region_entry.static_type.read_type() {
+            UpstreamExportRead::Inferred { ty, origin: _ } => Some(ty.type_expr()),
+            UpstreamExportRead::Declared { ty: _ }
+            | UpstreamExportRead::ValueDependent { reason: _ }
+            | UpstreamExportRead::Unchecked { reason: _ } => None,
+        };
+        assert_eq!(inferred, Some(&TypeExpr::String));
     }
 
     #[test]
@@ -5851,13 +6046,16 @@ mod tests {
 
         assert!(errors.is_empty(), "unexpected resolve errors: {errors:?}");
         for name in ["out", "reversed"] {
+            let UpstreamExportRead::Inferred { ty, origin: _ } =
+                exports["ups"][name].static_type.read_type()
+            else {
+                panic!("inference must resolve the export");
+            };
             assert_eq!(
-                exports["ups"][name].static_type,
-                UpstreamExportType::Static(ExportStaticType::Inferred(consumer_inferred_type(
-                    TypeExpr::List(Box::new(TypeExpr::SchemaType {
-                        owned: owned.clone().unbounded_witness_for_test(),
-                    })),
-                ))),
+                ty.type_expr(),
+                &TypeExpr::List(Box::new(TypeExpr::SchemaType {
+                    owned: owned.clone().unbounded_witness_for_test()
+                })),
                 "annotation and attribute reads share one identity-level value type"
             );
         }

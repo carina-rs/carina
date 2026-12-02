@@ -240,6 +240,9 @@ pub(crate) fn conversion_local<K: AssignmentKind>(
 mod sealed {
     pub trait Sealed: Sized {}
     pub trait Assignment: Sealed {
+        fn upstream_assignment_site(
+            attribute: &str,
+        ) -> crate::validation::upstream_assignment::UpstreamAssignmentSite<'_>;
         type LocalObligation: std::fmt::Debug + Clone + PartialEq;
         fn local(
             destination: &super::Destination<Self>,
@@ -277,12 +280,15 @@ pub trait AssignmentKind:
 
 pub mod kind {
     macro_rules! rechecks {
-        ($($(#[$meta:meta])* $name:ident),+ $(,)?) => {$(
+        ($($(#[$meta:meta])* $name:ident: $conversion:literal),+ $(,)?) => {$(
             $(#[$meta])*
             #[derive(Debug, Clone, Copy, PartialEq, Eq)]
             pub struct $name;
             impl super::sealed::Sealed for $name {}
             impl super::sealed::Assignment for $name {
+                fn upstream_assignment_site(attribute: &str) -> crate::validation::upstream_assignment::UpstreamAssignmentSite<'_> {
+                    if $conversion { crate::validation::upstream_assignment::UpstreamAssignmentSite::ResourceAttribute(attribute) } else { crate::validation::upstream_assignment::UpstreamAssignmentSite::Boundary }
+                }
                 type LocalObligation = super::DeferredLocal<Self>;
                 fn local(destination: &super::Destination<Self>, paths: Vec<super::assignment::LocalPath>, schema: super::SchemaObligation) -> Result<Self::LocalObligation, super::SchemaObligation> {
                     if paths.is_empty() {
@@ -346,12 +352,12 @@ pub mod kind {
         BackendAttribute
     );
     rechecks!(
-        ResourceAttribute,
-        DataSourceAttribute,
-        ModuleArgument,
-        AnnotatedAttribute,
-        Export,
-        UpstreamExport
+        ResourceAttribute: true,
+        DataSourceAttribute: true,
+        ModuleArgument: false,
+        AnnotatedAttribute: false,
+        Export: false,
+        UpstreamExport: false
     );
 }
 

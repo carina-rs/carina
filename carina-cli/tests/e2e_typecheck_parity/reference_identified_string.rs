@@ -318,13 +318,16 @@ fn assert_upstream_reference_export(annotated: bool) {
                         )
                     },
                 );
-                let carina_core::upstream_exports::UpstreamExportType::Static(export_type) =
-                    &exports[&carina_core::resource::RelativeBindingName::new("up")]["key"]
-                        .static_type
+                let carina_core::static_type::UpstreamExportRead::Inferred {
+                    ty: export_type,
+                    origin: _,
+                } = exports[&carina_core::resource::RelativeBindingName::new("up")]["key"]
+                    .static_type
+                    .read_type()
                 else {
                     panic!("the upstream export must have an inferred type");
                 };
-                let export_type = export_type.known().unwrap();
+                let export_type = export_type.type_expr();
                 let carina_core::parser::TypeExpr::SchemaType { owned } = export_type else {
                     panic!("the reference export must retain its schema projection");
                 };
@@ -347,8 +350,7 @@ fn assert_upstream_reference_export(annotated: bool) {
             }
             let cli = cli_diagnostics(factories_for(&schemas), &directory);
             let lsp = lsp_diagnostics(&engine, &directory, "main.crn");
-            // Unannotated upstream exports are not source-typed at validate yet: carina#4377.
-            if accepted || !annotated {
+            if accepted {
                 assert_eq!(cli, Vec::<String>::new());
                 assert_eq!(lsp, []);
             } else {
@@ -391,7 +393,7 @@ fn issue_4384_annotated_upstream_reference_export_checks_string_sink_identity() 
 }
 
 #[test]
-fn issue_4384_inferred_upstream_reference_export_keeps_4377_behavior() {
+fn issue_4384_inferred_upstream_reference_export_checks_string_sink_identity() {
     assert_upstream_reference_export(false);
 }
 

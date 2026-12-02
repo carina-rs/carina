@@ -201,7 +201,7 @@ fn round1_4_chained_upstream_diagnostics_are_rendered_once() {
     let declarations = HashMap::from([(
         "count".into(),
         carina_core::upstream_exports::UpstreamExportEntry {
-            static_type: carina_core::upstream_exports::UpstreamExportType::Static(
+            static_type: carina_core::upstream_exports::UpstreamExportType::for_test(
                 carina_core::validation::resolve_export_static_type_for_consumer(
                     carina_core::static_type::ExportStaticType::Declared(
                         carina_core::parser::TypeExpr::Int,
@@ -264,7 +264,7 @@ fn review_6_settlement_keeps_typed_admission_error_with_diagnostics() {
     let declarations = HashMap::from([(
         "count".into(),
         UpstreamExportEntry {
-            static_type: UpstreamExportType::Static(
+            static_type: UpstreamExportType::for_test(
                 carina_core::validation::resolve_export_static_type_for_consumer(
                     ExportStaticType::Declared(carina_core::parser::TypeExpr::Int),
                     context,

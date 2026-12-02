@@ -134,22 +134,29 @@ pub(crate) fn resolve_custom_type_identity(
     identity: &TypeIdentity,
     config: &ProviderContext,
 ) -> Result<Option<TypeExpr>, StaticTypeResolutionError> {
+    resolve_custom_type_identity_from_catalog(identity, &config.custom_types)
+}
+
+pub(crate) fn resolve_custom_type_identity_from_catalog(
+    identity: &TypeIdentity,
+    catalog: &super::ProviderCustomTypes,
+) -> Result<Option<TypeExpr>, StaticTypeResolutionError> {
     let snake = pascal_to_snake(&identity.kind);
     if crate::schema::builtin_type_registry().contains_key(identity) {
         return Ok(Some(TypeExpr::Simple(
             BuiltinTypeName::lookup(&snake).expect("registry built-in name"),
         )));
     }
-    let matches = config
-        .known_custom_types()
+    let matches = catalog
+        .known()
         .iter()
         .filter(|owned| owned.identity() == identity)
         .collect::<Vec<_>>();
-    if config.custom_types.may_defer(identity.provider.as_deref())
+    if catalog.may_defer(identity.provider.as_deref())
         || matches.iter().any(|owned| {
             owned
                 .provider_names()
-                .any(|owner| config.custom_types.may_defer(Some(owner)))
+                .any(|owner| catalog.may_defer(Some(owner)))
         })
     {
         return Ok(Some(TypeExpr::UnloadedSchemaType(UnloadedSchemaType(
@@ -159,8 +166,7 @@ pub(crate) fn resolve_custom_type_identity(
     }
     if let Some(owned) = merge_custom_type_candidates(&matches)? {
         use super::CustomTypeResolver;
-        return config
-            .custom_types
+        return catalog
             .annotation_declaration(&owned)
             .map(|owned| Some(TypeExpr::SchemaType { owned }))
             .map_err(|error| StaticTypeResolutionError::MissingDeclaration {

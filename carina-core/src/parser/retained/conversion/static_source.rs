@@ -3,6 +3,9 @@
 use super::*;
 use crate::parser::ResolvedSchemaType;
 
+/// Raw reference declarations are available only while checking an authored conversion.
+pub(crate) struct ConversionSourceRead(());
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::parser::retained) enum SourceKnowledge {
     StaticOnly,
@@ -540,8 +543,15 @@ fn judge_source(
                 check_source(ScalarSource::Judged(source))?;
             }
             crate::validation::admission::ReferenceSource::Typed(reference) => {
-                for declaration in reference.constraints() {
-                    check_source(ScalarSource::Declaration(declaration))?;
+                let mut declarations = reference.conversion_constraints(ConversionSourceRead(()));
+                match declarations.next() {
+                    Some(first) => {
+                        check_source(ScalarSource::Declaration(first))?;
+                        for declaration in declarations {
+                            check_source(ScalarSource::Declaration(declaration))?;
+                        }
+                    }
+                    None => check_source(ScalarSource::Judged(source))?,
                 }
             }
         };

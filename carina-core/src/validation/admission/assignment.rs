@@ -354,12 +354,17 @@ impl<B: BindingAddress> ReferenceCandidate<B> {
                     declaration,
                 )));
             }
-            let original = match declared.original().reference_assignment(sink, |source| {
-                K::reference_original_assignment(source, sink, self)
-            }) {
+            let original = match declared.original().reference_assignment(
+                sink,
+                K::upstream_assignment_site(&contract.attribute),
+                |source| K::reference_original_assignment(source, sink, self),
+            ) {
                 Ok(relation) => relation,
                 Err(_) if declared.incoming_mismatch(bindings) => return Ok(()),
-                Err(error) => return Err(mismatch(error.type_names().clone())),
+                Err(crate::binding_index::RefTypeAssignabilityError::Mismatch(error)) => {
+                    return Err(mismatch(error.type_names().clone()));
+                }
+                Err(error) => return Err(reference_assignment_error(error)),
             };
             match AssignmentRelation::all([relation, original]) {
                 AssignmentRelation::Assignable => {}
@@ -396,11 +401,14 @@ impl<B: BindingAddress> ReferenceCandidate<B> {
                         types: source.mismatch_type_names(*sink),
                     }));
                 }
-                match AssignmentRelation::all(
-                    source
-                        .constraints()
-                        .map(|source| K::reference_assignment(source, sink, self)),
-                ) {
+                match source
+                    .reference_assignment(
+                        sink,
+                        K::upstream_assignment_site(&contract.attribute),
+                        |source| K::reference_assignment(source, sink, self),
+                    )
+                    .map_err(reference_assignment_error)?
+                {
                     AssignmentRelation::Assignable => {}
                     AssignmentRelation::NeedsLocal(missing) => {
                         defer_reference_check::<K>(path, findings);
@@ -767,6 +775,30 @@ pub(super) fn judge_with_findings<K: AssignmentKind, P: PlaceholderKind, B: Bind
         verdict: verdict(destination, assignment),
         findings: checked,
     })
+}
+
+fn reference_assignment_error(error: crate::binding_index::RefTypeAssignabilityError) -> TypeError {
+    use crate::binding_index::RefTypeAssignabilityError;
+    let error = match error {
+        RefTypeAssignabilityError::Mismatch(mismatch) => {
+            return TypeError::TypeMismatch {
+                types: mismatch.type_names().clone(),
+            };
+        }
+        RefTypeAssignabilityError::UpstreamAssignment(finding) => {
+            crate::validation::DeferredAccessTypeError::UpstreamAssignment(finding)
+        }
+        RefTypeAssignabilityError::Unchecked(reason) => {
+            return reference_error(AdmissionReferenceError::Computed(
+                crate::validation::DeferredAccessTypeError::InvalidAccess {
+                    error: crate::static_type::InferenceError::UnknownType {
+                        reason: reason.to_string(),
+                    },
+                },
+            ));
+        }
+    };
+    reference_error(AdmissionReferenceError::Computed(error))
 }
 
 #[cfg(test)]

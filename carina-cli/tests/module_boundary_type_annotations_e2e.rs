@@ -1147,7 +1147,7 @@ let bad = aws.ec2.SecurityGroup {
 }
 
 #[test]
-fn unannotated_upstream_export_remains_unchecked_at_module_call_boundary() {
+fn issue_4377_unannotated_upstream_export_is_checked_at_module_call_boundary() {
     let fixture = Fixture::module_with_upstream(
         &[(
             "arguments.crn",
@@ -1167,8 +1167,9 @@ let instance = m { vpc_id = up.opaque }
     assert!(
         diagnostics
             .iter()
-            .all(|diagnostic| !diagnostic.contains("argument 'vpc_id'")),
-        "an inferred type must not replace an explicit upstream contract: {diagnostics:#?}",
+            .any(|diagnostic| diagnostic.contains("argument 'vpc_id'")
+                && diagnostic.contains("annotate")),
+        "inferred String must require an upstream annotation: {diagnostics:#?}",
     );
 }
 

@@ -28,6 +28,7 @@ pub(crate) enum StaticAssignmentVerdict {
 
 #[derive(Debug)]
 pub(crate) enum StaticAssignmentError {
+    UpstreamAssignment(Box<crate::validation::upstream_assignment::UpstreamAssignmentFinding>),
     Mismatch,
     Resolution,
 }
@@ -128,24 +129,16 @@ pub(crate) fn judge_static_assignment<B: BindingAddress>(
     let relation = match source {
         kind @ (StaticAssignmentSource::Reference(source)
         | StaticAssignmentSource::Element(source)) => {
-            let mut relations = Vec::new();
             let elements = matches!(kind, StaticAssignmentSource::Element(_));
-            for ty in source.constraints() {
-                let ty = if elements {
-                    let Some(ty) = ty.iterable_element() else {
-                        return Ok(NeedsLocal);
-                    };
-                    ty
-                } else {
-                    ty
-                };
-                let relation = ty.reference_relation_to(sink);
-                if relation.is_mismatch() {
-                    return Err(Mismatch);
-                }
-                relations.push(relation);
-            }
-            ReferenceAssignment::all(relations)
+            source
+                .static_reference_assignment(sink, elements)
+                .map_err(|error| match error {
+                    crate::binding_index::RefTypeAssignabilityError::Mismatch(_) => Mismatch,
+                    crate::binding_index::RefTypeAssignabilityError::UpstreamAssignment(
+                        finding,
+                    ) => StaticAssignmentError::UpstreamAssignment(finding),
+                    crate::binding_index::RefTypeAssignabilityError::Unchecked(_) => Resolution,
+                })?
         }
         source @ (StaticAssignmentSource::Expression(_)
         | StaticAssignmentSource::ComputedString) => {

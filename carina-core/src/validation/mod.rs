@@ -9,6 +9,7 @@ pub mod deferred_populate;
 pub mod deferred_types;
 pub mod depends_on;
 mod directive_keys;
+pub mod upstream_assignment;
 pub use directive_keys::{ResourceDirectiveFinding, resource_directive_findings};
 mod parameter_findings;
 pub(crate) mod presentation;
@@ -1287,6 +1288,11 @@ fn reference_value_mismatch<B: BindingAddress>(
                     },
                 ))),
                 crate::binding_index::DeclaredValueAssignment::Rejected(
+                    RefTypeAssignabilityError::UpstreamAssignment(finding),
+                ) => Some(BindingResolutionError::DeferredAccess(Box::new(
+                    DeferredAccessTypeError::UpstreamAssignment(finding),
+                ))),
+                crate::binding_index::DeclaredValueAssignment::Rejected(
                     RefTypeAssignabilityError::Unchecked(reason),
                 ) => Some(BindingResolutionError::CustomType(reason)),
             }
@@ -1382,6 +1388,11 @@ fn deferred_value_mismatch<B: BindingAddress>(
         ) => check_deferred_access_type(value, target, expression, bindings)
             .err()
             .map(|error| match error {
+                DeferredAccessTypeError::UpstreamAssignment(finding) => {
+                    BindingResolutionError::DeferredAccess(Box::new(
+                        DeferredAccessTypeError::UpstreamAssignment(finding),
+                    ))
+                }
                 DeferredAccessTypeError::TypeMismatch {
                     types,
                     origin: _origin,
@@ -2810,6 +2821,7 @@ enum ReferenceFindingLocation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReferenceFindingKind {
+    UpstreamAssignment(SecretDiagnosticError<Box<upstream_assignment::UpstreamAssignmentFinding>>),
     UnknownAttribute(SecretDiagnosticError<RefTypeError>),
     UnknownBinding(ReferenceDiagnosticMessage),
     InvalidValue(ReferenceDiagnosticMessage),
@@ -2835,7 +2847,36 @@ impl ReferenceFinding {
             ReferenceFindingKind::UnknownAttribute(_) | ReferenceFindingKind::UnknownBinding(_) => {
                 true
             }
-            ReferenceFindingKind::InvalidValue(_)
+            ReferenceFindingKind::UpstreamAssignment(_)
+            | ReferenceFindingKind::InvalidValue(_)
+            | ReferenceFindingKind::SchemaUnavailable(_)
+            | ReferenceFindingKind::TypeMismatch { .. } => false,
+        }
+    }
+
+    pub fn parameter_name(&self) -> Option<&str> {
+        match &self.location {
+            ReferenceFindingLocation::Attribute(name) | ReferenceFindingLocation::Export(name) => {
+                Some(name)
+            }
+            ReferenceFindingLocation::Resource { .. } => None,
+        }
+    }
+
+    pub fn annotation_required(&self) -> bool {
+        match &self.kind {
+            ReferenceFindingKind::UpstreamAssignment(SecretDiagnosticError::Public(finding)) => {
+                match finding.as_ref() {
+                    upstream_assignment::UpstreamAssignmentFinding::AnnotationRequired {
+                        ..
+                    } => true,
+                    upstream_assignment::UpstreamAssignmentFinding::Mismatch { .. } => false,
+                }
+            }
+            ReferenceFindingKind::UpstreamAssignment(SecretDiagnosticError::InsideSecret) => true,
+            ReferenceFindingKind::UnknownAttribute(_)
+            | ReferenceFindingKind::UnknownBinding(_)
+            | ReferenceFindingKind::InvalidValue(_)
             | ReferenceFindingKind::SchemaUnavailable(_)
             | ReferenceFindingKind::TypeMismatch { .. } => false,
         }
@@ -2852,6 +2893,9 @@ impl ReferenceFinding {
 impl InsideSecret for ReferenceFinding {
     fn inside_secret(self) -> Self {
         let kind = match self.kind {
+            ReferenceFindingKind::UpstreamAssignment(finding) => {
+                ReferenceFindingKind::UpstreamAssignment(finding.inside_secret())
+            }
             ReferenceFindingKind::UnknownAttribute(message) => {
                 ReferenceFindingKind::UnknownAttribute(message.inside_secret())
             }
@@ -2907,6 +2951,7 @@ impl std::fmt::Display for ReferenceFinding {
             UnknownBinding(message @ SecretDiagnosticError::InsideSecret) => {
                 write!(f, "unknown binding: {message}")
             }
+            UpstreamAssignment(finding) => finding.fmt(f),
             UnknownAttribute(error) => error.fmt(f),
             UnknownBinding(message) | InvalidValue(message) => message.fmt(f),
             SchemaUnavailable(error) => error.fmt(f),
@@ -3056,6 +3101,7 @@ fn visit_computed_accesses_with_sink<'a, B: BindingAddress, E: InsideSecret>(
 /// callers from silently treating a new inference error variant as success.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DeferredAccessTypeError {
+    UpstreamAssignment(Box<upstream_assignment::UpstreamAssignmentFinding>),
     InvalidAccess {
         error: inference::InferenceError,
     },
@@ -3068,6 +3114,7 @@ pub enum DeferredAccessTypeError {
 impl std::fmt::Display for DeferredAccessTypeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::UpstreamAssignment(finding) => finding.fmt(f),
             Self::InvalidAccess { error } => error.fmt(f),
             Self::TypeMismatch { types, origin } => write!(f, "Type mismatch: {types} ({origin})"),
         }
@@ -3077,6 +3124,9 @@ impl std::fmt::Display for DeferredAccessTypeError {
 impl InsideSecret for DeferredAccessTypeError {
     fn inside_secret(self) -> Self {
         match self {
+            Self::UpstreamAssignment(_) => Self::InvalidAccess {
+                error: inference::InferenceError::InsideSecret {},
+            },
             Self::InvalidAccess { error } => Self::InvalidAccess {
                 error: error.inside_secret(),
             },
@@ -3108,7 +3158,9 @@ impl DeferredAccessTypeError {
                 error:
                     inference::InferenceError::InvalidIntegerArithmeticOperand { operator_span, .. },
             } => Some(operator_span.clone()),
-            Self::InvalidAccess { .. } | Self::TypeMismatch { .. } => None,
+            Self::UpstreamAssignment(_)
+            | Self::InvalidAccess { .. }
+            | Self::TypeMismatch { .. } => None,
         }
     }
 }
@@ -3173,6 +3225,9 @@ pub fn check_deferred_access_type<B: BindingAddress>(
         return match binding_index.postfix_ref_type(path) {
             RefType::Typed(source) => match source.is_assignable_to_sink(expected, binding_index) {
                 Ok(()) => Ok(()),
+                Err(RefTypeAssignabilityError::UpstreamAssignment(finding)) => {
+                    Err(DeferredAccessTypeError::UpstreamAssignment(finding))
+                }
                 Err(RefTypeAssignabilityError::Unchecked(reason)) => {
                     Err(unchecked_assignment_error(reason))
                 }
@@ -3216,6 +3271,9 @@ fn check_inferred_assignment<P: PlaceholderKind, B: BindingAddress>(
     binding_index: &BindingIndex<'_, B>,
 ) -> Result<(), DeferredAccessTypeError> {
     let actual = match inferred {
+        Err(crate::static_type::InferenceIssue::Failed(
+            inference::InferenceError::UpstreamAssignment(finding),
+        )) => return Err(DeferredAccessTypeError::UpstreamAssignment(finding)),
         Ok(actual) => actual,
         Err(crate::static_type::InferenceIssue::Failed(
             error @ (inference::InferenceError::InvalidAccess { .. }
@@ -3432,6 +3490,9 @@ fn prove_integer_operand<B: BindingAddress>(
                     side,
                     mismatch.actual_type_name().to_string(),
                 ),
+                RefTypeAssignabilityError::UpstreamAssignment(finding) => {
+                    DeferredAccessTypeError::UpstreamAssignment(finding)
+                }
                 RefTypeAssignabilityError::Unchecked(reason) => unchecked_assignment_error(reason),
             });
     }
@@ -3869,6 +3930,11 @@ fn check_resource_reference<B: BindingAddress>(
             )),
         })),
         crate::binding_index::DeclaredValueAssignment::Rejected(
+            RefTypeAssignabilityError::UpstreamAssignment(upstream_finding),
+        ) => Some(finding(ReferenceFindingKind::UpstreamAssignment(
+            SecretDiagnosticError::Public(upstream_finding),
+        ))),
+        crate::binding_index::DeclaredValueAssignment::Rejected(
             RefTypeAssignabilityError::Unchecked(reason),
         ) => Some(finding(ReferenceFindingKind::SchemaUnavailable(
             SecretDiagnosticError::Public(reason),
@@ -3878,6 +3944,7 @@ fn check_resource_reference<B: BindingAddress>(
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ModuleCallRefErrorKind {
+    UpstreamAssignment(Box<upstream_assignment::UpstreamAssignmentFinding>),
     InsideSecret {},
     TypeMismatch {
         types: MismatchTypeNames,
@@ -4059,6 +4126,10 @@ fn format_module_call_ref_error_with_path(
     kind: &ModuleCallRefErrorKind,
 ) -> std::fmt::Result {
     match kind {
+        ModuleCallRefErrorKind::UpstreamAssignment(finding) => write!(
+            f,
+            "module call '{call_label}': argument '{argument}': {finding}"
+        ),
         ModuleCallRefErrorKind::InsideSecret { .. } => write!(
             f,
             "module call '{call_label}': argument '{argument}': {}",
@@ -4190,6 +4261,9 @@ pub struct AttributeParamRefError<B: BindingAddress = RelativeBindingName> {
 impl<B: BindingAddress> std::fmt::Display for AttributeParamRefError<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
+            ModuleCallRefErrorKind::UpstreamAssignment(finding) => {
+                write!(f, "attribute '{}': {finding}", self.attribute)
+            }
             ModuleCallRefErrorKind::InsideSecret { .. } => write!(
                 f,
                 "attribute '{}': {}",
@@ -4311,6 +4385,7 @@ impl std::error::Error for CompositionRefError {}
 /// while expanded bindings differ for every module instance.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum CompositionRefErrorKindKey {
+    UpstreamAssignment(Box<upstream_assignment::UpstreamAssignmentFinding>),
     InsideSecret,
     DeclarationResolution(StaticTypeResolutionError),
     ProviderSchemaUnavailable {
@@ -4343,6 +4418,9 @@ enum CompositionRefErrorKindKey {
 impl From<&ModuleCallRefErrorKind> for CompositionRefErrorKindKey {
     fn from(kind: &ModuleCallRefErrorKind) -> Self {
         match kind {
+            ModuleCallRefErrorKind::UpstreamAssignment(finding) => {
+                Self::UpstreamAssignment(finding.clone())
+            }
             ModuleCallRefErrorKind::InsideSecret { .. } => Self::InsideSecret,
             ModuleCallRefErrorKind::DeclarationResolution(error) => {
                 Self::DeclarationResolution(error.clone())
@@ -4443,6 +4521,9 @@ fn composition_ref_error_kind<B: BindingAddress>(
                             types: mismatch.type_names().clone(),
                             declared: mismatch.declared_type_name().map(str::to_string),
                         }
+                    }
+                    RefTypeAssignabilityError::UpstreamAssignment(finding) => {
+                        ModuleCallRefErrorKind::UpstreamAssignment(finding)
                     }
                     RefTypeAssignabilityError::Unchecked(reason) => {
                         ModuleCallRefErrorKind::ProviderSchemaUnavailable {
@@ -4574,6 +4655,9 @@ mod user_function_refs {
                             ),
                         )
                     ),
+                    ModuleCallRefErrorKind::UpstreamAssignment(finding) => {
+                        format!("{context}: {finding}")
+                    }
                     ModuleCallRefErrorKind::UnknownAttribute(error) => {
                         format!("{context}: {error}")
                     }
@@ -6704,6 +6788,9 @@ fn validate_for_iterable_operand(
         return;
     }
     let inferred = match deferred_iterable_shape_for_phase(&judged) {
+        Err(crate::static_type::InferenceIssue::Failed(
+            inference::InferenceError::UpstreamAssignment(_),
+        )) => None,
         Ok(inferred) => Some(inferred),
         Err(crate::static_type::InferenceIssue::Failed(
             error @ (inference::InferenceError::InsideSecret { .. }
@@ -6860,13 +6947,25 @@ pub fn validate_consumer_attribute_param_ref_types_with_bindings<B: BindingAddre
     attribute_params: &[crate::parser::ConsumerAttributeParameter<B>],
     bindings: &BindingIndex<'_, B>,
 ) -> Result<(), String> {
-    let mut errors = Vec::new();
+    parameter_findings_result(
+        consumer_attribute_param_ref_findings(attribute_params, bindings)
+            .into_iter()
+            .map(|finding| finding.into_parts().1)
+            .collect(),
+    )
+}
+
+pub fn consumer_attribute_param_ref_findings<B: BindingAddress>(
+    attribute_params: &[crate::parser::ConsumerAttributeParameter<B>],
+    bindings: &BindingIndex<'_, B>,
+) -> Vec<crate::parser::Located<ReferenceFinding>> {
+    let mut findings = Vec::new();
     for param in attribute_params {
         let expected_type = match &param.static_type {
             Some(StaticType::Known(resolved)) => Some(resolved.type_expr()),
-            Some(StaticType::Unchecked(_reason)) => None,
-            None => None,
+            Some(StaticType::Unchecked(_)) | None => None,
         };
+        let mut errors = Vec::new();
         check_attribute_param_refs(
             &param.name,
             param
@@ -6879,12 +6978,11 @@ pub fn validate_consumer_attribute_param_ref_types_with_bindings<B: BindingAddre
             UnknownReferencePolicy::Report,
             &mut errors,
         );
+        findings.extend(errors.into_iter().map(|finding| {
+            crate::parser::Located::new(param.type_check_location().clone(), finding)
+        }));
     }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(finding_messages(errors))
-    }
+    findings
 }
 
 fn validate_attribute_param_ref_types_inner<P: PlaceholderKind, B: BindingAddress>(
@@ -6987,6 +7085,12 @@ fn check_attribute_param_ref<B: BindingAddress>(
             let mismatch = match source.is_assignable_to_sink(sink_type, bindings) {
                 Ok(()) => return,
                 Err(RefTypeAssignabilityError::Mismatch(mismatch)) => mismatch,
+                Err(RefTypeAssignabilityError::UpstreamAssignment(upstream_finding)) => {
+                    errors.push(finding(ReferenceFindingKind::UpstreamAssignment(
+                        SecretDiagnosticError::Public(upstream_finding),
+                    )));
+                    return;
+                }
                 Err(RefTypeAssignabilityError::Unchecked(reason)) => {
                     errors.push(finding(ReferenceFindingKind::SchemaUnavailable(
                         SecretDiagnosticError::Public(reason),
@@ -7024,6 +7128,22 @@ pub fn validate_export_param_ref_types_with_bindings<P: PlaceholderKind, B: Bind
     export_params: &[crate::parser::InferredExportParam<P, B>],
     bindings: &BindingIndex<'_, B>,
 ) -> Result<(), Vec<ExportBoundaryError>> {
+    export_param_reference_checks(export_params, bindings, UnknownReferencePolicy::Report)
+}
+
+/// Type assignments for frontends whose authored-reference pass owns lookup failures.
+pub fn validate_export_param_assignments_with_bindings<P: PlaceholderKind, B: BindingAddress>(
+    export_params: &[crate::parser::InferredExportParam<P, B>],
+    bindings: &BindingIndex<'_, B>,
+) -> Result<(), Vec<ExportBoundaryError>> {
+    export_param_reference_checks(export_params, bindings, UnknownReferencePolicy::Defer)
+}
+
+fn export_param_reference_checks<P: PlaceholderKind, B: BindingAddress>(
+    export_params: &[crate::parser::InferredExportParam<P, B>],
+    bindings: &BindingIndex<'_, B>,
+    lookup: UnknownReferencePolicy,
+) -> Result<(), Vec<ExportBoundaryError>> {
     let mut errors = validate_export_handle_boundaries(export_params)
         .err()
         .unwrap_or_default();
@@ -7031,13 +7151,9 @@ pub fn validate_export_param_ref_types_with_bindings<P: PlaceholderKind, B: Bind
         export_params
             .iter()
             .flat_map(|param| {
-                collect_export_param_ref_type_errors(
-                    param,
-                    bindings,
-                    UnknownReferencePolicy::Report,
-                )
-                .into_iter()
-                .map(|message| ExportBoundaryError::new(param, message))
+                collect_export_param_ref_type_errors(param, bindings, lookup)
+                    .into_iter()
+                    .map(|message| ExportBoundaryError::new(param, message))
             })
             .collect::<Vec<_>>(),
     );
@@ -7276,6 +7392,12 @@ fn check_export_ref<B: BindingAddress>(
             let mismatch = match source.is_assignable_to_sink(sink_type, bindings) {
                 Ok(()) => return,
                 Err(RefTypeAssignabilityError::Mismatch(mismatch)) => mismatch,
+                Err(RefTypeAssignabilityError::UpstreamAssignment(upstream_finding)) => {
+                    errors.push(finding(ReferenceFindingKind::UpstreamAssignment(
+                        SecretDiagnosticError::Public(upstream_finding),
+                    )));
+                    return;
+                }
                 Err(RefTypeAssignabilityError::Unchecked(reason)) => {
                     errors.push(finding(ReferenceFindingKind::SchemaUnavailable(
                         SecretDiagnosticError::Public(reason),

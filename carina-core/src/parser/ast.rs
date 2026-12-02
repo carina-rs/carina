@@ -3226,10 +3226,6 @@ impl<P: ValueKind, B: BindingAddress> AttributeParameter<TypeExpr, P, B> {
             .cloned();
     }
 
-    pub fn type_check_location(&self) -> &super::DeclarationLocation {
-        &self.source.location
-    }
-
     pub(crate) fn new_in_source(
         name: String,
         type_expr: Option<TypeExpr>,
@@ -3272,6 +3268,10 @@ impl<P: ValueKind, B: BindingAddress> AttributeParameter<TypeExpr, P, B> {
 }
 
 impl<T, P: ValueKind, B: BindingAddress> AttributeParameter<T, P, B> {
+    pub fn type_check_location(&self) -> &super::DeclarationLocation {
+        &self.source.location
+    }
+
     pub fn judgement(
         &self,
     ) -> Result<&super::retained::JudgedExpr, &super::retained::MissingEvidence> {

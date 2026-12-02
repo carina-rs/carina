@@ -320,45 +320,71 @@ pub(super) fn resolve_target(
     location: &DeclarationLocation,
     config: &ProviderContext,
 ) -> Result<ResolvedSchemaType, ConversionError> {
-    let fail = || {
-        ConversionError::new(
-            ConversionErrorKind::Target,
-            location,
-            "conversion target must be a loaded named scalar type",
-        )
-    };
-    let candidates = config
-        .known_custom_types()
+    resolve_target_from_catalog(path, &config.custom_types).map_err(|reason| {
+        let fail = || {
+            ConversionError::new(
+                ConversionErrorKind::Target,
+                location,
+                "conversion target must be a loaded named scalar type",
+            )
+        };
+        match reason {
+            TargetLookupError::Unsupported => fail(),
+            TargetLookupError::TypeResolution(error) => {
+                let mut failure = fail();
+                failure.cause = Some(std::sync::Arc::new(ConversionCause::TypeResolution(error)));
+                failure
+            }
+            TargetLookupError::Validation(error) => ConversionError::validation(location, *error),
+            TargetLookupError::SourceValidation(error) => {
+                let mut failure = ConversionError::validation(location, *error);
+                failure.kind = ConversionErrorKind::Target;
+                failure
+            }
+        }
+    })
+}
+
+pub(crate) enum TargetLookupError {
+    Unsupported,
+    TypeResolution(crate::static_type::StaticTypeResolutionError),
+    Validation(Box<crate::parser::CustomTypeValidationError>),
+    SourceValidation(Box<crate::parser::CustomTypeValidationError>),
+}
+
+pub(crate) fn resolve_target_from_catalog(
+    path: &ConversionTypePath,
+    catalog: &crate::parser::ProviderCustomTypes,
+) -> Result<ResolvedSchemaType, TargetLookupError> {
+    use crate::parser::CustomTypeResolver;
+    let fail = || TargetLookupError::Unsupported;
+    let candidates = catalog
+        .known()
         .iter()
         .filter(|owned| owned.authored_name() == path.as_str())
         .collect::<Vec<_>>();
-    if config.custom_types.may_defer(None)
+    if catalog.may_defer(None)
         || candidates.iter().any(|owned| {
             owned
                 .provider_names()
-                .any(|owner| config.custom_types.may_defer(Some(owner)))
+                .any(|owner| catalog.may_defer(Some(owner)))
         })
     {
         return Err(fail());
     }
     let first = candidates.first().ok_or_else(fail)?;
     let resolved =
-        crate::parser::resolve_custom_type_identity(first.identity(), config).map_err(|error| {
-            let mut failure = fail();
-            failure.cause = Some(std::sync::Arc::new(ConversionCause::TypeResolution(error)));
-            failure
-        })?;
+        crate::parser::resolve_custom_type_identity_from_catalog(first.identity(), catalog)
+            .map_err(TargetLookupError::TypeResolution)?;
     let Some(TypeExpr::SchemaType { owned }) = resolved else {
         return Err(fail());
     };
-    config
-        .custom_type_resolver()
+    catalog
         .enum_declaration(&owned)
-        .map_err(|error| ConversionError::validation(location, error))?;
-    let declarations = config
-        .custom_type_resolver()
+        .map_err(|error| TargetLookupError::Validation(Box::new(error)))?;
+    let declarations = catalog
         .annotation_declarations(&owned)
-        .map_err(|error| ConversionError::validation(location, error))?;
+        .map_err(|error| TargetLookupError::Validation(Box::new(error)))?;
     let mut captured: Option<ResolvedSchemaType> = None;
     for (owner, declarations) in declarations {
         if declarations.is_empty() {
@@ -393,10 +419,8 @@ pub(super) fn resolve_target(
         return Err(fail());
     }
     let owned = captured;
-    let declaration = source_declaration(&owned, location, config).map_err(|mut error| {
-        error.kind = ConversionErrorKind::Target;
-        error
-    })?;
+    let declaration = source_declaration_from_catalog(&owned, catalog)
+        .map_err(|error| TargetLookupError::SourceValidation(Box::new(error)))?;
     if owned.has_empty_intersection() || scalar_kind(&declaration).is_none() {
         return Err(fail());
     }
@@ -428,13 +452,19 @@ pub(super) fn source_declaration(
     location: &DeclarationLocation,
     config: &ProviderContext,
 ) -> Result<CompiledAttributeType, ConversionError> {
-    if config.custom_types.may_defer(None) {
-        let mut error = ConversionError::validation(
-            location,
-            crate::parser::CustomTypeValidationError::ProvidersNotLoaded,
-        );
+    source_declaration_from_catalog(owned, &config.custom_types).map_err(|reason| {
+        let mut error = ConversionError::validation(location, reason);
         error.kind = ConversionErrorKind::Source;
-        return Err(error);
+        error
+    })
+}
+
+fn source_declaration_from_catalog(
+    owned: &ResolvedSchemaType,
+    catalog: &crate::parser::ProviderCustomTypes,
+) -> Result<CompiledAttributeType, crate::parser::CustomTypeValidationError> {
+    if catalog.may_defer(None) {
+        return Err(crate::parser::CustomTypeValidationError::ProvidersNotLoaded);
     }
     // Captured evidence already conjoins annotation owners and preserves read
     // constraints. A registry-only source must not be rebound through catalog.

@@ -487,6 +487,7 @@ fn loop_dot_review_round1_export_preserves_distinct_boundary_failure() {
             &document.for_diagnostics().unwrap(),
             configuration.judged(),
             &tree,
+            &Default::default(),
         )
         .into_iter()
         .map(|diagnostic| diagnostic.message)

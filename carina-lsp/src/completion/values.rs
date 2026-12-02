@@ -16,11 +16,13 @@ use carina_core::schema::{
     AssignmentSink, CompiledAttributeType as AttributeType, EffectiveType, SchemaRegistry, Shape,
     TypeIdentity, TypeInSchema,
 };
+#[cfg(test)]
+use carina_core::static_type::StaticType;
 use carina_core::static_type::{
-    ConsumerExportStaticType, ConsumerInferredUncheckedReason, InferenceError, NotInferableReason,
-    StaticType, UnnameableInConsumer,
+    ExportTypeOrigin, InferenceError, UnnameableInConsumer, UpstreamExportRead,
+    UpstreamUncheckedReason,
 };
-use carina_core::upstream_exports::{UpstreamExportEntry, UpstreamExportType};
+use carina_core::upstream_exports::UpstreamExportEntry;
 
 use crate::enclosing_block::SchemaSelector;
 
@@ -53,7 +55,8 @@ enum UpstreamCompletionStaticType<'a> {
     Known(&'a TypeExpr),
     DeclaredUnnameable(&'a UnnameableInConsumer),
     InferredUnnameable(&'a UnnameableInConsumer),
-    NotInferable(&'a NotInferableReason),
+    NotInferable(UpstreamUncheckedReason<'a>),
+    ValueDependent(&'a str),
     InferenceFailed(&'a InferenceError),
     InferenceNotRun,
 }
@@ -102,26 +105,37 @@ impl StructuralTypeForCompletion<TypeExpr> {
 /// Preserve an export's authored container shape for completion while keeping
 /// unchecked consumer types distinct from types that are safe to compare.
 fn structural_type_for_completion(entry: &UpstreamExportEntry) -> UpstreamCompletionStaticType<'_> {
-    match &entry.static_type {
-        UpstreamExportType::Static(ConsumerExportStaticType::Declared(StaticType::Known(
-            resolved,
-        )))
-        | UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Known(
-            resolved,
-        ))) => UpstreamCompletionStaticType::Known(resolved.type_expr()),
-        UpstreamExportType::Static(ConsumerExportStaticType::Declared(StaticType::Unchecked(
-            reason,
-        ))) => UpstreamCompletionStaticType::DeclaredUnnameable(reason),
-        UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::UnnameableInConsumer(reason),
-        ))) => UpstreamCompletionStaticType::InferredUnnameable(reason),
-        UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::NotInferable(reason),
-        ))) => UpstreamCompletionStaticType::NotInferable(reason),
-        UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::InferenceFailed(error),
-        ))) => UpstreamCompletionStaticType::InferenceFailed(error),
-        UpstreamExportType::InferenceNotRun => UpstreamCompletionStaticType::InferenceNotRun,
+    match entry.static_type.read_type() {
+        UpstreamExportRead::Declared { ty } | UpstreamExportRead::Inferred { ty, origin: _ } => {
+            UpstreamCompletionStaticType::Known(ty.type_expr())
+        }
+        UpstreamExportRead::ValueDependent { reason } => {
+            UpstreamCompletionStaticType::ValueDependent(reason)
+        }
+        UpstreamExportRead::Unchecked { reason } => match reason {
+            UpstreamUncheckedReason::UnnameableInConsumer {
+                origin: ExportTypeOrigin::Declared,
+                reason,
+            } => UpstreamCompletionStaticType::DeclaredUnnameable(reason),
+            UpstreamUncheckedReason::UnnameableInConsumer {
+                origin: ExportTypeOrigin::Inferred,
+                reason,
+            } => UpstreamCompletionStaticType::InferredUnnameable(reason),
+            UpstreamUncheckedReason::InferenceFailed(error) => {
+                UpstreamCompletionStaticType::InferenceFailed(error)
+            }
+            UpstreamUncheckedReason::InferenceNotRun => {
+                UpstreamCompletionStaticType::InferenceNotRun
+            }
+            reason @ (UpstreamUncheckedReason::NonInferableBinding { .. }
+            | UpstreamUncheckedReason::SchemaUnavailable { .. }
+            | UpstreamUncheckedReason::CustomTypeSchemaUnavailable { .. }
+            | UpstreamUncheckedReason::MissingValue
+            | UpstreamUncheckedReason::NoProjection
+            | UpstreamUncheckedReason::ProhibitedSecret) => {
+                UpstreamCompletionStaticType::NotInferable(reason)
+            }
+        },
     }
 }
 
@@ -133,6 +147,7 @@ impl<'a> UpstreamCompletionStaticType<'a> {
                 Some(StructuralTypeForCompletion::Unnameable(reason.original()))
             }
             Self::NotInferable(_reason) => None,
+            Self::ValueDependent(_reason) => None,
             Self::InferenceFailed(_error) => None,
             Self::InferenceNotRun => None,
         }
@@ -152,6 +167,7 @@ impl<'a> UpstreamCompletionStaticType<'a> {
             }
             Self::DeclaredUnnameable(_reason) | Self::InferredUnnameable(_reason) => true,
             Self::NotInferable(_reason) => false,
+            Self::ValueDependent(_reason) => false,
             Self::InferenceFailed(_error) => false,
             Self::InferenceNotRun => false,
         }
@@ -175,6 +191,9 @@ impl<'a> UpstreamCompletionStaticType<'a> {
                 reason.resolution_error(),
             ),
             Self::NotInferable(reason) => {
+                format!("export from upstream_state `{binding}` (type not inferable: {reason})")
+            }
+            Self::ValueDependent(reason) => {
                 format!("export from upstream_state `{binding}` (type not inferable: {reason})")
             }
             Self::InferenceFailed(error) => format!(
@@ -208,6 +227,9 @@ impl<'a> UpstreamCompletionStaticType<'a> {
                 reason.resolution_error(),
             ),
             Self::NotInferable(reason) => {
+                format!("export from upstream_state `{binding}` (type not inferable: {reason})")
+            }
+            Self::ValueDependent(reason) => {
                 format!("export from upstream_state `{binding}` (type not inferable: {reason})")
             }
             Self::InferenceFailed(error) => format!(

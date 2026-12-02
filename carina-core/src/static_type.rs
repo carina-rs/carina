@@ -139,6 +139,8 @@ pub enum NotInferableReason {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum InferenceError {
+    #[error(transparent)]
+    UpstreamAssignment(Box<crate::validation::upstream_assignment::UpstreamAssignmentFinding>),
     #[error("{}", crate::resource::INSIDE_SECRET_MESSAGE)]
     InsideSecret {},
     #[error("Type mismatch: {types} (from {})", crate::schema::SECRET_VALUE_MASK)]
@@ -215,6 +217,8 @@ impl From<InferenceError> for InferenceIssue {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum InferredUncheckedReason {
+    NoProjection,
+    ProhibitedSecret,
     InferenceFailed(InferenceError),
     NotInferable(NotInferableReason),
 }
@@ -232,6 +236,8 @@ pub type InferredStaticType = StaticType<InferredUncheckedReason>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConsumerInferredUncheckedReason {
+    NoProjection,
+    ProhibitedSecret,
     InferenceFailed(InferenceError),
     NotInferable(NotInferableReason),
     UnnameableInConsumer(UnnameableInConsumer),
@@ -240,6 +246,8 @@ pub enum ConsumerInferredUncheckedReason {
 impl From<InferredUncheckedReason> for ConsumerInferredUncheckedReason {
     fn from(reason: InferredUncheckedReason) -> Self {
         match reason {
+            InferredUncheckedReason::NoProjection => Self::NoProjection,
+            InferredUncheckedReason::ProhibitedSecret => Self::ProhibitedSecret,
             InferredUncheckedReason::InferenceFailed(error) => Self::InferenceFailed(error),
             InferredUncheckedReason::NotInferable(reason) => Self::NotInferable(reason),
         }
@@ -262,54 +270,12 @@ impl ExportStaticType {
             Self::Inferred(static_type) => static_type.known(),
         }
     }
-
-    /// Return an explicitly declared, consumer-nameable type. Inferred
-    /// types are deliberately not authoritative across an upstream-state
-    /// boundary.
-    pub fn declared_known(&self) -> Option<&TypeExpr> {
-        match self {
-            Self::Declared(type_expr) => Some(type_expr),
-            Self::Inferred(StaticType::Known(_type_expr)) => None,
-            Self::Inferred(StaticType::Unchecked(InferredUncheckedReason::InferenceFailed(
-                _error,
-            ))) => None,
-            Self::Inferred(StaticType::Unchecked(InferredUncheckedReason::NotInferable(
-                _reason,
-            ))) => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConsumerExportStaticType {
     Declared(ConsumerStaticType),
     Inferred(ConsumerInferredStaticType),
-}
-
-impl ConsumerExportStaticType {
-    pub fn known(&self) -> Option<&TypeExpr> {
-        match self {
-            Self::Declared(static_type) => static_type.known(),
-            Self::Inferred(static_type) => static_type.known(),
-        }
-    }
-
-    pub fn declared_known(&self) -> Option<&TypeExpr> {
-        match self {
-            Self::Declared(StaticType::Known(resolved)) => Some(resolved.type_expr()),
-            Self::Declared(StaticType::Unchecked(_reason)) => None,
-            Self::Inferred(StaticType::Known(_type_expr)) => None,
-            Self::Inferred(StaticType::Unchecked(
-                ConsumerInferredUncheckedReason::InferenceFailed(_error),
-            )) => None,
-            Self::Inferred(StaticType::Unchecked(
-                ConsumerInferredUncheckedReason::NotInferable(_reason),
-            )) => None,
-            Self::Inferred(StaticType::Unchecked(
-                ConsumerInferredUncheckedReason::UnnameableInConsumer(_reason),
-            )) => None,
-        }
-    }
 }
 
 impl crate::resource::InsideSecret for InferenceIssue {
@@ -319,6 +285,144 @@ impl crate::resource::InsideSecret for InferenceIssue {
                 Self::Failed(crate::resource::InsideSecret::inside_secret(error))
             }
             Self::NotInferable(_) => Self::Failed(InferenceError::InsideSecret {}),
+        }
+    }
+}
+
+/// The complete consumer read contract for an upstream export.
+#[derive(Debug, Clone, Copy)]
+pub enum UpstreamExportRead<'a> {
+    Declared {
+        ty: &'a ConsumerResolvedType,
+    },
+    Inferred {
+        ty: &'a ConsumerResolvedType,
+        origin: &'a UpstreamValueOrigin,
+    },
+    ValueDependent {
+        reason: &'a str,
+    },
+    Unchecked {
+        reason: UpstreamUncheckedReason<'a>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportTypeOrigin {
+    Declared,
+    Inferred,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum UpstreamUncheckedReason<'a> {
+    NonInferableBinding {
+        binding: &'a str,
+    },
+    SchemaUnavailable {
+        binding: &'a str,
+    },
+    CustomTypeSchemaUnavailable {
+        identity: &'a crate::schema::TypeIdentity,
+    },
+    UnnameableInConsumer {
+        origin: ExportTypeOrigin,
+        reason: &'a UnnameableInConsumer,
+    },
+    InferenceFailed(&'a InferenceError),
+    MissingValue,
+    InferenceNotRun,
+    NoProjection,
+    ProhibitedSecret,
+}
+
+/// Expression provenance survives aliases and collection selection.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpstreamValueOrigin {
+    Constructed,
+    ConstructedString(String),
+    ForwardedAttribute,
+    List(Vec<Self>),
+    Map(std::collections::BTreeMap<String, Self>),
+    Unavailable,
+}
+impl UpstreamValueOrigin {
+    pub(crate) fn selected(&self, segments: &[PathSegment]) -> &Self {
+        let Some((head, tail)) = segments.split_first() else {
+            return self;
+        };
+        match (self, head) {
+            (
+                Self::List(items),
+                PathSegment::Subscript {
+                    index: crate::resource::Subscript::Int { index },
+                },
+            ) => items
+                .get(*index as usize)
+                .map_or(self, |item| item.selected(tail)),
+            (Self::Map(items), PathSegment::Field { name }) => {
+                items.get(name).map_or(self, |item| item.selected(tail))
+            }
+            (
+                Self::Map(items),
+                PathSegment::Subscript {
+                    index: crate::resource::Subscript::Str { key },
+                },
+            ) => items
+                .get(key.expose_plaintext())
+                .map_or(self, |item| item.selected(tail)),
+            (
+                Self::Constructed
+                | Self::ConstructedString(_)
+                | Self::ForwardedAttribute
+                | Self::Unavailable,
+                PathSegment::Field { .. } | PathSegment::Subscript { .. },
+            )
+            | (
+                Self::List(_),
+                PathSegment::Field { .. }
+                | PathSegment::Subscript {
+                    index: crate::resource::Subscript::Str { .. },
+                },
+            )
+            | (
+                Self::Map(_),
+                PathSegment::Subscript {
+                    index: crate::resource::Subscript::Int { .. },
+                },
+            ) => self,
+        }
+    }
+}
+
+impl std::fmt::Display for UpstreamUncheckedReason<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonInferableBinding { binding } => {
+                write!(f, "binding `{binding}` is not inferable in this context")
+            }
+            Self::SchemaUnavailable { binding } => {
+                write!(f, "schema is unavailable for binding `{binding}`")
+            }
+            Self::CustomTypeSchemaUnavailable { identity } => {
+                write!(f, "provider schema is unavailable for type `{identity}`")
+            }
+            Self::UnnameableInConsumer { reason, origin: _ } => reason.resolution_error().fmt(f),
+            Self::InferenceFailed(error) => error.fmt(f),
+            Self::MissingValue => f.write_str("missing value"),
+            Self::InferenceNotRun => f.write_str("export inference has not run"),
+            Self::NoProjection => {
+                f.write_str("type unavailable for a conversion-carrying metadata query")
+            }
+            Self::ProhibitedSecret => f.write_str("secret exports are prohibited"),
+        }
+    }
+}
+
+impl std::fmt::Display for ExportTypeOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Declared => f.write_str("declared"),
+            Self::Inferred => f.write_str("inferred"),
         }
     }
 }
@@ -378,5 +482,153 @@ mod provider_text_tests {
             identity: crate::schema::TypeIdentity::bare(raw),
         };
         assert!(!error.to_string().contains(['\x1b', '\u{9b}']));
+    }
+}
+
+#[cfg(test)]
+mod upstream_read_tests {
+    use super::*;
+    use crate::upstream_exports::UpstreamExportType;
+
+    #[test]
+    fn issue_4377_read_contract_preserves_every_unchecked_reason() {
+        let failure = InferenceError::UnknownBinding {
+            binding: "missing".into(),
+        };
+        let unnameable = UnnameableInConsumer::new(
+            TypeExpr::DottedUnresolved(crate::parser::ResourceTypePath::new("other", "Id")),
+            StaticTypeResolutionError::UnknownCustomType {
+                name: "other.Id".into(),
+            },
+        );
+        let inferred = |reason| {
+            UpstreamExportType::from_static(ConsumerExportStaticType::Inferred(
+                StaticType::Unchecked(reason),
+            ))
+        };
+        let cases = [
+            (
+                inferred(ConsumerInferredUncheckedReason::NotInferable(
+                    NotInferableReason::NonInferableBinding {
+                        binding: "base".into(),
+                    },
+                )),
+                "binding",
+            ),
+            (
+                inferred(ConsumerInferredUncheckedReason::NotInferable(
+                    NotInferableReason::SchemaUnavailable {
+                        binding: "r".into(),
+                    },
+                )),
+                "schema",
+            ),
+            (
+                inferred(ConsumerInferredUncheckedReason::NotInferable(
+                    NotInferableReason::CustomTypeSchemaUnavailable {
+                        identity: crate::schema::TypeIdentity::bare("Id"),
+                    },
+                )),
+                "custom schema",
+            ),
+            (
+                inferred(ConsumerInferredUncheckedReason::NotInferable(
+                    NotInferableReason::MissingValue,
+                )),
+                "missing",
+            ),
+            (
+                inferred(ConsumerInferredUncheckedReason::NotInferable(
+                    NotInferableReason::ValueDependent {
+                        reason: "value needed".into(),
+                    },
+                )),
+                "value",
+            ),
+            (
+                inferred(ConsumerInferredUncheckedReason::InferenceFailed(failure)),
+                "failed",
+            ),
+            (
+                inferred(ConsumerInferredUncheckedReason::NoProjection),
+                "projection",
+            ),
+            (
+                inferred(ConsumerInferredUncheckedReason::ProhibitedSecret),
+                "secret",
+            ),
+            (
+                inferred(ConsumerInferredUncheckedReason::UnnameableInConsumer(
+                    unnameable.clone(),
+                )),
+                "inferred unavailable",
+            ),
+            (
+                UpstreamExportType::from_static(ConsumerExportStaticType::Declared(
+                    StaticType::Unchecked(unnameable),
+                )),
+                "declared unavailable",
+            ),
+            (UpstreamExportType::inference_not_run(), "bootstrap"),
+            (
+                UpstreamExportType::from_static(ConsumerExportStaticType::Declared(
+                    StaticType::Known(ConsumerResolvedType::new(TypeExpr::Int)),
+                )),
+                "declared",
+            ),
+            (
+                UpstreamExportType::from_static(ConsumerExportStaticType::Inferred(
+                    StaticType::Known(ConsumerResolvedType::new(TypeExpr::Int)),
+                )),
+                "inferred",
+            ),
+        ];
+        for (export, expected) in cases {
+            let actual = match export.read_type() {
+                UpstreamExportRead::Declared { ty } => {
+                    assert_eq!(ty.type_expr(), &TypeExpr::Int);
+                    "declared"
+                }
+                UpstreamExportRead::Inferred { ty, origin: _ } => {
+                    assert_eq!(ty.type_expr(), &TypeExpr::Int);
+                    "inferred"
+                }
+                UpstreamExportRead::ValueDependent { reason } => {
+                    assert_eq!(reason, "value needed");
+                    "value"
+                }
+                UpstreamExportRead::Unchecked { reason } => match reason {
+                    UpstreamUncheckedReason::NonInferableBinding { binding } => {
+                        assert_eq!(binding, "base");
+                        "binding"
+                    }
+                    UpstreamUncheckedReason::SchemaUnavailable { binding } => {
+                        assert_eq!(binding, "r");
+                        "schema"
+                    }
+                    UpstreamUncheckedReason::CustomTypeSchemaUnavailable { identity } => {
+                        assert_eq!(identity.kind, "Id");
+                        "custom schema"
+                    }
+                    UpstreamUncheckedReason::UnnameableInConsumer {
+                        origin: ExportTypeOrigin::Declared,
+                        reason: _,
+                    } => "declared unavailable",
+                    UpstreamUncheckedReason::UnnameableInConsumer {
+                        origin: ExportTypeOrigin::Inferred,
+                        reason: _,
+                    } => "inferred unavailable",
+                    UpstreamUncheckedReason::InferenceFailed(error) => {
+                        assert!(matches!(error, InferenceError::UnknownBinding { .. }));
+                        "failed"
+                    }
+                    UpstreamUncheckedReason::MissingValue => "missing",
+                    UpstreamUncheckedReason::InferenceNotRun => "bootstrap",
+                    UpstreamUncheckedReason::NoProjection => "projection",
+                    UpstreamUncheckedReason::ProhibitedSecret => "secret",
+                },
+            };
+            assert_eq!(actual, expected);
+        }
     }
 }

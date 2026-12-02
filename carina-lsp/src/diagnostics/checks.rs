@@ -1516,37 +1516,33 @@ impl DiagnosticRun<'_> {
                 &attribute_params,
                 self.provider_context.catalog(),
             );
-        if let Err(ref_errors) =
-            carina_core::validation::validate_consumer_attribute_param_ref_types_with_bindings(
-                &resolved_attribute_params,
-                binding_index,
-            )
-        {
-            // Ownership comes from passing only this buffer's parameters to core;
-            // the supplied BindingIndex adds context without adding sibling params.
-            for error_msg in ref_errors.lines() {
-                let Some(param_name) = error_msg
-                    .strip_prefix("attribute '")
-                    .and_then(|rest| rest.split('\'').next())
-                else {
-                    continue;
-                };
-                let parameter = parsed
-                    .attribute_params
-                    .iter()
-                    .find(|parameter| parameter.name == param_name)
-                    .expect("attribute reference finding belongs to an authored parameter");
-                let finding = carina_core::parser::Located::new(
-                    record_for(parameter).location().clone(),
-                    error_msg,
-                );
-                diagnostics.extend(render_merged(
-                    doc,
-                    &finding,
-                    DiagnosticSeverity::WARNING,
-                    error_msg.to_string(),
-                ));
-            }
+        for finding in carina_core::validation::consumer_attribute_param_ref_findings(
+            &resolved_attribute_params,
+            binding_index,
+        ) {
+            let Some(param_name) = finding.detail().parameter_name() else {
+                continue;
+            };
+            let parameter = parsed
+                .attribute_params
+                .iter()
+                .find(|parameter| parameter.name == param_name)
+                .expect("attribute reference finding belongs to an authored parameter");
+            let severity = if finding.detail().annotation_required() {
+                DiagnosticSeverity::ERROR
+            } else {
+                DiagnosticSeverity::WARNING
+            };
+            let finding = carina_core::parser::Located::new(
+                record_for(parameter).location().clone(),
+                finding.into_parts().1,
+            );
+            diagnostics.extend(render_merged(
+                doc,
+                &finding,
+                severity,
+                finding.detail().to_string(),
+            ));
         }
 
         diagnostics
@@ -1739,6 +1735,7 @@ impl DiagnosticRun<'_> {
             >,
         >,
         tree: &carina_core::parser::AnalysisTree<'_, ParserPlaceholder, ParserPlaceholder, D, B>,
+        upstream: &carina_core::upstream_exports::UpstreamExports<B>,
     ) -> Vec<Diagnostic>
     where
         D: Clone
@@ -1779,8 +1776,11 @@ impl DiagnosticRun<'_> {
             configuration.inferred_export_params()
         };
         let signatures = carina_core::module_resolver::ResolvedModuleSignatures::default();
-        let export_bindings =
-            inference_input.binding_index_in_session(None, &signatures, self.provider_context);
+        let export_bindings = inference_input.binding_index_in_session(
+            Some(upstream),
+            &signatures,
+            self.provider_context,
+        );
         let mut boundary_export_params = inferred_export_params.parameters().to_vec();
         // The shared core checks suppress an attached failure only when the
         // expression already reports that same error. Distinct boundary
@@ -1797,7 +1797,7 @@ impl DiagnosticRun<'_> {
             }
         }
         if let Err(ref_errors) =
-            carina_core::validation::validate_export_param_ref_types_with_bindings(
+            carina_core::validation::validate_export_param_assignments_with_bindings(
                 &boundary_export_params,
                 &export_bindings,
             )

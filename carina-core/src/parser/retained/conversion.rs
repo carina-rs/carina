@@ -3,6 +3,7 @@
 pub(crate) mod diagnostic;
 pub(crate) mod flow;
 mod static_source;
+pub(crate) use static_source::ConversionSourceRead;
 pub(in crate::parser::retained) use static_source::{
     ConversionTypeJudgement, SourceKnowledge, StaticVerdict,
 };

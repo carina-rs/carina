@@ -351,6 +351,10 @@ impl<'a, R: PatternForm> AssignmentSink<'a, R> {
 }
 
 impl<'a> AssignmentSink<'a, super::Compiled> {
+    pub(crate) fn custom_type_catalog(self) -> &'a crate::parser::ProviderCustomTypes {
+        self.catalog
+    }
+
     pub(crate) fn annotation(
         lifted: &'a crate::validation::LiftedType,
         catalog: &'a crate::parser::ProviderCustomTypes,
@@ -885,6 +889,12 @@ pub(crate) struct ReferenceAssignment<'s> {
 }
 
 impl<'s> ReferenceAssignment<'s> {
+    pub(crate) fn unproven() -> Self {
+        Self {
+            destination: AssignmentRelation::NeedsLocal(None),
+            proven: false,
+        }
+    }
     pub(crate) fn type_proven(&self) -> bool {
         self.proven
     }
@@ -1019,7 +1029,7 @@ impl TypeInSchema<'_, super::Compiled> {
             }
             Ok(true) => {}
         }
-        match original.check_assignment(*sink, |source| {
+        match original.check_assignment(sink, |source| {
             bindings.consume_type_assignment(source.identity_assignment_to(sink))
         }) {
             Ok(()) => DeclaredValueAssignment::Assignable,
@@ -1033,9 +1043,10 @@ impl TypeInSchema<'_, super::Compiled> {
                     DeclaredValueAssignment::Rejected(error)
                 }
             }
-            Err(error @ RefTypeAssignabilityError::Unchecked(_)) => {
-                DeclaredValueAssignment::Rejected(error)
-            }
+            Err(
+                error @ (RefTypeAssignabilityError::Unchecked(_)
+                | RefTypeAssignabilityError::UpstreamAssignment(_)),
+            ) => DeclaredValueAssignment::Rejected(error),
         }
     }
 }

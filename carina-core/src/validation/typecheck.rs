@@ -85,7 +85,7 @@ impl WritableType {
     }
 
     pub(crate) fn reference(ty: &crate::binding_index::ResolvedRefType) -> Option<Self> {
-        ty.constraints().next()?.writable_type_name().map(Self)
+        ty.writable_type_name().map(Self)
     }
 }
 
@@ -95,7 +95,6 @@ pub(crate) enum FunctionTypeSource<'a> {
         writable: Option<WritableType>,
     },
     Unknown,
-    UntypedExport(&'a str),
     UntypedParameter {
         function: &'a str,
         parameter: &'a str,
@@ -109,9 +108,9 @@ pub(crate) fn format_function_type_promise_error(
     declared: &TypeExpr,
     source: FunctionTypeSource<'_>,
 ) -> String {
-    let (subject, repair) = match position {
-        FunctionTypePosition::Parameter(_) => ("its argument", "the parameter"),
-        FunctionTypePosition::Return => ("its value", "the return type"),
+    let repair = match position {
+        FunctionTypePosition::Parameter(_) => "the parameter",
+        FunctionTypePosition::Return => "the return type",
     };
     let evidence = match (&source, position) {
         (FunctionTypeSource::Unknown, FunctionTypePosition::Parameter(_)) => {
@@ -125,9 +124,6 @@ pub(crate) fn format_function_type_promise_error(
         }
         (FunctionTypeSource::Typed { display: ty, .. }, FunctionTypePosition::Return) => {
             format!("the body's type is {ty}")
-        }
-        (FunctionTypeSource::UntypedExport(export), _) => {
-            format!("{subject} comes from upstream export '{export}', which has no declared type")
         }
         (FunctionTypeSource::UntypedParameter { parameter, .. }, FunctionTypePosition::Return) => {
             format!("it comes from parameter '{parameter}', which has no declared type")
@@ -154,9 +150,6 @@ pub(crate) fn format_function_type_promise_error(
     };
     let advice = match source {
         FunctionTypeSource::Unknown => unknown_advice.into(),
-        FunctionTypeSource::UntypedExport(_) => {
-            "Pass a value known at validate, or declare the export's type.".into()
-        }
         FunctionTypeSource::UntypedParameter { parameter, .. } => format!(
             "Pass a value known at validate, or declare the type of parameter '{parameter}'."
         ),

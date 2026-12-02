@@ -1185,7 +1185,7 @@ fn rebasing_rejects_a_receipt_from_another_argument() {
 }
 
 #[test]
-fn config_and_all_declaration_sources_get_typed_roots_without_a_syntactic_fallback() {
+fn issue_4377_config_and_inferred_upstream_sources_get_typed_roots() {
     use crate::{
         parser::{ProviderContext, TypeExpr},
         schema::{AttributeType, StructField, ValidatedConfigSchema},
@@ -1234,28 +1234,42 @@ fn config_and_all_declaration_sources_get_typed_roots_without_a_syntactic_fallba
     let inferred = crate::static_type::ExportStaticType::Inferred(
         crate::static_type::StaticType::Known(declared_type.clone()),
     );
-    let upstream = crate::upstream_exports::UpstreamExportType::Static(
+    let upstream = crate::upstream_exports::UpstreamExportType::from_static(
         crate::static_type::ConsumerExportStaticType::Declared(
             crate::static_type::StaticType::Known(crate::static_type::ConsumerResolvedType::new(
                 declared_type.clone(),
             )),
         ),
     );
-    let inferred_upstream = crate::upstream_exports::UpstreamExportType::Static(
+    let inferred_upstream = crate::upstream_exports::UpstreamExportType::from_static(
         crate::static_type::ConsumerExportStaticType::Inferred(
             crate::static_type::StaticType::Known(crate::static_type::ConsumerResolvedType::new(
                 declared_type,
             )),
         ),
     );
-    assert!(inferred_upstream.declared_known().is_none());
+    let inferred_read = match inferred_upstream.read_type() {
+        crate::static_type::UpstreamExportRead::Inferred { ty, origin: _ } => Some(ty),
+        crate::static_type::UpstreamExportRead::Declared { ty: _ }
+        | crate::static_type::UpstreamExportRead::ValueDependent { reason: _ }
+        | crate::static_type::UpstreamExportRead::Unchecked { reason: _ } => None,
+    }
+    .unwrap();
+    let declared_read = match upstream.read_type() {
+        crate::static_type::UpstreamExportRead::Declared { ty } => Some(ty),
+        crate::static_type::UpstreamExportRead::Inferred { ty: _, origin: _ }
+        | crate::static_type::UpstreamExportRead::ValueDependent { reason: _ }
+        | crate::static_type::UpstreamExportRead::Unchecked { reason: _ } => None,
+    }
+    .unwrap();
     assert!(DeclarationRoot::new(&TypeExpr::Union(Vec::new())).is_none());
     let sources = [
         &parsed.arguments[0].static_type,
         parsed.attribute_params[0].static_type.as_ref().unwrap(),
         parsed.export_params[0].static_type.as_ref().unwrap(),
         inferred.known().unwrap(),
-        upstream.declared_known().unwrap(),
+        declared_read.type_expr(),
+        inferred_read.type_expr(),
     ];
     for source in sources {
         let declaration = DeclarationRoot::new(source).unwrap();

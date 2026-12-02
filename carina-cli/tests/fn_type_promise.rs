@@ -158,6 +158,33 @@ fn assert_untyped_return(directory: &Directory, declared: &str) {
     );
 }
 
+fn assert_inferred_module_argument_mismatch(directory: &Directory, ty: &str) {
+    let result = validate(directory);
+    let inferred = messages(&result);
+    let canonical = if ty == "list(String)" {
+        "List<String>"
+    } else {
+        ty
+    };
+    let expected = format!(
+        "module call 'child (anonymous call)': argument 'upstream_value': cannot assign String to 'upstream_value': expected {canonical}, got String (from upstream.untyped)"
+    );
+    assert!(inferred.contains(&expected.as_str()), "{inferred:#?}");
+    let exports = directory
+        .root()
+        .parent()
+        .unwrap()
+        .join("upstream/exports.crn");
+    let source = std::fs::read_to_string(&exports).unwrap();
+    assert!(source.contains("untyped ="));
+    std::fs::write(exports, source.replace("untyped =", "untyped: String =")).unwrap();
+    assert_eq!(
+        inferred,
+        messages(&validate(directory)),
+        "inferred and declared upstream boundaries must agree"
+    );
+}
+
 fn case_directory(
     scope: Scope,
     position: Position,
@@ -218,11 +245,30 @@ macro_rules! rule3_case {
         #[test]
         fn $name() {
             let directory = case_directory($scope, $position, $ty, $setup, $expression);
-            if matches!($position, Position::Return) && $expression == "upstream.untyped" {
+            if matches!($scope, Scope::Module)
+                && $expression == "upstream.untyped"
+                && matches!($ty, "Int" | "list(String)")
+            {
+                assert_inferred_module_argument_mismatch(&directory, $ty);
+            } else if matches!($scope, Scope::Root)
+                && matches!($position, Position::Parameter)
+                && $expression == "upstream.untyped"
+                && matches!($ty, "Int" | "list(String)")
+            {
+                assert_mismatch(
+                    &directory,
+                    $position,
+                    if $ty == "list(String)" {
+                        "List<String>"
+                    } else {
+                        $ty
+                    },
+                    "String",
+                );
+            } else if matches!($position, Position::Return) && $expression == "upstream.untyped" {
                 assert_untyped_return(&directory, $ty);
             } else {
-                let actual = if matches!($scope, Scope::Module) && $expression == "upstream.untyped"
-                {
+                let actual = if $expression == "upstream.untyped" {
                     "String"
                 } else {
                     $actual
@@ -493,12 +539,19 @@ macro_rules! rule2_scalar_variations {
 
 fn rule2(scope: Scope, ty: &str, expression: &str, attribute: &str) {
     let directory = Directory::new(scope);
+    let rejects_upstream = matches!(scope, Scope::Module)
+        && expression == "upstream.untyped"
+        && matches!(ty, "Int" | "list(String)");
     let expression = directory.argument_expression(expression, ty);
     directory.write_source(&format!(
         "{SOURCE}{}fn promise(value: {ty}): {ty} {{ value }}\ntest.Sink {{ name = 'sink' {attribute} = promise({expression}) }}\n",
         directory.upstream_binding(),
     ));
-    assert_accepted(&directory);
+    if rejects_upstream {
+        assert_inferred_module_argument_mismatch(&directory, ty);
+    } else {
+        assert_accepted(&directory);
+    }
 }
 
 mod tp1_rule2 {
@@ -522,7 +575,7 @@ mod tp1_rule2 {
                 "",
                 "upstream.untyped",
             );
-            assert_accepted(&directory);
+            assert_inferred_module_argument_mismatch(&directory, "Int");
         }
 
         #[test]
@@ -534,7 +587,7 @@ mod tp1_rule2 {
                 "",
                 "upstream.untyped",
             );
-            assert_accepted(&directory);
+            assert_inferred_module_argument_mismatch(&directory, "list(String)");
         }
     }
 }
@@ -1035,7 +1088,7 @@ fn tp2_approved_untyped_export_diagnostic() {
     assert_eq!(
         messages(&validate(&directory)),
         [
-            "function 'pick': parameter 'x' is declared as 'dev' | 'prod', but its argument comes from upstream export 'orgs.untyped', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type."
+            "function 'pick': parameter 'x' is declared as 'dev' | 'prod', but its argument has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the parameter as String and let the resource attribute that receives it check the value."
         ]
     );
 }
@@ -1047,7 +1100,7 @@ fn tp2_captured_untyped_export_return() {
         "{}fn promise(): String {{ upstream.untyped }}\ntest.Sink {{ name = 'sink' value = promise() }}\n",
         directory.upstream_binding(),
     ));
-    assert_rule3(&directory, Position::Return, "String", "no declared type");
+    assert_accepted(&directory);
 }
 
 #[test]

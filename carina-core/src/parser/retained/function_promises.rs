@@ -7,10 +7,7 @@ use crate::binding_index::{
     BindingIndex, BindingTarget, RefType, ResolvedBindings, ResolvedRefType,
 };
 use crate::resource::{AccessPath, DeferredValue, ReferencePathRef};
-use crate::static_type::{
-    ConsumerExportStaticType, InferenceError, InferenceIssue, NotInferableReason, StaticType,
-};
-use crate::upstream_exports::UpstreamExportType;
+use crate::static_type::{InferenceError, InferenceIssue, NotInferableReason};
 use crate::validation::admission::static_judgement::{
     StaticAssignmentError, StaticAssignmentSource, StaticAssignmentVerdict,
     judge_static_assignment, type_needs_schema,
@@ -44,7 +41,6 @@ enum ReadySource<'a> {
     Element(ResolvedRefType),
     Expression(&'a TypeExpr),
     Authored(&'a JudgedExpr),
-    UntypedExport(String),
     UntypedParameter {
         function: &'a str,
         parameter: &'a str,
@@ -64,15 +60,12 @@ impl ReadySource<'_> {
             Self::Element(reference) => StaticAssignmentSource::Element(reference),
             Self::Expression(ty) => StaticAssignmentSource::Expression(ty),
             Self::Authored(expression) => StaticAssignmentSource::Judged(expression),
-            Self::UntypedExport(_) | Self::UntypedParameter { .. } | Self::Unknown => {
-                StaticAssignmentSource::Unknown
-            }
+            Self::UntypedParameter { .. } | Self::Unknown => StaticAssignmentSource::Unknown,
         }
     }
 
     fn diagnostic_source(&self, declared: &TypeExpr) -> FunctionTypeSource<'_> {
         match self {
-            Self::UntypedExport(export) => FunctionTypeSource::UntypedExport(export),
             Self::UntypedParameter {
                 function,
                 parameter,
@@ -327,6 +320,12 @@ impl<'a, 'index, B: BindingAddress> Evidence<'a, 'index, B> {
                     ty,
                     source.diagnostic_source(ty),
                 ),
+            }),
+            Err(StaticAssignmentError::UpstreamAssignment(finding)) => Some(FunctionTypePromise {
+                reason: match finding.as_ref() {
+                    crate::validation::upstream_assignment::UpstreamAssignmentFinding::Mismatch { types, source: _ } => format!("function '{name}': {position}: {types}"),
+                    crate::validation::upstream_assignment::UpstreamAssignmentFinding::AnnotationRequired { .. } => format!("function '{name}': {position}: {finding}"),
+                },
             }),
             // Existing judgement owns definite mismatches and annotation errors.
             Ok(StaticAssignmentVerdict::Proven | StaticAssignmentVerdict::NeedsSchema)
@@ -610,24 +609,6 @@ impl<'a, 'index, B: BindingAddress> Evidence<'a, 'index, B> {
                 || bindings.upstream_is_unavailable(path.binding())
             {
                 return Source::Deferred;
-            }
-            if let Some(entry) = bindings.get(path.binding())
-                && let BindingTarget::UpstreamState(exports) = entry.target
-                && let Some(export) = exports.get(path.attribute())
-            {
-                match &export.static_type {
-                    UpstreamExportType::Static(ConsumerExportStaticType::Inferred(_)) => {
-                        return Source::Ready(ReadySource::UntypedExport(format!(
-                            "{}.{}",
-                            path.binding(),
-                            path.attribute()
-                        )));
-                    }
-                    UpstreamExportType::Static(ConsumerExportStaticType::Declared(
-                        StaticType::Unchecked(_),
-                    )) => return Source::Deferred,
-                    _ => {}
-                }
             }
             return match bindings.ref_type(ReferencePathRef::Access(path)) {
                 RefType::Typed(reference) => Source::Ready(ReadySource::Reference(reference)),

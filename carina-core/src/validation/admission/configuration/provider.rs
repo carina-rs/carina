@@ -8,6 +8,7 @@ use crate::executor::provider_ready::{
 };
 use crate::parser::ProviderConfiguration;
 use crate::provider::{ProviderFactory, ProviderValidationInputs};
+use crate::resource::ParserPlaceholder;
 
 #[derive(Debug, Clone)]
 pub struct CanonicalProviderConfigAttributes {
@@ -695,3 +696,117 @@ fn empty_construction<'a>(
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+/// A configuration reference checked against its field's declaration.
+#[derive(Debug, Clone)]
+pub struct ProviderReferenceFinding {
+    provider: String,
+    attribute: String,
+    error: crate::validation::DeferredAccessTypeError,
+}
+impl std::fmt::Display for ProviderReferenceFinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "provider '{}': attribute '{}': {}",
+            self.provider, self.attribute, self.error
+        )
+    }
+}
+impl crate::resource::InsideSecret for ProviderReferenceFinding {
+    fn inside_secret(mut self) -> Self {
+        self.error = self.error.inside_secret();
+        self
+    }
+}
+
+/// Reference admission uses the same binding authority as resource and module sinks.
+pub fn reference_findings<D, B: BindingAddress, E>(
+    tree: &crate::parser::AnalysisTree<'_, ParserPlaceholder, ParserPlaceholder, D, B, E>,
+    factories: &[&dyn ProviderFactory],
+    bindings: &BindingIndex<'_, B>,
+) -> Vec<crate::parser::Located<ProviderReferenceFinding>>
+where
+    D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
+{
+    use crate::binding_index::{RefType, RefTypeAssignabilityError};
+    use crate::validation::{DeferredAccessTypeError, RefSink};
+    let mut findings = Vec::new();
+    for (index, config) in tree.providers().iter().enumerate() {
+        let Some(factory) = factories
+            .iter()
+            .find(|factory| factory.name() == config.name)
+        else {
+            continue;
+        };
+        let witness = factory.schema_witness();
+        let owner = crate::parser::SchemaTypeOwner::Provider(config.name.clone());
+        for (name, value) in &config.attributes {
+            let Some(attr_type) = witness.config().parts().get(name.transport_identity()) else {
+                continue;
+            };
+            let sink = RefSink::EffectiveType {
+                attr_type,
+                defs: crate::schema::empty_defs_for_schema_walks(),
+                ancestry: FieldAncestry::WRITABLE,
+                owner: &owner,
+            };
+            let errors = crate::validation::collect_ref_diagnostics_with_sink(
+                value,
+                Some(sink),
+                &mut |path, sink, _usage, _candidate, errors| {
+                    let Some(RefSink::EffectiveType {
+                        attr_type,
+                        defs,
+                        owner,
+                        ..
+                    }) = sink
+                    else {
+                        return;
+                    };
+                    match bindings.ref_type(path) {
+                        RefType::Typed(source) => {
+                            let sink = attr_type.in_schema(defs).with_authority(
+                                &bindings.provider_context().custom_types,
+                                crate::schema::SinkAuthority::Owner(owner),
+                            );
+                            if let Err(error) = source.is_assignable_to_sink(sink, bindings) {
+                                let error = match error {
+                                    RefTypeAssignabilityError::Mismatch(mismatch) => {
+                                        DeferredAccessTypeError::reference_mismatch(mismatch, path)
+                                    }
+                                    RefTypeAssignabilityError::UpstreamAssignment(finding) => {
+                                        DeferredAccessTypeError::UpstreamAssignment(finding)
+                                    }
+                                    RefTypeAssignabilityError::Unchecked(reason) => {
+                                        DeferredAccessTypeError::InvalidAccess {
+                                            error:
+                                                crate::static_type::InferenceError::UnknownType {
+                                                    reason: reason.to_string(),
+                                                },
+                                        }
+                                    }
+                                };
+                                errors.push(ProviderReferenceFinding {
+                                    provider: config.name.clone(),
+                                    attribute: name.to_string(),
+                                    error,
+                                });
+                            }
+                        }
+                        RefType::Unchecked
+                        | RefType::UnknownBinding { .. }
+                        | RefType::UnknownAttribute(_) => {}
+                    }
+                },
+            );
+            findings.extend(errors.into_iter().map(|error| {
+                crate::parser::Located::new(
+                    tree.provider_attribute_location(index, name).clone(),
+                    error,
+                )
+            }));
+        }
+    }
+    findings
+}

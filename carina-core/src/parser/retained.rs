@@ -3894,6 +3894,7 @@ mod judgement {
         fields: Arc<crate::parser::ConfigurationAttributes<JudgedExpr>>,
         converted: Option<Arc<conversion::ConversionTypeJudgement>>,
         structural_source: bool,
+        upstream_source: Option<crate::validation::upstream_assignment::UpstreamAssignmentSource>,
         selector_failure: Option<LoopSelectorFailure>,
         static_source: Option<Arc<StaticSourceReceipt>>,
     }
@@ -3925,6 +3926,7 @@ mod judgement {
                 && self.origin == other.origin
                 && self.boundary_owner == other.boundary_owner
                 && self.judgement == other.judgement
+                && self.upstream_source == other.upstream_source
                 && self.selector_failure == other.selector_failure
                 && match (&self.authority, &other.authority) {
                     (Some(left), Some(right)) => Arc::ptr_eq(left, right),
@@ -4016,6 +4018,43 @@ mod judgement {
             Arc::as_ptr(&self.data) as usize
         }
         /// Metadata queries cannot publish findings for this parse's NodeIds.
+        pub(crate) fn upstream_value_origin(&self) -> crate::static_type::UpstreamValueOrigin {
+            use crate::static_type::UpstreamValueOrigin as Origin;
+            match &self.judgement {
+                ExprJudgement::Typed { kind, .. } => match kind {
+                    InferredKind::Reference(_) => Origin::ForwardedAttribute,
+                    InferredKind::List(_) => Origin::List(
+                        self.elements
+                            .iter()
+                            .map(|item| item.upstream_value_origin())
+                            .collect(),
+                    ),
+                    InferredKind::Map(_) | InferredKind::KeyedGroup(_) => Origin::Map(
+                        self.fields
+                            .iter()
+                            .map(|(name, item)| {
+                                (
+                                    name.transport_identity().to_string(),
+                                    item.upstream_value_origin(),
+                                )
+                            })
+                            .collect(),
+                    ),
+                    InferredKind::Ordinary(_)
+                    | InferredKind::Literal
+                    | InferredKind::EnumIdentifier
+                    | InferredKind::StringConstruction(_)
+                    | InferredKind::BuiltinConstruction(_)
+                    | InferredKind::BuiltinStringList(_)
+                    | InferredKind::LoopSlot => Origin::Constructed,
+                },
+                ExprJudgement::ValueDependent { .. }
+                | ExprJudgement::Failed { .. }
+                | ExprJudgement::Rejected { .. }
+                | ExprJudgement::AuthorityUnavailable(_)
+                | ExprJudgement::Declaration => Origin::Unavailable,
+            }
+        }
         pub fn type_projection(&self) -> TypeProjection<'_> {
             match self.conversion_evidence() {
                 ConversionEvidence::Free(proof) => TypeProjection::Available(OrdinaryJudgedExpr {
@@ -4821,6 +4860,21 @@ mod judgement {
                         admit_source_data(branch, sink, context, config, mode, declaration)?,
                     ))
                 });
+        }
+        if let Some(source) = &expression.upstream_source
+            && !(context == AdmissionContext::Resource
+                && expression.check_owner() == ExpressionCheckOwner::BindingIndex)
+        {
+            let resolved_sink = crate::validation::resolve_type_expr(sink, config)
+                .map_err(|error| InferenceError::TypeResolution { error })?;
+            if let Some(lifted) = crate::validation::lift_type_expr(&resolved_sink) {
+                source
+                    .check(
+                        lifted.assignment_sink(&config.custom_types),
+                        crate::validation::upstream_assignment::UpstreamAssignmentSite::Boundary,
+                    )
+                    .map_err(|finding| InferenceError::UpstreamAssignment(Box::new(finding)))?;
+            }
         }
         if expression.is_value_dependent() {
             return Ok(mode.value_check());
@@ -7516,6 +7570,12 @@ mod judgement {
                 },
             );
             if matches!(
+                base.judgement,
+                ExprJudgement::Typed {
+                    kind: InferredKind::Reference(_),
+                    ..
+                }
+            ) || matches!(
                 base.static_type(),
                 Ok(TypeExpr::Ref(_) | TypeExpr::DottedUnresolved(_))
             ) {
@@ -7686,9 +7746,17 @@ mod judgement {
             steps: &[PathSegment],
             binding: &str,
         ) -> InferredExpr {
-            steps
+            let mut upstream = base.upstream_source.clone();
+            if let Some(source) = &mut upstream {
+                source.extend(steps);
+            }
+            let mut result = steps
                 .iter()
-                .fold(base, |base, step| self.access(&base, Some(step), binding))
+                .fold(base, |base, step| self.access(&base, Some(step), binding));
+            if upstream.is_some() {
+                result.data_mut().upstream_source = upstream;
+            }
+            result
         }
 
         fn body_loop_scope_reference(
@@ -7886,17 +7954,33 @@ mod judgement {
                     binding.as_str(),
                 );
             }
-            if let Some(ty) = self
+            if let Some(entry) = self
                 .upstream
                 .and_then(|exports| exports.get(binding))
                 .and_then(|fields| fields.get(attribute))
-                .and_then(|entry| entry.static_type.declared_known())
             {
-                return self.access_path(
-                    declared(Ok(ty.clone()), false).owned_by_bindings(),
-                    segments,
-                    binding.as_str(),
+                let source = crate::validation::upstream_assignment::UpstreamAssignmentSource::new(
+                    &entry.static_type,
+                    binding.to_string(),
+                    attribute.to_string(),
+                    segments.to_vec(),
                 );
+                let mut result = match entry.static_type.read_type() {
+                    crate::static_type::UpstreamExportRead::Declared { ty }
+                    | crate::static_type::UpstreamExportRead::Inferred { ty, origin: _ } => self
+                        .access_path(
+                            declared(Ok(ty.type_expr().clone()), false).owned_by_bindings(),
+                            segments,
+                            binding.as_str(),
+                        ),
+                    crate::static_type::UpstreamExportRead::ValueDependent { reason: _ }
+                    | crate::static_type::UpstreamExportRead::Unchecked { reason: _ } => {
+                        value_dependent("upstream export has no consumer-resolved type")
+                            .owned_by_bindings()
+                    }
+                };
+                result.data_mut().upstream_source = Some(source);
+                return result;
             }
             if matches!(
                 self.bindings.get(binding.as_str()),
@@ -8940,6 +9024,7 @@ mod judgement {
                 fields: Arc::default(),
                 converted: None,
                 structural_source: false,
+                upstream_source: None,
                 selector_failure: None,
                 static_source: None,
             }),

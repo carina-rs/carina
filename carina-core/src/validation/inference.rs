@@ -736,10 +736,7 @@ where
             {
                 Ok(crate::parser::retained::TypeProjection::NoProjection(_)) => {
                     ExportStaticType::Inferred(StaticType::Unchecked(
-                        InferredUncheckedReason::NotInferable(NotInferableReason::ValueDependent {
-                            reason: "type unavailable for a conversion-carrying metadata query"
-                                .into(),
-                        }),
+                        InferredUncheckedReason::NoProjection,
                     ))
                 }
                 Err(missing) => ExportStaticType::Inferred(StaticType::Unchecked(
@@ -901,6 +898,7 @@ pub fn attached_inference_failures<'a, B: BindingAddress>(
         .parameters
         .iter()
         .filter_map(move |parameter| match &parameter.static_type {
+            ExportStaticType::Inferred(StaticType::Unchecked(InferredUncheckedReason::NoProjection | InferredUncheckedReason::ProhibitedSecret)) => None,
             ExportStaticType::Declared(_type_expr) => None,
             ExportStaticType::Inferred(StaticType::Known(_type_expr)) => None,
             ExportStaticType::Inferred(StaticType::Unchecked(
@@ -965,6 +963,9 @@ where
                     | NotInferableReason::CustomTypeSchemaUnavailable { .. },
                 ),
             )) => true,
+            ExportStaticType::Inferred(StaticType::Unchecked(
+                InferredUncheckedReason::NoProjection | InferredUncheckedReason::ProhibitedSecret,
+            )) => false,
             ExportStaticType::Declared(_type_expr) => false,
             ExportStaticType::Inferred(StaticType::Known(_type_expr)) => false,
             ExportStaticType::Inferred(StaticType::Unchecked(

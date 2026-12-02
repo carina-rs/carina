@@ -1400,6 +1400,17 @@ fn validate_and_resolve_configuration<'s>(
         &imported_module_signatures,
         enriched_context,
     );
+    if let Some(tree) = &expanded_analysis {
+        errors.extend(
+            carina_core::validation::admission::configuration::provider::reference_findings(
+                tree,
+                &ctx.configuration_factories(),
+                &bindings,
+            )
+            .into_iter()
+            .map(|finding| AppError::Validation(finding.detail().to_string())),
+        );
+    }
     if let Err(ref_errors) = carina_core::validation::validate_export_param_ref_types_with_bindings(
         parsed.export_params,
         &bindings,

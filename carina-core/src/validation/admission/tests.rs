@@ -1616,12 +1616,11 @@ fn different_identity_edges_do_not_relax_local_containment() {
                 };
                 let contract = destination.contract.as_deref().unwrap();
                 assert!(matches!(
-                    source
-                        .constraints()
-                        .next()
-                        .unwrap()
-                        .assignment_to(contract.sink_type(contract.attr(), catalog)),
-                    crate::schema::TypeAssignability::Mismatch
+                    source.static_reference_assignment(
+                        contract.sink_type(contract.attr(), catalog),
+                        false
+                    ),
+                    Err(crate::binding_index::RefTypeAssignabilityError::Mismatch(_))
                 ));
                 assert!(validate(destination, &reference(), bindings, session).is_err());
             })
