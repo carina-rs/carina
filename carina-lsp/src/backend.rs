@@ -97,11 +97,22 @@ impl ProviderState {
             .flat_map(|f| f.config_completions().remove("region").unwrap_or_default())
             .collect();
         let factories = Arc::new(factories);
-        let loaded_providers = Arc::new(provider_mod::loaded_provider_snapshot_from_factories(
-            Arc::clone(&factories),
-            supplemental_schemas,
-            environment,
-        ));
+        let custom_type_factories = if use_builtin_mock {
+            vec![Box::new(carina_provider_mock::ConfiguredBuiltinMock::new(
+                Default::default(),
+                carina_provider_mock::MockScope::memory(),
+            )) as Box<dyn ProviderFactory>]
+        } else {
+            Vec::new()
+        };
+        let loaded_providers = Arc::new(
+            provider_mod::loaded_provider_snapshot_with_custom_type_factories(
+                Arc::clone(&factories),
+                custom_type_factories,
+                supplemental_schemas,
+                environment,
+            ),
+        );
         let schemas = loaded_providers.schemas().schemas_arc();
         let mut diagnostic_engine = DiagnosticEngine::new_with_known_providers(
             loaded_providers,

@@ -9637,11 +9637,11 @@ struct ProviderFactorySchemaSnapshot {
     witness: ValidatedProviderSchemaWitness,
 }
 
-fn capture_provider_factory_schema_snapshot(
-    factories: &[Box<dyn ProviderFactory>],
+fn capture_provider_factory_schema_snapshot<'a>(
+    factories: impl IntoIterator<Item = &'a dyn ProviderFactory>,
 ) -> Vec<ProviderFactorySchemaSnapshot> {
     factories
-        .iter()
+        .into_iter()
         .map(|factory| ProviderFactorySchemaSnapshot {
             name: factory.name().to_string(),
             witness: factory.schema_witness(),
@@ -9661,18 +9661,46 @@ fn register_provider_factory_schemas(
 }
 
 pub(crate) trait ProviderFactorySource: Send + Sync {
-    fn as_factories(&self) -> &[Box<dyn ProviderFactory>];
+    fn factories(&self) -> impl Iterator<Item = &dyn ProviderFactory>;
+    fn factory_at(&self, index: usize) -> &dyn ProviderFactory;
 }
 
 impl ProviderFactorySource for std::sync::Arc<Vec<Box<dyn ProviderFactory>>> {
-    fn as_factories(&self) -> &[Box<dyn ProviderFactory>] {
-        self.as_slice()
+    fn factories(&self) -> impl Iterator<Item = &dyn ProviderFactory> {
+        self.iter().map(Box::as_ref)
+    }
+
+    fn factory_at(&self, index: usize) -> &dyn ProviderFactory {
+        self[index].as_ref()
     }
 }
 
 impl ProviderFactorySource for &[Box<dyn ProviderFactory>] {
-    fn as_factories(&self) -> &[Box<dyn ProviderFactory>] {
-        self
+    fn factories(&self) -> impl Iterator<Item = &dyn ProviderFactory> {
+        self.iter().map(Box::as_ref)
+    }
+
+    fn factory_at(&self, index: usize) -> &dyn ProviderFactory {
+        self[index].as_ref()
+    }
+}
+
+impl ProviderFactorySource
+    for (
+        std::sync::Arc<Vec<Box<dyn ProviderFactory>>>,
+        Vec<Box<dyn ProviderFactory>>,
+    )
+{
+    fn factories(&self) -> impl Iterator<Item = &dyn ProviderFactory> {
+        self.0.iter().chain(&self.1).map(Box::as_ref)
+    }
+
+    fn factory_at(&self, index: usize) -> &dyn ProviderFactory {
+        if index < self.0.len() {
+            self.0[index].as_ref()
+        } else {
+            self.1[index - self.0.len()].as_ref()
+        }
     }
 }
 
@@ -9692,7 +9720,7 @@ where
     F: ProviderFactorySource,
 {
     pub(crate) fn new(factories: F) -> Self {
-        let snapshot = capture_provider_factory_schema_snapshot(factories.as_factories());
+        let snapshot = capture_provider_factory_schema_snapshot(factories.factories());
         let index = build_owner_custom_type_index(&snapshot);
         let mut schemas = SchemaRegistry::new();
         register_provider_factory_schemas(&mut schemas, &snapshot);
@@ -9849,9 +9877,8 @@ where
                 identity: proof.declaration().identity().clone(),
             }
         })?;
-        let factories = self.factories.as_factories();
         validate_validated_custom_type_with_factory(
-            factories[owner_index.factory_index].as_ref(),
+            self.factories.factory_at(owner_index.factory_index),
             proof,
             &self.diagnostic_inputs[owner],
         )
@@ -10006,14 +10033,26 @@ pub fn provider_custom_types_from_factories(
 /// to pair proofs produced by different provider/schema snapshots.
 pub fn loaded_provider_snapshot_from_factories(
     factories: std::sync::Arc<Vec<Box<dyn ProviderFactory>>>,
+    schemas: SchemaRegistry,
+    environment: crate::EnvironmentSnapshot,
+) -> LoadedProviderSnapshot {
+    loaded_provider_snapshot_with_custom_type_factories(factories, Vec::new(), schemas, environment)
+}
+
+/// Include host-owned factories in custom-type lookup without adding them to
+/// plugin routing. Their resource schemas are already present in `schemas`.
+pub fn loaded_provider_snapshot_with_custom_type_factories(
+    factories: std::sync::Arc<Vec<Box<dyn ProviderFactory>>>,
+    custom_type_factories: Vec<Box<dyn ProviderFactory>>,
     mut schemas: SchemaRegistry,
     environment: crate::EnvironmentSnapshot,
 ) -> LoadedProviderSnapshot {
-    let snapshot = capture_provider_factory_schema_snapshot(&factories);
-    register_provider_factory_schemas(&mut schemas, &snapshot);
+    let sources = (std::sync::Arc::clone(&factories), custom_type_factories);
+    let snapshot = capture_provider_factory_schema_snapshot(sources.factories());
+    register_provider_factory_schemas(&mut schemas, &snapshot[..factories.len()]);
     let custom_types =
         crate::parser::ProviderCustomTypes::from_source(FactoryCustomTypeResolver::with_index(
-            std::sync::Arc::clone(&factories),
+            sources,
             build_owner_custom_type_index(&snapshot),
             &schemas,
         ));

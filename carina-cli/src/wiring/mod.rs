@@ -3160,11 +3160,17 @@ impl WiringContext {
             known_providers.insert(BUILTIN_PROVIDER_NAME.to_string());
         }
         let factories = Arc::new(factories);
-        let loaded_providers = Arc::new(provider_mod::loaded_provider_snapshot_from_factories(
-            Arc::clone(&factories),
-            schemas,
-            runtime.environment().clone(),
-        ));
+        let loaded_providers = Arc::new(
+            provider_mod::loaded_provider_snapshot_with_custom_type_factories(
+                Arc::clone(&factories),
+                builtin_mock
+                    .iter()
+                    .map(|factory| Box::new(factory.clone()) as Box<dyn ProviderFactory>)
+                    .collect(),
+                schemas,
+                runtime.environment().clone(),
+            ),
+        );
         Ok(Self {
             loaded_providers,
             known_providers,
@@ -3223,7 +3229,7 @@ impl WiringContext {
     }
 
     /// Construction and configuration admission also include the host-owned
-    /// native factory, without registering it as a plugin custom-type source.
+    /// native factory, without adding it to plugin routing.
     pub fn configuration_factories(&self) -> Vec<&dyn ProviderFactory> {
         self.factories()
             .iter()

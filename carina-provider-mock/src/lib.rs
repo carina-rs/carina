@@ -24,8 +24,8 @@ use carina_core::resource::{
     StateValueLeaf, Value,
 };
 use carina_core::schema::{
-    AttributeSchema, AttributeType, ResourceSchema, StructField, ValidatedConfigSchema,
-    ValidatedProviderSchemaWitness, ValidatedResourceSchema,
+    AttributeSchema, AttributeType, PatternMatch, PatternSpec, ResourceSchema, StructField,
+    TypeIdentity, ValidatedConfigSchema, ValidatedProviderSchemaWitness, ValidatedResourceSchema,
 };
 use carina_core::value::PersistedValue;
 use serde::{Deserialize, Serialize};
@@ -134,6 +134,26 @@ pub fn builtin_schemas() -> Vec<ValidatedResourceSchema> {
         desired_input_rule_schema(),
         estimated_input_rule_schema(),
         input_rule_schema_for("test.creation_conflicting").with_conflicting_replacement(),
+        ResourceSchema::new("test.coded")
+            .attribute(
+                AttributeSchema::required("name", AttributeType::string())
+                    .create_only()
+                    .identity()
+                    .build(),
+            )
+            .attribute(
+                AttributeSchema::optional(
+                    "code",
+                    AttributeType::refined_string(
+                        Some(TypeIdentity::new(Some("mock"), ["test"], "Code")),
+                        Some(PatternSpec::new("^code-[0-9]+$", PatternMatch::Full)),
+                        None,
+                        None,
+                    ),
+                )
+                .build(),
+            )
+            .with_unique_name_attribute("name"),
         ResourceSchema::new("test.resource")
             .attribute(AttributeSchema::optional("computed", AttributeType::string()).build())
             .attribute(
@@ -2194,6 +2214,55 @@ mod tests {
         let witness = builtin_schema_witness();
         assert_eq!(witness.resources().len(), schemas.len());
         assert!(witness.reference_forms().is_empty());
+    }
+
+    #[test]
+    fn builtin_code_type_is_registered_and_checks_its_pattern() {
+        use carina_core::provider::loaded_provider_snapshot_with_custom_type_factories;
+        use carina_core::schema::{RefinedScalarKind, SchemaKind, SchemaRegistry, TypeError};
+
+        let mut schemas = SchemaRegistry::new();
+        schemas
+            .insert_provider_witness(BUILTIN_PROVIDER_NAME, &builtin_schema_witness())
+            .unwrap();
+        let snapshot = loaded_provider_snapshot_with_custom_type_factories(
+            Arc::new(Vec::new()),
+            vec![Box::new(ConfiguredBuiltinMock::new(
+                MockBehavior::default(),
+                MockScope::memory(),
+            ))],
+            schemas,
+            carina_core::EnvironmentSnapshot::empty(),
+        );
+        assert!(snapshot.factories().is_empty());
+        let identity = TypeIdentity::new(Some("mock"), ["test"], "Code");
+        let owned = snapshot
+            .provider_context()
+            .known_custom_types()
+            .iter()
+            .find(|owned| owned.identity() == &identity)
+            .expect("the built-in mock must register mock.test.Code");
+        assert_eq!(owned.scalar_kind(), RefinedScalarKind::String);
+        assert!(owned.provider_names().eq([BUILTIN_PROVIDER_NAME]));
+        carina_core::parser::parse_file(
+            "let s = \"code-1\"\nexports { x: mock.test.Code = s }\n",
+            std::path::Path::new("main.crn"),
+            snapshot.provider_context().as_provider_context(),
+        )
+        .expect("mock.test.Code must resolve in type annotations");
+        let schema = snapshot
+            .schema_registry()
+            .get(BUILTIN_PROVIDER_NAME, "test.coded", SchemaKind::Resource)
+            .unwrap();
+        let code = schema.effective_attribute("code").unwrap();
+        assert!(code.validate(&string_value("code-1")).is_ok());
+        for value in ["nope", "prefix-code-1", "code-1-suffix"] {
+            assert!(matches!(
+                code.validate(&string_value(value)),
+                Err(TypeError::PatternMismatch { pattern, .. })
+                    if pattern.as_ref() == &PatternSpec::new("^code-[0-9]+$", PatternMatch::Full)
+            ));
+        }
     }
 
     #[test]
