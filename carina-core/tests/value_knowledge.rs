@@ -15,7 +15,9 @@ use indexmap::IndexMap;
 type V = Value<NoPlaceholder, RelativeBindingName>;
 
 fn secret(value: V) -> V {
-    Value::Deferred(DeferredValue::Secret(Box::new(value).into()))
+    Value::Deferred(DeferredValue::Secret(
+        carina_core::resource::SecretPayload::from_observation(value),
+    ))
 }
 
 fn assert_apply_operand_timing(binding: &str, attribute: &str) {
@@ -260,20 +262,25 @@ fn actual_scalar_wire_and_builtin_consumers_accept_known_proofs() {
     assert_eq!(wire, carina_provider_protocol::Value::String("abc".into()));
     let result = carina_core::builtins::evaluate_builtin_to_value(
         "upper",
-        &[known],
+        &[carina_core::resource::PublicValue::admit((known).to_value()).unwrap()],
         &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(result, Value::Concrete(ConcreteValue::String("ABC".into())));
+    assert_eq!(
+        result,
+        carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+            "ABC".into()
+        )))
+        .unwrap()
+    );
 }
 
 #[test]
 fn known_secret_import_keeps_its_wrapper_and_is_not_an_ordinary_wire_value() {
     let value: Value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
-            "import-secret-4316".into(),
-        )))
-        .into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("import-secret-4316".into()),
+        )),
     ));
     let Classification::Known(known) = value
         .knowledge(&KnowledgeContext::validation())
@@ -331,9 +338,10 @@ fn lexical_body_dependencies_are_part_of_user_call_knowledge() {
     )
     .unwrap();
     let mut function = parsed.user_functions["captured"].clone();
-    function.body.value = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
-        PendingReRead::not_found(),
-    )));
+    function.body.value = carina_core::resource::PublicValue::admit(Value::Deferred(
+        DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(PendingReRead::not_found())),
+    ))
+    .unwrap();
     let call: V = Value::Deferred(DeferredValue::ResolvedFunctionCall {
         function: Arc::new(function),
         functions: Arc::new(indexmap::IndexMap::new()),
@@ -495,14 +503,14 @@ mod collection_presence {
     fn present_partial_coalesce_returns_the_original_left_list() {
         let parsed = parse_fixture("present_partial_coalesce");
         assert!(
-            matches!(&parsed.variables["items"], Value::Concrete(ConcreteValue::List(items)) if items.len()==1 && matches!(items[0],Value::Deferred(DeferredValue::ResourceRef { .. })))
+            matches!(&parsed.variables["items"].as_value(), Value::Concrete(ConcreteValue::List(items)) if items.len()==1 && matches!(items[0],Value::Deferred(DeferredValue::ResourceRef { .. })))
         );
     }
     #[test]
     fn authored_flatten_call_keeps_its_source_line() {
         let parsed = parse_fixture("flatten_location");
         assert!(
-            matches!(&parsed.variables["items"], Value::Deferred(DeferredValue::FunctionCall { source_line, .. }) if source_line.get()==Some(3))
+            matches!(&parsed.variables["items"].as_value(), Value::Deferred(DeferredValue::FunctionCall { source_line, .. }) if source_line.get()==Some(3))
         );
     }
 }
@@ -526,14 +534,16 @@ mod condition_timing {
         })
     }
     #[test]
-    fn secret_condition_keeps_runtime_diagnostic() {
+    fn secret_condition_is_rejected_before_evaluation() {
         let error = parse("if_secret_runtime").unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("if condition depends on a runtime value"),
+            error.contains(&format!(
+                "main.crn:2:17: [secret-position] {}",
+                carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
+            )),
             "{error}"
         );
+        assert!(!error.contains("secret(role.identifier)"));
     }
     #[test]
     fn immediate_env_failure_keeps_main_evaluation_diagnostic() {

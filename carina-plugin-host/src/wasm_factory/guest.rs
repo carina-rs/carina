@@ -4607,7 +4607,7 @@ pub(super) mod tests {
                 let mut parsed = carina_core::parser::ExpandedInferredFile::default();
                 parsed.providers = vec![carina_core::parser::ProviderConfig {
                     name: factory.name().to_string(),
-                    attributes: (attributes).into(),
+                    attributes: (attributes).try_into().unwrap(),
                     default_tags: Default::default(),
                     source: None,
                     version: None,
@@ -10617,39 +10617,16 @@ pub(super) mod tests {
 
     fn review_bind_rebuild(error: ProviderError) -> carina_core::provider::HostError {
         let factory = ReviewErrorFactory(std::sync::Mutex::new(Some(error)));
-        let attributes = IndexMap::<String, _>::from([(
-            "password".into(),
-            carina_core::resource::Value::Deferred(carina_core::resource::DeferredValue::Secret(
-                Box::new(carina_core::resource::Value::Concrete(
-                    carina_core::resource::ConcreteValue::String("guest-private-review".into()),
-                ))
-                .into(),
-            )),
-        )]);
+        let attributes = IndexMap::<String, carina_core::resource::Value>::new();
         carina_core::executor::provider_ready::validate_and_canonicalize_provider_config(
             &factory,
             "review",
-            &((attributes.clone()).into()),
+            &((attributes.clone()).try_into().unwrap()),
         )
         .unwrap_err()
         .provider_error()
         .unwrap()
         .clone()
-    }
-
-    #[test]
-    fn review_a2_guest_json_cause_is_bound_through_rebuild_and_config_validation() {
-        let source = serde_json::from_str::<bool>(r#""guest-private-review""#).unwrap_err();
-        let error = review_bind_rebuild(rebuild_provider_error(
-            PoisonReason::Cancelled,
-            WasmProviderLoadError::metadata("guest initialization", source),
-        ));
-        let text = error.to_string();
-        assert!(
-            !text.contains("guest-private-review"),
-            "guest-derived cause leaked: {text}"
-        );
-        assert!(text.contains("(secret)"));
     }
 
     #[test]

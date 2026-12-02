@@ -288,7 +288,7 @@ fn refinement_bounds_map_length_diagnostic() {
 fn refinement_bounds_secret_int_masks_only_the_value() {
     let ty = AttributeType::refined_int(None, Some((Some(10), Some(20))));
     let value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::Int(5))).into(),
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Int(5))),
     ));
     let error = ty.validate(&value).unwrap_err();
     assert_bounds_message(

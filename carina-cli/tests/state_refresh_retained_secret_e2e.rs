@@ -13,7 +13,7 @@ use carina_core::{
 use serde_json::Value;
 use tempfile::TempDir;
 
-const RETAINED_CALL: &str = "g(src, lower(src.identifier))";
+const RETAINED_CALL: &str = "secret(g(lower(src.identifier)))";
 
 struct Scenario {
     project: TempDir,
@@ -65,7 +65,14 @@ impl Scenario {
             &source,
             fs::read_to_string(fixture.join("main.crn"))
                 .unwrap()
-                .replace(RETAINED_CALL, sink)
+                .replace(
+                    RETAINED_CALL,
+                    &if sink.starts_with("secret(") {
+                        sink.to_string()
+                    } else {
+                        format!("secret({sink})")
+                    },
+                )
                 .replace("__MARKER__", &marker),
         )
         .unwrap();
@@ -75,6 +82,16 @@ impl Scenario {
             marker,
             module,
         }
+    }
+
+    // Release/equality tests need previous hashes, without a carried reference.
+    fn for_hash_release() -> Self {
+        let scenario = Self::new(false, "secret('prefix-__MARKER__')");
+        let text = fs::read_to_string(&scenario.source)
+            .unwrap()
+            .replace("prefix-${r.computed}", "prefix-${x}");
+        fs::write(&scenario.source, text).unwrap();
+        scenario
     }
 
     fn command(&self, args: &[&str]) -> Output {
@@ -275,24 +292,24 @@ impl Scenario {
 #[test]
 fn refresh_retained_secret_call_at_root_keeps_previous_hash() {
     let scenario = Scenario::new(false, RETAINED_CALL);
-    let before = scenario.assert_refresh_protected(&format!("prefix-{}", scenario.marker));
+    let before = scenario.assert_refresh_protected(&scenario.marker);
     scenario.assert_drift_protected(&before);
 }
 
 #[test]
 fn refresh_retained_secret_call_in_module_keeps_previous_hash() {
     let scenario = Scenario::new(true, RETAINED_CALL);
-    let before = scenario.assert_refresh_protected(&format!("prefix-{}", scenario.marker));
+    let before = scenario.assert_refresh_protected(&scenario.marker);
     scenario.assert_drift_protected(&before);
 }
 
 #[test]
-fn refresh_retained_call_with_visible_secret_argument_keeps_previous_hash() {
+fn refresh_secret_attribute_over_public_call_keeps_previous_hash() {
     use carina_core::resource::{DeferredValue, Value as ResourceValue};
 
     let scenario = Scenario::new(
         false,
-        "visible(lookup({ 'src-id' = src.computed }, src.identifier, secret('__MARKER__')))",
+        "visible(lookup({ 'src-id' = public_material }, src.identifier, '__MARKER__'))",
     );
     let source = fs::read_to_string(&scenario.source).unwrap();
     fs::write(&scenario.source, format!("fn visible(x) {{ x }}\n{source}")).unwrap();
@@ -314,64 +331,15 @@ fn refresh_retained_call_with_visible_secret_argument_keeps_previous_hash() {
         .expect("the fixture must retain its sink resource");
     let computed = &sink.attributes["computed"];
     assert!(
-        matches!(computed, ResourceValue::Deferred(DeferredValue::FunctionCall { name, .. }) if name == "visible")
-            || matches!(computed, ResourceValue::Deferred(DeferredValue::ResolvedFunctionCall { function, .. }) if function.name == "visible"),
+        matches!(computed, ResourceValue::Deferred(DeferredValue::Secret(_))),
         "visible(...) must remain a deferred call until its resource inputs resolve at apply"
     );
     scenario.assert_refresh_protected(&scenario.marker);
 }
 
 #[test]
-fn tp19_typed_lookup_validate_rejects_and_refresh_succeeds() {
-    let scenario = Scenario::new(
-        false,
-        "visible(lookup({ 'src-id' = src.computed }, src.identifier, src.computed))",
-    );
-    let resources = fs::read_to_string(&scenario.source).unwrap();
-    let untyped = format!("fn visible(x) {{ x }}\n{resources}");
-    fs::write(&scenario.source, &untyped).unwrap();
-    let before = scenario.apply_and_plan(&scenario.marker);
-    fs::write(
-        &scenario.source,
-        untyped.replacen(
-            "fn visible(x) { x }",
-            "fn visible(x: HttpsUrl): String { x }",
-            1,
-        ),
-    )
-    .unwrap();
-
-    let output = scenario.command(&["validate", "--json", "."]);
-    assert!(
-        !output.status.success(),
-        "validate must reject the typed lookup"
-    );
-    assert!(
-        !String::from_utf8_lossy(&output.stdout).contains(&scenario.marker)
-            && !String::from_utf8_lossy(&output.stderr).contains(&scenario.marker),
-        "validation must keep fixture material protected"
-    );
-    let report: Value = serde_json::from_slice(&output.stdout)
-        .unwrap_or_else(|_| panic!("validate must return a JSON report"));
-    let errors = report["errors"].as_array().expect("validation errors");
-    assert_eq!(errors.len(), 1, "the typed lookup has one promise finding");
-    let message = errors[0]["message"]
-        .as_str()
-        .expect("diagnostic text")
-        .replace(&scenario.marker, "<MASKED>");
-    assert_eq!(
-        message,
-        "function 'visible': parameter 'x' is declared as HttpsUrl, but its argument has no known type, so validate cannot prove it fits. Pass a value known at validate, or give the argument a type that proves it fits."
-    );
-
-    let (after, _) = scenario.refresh_hash(&scenario.marker);
-    assert_eq!(after, before, "refresh must preserve the previous digest");
-    scenario.assert_hash(&scenario.state(), "src", &scenario.marker);
-}
-
-#[test]
-fn refresh_secret_reference_keeps_previous_hash() {
-    let scenario = Scenario::new(false, "src.tags.nested");
+fn refresh_independent_secret_leaf_keeps_previous_hash() {
+    let scenario = Scenario::new(false, RETAINED_CALL);
     let source = fs::read_to_string(&scenario.source).unwrap();
     fs::write(
         &scenario.source,
@@ -390,7 +358,7 @@ fn refresh_secret_reference_keeps_previous_hash() {
 
 #[test]
 fn refresh_unequal_public_reference_keeps_hash_until_accepted_apply_releases_it() {
-    let scenario = Scenario::new(false, RETAINED_CALL);
+    let scenario = Scenario::for_hash_release();
     let old_material = format!("prefix-{}", scenario.marker);
     let before = scenario.apply_and_plan(&old_material);
     let state = scenario.state();
@@ -407,7 +375,10 @@ fn refresh_unequal_public_reference_keeps_hash_until_accepted_apply_releases_it(
     // the old secret. Equality must not release that different provider value.
     fs::write(
         &scenario.source,
-        source.replace(RETAINED_CALL, "src.identifier"),
+        source.replace(
+            &format!("secret('prefix-{}')", scenario.marker),
+            "src.identifier",
+        ),
     )
     .unwrap();
     let (after, _) = scenario.refresh_hash(&old_material);
@@ -435,10 +406,14 @@ fn refresh_unequal_public_reference_keeps_hash_until_accepted_apply_releases_it(
 
 #[test]
 fn refresh_unequal_public_literal_keeps_hash_until_accepted_apply_releases_it() {
-    let scenario = Scenario::new(false, RETAINED_CALL);
+    let scenario = Scenario::for_hash_release();
     scenario.apply_and_plan(&format!("prefix-{}", scenario.marker));
     let source = fs::read_to_string(&scenario.source).unwrap();
-    fs::write(&scenario.source, source.replace(RETAINED_CALL, "'public'")).unwrap();
+    fs::write(
+        &scenario.source,
+        source.replace(&format!("secret('prefix-{}')", scenario.marker), "'public'"),
+    )
+    .unwrap();
     scenario.set_provider_computed("sink", "provider-public");
     scenario.run(&["state", "refresh", "."]);
     scenario.assert_hash(&scenario.state(), "sink", "provider-public");
@@ -595,7 +570,7 @@ fn retained_fixture(shape: &str) -> Scenario {
     let scenario = Scenario::new(
         shape == "module",
         if shape == "segmented" {
-            "src.tags.nested"
+            "secret('__MARKER__')"
         } else {
             RETAINED_CALL
         },
@@ -617,7 +592,7 @@ fn retained_fixture(shape: &str) -> Scenario {
     scenario
 }
 
-fn assert_carried_apply_protected(shape: &str, fail: bool) {
+fn assert_authored_apply_protected(shape: &str, fail: bool) {
     let scenario = retained_fixture(shape);
     let unrelated = scenario.project.path().join("unrelated.crn");
     fs::write(
@@ -659,33 +634,33 @@ fn assert_carried_apply_protected(shape: &str, fail: bool) {
 }
 
 #[test]
-fn apply_carried_retained_secret_at_root_keeps_previous_hash() {
-    assert_carried_apply_protected("root", false);
+fn apply_authored_retained_secret_at_root_keeps_previous_hash() {
+    assert_authored_apply_protected("root", false);
 }
 
 #[test]
-fn apply_carried_retained_secret_in_module_keeps_previous_hash() {
-    assert_carried_apply_protected("module", false);
+fn apply_authored_retained_secret_in_module_keeps_previous_hash() {
+    assert_authored_apply_protected("module", false);
 }
 
 #[test]
-fn apply_carried_segmented_secret_reference_keeps_previous_hash() {
-    assert_carried_apply_protected("segmented", false);
+fn apply_authored_segmented_secret_attributes_keeps_previous_hash() {
+    assert_authored_apply_protected("segmented", false);
 }
 
 #[test]
-fn failed_apply_carried_retained_secret_at_root_keeps_previous_hash() {
-    assert_carried_apply_protected("root", true);
+fn failed_apply_authored_retained_secret_at_root_keeps_previous_hash() {
+    assert_authored_apply_protected("root", true);
 }
 
 #[test]
-fn failed_apply_carried_retained_secret_in_module_keeps_previous_hash() {
-    assert_carried_apply_protected("module", true);
+fn failed_apply_authored_retained_secret_in_module_keeps_previous_hash() {
+    assert_authored_apply_protected("module", true);
 }
 
 #[test]
-fn failed_apply_carried_segmented_secret_reference_keeps_previous_hash() {
-    assert_carried_apply_protected("segmented", true);
+fn failed_apply_authored_segmented_secret_attributes_keeps_previous_hash() {
+    assert_authored_apply_protected("segmented", true);
 }
 
 fn edit_sink_secret_to_public(scenario: &Scenario) {
@@ -938,7 +913,7 @@ fn refresh_equal_public_literal_reports_hash_release_as_update() {
 
 #[test]
 fn public_reference_equal_to_provider_converges_at_refresh() {
-    let scenario = Scenario::new(false, RETAINED_CALL);
+    let scenario = Scenario::for_hash_release();
     scenario.apply_and_plan(&format!("prefix-{}", scenario.marker));
     let state = scenario.state();
     let identifier = state["resources"]
@@ -952,7 +927,10 @@ fn public_reference_equal_to_provider_converges_at_refresh() {
     let source = fs::read_to_string(&scenario.source).unwrap();
     fs::write(
         &scenario.source,
-        source.replace(RETAINED_CALL, "src.identifier"),
+        source.replace(
+            &format!("secret('prefix-{}')", scenario.marker),
+            "src.identifier",
+        ),
     )
     .unwrap();
     scenario.set_provider_computed("sink", identifier);

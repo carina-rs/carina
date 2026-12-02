@@ -10,13 +10,8 @@ pub(crate) fn builtin_join<B: BindingAddress>(
 
 #[cfg(test)]
 mod tests {
-    use crate::ValueDescription;
     use crate::builtins::evaluate_builtin_to_value_for_tests as evaluate_builtin;
-    use crate::resource::{
-        ExpandedConcreteValue as ConcreteValue, ExpandedDeferredValue as DeferredValue,
-        ExpandedValue as Value,
-    };
-    use crate::value::{PERSISTED_SECRET_KEY, format_value, value_to_json};
+    use crate::resource::{ExpandedConcreteValue as ConcreteValue, ExpandedValue as Value};
 
     #[test]
     fn join_basic() {
@@ -88,42 +83,6 @@ mod tests {
             result,
             Value::Concrete(ConcreteValue::String("hello, 42, true".into()))
         );
-    }
-
-    #[test]
-    fn join_over_secret_element_returns_secret_without_debug_text() {
-        let args = vec![
-            Value::Concrete(ConcreteValue::String("-".into())),
-            Value::Concrete(ConcreteValue::List(vec![
-                Value::Concrete(ConcreteValue::String("prefix".into())),
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String(
-                        "hunter2SECRET".into(),
-                    )))
-                    .into(),
-                )),
-            ])),
-        ];
-
-        let result = evaluate_builtin("join", &args).unwrap();
-
-        assert_eq!(
-            result,
-            Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "prefix-hunter2SECRET".into()
-                ),))
-                .into()
-            ))
-        );
-        assert_eq!(format_value(&result), "(secret)");
-        assert_eq!(ValueDescription::of(&result).to_string(), "secret");
-        let state_value = value_to_json(&result).unwrap();
-        let digest = state_value[PERSISTED_SECRET_KEY]
-            .as_str()
-            .expect("structural secret digest");
-        assert!(crate::resource::RedactedSecretHash::from_encoded_digest(digest).is_some());
-        assert!(!state_value.to_string().contains("hunter2SECRET"));
     }
 
     #[test]

@@ -330,7 +330,7 @@ fn resolve_fields<'a, P: crate::resource::ValueKind, B: BindingAddress>(
     declaration: &'a ConfigurationDeclaration,
     instance: &ProviderInstanceKey,
     revision: CatalogRevision,
-    attributes: &ConfigurationAttributes<Value<P, B>>,
+    attributes: &ConfigurationAttributes<crate::resource::PublicValue<P, B>>,
 ) -> Result<Vec<ResolvedProviderField<'a, P, B>>, ProviderConfigPreparationError> {
     let mut fields = Vec::with_capacity(attributes.len());
     let mut unknown = Vec::new();
@@ -342,7 +342,7 @@ fn resolve_fields<'a, P: crate::resource::ValueKind, B: BindingAddress>(
         ) {
             Some(declared) => fields.push(ResolvedProviderField {
                 key: key.clone(),
-                value: value.clone(),
+                value: value.as_value().clone(),
                 declared,
             }),
             None => unknown.push(key),
@@ -405,7 +405,7 @@ fn prepare_fields<M: PreparationPhase, P: PlaceholderKind, B: BindingAddress>(
     factory: &dyn ProviderFactory,
     provider_name: &str,
     binding: Option<&str>,
-    attributes: &ConfigurationAttributes<Value<P, B>>,
+    attributes: &ConfigurationAttributes<crate::resource::PublicValue<P, B>>,
     schema: &ValidatedConfigSchema,
 ) -> Result<M::Output, ProviderConfigPreparationError> {
     let declaration = ConfigurationDeclaration::provider(factory.name(), schema.clone());
@@ -493,7 +493,7 @@ fn prepare_fields<M: PreparationPhase, P: PlaceholderKind, B: BindingAddress>(
 fn analyze<P: PlaceholderKind, B: BindingAddress>(
     factory: &dyn ProviderFactory,
     provider_name: &str,
-    attributes: &ConfigurationAttributes<Value<P, B>>,
+    attributes: &ConfigurationAttributes<crate::resource::PublicValue<P, B>>,
 ) -> Result<AnalyzedConfiguration, ProviderConfigPreparationError> {
     prepare_fields::<Analysis, _, _>(
         factory,
@@ -507,7 +507,7 @@ fn admitted<P: PlaceholderKind, B: BindingAddress>(
     factory: &dyn ProviderFactory,
     provider_name: &str,
     binding: Option<&str>,
-    attributes: &ConfigurationAttributes<Value<P, B>>,
+    attributes: &ConfigurationAttributes<crate::resource::PublicValue<P, B>>,
     schema: &ValidatedConfigSchema,
 ) -> Result<AdmittedConfiguration<kind::ProviderConfigAttribute>, ProviderConfigPreparationError> {
     prepare_fields::<Complete, _, _>(factory, provider_name, binding, attributes, schema)
@@ -515,7 +515,7 @@ fn admitted<P: PlaceholderKind, B: BindingAddress>(
 pub fn analysis(
     factory: &dyn ProviderFactory,
     provider_name: &str,
-    attributes: &ConfigurationAttributes<Value>,
+    attributes: &ConfigurationAttributes<crate::resource::PublicValue>,
 ) -> Result<AnalyzedConfiguration, ProviderConfigPreparationError> {
     analyze(factory, provider_name, attributes)
 }
@@ -523,7 +523,10 @@ pub fn validate_parser_provider_config(
     factory: &dyn ProviderFactory,
     provider_name: &str,
     attributes: &ConfigurationAttributes<
-        Value<crate::resource::ParserPlaceholder, crate::resource::RelativeBindingName>,
+        crate::resource::PublicValue<
+            crate::resource::ParserPlaceholder,
+            crate::resource::RelativeBindingName,
+        >,
     >,
 ) -> Result<AnalyzedConfiguration, ProviderConfigPreparationError> {
     analyze(factory, provider_name, attributes)
@@ -532,7 +535,7 @@ pub fn validate_parser_provider_config(
 fn ready(
     factory: &dyn ProviderFactory,
     instance: &ProviderInstanceKey,
-    attributes: &ConfigurationAttributes<Value>,
+    attributes: &ConfigurationAttributes<crate::resource::PublicValue>,
     schema: &ValidatedConfigSchema,
 ) -> Result<ProviderReadyConfig, ProviderConfigPreparationError> {
     Ok(ProviderReadyConfig::from_admitted(admitted(
@@ -623,7 +626,7 @@ fn default_construction<'a>(factory: &'a dyn ProviderFactory, config: &dyn Provi
 fn construct<'a>(
     factory: &'a dyn ProviderFactory,
     instance: &ProviderInstanceKey,
-    attributes: &ConfigurationAttributes<Value>,
+    attributes: &ConfigurationAttributes<crate::resource::PublicValue>,
     plan: &crate::provider::ProviderPlan,
 ) -> Result<ProviderConstruction<'a>, ProviderConfigPreparationError> {
     let witness = factory.schema_witness();
@@ -644,7 +647,18 @@ pub fn construction_for_test<'a>(
     let ready = ready(
         factory,
         session.configuration().instance(),
-        session.configuration().attributes(),
+        &session
+            .configuration()
+            .attributes()
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.clone(),
+                    crate::resource::PublicValue::admit(value.clone())
+                        .expect("a configured session contains public attributes"),
+                )
+            })
+            .collect(),
         witness.config(),
     )?;
     let mut session = session.clone();
@@ -671,7 +685,17 @@ pub(crate) fn test_configuration(
         &factory,
         provider,
         binding,
-        config.map_or(&empty, ProviderReadyConfig::attributes),
+        &config
+            .map_or(&empty, ProviderReadyConfig::attributes)
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.clone(),
+                    crate::resource::PublicValue::admit(value.clone())
+                        .expect("a configured session contains public attributes"),
+                )
+            })
+            .collect(),
         factory.schema_witness().config(),
     )
     .expect("admit fixture configuration");

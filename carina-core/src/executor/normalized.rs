@@ -331,7 +331,9 @@ impl<'a> SecretRestoration<'a> {
 impl RestoredSecrets {
     fn protect(&mut self, target: &mut Value, path: &[SecretSlot]) {
         if !matches!(target, Value::Deferred(DeferredValue::Secret(_))) {
-            *target = clone_plaintext_input(target).into_secret();
+            *target = Value::Deferred(DeferredValue::Secret(
+                crate::resource::SecretPayload::from_observation(clone_plaintext_input(target)),
+            ));
             self.paths.push(path.to_vec());
         }
     }
@@ -357,7 +359,9 @@ impl RestoredSecrets {
             match path.split_first() {
                 None => {
                     if wrap {
-                        *value = value.clone().into_secret();
+                        *value = Value::Deferred(DeferredValue::Secret(
+                            crate::resource::SecretPayload::from_observation(value.clone()),
+                        ));
                     } else if let Value::Deferred(DeferredValue::Secret(payload)) = value {
                         *value = payload.expose_plaintext().clone();
                     }

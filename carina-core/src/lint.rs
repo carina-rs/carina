@@ -861,6 +861,21 @@ mod secret_duplicate_tests {
             "secret({\n 'private-key' = 'a'\n 'private-key' = 'b'\n})",
         ] {
             let source = format!("exports {{ hidden = {expression} }}");
+            let positions =
+                crate::parser::parse_syntax_inventory(&source, std::path::Path::new("test.crn"))
+                    .unwrap()
+                    .syntax()
+                    .judge_with_schemas(
+                        None,
+                        crate::validation::secret_uses::SecretUseSchemaSource::Unavailable,
+                    );
+            assert!(
+                positions
+                    .findings()
+                    .iter()
+                    .all(|f| f.code() == "secret-position")
+            );
+            assert!(!positions.findings().is_empty());
             let findings = find_duplicate_attrs(&source);
             assert_eq!(findings.len(), 1);
             let finding = &findings[0];

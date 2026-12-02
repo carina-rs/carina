@@ -1,3 +1,4 @@
+use carina_core::parser::ParseErrorLeaf;
 use std::path::Path;
 
 use carina_core::parser::{FloatLiteralError, ParseError, ProviderContext, parse_file};
@@ -33,10 +34,10 @@ fn assert_overflow_rejected(source: &str, literal_line: usize) {
         inner = match inner {
             ParseError::Located { error, .. } => error,
             ParseError::AtElement(finding) => finding.detail(),
-            ParseError::InvalidFloatLiteral {
+            ParseError::Leaf(ParseErrorLeaf::InvalidFloatLiteral {
                 line,
                 source: FloatLiteralError::NonFinite(source),
-            } => {
+            }) => {
                 assert_eq!(*line, literal_line);
                 assert_eq!(*source, expected_category);
                 assert!(
@@ -91,7 +92,8 @@ fn finite_extrema_and_signed_zeros_remain_literal_values() {
     for raw in [f64::MIN, -0.0, 0.0, f64::MAX] {
         let source = format!("let ratio = {raw:.1}\n");
         let file = parse_file(&source, Path::new("finite.crn"), &context).unwrap();
-        let Value::Concrete(ConcreteValue::Float(value)) = &file.variables["ratio"] else {
+        let Value::Concrete(ConcreteValue::Float(value)) = &file.variables["ratio"].as_value()
+        else {
             panic!("expected float")
         };
         assert_eq!(value.get().to_bits(), raw.to_bits());

@@ -2,8 +2,11 @@
 
 use carina_core::{
     EnvironmentSnapshot,
-    parser::{ProviderContext, parse_file, resolve_resource_refs_with_config},
+    parser::{
+        ProviderContext, parse_file, parse_syntax_inventory, resolve_resource_refs_with_config,
+    },
     resource::{DeferredValue, Value},
+    validation::secret_uses::SecretUseSchemaSource,
 };
 
 #[test]
@@ -66,7 +69,30 @@ fn real_secret_expression_shapes_preserve_diagnostic_boundaries() {
             "secret(lookup(missing.value, 'CANARY_4409_SECRET', 'public'))",
         ),
     ] {
-        let source = format!("fn identity(x) {{ x }}\nlet result = {expression}\n");
+        let source =
+            format!("fn identity(x) {{ x }}\nmock.test.resource {{ comment = {expression} }}\n");
+        let syntax = parse_syntax_inventory(&source, std::path::Path::new("main.crn")).unwrap();
+        let findings = syntax
+            .syntax()
+            .judge_with_schemas(None, SecretUseSchemaSource::Unavailable);
+        if !findings.findings().is_empty() {
+            assert!(
+                findings
+                    .findings()
+                    .iter()
+                    .all(|finding| finding.code() == "secret-position")
+            );
+            assert!(
+                !format!("{findings:?}")
+                    .to_ascii_lowercase()
+                    .contains("canary_4409_secret")
+            );
+            continue;
+        }
+        assert!(matches!(
+            label,
+            "literal" | "deferred_selector" | "deferred_access"
+        ));
         let result = parse_file(&source, std::path::Path::new("main.crn"), &context).and_then(
             |mut parsed| {
                 resolve_resource_refs_with_config(&mut parsed, &context)?;
@@ -75,7 +101,7 @@ fn real_secret_expression_shapes_preserve_diagnostic_boundaries() {
         );
         match result {
             Ok(parsed) => {
-                let value = &parsed.variables["result"];
+                let value = &parsed.resources[0].attributes["comment"];
                 let diagnostic = format!("{value:?} {}", carina_core::ValueDescription::of(value));
                 assert!(
                     !diagnostic

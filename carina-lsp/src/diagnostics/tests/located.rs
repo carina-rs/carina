@@ -8,6 +8,39 @@ mod loop_dot_cases;
 mod reported_selector_cases;
 
 #[test]
+fn secret_analysis_resolution_keeps_each_authored_message_and_range() {
+    let path = Path::new("/project/main.crn");
+    let source = "let first = secret('private')\nlet second = secret('private')\n";
+    let error = carina_core::parser::parse_file(
+        source,
+        path,
+        &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+    )
+    .unwrap_err();
+    let expected = error.secret_position_report().unwrap().findings().to_vec();
+    let error = carina_core::parser::AnalysisResolutionError::Diagnostic(Box::new(
+        carina_core::parser::Located::new(expected[0].location().clone(), error),
+    ));
+    let document = create_document_at(source, path.into());
+    let doc = document.for_diagnostics().unwrap();
+    let diagnostics = render_analysis_resolution_error(&doc, &error);
+    assert_eq!(diagnostics.len(), expected.len());
+    for (diagnostic, finding) in diagnostics.iter().zip(expected) {
+        assert_eq!(diagnostic.message, finding.message());
+        assert_eq!(
+            diagnostic.range,
+            parser_span_range(&doc, finding.location().span()).unwrap()
+        );
+        assert_eq!(
+            diagnostic.code,
+            Some(tower_lsp::lsp_types::NumberOrString::String(
+                finding.code().into()
+            ))
+        );
+    }
+}
+
+#[test]
 fn loop_dot_reported_selector_after_another_failure_is_reported_once() {
     let engine = DiagnosticEngine::new(
         loaded_providers_from_factories(vec![Box::new(
@@ -1524,11 +1557,12 @@ fn expanded_provider_invariant_is_rendered() {
     for name in ["main.crn", "sibling.crn"] {
         let source = std::fs::read_to_string(directory.root.path().join(name)).unwrap();
         let doc = create_document_at(&source, directory.root.path().join(name));
-        let diagnostic = render_analysis_resolution_error(
+        let diagnostics = render_analysis_resolution_error(
             &doc.for_diagnostics().expect("public fixture"),
             &error,
-        )
-        .expect("surface the directory invariant");
+        );
+        assert_eq!(diagnostics.len(), 1, "surface the directory invariant");
+        let diagnostic = &diagnostics[0];
         assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));
         assert!(diagnostic.message.contains("provider aws declaration"));
     }
@@ -2094,7 +2128,10 @@ fn source_override_never_written_buffer_is_visible_from_sibling() {
         .semantic_file(&directory.root.path().join("sibling.crn"))
         .unwrap();
     assert_eq!(
-        sibling.variables.get("observed"),
+        sibling
+            .variables
+            .get("observed")
+            .map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String(
             "from buffer".into()
         )))
@@ -2134,7 +2171,10 @@ fn source_override_merged_buffer_reuses_pinned_base() {
         .semantic_file(&alias.join("sibling.crn"))
         .unwrap();
     assert_eq!(
-        sibling.variables.get("observed"),
+        sibling
+            .variables
+            .get("observed")
+            .map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String(
             "pinned buffer".into()
         )))
@@ -2729,11 +2769,11 @@ fn closure_module_attribute_owns_inline_name_and_value() {
 }
 
 #[test]
-fn r5_provider_finalization_survives_unrelated_failed_secret_let() {
+fn r5_provider_finalization_survives_unrelated_failed_let() {
     let directory = Directory::new(&[
         (
             "main.crn",
-            "let tag_values = 'bad'\nlet unused = secret(env('R5_FINALIZE_UNSET'))\n",
+            "let tag_values = 'bad'\nlet unused = env('R5_FINALIZE_UNSET')\n",
         ),
         (
             "sibling.crn",

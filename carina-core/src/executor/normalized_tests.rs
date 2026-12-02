@@ -27,7 +27,7 @@ fn provider_config(default_tags: IndexMap<String, Value>) -> ProviderConfig {
     ProviderConfig {
         name: "test".to_string(),
         attributes: Default::default(),
-        default_tags: (default_tags).into(),
+        default_tags: (default_tags).try_into().unwrap(),
         source: None,
         version: None,
         revision: None,
@@ -1093,7 +1093,9 @@ async fn review_a2_guest_enum_error_is_bound_by_executor_preparation() {
     );
     let resource = Resource::with_provider("test", "thing", "example", None).with_attribute(
         "password",
-        Value::Deferred(DeferredValue::Secret(Box::new(string_value(SECRET)).into())),
+        Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(string_value(SECRET)),
+        )),
     );
     let raw = AttributeReturningNormalizer {
         name: "mode",
@@ -1183,7 +1185,11 @@ async fn round5_dispatch_normalizer_collects_a_late_scalar_secret_before_ingress
     let mut desired = Resource::with_provider("test", "thing", "example", None).with_attribute(
         "numeric",
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::root_resource_ref("source", "computed", vec![])).into(),
+            crate::resource::SecretPayload::from_observation(Value::root_resource_ref(
+                "source",
+                "computed",
+                vec![],
+            )),
         )),
     );
     let session = crate::provider::prepare_provider_session(
@@ -1196,7 +1202,9 @@ async fn round5_dispatch_normalizer_collects_a_late_scalar_secret_before_ingress
     desired.attributes.insert(
         "numeric".into(),
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::Int(93842))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Int(
+                93842,
+            ))),
         )),
     );
     let normalizer =

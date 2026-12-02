@@ -1152,10 +1152,12 @@ dependencies = [
 name = "carina-lsp"
 version = "0.15.0"
 dependencies = [
+ "carina-cli",
  "carina-core",
  "carina-lsp",
  "carina-plugin-host",
  "carina-provider-mock",
+ "carina-provider-protocol",
  "carina-provider-resolver",
  "carina-state",
  "dashmap 6.1.0",

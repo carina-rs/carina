@@ -6,6 +6,7 @@
 //! Extracted from `parser/mod.rs` per #2263 (part 2/2).
 
 use crate::eval_value::{EvalValue, ParsedSinkValue, UnexpandedStructuralHandleKind};
+use crate::parser::ParseErrorLeaf;
 use crate::parser::context::{ExpressionMode, ParseContext, first_inner, next_pair};
 use crate::parser::error::ParseError;
 use crate::parser::resource_body::{
@@ -414,13 +415,15 @@ fn reject_reserved_resource_attribute(
     if reserved_attribute_names == ReservedAttributeNamePolicy::Reject && key.starts_with('_') {
         let (line, column) = span.start_pos().line_col();
         let (end_line, end_column) = span.end_pos().line_col();
-        return Err(ParseError::ReservedResourceAttribute {
-            attribute: key.to_string(),
-            line,
-            column,
-            end_line,
-            end_column,
-        });
+        return Err(ParseError::Leaf(
+            ParseErrorLeaf::ReservedResourceAttribute {
+                attribute: key.to_string(),
+                line,
+                column,
+                end_line,
+                end_column,
+            },
+        ));
     }
     Ok(())
 }
@@ -570,12 +573,12 @@ fn parse_directives(
             ResourceDirective::IgnoreChanges => {
                 let primary =
                     crate::parser::util::unwrap_to_primary(value_pair).ok_or_else(|| {
-                        ParseError::InvalidExpression {
+                        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                             line,
                             message:
                                 "parsed_directives.directives.ignore_changes: must be a list of bare attribute paths"
                                     .to_string(),
-                        }
+                        })
                     })?;
                 let list = first_inner(
                     primary,
@@ -583,12 +586,12 @@ fn parse_directives(
                     "parsed_directives.directives.ignore_changes",
                 )?;
                 if list.as_rule() != Rule::list {
-                    return Err(ParseError::InvalidExpression {
+                    return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                         line,
                         message:
                             "parsed_directives.directives.ignore_changes: must be a list of bare attribute paths"
                                 .to_string(),
-                    });
+                    }));
                 }
                 parsed_directives.directives.ignore_changes = list
                     .into_inner()
@@ -598,19 +601,19 @@ fn parse_directives(
             ResourceDirective::DependsOn => {
                 let primary =
                     crate::parser::util::unwrap_to_primary(value_pair).ok_or_else(|| {
-                        ParseError::InvalidExpression {
+                        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                             line,
                             message: "parsed_directives.directives.depends_on: must be a list of binding identifiers"
                                 .to_string(),
-                        }
+                        })
                     })?;
                 let list = first_inner(primary, "list", "parsed_directives.directives.depends_on")?;
                 if list.as_rule() != Rule::list {
-                    return Err(ParseError::InvalidExpression {
+                    return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                         line,
                         message: "parsed_directives.directives.depends_on: must be a list of binding identifiers"
                             .to_string(),
-                    });
+                    }));
                 }
                 let mut operands = Vec::new();
                 let mut source_lines = Vec::new();
@@ -716,10 +719,10 @@ fn invalid_ignore_change_path(
     line: usize,
     authored: &crate::parser::AuthoredExpressionText,
 ) -> ParseError {
-    ParseError::InvalidAuthoredExpression {
+    ParseError::Leaf(ParseErrorLeaf::InvalidAuthoredExpression {
         line,
         diagnostic: crate::parser::AuthoredExpressionDiagnostic::ignore_changes(authored.clone()),
-    }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -749,44 +752,52 @@ fn eval_as_binding_name(
                         "directives.provider: '{binding}' is {description}, not a provider instance"
                     ),
                 };
-                Err(ParseError::InvalidExpression { line, message })
+                Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                    line,
+                    message,
+                }))
             }
         }
-        EvalValue::User(Value::Deferred(DeferredValue::Placeholder(
-            crate::resource::ParserPlaceholder::ModuleArgument {
-                name,
-                diagnostic: _,
-            },
-        ))) => Err(ParseError::InvalidExpression {
-            line,
-            message: format!(
-                "directives.provider: module parameter '{name}' cannot be used as a provider instance"
-            ),
-        }),
-        EvalValue::User(Value::Deferred(DeferredValue::BindingRef { binding })) => {
-            Ok(binding.into_string())
-        }
         EvalValue::ProvisionalReference { binding } => Ok(binding.into_string()),
-        EvalValue::User(Value::Concrete(ConcreteValue::EnumIdentifier(name))) => {
-            Ok(name.to_string())
-        }
-        EvalValue::User(Value::Deferred(DeferredValue::ResourceRef { path })) => {
-            Err(ParseError::InvalidExpression {
+        EvalValue::User(value) => match value.into_value() {
+            Value::Deferred(DeferredValue::Placeholder(
+                crate::resource::ParserPlaceholder::ModuleArgument {
+                    name,
+                    diagnostic: _,
+                },
+            )) => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line,
                 message: format!(
-                    "directives.{context} must be a bare binding identifier, not an attribute \
-                     selector (got `{}`)",
-                    path.binding(),
+                    "directives.provider: module parameter '{name}' cannot be used as a provider instance"
                 ),
-            })
-        }
-        other => Err(ParseError::InvalidExpression {
+            })),
+            Value::Deferred(DeferredValue::BindingRef { binding }) => Ok(binding.into_string()),
+            Value::Concrete(ConcreteValue::EnumIdentifier(name)) => Ok(name.to_string()),
+            Value::Deferred(DeferredValue::ResourceRef { path }) => {
+                Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                    line,
+                    message: format!(
+                        "directives.{context} must be a bare binding identifier, not an attribute \
+                     selector (got `{}`)",
+                        path.binding(),
+                    ),
+                }))
+            }
+            value => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                line,
+                message: format!(
+                    "directives.{context} must be a binding identifier, got {}",
+                    crate::validation::typecheck::value_kind_name(&value)
+                ),
+            })),
+        },
+        other => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: format!(
                 "directives.{context} must be a binding identifier, got {}",
                 crate::parser::util::eval_type_name(&other),
             ),
-        }),
+        })),
     }
 }
 
@@ -815,20 +826,20 @@ fn check_directives_depends_on_elements(block: &ResourceDirectives<'_>) -> Resul
             None => continue,
         };
         if inner.as_rule() != Rule::list {
-            return Err(ParseError::InvalidExpression {
+            return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line: 0,
                 message: "directives.depends_on: must be a list of binding identifiers".to_string(),
-            });
+            }));
         }
         for elem in inner.into_inner() {
             if expression_is_plain_string_literal(elem) {
-                return Err(ParseError::InvalidExpression {
+                return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line: 0,
                     message: "directives.depends_on: list elements must be \
                               binding identifiers, not string literals (e.g., \
                               `[role, key]`, not `[\"role\"]`)"
                         .to_string(),
-                });
+                }));
             }
         }
     }
@@ -850,13 +861,13 @@ fn check_directives_provider_value(block: &ResourceDirectives<'_>) -> Result<(),
         }
         let value_pair = next_pair(&mut attr_inner, "attribute value", "directives attribute")?;
         if expression_is_plain_string_literal(value_pair) {
-            return Err(ParseError::InvalidExpression {
+            return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line: 0,
                 message: "directives.provider: value must be a bare binding identifier, \
                           not a string literal (e.g., `provider = us`, not \
                           `provider = \"us\"`)"
                     .to_string(),
-            });
+            }));
         }
     }
     Ok(())

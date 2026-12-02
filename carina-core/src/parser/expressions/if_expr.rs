@@ -10,6 +10,7 @@
 //!   requires an `else` branch so the false case also has a value.
 
 use crate::eval_value::EvalValue;
+use crate::parser::ParseErrorLeaf;
 use crate::parser::context::ExpressionMode;
 use crate::parser::expressions::for_expr::LoopParseTarget;
 use crate::parser::{
@@ -76,14 +77,12 @@ impl ClassifiedIfBody<'_> {
 fn classify_if_body<'i>(
     pair: pest::iterators::Pair<'i, Rule>,
 ) -> Result<ClassifiedIfBody<'i>, ParseError> {
-    let tail = pair
-        .clone()
-        .into_inner()
-        .next_back()
-        .ok_or_else(|| ParseError::InternalError {
+    let tail = pair.clone().into_inner().next_back().ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InternalError {
             expected: "resource expression, module call, or value expression".to_string(),
             context: "if body classification".to_string(),
-        })?;
+        })
+    })?;
     let form = match tail.as_rule() {
         Rule::resource_expr => IfBodyForm::Resource,
         Rule::read_resource_expr => IfBodyForm::DataSource,
@@ -95,10 +94,10 @@ fn classify_if_body<'i>(
             IfBodyForm::UnsupportedStructuralExpression
         }
         Rule::expression => IfBodyForm::Value,
-        _ => Err(ParseError::InternalError {
+        _ => Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
             expected: "resource expression, module call, or value expression".to_string(),
             context: "if body classification".to_string(),
-        })?,
+        }))?,
     };
     Ok(ClassifiedIfBody { pair, form })
 }
@@ -148,21 +147,21 @@ fn validate_if_body_shapes(
     let then_kind = then_body.kind();
     let else_kind = else_body.map(ClassifiedIfBody::kind);
     match (then_kind, else_kind) {
-        (IfBodyKind::Value, None) => Err(ParseError::InvalidExpression {
+        (IfBodyKind::Value, None) => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: condition_line,
             message: "an `if` that produces a value must have an `else` branch, because there is no value to use when the condition is false; add `else { <value> }`"
                 .to_string(),
-        }),
-        (IfBodyKind::Value, Some(IfBodyKind::Structural)) => Err(ParseError::InvalidExpression {
+        })),
+        (IfBodyKind::Value, Some(IfBodyKind::Structural)) => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: condition_line,
             message: "both branches of this `if` must be the same kind: the `then` branch produces a value but the `else` branch declares resources/module calls; make both branches values, or both branches resource/module declarations"
                 .to_string(),
-        }),
-        (IfBodyKind::Structural, Some(IfBodyKind::Value)) => Err(ParseError::InvalidExpression {
+        })),
+        (IfBodyKind::Structural, Some(IfBodyKind::Value)) => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: condition_line,
             message: "both branches of this `if` must be the same kind: the `then` branch declares resources/module calls but the `else` branch produces a value; make both branches values, or both branches resource/module declarations"
                 .to_string(),
-        }),
+        })),
         (IfBodyKind::Structural, None)
         | (IfBodyKind::Value, Some(IfBodyKind::Value))
         | (IfBodyKind::Structural, Some(IfBodyKind::Structural)) => Ok(()),
@@ -170,19 +169,19 @@ fn validate_if_body_shapes(
 }
 
 fn resource_producing_for_if_branch_error(line: usize) -> ParseError {
-    ParseError::InvalidExpression {
+    ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
         line,
         message: "resource-producing `for` expressions cannot be used directly as `if` branches; condition the `for` iterable instead, for example `for item in (if flag { items } else { [] }) { ... }`"
             .to_string(),
-    }
+    })
 }
 
 fn structural_if_value_error(line: usize) -> ParseError {
-    ParseError::InvalidExpression {
+    ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
         line,
         message: "resource expressions and module calls cannot be used in if value expressions; use a let binding instead"
             .to_string(),
-    }
+    })
 }
 
 /// Parse an if expression and conditionally include resources/module calls/values.
@@ -309,10 +308,12 @@ fn defer_if_body(
         )),
         (IfBodyResult::Value(_), None)
         | (IfBodyResult::Value(_), Some(_))
-        | (_, Some(IfBodyResult::Value(_))) => Err(ParseError::InternalError {
-            expected: "validated if branch shapes".to_string(),
-            context: "deferred module if".to_string(),
-        }),
+        | (_, Some(IfBodyResult::Value(_))) => {
+            Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
+                expected: "validated if branch shapes".to_string(),
+                context: "deferred module if".to_string(),
+            }))
+        }
         (then_branch, else_branch) => {
             let then_branch = structural_if_body(then_branch)?;
             let else_branch = else_branch.map(structural_if_body).transpose()?;
@@ -338,10 +339,10 @@ fn structural_if_body(body: IfBodyResult) -> Result<DeferredIfBody, ParseError> 
         IfBodyResult::Resource(resource) => Ok(DeferredIfBody::Resource(resource)),
         IfBodyResult::DataSource(data_source) => Ok(DeferredIfBody::DataSource(data_source)),
         IfBodyResult::ModuleCall(call) => Ok(DeferredIfBody::ModuleCall(call)),
-        IfBodyResult::Value(_) => Err(ParseError::InternalError {
+        IfBodyResult::Value(_) => Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
             expected: "structural if body".to_string(),
             context: "deferred module if".to_string(),
-        }),
+        })),
     }
 }
 
@@ -467,17 +468,17 @@ fn parse_if_body(
             (IfBodyForm::UnsupportedStructuralExpression, Rule::expression) => {
                 Err(structural_if_value_error(body_line))
             }
-            _ => Err(ParseError::InternalError {
+            _ => Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
                 expected: "the classified if body form to match its parsed tail".to_string(),
                 context: "if body".to_string(),
-            }),
+            })),
         };
     }
 
-    Err(ParseError::InternalError {
+    Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
         expected: "resource expression, module call, or value expression".to_string(),
         context: "if body".to_string(),
-    })
+    }))
 }
 
 /// Parse an if/else expression in value position (attribute values, not let bindings).
@@ -629,15 +630,15 @@ fn parse_if_body_value_with_mode(
                 | IfBodyForm::UnsupportedStructuralExpression,
                 _,
             ) => Err(structural_if_value_error(body_line)),
-            _ => Err(ParseError::InternalError {
+            _ => Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
                 expected: "the classified if value body form to match its parsed tail".to_string(),
                 context: "if value expression body".to_string(),
-            }),
+            })),
         };
     }
 
-    Err(ParseError::InternalError {
+    Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
         expected: "value expression".to_string(),
         context: "if value expression body".to_string(),
-    })
+    }))
 }

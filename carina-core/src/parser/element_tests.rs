@@ -156,10 +156,14 @@ fn type_resolution_preserves_parameter_types() {
         assert_eq!(resolved.arguments[1].name, "count");
         assert_eq!(resolved.arguments[1].static_type, TypeExpr::Int);
         assert_eq!(
-            resolved.arguments[1].default,
+            resolved.arguments[1]
+                .default
+                .as_ref()
+                .map(|value| value.as_value()),
             Some(crate::resource::Value::Concrete(
                 crate::resource::ConcreteValue::Int(1)
             ))
+            .as_ref()
         );
     });
 }
@@ -407,7 +411,8 @@ fn function_body_access_occurrence_survives_argument_substitution()
         crate::resource::Value::Deferred(crate::resource::DeferredValue::BindingRef {
             binding: RelativeBindingName::new("target"),
         })
-        .into(),
+        .try_into()
+        .unwrap(),
     )]);
     let substituted = crate::value_walk::substitute_function_parameters(
         &function.body.value,

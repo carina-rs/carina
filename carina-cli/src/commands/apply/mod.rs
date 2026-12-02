@@ -124,6 +124,12 @@ fn saved_plan_secret_rehydration_error(
     let carina_core::value::SecretRehydrationSiteError { location, source } = error;
     let replan = apply_target.replan_command().to_string();
     let error = match source {
+        carina_core::value::SecretRehydrationError::SecretInPublicPosition(error) => {
+            return AppError::ValueResolution(carina_core::resolver::ResolutionError::Context {
+                context: format!("{location}: "),
+                error: Box::new(error.into()),
+            });
+        }
         carina_core::value::SecretRehydrationError::ValueWalk(error) => {
             return AppError::ValueWalk { location, error };
         }

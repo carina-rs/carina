@@ -75,37 +75,19 @@ fn rejected_key_keeps_key_and_value_conversion_diagnostics() {
     );
 }
 
+// The shared `coalesce_operand` case covers the rejected secret operands.
+// Public deferred Bools keep these controls on the directive evaluation path.
 #[test]
 fn prevent_destroy_mixed_alternatives_keeps_base_diagnostics() {
     assert_conversion_diagnostics(
         "mixed-prevent-destroy",
-        &serde_json::from_str::<Vec<Value>>(r#"[
-  {
-    "message": "./main.crn:1:64: directives.prevent_destroy must resolve to a Bool for resource `mock.test.resource.<pending>`; got a deferred expression",
-    "severity": "error",
-    "code": null,
-    "location": null
-  },
-  {
-    "message": "Attribute 'directives': ?? alternatives mix secret and public values; all alternatives must be secret or all public.",
-    "severity": "error",
-    "code": null,
-    "location": {
-      "file": "main.crn",
-      "range": {
-        "start": {
-          "line": 1,
-          "column": 77
-        },
-        "end": {
-          "line": 1,
-          "column": 79
-        }
-      }
-    }
-  }
-]"#).unwrap(),
-        "Error: ./main.crn:1:64: directives.prevent_destroy must resolve to a Bool for resource `mock.test.resource.<pending>`; got a deferred expression\nError: ./main.crn:1:77: Attribute 'directives': ?? alternatives mix secret and public values; all alternatives must be secret or all public.\n",
+        &[json!({
+            "message": "./main.crn:1:64: directives.prevent_destroy must resolve to a Bool for resource `mock.test.resource.<pending>`; got a deferred expression",
+            "severity": "error",
+            "code": null,
+            "location": null,
+        })],
+        "Error: ./main.crn:1:64: directives.prevent_destroy must resolve to a Bool for resource `mock.test.resource.<pending>`; got a deferred expression\n",
     );
 }
 
@@ -113,37 +95,18 @@ fn prevent_destroy_mixed_alternatives_keeps_base_diagnostics() {
 fn force_delete_mixed_alternatives_keeps_base_diagnostics() {
     assert_conversion_diagnostics(
         "mixed-force-delete",
-        &serde_json::from_str::<Vec<Value>>(r#"[
-  {
-    "message": "./main.crn:1:61: directives.force_delete must resolve to a Bool for resource `mock.test.resource.<pending>`; got a deferred expression",
-    "severity": "error",
-    "code": null,
-    "location": null
-  },
-  {
-    "message": "Attribute 'directives': ?? alternatives mix secret and public values; all alternatives must be secret or all public.",
-    "severity": "error",
-    "code": null,
-    "location": {
-      "file": "main.crn",
-      "range": {
-        "start": {
-          "line": 1,
-          "column": 74
-        },
-        "end": {
-          "line": 1,
-          "column": 76
-        }
-      }
-    }
-  }
-]"#).unwrap(),
-        "Error: ./main.crn:1:61: directives.force_delete must resolve to a Bool for resource `mock.test.resource.<pending>`; got a deferred expression\nError: ./main.crn:1:74: Attribute 'directives': ?? alternatives mix secret and public values; all alternatives must be secret or all public.\n",
+        &[json!({
+            "message": "./main.crn:1:61: directives.force_delete must resolve to a Bool for resource `mock.test.resource.<pending>`; got a deferred expression",
+            "severity": "error",
+            "code": null,
+            "location": null,
+        })],
+        "Error: ./main.crn:1:61: directives.force_delete must resolve to a Bool for resource `mock.test.resource.<pending>`; got a deferred expression\n",
     );
 }
 
 // These pin base diagnostics, including source ranges, for directive thunks.
+// The shared `coalesce_operand` case covers secret left operands.
 fn assert_directive_thunk_diagnostics(fixture: &str) {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/directive_slot_diagnostics")
@@ -153,6 +116,66 @@ fn assert_directive_thunk_diagnostics(fixture: &str) {
             .unwrap();
     let text = std::fs::read_to_string(source.join("expected-stderr.txt")).unwrap();
     assert_conversion_diagnostics(fixture, &errors, &text);
+}
+
+// The shared case table has a secret left operand, but no secret fallback.
+fn assert_secret_fallback_rejection(
+    fixture: &str,
+    public: &str,
+    secret: &str,
+    start: usize,
+    end: usize,
+) {
+    use carina_core::parser::{ParseDiagnostic, ParseDiagnosticStyle, ProviderContext, parse_file};
+
+    let source = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/directive_slot_diagnostics")
+            .join(fixture)
+            .join("main.crn"),
+    )
+    .unwrap();
+    assert!(source.contains(public));
+    let source = source.replace(public, secret);
+    let path = Path::new("main.crn");
+    let error = parse_file(
+        &source,
+        path,
+        &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+    )
+    .expect_err("a secret fallback must reject before thunk evaluation");
+    let diagnostics = error.diagnostics(Some(path), ParseDiagnosticStyle::Machine);
+    let [ParseDiagnostic::Finding(finding)] = diagnostics.as_slice() else {
+        panic!("expected one secret-position finding: {diagnostics:?}");
+    };
+    assert_eq!(finding.code(), "secret-position");
+    assert_eq!(
+        finding.message(),
+        "secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list."
+    );
+    assert_eq!(finding.location().file().path(), path);
+    let span = finding.location().span();
+    let line = if fixture == "thunk-transitive-reference" {
+        2
+    } else {
+        1
+    };
+    assert_eq!(
+        (
+            span.start_line(),
+            span.start_column(),
+            span.end_line(),
+            span.end_column()
+        ),
+        (line, start, line, end)
+    );
+    assert!(!format!("{diagnostics:?} {error}").contains(secret));
+    let payload = secret
+        .strip_prefix("?? secret(")
+        .unwrap()
+        .strip_suffix(')')
+        .unwrap();
+    assert!(!format!("{diagnostics:?} {error}").contains(payload));
 }
 
 #[test]
@@ -173,11 +196,25 @@ fn directives_thunk_indexed_force_delete_keeps_base_diagnostics() {
 #[test]
 fn directives_thunk_transitive_reference_keeps_base_diagnostics() {
     assert_directive_thunk_diagnostics("thunk-transitive-reference");
+    assert_secret_fallback_rejection(
+        "thunk-transitive-reference",
+        "?? 'z'",
+        "?? secret('z')",
+        42,
+        53,
+    );
 }
 
 #[test]
 fn directives_thunk_directive_reference_keeps_base_diagnostics() {
     assert_directive_thunk_diagnostics("thunk-directive-reference");
+    assert_secret_fallback_rejection(
+        "thunk-directive-reference",
+        "?? false",
+        "?? secret(false)",
+        99,
+        112,
+    );
 }
 
 #[test]

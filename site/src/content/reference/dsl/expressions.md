@@ -5,7 +5,12 @@ description: For loops, if/else conditionals, let bindings, wait, pipe and compo
 
 Expressions in the Carina DSL normally produce values. They can appear as
 attribute values, function arguments, or in any context where a value is
-expected. Resource and module declarations instead produce structural
+expected. `secret()` and `decrypt()` have a narrower authored-position rule:
+they must be the complete resource attribute value or a literal map/struct field
+value along that attribute's literal path, including fields in lists of structs.
+They cannot appear inside an ordinary expression. See the
+[security function reference](/reference/dsl/built-in-functions/#secret).
+Resource and module declarations instead produce structural
 handles. A module output can preserve a resource handle; select a resource
 attribute from that output before using it as a value.
 
@@ -32,7 +37,7 @@ let vpcs = for env in ['dev', 'stg'] {
 
 A `let`-bound simple list loop uses distinct, public String values as keys: the example creates `vpcs.dev` and `vpcs.stg`, accessed as `vpcs['dev'].vpc_id`. Positions never determine these addresses. Reordering preserves them; insertion and removal affect only the corresponding keys. Anonymous loops retain their existing schema-derived identity rules.
 
-Non-String concrete elements (including enums), duplicate Strings, protected whole collections or members, and diagnostic-sensitive Strings are rejected. Proven non-String element types are rejected even for empty typed lists; String-based refinements are eligible. Unresolved type names are checked when values become available. Key-admission errors identify safe types or element ordinals without printing their values. Use public Strings or `(i, x)` instead.
+Non-String concrete elements (including enums), duplicate Strings and diagnostic-sensitive Strings are rejected. Proven non-String element types are rejected even for empty typed lists; String-based refinements are eligible. Unresolved type names are checked when values become available. Key-admission errors identify safe types or element ordinals without printing their values. Use public Strings or `(i, x)` instead. Neither loop form may read a secret-authored attribute or a node containing one; move the public iterable into a `let`.
 
 String keys that do not round-trip through state address canonicalization and decomposition are also rejected. Use `(i, x)` for those elements. This restriction is lifted automatically when [carina#4552](https://github.com/carina-rs/carina/issues/4552) fixes key escaping; map-loop keys keep their existing behavior.
 
@@ -46,7 +51,7 @@ This changes old simple-list addresses from indices to keys. Use explicit `moved
 
 ### Indexed Iteration
 
-Use `(index, value)` to opt into index addresses such as `vpcs[0]`. This form also accepts non-String elements, duplicate Strings, and protected element values:
+Use `(index, value)` to opt into index addresses such as `vpcs[0]`. This form also accepts non-String elements and duplicate Strings:
 
 ```crn
 let vpcs = for (i, env) in ['dev', 'stg'] {
@@ -281,7 +286,10 @@ Which side is used is decided when the reference resolves, not when the file is 
 | Absent (the loaded upstream state does not export it, or the attribute is unset) | `default` |
 | Not known yet (upstream state not available, or a value computed during apply) | Deferred; resolved at apply time |
 
-A secret attribute whose inputs are still pending also keeps `??` deferred; secrecy does not establish that its value is ready.
+The operands of `??` must be public. Reading a secret-authored attribute or a
+node containing one is a validation error. To protect the selected scalar,
+write the entire coalescing expression inside `secret(...)` at the consuming
+resource attribute or literal map/struct field.
 
 An unknown value is not absence. An incomplete read, an unavailable upstream state, a wrong collection kind, or a failed computation cannot select the default. The default is evaluated only after a definitive missing selection; an unused failing default stays lazy.
 

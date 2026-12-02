@@ -1848,7 +1848,7 @@ mod tests {
     fn deferred_deposed_secret_round_trip(deposed_attribute: &str, nested: bool) {
         let secret = |text| {
             Value::Deferred(crate::resource::DeferredValue::Secret(
-                Box::new(string(text)).into(),
+                crate::resource::SecretPayload::from_observation(string(text)),
             ))
         };
         let mut old = fixture(false).deletes[0].clone();
@@ -2357,7 +2357,7 @@ mod tests {
                 HashMap::from([(
                     "name".into(),
                     Value::Deferred(crate::resource::DeferredValue::Secret(
-                        Box::new(string("stable")).into(),
+                        crate::resource::SecretPayload::from_observation(string("stable")),
                     )),
                 )]),
             ))
@@ -2411,7 +2411,7 @@ mod tests {
         let mut old = fixture(false).deletes[0].clone();
         let secret = |text| {
             Value::Deferred(crate::resource::DeferredValue::Secret(
-                Box::new(string(text)).into(),
+                crate::resource::SecretPayload::from_observation(string(text)),
             ))
         };
         old.previous_attributes =
@@ -3067,7 +3067,9 @@ mod tests {
             HashMap::from([(
                 "secret".into(),
                 Value::Deferred(crate::resource::DeferredValue::Secret(
-                    Box::new(string("REVIEW_STATIC_SECRET_PLAINTEXT")).into(),
+                    crate::resource::SecretPayload::from_observation(string(
+                        "REVIEW_STATIC_SECRET_PLAINTEXT",
+                    )),
                 )),
             )]),
         ))
@@ -3116,9 +3118,10 @@ mod tests {
                 .previous_attributes
                 .clear();
             if redacted {
-                let secret: SnapshotValue = Value::Deferred(
-                    crate::resource::DeferredValue::Secret(Box::new(string("stable")).into()),
-                );
+                let secret: SnapshotValue =
+                    Value::Deferred(crate::resource::DeferredValue::Secret(
+                        crate::resource::SecretPayload::from_observation(string("stable")),
+                    ));
                 let state = crate::resource::State::existing(
                     request.target().id.clone(),
                     HashMap::from([("name".into(), secret)]),

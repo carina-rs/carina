@@ -3861,6 +3861,8 @@ fn resolve_deferred_create_only_value(
         )
         | Err(
             crate::resolver::ResolutionError::Message(_)
+            | crate::resolver::ResolutionError::SecretInPublicPosition(_)
+            | crate::resolver::ResolutionError::CollectionPayload(_)
             | crate::resolver::ResolutionError::Knowledge(_)
             | crate::resolver::ResolutionError::AdmissionConstraints(_)
             | crate::resolver::ResolutionError::Context { .. }

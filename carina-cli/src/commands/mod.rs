@@ -534,17 +534,22 @@ impl<'s> ResolvedConfig<'s> {
     }
 }
 
-fn extend_secrecy_errors(
-    errors: &mut impl Extend<AppError>,
-    report: &carina_core::secrecy::SecrecyReport,
+fn extend_secret_use_errors(
+    errors: &mut Vec<AppError>,
+    report: &carina_core::validation::secret_uses::SecretUseReport,
 ) {
-    errors.extend(
-        report
-            .findings()
-            .iter()
-            .cloned()
-            .map(|finding| AppError::Secrecy(Box::new(finding))),
-    );
+    let mut seen = errors
+        .iter()
+        .filter_map(|error| match error {
+            AppError::SecretUse(finding) => Some(finding.as_ref().clone()),
+            _ => None,
+        })
+        .collect::<std::collections::HashSet<_>>();
+    for finding in report.findings() {
+        if seen.insert(finding.clone()) {
+            errors.push(AppError::SecretUse(Box::new(finding.clone())));
+        }
+    }
 }
 
 fn extend_binding_use_errors(
@@ -717,7 +722,7 @@ pub(crate) fn validate_and_resolve_report_inner<'s>(
 ) -> ConfigurationValidation<ResolvedConfig<'s>> {
     let mut warnings = Vec::new();
     let mut directive_errors = Vec::new();
-    let mut secrecy_errors = Vec::new();
+    let mut secret_use_errors = Vec::new();
     let mut authored_inputs = carina_core::input_rules::AuthoredInputs::for_directory_in_session(
         &parsed,
         enriched_context,
@@ -737,12 +742,12 @@ pub(crate) fn validate_and_resolve_report_inner<'s>(
         &mut warnings,
         &mut validation,
         &mut directive_errors,
-        &mut secrecy_errors,
+        &mut secret_use_errors,
     );
-    // Directive findings are independent of value/type validation. Merge them only
-    // after that pass so they cannot trigger an early return hiding findings.
+    // Directive and secret-use findings are independent of value/type validation.
+    // Merge them after that pass so neither hides other findings through an early return.
     validation.extend(directive_errors);
-    validation.extend(secrecy_errors);
+    validation.extend(secret_use_errors);
     let errors = validation
         .complete()
         .into_presented()
@@ -843,7 +848,7 @@ fn validate_and_resolve_configuration<'s>(
     warnings: &mut Vec<ConfigurationWarning>,
     validation: &mut carina_core::validation::ConversionValidation<AppError>,
     directive_errors: &mut Vec<AppError>,
-    secrecy_errors: &mut Vec<AppError>,
+    secret_use_errors: &mut Vec<AppError>,
 ) -> Result<ResolvedConfig<'s>, ValidationStopped> {
     let initial_warning_count = parsed.warnings.len();
     let resolved_base = base_dir.clone();
@@ -976,7 +981,7 @@ fn validate_and_resolve_configuration<'s>(
         enriched_context.catalog(),
     );
     let expression_report = configuration.judged().report();
-    extend_secrecy_errors(secrecy_errors, configuration.judged().secrecy());
+    extend_secret_use_errors(secret_use_errors, configuration.judged().secret_uses());
     errors.extend(
         expression_report
             .findings()
@@ -1038,6 +1043,7 @@ fn validate_and_resolve_configuration<'s>(
             ctx.schemas(),
             enriched_context.catalog(),
         );
+        extend_secret_use_errors(secret_use_errors, configuration.judged().secret_uses());
         let report = carina_core::validation::check_bare_binding_uses(
             &enriched_context.type_context(configuration.judged(), &module_signatures),
         );
@@ -1080,7 +1086,7 @@ fn validate_and_resolve_configuration<'s>(
     // findings alongside other validation errors. As with the duplicate
     // checks established in #3711, the directory unit includes every imported
     // nested module, even when that import is never called. The ordinary-error
-    // path collects expanded secrecy/placements but does not also emit the
+    // path collects expanded secret-use/placement findings but does not also emit the
     // resolver's expansion-phase backstops. Destroy and state refresh use
     // recovery mode, bypass this walk, and rely on those backstops while still
     // expanding modules.
@@ -1092,7 +1098,7 @@ fn validate_and_resolve_configuration<'s>(
         errors.extend(validate_no_exports_in_modules(&module_walk));
     }
 
-    // Independent root failures still collect expanded secrecy findings. The
+    // Independent root failures still collect expanded secret-use findings. The
     // resolver and its conversion channel are consumed once on either path.
     let had_ordinary_failure = errors.ordinary_failure().is_some();
     if had_ordinary_failure {
@@ -1139,8 +1145,7 @@ fn validate_and_resolve_configuration<'s>(
             ctx.schemas(),
             enriched_context.catalog(),
         );
-        secrecy_errors.clear();
-        extend_secrecy_errors(secrecy_errors, configuration.judged().secrecy());
+        extend_secret_use_errors(secret_use_errors, configuration.judged().secret_uses());
         errors.include_file(graph);
     }
     // The completed module graph (or the complete root index on failure) owns
@@ -1674,7 +1679,7 @@ mod tests {
         );
         BackendConfig {
             backend_type: "s3".to_string(),
-            attributes: (attributes).into(),
+            attributes: (attributes).try_into().unwrap(),
             attribute_spans: Default::default(),
         }
     }
@@ -1687,7 +1692,7 @@ mod tests {
         );
         BackendConfig {
             backend_type: "local".to_string(),
-            attributes: (attributes).into(),
+            attributes: (attributes).try_into().unwrap(),
             attribute_spans: Default::default(),
         }
     }

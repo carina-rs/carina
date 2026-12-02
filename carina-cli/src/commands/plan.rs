@@ -29,11 +29,13 @@ use carina_core::provider::{ProviderInstanceKey, ProviderRouter, ReferenceScope}
 use carina_core::provider_source::ProviderSource;
 #[cfg(test)]
 use carina_core::resource::DeferredValue;
+#[cfg(any(test, feature = "test-utils"))]
+use carina_core::resource::StateValueLeaf;
 use carina_core::resource::{
     AbsoluteBindingAddress, CompositionSourceIdentityResolver, ConcreteValue, Current,
     ModuleSource, NoPlaceholder, ParserPlaceholder, PlanValueKind, Resource, ResourceId,
     SavedComposition, SavedDataSource, SavedModuleSource, SavedResource, SnapshotLeaf,
-    SnapshotState, SnapshotValue, State, StateValueLeaf, Value,
+    SnapshotState, SnapshotValue, State, Value,
 };
 
 #[cfg(test)]
@@ -2385,7 +2387,7 @@ impl PlanFile {
                 backend
                     .attributes
                     .values()
-                    .any(carina_core::value::contains_redacted_secret)
+                    .any(|value| carina_core::value::contains_redacted_secret(value.as_value()))
             })
             || plan.contains_redacted_secret_placeholders()
             || sorted_resources.iter().any(resource_contains)
@@ -3672,7 +3674,9 @@ mod historical_display_tests {
             Resource::new("mock.test.resource", "masked-update").with_attribute(
                 "comment",
                 Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String("rotated".into()))).into(),
+                    carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::String("rotated".into()),
+                    )),
                 )),
             ),
         );
@@ -6550,7 +6554,7 @@ pub(crate) async fn load_and_resolve_provider_configs<E>(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
             provider_context,
             async |session| {
-                let remote_bindings = load_selected_upstream_states(
+                let remote_bindings = load_selected_upstream_states_with_authored_payloads(
                     runtime,
                     &parsed.upstream_states,
                     base_dir,
@@ -6559,6 +6563,17 @@ pub(crate) async fn load_and_resolve_provider_configs<E>(
                     schemas,
                     policy,
                     None,
+                    &parsed
+                        .resources
+                        .iter()
+                        .flat_map(|resource| resource.attributes.values().cloned())
+                        .chain(
+                            parsed
+                                .data_sources
+                                .iter()
+                                .flat_map(|source| source.attributes.values().cloned()),
+                        )
+                        .collect::<Vec<_>>(),
                 )
                 .await?;
                 let configs =
@@ -6587,7 +6602,7 @@ async fn load_and_resolve_plan_preview_provider_configs<E>(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
             provider_context,
             async |session| {
-                let remote_bindings = load_selected_upstream_states(
+                let remote_bindings = load_selected_upstream_states_with_authored_payloads(
                     runtime,
                     &parsed.upstream_states,
                     base_dir,
@@ -6596,6 +6611,17 @@ async fn load_and_resolve_plan_preview_provider_configs<E>(
                     schemas,
                     UpstreamMissingStatePolicy::Lenient,
                     None,
+                    &parsed
+                        .resources
+                        .iter()
+                        .flat_map(|resource| resource.attributes.values().cloned())
+                        .chain(
+                            parsed
+                                .data_sources
+                                .iter()
+                                .flat_map(|source| source.attributes.values().cloned()),
+                        )
+                        .collect::<Vec<_>>(),
                 )
                 .await?;
                 let configs = carina_core::parser::PlanPreviewProviderConfigs::resolve_with_remote(
@@ -6917,6 +6943,34 @@ pub(crate) async fn load_selected_upstream_states<B: carina_core::resource::Bind
     policy: UpstreamMissingStatePolicy,
     selected_keys: Option<&HashSet<carina_core::resource::DependencyKey<String>>>,
 ) -> Result<AdmittedRemoteBindings, crate::error::UpstreamLoadFailure> {
+    load_selected_upstream_states_with_authored_payloads(
+        runtime,
+        upstream_states,
+        base_dir,
+        provider_context,
+        cycle_guard,
+        schemas,
+        policy,
+        selected_keys,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_selected_upstream_states_with_authored_payloads<
+    B: carina_core::resource::BindingAddress,
+>(
+    runtime: &crate::runtime::CommandRuntime,
+    upstream_states: &[UpstreamState<B>],
+    base_dir: &ResolvedPath,
+    provider_context: &ProviderContext,
+    cycle_guard: &mut HashSet<CanonicalPath>,
+    schemas: &carina_core::schema::SchemaRegistry,
+    policy: UpstreamMissingStatePolicy,
+    selected_keys: Option<&HashSet<carina_core::resource::DependencyKey<String>>>,
+    authored: &[Value],
+) -> Result<AdmittedRemoteBindings, crate::error::UpstreamLoadFailure> {
     let color_mode = runtime.color_mode();
     let mut result = AdmittedRemoteBindings::new();
 
@@ -6966,7 +7020,7 @@ pub(crate) async fn load_selected_upstream_states<B: carina_core::resource::Bind
                     carina_core::validation::deferred_types::TypeCheckSession::run(
                         provider_context,
                         |session| {
-                            metadata.decode_and_admit(
+                            metadata.decode_and_admit_with_authored_payloads(
                                 exports
                                     .values()
                                     .iter()
@@ -6977,6 +7031,7 @@ pub(crate) async fn load_selected_upstream_states<B: carina_core::resource::Bind
                                     })
                                     .map(|(key, value)| (key.clone(), value)),
                                 session,
+                                authored,
                             )
                         },
                     ),
@@ -7515,9 +7570,10 @@ mod load_upstream_states_tests {
         let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
         let schemas = carina_core::schema::SchemaRegistry::new();
         let mut parsed = parsed.into_expanded(&schemas, &context).unwrap();
-        parsed.providers[0]
-            .attributes
-            .insert("region", root_resource_ref("mgmt", "region"));
+        parsed.providers[0].attributes.insert(
+            "region",
+            carina_core::resource::PublicValue::admit(root_resource_ref("mgmt", "region")).unwrap(),
+        );
 
         let loaded = load_and_resolve_read_only_provider_configs(
             &crate::test_support::TestCommandRuntime::new(),
@@ -7545,6 +7601,12 @@ mod load_upstream_states_tests {
                 Value::Concrete(ConcreteValue::String("carina".into())),
             )]
             .into_iter()
+            .map(|(key, value)| {
+                (
+                    key,
+                    carina_core::resource::PublicValue::admit(value).unwrap(),
+                )
+            })
             .collect(),
             source: None,
             version: None,
@@ -7840,7 +7902,7 @@ mod load_upstream_states_tests {
             "let upstream = upstream_state { source = './upstream' }\n",
         )
         .unwrap();
-        fs::write(directory.path().join("upstream/main.crn"), "let token = secret(env('R5_UPSTREAM_TOKEN'))\nbackend local { path = env('R5_UNUSED_BACKEND') }\n").unwrap();
+        fs::write(directory.path().join("upstream/main.crn"), "let token = env('R5_UPSTREAM_TOKEN')\nbackend local { path = env('R5_UNUSED_BACKEND') }\n").unwrap();
         let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
         let base = ResolvedPath::new(directory.path()).unwrap();
         let root = load_configuration_for_bootstrap(
@@ -7857,46 +7919,6 @@ mod load_upstream_states_tests {
         )
         .await
         .unwrap();
-    }
-
-    #[tokio::test]
-    async fn review2_f8_provider_upstream_inventory_masks_secret_reference_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut parsed = carina_core::parser::ExpandedInferredFile::default();
-        parsed.upstream_states.push(UpstreamState {
-            binding: absolute_binding("private_upstream"),
-            source: PathBuf::from("private_source"),
-        });
-        parsed.providers.push(ProviderConfig {
-            name: "test".into(),
-            attributes: (indexmap::IndexMap::<String, _>::from([(
-                "region".into(),
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(root_resource_ref("private_upstream", "value")).into(),
-                )),
-            )]))
-            .into(),
-            default_tags: Default::default(),
-            source: None,
-            version: None,
-            revision: None,
-            unresolved_attributes: Default::default(),
-            binding: None,
-        });
-        let error = load_provider_referenced_upstream_states(
-            &crate::test_support::TestCommandRuntime::new(),
-            &parsed,
-            &ResolvedPath::new(dir.path()).unwrap(),
-            &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &mut HashSet::new(),
-            &carina_core::schema::SchemaRegistry::new(),
-            UpstreamMissingStatePolicy::Strict,
-        )
-        .await
-        .unwrap_err();
-        let rendered = format!("{error} {error:?}");
-        assert!(!rendered.contains("private_"), "{rendered}");
-        assert!(rendered.contains("region"), "{rendered}");
     }
 
     fn write_state(dir: &Path, exports: &[(&str, serde_json::Value)]) {
@@ -7925,7 +7947,8 @@ mod load_upstream_states_tests {
                     source_line: 0.into(),
                 }),
             )]))
-            .into(),
+            .try_into()
+            .unwrap(),
             default_tags: Default::default(),
             source: None,
             version: None,
@@ -7974,7 +7997,8 @@ mod load_upstream_states_tests {
                 "region".to_string(),
                 root_resource_ref("missing", "region"),
             )]))
-            .into(),
+            .try_into()
+            .unwrap(),
             default_tags: Default::default(),
             source: None,
             version: None,
@@ -8026,7 +8050,8 @@ mod load_upstream_states_tests {
                 "Owner".to_string(),
                 root_resource_ref("mgmt", "owner"),
             )]))
-            .into(),
+            .try_into()
+            .unwrap(),
             source: None,
             version: None,
             revision: None,
@@ -8071,7 +8096,8 @@ mod load_upstream_states_tests {
             .expect("provider upstream fixture has no parser placeholders");
         parsed.providers[0].attributes.insert(
             "role_arn".to_string(),
-            root_resource_ref("bridge", "role_arn"),
+            carina_core::resource::PublicValue::admit(root_resource_ref("bridge", "role_arn"))
+                .unwrap(),
         );
         let mut bridge: Resource = Resource::with_provider("test", "thing", "bridge", None);
         bridge.binding = Some(absolute_binding("bridge"));
@@ -8102,7 +8128,8 @@ mod load_upstream_states_tests {
         assert_eq!(
             inputs.configs().configurations()[0]
                 .attributes()
-                .get("role_arn"),
+                .get("role_arn")
+                .map(|value| value.as_value()),
             Some(&Value::Concrete(ConcreteValue::String(
                 "arn:aws:iam::123456789012:role/upstream".into()
             )))
@@ -8118,7 +8145,8 @@ mod load_upstream_states_tests {
                 "value".to_string(),
                 root_resource_ref("a", "value"),
             )]))
-            .into(),
+            .try_into()
+            .unwrap(),
             default_tags: Default::default(),
             source: None,
             version: None,
@@ -9190,7 +9218,7 @@ mod run_plan_out_tests {
 
     fn saved_composition_argument(value: Value) -> LiveCompositionArgument {
         LiveCompositionArgument::from_value(
-            value,
+            carina_core::resource::PublicValue::admit(value).unwrap(),
             carina_core::validation::resolve_consumer_static_type_for_signature(
                 &carina_core::parser::TypeExpr::String,
                 &carina_core::parser::ProviderContext::new(
@@ -9211,10 +9239,9 @@ mod run_plan_out_tests {
         .with_attribute(
             "comment",
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    plaintext.to_string().into(),
-                )))
-                .into(),
+                carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String(plaintext.to_string().into()),
+                )),
             )),
         )
     }
@@ -9537,7 +9564,8 @@ mod run_plan_out_tests {
         assert_eq!(
             saved.provider_configs.as_provider_configs()[0]
                 .attributes
-                .get("target"),
+                .get("target")
+                .map(|value| value.as_value()),
             Some(&Value::Concrete(ConcreteValue::String(
                 "pref-existing".into()
             )))
@@ -9885,10 +9913,9 @@ mod run_plan_out_tests {
         parsed_data_source.set_attr(
             "name_regex",
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "authored-private".into(),
-                )))
-                .into(),
+                carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("authored-private".into()),
+                )),
             )),
         );
         let deferred_data_source = parsed_data_source.clone();
@@ -9981,10 +10008,9 @@ mod run_plan_out_tests {
             .with_attribute(
                 "comment",
                 Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String(
-                        "authored-debug-private".into(),
-                    )))
-                    .into(),
+                    carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::String("authored-debug-private".into()),
+                    )),
                 )),
             );
         let from = carina_core::resource::SnapshotState::existing(
@@ -10025,10 +10051,9 @@ mod run_plan_out_tests {
         let desired = Resource::with_provider("mock", "test.resource", "new", None).with_attribute(
             "comment",
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "authored-private".into(),
-                )))
-                .into(),
+                carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("authored-private".into()),
+                )),
             )),
         );
         let origin = ResourceId::with_provider_identity("mock", "test.resource", "old", None);
@@ -10123,10 +10148,9 @@ mod run_plan_out_tests {
         let desired = Resource::with_provider("mock", "test.resource", "new", None).with_attribute(
             "comment",
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "authored-private".into(),
-                )))
-                .into(),
+                carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("authored-private".into()),
+                )),
             )),
         );
         let origin = ResourceId::with_provider_identity("mock", "test.resource", "old", None);
@@ -10309,10 +10333,9 @@ mod run_plan_out_tests {
         fs::write(&path, "provider mock {}\n").unwrap();
         let parsed = carina_core::parser::ExpandedParsedFile::default();
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
                 carina_core::resource::ConcreteValue::String("upstream-secret".into()),
-            ))
-            .into(),
+            )),
         ));
         let ctx = crate::wiring::PlanContext {
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
@@ -10629,20 +10652,25 @@ mod export_diff_tests {
             },
         )
         .expect("plain dotted string is a valid export");
-        assert_eq!(resolved.display_values()[0].value.as_ref(), Some(&value));
+        assert_eq!(
+            resolved.display_values()[0]
+                .value
+                .as_ref()
+                .map(|value| value.as_value()),
+            Some(&value)
+        );
     }
 
     #[test]
-    fn resolved_resource_reference_exposes_secret_export_for_plan_rejection() {
+    fn secret_binding_read_is_rejected_before_export_installation() {
         let resource = <Resource>::with_provider("test", "r.Vpc", "vpc", None)
             .with_absolute_binding(absolute_binding("vpc"))
             .with_attribute(
                 "password",
                 Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String(
-                        "topsecretXYZ".into(),
-                    )))
-                    .into(),
+                    carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::String("topsecretXYZ".into()),
+                    )),
                 )),
             );
         let bindings = carina_core::binding_index::ResolvedBindings::pre_apply_live(
@@ -10670,7 +10698,7 @@ mod export_diff_tests {
             },
         )
         .expect_err("resolved secret reference must be rejected before display");
-        assert_eq!(error, "export 'password' cannot hold a secret value");
+        assert!(error.contains(&carina_core::resource::SecretInPublicPosition.to_string()));
         assert!(!error.contains("topsecretXYZ"));
     }
 }
@@ -10727,19 +10755,17 @@ mod plan_serialization_error_tests {
         use std::collections::HashMap;
 
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "private-token".into(),
-            )))
-            .into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("private-token".into()),
+            )),
         ));
         let historical = SnapshotValue::Concrete(carina_core::resource::ConcreteValue::Map(
             indexmap::IndexMap::from([("token".into(), redact_secrets_in_value(&secret).unwrap())]),
         ));
         let whole_secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::Map(
-                indexmap::IndexMap::from([("token".into(), secret)]),
-            )))
-            .into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::Map(indexmap::IndexMap::from([("token".into(), secret)])),
+            )),
         ));
         for flag in [None, Some("--out"), Some("--json")] {
             let desired = ResolvedResource::new(

@@ -63,7 +63,11 @@ Collection operations use the information they need. `length` can count a list w
 
 These operations accept ordinary values. A `let`-bound resource loop is a structural handle, so `length(rs)` and `keys(rs)` are invalid. Select instance attributes or build an explicit collection first. A simple list loop needs the actual String elements for its keys even when `length(list)` can already return a count; use `(i, x)` for positional iteration over pending elements. String keys must also round-trip through state address canonicalization and decomposition; use `(i, x)` for keys rejected until [carina#4552](https://github.com/carina-rs/carina/issues/4552) fixes escaping.
 
-A secret passed through a typed function parameter or return keeps its input timing. A `String` annotation does not force a secret containing a resource reference to evaluate during validation.
+Function parameters, defaults, local bindings and return expressions must be
+public. To protect a computed resource input, put the function call inside
+`secret(...)` at the consuming attribute, such as
+`comment = secret(upper(producer.identifier))`. A `String` annotation does not
+make a pending public reference available during validation.
 
 This does not make an arbitrary provider output's membership known. A loop over `keys(resource.tags)` still requires the map's keys to be available at that loop's supported expansion boundary.
 
@@ -100,15 +104,31 @@ let vpcs = for (i, env) in ['dev', 'stg'] {
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `env` | `env(name) -> String` | Reads an environment variable as an ordinary string |
-| `secret` | `secret(value) -> Secret` | Marks a value as secret (stored as hash in state) |
-| `decrypt` | `decrypt(ciphertext, key?) -> Secret` | Decrypts base64 ciphertext with host-side AWS KMS; returns a masked secret stored as a hash in state |
+| `secret` | `secret(value)` | Protects a scalar resource attribute or literal map/struct field; state stores a hash |
+| `decrypt` | `decrypt(ciphertext, key?)` | Decrypts with host-side AWS KMS at the same allowed positions; state stores a hash |
 
 `env()` returns an ordinary string that can appear in diagnostics and plan output.
-An environment variable that must stay hidden is written `secret(env('NAME'))`:
+An environment variable that must stay hidden is written `secret(env('NAME'))`
+directly at the consuming resource attribute. With `provider mock {}`:
 
 ```crn
-let password = secret(env('DB_PASSWORD'))
+mock.test.resource {
+  name = 'database'
+  password = secret(env('DB_PASSWORD'))
+}
 ```
+
+Only complete resource attribute values and literal map/struct field values
+along the attribute's literal path may call `secret()` or `decrypt()`, including
+fields in literal lists of structs. An ordinary `let` value, module value
+argument/output, export, provider configuration, function argument/body or
+enclosing expression cannot contain either call. Secret-authored attributes and nodes containing them cannot
+be read; move reusable public parts into a `let`. A map/list payload fails at
+validation when its type is known, otherwise during planning before live or
+saved-plan apply can mutate a provider.
+
+See the [security function reference](/reference/dsl/built-in-functions/#secret)
+for allowed and rejected `.crn` examples with measured validation errors.
 
 ## User-defined functions
 

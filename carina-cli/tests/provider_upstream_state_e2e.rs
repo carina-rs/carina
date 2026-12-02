@@ -105,7 +105,7 @@ fn provider_attributes_resolve_upstream_state_refs_post_load() {
         .iter()
         .find(|p| p.name == "aws")
         .expect("aws provider present");
-    let assume_pre = pc_pre.attributes.get("assume_role").unwrap();
+    let assume_pre = pc_pre.attributes.get("assume_role").unwrap().as_value();
     match assume_pre {
         Value::Concrete(ConcreteValue::Map(m)) => match m.get("role_arn").unwrap() {
             Value::Deferred(DeferredValue::ResourceRef { path }) => {
@@ -154,7 +154,7 @@ fn provider_attributes_resolve_upstream_state_refs_post_load() {
         .iter()
         .find(|p| p.name() == "aws")
         .expect("aws provider present");
-    let assume = pc.attributes().get("assume_role").unwrap();
+    let assume = pc.attributes().get("assume_role").unwrap().as_value();
     let Value::Concrete(ConcreteValue::Map(m)) = assume else {
         panic!("expected Map for assume_role post-resolve, got: {assume:?}");
     };

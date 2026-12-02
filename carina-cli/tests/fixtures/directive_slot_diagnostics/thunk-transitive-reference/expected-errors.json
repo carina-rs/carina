@@ -34,23 +34,5 @@
         }
       }
     }
-  },
-  {
-    "message": "Attribute 'name': ?? alternatives mix secret and public values; all alternatives must be secret or all public.",
-    "severity": "error",
-    "code": null,
-    "location": {
-      "file": "main.crn",
-      "range": {
-        "start": {
-          "line": 2,
-          "column": 39
-        },
-        "end": {
-          "line": 2,
-          "column": 41
-        }
-      }
-    }
   }
 ]

@@ -23,6 +23,8 @@ use crate::wait::{ManagedWaitTarget, ResolvedWaitBinding};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ExpandedGraphResolutionError {
+    #[error(transparent)]
+    SecretInPublicPosition(#[from] crate::resource::SecretInPublicPosition),
     #[error("{}", crate::resource::INSIDE_SECRET_MESSAGE)]
     InsideSecret,
     #[error("expanded binding '{binding}' resolves to more than one graph address")]
@@ -347,7 +349,7 @@ impl ResolvedInitialDeletePlan {
             .backend
             .as_ref()
             .and_then(|backend| backend.attributes.get("bucket"))
-            .and_then(|value| match value {
+            .and_then(|value| match value.as_value() {
                 Value::Concrete(ConcreteValue::String(name)) => Some(name.expose_plaintext()),
                 _ => None,
             })
@@ -1543,7 +1545,7 @@ where
                 continue;
             };
             let rewritten = rewrite_handle_output_refs(&value, &handle_outputs, &owner)?;
-            *attribute = attribute.with_value(rewritten);
+            *attribute = attribute.with_value(crate::resource::PublicValue::admit(rewritten)?);
         }
     }
     parsed
@@ -1775,7 +1777,7 @@ mod tests {
                 arguments: IndexMap::from([(
                     "input".into(),
                     LiveCompositionArgument::from_value(
-                        value,
+                        crate::resource::PublicValue::admit(value).unwrap(),
                         crate::validation::resolve_consumer_static_type_for_signature(
                             &crate::parser::TypeExpr::String,
                             &crate::parser::ProviderContext::new(
@@ -1824,15 +1826,9 @@ mod tests {
         resolve_expanded_graph(parsed.into()).expect("unused missing arguments are deferred");
 
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(binding_value("private")).into(),
+            crate::resource::SecretPayload::from_observation(binding_value("private")),
         ));
-        let mut parsed = configuration_with_argument(secret);
-        parsed.wait_bindings.push(wait("invalid", "missing"));
-        assert_eq!(
-            resolve_expanded_graph(parsed.into()).unwrap_err(),
-            ExpandedGraphResolutionError::InsideSecret,
-            "non-missing module argument errors precede deferred wait errors"
-        );
+        assert!(crate::resource::PublicValue::admit(secret).is_err());
     }
 
     #[test]
@@ -1964,7 +1960,10 @@ mod tests {
                     "bucket".into(),
                     Value::Concrete(ConcreteValue::String("".into())),
                 )]))
-                .into(),
+                .into_iter()
+                .collect::<indexmap::IndexMap<_, _>>()
+                .try_into()
+                .unwrap(),
                 attribute_spans: Default::default(),
             }),
             ..Default::default()
@@ -2000,7 +1999,9 @@ mod tests {
             error.to_string(),
             "consumer: dependency target 'private_producer' does not exist"
         );
-        let secret = Value::Deferred(DeferredValue::Secret(Box::new(reference).into()));
+        let secret = Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(reference),
+        ));
         let error = index
             .resolve_value_dependencies(std::iter::once(&secret), std::iter::empty(), "consumer")
             .unwrap_err();

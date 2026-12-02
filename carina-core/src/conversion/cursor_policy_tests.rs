@@ -1567,31 +1567,6 @@ fn r5b_discarded_containers_keep_kind_only_judgements_without_a_live_child_desti
 }
 
 #[test]
-fn r6_secret_conversion_masks_typed_cause_debug() {
-    use std::error::Error;
-    const PLAINTEXT: &str = "PLAINTEXT-bad value";
-    for source in [
-        format!("mock.Sink {{ target = secret('{PLAINTEXT}') as mock.Name }}"),
-        format!("let s = secret('{PLAINTEXT}')\nmock.Sink {{ target = s as mock.Name }}"),
-    ] {
-        let error = check(&source, &schema()).unwrap_err();
-        let conversion = conversion_error(&error).unwrap();
-        assert_eq!(conversion.kind(), ConversionErrorKind::Destination);
-        assert!(!format!("{error:?}").contains(PLAINTEXT));
-        assert!(!format!("{conversion:?}").contains(PLAINTEXT));
-        assert!(
-            conversion.source().is_some(),
-            "the masked cause stays typed"
-        );
-        let mut cause: Option<&(dyn Error + 'static)> = Some(conversion);
-        while let Some(error) = cause {
-            assert!(!format!("{error} {error:?}").contains(PLAINTEXT));
-            cause = error.source();
-        }
-    }
-}
-
-#[test]
 fn r7_no_as_opaque_pairing_keeps_main_validation_then_plan_field_error() {
     use crate::resource::{
         ConcreteValue, Value,

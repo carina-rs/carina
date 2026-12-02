@@ -175,7 +175,7 @@ fn secret_predicate_decoded_wire_record_maps_to_core_and_enforces_the_rule() {
     for secret in [false, true] {
         let value = if secret {
             Value::Deferred(carina_core::resource::DeferredValue::Secret(
-                Box::new(string("x")).into(),
+                carina_core::resource::SecretPayload::from_observation(string("x")),
             ))
         } else {
             string("x")
@@ -1132,7 +1132,7 @@ fn protected_pending_guards_do_not_pass() {
                 [(
                     "guard",
                     Value::Deferred(carina_core::resource::DeferredValue::Secret(
-                        Box::new(boolean(true)).into()
+                        carina_core::resource::SecretPayload::from_observation(boolean(true))
                     ))
                 )]
             )
@@ -1147,7 +1147,7 @@ fn protected_pending_guards_do_not_pass() {
                 [(
                     "guard",
                     Value::Deferred(carina_core::resource::DeferredValue::Secret(
-                        Box::new(pending()).into()
+                        carina_core::resource::SecretPayload::from_observation(pending())
                     ))
                 )]
             )
@@ -1462,7 +1462,7 @@ fn struct_rule_diagnostics_never_disclose_secret_map_keys() {
     );
     let entries = object([("private-map-key", object([("guard", boolean(true))]))]);
     let secret = Value::Deferred(carina_core::resource::DeferredValue::Secret(
-        Box::new(entries).into(),
+        carina_core::resource::SecretPayload::from_observation(entries),
     ));
     let error = check(&schemas, desired(&schemas, [("objects", secret)])).unwrap_err();
     let diagnostic = format!("{:?}", error.errors());

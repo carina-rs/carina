@@ -9,8 +9,6 @@ mod provider_text_fixtures;
 use carina_plugin_host::test_utils::compiled_wasm_cache_dir as compiled_cache_dir;
 use carina_plugin_host::wasm_factory::PollEventForTest;
 use provider_text_fixtures::InitializeFixture;
-#[path = "../../carina-core/tests/support/provider_config_error.rs"]
-mod provider_config_error_fixture;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::{Read, Write};
@@ -261,7 +259,8 @@ async fn wire_boundary_default_tag_fails_before_native_and_guest_crud() {
                     "unrelated".into(),
                     Value::Concrete(ConcreteValue::Duration(Duration::from_secs(u64::MAX))),
                 )]))
-                .into(),
+                .try_into()
+                .unwrap(),
                 source: None,
                 version: None,
                 revision: None,
@@ -334,9 +333,10 @@ async fn wire_boundary_default_tag_fails_before_native_and_guest_crud() {
             );
             configs[0].default_tags.insert(
                 "unrelated",
-                Value::Concrete(ConcreteValue::Duration(Duration::from_secs(
-                    i64::MAX as u64,
-                ))),
+                carina_core::resource::PublicValue::admit(Value::Concrete(
+                    ConcreteValue::Duration(Duration::from_secs(i64::MAX as u64)),
+                ))
+                .unwrap(),
             );
             let context = ProviderPreparationContext::for_test(
                 &bindings,
@@ -352,7 +352,10 @@ async fn wire_boundary_default_tag_fails_before_native_and_guest_crud() {
             assert!(request.to_string().contains("provider default_tags"));
             configs[0].default_tags.insert(
                 "unrelated",
-                Value::Concrete(ConcreteValue::String("valid".into())),
+                carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                    "valid".into(),
+                )))
+                .unwrap(),
             );
             let context = ProviderPreparationContext::for_test(
                 &bindings,
@@ -446,7 +449,9 @@ where
 
 fn redacted_secret_and_legacy_marker(plaintext: &str) -> (SnapshotValue, String) {
     let secret: Value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(plaintext.into()))).into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String(plaintext.into()),
+        )),
     ));
     let persisted = PersistedValue::encode_provider_value(&secret, None)
         .expect("test secret must be persistable");
@@ -1384,7 +1389,7 @@ fn resolved_provider_config(
     let mut parsed = carina_core::parser::ExpandedInferredFile::default();
     parsed.providers = vec![carina_core::parser::ProviderConfig {
         name: name.to_string(),
-        attributes: (attributes).into(),
+        attributes: (attributes).try_into().unwrap(),
         default_tags: Default::default(),
         source: None,
         version: None,
@@ -5851,7 +5856,7 @@ async fn wasm_normalize_desired_edits_known_leaves_in_mixed_containers() {
         .unwrap();
     let string = |value: &str| Value::Concrete(ConcreteValue::String(value.to_string().into()));
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(string("private-leaf")).into(),
+        carina_core::resource::SecretPayload::from_observation(string("private-leaf")),
     ));
     let reference = root_resource_ref("peer", "identifier");
     let resource = Resource::with_provider("mock", "test.normalize_leaf", "mixed", None)
@@ -5985,10 +5990,9 @@ async fn http_wasm_normalize_desired_preserves_leaf_handles() {
         .await
         .unwrap();
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
-            "http-private".into(),
-        )))
-        .into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("http-private".into()),
+        )),
     ));
     let reference = root_resource_ref("peer", "identifier");
     let resource = Resource::with_provider("mock_http", "test.resource", "http-leaves", None)
@@ -6329,109 +6333,6 @@ async fn test_wasm_create_normalizer_propagates_instance_initialization_failure(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn sdk_configuration_failures_preserve_typed_causes_with_redaction() {
-    const SECRET: &str = "sdk-config-cause-4314";
-    let path = skip_if_no_wasm!();
-    let (factory, _cache) = load_factory(&path).await;
-    for (attribute, context) in [
-        (
-            "__mock_validate_config_cause__",
-            "configuration containing a secret failed validation",
-        ),
-        (
-            "__mock_initialize_cause__",
-            "mock initialization request failed",
-        ),
-    ] {
-        let attributes = indexmap::IndexMap::from([(
-            attribute.to_owned(),
-            Value::Deferred(carina_core::resource::DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(SECRET.into()))).into(),
-            )),
-        )]);
-        let config = resolved_provider_config(factory.name(), attributes);
-        let prepared = carina_core::executor::prepare_provider_ready_config(&factory, &config);
-        let error = if attribute == "__mock_validate_config_cause__" {
-            prepared.unwrap_err().provider_error().unwrap().clone()
-        } else {
-            match factory.initialize_fixture(None, &prepared.unwrap()).await {
-                Err(error) => error,
-                Ok(_) => panic!("the SDK initialization cause must propagate"),
-            }
-        };
-        assert_eq!(error.kind(), ProviderErrorKind::ApiError);
-        assert!(error.detail().cause().is_some());
-        assert_eq!(error.to_wire().status, Some(403));
-        let rendered = error.to_string();
-        assert!(rendered.contains(context), "{rendered}");
-        assert!(rendered.contains("(secret)"), "{rendered}");
-        assert!(!rendered.contains(SECRET), "{rendered}");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn secret_configuration_errors_have_native_and_wasm_parity() {
-    use carina_core::provider::ProviderError as NativeError;
-    const SECRET: &str = "configuration-secret-round2";
-    let path = wasm_path().expect("the mock wasm fixture is required for native/wasm parity");
-    let (wasm, _cache) = load_factory(&path).await;
-    for captured in [false, true] {
-        let attribute = if captured {
-            "__mock_validate_config_captured_cause__"
-        } else {
-            "__mock_validate_config_cause__"
-        };
-        let error = if captured {
-            NativeError::from_diagnostic(
-                ProviderErrorKind::ApiError,
-                std::io::Error::other(format!("original validation failure: {SECRET}")),
-            )
-        } else {
-            NativeError::api_error_caused_by(
-                "mock configuration request failed",
-                std::io::Error::other(SECRET),
-            )
-        }
-        .with_status(403);
-        let native = provider_config_error_fixture::NativeConfigErrorFactory(error);
-        let attributes = indexmap::IndexMap::from([(
-            attribute.into(),
-            Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(SECRET.into()))).into(),
-            )),
-        )]);
-        let config = resolved_provider_config("mock", attributes);
-        let mut results = Vec::new();
-        for factory in [&native as &dyn ProviderFactory, &wasm] {
-            let failure =
-                carina_core::executor::prepare_provider_ready_config(factory, &config).unwrap_err();
-            let error = failure.provider_error().unwrap();
-            let wire = error.to_wire();
-            let rendered = format!("{failure} {failure:?} {error} {error:?} {wire:?}");
-            assert!(!rendered.contains(SECRET), "{rendered}");
-            assert!(
-                !rendered.contains("original validation failure"),
-                "{rendered}"
-            );
-            assert!(
-                !rendered.contains("mock configuration request failed"),
-                "{rendered}"
-            );
-            assert_eq!(
-                wire.message,
-                "configuration containing a secret failed validation"
-            );
-            assert_eq!(
-                wire.cause.as_deref(),
-                if captured { None } else { Some("(secret)") }
-            );
-            results.push(serde_json::to_value(wire).unwrap());
-        }
-        assert_eq!(results[0], results[1]);
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn test_wasm_normalizer_rejects_missing_and_extra_state_keys_atomically() {
     let path = skip_if_no_wasm!();
     let (factory, _cache) = load_factory(&path).await;
@@ -6529,10 +6430,9 @@ async fn test_wasm_hydrate_read_state_round_trips_structural_redacted_secret() {
         .await
         .expect("normalizer should initialize");
     let secret: Value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
-            "wasm-wire-secret".into(),
-        )))
-        .into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("wasm-wire-secret".into()),
+        )),
     ));
     let persisted = PersistedValue::encode_provider_value(&secret, None)
         .expect("serialize test secret")
@@ -6705,7 +6605,9 @@ async fn test_wasm_hydrate_read_state_write_only_legacy_secret_plans_no_change()
     let desired = Resource::from_id(id.clone()).with_attribute(
         "__mock_write_only_secret__",
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(plaintext.into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String(plaintext.into()),
+            )),
         )),
     );
     let diff = carina_core::differ::diff_for_test(
@@ -7186,10 +7088,9 @@ async fn test_wasm_normalize_desired_preserves_secret() {
         .expect("normalizer should initialize");
 
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
-            "normalize-secret-plaintext".into(),
-        )))
-        .into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("normalize-secret-plaintext".into()),
+        )),
     ));
     let mut resource = Resource::with_provider("mock", "test.resource", "secret-normalize", None);
     resource

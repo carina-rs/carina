@@ -108,7 +108,9 @@ pub fn context(values: &[&str]) -> Context {
         desired.attributes.insert(
             format!("password_{index}"),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String((*value).into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String((*value).into()),
+                )),
             )),
         );
     }

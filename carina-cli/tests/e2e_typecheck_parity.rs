@@ -18,6 +18,7 @@
 //! itself also covers provider-availability regressions below, including
 //! terminal warnings, error severity, and exit codes on the same input as LSP.
 
+use carina_core::parser::ParseErrorLeaf;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -537,7 +538,7 @@ fn authored_expression_coalesce_cli_lsp_directory_parity() {
             "\"${a ?? 42}\"",
             "secret(a ?? 42)",
         ] {
-            let main = format!("let b = {expression}\n");
+            let main = format!("test.r.typed {{ plain = {expression} }}\n");
             let origin = if reverse {
                 "z-origin.crn"
             } else {
@@ -2832,11 +2833,11 @@ fn standalone_module_type_resolution_keeps_cli_location_and_lsp_range() {
     assert!(directory_failure.parse_error().is_some_and(|error| {
         matches!(
             error,
-            carina_core::parser::ParseError::UnresolvedDeclarationType {
+            carina_core::parser::ParseError::Leaf(ParseErrorLeaf::UnresolvedDeclarationType {
                 token,
                 line,
                 message,
-            } if *line == 2
+            }) if *line == 2
                 && token.name() == "NoSuchType"
                 && message == "unknown custom type 'NoSuchType'"
         )
@@ -7639,39 +7640,43 @@ fn secret_valued_exports_are_rejected_with_cli_lsp_parity() {
     let fixture = write_fixture(&[(
         "main.crn",
         r#"
-let s = secret("topsecretXYZ")
+let s = ("topsecretXYZ")
 
 exports {
-    direct: String = s
-    builtin: String = upper(s)
-    interpolated: String = "x-${s}"
+    direct: String = secret(s)
+    builtin: String = secret(upper(s))
+    interpolated: String = secret("x-${s}")
     inline_interpolated = "x-${secret("topsecretXYZ")}"
-    nested_list: list(String) = [s]
-    nested_map: map(String) = { key = s }
+    nested_list: list(String) = [secret(s)]
+    nested_map: map(String) = { key = secret(s) }
 }
 "#,
     )]);
     let engine = engine_with_schemas(SchemaRegistry::new());
 
     let lsp = lsp_diagnostics(&engine, &fixture, "main.crn");
-    let cli = cli_diagnostics(vec![], &fixture);
-
-    for name in [
-        "direct",
-        "builtin",
-        "interpolated",
-        "inline_interpolated",
-        "nested_list",
-        "nested_map",
-    ] {
-        let expected = format!("export '{name}' cannot hold a secret value");
-        assert!(
-            lsp.iter().any(|diagnostic| diagnostic.message == expected),
-            "LSP missing {expected:?}: {lsp:#?}",
-        );
-        assert!(
-            cli.iter().any(|diagnostic| diagnostic.contains(&expected)),
-            "CLI missing {expected:?}: {cli:#?}",
+    let cli = carina_cli::commands::validate::validate_diagnostics_with_factories(
+        &carina_core::paths::ResolvedPath::new(fixture.path()).unwrap(),
+        vec![],
+        Default::default(),
+    );
+    assert!(!cli.errors.is_empty(), "CLI must reject protected exports");
+    let errors = cli.json["errors"].as_array().unwrap();
+    let expected = carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message();
+    assert_eq!(lsp.len(), 6, "{lsp:#?}");
+    assert_eq!(errors.len(), lsp.len(), "{}", cli.json);
+    for (lsp, cli) in lsp.iter().zip(errors) {
+        assert_eq!(lsp.severity, Some(DiagnosticSeverity::ERROR));
+        assert_eq!(lsp.message, expected);
+        assert_eq!(cli["code"], "secret-position");
+        assert_eq!(serde_json::to_value(&lsp.code).unwrap(), cli["code"]);
+        assert_eq!(lsp.message, cli["message"]);
+        assert_eq!(
+            cli["location"]["range"],
+            serde_json::json!({
+                "start": { "line": lsp.range.start.line + 1, "column": lsp.range.start.character + 1 },
+                "end": { "line": lsp.range.end.line + 1, "column": lsp.range.end.character + 1 },
+            })
         );
     }
     assert!(
@@ -7680,9 +7685,15 @@ exports {
         "LSP leaked secret: {lsp:#?}",
     );
     assert!(
-        cli.iter()
-            .all(|diagnostic| !diagnostic.contains("topsecretXYZ")),
-        "CLI leaked secret: {cli:#?}",
+        cli.errors.iter().all(|diagnostic| {
+            !carina_cli::error::format_error_with_source_chain(diagnostic).contains("topsecretXYZ")
+        }),
+        "CLI human diagnostics leaked secret",
+    );
+    assert!(
+        !cli.json.to_string().contains("topsecretXYZ"),
+        "CLI leaked secret: {}",
+        cli.json,
     );
 }
 
@@ -8460,8 +8471,8 @@ fn failed_secret_attribute_matches_unwrapped_strict_cli_and_lsp_findings() {
         if !protected {
             let path = fixture.path().join("main.crn");
             let text = std::fs::read_to_string(&path).unwrap().replace(
-                &format!("secret(env(\"{MISSING}\"))"),
-                &format!("env(\"{MISSING}\")"),
+                &format!("secret(\"x-${{env(\"{MISSING}\")}}\")"),
+                &format!("\"x-${{env(\"{MISSING}\")}}\""),
             );
             std::fs::write(path, text).unwrap();
         }
@@ -8556,7 +8567,7 @@ fn invalid_sibling_attributes_are_both_reported_without_failed_input() {
     let fixture = round2_attribute_fixture("multi_attribute");
     let path = fixture.path().join("main.crn");
     let text = std::fs::read_to_string(&path).unwrap().replace(
-        r#""x-${secret(env("CARINA_KNOWLEDGE_MISSING_INPUT"))}""#,
+        "secret(\"x-${env(\"CARINA_KNOWLEDGE_MISSING_INPUT\")}\")",
         r#""available-parent""#,
     );
     assert!(!text.contains("env("), "{text}");

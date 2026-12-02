@@ -1,7 +1,7 @@
 //! Built-in functions for the Carina DSL
 //!
 //! Provides a registry of built-in functions that can be called from DSL expressions.
-//! Scalar functions take `&[KnownValue]` arguments and return typed evaluation errors.
+//! Ordinary dispatch accepts and returns admitted public values.
 //!
 //! ```compile_fail,E0308
 //! use carina_core::{builtins::evaluate_builtin_to_value,parser::ProviderContext,resource::Value};
@@ -49,6 +49,7 @@ pub use lookup::builtin_lookup;
 pub use map::builtin_map;
 
 use crate::eval_value::EvalValue;
+use crate::parser::ParseErrorLeaf;
 use crate::parser::ProviderContext;
 use crate::resolver::ResolutionError;
 use crate::resource::{BindingAddress, ConcreteValue, DeferredValue, NoPlaceholder, Value};
@@ -58,68 +59,29 @@ use crate::resource::{BindingAddress, ConcreteValue, DeferredValue, NoPlaceholde
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
     Secret,
+    Decrypt,
     Function(BuiltinFunction),
 }
 
 impl Builtin {
-    /// Dispatch both intrinsic construction and ordinary builtin handling here.
-    fn dispatch<
-        P: crate::resource::ValueKind,
-        B: BindingAddress,
-        R,
-        E: crate::resource::InsideSecret,
-    >(
-        self,
-        args: Vec<crate::resource::FunctionArgument<P, B>>,
-        prepare_secret: impl FnOnce(Value<P, B>) -> Result<Value<P, B>, E>,
-        wrap: impl FnOnce(Value<P, B>) -> R,
-        function: impl FnOnce(
-            BuiltinFunction,
-            Vec<crate::resource::FunctionArgument<P, B>>,
-        ) -> Result<R, E>,
-        invalid: impl Fn(String) -> E,
-    ) -> Result<R, E> {
-        match self {
-            Self::Secret => {
-                if args.len() != 1 {
-                    return Err(invalid(format!(
-                        "secret() expects 1 argument, got {}",
-                        args.len()
-                    )));
-                }
-                let argument = args.into_iter().next().expect("one argument");
-                let value = crate::value_walk::value_argument(argument)
-                    .ok_or_else(|| invalid("secret() expects a value argument".to_string()))?;
-                let value =
-                    prepare_secret(value).map_err(crate::resource::InsideSecret::inside_secret)?;
-                Ok(wrap(value.into_secret()))
-            }
-            Self::Function(name) => function(name, args),
-        }
-    }
-
     pub(crate) fn call<P: crate::resource::ValueKind, B: BindingAddress>(
         self,
         args: Vec<crate::resource::FunctionArgument<P, B>>,
         source_line: crate::resource::DiagnosticSourceLine,
-        prepare_secret: impl FnOnce(Value<P, B>) -> Result<Value<P, B>, crate::parser::ParseError>,
+        rejected_positions: impl FnOnce() -> crate::validation::secret_uses::SecretUseReport,
     ) -> Result<Value<P, B>, crate::parser::ParseError> {
-        self.dispatch(
+        let Self::Function(name) = self else {
+            return Err(crate::parser::ParseError::Leaf(
+                ParseErrorLeaf::ProtectedFile(
+                    crate::parser::ProtectedParseFailure::secret_positions(rejected_positions()),
+                ),
+            ));
+        };
+        Ok(Value::Deferred(DeferredValue::FunctionCall {
+            name,
             args,
-            prepare_secret,
-            |value| value,
-            |name, args| {
-                Ok(Value::Deferred(DeferredValue::FunctionCall {
-                    name,
-                    args,
-                    source_line,
-                }))
-            },
-            |message| crate::parser::ParseError::InvalidExpression {
-                line: source_line.get().unwrap_or(0),
-                message,
-            },
-        )
+            source_line,
+        }))
     }
 
     pub(crate) fn protect_parse_error(
@@ -128,20 +90,41 @@ impl Builtin {
         line: usize,
     ) -> crate::parser::ParseError {
         match self {
-            Self::Secret => error.inside_secret_at(line),
+            Self::Secret | Self::Decrypt => error.inside_secret_at(line),
             Self::Function(_) => error,
         }
     }
 }
 
-/// The value boundary peels, protects errors and rewraps the result together.
-fn evaluate_secret_arguments<B: BindingAddress>(
-    args: Vec<Value<NoPlaceholder, B>>,
+fn admit_builtin_argument<B: BindingAddress>(
+    argument: EvalValue<B>,
+) -> Result<crate::resource::PublicValue<NoPlaceholder, B>, ResolutionError> {
+    let public = argument.into_public_value().map_err(|error| match error {
+        crate::eval_value::EvalValueError::Secret(error) => ResolutionError::from(error),
+        other => ResolutionError::from(other.to_string()),
+    })?;
+    let expanded = public
+        .into_value()
+        .into_expanded()
+        .map_err(|error| ResolutionError::from(error.to_string()))?;
+    crate::resource::PublicValue::admit(expanded).map_err(Into::into)
+}
+
+fn admit_builtin_result<B: BindingAddress>(
+    value: Value<NoPlaceholder, B>,
+) -> Result<EvalValue<B>, ResolutionError> {
+    let public = crate::resource::PublicValue::admit(value)?;
+    Ok(EvalValue::from_expanded_value(public.into_value()))
+}
+
+/// Classify public arguments and re-admit the builtin result before installing it.
+fn evaluate_public_arguments<B: BindingAddress>(
+    args: Vec<crate::resource::PublicValue<NoPlaceholder, B>>,
     handler: impl FnOnce(
         &[crate::resource::knowledge::KnownValue<'_, NoPlaceholder, B>],
     ) -> Result<Value<NoPlaceholder, B>, ResolutionError>,
 ) -> Result<EvalValue<B>, ResolutionError> {
-    crate::resource::with_secret_values(args, |args| {
+    (|| {
         let arguments = args
             .iter()
             .map(|value| {
@@ -156,8 +139,8 @@ fn evaluate_secret_arguments<B: BindingAddress>(
             })
             .collect::<Result<Vec<_>, ResolutionError>>()?;
         handler(&arguments)
-    })
-    .map(EvalValue::from_expanded_value)
+    })()
+    .and_then(admit_builtin_result)
 }
 
 /// Builtins whose evaluation consumes classified collection shape.
@@ -188,10 +171,10 @@ impl ShapeBuiltin {
 
 fn evaluate_shape_arguments<B: BindingAddress>(
     name: ShapeBuiltin,
-    args: Vec<Value<NoPlaceholder, B>>,
+    args: Vec<crate::resource::PublicValue<NoPlaceholder, B>>,
     source_line: crate::resource::DiagnosticSourceLine,
 ) -> Result<EvalValue<B>, ResolutionError> {
-    crate::resource::with_secret_values(args, |args| {
+    (|| {
         use crate::resource::knowledge::KnowledgeContext;
         let arity = name.function().arity();
         if args.len() != arity {
@@ -224,8 +207,8 @@ fn evaluate_shape_arguments<B: BindingAddress>(
             })
             .collect::<Result<Vec<_>, _>>()?;
         dispatch_shape_knowledge(name, &knowledge, source_line)
-    })
-    .map(EvalValue::from_expanded_value)
+    })()
+    .and_then(admit_builtin_result)
 }
 
 fn dispatch_shape_knowledge<B: BindingAddress>(
@@ -373,7 +356,6 @@ macro_rules! register_builtins {
     (@known map, $handler:expr, $args:expr, $config:expr) => { dispatch_shape_knowledge(ShapeBuiltin::map,&$args.iter().cloned().map(crate::resource::knowledge::Classification::Known).collect::<Vec<_>>(),crate::resource::DiagnosticSourceLine::synthetic()) };
     (@known flatten, $handler:expr, $args:expr, $config:expr) => { dispatch_shape_knowledge(ShapeBuiltin::flatten,&$args.iter().cloned().map(crate::resource::knowledge::Classification::Known).collect::<Vec<_>>(),crate::resource::DiagnosticSourceLine::synthetic()) };
     (@known env, $handler:expr, $args:expr, $config:expr) => { $handler($args,&$config.environment).map_err(ResolutionError::from) };
-    (@known decrypt, $handler:expr, $args:expr, $config:expr) => { $handler($args,$config).map_err(ResolutionError::from) };
     (@known $name:ident, $handler:expr, $args:expr, $config:expr) => { $handler($args).map_err(ResolutionError::from) };
     (@evaluate length, $handler:expr, $lowered:expr, $config:expr, $line:expr) => { evaluate_shape_arguments(ShapeBuiltin::length, $lowered, $line) };
     (@evaluate keys, $handler:expr, $lowered:expr, $config:expr, $line:expr) => { evaluate_shape_arguments(ShapeBuiltin::keys, $lowered, $line) };
@@ -383,13 +365,10 @@ macro_rules! register_builtins {
     (@evaluate map, $handler:expr, $lowered:expr, $config:expr, $line:expr) => { evaluate_shape_arguments(ShapeBuiltin::map, $lowered, $line) };
     (@evaluate flatten, $handler:expr, $lowered:expr, $config:expr, $line:expr) => { evaluate_shape_arguments(ShapeBuiltin::flatten, $lowered, $line) };
     (@evaluate env, $handler:expr, $lowered:expr, $config:expr, $line:expr) => {
-        evaluate_secret_arguments($lowered, |args| $handler(args, &$config.environment).map_err(ResolutionError::from))
-    };
-    (@evaluate decrypt, $handler:expr, $lowered:expr, $config:expr, $line:expr) => {
-        evaluate_secret_arguments($lowered, |args| $handler(args, $config).map_err(ResolutionError::from))
+        evaluate_public_arguments($lowered, |args| $handler(args, &$config.environment).map_err(ResolutionError::from))
     };
     (@evaluate $name:ident, $handler:expr, $lowered:expr, $config:expr, $line:expr) => {
-        evaluate_secret_arguments($lowered, |args| $handler(args).map_err(ResolutionError::from))
+        evaluate_public_arguments($lowered, |args| $handler(args).map_err(ResolutionError::from))
     };
     (@collect [$($info:tt)*] [$($functions:tt)*]) => {
         register_builtins!(@generate [$($info)*] [$($functions)*]);
@@ -527,49 +506,32 @@ macro_rules! register_builtins {
             source_line: crate::resource::DiagnosticSourceLine,
         ) -> Result<EvalValue<B>, ResolutionError> {
             let builtin = Builtin::from_name(name).ok_or_else(|| format!("Unknown built-in function: {name}"))?;
-            let arity = builtin.arity();
+            let Builtin::Function(function) = builtin else {
+                return Err("secret-position: intrinsic requires a judged attribute position".into());
+            };
+            let arity = function.arity();
             if !args.is_empty() && args.len() < arity {
                 return Ok(EvalValue::closure(name, args.to_vec(), arity - args.len()));
             }
-            let lowered = args.iter().cloned().map(|arg| arg.into_expanded_value()
-                .map(crate::resource::FunctionArgument::from_value)
-                .map_err(|error| format!("{name}: {error}"))).collect::<Result<Vec<_>, _>>()?;
-            builtin.dispatch(lowered, Ok::<_, ResolutionError>, EvalValue::from_expanded_value, |function, args| {
-                let lowered = args.into_iter().map(|arg| arg.into_value().ok_or_else(|| format!("{name}: expected a value argument"))).collect::<Result<Vec<_>, _>>()?;
-                match function {
-                    $( BuiltinFunction::$name => register_builtins!(@evaluate $name, $handler, lowered, config, source_line), )*
-                }
-            }, ResolutionError::from)
+            let lowered = args.iter().cloned().map(admit_builtin_argument)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.with_context(format!("{name}: ")))?;
+            match function {
+                $( BuiltinFunction::$name => register_builtins!(@evaluate $name, $handler, lowered, config, source_line), )*
+            }
         }
 
-        /// Public alias that lowers an `EvalValue` result to a `Value`
-        /// for callers that don't care about the closure case (e.g.
-        /// LSP-style hover preview that just wants "what does this call
-        /// produce"). Returns `Err` if the call would produce a closure.
+        /// Evaluate an ordinary builtin across public argument/result boundaries.
         pub fn evaluate_builtin_to_value<B: BindingAddress>(
             name: &str,
-            args: &[crate::resource::knowledge::KnownValue<'_,NoPlaceholder,B>],
+            args: &[crate::resource::PublicValue<NoPlaceholder, B>],
             config: &ProviderContext,
-        ) -> Result<Value<NoPlaceholder, B>, ResolutionError> {
-            let builtin=Builtin::from_name(name).ok_or_else(||format!("Unknown built-in function: {name}"))?;
-            let arity=builtin.arity();
-            let protected=args.iter().any(|value|value.visit(|_|false,|_|true));
-            if !protected && args.len()==arity {
-                return match builtin {
-                    Builtin::Secret=>Ok(args[0].to_value().into_secret()),
-                    Builtin::Function(function)=>match function {
-                        $(BuiltinFunction::$name=>register_builtins!(@known $name,$handler,args,config),)*
-                    },
-                };
-            }
-            let eval_args: Vec<EvalValue<B>> = args
-                .iter()
-                .map(|value| value.to_value())
-                .map(EvalValue::from_expanded_value)
-                .collect();
+        ) -> Result<crate::resource::PublicValue<NoPlaceholder, B>, ResolutionError> {
+            let eval_args = args.iter().map(|value| EvalValue::from_expanded_value(value.as_value().clone())).collect::<Vec<_>>();
             let result = evaluate_builtin_with_config(name, &eval_args, config, crate::resource::DiagnosticSourceLine::synthetic())?;
-            result.into_expanded_value().map_err(ResolutionError::from)
+            crate::resource::PublicValue::admit(result.into_expanded_value().map_err(ResolutionError::from)?).map_err(Into::into)
         }
+
     };
     ($($entry:tt)*) => { register_builtins!(@collect [] [] $($entry)*); };
 }
@@ -585,7 +547,7 @@ register_builtins! {
         description: "Appends items to a list. Data-last: base_list |> concat(items).",
         result_typing: BuiltinResultTyping::List,
     },
-    decrypt(decrypt::builtin_decrypt_with_config, arity: 1) {
+    intrinsic decrypt(Decrypt, arity: 1) {
         signature: "decrypt(ciphertext: String, key?: String) -> Secret",
         description: "Decrypts ciphertext using the configured provider's encryption service (e.g., AWS KMS) and marks the result as secret. Key is optional when embedded in ciphertext.",
         result_typing: BuiltinResultTyping::SecretString,
@@ -853,195 +815,7 @@ pub(crate) fn value_type_name<B: BindingAddress>(value: &Value<NoPlaceholder, B>
 #[cfg(test)]
 mod tests {
 
-    use indexmap::IndexMap;
-
-    use super::evaluate_builtin_to_value_for_tests as evaluate_builtin_to_value;
     use super::*;
-
-    type Value = crate::resource::ExpandedValue;
-    type ConcreteValue = crate::resource::ExpandedConcreteValue;
-    type DeferredValue = crate::resource::ExpandedDeferredValue;
-
-    fn string(value: &str) -> Value {
-        Value::Concrete(ConcreteValue::String(value.into()))
-    }
-
-    fn secret(value: Value) -> Value {
-        Value::Deferred(DeferredValue::Secret(Box::new(value).into()))
-    }
-
-    #[test]
-    fn review3_registry_secret_argument_errors_never_expose_marker() {
-        let marker = "PRIVATE-REGISTRY-MARKER-4275";
-        let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
-        for builtin in builtin_functions() {
-            let arity = builtin_arity(builtin.name).unwrap();
-            // Include optional parameters declared by the same registry entry.
-            let parameters = builtin
-                .signature
-                .split_once('(')
-                .unwrap()
-                .1
-                .split_once(") ->")
-                .unwrap()
-                .0;
-            let maximum_arity = if parameters.is_empty() {
-                0
-            } else {
-                parameters.split(',').count()
-            };
-            assert!(maximum_arity >= arity, "{} registry arity", builtin.name);
-            for argument_count in arity..=maximum_arity {
-                for position in 0..argument_count {
-                    for shape in [
-                        secret(string(marker)),
-                        Value::Concrete(ConcreteValue::List(vec![secret(string(marker))])),
-                        Value::Concrete(ConcreteValue::Map(IndexMap::from([(
-                            "key".into(),
-                            secret(string(marker)),
-                        )]))),
-                    ] {
-                        let mut args = vec![string("public"); argument_count];
-                        args[position] = shape;
-                        if let Err(error) =
-                            super::evaluate_builtin_to_value(builtin.name,
-&(args).iter().map(|value|value.knowledge(&crate::resource::knowledge::KnowledgeContext::validation()).map(|proof| proof.into_classification()).unwrap().into_known().unwrap()).collect::<Vec<_>>(),
-&config)
-                        {
-                            for text in [error.to_string(), format!("{error:?}")] {
-                                assert!(
-                                    !text.contains(marker),
-                                    "{} argument {position}: {text}",
-                                    builtin.name
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn assert_secret_inner(actual: Value, expected: Value) {
-        assert_eq!(actual, secret(expected));
-    }
-
-    #[test]
-    fn review2_f1_nested_secrets_preserve_main_values_and_leaf_hashes() {
-        let list = Value::Concrete(ConcreteValue::List(vec![
-            string("public"),
-            secret(string("x")),
-        ]));
-        assert_eq!(
-            evaluate_builtin_to_value("length", std::slice::from_ref(&list)).unwrap(),
-            Value::Concrete(ConcreteValue::Int(2))
-        );
-        let map = Value::Concrete(ConcreteValue::Map(IndexMap::from([
-            ("a".into(), secret(string("x"))),
-            ("b".into(), string("y")),
-        ])));
-        assert_eq!(
-            evaluate_builtin_to_value("lookup", &[map, string("b"), string("")]).unwrap(),
-            string("y")
-        );
-        let result = evaluate_builtin_to_value(
-            "concat",
-            &[
-                Value::Concrete(ConcreteValue::List(vec![string("tail")])),
-                list.clone(),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            result,
-            Value::Concrete(ConcreteValue::List(vec![
-                string("public"),
-                secret(string("x")),
-                string("tail")
-            ]))
-        );
-        let json = crate::value::value_to_json(&result).unwrap();
-        assert_eq!(json[0], "public");
-        assert_eq!(json[2], "tail");
-        let hash = crate::resource::RedactedSecretHash::from_encoded_digest(
-            json[1]["$secret"].as_str().unwrap(),
-        )
-        .unwrap();
-        // origin/main canonical_secret_hash_material(String("x")) is JSON string bytes.
-        assert!(hash.verify(br#""x""#));
-    }
-
-    #[test]
-    fn review2_f6_nested_errors_preserve_public_reasons_and_hide_derived_strings() {
-        let nested = Value::Concrete(ConcreteValue::List(vec![secret(string("private-prefix"))]));
-        assert_eq!(
-            evaluate_builtin_to_value("join", &[string("-"), nested.clone(), string("extra")])
-                .unwrap_err(),
-            "join() expects 2 arguments (separator, list), got 3"
-        );
-        assert_eq!(
-            evaluate_builtin_to_value("join", &[Value::Concrete(ConcreteValue::Int(1)), nested])
-                .unwrap_err(),
-            "join() first argument must be a string, got Int"
-        );
-        let maps = Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
-            ConcreteValue::Map(IndexMap::from([("a".into(), secret(string("x")))])),
-        )]));
-        assert_eq!(
-            evaluate_builtin_to_value("map", &[string(".missing"), maps]).unwrap_err(),
-            "map(): field 'missing' not found in map element"
-        );
-        assert_eq!(
-            evaluate_builtin_to_value(
-                "cidr_subnet",
-                &[
-                    string("bad"),
-                    Value::Concrete(ConcreteValue::Int(1)),
-                    Value::Concrete(ConcreteValue::Int(0))
-                ]
-            )
-            .unwrap_err(),
-            "cidr_subnet() invalid CIDR format: 'bad' (expected 'address/prefix')"
-        );
-        let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
-        let error = crate::parser::parse_file(
-            "let value = cidr_subnet(join('', [secret('private-prefix')]), 1, 0)",
-            std::path::Path::new("test.crn"),
-            &config,
-        )
-        .and_then(|mut parsed| {
-            crate::parser::resolve_resource_refs_with_config(&mut parsed, &config)?;
-            Ok(parsed)
-        })
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "test.crn:1:5: Invalid expression at line 1: cidr_subnet(): invalid value inside secret(...)"
-        );
-        assert!(!format!("{error:?} {error}").contains("private-prefix"));
-    }
-
-    #[test]
-    fn secret_origin_4275_round2_builtin_handler_errors_are_masked() {
-        let integer = 9_007_199_254_740_993;
-        let args = [
-            secret(Value::Concrete(ConcreteValue::Int(integer))),
-            Value::Concrete(ConcreteValue::Float(crate::finite(0.5))),
-        ];
-        let error = evaluate_builtin_to_value("max", &args).unwrap_err();
-        assert!(!error.contains(&integer.to_string()), "{error}");
-        assert_eq!(error, crate::resource::INSIDE_SECRET_MESSAGE);
-
-        let public_args = [
-            Value::Concrete(ConcreteValue::Int(integer)),
-            args[1].clone(),
-        ];
-        let public_error = evaluate_builtin_to_value("max", &public_args).unwrap_err();
-        assert!(
-            public_error.contains(&integer.to_string()),
-            "{public_error}"
-        );
-    }
 
     #[test]
     fn test_registry_and_dispatch_are_in_sync() {
@@ -1116,142 +890,5 @@ mod tests {
                 .to_string()
                 .contains("Unknown built-in function: nonexistent_function")
         );
-    }
-
-    #[test]
-    fn builtins_evaluate_secret_inputs_and_propagate_the_secret_wrapper() {
-        let cases = [
-            ("upper", vec![secret(string("hello"))], string("HELLO")),
-            ("lower", vec![secret(string("HELLO"))], string("hello")),
-            ("trim", vec![secret(string("  hello  "))], string("hello")),
-            (
-                "replace",
-                vec![string("old"), string("new"), secret(string("old-value"))],
-                string("new-value"),
-            ),
-            (
-                "split",
-                vec![string("-"), secret(string("a-b"))],
-                Value::Concrete(ConcreteValue::List(vec![string("a"), string("b")])),
-            ),
-            (
-                "length",
-                vec![secret(string("hello"))],
-                Value::Concrete(ConcreteValue::Int(5)),
-            ),
-            (
-                "lookup",
-                vec![
-                    Value::Concrete(ConcreteValue::Map(IndexMap::from([(
-                        "key".to_string(),
-                        string("value"),
-                    )]))),
-                    secret(string("key")),
-                    string("default"),
-                ],
-                string("value"),
-            ),
-            (
-                "cidr_subnet",
-                vec![
-                    secret(string("10.0.0.0/16")),
-                    Value::Concrete(ConcreteValue::Int(8)),
-                    Value::Concrete(ConcreteValue::Int(1)),
-                ],
-                string("10.0.1.0/24"),
-            ),
-        ];
-
-        for (name, args, expected) in cases {
-            let actual = evaluate_builtin_to_value(name, &args)
-                .unwrap_or_else(|error| panic!("{name} failed: {error}"));
-            assert_secret_inner(actual, expected);
-        }
-    }
-
-    #[test]
-    fn decrypt_accepts_a_secret_from_another_decrypt_without_double_wrapping() {
-        let config = ProviderContext {
-            decryptor: Some(std::sync::Arc::new(|ciphertext, _| {
-                Ok(format!("plain:{ciphertext}"))
-            })),
-            resource_types: Default::default(),
-            ..crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty())
-        };
-        let first =
-            evaluate_builtin_with_config_to_value("decrypt", &[string("ciphertext")], &config)
-                .expect("first decrypt");
-
-        let second = evaluate_builtin_with_config_to_value("decrypt", &[first], &config)
-            .expect("second decrypt");
-
-        assert_secret_inner(second, string("plain:plain:ciphertext"));
-    }
-
-    #[test]
-    fn secret_input_errors_are_masked_without_exposing_values() {
-        let marker = "hunter2SECRET";
-        let cases = [
-            (
-                "cidr_subnet newbits range",
-                "cidr_subnet",
-                vec![
-                    string("10.0.0.0/16"),
-                    secret(Value::Concrete(ConcreteValue::Int(424_242))),
-                    Value::Concrete(ConcreteValue::Int(0)),
-                ],
-                crate::resource::INSIDE_SECRET_MESSAGE,
-                "424242",
-            ),
-            (
-                "join arity",
-                "join",
-                vec![
-                    secret(string(marker)),
-                    Value::Concrete(ConcreteValue::List(vec![])),
-                    string("extra"),
-                ],
-                crate::resource::INSIDE_SECRET_MESSAGE,
-                marker,
-            ),
-            (
-                "map accessor",
-                "map",
-                vec![
-                    secret(string(marker)),
-                    Value::Concrete(ConcreteValue::List(vec![])),
-                ],
-                crate::resource::INSIDE_SECRET_MESSAGE,
-                marker,
-            ),
-        ];
-
-        for (case, name, args, reason, forbidden) in cases {
-            let error = match evaluate_builtin_to_value(name, &args) {
-                Ok(value) => panic!("{case} unexpectedly returned {value:?}"),
-                Err(error) => error,
-            };
-            assert!(error.contains(reason), "{case}: {error}");
-            assert!(!error.contains(forbidden), "{case} leaked input: {error}");
-            assert!(
-                !error.contains("failed for a secret input"),
-                "{case} hid the actual reason: {error}",
-            );
-        }
-    }
-
-    #[test]
-    fn secret_collection_errors_do_not_expose_nested_plaintext() {
-        let marker = "nested-hunter2SECRET";
-        let secret_map = secret(Value::Concrete(ConcreteValue::Map(IndexMap::from([(
-            marker.to_string(),
-            Value::Concrete(ConcreteValue::Map(IndexMap::new())),
-        )]))));
-
-        let error = evaluate_builtin_to_value("map", &[string(".missing"), secret_map])
-            .expect_err("missing field must fail");
-
-        assert_eq!(error, crate::resource::INSIDE_SECRET_MESSAGE);
-        assert!(!error.contains(marker), "nested secret leaked: {error}");
     }
 }

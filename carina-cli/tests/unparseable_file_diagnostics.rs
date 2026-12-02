@@ -87,7 +87,9 @@ fn round13_unparseable_secret_files_expose_only_kind_and_position() {
             .protected_failure()
             .expect("only kind and position survive");
         assert_eq!(value["errors"].as_array().unwrap().len(), 1);
-        assert_eq!(value["errors"][0]["message"], failure.kind().to_string());
+        let projected = error.diagnostics(None, carina_core::parser::ParseDiagnosticStyle::Machine);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(value["errors"][0]["message"], projected[0].message());
         assert_eq!(findings[0].message, failure.to_string());
         assert!(String::from_utf8_lossy(&human.stderr).contains(&failure.to_string()));
         let rendered = format!(

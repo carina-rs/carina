@@ -6,6 +6,8 @@ provider awscc {
   region = awscc.Region.ap_northeast_1
 }
 
+let policy = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+
 let unrelated = awscc.elasticloadbalancingv2.Listener {
   default_actions = [
     {
@@ -15,7 +17,7 @@ let unrelated = awscc.elasticloadbalancingv2.Listener {
       }
     },
   ]
-  ssl_policy = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  ssl_policy = policy
 }
 
 let rotated = awscc.elasticloadbalancingv2.Listener {
@@ -27,7 +29,7 @@ let rotated = awscc.elasticloadbalancingv2.Listener {
       }
     },
   ]
-  ssl_policy = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  ssl_policy = policy
 }
 
 let replacement = awscc.elasticloadbalancingv2.Listener {
@@ -39,7 +41,7 @@ let replacement = awscc.elasticloadbalancingv2.Listener {
       }
     },
   ]
-  ssl_policy = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  ssl_policy = policy
   port       = 8443
 }
 
@@ -52,13 +54,13 @@ let replacement_same_secret = awscc.elasticloadbalancingv2.Listener {
       }
     },
   ]
-  ssl_policy = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  ssl_policy = policy
   port       = 8443
 }
 
 exports {
-  unrelated_policy               = unrelated.ssl_policy
-  rotated_policy                 = rotated.ssl_policy
-  replacement_policy             = replacement.ssl_policy
-  replacement_same_secret_policy = replacement_same_secret.ssl_policy
+  unrelated_policy               = unrelated.default_actions[0].authenticate_oidc_config.issuer
+  rotated_policy                 = rotated.default_actions[0].authenticate_oidc_config.issuer
+  replacement_policy             = replacement.default_actions[0].authenticate_oidc_config.issuer
+  replacement_same_secret_policy = replacement_same_secret.default_actions[0].authenticate_oidc_config.issuer
 }

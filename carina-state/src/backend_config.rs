@@ -128,6 +128,13 @@ impl BackendConfig {
                     ),
                 ]
                 .into_iter()
+                .map(|(key, value)| {
+                    (
+                        key,
+                        carina_core::resource::PublicValue::admit(value)
+                            .expect("backend settings are public scalars"),
+                    )
+                })
                 .collect(),
                 attribute_spans: Default::default(),
             },
@@ -162,7 +169,16 @@ impl BackendConfig {
                 }
                 parser::BackendConfig {
                     backend_type: S3_BACKEND_TYPE.to_string(),
-                    attributes: attributes.into(),
+                    attributes: attributes
+                        .into_iter()
+                        .map(|(key, value)| {
+                            (
+                                key,
+                                carina_core::resource::PublicValue::admit(value)
+                                    .expect("backend settings are public scalars"),
+                            )
+                        })
+                        .collect(),
                     attribute_spans: Default::default(),
                 }
             }
@@ -175,7 +191,15 @@ impl BackendConfig {
                 });
                 parser::BackendConfig {
                     backend_type: LOCAL_BACKEND_TYPE.to_string(),
-                    attributes: attributes.collect(),
+                    attributes: attributes
+                        .map(|(key, value)| {
+                            (
+                                key,
+                                carina_core::resource::PublicValue::admit(value)
+                                    .expect("backend settings are public scalars"),
+                            )
+                        })
+                        .collect(),
                     attribute_spans: Default::default(),
                 }
             }
@@ -237,6 +261,13 @@ impl S3BackendSettings {
                 ),
             ]
             .into_iter()
+            .map(|(key, value)| {
+                (
+                    key,
+                    carina_core::resource::PublicValue::admit(value)
+                        .expect("backend settings are public scalars"),
+                )
+            })
             .collect(),
             attribute_spans: Default::default(),
         };
@@ -671,11 +702,17 @@ mod tests {
 
         let projected = resolved.to_parser_config();
         assert_eq!(
-            projected.attributes.get("encrypt"),
+            projected
+                .attributes
+                .get("encrypt")
+                .map(|value| value.as_value()),
             Some(&Value::Concrete(ConcreteValue::Bool(false)))
         );
         assert_eq!(
-            projected.attributes.get("auto_create"),
+            projected
+                .attributes
+                .get("auto_create")
+                .map(|value| value.as_value()),
             Some(&Value::Concrete(ConcreteValue::Bool(false)))
         );
     }

@@ -1,23 +1,53 @@
 //! Buffer syntax errors and local style lints. No raw constructor is visible
 //! to analysis checks; merged findings must enter `render_merged`.
 use super::*;
+#[cfg(test)]
+use carina_core::parser::ParseErrorLeaf;
 
-pub(super) fn render_document_parse_error(doc: &Document) -> Option<Diagnostic> {
+pub(super) fn render_document_parse_errors(doc: &crate::document::Document) -> Vec<Diagnostic> {
     doc.parse_error()
-        .map(|error| parse_error_in_document(doc, error))
+        .map(|error| render_parse_errors(doc, error))
+        .unwrap_or_default()
+}
+
+pub(super) fn render_parse_errors(
+    doc: &crate::document::Document,
+    error: &ParseError,
+) -> Vec<Diagnostic> {
+    error
+        .diagnostics(
+            Some(doc.source_file()),
+            carina_core::parser::ParseDiagnosticStyle::EditorBuffer,
+        )
+        .into_iter()
+        .filter_map(|finding| render_parse_diagnostic(doc, finding))
+        .collect()
+}
+
+pub(super) fn render_parse_diagnostic(
+    doc: &crate::document::Document,
+    finding: carina_core::parser::ParseDiagnostic,
+) -> Option<Diagnostic> {
+    if finding.file().is_some_and(|file| file != doc.source_file()) {
+        return None;
+    }
+    let mut diagnostic = parse_diagnostic_to_lsp(finding);
+    diagnostic.range = Range::new(
+        parser_position(
+            doc,
+            diagnostic.range.start.line,
+            diagnostic.range.start.character,
+        ),
+        parser_position(
+            doc,
+            diagnostic.range.end.line,
+            diagnostic.range.end.character,
+        ),
+    );
+    Some(diagnostic)
 }
 
 /// Create a `Diagnostic` on a single line with the standard "carina" source.
-pub(super) fn protected_parse_error(
-    protected: crate::document::ProtectedDocumentDiagnostic,
-) -> Diagnostic {
-    carina_diagnostic_range(
-        protected.range,
-        DiagnosticSeverity::ERROR,
-        protected.failure.to_string(),
-    )
-}
-
 fn carina_diagnostic(
     line: u32,
     start_col: u32,
@@ -58,29 +88,12 @@ fn carina_diagnostic_range(
     }
 }
 
-fn parser_position(doc: &Document, line: u32, column: u32) -> Position {
+fn parser_position(doc: &crate::document::Document, line: u32, column: u32) -> Position {
     Position::new(
         line,
         doc.scalar_utf16_column(line, column as usize)
             .unwrap_or(column),
     )
-}
-
-fn parse_error_in_document(doc: &Document, error: &ParseError) -> Diagnostic {
-    let mut diagnostic = parse_error_to_diagnostic(error);
-    diagnostic.range = Range::new(
-        parser_position(
-            doc,
-            diagnostic.range.start.line,
-            diagnostic.range.start.character,
-        ),
-        parser_position(
-            doc,
-            diagnostic.range.end.line,
-            diagnostic.range.end.character,
-        ),
-    );
-    diagnostic
 }
 
 impl DiagnosticEngine {
@@ -218,70 +231,43 @@ impl DiagnosticEngine {
     }
 }
 
-pub(super) fn parse_error_message(error: &ParseError) -> String {
-    parse_error_to_diagnostic(error).message
+fn parse_diagnostic_to_lsp(finding: carina_core::parser::ParseDiagnostic) -> Diagnostic {
+    let range = finding.range().map_or_else(Range::default, |span| {
+        Range::new(
+            Position::new(
+                span.start_line.saturating_sub(1) as u32,
+                span.start_column.saturating_sub(1) as u32,
+            ),
+            Position::new(
+                span.end_line.saturating_sub(1) as u32,
+                span.end_column.saturating_sub(1) as u32,
+            ),
+        )
+    });
+    let (message, code) = match finding {
+        carina_core::parser::ParseDiagnostic::Finding(finding) => (
+            finding.message().to_string(),
+            Some(tower_lsp::lsp_types::NumberOrString::String(
+                finding.code().into(),
+            )),
+        ),
+        carina_core::parser::ParseDiagnostic::Parser(parser) => (parser.into_parts().0, None),
+    };
+    let mut diagnostic = carina_diagnostic_range(range, DiagnosticSeverity::ERROR, message);
+    diagnostic.code = code;
+    diagnostic
 }
 
-fn parse_error_to_diagnostic(error: &ParseError) -> Diagnostic {
-    match error {
-        ParseError::Located { error, .. } => return parse_error_to_diagnostic(error),
-        ParseError::AtElement(finding) => return parse_error_to_diagnostic(finding.detail()),
-        _ => {}
-    }
-    let range = match error {
-        ParseError::Syntax(pest_error) => {
-            let (line, col) = match pest_error.line_col {
-                pest::error::LineColLocation::Pos(position)
-                | pest::error::LineColLocation::Span(position, _) => position,
-            };
-            Range::new(
-                Position::new(line.saturating_sub(1) as u32, col.saturating_sub(1) as u32),
-                Position::new(line.saturating_sub(1) as u32, col as u32),
-            )
-        }
-        _ if error.diagnostic_range().is_some() => {
-            let span = error.diagnostic_range().expect("range was checked");
-            Range::new(
-                Position::new(
-                    span.start_line.saturating_sub(1) as u32,
-                    span.start_column.saturating_sub(1) as u32,
-                ),
-                Position::new(
-                    span.end_line.saturating_sub(1) as u32,
-                    span.end_column.saturating_sub(1) as u32,
-                ),
-            )
-        }
-        ParseError::InsideSecret { line }
-        | ParseError::SecretInConstraint { line }
-        | ParseError::InvalidExpression { line, .. }
-        | ParseError::InvalidAuthoredExpression { line, .. }
-        | ParseError::Evaluation { line, .. }
-        | ParseError::InvalidFloatLiteral { line, .. }
-        | ParseError::InterpolationNotAllowedInLiteralString { line }
-        | ParseError::UnboundLoopRead {
-            line, span: None, ..
-        }
-        | ParseError::InvalidResourceIdentity { line, .. } => Range::new(
-            Position::new(line.saturating_sub(1) as u32, 0),
-            Position::new(line.saturating_sub(1) as u32, 100),
-        ),
-        ParseError::DuplicateBinding { line, .. }
-        | ParseError::UndefinedIdentifier {
-            line, span: None, ..
-        } => Range::new(
-            Position::new(line.saturating_sub(1) as u32, 0),
-            Position::new(line.saturating_sub(1) as u32, 0),
-        ),
-        _ => Range::default(),
-    };
-    let message = match error {
-        // Preserve the editor's existing syntax presentation. The JSON report
-        // uses the source-free projection of the same parser error.
-        ParseError::Syntax(error) => error.to_string(),
-        _ => error.diagnostic_message(),
-    };
-    carina_diagnostic_range(range, DiagnosticSeverity::ERROR, message)
+#[cfg(test)]
+fn parse_error_to_diagnostics(error: &ParseError) -> Vec<Diagnostic> {
+    error
+        .diagnostics(
+            None,
+            carina_core::parser::ParseDiagnosticStyle::EditorBuffer,
+        )
+        .into_iter()
+        .map(parse_diagnostic_to_lsp)
+        .collect()
 }
 
 #[cfg(test)]
@@ -501,17 +487,17 @@ mod tests {
         >::InvalidStage {
             operation: "known-value projection",
         };
-        let typed = carina_core::parser::ParseError::Evaluation {
+        let typed = carina_core::parser::ParseError::Leaf(ParseErrorLeaf::Evaluation {
             line: 7,
             error: Box::new(cause.into()),
-        };
-        let original = carina_core::parser::ParseError::InvalidExpression {
+        });
+        let original = carina_core::parser::ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: 7,
             message: "known-value projection is not valid at this resolution boundary".into(),
-        };
+        });
         assert_eq!(
-            super::parse_error_to_diagnostic(&typed),
-            super::parse_error_to_diagnostic(&original)
+            super::parse_error_to_diagnostics(&typed),
+            super::parse_error_to_diagnostics(&original)
         );
     }
     use super::*;
@@ -542,7 +528,9 @@ mod tests {
                     &context,
                 )
                 .unwrap_err();
-                let diagnostic = super::parse_error_to_diagnostic(&error);
+                let diagnostics = super::parse_error_to_diagnostics(&error);
+                assert_eq!(diagnostics.len(), 1);
+                let diagnostic = &diagnostics[0];
                 assert_eq!(diagnostic.range.start.line, line);
                 assert!(
                     diagnostic.message.contains("float"),

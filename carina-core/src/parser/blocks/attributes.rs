@@ -36,7 +36,7 @@ fn parse_boundary_expression(
         };
         return Ok(BoundaryExpression::Handle(handle));
     }
-    eval.into_value()
+    eval.into_public_value()
         .map(BoundaryExpression::Value)
         .map_err(|error| ParseError::from_eval_value(error, line))
 }
@@ -186,7 +186,9 @@ pub(in crate::parser) fn parse_arguments_block(
                 arguments.push(ArgumentParameter {
                     name,
                     static_type: type_expr,
-                    default,
+                    default: default
+                        .map(crate::resource::PublicValue::admit)
+                        .transpose()?,
                     description,
                     validations,
                 });

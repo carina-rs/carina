@@ -15,16 +15,7 @@ async fn prepare_parsed_unique_list(
     expression: &str,
     entry: UniqueListEntry,
 ) -> Result<(), ProviderPreparationError> {
-    let parser = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
-    let mut parsed = crate::parser::parse(&format!("let value = {expression}"), &parser).unwrap();
-    crate::parser::resolve_resource_refs_with_config(&mut parsed, &parser).unwrap();
-    let value = parsed
-        .variables
-        .shift_remove("value")
-        .unwrap()
-        .resolve_root(&crate::resource::RootScope::new())
-        .into_expanded()
-        .unwrap();
+    let value = crate::parser::observed_expression_for_test(expression);
     let mut schemas = SchemaRegistry::new();
     for schema in [
         DraftSchema::new("UniqueStrings"),
@@ -160,10 +151,12 @@ async fn dispatch_unique_string_list_data_source_ordinary_duplicate() {
 #[test]
 fn prepared_data_source_attributes_identity_batch_keeps_debug_mask() {
     let parser = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
-    let parsed =
-        crate::parser::parse("let value = secret('normalization-private-token')", &parser).unwrap();
-    let value = parsed.variables["value"]
-        .clone()
+    let parsed = crate::parser::parse(
+        "mock.test.fixture { value = secret('normalization-private-token') }",
+        &parser,
+    )
+    .unwrap();
+    let value = (parsed.resources[0].attributes["value"].clone())
         .resolve_root(&crate::resource::RootScope::new())
         .into_expanded()
         .unwrap();
@@ -210,11 +203,13 @@ async fn dispatch_secret_schema_failures_keep_exact_boundary_messages() {
     use crate::schema::{PatternMatch, PatternSpec, legacy_validator};
 
     let parser = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
-    let mut parsed =
-        crate::parser::parse("let value = secret('dispatch-private-token')", &parser).unwrap();
+    let mut parsed = crate::parser::parse(
+        "mock.test.fixture { value = secret('dispatch-private-token') }",
+        &parser,
+    )
+    .unwrap();
     crate::parser::resolve_resource_refs_with_config(&mut parsed, &parser).unwrap();
-    let value = parsed.variables["value"]
-        .clone()
+    let value = (parsed.resources[0].attributes["value"].clone())
         .resolve_root(&crate::resource::RootScope::new())
         .into_expanded()
         .unwrap();

@@ -1,5 +1,6 @@
 //! Admission of evaluation errors at their grammar-owned protection boundary.
 use super::{ParseError, PreprocessedFile, ProtectedParseFailure, Rule};
+use crate::parser::ParseErrorLeaf;
 use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
 /// Retained by deferred checks as well as immediate AST lowering. Positions are
@@ -142,8 +143,8 @@ impl EvaluationSite {
         match &self.scope {
             Scope::Public => evaluate().map_err(|error| EvaluationError(Failure::Public(error))),
             Scope::Protected { positions, anchor } => {
-                // This branch cannot return or retain an arbitrary ParseError.
-                // New parser variants are discarded without formatting them.
+                // Only source-free position findings survive intact. Other
+                // parser variants are discarded without formatting them.
                 protected_evaluation(evaluate, || {
                     let start = positions.original_position(anchor.start);
                     let end = positions.original_position(anchor.end);
@@ -162,7 +163,13 @@ fn protected_evaluation<T>(
     evaluate: impl FnOnce() -> Result<T, ParseError>,
     failure: impl FnOnce() -> ProtectedParseFailure,
 ) -> Result<T, ProtectedParseFailure> {
-    evaluate().map_err(|_| failure())
+    evaluate().map_err(|error| {
+        if let Some(report) = error.secret_position_report() {
+            ProtectedParseFailure::secret_positions(report.clone())
+        } else {
+            failure()
+        }
+    })
 }
 
 /// Only this module can construct an admitted result. Its protected arm has
@@ -176,7 +183,7 @@ impl From<EvaluationError> for ParseError {
     fn from(error: EvaluationError) -> Self {
         match error.0 {
             Failure::Public(error) => error,
-            Failure::Protected(error) => Self::ProtectedFile(error),
+            Failure::Protected(error) => Self::Leaf(ParseErrorLeaf::ProtectedFile(error)),
         }
     }
 }
@@ -236,14 +243,22 @@ mod tests {
             .evaluation
             .clone();
         let error = captured
-            .evaluate::<()>(|| Err(ParseError::UserFunctionError("CANARY".into())))
+            .evaluate::<()>(|| {
+                Err(ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
+                    "CANARY".into(),
+                )))
+            })
             .map_err(ParseError::from)
             .unwrap_err();
         assert!(error.protected_failure().is_some(), "{error:?}");
         assert!(!format!("{error:?}").contains("CANARY"));
         let public = ctx
             .evaluation_site_at(&location)
-            .evaluate::<()>(|| Err(ParseError::UserFunctionError("public error".into())))
+            .evaluate::<()>(|| {
+                Err(ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
+                    "public error".into(),
+                )))
+            })
             .map_err(ParseError::from)
             .unwrap_err();
         assert_eq!(

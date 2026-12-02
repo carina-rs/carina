@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::output_style::Colorize;
 
-use carina_core::config_loader::load_configuration_for_bootstrap;
+use carina_core::config_loader::load_configuration_for_bootstrap_report;
 #[cfg(test)]
 use carina_core::config_loader::load_configuration_with_config;
 use carina_core::parser::ProviderContext;
@@ -17,6 +17,8 @@ use carina_core::hint::ProjectCommand;
 
 #[derive(Debug, thiserror::Error)]
 pub enum InitError {
+    #[error("{}", .0.display_with_context("Failed to load configuration"))]
+    ConfigurationLoad(Box<carina_core::config_loader::ConfigurationLoadFailure>),
     #[error(transparent)]
     AcceptedEgress(#[from] carina_provider_resolver::AcceptedEgressSourceError),
     #[error(transparent)]
@@ -97,12 +99,12 @@ async fn run_init_with_provider_resolver(
     let base_dir = path;
 
     let provider_context = ProviderContext::new(environment);
-    let loaded = load_configuration_for_bootstrap(
+    let loaded = load_configuration_for_bootstrap_report(
         path,
         &provider_context,
         &carina_core::schema::SchemaRegistry::new(),
     )
-    .map_err(|e| format!("Failed to load configuration: {e}"))?;
+    .map_err(|error| InitError::ConfigurationLoad(Box::new(error)))?;
 
     // `source` is a kind-level property — only the kind's default
     // instance carries it. Named instances declared as

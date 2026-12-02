@@ -2373,7 +2373,7 @@ mod tests {
     fn public_comparison_hash(material: &crate::resource::Value) -> Value {
         crate::value::PersistedValue::encode_desired_value(
             &crate::resource::Value::Deferred(crate::resource::DeferredValue::Secret(
-                Box::new(material.clone()).into(),
+                crate::resource::SecretPayload::from_observation(material.clone()),
             )),
             None,
         )
@@ -2632,7 +2632,9 @@ mod tests {
         ));
         let hash = public_comparison_hash(&material);
         let desired = crate::resource::state_value_snapshot(&crate::resource::Value::Deferred(
-            crate::resource::DeferredValue::Secret(Box::new(material).into()),
+            crate::resource::DeferredValue::Secret(
+                crate::resource::SecretPayload::from_observation(material),
+            ),
         ));
         assert!(type_aware_equal(
             &desired,
@@ -2664,7 +2666,9 @@ mod tests {
         );
         let hash =
             crate::value::redact_secrets_in_value(&crate::resource::ExpandedValue::Deferred(
-                crate::resource::ExpandedDeferredValue::Secret(Box::new(plaintext).into()),
+                crate::resource::ExpandedDeferredValue::Secret(
+                    crate::resource::SecretPayload::from_observation(plaintext),
+                ),
             ))
             .unwrap();
         let material = Value::Concrete(ConcreteValue::Map(IndexMap::from([(
@@ -2678,7 +2682,9 @@ mod tests {
             if error.path() == "comparison.secret.opaque")
         );
 
-        let secret = Value::Deferred(DeferredValue::Secret(Box::new(material).into()));
+        let secret = Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(material),
+        ));
         let schema = crate::differ::exact_comparison_schema_for_tests();
         let witnesses = crate::references::prepare_empty_for_tests();
         let resource = crate::resource::ResourceId::with_identity("test.Resource", "example");

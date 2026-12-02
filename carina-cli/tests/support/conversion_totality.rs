@@ -150,7 +150,7 @@ pub fn fixture(position: Position, known_schema: bool, invalid: bool, converted:
         Position::Union => (String::new(), format!("choice = {expression}")),
         Position::Secret => (
             String::new(),
-            format!("attr = {}", cast(&format!("(secret({value}))"))),
+            format!("attr = {}", cast(&format!("secret({value})"))),
         ),
     };
     let kind = if known_schema {

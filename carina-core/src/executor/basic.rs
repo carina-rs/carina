@@ -1815,29 +1815,27 @@ mod assert_known_attribute_tests {
 
     #[test]
     fn review2_f8_nested_secret_unresolved_binding_does_not_name_private_producer() {
-        let value = Value::Deferred(DeferredValue::FunctionCall {
-            name: crate::builtins::BuiltinFunction::upper,
-            args: vec![
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::root_resource_ref(
-                        "private_producer",
-                        "private_attr",
-                        vec![],
-                    ))
-                    .into(),
-                ))
-                .into(),
-            ],
-            source_line: 0.into(),
-        });
+        let value = Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(Value::Deferred(
+                DeferredValue::FunctionCall {
+                    name: crate::builtins::BuiltinFunction::upper,
+                    args: vec![
+                        (Value::root_resource_ref("private_producer", "private_attr", vec![]))
+                            .try_into()
+                            .unwrap(),
+                    ],
+                    source_line: 0.into(),
+                },
+            )),
+        ));
         let bindings = bindings_with("private_producer", BindingValueSource::Upstream);
         let error = assert_known_attribute(&value, "password", &bindings).unwrap_err();
         let rendered = crate::executor::render_error_chain(error.as_error());
         assert!(!rendered.contains("private_"), "{rendered}");
         assert!(!format!("{error:?}").contains("private_"));
-        assert!(
-            rendered.contains("password") && rendered.contains("upper"),
-            "{rendered}"
+        assert_eq!(
+            rendered,
+            "Attribute 'password': invalid value inside secret(...)\ncaused by: invalid value inside secret(...)"
         );
     }
 
@@ -1846,10 +1844,9 @@ mod assert_known_attribute_tests {
         let path = AccessPath::with_fields("network", "vpc", vec!["vpc_id".into()])
             .resolve_root_for_test();
         let value: Value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamExport { path },
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Deferred(
+                DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport { path }),
+            )),
         ));
         let error = assert_known_attribute(&value, "password", &empty_bindings()).unwrap_err();
         let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error.as_error());
@@ -1868,12 +1865,11 @@ mod assert_known_attribute_tests {
     #[test]
     fn secret_origin_4275_unresolved_provider_input_keeps_its_scope() {
         let value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::root_resource_ref(
+            crate::resource::SecretPayload::from_observation(Value::root_resource_ref(
                 "private-producer",
                 "private-attribute",
                 Vec::new(),
-            ))
-            .into(),
+            )),
         ));
         let error = assert_known_attribute(&value, "password", &empty_bindings()).unwrap_err();
         let diagnostic = format!("{error} {error:?}");
@@ -2097,7 +2093,9 @@ mod assert_known_attribute_tests {
         // `Secret(ResourceRef)` would otherwise sneak past — the
         // secret tag would survive but the ref would still be
         // unresolved at the WASM boundary.
-        let v = Value::Deferred(DeferredValue::Secret(Box::new(dvo_chained_ref()).into()));
+        let v = Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(dvo_chained_ref()),
+        ));
         let err = assert_known_attribute(&v, "password", &empty_bindings())
             .expect_err("Secret wrapping does not exempt unresolved refs");
         assert!(
@@ -2132,7 +2130,7 @@ mod assert_known_attribute_tests {
     fn function_call_with_unresolved_args_is_rejected() {
         let v = Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::concat,
-            args: vec![dvo_chained_ref().into()],
+            args: vec![dvo_chained_ref().try_into().unwrap()],
             source_line: (0).into(),
         });
         let err = assert_known_attribute(&v, "name", &empty_bindings())
@@ -2153,8 +2151,12 @@ mod assert_known_attribute_tests {
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::split,
                 args: vec![
-                    Value::Concrete(ConcreteValue::String("-".into())).into(),
-                    Value::root_resource_ref("q", "identifier", vec![]).into(),
+                    Value::Concrete(ConcreteValue::String("-".into()))
+                        .try_into()
+                        .unwrap(),
+                    Value::root_resource_ref("q", "identifier", vec![])
+                        .try_into()
+                        .unwrap(),
                 ],
                 source_line: (0).into(),
             }),

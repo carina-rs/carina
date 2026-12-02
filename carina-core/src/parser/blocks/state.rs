@@ -2,6 +2,7 @@
 //!
 //! Extracted from `parser/mod.rs` per #2263 (part 2/2).
 
+use crate::parser::ParseErrorLeaf;
 use crate::parser::ParsedValue as Value;
 use crate::parser::ParserStateBlock as StateBlock;
 use crate::parser::Rule;
@@ -42,13 +43,17 @@ pub(in crate::parser) fn parse_import_state_block(
         }
     }
 
-    let to = to.ok_or_else(|| ParseError::InvalidExpression {
-        line: 0,
-        message: "import block requires 'to' attribute".to_string(),
+    let to = to.ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+            line: 0,
+            message: "import block requires 'to' attribute".to_string(),
+        })
     })?;
-    let id = id.ok_or_else(|| ParseError::InvalidExpression {
-        line: 0,
-        message: "import block requires 'id' attribute".to_string(),
+    let id = id.ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+            line: 0,
+            message: "import block requires 'id' attribute".to_string(),
+        })
     })?;
 
     Ok(StateBlock::Import {
@@ -71,9 +76,11 @@ pub(in crate::parser) fn parse_removed_block(
         }
     }
 
-    let from = from.ok_or_else(|| ParseError::InvalidExpression {
-        line: 0,
-        message: "removed block requires 'from' attribute".to_string(),
+    let from = from.ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+            line: 0,
+            message: "removed block requires 'from' attribute".to_string(),
+        })
     })?;
 
     Ok(StateBlock::Removed { from })
@@ -106,24 +113,28 @@ pub(in crate::parser) fn parse_moved_block(
         }
     }
 
-    let from = from.ok_or_else(|| ParseError::InvalidExpression {
-        line: 0,
-        message: "moved block requires 'from' attribute".to_string(),
+    let from = from.ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+            line: 0,
+            message: "moved block requires 'from' attribute".to_string(),
+        })
     })?;
-    let to = to.ok_or_else(|| ParseError::InvalidExpression {
-        line: 0,
-        message: "moved block requires 'to' attribute".to_string(),
+    let to = to.ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+            line: 0,
+            message: "moved block requires 'to' attribute".to_string(),
+        })
     })?;
 
     if from.provider != to.provider || from.resource_type != to.resource_type {
-        return Err(ParseError::InvalidExpression {
+        return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: 0,
             message: format!(
                 "moved block requires 'from' and 'to' to use the same provider and resource type (got '{}' and '{}'); a provider or resource type change is not a move. Remove the moved block and let the plan delete and create the resource, or use 'removed' and 'import' to preserve the existing cloud resource",
                 from.display_type(),
                 to.display_type(),
             ),
-        });
+        }));
     }
 
     Ok(StateBlock::Moved {

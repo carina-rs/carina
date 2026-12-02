@@ -455,10 +455,9 @@ fn production_secret_hashes_outside_resources_have_a_named_owner() {
     let payload: carina_core::resource::SecretPayload<
         carina_core::resource::NoPlaceholder,
         carina_core::resource::AbsoluteBindingAddress,
-    > = Box::new(Value::Concrete(ConcreteValue::String(
-        "producer-canary".into(),
-    )))
-    .into();
+    > = carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+        ConcreteValue::String("producer-canary".into()),
+    ));
     let (_, producer_inputs) = identity_recording::record(|| payload.hash(None).unwrap());
     assert_eq!(producer_inputs[0].owner, InputOwner::PayloadHash);
     let resources = resources();
@@ -510,10 +509,9 @@ fn secret_paths_keep_schema_fields_readable_and_fingerprint_only_map_keys() {
         .validate()
         .unwrap();
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
-            "value-canary".into(),
-        )))
-        .into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("value-canary".into()),
+        )),
     ));
     let value = Value::Concrete(ConcreteValue::Map(
         [(

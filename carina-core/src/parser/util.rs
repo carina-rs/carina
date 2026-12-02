@@ -7,6 +7,7 @@ use super::context::next_pair;
 use super::error::ParseError;
 use super::expressions::string_literal::parse_string_literal;
 use crate::eval_value::EvalValue;
+use crate::parser::ParseErrorLeaf;
 use crate::parser::ParsedValue as Value;
 use crate::resource::{ConcreteValue, DeferredValue};
 
@@ -87,6 +88,7 @@ pub(crate) fn value_type_name(value: &Value) -> &'static str {
 pub(crate) fn eval_type_name(value: &EvalValue) -> &'static str {
     match value {
         EvalValue::User(v) => value_type_name(v),
+        EvalValue::InvalidPublic(_) => "protected value",
         EvalValue::UnexpandedStructuralHandle(_) => "resource handle",
         EvalValue::PendingValue(_) => "pending value",
         EvalValue::ProvisionalReference { .. } => "unresolved reference",
@@ -129,8 +131,9 @@ pub(crate) fn parse_state_block_address(
     // invariant holds for every constructor, not just this parser
     // path. A future programmatic caller can't bypass it.
     let (provider, resource_type) = split_namespaced_id(&namespaced);
-    let name = crate::resource::ResourceIdentity::try_from(raw_name)
-        .map_err(|error| ParseError::InvalidResourceIdentity { line, error })?;
+    let name = crate::resource::ResourceIdentity::try_from(raw_name).map_err(|error| {
+        ParseError::Leaf(ParseErrorLeaf::InvalidResourceIdentity { line, error })
+    })?;
     Ok(crate::parser::ast::StateBlockAddress::new(
         provider,
         resource_type,

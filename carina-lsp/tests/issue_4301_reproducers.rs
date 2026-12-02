@@ -84,7 +84,9 @@ fn issue_4014_quoted_enum_and_secret_union_report_once() {
             if label == "A" { "Bogus" } else { "x" }.into(),
         ));
         let value = if label == "E" {
-            Value::Deferred(DeferredValue::Secret(Box::new(value).into()))
+            Value::Deferred(DeferredValue::Secret(
+                carina_core::resource::SecretPayload::from_observation(value),
+            ))
         } else {
             value
         };

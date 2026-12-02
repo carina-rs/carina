@@ -20,11 +20,13 @@
 //!
 //! See #2230 for the design discussion.
 
+use crate::parser::ParseErrorLeaf;
 use crate::parser::{PendingValueSlot, ResourceTypePath};
 use crate::resource::{
     AbsoluteBindingAddress, BindingAddress, DiagnosticSourceSpan, LoopSlot, NoPlaceholder,
     ParserPlaceholder, PathSegment, RelativeBindingName, Subscript, Value as GenericValue,
 };
+use crate::resource::{PublicValue, SecretInPublicPosition};
 use indexmap::IndexMap;
 
 type Value<B = RelativeBindingName> = GenericValue<ParserPlaceholder, B>;
@@ -527,9 +529,9 @@ impl<B: BindingAddress> UnexpandedStructuralHandle<B> {
             ) && matches!(index, Subscript::Int { .. })
             {
                 return Err(ParseError::AtElement(Box::new(
-                    ParseError::ValueKeyedSubscript {
+                    ParseError::Leaf(ParseErrorLeaf::ValueKeyedSubscript {
                         span: location.span(),
-                    }
+                    })
                     .into_element_at(location),
                 )));
             }
@@ -546,9 +548,11 @@ impl<B: BindingAddress> UnexpandedStructuralHandle<B> {
             crate::resource::AccessMissPolicy::Error,
         )
         .and_then(crate::resource::ValuePathSegmentResult::into_value)
-        .map_err(|error| ParseError::InvalidExpression {
-            line,
-            message: error.to_string(),
+        .map_err(|error| {
+            ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                line,
+                message: error.to_string(),
+            })
         })
     }
 
@@ -790,7 +794,8 @@ impl std::fmt::Display for BareStructuralHandle {
 pub(crate) enum EvalValue<B: BindingAddress = RelativeBindingName> {
     /// A user-facing value. Anything reachable from `Value` is reachable
     /// here without loss.
-    User(Value<B>),
+    User(PublicValue<ParserPlaceholder, B>),
+    InvalidPublic(SecretInPublicPosition),
 
     /// A structural operand that has not crossed the public `Value` boundary.
     UnexpandedStructuralHandle(UnexpandedStructuralHandle<B>),
@@ -804,14 +809,16 @@ pub(crate) enum EvalValue<B: BindingAddress = RelativeBindingName> {
     /// A directory-scoped name whose declaration kind is not known yet.
     /// This is deliberately distinct from `UnexpandedStructuralHandle`: the fixed-point
     /// pass may prove that it names either an ordinary value or a structure.
-    ProvisionalReference { binding: B },
+    ProvisionalReference {
+        binding: B,
+    },
 
     /// A computed value whose construction or selection includes one or more
     /// provisional handles. The parallel metadata tree survives parser-local
     /// lets, `for` bindings, and directory seed passes until their kinds are
     /// known.
     ComputedWithUnexpandedStructuralHandles {
-        value: Value<B>,
+        value: PublicValue<ParserPlaceholder, B>,
         metadata: UnexpandedStructuralHandleMetadata<B>,
     },
 
@@ -819,7 +826,10 @@ pub(crate) enum EvalValue<B: BindingAddress = RelativeBindingName> {
     /// authored binding name on the evaluator axis lets a postfix chain retain
     /// `item.missing` for plan display without resurrecting the removed
     /// path-carrying `ApplyTimeUnknown` variant.
-    DeferredForValue { binding: String, slot: LoopSlot },
+    DeferredForValue {
+        binding: String,
+        slot: LoopSlot,
+    },
 
     /// A partially applied function. Lives strictly inside the evaluator.
     /// Constructed when `evaluate_builtin_with_config` or a user-function call sees
@@ -845,6 +855,7 @@ pub(crate) struct ClosureLeak {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum EvalValueError {
+    Secret(SecretInPublicPosition),
     Closure(ClosureLeak),
     BareStructuralHandle(BareStructuralHandle),
     PendingValue(Box<PendingValueSlot>),
@@ -853,6 +864,7 @@ pub(crate) enum EvalValueError {
 impl std::fmt::Display for EvalValueError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Secret(error) => error.fmt(f),
             Self::Closure(leak) => write!(
                 f,
                 "expression evaluates to a closure '{}' (still needs {} arg(s)); finish the \
@@ -876,14 +888,17 @@ pub(crate) enum ParsedSinkValue<B: BindingAddress = RelativeBindingName> {
 }
 
 impl<B: BindingAddress> EvalValue<B> {
-    /// Wrap a user-facing `Value`. This is the cheap, infallible
-    /// direction — every `Value` is a valid `EvalValue`.
+    /// Admit an ordinary value, retaining only the typed error when the
+    /// tree contains a protected value.
     pub(crate) fn from_value(value: Value<B>) -> Self {
-        Self::User(value)
+        match PublicValue::admit(value) {
+            Ok(value) => Self::User(value),
+            Err(error) => Self::InvalidPublic(error),
+        }
     }
 
     pub(crate) fn from_expanded_value(value: GenericValue<NoPlaceholder, B>) -> Self {
-        Self::User(value.into_placeholder_type())
+        Self::from_value(value.into_placeholder_type())
     }
 
     /// Build a closure value from its parts.
@@ -910,11 +925,15 @@ impl<B: BindingAddress> EvalValue<B> {
     /// Stamp a neutral module-parameter placeholder with the authored use
     /// site. Other evaluator values pass through unchanged.
     pub(crate) fn with_reference_source(mut self, source: DiagnosticSourceSpan) -> Self {
-        if let Self::User(Value::Deferred(crate::resource::DeferredValue::Placeholder(
-            ParserPlaceholder::ModuleArgument { diagnostic, .. },
-        ))) = &mut self
-        {
-            diagnostic.stamp_authored_source(source);
+        if let Self::User(value) = self {
+            let mut value = value.into_value();
+            if let Value::Deferred(crate::resource::DeferredValue::Placeholder(
+                ParserPlaceholder::ModuleArgument { diagnostic, .. },
+            )) = &mut value
+            {
+                diagnostic.stamp_authored_source(source);
+            }
+            self = Self::from_value(value);
         }
         self
     }
@@ -923,9 +942,12 @@ impl<B: BindingAddress> EvalValue<B> {
         value: Value<B>,
         metadata: Option<UnexpandedStructuralHandleMetadata<B>>,
     ) -> Self {
-        match metadata {
-            Some(metadata) => Self::ComputedWithUnexpandedStructuralHandles { value, metadata },
-            None => Self::User(value),
+        match PublicValue::admit(value) {
+            Ok(value) => match metadata {
+                Some(metadata) => Self::ComputedWithUnexpandedStructuralHandles { value, metadata },
+                None => Self::User(value),
+            },
+            Err(error) => Self::InvalidPublic(error),
         }
     }
 
@@ -956,6 +978,7 @@ impl<B: BindingAddress> EvalValue<B> {
         match self {
             Self::ComputedWithUnexpandedStructuralHandles { metadata, .. } => Some(metadata),
             Self::User(_)
+            | Self::InvalidPublic(_)
             | Self::UnexpandedStructuralHandle(_)
             | Self::PendingValue(_)
             | Self::ProvisionalReference { .. }
@@ -969,6 +992,7 @@ impl<B: BindingAddress> EvalValue<B> {
     ) -> Result<(Value<B>, Option<UnexpandedStructuralHandleMetadata<B>>), EvalValueError> {
         match self {
             Self::User(value) => {
+                let value = value.into_value();
                 let metadata = matches!(
                     value,
                     Value::Deferred(crate::resource::DeferredValue::BindingRef { .. })
@@ -981,6 +1005,7 @@ impl<B: BindingAddress> EvalValue<B> {
             Self::UnexpandedStructuralHandle(handle) => {
                 Err(EvalValueError::BareStructuralHandle(handle.bare_error()))
             }
+            Self::InvalidPublic(error) => Err(EvalValueError::Secret(error)),
             Self::PendingValue(slot) => Err(EvalValueError::PendingValue(Box::new(slot))),
             Self::ProvisionalReference { binding } => {
                 let value = Value::Deferred(crate::resource::DeferredValue::BindingRef { binding });
@@ -992,7 +1017,7 @@ impl<B: BindingAddress> EvalValue<B> {
                 ))
             }
             Self::ComputedWithUnexpandedStructuralHandles { value, metadata } => {
-                Ok((value, Some(metadata)))
+                Ok((value.into_value(), Some(metadata)))
             }
             Self::DeferredForValue { slot, .. } => Ok((
                 Value::Deferred(crate::resource::DeferredValue::Placeholder(
@@ -1022,12 +1047,17 @@ impl<B: BindingAddress> EvalValue<B> {
                     binding: binding.clone(),
                 },
             )),
-            Self::User(
-                value @ Value::Deferred(
-                    crate::resource::DeferredValue::BindingRef { .. }
-                    | crate::resource::DeferredValue::ResourceRef { .. },
-                ),
-            ) => Some(value.clone()),
+            Self::User(value)
+                if matches!(
+                    value.as_value(),
+                    Value::Deferred(
+                        crate::resource::DeferredValue::BindingRef { .. }
+                            | crate::resource::DeferredValue::ResourceRef { .. }
+                    )
+                ) =>
+            {
+                Some(value.as_value().clone())
+            }
             Self::ComputedWithUnexpandedStructuralHandles { metadata, .. } => {
                 metadata.access_base().cloned()
             }
@@ -1061,15 +1091,16 @@ impl<B: BindingAddress> EvalValue<B> {
     /// caller wrote a partial application that never completed.
     pub(crate) fn into_value(self) -> Result<Value<B>, EvalValueError> {
         match self {
-            Self::User(v) => Ok(v),
+            Self::User(v) => Ok(v.into_value()),
             Self::UnexpandedStructuralHandle(handle) => {
                 Err(EvalValueError::BareStructuralHandle(handle.bare_error()))
             }
+            Self::InvalidPublic(error) => Err(EvalValueError::Secret(error)),
             Self::PendingValue(slot) => Err(EvalValueError::PendingValue(Box::new(slot))),
             Self::ProvisionalReference { binding } => Ok(Value::Deferred(
                 crate::resource::DeferredValue::BindingRef { binding },
             )),
-            Self::ComputedWithUnexpandedStructuralHandles { value, .. } => Ok(value),
+            Self::ComputedWithUnexpandedStructuralHandles { value, .. } => Ok(value.into_value()),
             Self::DeferredForValue { slot, .. } => Ok(Value::Deferred(
                 crate::resource::DeferredValue::Placeholder(ParserPlaceholder::Loop(slot)),
             )),
@@ -1082,6 +1113,12 @@ impl<B: BindingAddress> EvalValue<B> {
                 remaining_arity,
             })),
         }
+    }
+
+    pub(crate) fn into_public_value(
+        self,
+    ) -> Result<PublicValue<ParserPlaceholder, B>, EvalValueError> {
+        PublicValue::admit(self.into_value()?).map_err(EvalValueError::Secret)
     }
 
     pub(crate) fn into_expanded_value(self) -> Result<GenericValue<NoPlaceholder, B>, String> {
@@ -1102,7 +1139,7 @@ impl EvalValue<RelativeBindingName> {
 
 impl<B: BindingAddress> From<Value<B>> for EvalValue<B> {
     fn from(value: Value<B>) -> Self {
-        Self::User(value)
+        Self::from_value(value)
     }
 }
 

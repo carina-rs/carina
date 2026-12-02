@@ -25,7 +25,7 @@ use carina_core::identifier::{
     CanonicalAttributeValues, CanonicalResource, PrefixCanonicalized, ResourceProjection,
     SuffixSource, canonicalize_file_prefixes,
 };
-use carina_core::parser::{ParseError, ProviderConfig, SourceSpan, WarningKind};
+use carina_core::parser::{ParseError, ParseErrorLeaf, ProviderConfig, SourceSpan, WarningKind};
 use carina_core::paths::PathIdentity;
 use carina_core::provider::{
     HostErrorCause, LoadedProviderSnapshot, ProviderFactory, SuspendedValidationId,
@@ -248,17 +248,32 @@ fn render_analysis_invariant(
 fn render_analysis_resolution_error(
     doc: &Document,
     error: &carina_core::parser::AnalysisResolutionError,
-) -> Option<Diagnostic> {
+) -> Vec<Diagnostic> {
     match error {
         carina_core::parser::AnalysisResolutionError::Invariant(error) => {
-            render_analysis_invariant(doc, error)
+            render_analysis_invariant(doc, error).into_iter().collect()
         }
-        carina_core::parser::AnalysisResolutionError::Diagnostic(finding) => render_merged(
-            doc,
-            finding.as_ref(),
-            DiagnosticSeverity::ERROR,
-            finding.detail().to_string(),
-        ),
+        carina_core::parser::AnalysisResolutionError::Diagnostic(finding) => finding
+            .detail()
+            .diagnostics(
+                Some(finding.location().file().path()),
+                carina_core::parser::ParseDiagnosticStyle::Display,
+            )
+            .into_iter()
+            .filter_map(|diagnostic| {
+                use carina_core::parser::{ParseDiagnostic, ParseDiagnosticLocation};
+                let diagnostic = match diagnostic {
+                    ParseDiagnostic::Finding(finding) => ParseDiagnostic::Finding(finding),
+                    ParseDiagnostic::Parser(mut parser) => {
+                        parser.set_location(ParseDiagnosticLocation::Authored(
+                            finding.location().clone(),
+                        ));
+                        ParseDiagnostic::Parser(parser)
+                    }
+                };
+                buffer::render_parse_diagnostic(doc, diagnostic)
+            })
+            .collect(),
     }
 }
 
@@ -360,7 +375,7 @@ fn render_merged<F: MergedFinding>(
     })
 }
 
-fn secrecy_related_position(source: &str, line: usize, column: usize) -> Option<Position> {
+fn analyzed_position(source: &str, line: usize, column: usize) -> Option<Position> {
     let line = line.checked_sub(1)?;
     let column = column.checked_sub(1)?;
     let text = source.lines().nth(line)?;
@@ -368,16 +383,6 @@ fn secrecy_related_position(source: &str, line: usize, column: usize) -> Option<
         u32::try_from(line).ok()?,
         position::char_offset_to_utf16_offset(text, column),
     ))
-}
-
-fn secrecy_related_message(cause: &carina_core::secrecy::DerivationError, name: &str) -> String {
-    use carina_core::secrecy::DerivationError;
-    let description = match cause {
-        DerivationError::MixedAlternatives(_) => "Authored alternative",
-        DerivationError::LimitReached(_) => "Secrecy derivation limit reached",
-        DerivationError::RecursiveFunction(_) => "Recursive function",
-    };
-    format!("{description} in module instance '{name}'")
 }
 
 fn analyzed_range(
@@ -396,38 +401,42 @@ fn analyzed_range(
     }
     let span = location.span();
     Some(Range::new(
-        secrecy_related_position(&source, span.start_line(), span.start_column())?,
-        secrecy_related_position(&source, span.end_line(), span.end_column())?,
+        analyzed_position(&source, span.start_line(), span.start_column())?,
+        analyzed_position(&source, span.end_line(), span.end_column())?,
     ))
 }
 
-fn render_secrecy(
+fn render_secret_use(
     doc: &Document,
-    finding: &carina_core::secrecy::Finding,
+    finding: &carina_core::validation::secret_uses::SecretUseFinding,
     open_sources: &[(PathBuf, Arc<str>)],
     analyzed_sources: &carina_core::config_loader::SourceOverrides,
 ) -> Option<(PathBuf, Diagnostic)> {
-    let authored = finding.location();
+    render_authored_diagnostic(
+        doc,
+        finding.location(),
+        finding.message().to_string(),
+        Some(finding.code()),
+        open_sources,
+        analyzed_sources,
+    )
+}
+
+fn render_authored_diagnostic(
+    doc: &Document,
+    authored: &carina_core::parser::DeclarationLocation,
+    message: String,
+    code: Option<&str>,
+    open_sources: &[(PathBuf, Arc<str>)],
+    analyzed_sources: &carina_core::config_loader::SourceOverrides,
+) -> Option<(PathBuf, Diagnostic)> {
     let is_current =
         PathIdentity::new(authored.file().path()) == PathIdentity::new(doc.source_file());
-    // Each sibling owns findings from its own buffer analysis. Only a module
-    // in another directory needs the caller's instantiated context.
     if !is_current
         && authored.file().path().parent().map(PathIdentity::new)
             == doc.source_file().parent().map(PathIdentity::new)
     {
         return None;
-    }
-    let mut message = finding.message();
-    if let Some(call) = finding.call_site() {
-        let span = call.location.span();
-        message.push_str(&format!(
-            " (module instance '{}' at {}:{}:{})",
-            call.name,
-            call.location.file().path().display(),
-            span.start_line(),
-            span.start_column()
-        ));
     }
     let mut diagnostic = if is_current {
         render_merged(
@@ -445,30 +454,8 @@ fn render_secrecy(
             ..Default::default()
         }
     };
-    if let Some(call) = finding.call_site() {
-        let range = if call.location.file().path() == doc.source_file() {
-            render_merged(
-                doc,
-                &carina_core::parser::Located::new(call.location.clone(), ()),
-                DiagnosticSeverity::ERROR,
-                String::new(),
-            )
-            .map(|diagnostic| diagnostic.range)
-        } else {
-            analyzed_range(&call.location, open_sources, analyzed_sources)
-        };
-        // Missing or unmappable related text never suppresses the operator.
-        diagnostic.related_information = range.and_then(|range| {
-            Some(vec![tower_lsp::lsp_types::DiagnosticRelatedInformation {
-                location: tower_lsp::lsp_types::Location {
-                    uri: tower_lsp::lsp_types::Url::from_file_path(call.location.file().path())
-                        .ok()?,
-                    range,
-                },
-                message: secrecy_related_message(finding.cause(), &call.name),
-            }])
-        });
-    }
+    diagnostic.code =
+        code.map(|code| tower_lsp::lsp_types::NumberOrString::String(code.to_string()));
     Some((
         if is_current {
             doc.source_file()
@@ -490,39 +477,14 @@ pub(crate) struct DocumentDiagnostics {
     pub(crate) imported_directories: BTreeSet<PathIdentity>,
 }
 
-type SecrecyCauses = HashMap<(PathBuf, [u32; 4], String), carina_core::secrecy::DerivationError>;
-
-fn secrecy_site(path: PathBuf, diagnostic: &Diagnostic) -> (PathBuf, [u32; 4], String) {
-    let range = diagnostic.range;
-    (
-        path,
-        [
-            range.start.line,
-            range.start.character,
-            range.end.line,
-            range.end.character,
-        ],
-        diagnostic.message.clone(),
-    )
-}
-
 #[derive(Clone)]
 pub(crate) struct AnalyzedDiagnostic {
     pub(crate) diagnostic: Diagnostic,
-    cause: Option<carina_core::secrecy::DerivationError>,
 }
 
 impl AnalyzedDiagnostic {
     pub(crate) fn same(&self, other: &Self) -> bool {
-        match (&self.cause, &other.cause) {
-            (Some(left), Some(right)) => {
-                left == right
-                    && self.diagnostic.range == other.diagnostic.range
-                    && self.diagnostic.message == other.diagnostic.message
-            }
-            (None, None) => self.diagnostic == other.diagnostic,
-            (Some(_), None) | (None, Some(_)) => false,
-        }
+        self.diagnostic == other.diagnostic
     }
 }
 
@@ -550,17 +512,38 @@ fn render_parse(
     finding: &carina_core::parser::FileScoped<&ParseError>,
     severity: DiagnosticSeverity,
     message: String,
-) -> Option<Diagnostic> {
+) -> Vec<Diagnostic> {
     if finding.file().path() != doc.source_file() {
-        return None;
+        return Vec::new();
     }
-    if let Some(mut diagnostic) = buffer::render_document_parse_error(doc) {
-        diagnostic.severity = Some(severity);
-        diagnostic.message = message;
-        Some(diagnostic)
-    } else {
-        render_merged(doc, finding, severity, message)
-    }
+    use carina_core::parser::{ParseDiagnostic, ParseDiagnosticStyle};
+    let local_range = doc.parse_error().and_then(|error| {
+        error
+            .diagnostics(Some(doc.source_file()), ParseDiagnosticStyle::EditorBuffer)
+            .into_iter()
+            .find_map(|diagnostic| match diagnostic {
+                ParseDiagnostic::Finding(_) => None,
+                ParseDiagnostic::Parser(parser) => parser.location().range(),
+            })
+    });
+    finding
+        .detail()
+        .diagnostics(Some(doc.source_file()), ParseDiagnosticStyle::EditorBuffer)
+        .into_iter()
+        .filter_map(|diagnostic| {
+            let diagnostic = match diagnostic {
+                ParseDiagnostic::Finding(finding) => ParseDiagnostic::Finding(finding),
+                ParseDiagnostic::Parser(mut parser) => {
+                    parser.set_source_range(local_range.clone());
+                    parser.map_message(|_| message.clone());
+                    ParseDiagnostic::Parser(parser)
+                }
+            };
+            let mut diagnostic = buffer::render_parse_diagnostic(doc, diagnostic)?;
+            diagnostic.severity = Some(severity);
+            Some(diagnostic)
+        })
+        .collect()
 }
 
 fn render_module_call_findings(
@@ -927,7 +910,6 @@ pub(super) struct DiagnosticRun<'a> {
     open_sources: &'a [(PathBuf, Arc<str>)],
     source_snapshot: Option<&'a carina_core::config_loader::SourceOverrides>,
     analysis_sources: &'a RefCell<carina_core::config_loader::SourceOverrides>,
-    secrecy_causes: &'a RefCell<SecrecyCauses>,
     routed_findings: &'a RefCell<BTreeMap<PathBuf, Vec<Diagnostic>>>,
 }
 
@@ -1016,14 +998,16 @@ impl DiagnosticRun<'_> {
     ) -> Result<
         (
             carina_core::upstream_exports::UpstreamExports<B>,
-            Vec<carina_core::parser::Located<carina_core::upstream_exports::UpstreamResolveError>>,
+            Vec<
+                carina_core::parser::Located<carina_core::upstream_exports::UpstreamResolveFailure>,
+            >,
         ),
         carina_core::parser::AnalysisTreeError,
     >
     where
         D: carina_core::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
     {
-        carina_core::upstream_exports::resolve_upstream_exports_with_schemas_and_overrides(
+        carina_core::upstream_exports::resolve_upstream_exports_report_with_overrides(
             base,
             tree,
             self.provider_context,
@@ -1684,11 +1668,71 @@ impl DiagnosticRun<'_> {
         ));
     }
 
+    fn render_parse_diagnostics(
+        &self,
+        doc: &Document,
+        findings: Vec<carina_core::parser::ParseDiagnostic>,
+    ) -> Vec<Diagnostic> {
+        use carina_core::parser::{ParseDiagnostic, ParseDiagnosticLocation, ParserDiagnostic};
+        let authored = |location: &carina_core::parser::DeclarationLocation,
+                        message: String,
+                        code: Option<&str>| {
+            let (path, diagnostic) = render_authored_diagnostic(
+                doc,
+                location,
+                message,
+                code,
+                self.open_sources,
+                &self.analysis_sources.borrow(),
+            )?;
+            if path == doc.source_file() {
+                Some(diagnostic)
+            } else {
+                self.routed_findings
+                    .borrow_mut()
+                    .entry(path)
+                    .or_default()
+                    .push(diagnostic);
+                None
+            }
+        };
+        findings
+            .into_iter()
+            .filter_map(|finding| match finding {
+                ParseDiagnostic::Finding(finding) => authored(
+                    finding.location(),
+                    finding.message().to_string(),
+                    Some(finding.code()),
+                ),
+                ParseDiagnostic::Parser(parser) => {
+                    let (message, location) = parser.into_parts();
+                    match location {
+                        ParseDiagnosticLocation::Authored(location) => {
+                            authored(&location, message, None)
+                        }
+                        location @ ParseDiagnosticLocation::Source { .. } => {
+                            buffer::render_parse_diagnostic(
+                                doc,
+                                ParseDiagnostic::Parser(ParserDiagnostic::new(message, location)),
+                            )
+                        }
+                    }
+                }
+            })
+            .collect()
+    }
+
     fn collect_diagnostics(
         &self,
         doc: &Document,
         current_file_path: Option<&Path>,
     ) -> Vec<Diagnostic> {
+        if doc
+            .parse_error()
+            .is_some_and(ParseError::is_secret_position_failure)
+        {
+            return buffer::render_document_parse_errors(doc);
+        }
         let mut conversion_validation: carina_core::validation::ConversionValidation<
             OrdinaryDiagnostic,
         > = match doc.parsed_buffer() {
@@ -1927,7 +1971,7 @@ impl DiagnosticRun<'_> {
                     tree,
                     self.provider_context,
                     Some(carina_core::validation::TypeResolutionParserError::new(
-                        current_file_path,
+                        Some(current_file_path),
                         parse_error,
                     )),
                 )
@@ -1941,21 +1985,33 @@ impl DiagnosticRun<'_> {
                     .iter()
                     .any(|duplicate| duplicate.covers_parse_error(parse_error))
             {
-                if let Some(finding) = error.element_diagnostic() {
-                    diagnostics.extend(render_merged(
-                        doc,
-                        finding,
-                        DiagnosticSeverity::ERROR,
-                        buffer::parse_error_message(parse_error),
-                    ));
-                } else if let Some(finding) = error.diagnostic() {
-                    diagnostics.extend(render_parse(
-                        doc,
-                        &finding,
-                        DiagnosticSeverity::ERROR,
-                        buffer::parse_error_message(parse_error),
-                    ));
+                let mut findings = parse_error.diagnostics(
+                    Some(current_file_path),
+                    carina_core::parser::ParseDiagnosticStyle::Editor,
+                );
+                let local_range = doc.parse_error().and_then(|error| {
+                    error
+                        .diagnostics(
+                            Some(doc.source_file()),
+                            carina_core::parser::ParseDiagnosticStyle::EditorBuffer,
+                        )
+                        .into_iter()
+                        .find_map(|finding| match finding {
+                            carina_core::parser::ParseDiagnostic::Finding(_) => None,
+                            carina_core::parser::ParseDiagnostic::Parser(parser) => {
+                                parser.location().range()
+                            }
+                        })
+                });
+                for finding in &mut findings {
+                    match finding {
+                        carina_core::parser::ParseDiagnostic::Finding(_) => {}
+                        carina_core::parser::ParseDiagnostic::Parser(parser) => {
+                            parser.set_source_range(local_range.clone())
+                        }
+                    }
                 }
+                diagnostics.extend(self.render_parse_diagnostics(doc, findings));
             }
             failed_directory_type_resolution = type_resolution;
             true
@@ -1993,7 +2049,7 @@ impl DiagnosticRun<'_> {
                 .iter()
                 .any(|duplicate| duplicate.covers_parse_error(error))
         {
-            diagnostics.extend(buffer::render_document_parse_error(doc));
+            diagnostics.extend(buffer::render_document_parse_errors(doc));
         }
         diagnostics.extend(self.duplicate_declaration_diagnostics(doc, &duplicates));
         let merged = directory
@@ -2228,10 +2284,12 @@ impl DiagnosticRun<'_> {
         // does.
         if let Some(base) = base_path
             && let Some(err) = self.finalize_provider_diagnostic(base, &overrides)
-            && let Some(diagnostic) = render_analysis_resolution_error(doc, &err)
-            && !diagnostics.contains(&diagnostic)
         {
-            diagnostics.push(diagnostic);
+            for diagnostic in render_analysis_resolution_error(doc, &err) {
+                if !diagnostics.contains(&diagnostic) {
+                    diagnostics.push(diagnostic);
+                }
+            }
         }
 
         // Directory binding authority for parser-owned reference occurrences.
@@ -2391,7 +2449,7 @@ impl DiagnosticRun<'_> {
                     Ok(resolved) => admission_file = resolved,
                     Err(error) => {
                         if matches!(&error, carina_core::parser::AnalysisResolutionError::Diagnostic(finding)
-                                if matches!(finding.detail(), ParseError::SecretDerivedBackendAttribute { .. }))
+                                if matches!(finding.detail(), ParseError::Leaf(ParseErrorLeaf::SecretDerivedBackendAttribute { .. })))
                         {
                             diagnostics.extend(render_analysis_resolution_error(doc, &error));
                         }
@@ -2486,10 +2544,6 @@ impl DiagnosticRun<'_> {
             let expanded_configuration = expanded_canonical
                 .as_ref()
                 .map(|graph| graph.judge(self.provider_context.catalog()));
-            let secrecy_report = expanded_configuration.as_ref().map_or_else(
-                || pre_expansion_configuration.judged().secrecy(),
-                |configuration| configuration.judged().secrecy(),
-            );
             // Cross-directory findings also depend on the root's inputs.
             // Another open root file may have changed a call or its argument.
             // Publish those contexts only from an analysis whose root texts
@@ -2505,7 +2559,11 @@ impl DiagnosticRun<'_> {
                         .analyzed_source(path)
                         .is_some_and(|source| source.as_ref() == buffer.as_ref())
                 });
-            for finding in secrecy_report.findings() {
+            let secret_use_report = expanded_configuration.as_ref().map_or_else(
+                || pre_expansion_configuration.judged().secret_uses(),
+                |configuration| configuration.judged().secret_uses(),
+            );
+            for finding in secret_use_report.findings() {
                 if !current_root_context
                     && finding
                         .location()
@@ -2518,12 +2576,8 @@ impl DiagnosticRun<'_> {
                     continue;
                 }
                 if let Some((path, diagnostic)) =
-                    render_secrecy(doc, finding, self.open_sources, &overrides)
+                    render_secret_use(doc, finding, self.open_sources, &overrides)
                 {
-                    self.secrecy_causes.borrow_mut().insert(
-                        secrecy_site(path.clone(), &diagnostic),
-                        finding.cause().clone(),
-                    );
                     if path == doc.source_file() {
                         if !diagnostics
                             .iter()
@@ -2543,6 +2597,7 @@ impl DiagnosticRun<'_> {
                     }
                 }
             }
+
             let expanded_validation_tree =
                 expanded_configuration.as_ref().and_then(|configuration| {
                     analysis_result(doc, configuration.analysis_tree(), &mut diagnostics)
@@ -2882,7 +2937,7 @@ impl DiagnosticRun<'_> {
                 Ok(file) => Some(file),
                 Err(error) => {
                     if matches!(&error, carina_core::parser::AnalysisResolutionError::Diagnostic(finding)
-                        if matches!(finding.detail(), ParseError::SecretDerivedBackendAttribute { .. }))
+                        if matches!(finding.detail(), ParseError::Leaf(ParseErrorLeaf::SecretDerivedBackendAttribute { .. })))
                     {
                         diagnostics.extend(render_analysis_resolution_error(doc, &error));
                     }
@@ -3403,7 +3458,6 @@ impl DiagnosticEngine {
                     open_sources: &[],
                     source_snapshot: None,
                     analysis_sources: &RefCell::default(),
-                    secrecy_causes: &RefCell::default(),
                     routed_findings: &RefCell::default(),
                 })
             },
@@ -3489,17 +3543,14 @@ impl DiagnosticEngine {
                 raw.source_file().to_path_buf(),
                 diagnostics
                     .into_iter()
-                    .map(|diagnostic| AnalyzedDiagnostic {
-                        diagnostic,
-                        cause: None,
-                    })
+                    .map(|diagnostic| AnalyzedDiagnostic { diagnostic })
                     .collect(),
             )]),
             ..Default::default()
         };
         let doc = match raw.for_diagnostics() {
-            Ok(doc) => doc,
-            Err(protected) => return single(vec![buffer::protected_parse_error(protected)]),
+            Some(doc) => doc,
+            None => return single(buffer::render_document_parse_errors(raw)),
         };
         let source_snapshot = match directory_source_snapshot(&doc, current_file_path, open_sources)
         {
@@ -3523,15 +3574,14 @@ impl DiagnosticEngine {
                 Arc::new(context.clone()),
             );
             match reparsed.for_diagnostics() {
-                Ok(doc) => doc,
-                Err(protected) => return single(vec![buffer::protected_parse_error(protected)]),
+                Some(doc) => doc,
+                None => return single(buffer::render_document_parse_errors(&reparsed)),
             }
         } else {
             doc
         };
         let routed_findings = RefCell::default();
         let analysis_sources = RefCell::default();
-        let secrecy_causes = RefCell::default();
         let terminal =
             carina_core::validation::deferred_types::TypeCheckSession::run(&context, |session| {
                 DiagnosticRun {
@@ -3540,7 +3590,6 @@ impl DiagnosticEngine {
                     open_sources,
                     source_snapshot: Some(&source_snapshot),
                     analysis_sources: &analysis_sources,
-                    secrecy_causes: &secrecy_causes,
                     routed_findings: &routed_findings,
                 }
                 .collect_diagnostics(&doc, current_file_path)
@@ -3552,18 +3601,12 @@ impl DiagnosticEngine {
         );
         DocumentDiagnostics {
             documents: {
-                let causes = secrecy_causes.into_inner();
                 report
                     .into_iter()
                     .map(|(path, diagnostics)| {
                         let diagnostics = diagnostics
                             .into_iter()
-                            .map(|diagnostic| {
-                                let cause = causes
-                                    .get(&secrecy_site(path.clone(), &diagnostic))
-                                    .cloned();
-                                AnalyzedDiagnostic { diagnostic, cause }
-                            })
+                            .map(|diagnostic| AnalyzedDiagnostic { diagnostic })
                             .collect();
                         (path, diagnostics)
                     })
@@ -3588,12 +3631,12 @@ impl DiagnosticEngine {
         current_file_path: Option<&Path>,
     ) -> carina_core::parser::ProviderContext {
         match doc.for_diagnostics() {
-            Ok(doc) => {
+            Some(doc) => {
                 let snapshot =
                     directory_source_snapshot(&doc, current_file_path, &[]).unwrap_or_default();
                 self.catalog_for_public_document(&doc, current_file_path, &snapshot)
             }
-            Err(_) => carina_core::parser::ProviderContext::new(
+            None => carina_core::parser::ProviderContext::new(
                 doc.provider_context().environment.clone(),
             ),
         }

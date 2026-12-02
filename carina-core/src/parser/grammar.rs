@@ -1,3 +1,4 @@
+use crate::parser::ParseErrorLeaf;
 use pest::Parser;
 use pest::error::{InputLocation, LineColLocation};
 use pest::iterators::Pairs;
@@ -177,9 +178,11 @@ impl ProviderSyntaxIssue<'_> {
                 provider.as_str(),
             ),
         };
-        ParseError::Syntax(SyntaxDiagnostic(pest::error::Error::new_from_pos(
-            pest::error::ErrorVariant::CustomError { message },
-            pest::Position::from_start(""),
+        ParseError::Leaf(ParseErrorLeaf::Syntax(SyntaxDiagnostic(
+            pest::error::Error::new_from_pos(
+                pest::error::ErrorVariant::CustomError { message },
+                pest::Position::from_start(""),
+            ),
         )))
     }
 }
@@ -210,10 +213,12 @@ impl PreprocessedFile {
             .map_err(|error| {
                 let error = map_pest_error_lines(error, self);
                 match super::failed_file_text(self.preprocess_result.authored_source()) {
-                    super::FailedFileText::Public(_) => ParseError::Syntax(SyntaxDiagnostic(error)),
-                    super::FailedFileText::Protected => {
-                        ParseError::ProtectedFile(super::ProtectedParseFailure::syntax(&error))
+                    super::FailedFileText::Public(_) => {
+                        ParseError::Leaf(ParseErrorLeaf::Syntax(SyntaxDiagnostic(error)))
                     }
+                    super::FailedFileText::Protected => ParseError::Leaf(
+                        ParseErrorLeaf::ProtectedFile(super::ProtectedParseFailure::syntax(&error)),
+                    ),
                 }
             })?;
         for statement in pairs
@@ -227,9 +232,9 @@ impl PreprocessedFile {
                     .into_inner()
                     .next()
                     .expect("require_statement keyword");
-                return Err(ParseError::RequireOutsideArguments {
+                return Err(ParseError::Leaf(ParseErrorLeaf::RequireOutsideArguments {
                     span: super::SourceSpan::from_pest(&keyword, self),
-                });
+                }));
             }
         }
         Ok(pairs)
@@ -385,7 +390,7 @@ mod tests {
             let file = preprocess_file(source).unwrap();
             let error = file.parse().unwrap_err();
             assert_eq!(
-                error.diagnostic_message(),
+                error.diagnostics(None, crate::parser::ParseDiagnosticStyle::Machine)[0].message(),
                 "`require` must be written inside an `arguments` block"
             );
             let range = error.diagnostic_range().unwrap();
@@ -399,7 +404,10 @@ mod tests {
         for statement in ["requiren == 3, 'x'", "requires == 2, 'x'"] {
             let source = format!("arguments {{ n: Int s: Int\n {statement} }}\n");
             let error = preprocess_file(&source).unwrap().parse().unwrap_err();
-            assert!(matches!(error, ParseError::Syntax(_)), "{source}: {error}");
+            assert!(
+                matches!(error, ParseError::Leaf(ParseErrorLeaf::Syntax(_))),
+                "{source}: {error}"
+            );
         }
     }
 
@@ -407,7 +415,10 @@ mod tests {
     fn issue4398_require_prefixed_top_level_comparisons_are_ordinary_syntax_errors() {
         for source in ["requiren == 3, 'x'\n", "requires == 2, 'x'\n"] {
             let error = preprocess_file(source).unwrap().parse().unwrap_err();
-            assert!(matches!(error, ParseError::Syntax(_)), "{source}: {error}");
+            assert!(
+                matches!(error, ParseError::Leaf(ParseErrorLeaf::Syntax(_))),
+                "{source}: {error}"
+            );
         }
     }
 
@@ -424,10 +435,13 @@ mod tests {
     fn incomplete_misplaced_require_keeps_pest_error() {
         let file = preprocess_file("require n == 2\n").unwrap();
         let error = file.parse().unwrap_err();
-        assert!(matches!(error, ParseError::Syntax(_)), "{error}");
         assert!(
-            error
-                .diagnostic_message()
+            matches!(error, ParseError::Leaf(ParseErrorLeaf::Syntax(_))),
+            "{error}"
+        );
+        assert!(
+            error.diagnostics(None, crate::parser::ParseDiagnosticStyle::Machine)[0]
+                .message()
                 .starts_with("Syntax error: expected")
         );
     }
@@ -443,7 +457,10 @@ mod tests {
         assert!(error.protected_failure().is_some());
         let public = preprocess_file("let = {").unwrap();
         let public = public.parse().unwrap_err();
-        assert!(matches!(public, ParseError::Syntax(_)));
+        assert!(matches!(
+            public,
+            ParseError::Leaf(ParseErrorLeaf::Syntax(_))
+        ));
         assert!(public.to_string().contains("let = {"));
     }
 

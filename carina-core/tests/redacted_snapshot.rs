@@ -17,7 +17,9 @@ fn root_resource_ref(
 fn hash_wire() -> serde_json::Value {
     serde_json::to_value(
         carina_core::value::redact_secrets_in_value(&Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("password".into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("password".into()),
+            )),
         )))
         .unwrap(),
     )
@@ -127,10 +129,9 @@ fn snapshot_saved_plan_root_and_nested_hash_round_trip() {
     use carina_core::plan::{Plan, SavedPlan, UnresolvedSavedPlan};
     use carina_core::resource::{ResolvedResource, Resource, SavedModuleSource};
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
-            "plan-password".into(),
-        )))
-        .into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("plan-password".into()),
+        )),
     ));
     for value in [
         secret.clone(),
@@ -162,7 +163,9 @@ fn historical_siblings() -> SnapshotValue {
         (
             "password".into(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("password".into()))).into(),
+                carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("password".into()),
+                )),
             )),
         ),
         (
@@ -449,7 +452,9 @@ fn snapshot_saved_plan_loop_expansion_uses_checked_conversion() {
 fn snapshot_saved_plan_hash_mismatch_is_rejected() {
     let saved: SnapshotValue = serde_json::from_value(hash_wire()).unwrap();
     let changed = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String("changed".into()))).into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("changed".into()),
+        )),
     ));
     assert!(matches!(
         carina_core::value::rehydrate_redacted_secrets(&saved, &changed),

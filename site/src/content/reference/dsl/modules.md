@@ -35,12 +35,79 @@ other projects through `upstream_state`.
 
 `exports` belongs to a root configuration only; a module directory that declares `exports` is rejected.
 
-Exports cannot hold secret values, including values derived from `secret()` or `decrypt()`; `carina validate` and `carina plan` report `export '<name>' cannot hold a secret value`.
+Module arguments, module outputs and root exports must use public expressions.
+See [Secrets in modules and exports](#secrets-in-modules-and-exports).
 
 Exports also cannot hold resource handles, whether their type is annotated or
 inferred. Handles identify resources in the current expanded graph and never
 cross a state boundary. Export an identity value such as
 `aws.ec2.Vpc.Id` instead.
+
+## Secrets in Modules and Exports
+
+Write `secret()` or `decrypt()` at the resource attribute that consumes the
+input, including literal map/struct fields along that attribute's literal path.
+Calls at module arguments, argument defaults, module `attributes` outputs or
+root `exports` are validation errors. Reading an attribute authored with either
+call, or any node containing one, is also an error. Reuse the public input from
+a `let` instead. Public sibling attributes may still be selected directly.
+
+For example, with `provider mock {}` in the root's `providers.crn`, the caller
+passes an ordinary input:
+
+```crn
+# main.crn
+let m = use { source = "./m" }
+m { label = "public-input" }
+```
+
+The module protects its consuming resource attribute:
+
+```crn
+# m/main.crn
+arguments { label: String }
+mock.test.resource {
+  name = "example"
+  comment = secret(upper(label))
+}
+```
+
+These rejected examples quote error messages from mock-provider
+`carina validate .` runs; source locations are omitted. A call at the module
+argument is rejected even if the module would assign it to a resource:
+
+```crn
+let m = use { source = "./m" }
+m { label = secret(env("DOC_SECRET")) }
+# carina validate: Invalid expression
+```
+
+A call in a module output is rejected too:
+
+```crn
+# m/main.crn
+arguments { label: String }
+attributes { out: String = secret(label) }
+mock.test.resource {
+  name = "example"
+  comment = "public"
+}
+# carina validate: Invalid expression
+```
+
+Root exports must also remain public:
+
+```crn
+mock.test.resource {
+  name = "example"
+  comment = "public"
+}
+exports { password: String = secret(env("DOC_SECRET")) }
+# carina validate: Invalid expression
+```
+
+The [security function reference](/reference/dsl/built-in-functions/#secret)
+covers literal fields, pipes, payload types and forbidden attribute reads.
 
 ## Module Structure
 

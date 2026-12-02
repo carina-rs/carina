@@ -4,7 +4,9 @@ use super::*;
 use std::convert::Infallible;
 type V = Value<NoPlaceholder, RelativeBindingName>;
 fn secret(value: V) -> V {
-    Value::Deferred(DeferredValue::Secret(Box::new(value).into()))
+    Value::Deferred(DeferredValue::Secret(
+        crate::resource::SecretPayload::from_observation(value),
+    ))
 }
 
 #[test]
@@ -336,7 +338,7 @@ fn active_failed_members_and_required_expression_inputs_remain_fatal() {
         V::Concrete(ConcreteValue::List(vec![apply_wait(), attempted_failure()])),
         V::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::upper,
-            args: vec![attempted_failure().into()],
+            args: vec![attempted_failure().try_into().unwrap()],
             source_line: 0.into(),
         }),
         coalesce(attempted_failure(), apply_wait()),
@@ -457,68 +459,6 @@ fn protected_coalesce_discriminators_keep_apply_timing_without_exposing_payloads
         ),
         Err(KnowledgeError::UnresolvedAtBoundary { .. })
     ));
-}
-
-#[test]
-fn protected_expression_operands_keep_apply_timing() {
-    let hidden = secret(apply_wait());
-    for value in [
-        V::Deferred(DeferredValue::Interpolation(vec![
-            InterpolationPart::Literal("p-".into()),
-            InterpolationPart::Expr(hidden.clone()),
-        ])),
-        V::Deferred(DeferredValue::FunctionCall {
-            name: crate::builtins::BuiltinFunction::upper,
-            args: vec![hidden.clone().into()],
-            source_line: 7.into(),
-        }),
-    ] {
-        let proof = value
-            .knowledge(&KnowledgeContext::validation())
-            .map(|proof| proof.into_classification())
-            .unwrap();
-        let Classification::Pending(pending) = &proof else {
-            panic!("pending expression")
-        };
-        assert_eq!(pending.phase(), Phase::Apply);
-        assert!(
-            PlanResolved::try_from(
-                value
-                    .knowledge(&crate::resource::knowledge::KnowledgeContext::plan(
-                        &crate::binding_index::ResolvedBindings::default()
-                    ))
-                    .unwrap()
-            )
-            .is_ok()
-        );
-    }
-}
-
-#[test]
-fn protected_shape_operands_keep_apply_timing_when_the_shape_is_pending() {
-    let value = V::Deferred(DeferredValue::FunctionCall {
-        name: crate::builtins::BuiltinFunction::length,
-        args: vec![secret(apply_wait()).into()],
-        source_line: 9.into(),
-    });
-    let proof = value
-        .knowledge(&KnowledgeContext::validation())
-        .map(|proof| proof.into_classification())
-        .unwrap();
-    let Classification::Pending(pending) = &proof else {
-        panic!("pending shape operation")
-    };
-    assert_eq!(pending.phase(), Phase::Apply);
-    assert!(
-        PlanResolved::try_from(
-            value
-                .knowledge(&crate::resource::knowledge::KnowledgeContext::plan(
-                    &crate::binding_index::ResolvedBindings::default()
-                ))
-                .unwrap()
-        )
-        .is_ok()
-    );
 }
 
 #[test]
@@ -711,7 +651,9 @@ fn function_body_graph_is_classified_once_per_call() {
     type Parsed = Value<ParserPlaceholder, RelativeBindingName>;
     let template = function_leaf();
     let mut leaf = template.clone();
-    leaf.body.value = Parsed::resource_ref("producer", "identifier", vec![]);
+    leaf.body.value =
+        crate::resource::PublicValue::admit(Parsed::resource_ref("producer", "identifier", vec![]))
+            .unwrap();
     let mut function = Arc::new(leaf);
     for level in 0..20 {
         let call = Parsed::Deferred(DeferredValue::ResolvedFunctionCall {
@@ -722,7 +664,12 @@ fn function_body_graph_is_classified_once_per_call() {
         });
         let mut next = template.clone();
         next.name = format!("layer{level}");
-        next.body.value = Parsed::Concrete(ConcreteValue::List(vec![call.clone(), call]));
+        next.body.value =
+            crate::resource::PublicValue::admit(Parsed::Concrete(ConcreteValue::List(vec![
+                call.clone(),
+                call,
+            ])))
+            .unwrap();
         function = Arc::new(next);
     }
     let value = Parsed::Deferred(DeferredValue::ResolvedFunctionCall {
@@ -770,13 +717,14 @@ fn secret_propagates_classification_errors() {
     let function = std::sync::Arc::new(function_leaf());
     let id = std::sync::Arc::as_ptr(&function) as usize;
     let value = Value::<ParserPlaceholder, RelativeBindingName>::Deferred(DeferredValue::Secret(
-        Box::new(Value::Deferred(DeferredValue::ResolvedFunctionCall {
-            function,
-            functions: std::sync::Arc::new(indexmap::IndexMap::new()),
-            args: vec![],
-            source_line: 1.into(),
-        }))
-        .into(),
+        crate::resource::SecretPayload::from_observation(Value::Deferred(
+            DeferredValue::ResolvedFunctionCall {
+                function,
+                functions: std::sync::Arc::new(indexmap::IndexMap::new()),
+                args: vec![],
+                source_line: 1.into(),
+            },
+        )),
     ));
     let mut position = Position::root();
     position.functions.push(id);
@@ -874,7 +822,7 @@ fn shared_lexical_body_keeps_each_invocations_operand_timing() {
         Parsed::Deferred(DeferredValue::ResolvedFunctionCall {
             function: Arc::clone(&function),
             functions: Arc::new(indexmap::IndexMap::new()),
-            args: vec![argument.into()],
+            args: vec![argument.try_into().unwrap()],
             source_line: 1.into(),
         })
     };
@@ -942,7 +890,11 @@ fn apply_operation_preserves_independent_plan_operand_work() {
         ))),
         InterpolationPart::Expr(V::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::upper,
-            args: vec![V::Concrete(ConcreteValue::String("ready".into())).into()],
+            args: vec![
+                V::Concrete(ConcreteValue::String("ready".into()))
+                    .try_into()
+                    .unwrap(),
+            ],
             source_line: 1.into(),
         })),
     ]));
@@ -960,7 +912,12 @@ fn apply_operation_preserves_independent_plan_operand_work() {
 #[test]
 fn shared_body_sites_keep_each_call_position_and_protection() {
     let mut function = function_leaf();
-    function.body.value = Value::resource_ref("private_source", "identifier", vec![]);
+    function.body.value = crate::resource::PublicValue::admit(Value::resource_ref(
+        "private_source",
+        "identifier",
+        vec![],
+    ))
+    .unwrap();
     let call = lexical_call(std::sync::Arc::new(function));
     let value = Value::Concrete(ConcreteValue::List(vec![call.clone(), call]));
     let proof = value
@@ -979,7 +936,9 @@ fn shared_body_sites_keep_each_call_position_and_protection() {
         );
         assert_eq!(site.operand, [OperandStep::FunctionBody]);
     }
-    let protected = Value::Deferred(DeferredValue::Secret(Box::new(value).into()));
+    let protected = Value::Deferred(DeferredValue::Secret(
+        crate::resource::SecretPayload::from_observation(value),
+    ));
     let protected = protected
         .knowledge(&KnowledgeContext::validation())
         .map(|proof| proof.into_classification())
@@ -997,7 +956,9 @@ fn shared_body_sites_keep_each_call_position_and_protection() {
 #[test]
 fn shared_body_analysis_is_local_to_its_classification_context() {
     let mut function = function_leaf();
-    function.body.value = Value::resource_ref("producer", "identifier", vec![]);
+    function.body.value =
+        crate::resource::PublicValue::admit(Value::resource_ref("producer", "identifier", vec![]))
+            .unwrap();
     let call = lexical_call(std::sync::Arc::new(function));
     let value = Value::Concrete(ConcreteValue::List(vec![call.clone(), call]));
     let validation = value
@@ -1032,14 +993,16 @@ fn shared_body_analysis_is_local_to_its_classification_context() {
 fn shared_failed_body_stays_guarded_only_in_its_coalesce_alternative() {
     type Parsed = Value<ParserPlaceholder, RelativeBindingName>;
     let mut function = function_leaf();
-    function.body.value = Parsed::Deferred(DeferredValue::Unavailable {
-        name: crate::builtins::BuiltinFunction::env,
-        args: vec![],
-        reason: crate::resource::UnavailableReason::from_builtin_error(
-            "attempted body failure".into(),
-        ),
-        source_line: 1.into(),
-    });
+    function.body.value =
+        crate::resource::PublicValue::admit(Parsed::Deferred(DeferredValue::Unavailable {
+            name: crate::builtins::BuiltinFunction::env,
+            args: vec![],
+            reason: crate::resource::UnavailableReason::from_builtin_error(
+                "attempted body failure".into(),
+            ),
+            source_line: 1.into(),
+        }))
+        .unwrap();
     let call = lexical_call(std::sync::Arc::new(function));
     let guarded = Parsed::Deferred(DeferredValue::Coalesce {
         value: Box::new(Parsed::Deferred(DeferredValue::Unknown(
@@ -1075,7 +1038,8 @@ fn shared_function_locals_keep_their_operand_and_apply_timing() {
     let mut function = function_leaf();
     function.local_lets.push((
         "captured".into(),
-        Value::resource_ref("producer", "identifier", vec![]),
+        crate::resource::PublicValue::admit(Value::resource_ref("producer", "identifier", vec![]))
+            .unwrap(),
         1,
     ));
     let call = lexical_call(std::sync::Arc::new(function));

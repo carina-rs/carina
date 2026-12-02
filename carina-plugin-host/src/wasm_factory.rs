@@ -100,10 +100,9 @@ type GuestCredential = carina_core::resource::SecretPayload<
     carina_core::resource::AbsoluteBindingAddress,
 >;
 fn guest_credential(value: impl Into<String>) -> GuestCredential {
-    Box::new(carina_core::resource::Value::Concrete(
+    carina_core::resource::SecretPayload::from_observation(carina_core::resource::Value::Concrete(
         carina_core::resource::ConcreteValue::String(value.into().into()),
     ))
-    .into()
 }
 impl AwsCredentials {
     pub fn new(

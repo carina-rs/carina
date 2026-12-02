@@ -2403,12 +2403,18 @@ mod reload_skip_tests {
         let mut cfg_a = mk_config("awscc", Some("github.com/carina-rs/carina-provider-awscc"));
         cfg_a.attributes.insert(
             "region",
-            Value::Concrete(ConcreteValue::String("us-east-1".into())),
+            carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "us-east-1".into(),
+            )))
+            .unwrap(),
         );
         let mut cfg_b = mk_config("awscc", Some("github.com/carina-rs/carina-provider-awscc"));
         cfg_b.attributes.insert(
             "region",
-            Value::Concrete(ConcreteValue::String("ap-northeast-1".into())),
+            carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "ap-northeast-1".into(),
+            )))
+            .unwrap(),
         );
         let a = vec![(dir.clone(), discovered(cfg_a))];
         let b = vec![(dir, discovered(cfg_b))];
@@ -2519,20 +2525,32 @@ mod reload_skip_tests {
         let mut cfg_a = mk_config("awscc", Some("github.com/carina-rs/carina-provider-awscc"));
         cfg_a.attributes.insert(
             "region",
-            Value::Concrete(ConcreteValue::String("us-east-1".into())),
+            carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "us-east-1".into(),
+            )))
+            .unwrap(),
         );
         cfg_a.attributes.insert(
             "profile",
-            Value::Concrete(ConcreteValue::String("dev".into())),
+            carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "dev".into(),
+            )))
+            .unwrap(),
         );
         let mut cfg_b = mk_config("awscc", Some("github.com/carina-rs/carina-provider-awscc"));
         cfg_b.attributes.insert(
             "profile",
-            Value::Concrete(ConcreteValue::String("dev".into())),
+            carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "dev".into(),
+            )))
+            .unwrap(),
         );
         cfg_b.attributes.insert(
             "region",
-            Value::Concrete(ConcreteValue::String("us-east-1".into())),
+            carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "us-east-1".into(),
+            )))
+            .unwrap(),
         );
         let a = vec![(dir.clone(), discovered(cfg_a))];
         let b = vec![(dir, discovered(cfg_b))];

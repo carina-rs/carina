@@ -415,14 +415,6 @@ fn plan_comment_placeholder_hash<'a>(plan: &'a Value, name: &str) -> &'a str {
         .unwrap_or_else(|| panic!("saved plan has no comment placeholder for {name}: {plan:#}"))
 }
 
-fn provider_attribute_placeholder_hash<'a>(plan: &'a Value, key: &str) -> &'a str {
-    plan.pointer(&format!(
-        "/provider_configs/0/attributes/{key}/RedactedSecret/hash"
-    ))
-    .and_then(Value::as_str)
-    .unwrap_or_else(|| panic!("saved plan has no provider placeholder for {key}: {plan:#}"))
-}
-
 fn contains_redacted_secret_hash(value: &Value, expected: &str) -> bool {
     match value {
         Value::Array(values) => values
@@ -486,7 +478,9 @@ fn assert_secret_hash(value: &Value) {
 
 fn valid_legacy_marker_shaped_string(plaintext: &str) -> String {
     let secret = CoreValue::Deferred(DeferredValue::Secret(
-        Box::new(CoreValue::Concrete(ConcreteValue::String(plaintext.into()))).into(),
+        carina_core::resource::SecretPayload::from_observation(CoreValue::Concrete(
+            ConcreteValue::String(plaintext.into()),
+        )),
     ));
     let encoded = PersistedValue::encode_provider_value(&secret, None)
         .expect("test secret must be persistable");
@@ -1067,13 +1061,12 @@ mock.test.resource {
 }
 
 #[test]
-fn saved_plan_rehydrates_provider_config_secret_with_independent_digest() {
+fn provider_config_secret_is_rejected_before_saving_plan() {
     const ENV: &[(&str, &str)] = &[(
         "SAVED_PLAN_PROVIDER_TOKEN_3861",
         r#"{"fixture":{"Ok":{"Resolved":"SHARED_POSITION_SECRET_3861"}}}"#,
     )];
-    let scenario = Scenario::new_with_wasm_provider(
-        r#"backend local { path = "carina.state.json" }
+    let rejected_configuration = r#"backend local { path = "carina.state.json" }
 provider mock {
   source = "file://provider.wasm"
   reference_table = secret(env("SAVED_PLAN_PROVIDER_TOKEN_3861"))
@@ -1083,47 +1076,49 @@ mock.test.creation_constrained {
   name    = "provider-secret"
   comment = secret(env("SAVED_PLAN_PROVIDER_TOKEN_3861"))
 }
+"#;
+    let scenario = Scenario::new_with_wasm_provider(
+        r#"backend local { path = "carina.state.json" }
+provider mock {
+  source = "file://provider.wasm"
+  reference_table = "bootstrap"
+}
+
+mock.test.creation_constrained {
+  name    = "provider-secret"
+  comment = "bootstrap"
+}
 "#,
         ENV,
     );
+    scenario.write_root_file("main.crn", rejected_configuration);
 
-    assert_success("carina plan --out", &scenario.plan_with_env(ENV));
-    assert_plan_is_redacted(&scenario, &["SHARED_POSITION_SECRET_3861"]);
-    let plan = read_json(&scenario.project.join("plan.json"));
-    assert_eq!(plan["provider_artifacts"]["mock"]["kind"], "wasm");
-    let provider_hash = provider_attribute_placeholder_hash(&plan, "reference_table");
-    let resource_hash = plan_comment_placeholder_hash(&plan, "provider-secret");
-    assert_ne!(
-        provider_hash, resource_hash,
-        "independent placeholders must use independent random salts",
+    let rejected = scenario.plan_with_env(ENV);
+    assert!(
+        !rejected.status.success(),
+        "misplaced provider secret must be rejected"
     );
-
-    assert_success(
-        "carina apply saved plan",
-        &scenario.apply_plan_with_env(ENV),
+    assert!(output_text(&rejected).contains(
+        carina_core::validation::secret_uses::SecretPositionKind::ConfigurationAttribute.message()
+    ));
+    assert_output_has_no_plaintext(
+        "position rejection",
+        &rejected,
+        &["SHARED_POSITION_SECRET_3861"],
     );
-    let state = scenario.state_json();
-    assert_eq!(
-        state_resource_by_name(&state, "provider-secret")["attributes"]["comment"]
-            [PERSISTED_SECRET_KEY]
-            .as_str(),
-        Some(resource_hash),
-        "successful guest initialization parsed the rehydrated table and state kept the resource digest",
+    assert!(
+        !scenario.project.join("plan.json").exists(),
+        "validation must not save a plan"
     );
 }
 
 #[test]
-fn saved_plan_rejects_changed_provider_config_secret_before_provider_call() {
+fn provider_config_secret_rejection_hides_payload_before_provider_call() {
     const ORIGINAL: &[(&str, &str)] = &[(
         "SAVED_PLAN_PROVIDER_ONLY_3861",
         r#"{"fixture":{"Ok":{"Resolved":"ORIGINAL_PROVIDER_3861"}}}"#,
     )];
-    const CHANGED: &[(&str, &str)] = &[(
-        "SAVED_PLAN_PROVIDER_ONLY_3861",
-        "CHANGED_PROVIDER_3861_NOT_JSON",
-    )];
-    let scenario = Scenario::new_with_wasm_provider(
-        r#"backend local { path = "carina.state.json" }
+    let rejected_configuration = r#"backend local { path = "carina.state.json" }
 provider mock {
   source = "file://provider.wasm"
   reference_table = secret(env("SAVED_PLAN_PROVIDER_ONLY_3861"))
@@ -1132,55 +1127,42 @@ provider mock {
 mock.test.creation_constrained {
   name = "provider-only-secret"
 }
+"#;
+    let scenario = Scenario::new_with_wasm_provider(
+        r#"backend local { path = "carina.state.json" }
+provider mock {
+  source = "file://provider.wasm"
+  reference_table = "bootstrap"
+}
+
+mock.test.creation_constrained {
+  name = "provider-only-secret"
+}
 "#,
         ORIGINAL,
     );
+    scenario.write_root_file("main.crn", rejected_configuration);
 
-    assert_success("carina plan --out", &scenario.plan_with_env(ORIGINAL));
-    assert_plan_is_redacted(&scenario, &["ORIGINAL_PROVIDER_3861"]);
-    let state_before = fs::read(scenario.project.join("carina.state.json")).ok();
-
-    let apply = scenario.apply_plan_with_env(CHANGED);
-    let rendered = output_text(&apply);
+    let rejected = scenario.plan_with_env(ORIGINAL);
     assert!(
-        !apply.status.success(),
-        "changed provider secret applied:\n{rendered}"
+        !rejected.status.success(),
+        "misplaced provider secret must be rejected"
     );
+    assert!(output_text(&rejected).contains(
+        carina_core::validation::secret_uses::SecretPositionKind::ConfigurationAttribute.message()
+    ));
+    assert_output_has_no_plaintext("position rejection", &rejected, &["ORIGINAL_PROVIDER_3861"]);
     assert!(
-        rendered.contains("secret changed since the plan") && rendered.contains("carina plan"),
-        "changed provider secret must produce replan guidance:\n{rendered}",
-    );
-    for forbidden in [
-        "InvalidInput",
-        "invalid input",
-        "expected value",
-        "expected ident",
-        "invalid JSON",
-        "JSON parse",
-        "mock initialization failure",
-    ] {
-        assert!(
-            !rendered.contains(forbidden),
-            "guest initialization ran before secret verification: {rendered}"
-        );
-    }
-    assert_eq!(
-        read_json(&scenario.project.join("plan.json"))["provider_artifacts"]["mock"]["kind"],
-        "wasm"
-    );
-    assert!(
-        !rendered.contains("ORIGINAL_PROVIDER_3861") && !rendered.contains("CHANGED_PROVIDER_3861"),
-        "{rendered}"
-    );
-    assert_eq!(
-        fs::read(scenario.project.join("carina.state.json")).ok(),
-        state_before,
-        "state must remain unchanged when provider-config verification fails",
+        !scenario.project.join("plan.json").exists(),
+        "validation must not save a plan"
     );
 }
 
-fn assert_saved_plan_uses_recorded_configuration(secret: bool, change_validation: bool) {
-    let delay = if secret { "secret(0)" } else { "0" };
+fn assert_saved_plan_uses_recorded_configuration(
+    with_attribute_secret: bool,
+    change_validation: bool,
+) {
+    let delay = "0";
     let recorded = format!(
         r#"provider mock {{
   source = 'file://provider.wasm'
@@ -1191,11 +1173,16 @@ fn assert_saved_plan_uses_recorded_configuration(secret: bool, change_validation
 "#
     );
     let resource = "mock.test.creation_constrained { name = 'recorded-setting' }\n";
+    let resource = if with_attribute_secret {
+        resource.replace(" }", " comment = secret(\"recorded-attribute\") }")
+    } else {
+        resource.to_string()
+    };
     let scenario = Scenario::new_with_wasm_provider(
         &format!("backend local {{ path = 'carina.state.json' }}\n{recorded}\n{resource}"),
         &[],
     );
-    scenario.write_main(resource);
+    scenario.write_main(&resource);
     scenario.write_root_file(
         "backend.crn",
         "backend local { path = 'carina.state.json' }\n",
@@ -1209,11 +1196,7 @@ fn assert_saved_plan_uses_recorded_configuration(secret: bool, change_validation
         Some(r#"{"fixture":{"Ok":{"Resolved":"RECORDED_SETTING_4411"}}}"#),
     );
     assert_eq!(plan["provider_artifacts"]["mock"]["kind"], "wasm");
-    if secret {
-        provider_attribute_placeholder_hash(&plan, "validate_delay_millis");
-    } else {
-        assert!(!plan.to_string().contains("RedactedSecret"));
-    }
+    assert_eq!(count_redacted_secrets(&plan) > 0, with_attribute_secret);
     let changed = if change_validation {
         recorded.replace(
             "validate_config_trap = false",
@@ -1272,7 +1255,7 @@ let nested = mock.test.resource {
 
 let interpolated = mock.test.resource {
   name    = "interpolated"
-  comment = "prefix-${secret("INTERPOLATED_PLAINTEXT_3861")}-suffix"
+  comment = secret("prefix-INTERPOLATED_PLAINTEXT_3861-suffix")
 }
 "#,
     );
@@ -1353,7 +1336,7 @@ let origin = mock.test.resource {
 
 let dependent = mock.test.resource {
   name    = "dependent"
-  comment = "${secret("RUNTIME_INTERPOLATION_PLAINX_3861")}-${origin.identifier}"
+  comment = secret("RUNTIME_INTERPOLATION_PLAINX_3861-${origin.identifier}")
 }
 "#,
     );
@@ -1385,7 +1368,7 @@ fn saved_plan_rehydrates_secret_inside_builtin_with_runtime_reference() {
     const PLAINTEXT: &str = "builtin_secret_plaintext_3974";
     let scenario = issue_3974_scenario(
         "builtin",
-        r#"upper("${origin.identifier}-${secret(env("SAVED_PLAN_BUILTIN_SECRET_3974"))}")"#,
+        r#"secret(upper("${origin.identifier}-${env("SAVED_PLAN_BUILTIN_SECRET_3974")}"))"#,
         PLAINTEXT,
     );
 
@@ -1420,7 +1403,7 @@ fn saved_plan_rehydrates_secret_inside_builtin_with_deferred_coalesce() {
     const PLAINTEXT: &str = "coalesce_secret_plaintext_3974";
     let scenario = issue_3974_scenario(
         "coalesce",
-        r#"upper(secret(origin.comment ?? env("SAVED_PLAN_BUILTIN_SECRET_3974")))"#,
+        r#"secret(upper(origin.comment ?? env("SAVED_PLAN_BUILTIN_SECRET_3974")))"#,
         PLAINTEXT,
     );
 
@@ -1454,11 +1437,11 @@ fn saved_plan_builtin_wrapped_deferred_secrets_reject_changed_values() {
     for (label, expression) in [
         (
             "changed-interpolation",
-            r#"upper("${origin.identifier}-${secret(env("SAVED_PLAN_BUILTIN_SECRET_3974"))}")"#,
+            r#"secret(upper("${origin.identifier}-${env("SAVED_PLAN_BUILTIN_SECRET_3974")}"))"#,
         ),
         (
             "changed-coalesce",
-            r#"upper(secret(origin.comment ?? env("SAVED_PLAN_BUILTIN_SECRET_3974")))"#,
+            r#"secret(upper(origin.comment ?? env("SAVED_PLAN_BUILTIN_SECRET_3974")))"#,
         ),
     ] {
         let scenario = issue_3974_scenario(label, expression, PLANNED);
@@ -1486,13 +1469,13 @@ fn saved_plan_builtin_wrapped_deferred_secrets_reject_unavailable_values() {
     for (label, expression, expected, unexpected) in [
         (
             "unavailable-interpolation",
-            r#"upper("${origin.identifier}-${secret(env("SAVED_PLAN_BUILTIN_SECRET_3974"))}")"#,
+            r#"secret(upper("${origin.identifier}-${env("SAVED_PLAN_BUILTIN_SECRET_3974")}"))"#,
             "current secret could not be evaluated",
             "current configuration could not be evaluated",
         ),
         (
             "unavailable-coalesce",
-            r#"upper(secret(origin.comment ?? env("SAVED_PLAN_BUILTIN_SECRET_3974")))"#,
+            r#"secret(upper(origin.comment ?? env("SAVED_PLAN_BUILTIN_SECRET_3974")))"#,
             "current secret could not be evaluated",
             "current configuration could not be evaluated",
         ),
@@ -1535,7 +1518,7 @@ provider mock {}
 let r = mock.test.resource { name = "unselected-coalesce-origin" }
 let dependent = mock.test.resource {
   name    = "unselected-coalesce-dependent"
-  comment = upper(secret(r.comment ?? env("SAVED_PLAN_BUILTIN_SECRET_3974")))
+  comment = secret(upper(r.comment ?? env("SAVED_PLAN_BUILTIN_SECRET_3974")))
 }
 "#,
         &[(ISSUE_3974_ENV, PLANNED)],
@@ -1581,7 +1564,7 @@ provider mock {}
 
 let secrets = use { source = "./secrets" }
 let instance = secrets {
-  value = secret("MODULE_PLAINTEXT_3861")
+  value = "public-argument"
 }
 "#,
     );
@@ -1593,7 +1576,7 @@ let instance = secrets {
 
 let item = mock.test.resource {
   name    = "module-secret"
-  comment = value
+  comment = secret("MODULE_PLAINTEXT_3861")
 }
 "#,
     );
@@ -1609,113 +1592,6 @@ let item = mock.test.resource {
     );
     let state = scenario.state_json();
     assert_secret_hash(&state_resource_by_name(&state, "module-secret")["attributes"]["comment"]);
-}
-
-#[test]
-fn saved_plan_composition_secret_uses_call_id_after_equal_width_binding_rename() {
-    const ORIGINAL: &str = "ORIGIN_CALL_SECRET_PLAIN_4041";
-    const DECOY: &str = "DECOY_CALL_SECRET_PLAIN_4041";
-    let scenario = Scenario::new(&format!(
-        r#"backend local {{ path = "carina.state.json" }}
-provider mock {{}}
-
-let tokens = use {{ source = "./tokens" }}
-let alpha = tokens {{
-  value = secret("{ORIGINAL}")
-}}
-"#,
-    ));
-    scenario.write_module(
-        "tokens",
-        r#"arguments {
-  value: String
-}
-"#,
-    );
-
-    assert_success("carina plan --out", &scenario.plan());
-    assert_plan_is_redacted(&scenario, &[ORIGINAL]);
-
-    // `alpha` and `bravo` have equal width, so the authored call retains the
-    // same file/span identity. The later `alpha` is a decoy that the removed
-    // binding-based join would have selected.
-    scenario.write_main(&format!(
-        r#"backend local {{ path = "carina.state.json" }}
-provider mock {{}}
-
-let tokens = use {{ source = "./tokens" }}
-let bravo = tokens {{
-  value = secret("{ORIGINAL}")
-}}
-
-let alpha = tokens {{
-  value = secret("{DECOY}")
-}}
-"#,
-    ));
-
-    let apply = scenario.apply_plan();
-    assert_success("carina apply saved plan after call rename", &apply);
-    assert_output_has_no_plaintext("saved-plan renamed-call apply", &apply, &[ORIGINAL, DECOY]);
-}
-
-#[test]
-fn saved_plan_composition_secret_rejects_moved_call_without_name_fallback() {
-    const ORIGINAL: &str = "MOVED_ORIGIN_SECRET_PLAIN_4041";
-    const DECOY: &str = "MOVED_DECOY_SECRET_PLAIN_4041";
-    let scenario = Scenario::new(&format!(
-        r#"backend local {{ path = "carina.state.json" }}
-provider mock {{}}
-
-let tokens = use {{ source = "./tokens" }}
-let alpha = tokens {{
-  value = secret("{ORIGINAL}")
-}}
-"#,
-    ));
-    scenario.write_module(
-        "tokens",
-        r#"arguments {
-  value: String
-}
-"#,
-    );
-
-    assert_success("carina plan --out", &scenario.plan());
-    assert_plan_is_redacted(&scenario, &[ORIGINAL]);
-
-    scenario.write_main(&format!(
-        r#"backend local {{ path = "carina.state.json" }}
-provider mock {{}}
-
-let tokens = use {{ source = "./tokens" }}
-
-
-let bravo = tokens {{
-  value = secret("{ORIGINAL}")
-}}
-
-let alpha = tokens {{
-  value = secret("{DECOY}")
-}}
-"#,
-    ));
-
-    let apply = scenario.apply_plan();
-    assert!(
-        !apply.status.success(),
-        "moved call must invalidate the saved plan"
-    );
-    let rendered = output_text(&apply);
-    let call_source = carina_core::paths::DisplayPath::new(scenario.project.join("main.crn"))
-        .expect("display source path");
-    assert!(
-        rendered.contains(&format!("composition call id chain {call_source}:"))
-            && rendered.contains("disagreed with the saved plan")
-            && rendered.contains("re-run `carina plan --out plan.json "),
-        "stale composition error must name the call location and replan command:\n{rendered}",
-    );
-    assert_output_has_no_plaintext("saved-plan stale-call apply", &apply, &[ORIGINAL, DECOY]);
 }
 
 #[test]
@@ -1775,63 +1651,6 @@ let instance = plain {{
 }
 
 #[test]
-fn moved_secret_free_composition_skips_join_after_secret_composition_rehydrates() {
-    const SECRET: &str = "PER_COMPOSITION_SKIP_SECRET_PLAIN_4041";
-    let scenario = Scenario::new(&format!(
-        r#"backend local {{ path = "carina.state.json" }}
-provider mock {{}}
-
-let tokens = use {{ source = "./tokens" }}
-let secure = tokens {{
-  value = secret("{SECRET}")
-}}
-
-let plain = tokens {{
-  value = "not-secret"
-}}
-"#,
-    ));
-    scenario.write_module(
-        "tokens",
-        r#"arguments {
-  value: String
-}
-
-let item = mock.test.resource {
-  name    = "module-item"
-  comment = value
-}
-"#,
-    );
-
-    assert_success("carina plan --out", &scenario.plan());
-    assert_plan_is_redacted(&scenario, &[SECRET]);
-
-    scenario.write_main(&format!(
-        r#"backend local {{ path = "carina.state.json" }}
-provider mock {{}}
-
-let tokens = use {{ source = "./tokens" }}
-let secure = tokens {{
-  value = secret("{SECRET}")
-}}
-
-// Only this secret-free call moves; the secret-bearing call stays put.
-let plain = tokens {{
-  value = "not-secret"
-}}
-"#,
-    ));
-
-    let apply = scenario.apply_plan();
-    assert_success(
-        "saved-plan apply after moving only the secret-free composition",
-        &apply,
-    );
-    assert_output_has_no_plaintext("per-composition saved-plan rehydration", &apply, &[SECRET]);
-}
-
-#[test]
 fn saved_plan_module_repeated_block_secret_is_canonical_masked_and_converges() {
     const ENV: &[(&str, &str)] = &[("MODULE_RULE_SECRET", "module-rule-plain-3973")];
     const PLAINTEXT: &str = "module-rule-plain-3973";
@@ -1841,7 +1660,7 @@ provider mock {}
 
 let component = use { source = "./component" }
 let instance = component {
-  value = secret(env("MODULE_RULE_SECRET"))
+  value = "public-argument"
 }
 "#,
         ENV,
@@ -1856,7 +1675,7 @@ let item = mock.test.resource {
   name = "module-rule-secret"
   rule {
     action = "allow"
-    condition { value = value }
+    condition { value = secret(env("MODULE_RULE_SECRET")) }
   }
 }
 "#,
@@ -2282,7 +2101,7 @@ let item = mock.test.resource {
 }
 
 #[test]
-fn saved_plan_cascade_keeps_secret_resource_ref_and_applies() {
+fn saved_plan_cascade_keeps_independently_authored_secrets_and_applies() {
     let scenario = Scenario::new(
         r#"backend local { path = "carina.state.json" }
 provider mock {}
@@ -2295,7 +2114,8 @@ let producer = mock.test.resource {
 
 let consumer = mock.test.resource {
   name    = "cascade-consumer"
-  comment = producer.comment
+  comment = secret("CASCADE_SECRET_PLAIN_3863")
+  tags = { source = producer.identifier }
 }
 "#,
     );
@@ -2325,7 +2145,8 @@ let producer = mock.test.resource {
 
 let consumer = mock.test.resource {
   name    = "cascade-consumer"
-  comment = producer.comment
+  comment = secret("CASCADE_SECRET_PLAIN_3863")
+  tags = { source = producer.identifier }
 }
 "#,
     );
@@ -2350,7 +2171,9 @@ let consumer = mock.test.resource {
         .unwrap_or_else(|| panic!("saved plan has no cascade consumer update: {plan:#}"));
     assert!(
         consumer_update
-            .pointer("/to/attributes/comment/ResourceRef")
+            .pointer("/to/attributes/comment/RedactedSecret/hash")
+            .and_then(Value::as_str)
+            .and_then(carina_core::resource::RedactedSecretHash::from_encoded_digest)
             .is_some(),
         "cascade consumer effect lost its ResourceRef: {consumer_update:#}",
     );
@@ -2396,11 +2219,10 @@ mock.test.resource { name = "backend-secret" }
             args[0],
         );
         assert!(
-            rendered.contains("backend")
-                && rendered.contains("path")
-                && rendered.contains("line 2")
-                && rendered.contains("secret")
-                && rendered.contains("plain string"),
+            rendered.contains(
+                carina_core::validation::secret_uses::SecretPositionKind::ConfigurationAttribute
+                    .message()
+            ),
             "carina {} must explain that backend.path cannot be secret-derived:\n{rendered}",
             args[0],
         );
@@ -2449,11 +2271,10 @@ mock.test.resource {
 }
 
 #[test]
-fn saved_plan_rehydrates_host_merged_default_tag_secret() {
+fn provider_default_tag_secret_is_rejected_before_saving_plan() {
     const ENV_NAME: &str = "SAVED_PLAN_DEFAULT_TAG_SECRET_3861";
     const PLAINTEXT: &str = "DEFAULT_TAG_PLAINTEXT_3861";
-    let scenario = Scenario::new_with_env(
-        r#"backend local { path = "carina.state.json" }
+    let rejected_configuration = r#"backend local { path = "carina.state.json" }
 provider mock {
   default_tags = {
     SecretTag = secret(env("SAVED_PLAN_DEFAULT_TAG_SECRET_3861"))
@@ -2461,43 +2282,33 @@ provider mock {
 }
 
 mock.test.resource { name = "default-tag-secret" }
+"#;
+    let scenario = Scenario::new_with_env(
+        r#"backend local { path = "carina.state.json" }
+provider mock {
+  default_tags = {
+    SecretTag = "bootstrap"
+  }
+}
+
+mock.test.resource { name = "default-tag-secret" }
 "#,
         &[(ENV_NAME, PLAINTEXT)],
     );
+    scenario.write_root_file("main.crn", rejected_configuration);
 
-    let plan = scenario.plan_with_env(&[(ENV_NAME, PLAINTEXT)]);
-    assert_success("carina plan --out", &plan);
-    assert_output_has_no_plaintext("carina plan --out", &plan, &[PLAINTEXT]);
-    assert_plan_is_redacted(&scenario, &[PLAINTEXT]);
-    let saved_plan = read_json(&scenario.project.join("plan.json"));
+    let rejected = scenario.plan_with_env(&[(ENV_NAME, PLAINTEXT)]);
     assert!(
-        saved_plan
-            .pointer("/provider_configs/0/default_tags/SecretTag/RedactedSecret/hash")
-            .and_then(Value::as_str)
-            .is_some(),
-        "the provider default-tag secret must retain its saved-plan placeholder: {saved_plan:#}",
+        !rejected.status.success(),
+        "misplaced provider secret must be rejected"
     );
+    assert!(output_text(&rejected).contains(
+        carina_core::validation::secret_uses::SecretPositionKind::ConfigurationAttribute.message()
+    ));
+    assert_output_has_no_plaintext("position rejection", &rejected, &[PLAINTEXT]);
     assert!(
-        plan_resource_by_name(&saved_plan, "default-tag-secret")
-            .pointer("/attributes/tags/Map/SecretTag/RedactedSecret/hash")
-            .and_then(Value::as_str)
-            .is_some(),
-        "the host-merged default tag must be redacted on the saved resource: {saved_plan:#}",
-    );
-
-    let apply = scenario.apply_plan_with_env(&[(ENV_NAME, PLAINTEXT)]);
-    assert_success("carina apply saved plan", &apply);
-    assert_output_has_no_plaintext("carina apply saved plan", &apply, &[PLAINTEXT]);
-
-    let provider = scenario.provider_json();
-    assert_eq!(
-        provider_resource_by_name(&provider, "default-tag-secret")["tags"]["SecretTag"],
-        PLAINTEXT,
-        "saved-plan apply must rehydrate the host-merged default tag",
-    );
-    assert_secret_hash(
-        &state_resource_by_name(&scenario.state_json(), "default-tag-secret")["attributes"]["tags"]
-            ["SecretTag"],
+        !scenario.project.join("plan.json").exists(),
+        "validation must not save a plan"
     );
 }
 
@@ -2531,10 +2342,9 @@ mock.test.resource {{
     state["resources"][0]["current"]["attributes"]["comment"] =
         PersistedValue::encode_provider_value(
             &CoreValue::Deferred(DeferredValue::Secret(
-                Box::new(CoreValue::Concrete(ConcreteValue::String(
-                    "ANONYMOUS_RECONCILE_OLD_3861".into(),
-                )))
-                .into(),
+                carina_core::resource::SecretPayload::from_observation(CoreValue::Concrete(
+                    ConcreteValue::String("ANONYMOUS_RECONCILE_OLD_3861".into()),
+                )),
             )),
             None,
         )
@@ -2655,7 +2465,7 @@ fn old_secret_is_masked_when_update_replaces_it_with_public_text() {
 provider mock {}
 let item = mock.test.resource {
   name    = "secret-to-public-output"
-  comment = "pre-${secret("PUBLIC_REPLACEMENT_OLD_SECRET_PLAINABC_3861")}-post"
+  comment = secret("pre-PUBLIC_REPLACEMENT_OLD_SECRET_PLAINABC_3861-post")
 }
 "#,
     );
@@ -2756,7 +2566,7 @@ fn old_secret_is_masked_when_replacement_uses_public_text() {
 provider mock {}
 let item = mock.test.resource {
   name    = "secret-replace-old"
-  comment = "pre-${secret("PUBLIC_REPLACE_OLD_SECRET_PLAINABC_3861")}-post"
+  comment = secret("pre-PUBLIC_REPLACE_OLD_SECRET_PLAINABC_3861-post")
 }
 "#,
     );
@@ -2789,57 +2599,6 @@ let item = mock.test.resource {
     assert_eq!(
         provider_resource_by_name(&scenario.provider_json(), "secret-replace-new")["comment"],
         "public",
-    );
-}
-
-#[test]
-fn saved_plan_rehydrates_folded_secret_import_identifier() {
-    const ENV_NAME: &str = "SAVED_PLAN_IMPORT_SECRET_3861";
-    const PLAINTEXT: &str = "IMPORT_IDENTIFIER_PLAINTEXT_3861";
-    let scenario = Scenario::new_with_env(
-        r#"backend local { path = "carina.state.json" }
-provider mock {}
-
-let import_secret = secret(env("SAVED_PLAN_IMPORT_SECRET_3861"))
-
-let imported = mock.test.resource {
-  name = "imported-secret"
-}
-
-import {
-  to = mock.test.resource "imported-secret"
-  id = "${import_secret}|tail"
-}
-"#,
-        &[(ENV_NAME, PLAINTEXT)],
-    );
-
-    let plan = scenario.plan_with_env(&[(ENV_NAME, PLAINTEXT)]);
-    assert_success("carina plan --out", &plan);
-    assert_output_has_no_plaintext("carina plan --out", &plan, &[PLAINTEXT]);
-    assert_plan_is_redacted(&scenario, &[PLAINTEXT]);
-
-    fs::write(
-        &scenario.mock_state,
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "version": 3,
-            "states": {
-                format!("{PLAINTEXT}|tail"): {
-                    "name": "imported-secret",
-                    "comment": "provider-existing"
-                }
-            }
-        }))
-        .expect("serialize import provider state"),
-    )
-    .expect("write import provider state");
-
-    let apply = scenario.apply_plan_with_env(&[(ENV_NAME, PLAINTEXT)]);
-    assert_success("carina apply saved import plan", &apply);
-    assert_output_has_no_plaintext("carina apply saved import plan", &apply, &[PLAINTEXT]);
-    assert_eq!(
-        state_resource_by_name(&scenario.state_json(), "imported-secret")["attributes"]["name"],
-        "imported-secret",
     );
 }
 
@@ -3063,12 +2822,10 @@ mock.test.resource {
 }
 
 #[test]
-fn saved_plan_rejects_changed_provider_default_tag_secret() {
+fn provider_default_tag_secret_is_rejected_before_provider_call() {
     const ENV_NAME: &str = "SAVED_PLAN_DEFAULT_TAG_CHANGED_3861";
     const PLANNED: &str = "DEFAULT_TAG_PLANNED_SECRET_3861";
-    const CHANGED: &str = "DEFAULT_TAG_CHANGED_SECRET_3861";
-    let scenario = Scenario::new_with_env(
-        r#"backend local { path = "carina.state.json" }
+    let rejected_configuration = r#"backend local { path = "carina.state.json" }
 provider mock {
   default_tags = {
     SecretTag = secret(env("SAVED_PLAN_DEFAULT_TAG_CHANGED_3861"))
@@ -3076,24 +2833,32 @@ provider mock {
 }
 
 mock.test.resource { name = "default-tag-change" }
+"#;
+    let scenario = Scenario::new_with_env(
+        r#"backend local { path = "carina.state.json" }
+provider mock {
+  default_tags = {
+    SecretTag = "bootstrap"
+  }
+}
+
+mock.test.resource { name = "default-tag-change" }
 "#,
         &[(ENV_NAME, PLANNED)],
     );
-    let plan = scenario.plan_with_env(&[(ENV_NAME, PLANNED)]);
-    assert_success("default-tags secret plan", &plan);
-    assert_output_has_no_plaintext("default-tags secret plan", &plan, &[PLANNED]);
-    assert_plan_is_redacted(&scenario, &[PLANNED]);
-    let state_before = fs::read(scenario.project.join("carina.state.json")).ok();
-    let provider_before = fs::read(&scenario.mock_state).ok();
-
-    let apply = scenario.apply_plan_with_env(&[(ENV_NAME, CHANGED)]);
-    assert_secret_verification_rejected_without_mutation(
-        &scenario,
-        &apply,
-        &[PLANNED, CHANGED],
-        "secret changed since the plan",
-        state_before,
-        provider_before,
+    scenario.write_root_file("main.crn", rejected_configuration);
+    let rejected = scenario.plan_with_env(&[(ENV_NAME, PLANNED)]);
+    assert!(
+        !rejected.status.success(),
+        "misplaced provider secret must be rejected"
+    );
+    assert!(output_text(&rejected).contains(
+        carina_core::validation::secret_uses::SecretPositionKind::ConfigurationAttribute.message()
+    ));
+    assert_output_has_no_plaintext("position rejection", &rejected, &[PLANNED]);
+    assert!(
+        !scenario.project.join("plan.json").exists(),
+        "validation must not save a plan"
     );
 }
 
@@ -3115,43 +2880,6 @@ let roles = read mock.iam.Roles {
     let plan = scenario.plan_with_env(&[(ENV_NAME, PLANNED)]);
     assert_success("data-source secret plan", &plan);
     assert_output_has_no_plaintext("data-source secret plan", &plan, &[PLANNED]);
-    assert_plan_is_redacted(&scenario, &[PLANNED]);
-    let state_before = fs::read(scenario.project.join("carina.state.json")).ok();
-    let provider_before = fs::read(&scenario.mock_state).ok();
-
-    let apply = scenario.apply_plan_with_env(&[(ENV_NAME, CHANGED)]);
-    assert_secret_verification_rejected_without_mutation(
-        &scenario,
-        &apply,
-        &[PLANNED, CHANGED],
-        "secret changed since the plan",
-        state_before,
-        provider_before,
-    );
-}
-
-#[test]
-fn saved_plan_rejects_changed_folded_import_secret() {
-    const ENV_NAME: &str = "SAVED_PLAN_IMPORT_CHANGED_3861";
-    const PLANNED: &str = "IMPORT_PLANNED_SECRET_3861";
-    const CHANGED: &str = "IMPORT_CHANGED_SECRET_3861";
-    let scenario = Scenario::new_with_env(
-        r#"backend local { path = "carina.state.json" }
-provider mock {}
-
-let import_secret = secret(env("SAVED_PLAN_IMPORT_CHANGED_3861"))
-let imported = mock.test.resource { name = "changed-import-secret" }
-
-import {
-  to = mock.test.resource "changed-import-secret"
-  id = "${import_secret}|tail"
-}
-"#,
-        &[(ENV_NAME, PLANNED)],
-    );
-    let plan = scenario.plan_with_env(&[(ENV_NAME, PLANNED)]);
-    assert_success("import secret plan", &plan);
-    assert_output_has_no_plaintext("import secret plan", &plan, &[PLANNED]);
     assert_plan_is_redacted(&scenario, &[PLANNED]);
     let state_before = fs::read(scenario.project.join("carina.state.json")).ok();
     let provider_before = fs::read(&scenario.mock_state).ok();

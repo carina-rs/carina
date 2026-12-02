@@ -42,7 +42,7 @@ use substitution::{ParserRewrite, rewrite_parser_value};
 pub(crate) use substitution::{
     RewritePosition, evaluate_expanded_module_functions,
     select_expanded_module_ifs_with_conditions, substitute_function_call_argument,
-    substitute_function_parameters, substitute_module_arguments, value_argument,
+    substitute_function_parameters, substitute_module_arguments,
 };
 mod unavailable;
 pub(crate) use unavailable::{
@@ -413,6 +413,8 @@ pub enum ExpressionKind {
 /// Kernel errors carry no user-controlled text or unprotected payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum WalkError {
+    #[error(transparent)]
+    SecretInPublicPosition(#[from] crate::resource::SecretInPublicPosition),
     #[error("value traversal rejected by its algebra")]
     Rejected,
     #[error(
@@ -842,17 +844,24 @@ impl<P: ValueKind, B: BindingAddress> SecretChild<'_, Transform, P, B> {
         self,
         algebra: &mut A,
     ) -> SecretStep<Transform, A::Output, P, B> {
-        // SecretPayload currently has no consuming child accessor. Cloning is
-        // confined to this adapter until representation ownership moves here.
-        let child = self.payload.expose_plaintext().clone();
+        let mut result = None;
+        let mapped = self.payload.try_map(|value| {
+            engine::dispatch_bound(value.clone(), self.at, algebra).map(|product| {
+                result = Some((product.output, product.changed));
+                product.value
+            })
+        });
         SecretStep {
-            step: Step::new(
-                engine::dispatch_bound(child, self.at, algebra).map(|product| RewriteProduct {
-                    value: product.value.into_secret(),
-                    output: product.output,
-                    changed: product.changed,
-                }),
-            ),
+            step: Step::new(mapped.and_then(|payload| {
+                let Some((output, changed)) = result else {
+                    return Err(WalkError::Rejected);
+                };
+                Ok(RewriteProduct {
+                    value: Value::Deferred(DeferredValue::Secret(payload)),
+                    output,
+                    changed,
+                })
+            })),
         }
     }
 }

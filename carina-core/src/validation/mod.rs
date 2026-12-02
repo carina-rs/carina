@@ -19,6 +19,7 @@ pub use presentation::{
     merge_function_promise_diagnostics,
 };
 pub mod routing;
+pub mod secret_uses;
 pub mod typecheck;
 pub use parameter_findings::{ParameterValueError, ParameterValueFinding};
 pub mod wait;
@@ -868,15 +869,6 @@ impl<E> ResolvedFile<E> {
         Self { inner }
     }
 
-    pub fn validated_secrecy(
-        &self,
-    ) -> Result<&crate::secrecy::ValidatedSecrecyGraph, crate::secrecy::PendingSecrecy> {
-        self.inner
-            .authored_inputs()
-            .map_err(|_| crate::secrecy::PendingSecrecy)?
-            .validated_secrecy()
-    }
-
     pub fn as_file(&self) -> &crate::parser::ExpandedFile<E> {
         &self.inner
     }
@@ -901,9 +893,7 @@ pub enum ResolveFileError {
     #[error(transparent)]
     Expression(Box<crate::parser::Located<inference::InferenceError>>),
     #[error(transparent)]
-    Secrecy(Box<crate::secrecy::Finding>),
-    #[error(transparent)]
-    TemplateSecrecy(#[from] crate::secrecy::TemplateAdmissionError),
+    SecretUse(Box<secret_uses::SecretUseFinding>),
     #[error(transparent)]
     ResourceDirective(Box<crate::parser::Located<ResourceDirectiveFinding>>),
     #[error(transparent)]
@@ -2452,22 +2442,12 @@ fn finish_binding_resolution<E: crate::parser::IntoExpandedExportParam<AbsoluteB
         return Err(report.into());
     }
 
-    if let Some(finding) = judged.secrecy().findings().first() {
-        return Err(ResolveFileError::Secrecy(Box::new(finding.clone())));
+    if let Some(finding) = judged.secret_uses().findings().first() {
+        return Err(ResolveFileError::SecretUse(Box::new(finding.clone())));
     }
-    let secrecy = judged.secrecy().admitted();
     let schemas = judged.schemas();
     let file = judged.into_file();
-    let mut inner = file.into_expanded(schemas, provider_context)?;
-    if let Some(graph) = secrecy
-        && let Some(inputs) = inner.authored_inputs.clone()
-    {
-        for template in inner.deferred_for_expressions_mut().iter_mut() {
-            let evidence = graph.template_evidence(template)?;
-            template.attach_template_evidence(evidence);
-        }
-        inner.attach_authored_inputs(inputs.with_validated_secrecy(graph));
-    }
+    let inner = file.into_expanded(schemas, provider_context)?;
     Ok(ResolvedFile { inner })
 }
 
@@ -6214,7 +6194,7 @@ where
                 value: source,
                 declared_type,
             } => {
-                if source.as_ref() != value {
+                if source.as_ref().as_value() != value {
                     return None;
                 }
                 let RefType::Typed(source) = bindings.ref_type(source_path) else { return None; };
@@ -7991,12 +7971,8 @@ impl TypeResolutionDiagnostic {
 }
 
 impl crate::parser::Located<TypeResolutionDiagnostic> {
-    fn covers_parser_error(
-        &self,
-        source_file: &std::path::Path,
-        parse_error: &crate::parser::ParseError,
-    ) -> bool {
-        let crate::parser::ParseError::UnresolvedDeclarationType { token, .. } = parse_error else {
+    fn covers_parser_error(&self, parser_error: TypeResolutionParserError<'_>) -> bool {
+        let Some((source_file, token)) = parser_error.unresolved_type else {
             return false;
         };
         self.location().file().path() == source_file
@@ -8006,16 +7982,77 @@ impl crate::parser::Located<TypeResolutionDiagnostic> {
 }
 
 /// A parser backstop that may describe the same unresolved declaration as a
-/// contextual type-resolution diagnostic.
+/// contextual type-resolution diagnostic. Only the innermost authored file
+/// and unresolved token survive construction; coverage cannot compare a raw
+/// context wrapper or accidentally use its enclosing file.
 #[derive(Debug, Clone, Copy)]
 pub struct TypeResolutionParserError<'a> {
-    source_file: &'a std::path::Path,
-    error: &'a crate::parser::ParseError,
+    unresolved_type: Option<(&'a std::path::Path, &'a crate::parser::UnresolvedTypeToken)>,
 }
 
 impl<'a> TypeResolutionParserError<'a> {
-    pub fn new(source_file: &'a std::path::Path, error: &'a crate::parser::ParseError) -> Self {
-        Self { source_file, error }
+    /// `source_file` is a fallback for bare causes. A context wrapper closer
+    /// to the cause takes precedence over an enclosing file or call site.
+    pub fn new(
+        mut source_file: Option<&'a std::path::Path>,
+        mut error: &'a crate::parser::ParseError,
+    ) -> Self {
+        use crate::parser::{ParseErrorLayer, ParseErrorLeaf};
+
+        loop {
+            match error.layer() {
+                ParseErrorLayer::AtElement { finding, inner } => {
+                    source_file = Some(finding.location().file().path());
+                    error = inner;
+                }
+                ParseErrorLayer::Located { path, inner } => {
+                    source_file = Some(path);
+                    error = inner;
+                }
+                ParseErrorLayer::DeferredForBodyTemplate { inner, .. } => error = inner,
+                ParseErrorLayer::Leaf(leaf) => {
+                    return Self {
+                        unresolved_type: match leaf {
+                            ParseErrorLeaf::UnresolvedDeclarationType { token, .. } => {
+                                source_file.map(|file| (file, token))
+                            }
+                            ParseErrorLeaf::RetainedEvidence(_)
+                            | ParseErrorLeaf::InsideSecret { .. }
+                            | ParseErrorLeaf::SecretInConstraint { .. }
+                            | ParseErrorLeaf::InterpolationInConstraintString { .. }
+                            | ParseErrorLeaf::UnavailableSecret(_)
+                            | ParseErrorLeaf::ValueWalk(_)
+                            | ParseErrorLeaf::ProtectedFile(_)
+                            | ParseErrorLeaf::Syntax(_)
+                            | ParseErrorLeaf::RequireOutsideArguments { .. }
+                            | ParseErrorLeaf::InvalidExpression { .. }
+                            | ParseErrorLeaf::ForKey(_)
+                            | ParseErrorLeaf::ValueKeyedSubscript { .. }
+                            | ParseErrorLeaf::ForIterableShape { .. }
+                            | ParseErrorLeaf::InvalidAuthoredExpression { .. }
+                            | ParseErrorLeaf::Evaluation { .. }
+                            | ParseErrorLeaf::InvalidFloatLiteral { .. }
+                            | ParseErrorLeaf::IntegerArithmetic { .. }
+                            | ParseErrorLeaf::UnboundLoopRead { .. }
+                            | ParseErrorLeaf::DeferredForBodyUnsupported(_)
+                            | ParseErrorLeaf::UnknownFunction { .. }
+                            | ParseErrorLeaf::ReservedResourceAttribute { .. }
+                            | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
+                            | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
+                            | ParseErrorLeaf::InvalidResourceIdentity { .. }
+                            | ParseErrorLeaf::InvalidResourceType(_)
+                            | ParseErrorLeaf::DuplicateBinding { .. }
+                            | ParseErrorLeaf::UndefinedIdentifier { .. }
+                            | ParseErrorLeaf::UndefinedDeferredIterable { .. }
+                            | ParseErrorLeaf::InternalError { .. }
+                            | ParseErrorLeaf::RecursiveFunction(_)
+                            | ParseErrorLeaf::CyclicLetBinding { .. }
+                            | ParseErrorLeaf::UserFunctionError(_) => None,
+                        },
+                    };
+                }
+            }
+        }
     }
 }
 
@@ -8025,9 +8062,9 @@ pub(crate) fn type_resolution_parser_error_is_covered<'a>(
     diagnostics: impl IntoIterator<Item = &'a crate::parser::Located<TypeResolutionDiagnostic>>,
     parser_error: TypeResolutionParserError<'_>,
 ) -> bool {
-    diagnostics.into_iter().any(|diagnostic| {
-        diagnostic.covers_parser_error(parser_error.source_file, parser_error.error)
-    })
+    diagnostics
+        .into_iter()
+        .any(|diagnostic| diagnostic.covers_parser_error(parser_error))
 }
 
 /// Core-owned declaration-resolution outcome consumed by CLI and LSP.
@@ -10709,9 +10746,12 @@ impl ExportsCheckedPreApply<crate::parser::ExpandedInferredExportParam> {
     pub fn rendered_display_values(
         &self,
     ) -> impl Iterator<Item = Option<crate::value::RenderedValue>> + '_ {
-        self.display_params
-            .iter()
-            .map(|param| param.value.as_ref().map(crate::value::render_value))
+        self.display_params.iter().map(|param| {
+            param
+                .value
+                .as_ref()
+                .map(|value| crate::value::render_value(value))
+        })
     }
 }
 
@@ -10849,12 +10889,9 @@ where
                 checked.push(resolved_param);
                 continue;
             }
-            match crate::resolver::resolve_ref_value_with_config(value, bindings, config) {
-                Ok(resolved) if crate::value::contains_secret(&resolved) => {
-                    errors.push(located(ParameterValueFinding::SecretExport {
-                        name: param.name().to_string(),
-                    }));
-                }
+            match crate::resolver::resolve_ref_value_with_config(value, bindings, config)
+                .and_then(|value| crate::resource::PublicValue::admit(value).map_err(Into::into))
+            {
                 Ok(resolved) => {
                     resolved_param.replace_value(resolved);
                     if let (Some(type_expr), Some(value)) =
@@ -11053,7 +11090,7 @@ fn attribute_value_findings_from<S: ExportSource, P: PlaceholderKind, B: Binding
         match expression {
             crate::parser::BoundaryExpression::Value(value) => {
                 if let TypeExpr::Ref(expected) = type_expr {
-                    match value {
+                    match value.as_value() {
                         // The BindingIndex reference pass owns the source's
                         // named identity type. Deferring these shapes avoids a
                         // coarse "resource attribute value" duplicate.

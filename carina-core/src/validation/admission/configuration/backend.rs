@@ -471,7 +471,7 @@ pub fn admit<P: PlaceholderKind, B: BindingAddress>(
             // not use provider-block aliases or depend on provider loading.
             let canonical = match crate::value::canonicalize_provider_config_with_type_and_ancestry(
                 AWS_PROVIDER_NAME,
-                value.clone(),
+                (value.clone()).into_value(),
                 ty,
                 crate::schema::empty_defs_for_schema_walks(),
                 FieldAncestry::WRITABLE,
@@ -494,7 +494,7 @@ pub fn admit<P: PlaceholderKind, B: BindingAddress>(
                 }
             };
             // Preserve the backend boundary's existing concrete extraction
-            // policy, including rejection of pending and Secret wrappers.
+            // policy, including rejection of pending and wrong scalar shapes.
             if !concrete_setting(ty, &canonical) {
                 errors.push(invalid_shape(kind, key, ty, &canonical));
                 continue;

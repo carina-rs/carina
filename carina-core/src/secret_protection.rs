@@ -10,7 +10,6 @@ pub(crate) struct SecretProtection {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProjectionSource {
     Observation,
-    BindingPropagation,
     PersistedBinding,
     DispatchRuleInput,
     ResolvedInput,
@@ -44,16 +43,12 @@ impl SecretProtection {
     pub(crate) fn for_output<P: ValueKind>(value: &Value<P>) -> Self {
         Self::from_shape_inner(value, ProjectionSource::Observation)
     }
-    // Binding propagation keeps the pre-#4479 positional correspondence.
-    // Output projection alone promotes divergent list lengths. Resolved input
-    // branch selection is also independent of output policy.
+    // Input and output projection retain their distinct correspondence policies.
     pub(crate) fn for_dispatch_rule_input<P: ValueKind>(value: &Value<P>) -> Self {
         Self::from_shape_inner(value, ProjectionSource::DispatchRuleInput)
     }
-    pub(crate) fn for_binding<P: ValueKind>(value: &Value<P>) -> Self {
-        Self::from_shape_inner(value, ProjectionSource::BindingPropagation)
-    }
-    pub(super) fn from_resolved_shape<P: ValueKind>(value: &Value<P>) -> Self {
+
+    pub(crate) fn from_resolved_shape<P: ValueKind>(value: &Value<P>) -> Self {
         Self::from_shape_inner(value, ProjectionSource::ResolvedInput)
     }
     fn from_annotations<P: ValueKind>(value: &Value<P>) -> Self {
@@ -243,7 +238,9 @@ impl SecretProtection {
                     if matches!(value, Value::Deferred(DeferredValue::Secret(_))) {
                         value.clone()
                     } else {
-                        Value::Deferred(DeferredValue::Secret(Box::new(value.clone()).into()))
+                        Value::Deferred(DeferredValue::Secret(
+                            crate::resource::SecretPayload::from_observation(value.clone()),
+                        ))
                     },
                 )
             },
@@ -260,9 +257,9 @@ impl SecretProtection {
             &mut |value, previous| {
                 // Canonical hash material recursively removes Secret metadata,
                 // including inner wrappers added by the persisted-shape pass.
-                let hash = crate::resource::SecretPayload::from(Box::new(
+                let hash = crate::resource::SecretPayload::from_observation(
                     crate::resource::state_value_snapshot(value),
-                ))
+                )
                 .try_project_plaintext(|value| {
                     hash_secret_value(&value.to_value_at("state")?, previous)
                 })?;

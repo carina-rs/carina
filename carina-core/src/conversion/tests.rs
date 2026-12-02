@@ -677,41 +677,6 @@ fn conversion_numeric_sources_follow_slot_kind_fit_and_non_disjoint_bounds() -> 
 }
 
 #[test]
-fn conversion_secret_operand_is_allowed_but_secret_argument_is_rejected() -> TestResult {
-    let fixture = Fixture::string();
-    fixture
-        .check("let sink = mock.Sink { target = (secret('ok')) as mock.Name }")?
-        .assert_accepted();
-    let source = "let sink = mock.Sink { target = secret('ok' as mock.Name) }";
-    fixture.check(source)?.assert_findings(&[(
-        ConversionErrorKind::UnsupportedPosition,
-        site(source, "'ok' as"),
-    )]);
-    Ok(())
-}
-
-#[test]
-fn conversion_known_secret_failure_is_owned_by_destination_validation() -> TestResult {
-    let result = Fixture::string()
-        .check("let sink = mock.Sink { target = (secret('sensitive-toolong')) as mock.Name }")?;
-    assert_eq!(result.findings.len(), 1, "{result:#?}");
-    result.assert_masked("sensitive-toolong");
-    Ok(())
-}
-
-#[test]
-fn conversion_protected_wrong_kind_preserves_the_error_class() -> TestResult {
-    let source = "let sink = mock.Sink { target = (secret(8675309)) as mock.Name }";
-    let outcome = Fixture::string().check(source)?;
-    outcome.assert_findings(&[(
-        ConversionErrorKind::ScalarKind,
-        site(source, "(secret(8675309)) as"),
-    )]);
-    outcome.assert_masked("8675309");
-    Ok(())
-}
-
-#[test]
 fn conversion_alias_used_at_typed_slot_is_accepted() -> TestResult {
     Fixture::string().check(
         "let producer = mock.Source {}\nlet converted = producer.output as mock.Name\nlet alias = converted\nlet sink = mock.Sink { target = alias }",
@@ -956,14 +921,6 @@ fn conversion_union_two_matching_identities_is_ambiguous() -> TestResult {
 }
 
 #[test]
-fn conversion_known_condition_does_not_validate_the_discarded_value() -> TestResult {
-    Fixture::string().check(
-        "let sink = mock.Sink { target = if false { (secret('sensitive-toolong')) as mock.Name } else { (secret('ok')) as mock.Name } }",
-    )?.assert_accepted();
-    Ok(())
-}
-
-#[test]
 fn conversion_discarded_branch_still_checks_scalar_kind() -> TestResult {
     let source =
         "let sink = mock.Sink { target = if false { 42 as mock.Name } else { 'ok' as mock.Name } }";
@@ -1001,14 +958,7 @@ fn conversion_ordinary_unused_let_remains_legal() -> TestResult {
 
 #[test]
 fn conversion_pending_branches_use_destination_value_checks_and_mask_secrets() -> TestResult {
-    for (bad, good, plaintext) in [
-        ("'toolong-for-slot'", "'ok'", None),
-        (
-            "(secret('sensitive-toolong'))",
-            "(secret('ok'))",
-            Some("sensitive-toolong"),
-        ),
-    ] {
+    for (bad, good, plaintext) in [("'toolong-for-slot'", "'ok'", None)] {
         for expression in ["if choose { bad } else { good }", "maybe_converted ?? bad"] {
             let source = format!(
                 "arguments {{ choose: Bool maybe: String }}\nlet bad = {bad} as mock.Name\nlet good = {good} as mock.Name\nlet maybe_converted = maybe as mock.Name\nlet sink = mock.Sink {{ target = {expression} }}"

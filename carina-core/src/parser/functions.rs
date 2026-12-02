@@ -9,6 +9,7 @@ use super::types::parse_type_expr;
 use super::{ParsedFunctionArgument as FunctionArgument, ParsedValue as Value};
 use super::{ProviderContext, Rule, is_static_eval, parse_expression};
 use crate::eval_value::{EvalValue, UnexpandedStructuralHandleKind};
+use crate::parser::ParseErrorLeaf;
 use crate::resource::{
     BindingAddress, ConcreteValue, DeferredValue, ParserPlaceholder, PlaceholderKind,
     Value as GenericValue, ValueString,
@@ -70,17 +71,22 @@ fn parse_fn_params(
                             .seeded_user_functions
                             .extend(ctx.seeded_user_functions.iter().cloned());
                         default = Some(
-                            parse_expression(remaining, &default_ctx)?
-                                .projection()
-                                .expect("materialized parser expression")
-                                .clone(),
+                            crate::resource::PublicValue::admit(
+                                parse_expression(remaining, &default_ctx)?
+                                    .projection()
+                                    .expect("materialized parser expression")
+                                    .clone(),
+                            )
+                            .map_err(|error| ParseError::from_resolution(error.into(), 0))?,
                         );
                     }
                 }
             }
             if default.is_none() && params.iter().any(|p: &FnParam| p.default.is_some()) {
-                return Err(ParseError::UserFunctionError(format!(
-                    "in function '{name}': required parameter '{param_name}' cannot follow optional parameter"
+                return Err(ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
+                    format!(
+                        "in function '{name}': required parameter '{param_name}' cannot follow optional parameter"
+                    ),
                 )));
             }
             params.push(FnParam {
@@ -176,7 +182,12 @@ pub(super) fn parse_fn_def(
                         name: let_name.clone(),
                     })),
                 );
-                local_lets.push((let_name, let_expr, source_line));
+                local_lets.push((
+                    let_name,
+                    crate::resource::PublicValue::admit(let_expr)
+                        .map_err(|error| ParseError::from_resolution(error.into(), source_line))?,
+                    source_line,
+                ));
             }
             _ => {
                 // This should be the expression (the body)
@@ -187,10 +198,13 @@ pub(super) fn parse_fn_def(
                         preprocessed_file,
                         body_ctx.source_file(),
                     ),
-                    value: parse_expression(body_inner, &body_ctx)?
-                        .projection()
-                        .expect("materialized parser expression")
-                        .clone(),
+                    value: crate::resource::PublicValue::admit(
+                        parse_expression(body_inner, &body_ctx)?
+                            .projection()
+                            .expect("materialized parser expression")
+                            .clone(),
+                    )
+                    .map_err(|error| ParseError::from_resolution(error.into(), source_line))?,
                     source_line,
                     source_file: None,
                 });
@@ -198,9 +212,11 @@ pub(super) fn parse_fn_def(
         }
     }
 
-    let body = body.ok_or_else(|| ParseError::InternalError {
-        expected: "body expression".to_string(),
-        context: "fn_def".to_string(),
+    let body = body.ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InternalError {
+            expected: "body expression".to_string(),
+            context: "fn_def".to_string(),
+        })
     })?;
 
     Ok(UserFunction {
@@ -247,22 +263,28 @@ fn prepare_user_function_call<'cfg, Source: super::context::EvaluationSource>(
 
     // Check recursion
     if ctx.evaluating_functions.contains(fn_name) {
-        return Err(ParseError::RecursiveFunction(fn_name.clone()));
+        return Err(ParseError::Leaf(ParseErrorLeaf::RecursiveFunction(
+            fn_name.clone(),
+        )));
     }
 
     // Validate argument count
     let required_count = func.params.iter().filter(|p| p.default.is_none()).count();
     let max_count = func.params.len();
     if args.len() < required_count {
-        return Err(ParseError::UserFunctionError(format!(
-            "function '{fn_name}' expects at least {required_count} argument(s), got {}",
-            args.len()
+        return Err(ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
+            format!(
+                "function '{fn_name}' expects at least {required_count} argument(s), got {}",
+                args.len()
+            ),
         )));
     }
     if args.len() > max_count {
-        return Err(ParseError::UserFunctionError(format!(
-            "function '{fn_name}' expects at most {max_count} argument(s), got {}",
-            args.len()
+        return Err(ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
+            format!(
+                "function '{fn_name}' expects at most {max_count} argument(s), got {}",
+                args.len()
+            ),
         )));
     }
 
@@ -983,7 +1005,7 @@ fn check_fn_arg_type<Source: super::context::EvaluationSource>(
                 Some(span) => {
                     ParseError::unresolved_declaration_type(name, span, error.to_string())
                 }
-                None => ParseError::UserFunctionError(error.to_string()),
+                None => ParseError::Leaf(ParseErrorLeaf::UserFunctionError(error.to_string())),
             };
             if let Some(annotation) = function
                 .type_annotations
@@ -1007,8 +1029,8 @@ fn check_fn_arg_type<Source: super::context::EvaluationSource>(
                     call_line,
                 ));
             }
-            return Err(ParseError::UserFunctionError(format!(
-                "function '{fn_name}': parameter '{param_name}': {error}",
+            return Err(ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
+                format!("function '{fn_name}': parameter '{param_name}': {error}"),
             )));
         }
         return Ok(FunctionArgumentTypeCheck::Complete);
@@ -1131,7 +1153,7 @@ pub(crate) fn lower_function_arguments(
                 Ok(FunctionArgument::from_handle(handle))
             }
             argument => argument
-                .into_value()
+                .into_public_value()
                 .map(FunctionArgument::from_value)
                 .map_err(|error| ParseError::from_eval_value(error, line)),
         })
@@ -1141,7 +1163,7 @@ pub(crate) fn lower_function_arguments(
 pub(crate) fn construct_builtin_call(
     builtin: crate::builtins::Builtin,
     args: Vec<EvalValue>,
-    ctx: &ParseContext<'_, impl super::context::EvaluationSource>,
+    ctx: &ParseContext,
     line: usize,
 ) -> Result<EvalValue, ParseError> {
     reject_builtin_handle_arguments(&args, line)
@@ -1149,20 +1171,7 @@ pub(crate) fn construct_builtin_call(
     let args = lower_function_arguments(args, line)
         .map_err(|error| builtin.protect_parse_error(error, line))?;
     builtin
-        .call(args, line.into(), |value| {
-            if value
-                .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
-                .map(|proof| proof.into_classification())
-                .is_ok_and(|knowledge| knowledge.permits_static_evaluation())
-            {
-                // Normalize successful authored inputs here. A failed static
-                // evaluation stays deferred so the normal strict/permissive
-                // resolver policy still owns unavailable values.
-                Ok(try_evaluate_fn_value(value.clone(), ctx, line).unwrap_or(value))
-            } else {
-                Ok(value)
-            }
-        })
+        .call(args, line.into(), || ctx.secret_position_report())
         .map(EvalValue::from_value)
 }
 
@@ -1233,9 +1242,9 @@ fn function_argument_type_error(
     param_name: &str,
     mismatch: crate::validation::typecheck::TypeExprValueError,
 ) -> ParseError {
-    ParseError::UserFunctionError(format!(
+    ParseError::Leaf(ParseErrorLeaf::UserFunctionError(format!(
         "function '{fn_name}': parameter '{param_name}': {mismatch}"
-    ))
+    )))
 }
 
 pub(crate) fn validate_pending_function_type_check(
@@ -1278,20 +1287,55 @@ pub(crate) fn validate_pending_function_type_check(
                     | Ok(FunctionArgumentTypeCheck::RecordedProviderDeferral)
                     | Ok(FunctionArgumentTypeCheck::DeferredHandleAnnotation) => {}
                     Ok(FunctionArgumentTypeCheck::AwaitingProviderSession) => {
-                        return Err(ParseError::UserFunctionError(
+                        return Err(ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
                             "provider annotation check requires its session".into(),
-                        ));
+                        )));
                     }
                     Err(error) => {
                         let located = match error {
-                            ParseError::InvalidExpression { message, .. }
-                            | ParseError::UserFunctionError(message) => {
-                                ParseError::InvalidExpression {
-                                    line: check.source_line,
-                                    message,
+                            ParseError::Leaf(leaf) => ParseError::Leaf(match leaf {
+                                ParseErrorLeaf::InvalidExpression { message, .. }
+                                | ParseErrorLeaf::UserFunctionError(message) => {
+                                    ParseErrorLeaf::InvalidExpression {
+                                        line: check.source_line,
+                                        message,
+                                    }
                                 }
-                            }
-                            other => other,
+                                leaf @ (ParseErrorLeaf::RetainedEvidence(_)
+                            | ParseErrorLeaf::InsideSecret { .. }
+                            | ParseErrorLeaf::SecretInConstraint { .. }
+                            | ParseErrorLeaf::InterpolationInConstraintString { .. }
+                            | ParseErrorLeaf::UnavailableSecret(_)
+                            | ParseErrorLeaf::ValueWalk(_)
+                            | ParseErrorLeaf::ProtectedFile(_)
+                            | ParseErrorLeaf::Syntax(_)
+                            | ParseErrorLeaf::RequireOutsideArguments { .. }
+                            | ParseErrorLeaf::ForKey(_)
+                            | ParseErrorLeaf::ValueKeyedSubscript { .. }
+                            | ParseErrorLeaf::ForIterableShape { .. }
+                            | ParseErrorLeaf::InvalidAuthoredExpression { .. }
+                            | ParseErrorLeaf::Evaluation { .. }
+                            | ParseErrorLeaf::InvalidFloatLiteral { .. }
+                            | ParseErrorLeaf::IntegerArithmetic { .. }
+                            | ParseErrorLeaf::UnboundLoopRead { .. }
+                            | ParseErrorLeaf::DeferredForBodyUnsupported(_)
+                            | ParseErrorLeaf::UnresolvedDeclarationType { .. }
+                            | ParseErrorLeaf::UnknownFunction { .. }
+                            | ParseErrorLeaf::ReservedResourceAttribute { .. }
+                            | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
+                            | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
+                            | ParseErrorLeaf::InvalidResourceIdentity { .. }
+                            | ParseErrorLeaf::InvalidResourceType(_)
+                            | ParseErrorLeaf::DuplicateBinding { .. }
+                            | ParseErrorLeaf::UndefinedIdentifier { .. }
+                            | ParseErrorLeaf::UndefinedDeferredIterable { .. }
+                            | ParseErrorLeaf::InternalError { .. }
+                            | ParseErrorLeaf::RecursiveFunction(_)
+                            | ParseErrorLeaf::CyclicLetBinding { .. }) => leaf,
+                            }),
+                            wrapper @ (ParseError::Located { .. }
+                            | ParseError::AtElement(_)
+                            | ParseError::DeferredForBodyTemplate { .. }) => wrapper,
                         };
                         return Err(match &check.source_file {
                             Some(path) => located.in_file(path.clone()),
@@ -1334,7 +1378,9 @@ fn function_return_type_error(
     fn_name: &str,
     mismatch: crate::validation::typecheck::TypeExprValueError,
 ) -> ParseError {
-    ParseError::UserFunctionError(format!("function '{fn_name}': return value: {mismatch}"))
+    ParseError::Leaf(ParseErrorLeaf::UserFunctionError(format!(
+        "function '{fn_name}': return value: {mismatch}"
+    )))
 }
 
 /// Evaluate a user-defined function call by substituting arguments into the body
@@ -1346,11 +1392,47 @@ pub(crate) fn evaluate_user_function<Source: super::context::EvaluationSource>(
 ) -> Result<Value, ParseError> {
     let prepared =
         prepare_user_function_call(func, args, ctx, call_line).map_err(|error| match error {
-            ParseError::UserFunctionError(message) => ParseError::InvalidExpression {
-                line: call_line,
-                message,
-            },
-            other => other,
+            ParseError::Leaf(leaf) => ParseError::Leaf(match leaf {
+                ParseErrorLeaf::UserFunctionError(message) => ParseErrorLeaf::InvalidExpression {
+                    line: call_line,
+                    message,
+                },
+                leaf @ (ParseErrorLeaf::RetainedEvidence(_)
+                | ParseErrorLeaf::InsideSecret { .. }
+                | ParseErrorLeaf::SecretInConstraint { .. }
+                | ParseErrorLeaf::InterpolationInConstraintString { .. }
+                | ParseErrorLeaf::UnavailableSecret(_)
+                | ParseErrorLeaf::ValueWalk(_)
+                | ParseErrorLeaf::ProtectedFile(_)
+                | ParseErrorLeaf::Syntax(_)
+                | ParseErrorLeaf::RequireOutsideArguments { .. }
+                | ParseErrorLeaf::InvalidExpression { .. }
+                | ParseErrorLeaf::ForKey(_)
+                | ParseErrorLeaf::ValueKeyedSubscript { .. }
+                | ParseErrorLeaf::ForIterableShape { .. }
+                | ParseErrorLeaf::InvalidAuthoredExpression { .. }
+                | ParseErrorLeaf::Evaluation { .. }
+                | ParseErrorLeaf::InvalidFloatLiteral { .. }
+                | ParseErrorLeaf::IntegerArithmetic { .. }
+                | ParseErrorLeaf::UnboundLoopRead { .. }
+                | ParseErrorLeaf::DeferredForBodyUnsupported(_)
+                | ParseErrorLeaf::UnresolvedDeclarationType { .. }
+                | ParseErrorLeaf::UnknownFunction { .. }
+                | ParseErrorLeaf::ReservedResourceAttribute { .. }
+                | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
+                | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
+                | ParseErrorLeaf::InvalidResourceIdentity { .. }
+                | ParseErrorLeaf::InvalidResourceType(_)
+                | ParseErrorLeaf::DuplicateBinding { .. }
+                | ParseErrorLeaf::UndefinedIdentifier { .. }
+                | ParseErrorLeaf::UndefinedDeferredIterable { .. }
+                | ParseErrorLeaf::InternalError { .. }
+                | ParseErrorLeaf::RecursiveFunction(_)
+                | ParseErrorLeaf::CyclicLetBinding { .. }) => leaf,
+            }),
+            wrapper @ (ParseError::Located { .. }
+            | ParseError::AtElement(_)
+            | ParseError::DeferredForBodyTemplate { .. }) => wrapper,
         })?;
     let (child_ctx, substitutions) = match prepared {
         PreparedUserFunctionCall::Ready {
@@ -1395,9 +1477,9 @@ pub(crate) fn evaluate_user_function<Source: super::context::EvaluationSource>(
             FunctionArgumentTypeCheck::Complete
             | FunctionArgumentTypeCheck::DeferredHandleAnnotation => false,
             FunctionArgumentTypeCheck::AwaitingProviderSession => {
-                return Err(ParseError::UserFunctionError(
+                return Err(ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
                     "provider return annotation check requires its session".into(),
-                ));
+                )));
             }
         };
         if retain_check {
@@ -1529,7 +1611,7 @@ pub(crate) fn apply_parser_closure(
     line: usize,
 ) -> Result<EvalValue, ParseError> {
     if new_args.len() > remaining_arity {
-        return Err(ParseError::InvalidExpression {
+        return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: format!(
                 "{}() closure expects {} more argument{}, got {}",
@@ -1538,18 +1620,18 @@ pub(crate) fn apply_parser_closure(
                 if remaining_arity == 1 { "" } else { "s" },
                 new_args.len(),
             ),
-        });
+        }));
     }
 
     if name == "__compose__" {
         if new_args.len() != 1 {
-            return Err(ParseError::InvalidExpression {
+            return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line,
                 message: format!(
                     "composed function expects exactly 1 argument, got {}",
                     new_args.len(),
                 ),
-            });
+            }));
         }
         let mut result = new_args.into_iter().next().expect("one composed argument");
         for function in captured_args {
@@ -1559,10 +1641,10 @@ pub(crate) fn apply_parser_closure(
                 remaining_arity,
             } = function
             else {
-                return Err(ParseError::InvalidExpression {
+                return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line,
                     message: "composed function chain contains a non-function value".to_string(),
-                });
+                }));
             };
             result = apply_parser_closure(
                 name,
@@ -1595,11 +1677,12 @@ pub(crate) fn apply_parser_closure(
         return Ok(EvalValue::closure(name, all_args, remaining));
     }
 
-    let builtin =
-        crate::builtins::Builtin::from_name(name).ok_or_else(|| ParseError::InvalidExpression {
+    let builtin = crate::builtins::Builtin::from_name(name).ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: format!("Unknown built-in function: {name}"),
-        })?;
+        })
+    })?;
     construct_builtin_call(builtin, all_args, ctx, line)
 }
 
@@ -1698,9 +1781,11 @@ pub(super) fn try_evaluate_fn_value<Source: super::context::EvaluationSource>(
             let base = try_evaluate_fn_value(access.base().clone(), ctx, access.source_line())?;
             access
                 .rebuild_with_base(base, crate::resource::AccessMissPolicy::Error)
-                .map_err(|error| ParseError::InvalidExpression {
-                    line: access.source_line(),
-                    message: error.to_string(),
+                .map_err(|error| {
+                    ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                        line: access.source_line(),
+                        message: error.to_string(),
+                    })
                 })
         }
         Value::Deferred(DeferredValue::IntegerArithmetic(expression)) => {
@@ -1753,10 +1838,10 @@ pub(super) fn try_evaluate_fn_value<Source: super::context::EvaluationSource>(
             reason,
             source_line,
             ..
-        }) => Err(ParseError::InvalidExpression {
+        }) => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: source_line.unwrap_or(containing_line),
             message: format!("{name}(): {reason}"),
-        }),
+        })),
         Value::Deferred(DeferredValue::Secret(inner)) => inner
             .try_map(|value| try_evaluate_fn_value(value.clone(), ctx, containing_line))
             .map(|inner| Value::Deferred(DeferredValue::Secret(inner))),
@@ -1812,42 +1897,5 @@ mod secret_origin_tests {
             .unwrap_err();
         assert!(error.to_string().contains("Type mismatch"), "{error}");
         assert!(!error.to_string().contains("private_source"), "{error}");
-    }
-
-    #[test]
-    fn secret_origin_4275_closure_and_composition_wrap_deferred_arguments() {
-        let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
-        let ctx = ParseContext::new(
-            &config,
-            std::path::Path::new("test.crn"),
-            std::sync::Arc::new(crate::parser::grammar::preprocess_file("").unwrap()),
-        );
-        let argument = Value::Deferred(DeferredValue::Interpolation(vec![
-            crate::resource::InterpolationPart::Literal("private-closure".into()),
-            crate::resource::InterpolationPart::Expr(Value::resource_ref(
-                "producer",
-                "text",
-                Vec::new(),
-            )),
-        ]));
-        let secret = EvalValue::closure("secret", Vec::new(), 1);
-        let upper = EvalValue::closure("upper", Vec::new(), 1);
-        for (name, captured, remaining) in [
-            ("secret", Vec::new(), 1),
-            ("__compose__", vec![secret, upper], 1),
-        ] {
-            let value = apply_parser_closure(
-                name,
-                &captured,
-                remaining,
-                vec![EvalValue::from_value(argument.clone())],
-                &ctx,
-                1,
-            )
-            .unwrap()
-            .into_value()
-            .unwrap();
-            assert!(!format!("{value:?}").contains("private-"), "{value:?}");
-        }
     }
 }

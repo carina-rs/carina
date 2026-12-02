@@ -635,7 +635,9 @@ fn evaluate_pending_constraint_views<'a>(
                         });
                     }
                     Err(
-                        error @ (crate::resolver::ResolutionError::InsideSecret { .. }
+                        error @ (crate::resolver::ResolutionError::SecretInPublicPosition(_)
+                        | crate::resolver::ResolutionError::CollectionPayload(_)
+                        | crate::resolver::ResolutionError::InsideSecret { .. }
                         | crate::resolver::ResolutionError::Knowledge(_)
                         | crate::resolver::ResolutionError::AdmissionConstraints(_)
                         | crate::resolver::ResolutionError::Context { .. }),
@@ -734,7 +736,9 @@ fn resolve_bound_constraint_values(
             Ok(value) => Ok(value),
             Err(crate::resolver::ResolutionError::UnavailableSecret(error)) => Err(error),
             Err(
-                error @ (crate::resolver::ResolutionError::InsideSecret { .. }
+                error @ (crate::resolver::ResolutionError::SecretInPublicPosition(_)
+                | crate::resolver::ResolutionError::CollectionPayload(_)
+                | crate::resolver::ResolutionError::InsideSecret { .. }
                 | crate::resolver::ResolutionError::Knowledge(_)
                 | crate::resolver::ResolutionError::AdmissionConstraints(_)
                 | crate::resolver::ResolutionError::Context { .. }),
@@ -1356,10 +1360,9 @@ mod tests {
     #[test]
     fn secret_origin_4275_constraint_reads_keep_string_taint() {
         let secret: Value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "private-constraint-input".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("private-constraint-input".into()),
+            )),
         ));
         let EvalValue::Value(value) = value_for_evaluation(&secret) else {
             panic!("expected value")
@@ -1432,10 +1435,9 @@ mod tests {
 
     fn secret_value() -> Value {
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "validation-test".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("validation-test".into()),
+            )),
         ))
     }
 
@@ -1663,7 +1665,9 @@ mod tests {
         let arguments = HashMap::from([(
             "password".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("plaintext".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("plaintext".into()),
+                )),
             )),
         )]);
 

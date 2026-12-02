@@ -144,7 +144,6 @@ mod standalone {
     standalone_cases!(
         m1a_empty,
         m1a2_conflict,
-        m1b_secret,
         m1c_parse,
         m1c_upstream_missing_state,
         m1c_upstream_missing_source,
@@ -227,7 +226,7 @@ async fn r10_literal_only_module_is_intrinsic_and_caller_is_clean() {
 fn r10_standalone_corpus_accounts_for_every_module_directory() {
     let inputs: Value = serde_json::from_str(INPUTS).unwrap();
     let directories: Value = serde_json::from_str(DIRECTORIES).unwrap();
-    assert_eq!(inputs.as_object().unwrap().len(), 24);
+    assert_eq!(inputs.as_object().unwrap().len(), 23);
     assert_eq!(
         inputs.as_object().unwrap().keys().collect::<Vec<_>>(),
         directories.as_object().unwrap().keys().collect::<Vec<_>>()
@@ -239,7 +238,7 @@ fn r10_standalone_corpus_accounts_for_every_module_directory() {
             .values()
             .map(|dirs| dirs.as_array().unwrap().len())
             .sum::<usize>(),
-        22
+        21
     );
     let tested = standalone::CASES
         .iter()

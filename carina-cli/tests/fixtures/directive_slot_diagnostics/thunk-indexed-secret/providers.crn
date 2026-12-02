@@ -1,2 +1,2 @@
 provider mock {}
-let b = mock.test.resource { name = 'b' directives { prevent_destroy = secret(true) } }
+let b = mock.test.resource { name = 'b' comment = secret('<P>') directives { prevent_destroy = true } }

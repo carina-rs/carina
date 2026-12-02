@@ -1202,8 +1202,9 @@ where
     pub fn report(&self) -> &crate::parser::retained::ExpressionReport<B> {
         self.file.report()
     }
-    pub fn secrecy(&self) -> &crate::secrecy::SecrecyReport {
-        self.file.secrecy()
+
+    pub fn secret_uses(&self) -> &crate::validation::secret_uses::SecretUseReport {
+        self.file.secret_uses()
     }
     pub fn validation_context_in_session<'f>(
         &'f self,
@@ -1316,7 +1317,7 @@ fn resolve_resource<P: PlaceholderKind, B: BindingAddress>(
     schemas: &SchemaRegistry,
     suffix: SuffixSource,
     expressions: &crate::parser::retained::Expressions<B>,
-    variables: &IndexMap<String, Value<P, B>>,
+    variables: &IndexMap<String, crate::resource::PublicValue<P, B>>,
     references: &PrefixReferenceMetadata<B>,
 ) -> PrefixJudgements {
     let Some(schema) = schemas.get_for(resource) else {
@@ -1522,6 +1523,8 @@ struct PrefixReferenceMetadata<B: BindingAddress> {
     bindings: InferenceBindings,
     data_sources: Vec<B>,
     attributes: IndexMap<B, IndexMap<String, AttributeOrigins<B>>>,
+    // Ordinary call-site reference provenance, without retaining argument values.
+    arguments: IndexMap<String, Vec<crate::resource::ScopedResourceOrigin<B>>>,
 }
 impl<B: BindingAddress> PrefixReferenceMetadata<B> {
     fn empty() -> Self {
@@ -1529,6 +1532,7 @@ impl<B: BindingAddress> PrefixReferenceMetadata<B> {
             bindings: InferenceBindings::new(),
             data_sources: Vec::new(),
             attributes: IndexMap::new(),
+            arguments: IndexMap::new(),
         }
     }
     fn from_file<
@@ -1553,6 +1557,26 @@ impl<B: BindingAddress> PrefixReferenceMetadata<B> {
                     .data_sources
                     .extend(resource.binding.iter().cloned()),
                 ResourceRef::LiveComposition(_) => {}
+            }
+        }
+        for composition in &file.compositions {
+            let scope = crate::resource::ModuleInstanceScope::for_call(
+                &composition.module_name,
+                composition.binding.as_ref().map(BindingAddress::as_str),
+                &composition.instance,
+            );
+            for (name, argument) in &composition.signature.arguments {
+                let mut origins = Vec::new();
+                argument
+                    .value()
+                    .visit_resource_refs_for_diagnostics(&mut |reference, _| {
+                        origins.push(reference.to_origin());
+                    });
+                let binding =
+                    scope.resolve(crate::resource::RelativeBindingName::new(name.as_str()));
+                metadata
+                    .arguments
+                    .insert(binding.as_str().to_owned(), origins);
             }
         }
         metadata
@@ -1591,7 +1615,7 @@ struct PrefixSource<'a, P: PlaceholderKind, B: BindingAddress> {
     declaration: Option<&'a crate::parser::DeclarationProvenance>,
     slots: Option<&'a crate::parser::retained::AuthoredSlots<B>>,
     expressions: &'a crate::parser::retained::Expressions<B>,
-    variables: &'a IndexMap<String, Value<P, B>>,
+    variables: &'a IndexMap<String, crate::resource::PublicValue<P, B>>,
     references: &'a PrefixReferenceMetadata<B>,
     schemas: &'a SchemaRegistry,
     module_source: Option<&'a ModuleSource>,
@@ -2095,6 +2119,29 @@ impl<V: PlaceholderKind, B: BindingAddress> PrefixDependencies<'_, '_, V, B> {
                 self.binding_value(value, binding, through, scope);
             } else if let Some(value) = self.source.expressions.binding_projection(binding) {
                 self.binding_value(value, binding, through, scope);
+            } else if let Some(origins) = self.source.references.arguments.get(binding.as_str()) {
+                // Expanded formals already have call-site inputs. A formal is
+                // not an additional unresolved dependency of those inputs.
+                let through = through.or(Some(binding));
+                for origin in origins {
+                    let reference = origin.as_ref();
+                    let key = reference.identity().path_key();
+                    if !self.actual.is_empty()
+                        && !self
+                            .actual
+                            .iter()
+                            .any(|actual| actual.as_ref().identity().path_key() == key)
+                    {
+                        continue;
+                    }
+                    let path = if scope.is_secret() {
+                        crate::schema::SECRET_VALUE_MASK.to_owned()
+                    } else {
+                        reference.diagnostic_path().to_dot_string()
+                    };
+                    let alias = self.alias(through, scope);
+                    self.push(DependencyIdentity::Resource(key), through, path, alias);
+                }
             } else {
                 let path = scope
                     .path(ReferencePath::Binding(binding.clone()))

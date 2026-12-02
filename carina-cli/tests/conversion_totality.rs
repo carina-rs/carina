@@ -1,5 +1,6 @@
 #[path = "support/conversion_totality.rs"]
 mod fixtures;
+use carina_core::parser::ParseErrorLeaf;
 use carina_core::{
     paths::ResolvedPath, provider::loaded_provider_snapshot_from_factories, schema::SchemaRegistry,
 };
@@ -30,6 +31,66 @@ fn internal(text: &str) -> bool {
     text.contains("bug in carina")
         || text.contains("admission did not complete")
         || text.contains("internal_invariant")
+}
+
+// Conversion operands are not covered by the shared secret-position case table.
+fn assert_secret_operand_rejection(
+    json: &serde_json::Value,
+    diagnostics: &[tower_lsp::lsp_types::Diagnostic],
+    source: &str,
+    directory: &std::path::Path,
+) {
+    use tower_lsp::lsp_types::{DiagnosticSeverity, NumberOrString, Position, Range};
+
+    let message = "secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list.";
+    let start = source.find("secret(").unwrap();
+    let end = start + source[start..].find(')').unwrap() + 1;
+    let errors = json["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|error| error["code"] == "secret-position")
+        .collect::<Vec<_>>();
+    assert_eq!(errors.len(), 1, "{json}");
+    assert_eq!(errors[0]["message"], message);
+    assert_eq!(
+        errors[0]["location"],
+        serde_json::json!({
+            "file": directory.join("main.crn"),
+            "range": {
+                "start": {"line": 1, "column": start + 1},
+                "end": {"line": 1, "column": end + 1},
+            },
+        })
+    );
+    let findings = diagnostics
+        .iter()
+        .filter(|finding| finding.code == Some(NumberOrString::String("secret-position".into())))
+        .collect::<Vec<_>>();
+    assert_eq!(findings.len(), 1, "{diagnostics:?}");
+    assert_eq!(findings[0].message, message);
+    assert_eq!(findings[0].severity, Some(DiagnosticSeverity::ERROR));
+    assert_eq!(
+        findings[0].range,
+        Range::new(Position::new(0, start as u32), Position::new(0, end as u32))
+    );
+    for rendered in [json.to_string(), format!("{diagnostics:?}")] {
+        assert!(!rendered.contains(&source[start..end]), "{rendered}");
+        assert!(
+            !rendered.contains("'ok'") && !rendered.contains("'42'"),
+            "{rendered}"
+        );
+    }
+    let payload = source[start + "secret(".len()..end - 1].trim_matches('\'');
+    for message in json["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|finding| finding["message"].as_str().unwrap())
+        .chain(diagnostics.iter().map(|finding| finding.message.as_str()))
+    {
+        assert!(!message.contains(payload), "{message}");
+    }
 }
 
 #[test]
@@ -68,10 +129,11 @@ fn round5_generated_p1_covers_every_grammar_context() {
     let schemas = SchemaRegistry::new();
     let mut cells = 0;
     let mut excluded = 0;
+    let mut secret_cells = 0;
     let mut failures = Vec::new();
     for context in CONTEXTS {
         for evaluation in EVALUATIONS {
-            let fixture = match context.fixture(evaluation, true) {
+            let mut fixture = match context.fixture(evaluation, true) {
                 Ok(fixture) => fixture,
                 Err(reason) => {
                     eprintln!("excluded P1 {}/{evaluation:?}: {reason}", context.label);
@@ -79,6 +141,13 @@ fn round5_generated_p1_covers_every_grammar_context() {
                     continue;
                 }
             };
+            if context.label == "secret" && !matches!(evaluation, Evaluation::NeverExpanded) {
+                // `let_unused` in the shared case table checks the rejected
+                // binding. A complete attribute reaches the conversion Judge.
+                let source = fixture.files.get_mut("main.crn").unwrap();
+                let expression = source.strip_prefix("\nlet unused = ").unwrap().trim_end();
+                *source = format!("\nmock.Sink {{ attr = {expression} }}\n");
+            }
             cells += 1;
             let source = &fixture.files["main.crn"];
             let parsed = match carina_core::parser::parse_file(
@@ -105,8 +174,11 @@ fn round5_generated_p1_covers_every_grammar_context() {
                         assert!(
                             matches!(
                                 ordinary,
-                                carina_core::parser::ParseError::InvalidExpression { .. }
-                                    | carina_core::parser::ParseError::InvalidAuthoredExpression { .. }
+                                carina_core::parser::ParseError::Leaf(
+                                    ParseErrorLeaf::InvalidExpression { .. }
+                                ) | carina_core::parser::ParseError::Leaf(
+                                    ParseErrorLeaf::InvalidAuthoredExpression { .. }
+                                )
                             ),
                             "{error:?}"
                         );
@@ -131,6 +203,9 @@ fn round5_generated_p1_covers_every_grammar_context() {
                 )
                 .complete()
                 .into_presented();
+            if context.label == "secret" {
+                secret_cells += 1;
+            }
             let conversions = report
                 .iter()
                 .filter_map(|finding| match finding {
@@ -172,6 +247,11 @@ fn round5_generated_p1_covers_every_grammar_context() {
         CONTEXTS.len()
     );
     assert_eq!(cells + excluded, CONTEXTS.len() * EVALUATIONS.len());
+    assert_eq!(
+        secret_cells,
+        EVALUATIONS.len(),
+        "every secret context must reach Judge"
+    );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -207,20 +287,39 @@ fn round5_generated_transport_roles_validate_and_lsp() {
         for known in [true, false] {
             for invalid in [false, true] {
                 let directory = tempfile::tempdir().unwrap();
+
                 let generated = fixture(position, known, invalid, true);
                 generated.write(directory.path());
                 let cli = validate(directory.path());
-                let expected = usize::from(known && invalid);
+                let expected =
+                    usize::from(known && invalid && !matches!(position, Position::Secret));
                 assert_eq!(
                     conversion_count(&cli),
                     expected,
                     "{position:?}/{known}/{invalid}: {cli}"
                 );
                 assert!(!internal(&cli.to_string()), "{cli}");
-                if known && !invalid {
+                if known && !invalid && !matches!(position, Position::Secret) {
                     assert_eq!(cli["status"], "ok", "{cli}");
                 }
+                if matches!(position, Position::Secret) {
+                    assert!(
+                        cli["errors"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|finding| finding["code"] == "secret-position")
+                    );
+                }
                 let diagnostics = lsp_findings(&generated, directory.path());
+                if matches!(position, Position::Secret) {
+                    assert_secret_operand_rejection(
+                        &cli,
+                        &diagnostics,
+                        &generated.files["main.crn"],
+                        directory.path(),
+                    );
+                }
                 let conversions = diagnostics.iter().filter(|finding| matches!(&finding.code, Some(tower_lsp::lsp_types::NumberOrString::String(code)) if code.starts_with("conversion_"))).count();
                 assert_eq!(
                     conversions, expected,
@@ -233,25 +332,44 @@ fn round5_generated_transport_roles_validate_and_lsp() {
                     "{diagnostics:?}"
                 );
                 if !known {
-                    fixture(position, known, invalid, false).write(directory.path());
+                    let generated_twin = fixture(position, known, invalid, false);
+                    generated_twin.write(directory.path());
                     let twin = validate(directory.path());
+                    // Secret operands reject before schema checks. Use the
+                    // public scalar at the same attribute slot to retain the
+                    // ordinary no-as comparison and unknown-schema warning.
+                    let (ordinary_cli, ordinary_diagnostics) =
+                        if matches!(position, Position::Secret) {
+                            let public = fixture(Position::Root, known, invalid, true);
+                            public.write(directory.path());
+                            (
+                                validate(directory.path()),
+                                lsp_findings(&public, directory.path()),
+                            )
+                        } else {
+                            (cli.clone(), diagnostics.clone())
+                        };
                     let ordinary = |json: &serde_json::Value| {
                         json["errors"]
                             .as_array()
                             .unwrap()
                             .iter()
+                            .filter(|error| {
+                                !matches!(position, Position::Secret)
+                                    || error["code"] != "secret-position"
+                            })
                             .map(|error| (error["message"].clone(), error["code"].clone()))
                             .collect::<Vec<_>>()
                     };
                     assert_eq!(
-                        ordinary(&cli),
+                        ordinary(&ordinary_cli),
                         ordinary(&twin),
                         "schema-None retains main's ordinary finding"
                     );
                     assert!(
-                        diagnostics.iter().any(|finding| finding.severity
+                        ordinary_diagnostics.iter().any(|finding| finding.severity
                             == Some(tower_lsp::lsp_types::DiagnosticSeverity::WARNING)),
-                        "{diagnostics:?}"
+                        "{ordinary_diagnostics:?}"
                     );
                 }
                 cells += 2;
@@ -272,7 +390,9 @@ async fn round5_accepted_conversion_uses_production_plan_and_apply() {
             continue;
         }
         let directory = tempfile::tempdir().unwrap();
-        fixture(position, true, false, true).write(directory.path());
+
+        fixture(position, true, false, !matches!(position, Position::Secret))
+            .write(directory.path());
         carina_cli::commands::init::run_init(
             &runtime,
             directory.path(),
@@ -283,13 +403,38 @@ async fn round5_accepted_conversion_uses_production_plan_and_apply() {
         )
         .await
         .unwrap();
-        carina_cli::test_support::run_plan_with_factories(
+        let converted = fixture(position, true, false, true);
+        converted.write(directory.path());
+        let planned = carina_cli::test_support::run_plan_with_factories(
             &runtime,
             directory.path(),
             carina_cli::wiring::LoadedProviderFactory::for_test(factories()),
         )
-        .await
-        .unwrap();
+        .await;
+        if matches!(position, Position::Secret) {
+            assert_secret_operand_rejection(
+                &validate(directory.path()),
+                &lsp_findings(&converted, directory.path()),
+                &converted.files["main.crn"],
+                directory.path(),
+            );
+            let error = planned.expect_err("conversion after an annotation must reject");
+            assert!(
+                carina_cli::error::format_error_with_source_chain(&error).contains(
+                    carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
+                )
+            );
+            fixture(position, true, false, false).write(directory.path());
+            carina_cli::test_support::run_plan_with_factories(
+                &runtime,
+                directory.path(),
+                carina_cli::wiring::LoadedProviderFactory::for_test(factories()),
+            )
+            .await
+            .unwrap();
+        } else {
+            planned.unwrap();
+        }
         carina_cli::commands::apply::run_apply_with_factories_for_test(
             &runtime,
             directory.path(),
@@ -439,7 +584,7 @@ fn merge_require_conversions_remain_ordinary_syntax_errors() {
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         );
         assert!(
-            matches!(&parsed, Err(ParseError::Located { error, .. }) if matches!(error.as_ref(), ParseError::Syntax(_))),
+            matches!(&parsed, Err(ParseError::Located { error, .. }) if matches!(error.as_ref(), ParseError::Leaf(ParseErrorLeaf::Syntax(_)))),
             "unexpected token must retain main's ParseError::Syntax class: {parsed:?}"
         );
         let diagnostics = lsp_findings(&generated, directory.path());
@@ -546,6 +691,14 @@ fn r11_generated_source_type_owner_stage_matches_the_no_as_twin() {
         converted.write(directory.path());
         let checked = validate(directory.path());
         let checked_lsp = lsp_findings(&converted, directory.path());
+        if converted.files["main.crn"].contains("secret(") {
+            assert_secret_operand_rejection(
+                &checked,
+                &checked_lsp,
+                &converted.files["main.crn"],
+                directory.path(),
+            );
+        }
         assert_eq!(
             conversion_count(&checked),
             conversion_expected,
@@ -594,7 +747,7 @@ fn r11_generated_source_type_owner_stage_matches_the_no_as_twin() {
             for source in converted.files.values_mut() {
                 *source = source.replace("as mock.Name", "as mock.Other");
             }
-            let expected = if known {
+            let expected = if known && !matches!(position, Position::Secret) {
                 converted
                     .files
                     .values()

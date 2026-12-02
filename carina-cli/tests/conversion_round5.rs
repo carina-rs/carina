@@ -450,7 +450,8 @@ fn r5b_upstream_cut_keeps_the_producer_rejection_out_of_the_plain_consumer() {
             "path".to_string(),
             Value::Concrete(ConcreteValue::String("carina.state.json".into())),
         )])
-        .into(),
+        .try_into()
+        .unwrap(),
         attribute_spans: Default::default(),
     };
     BackendLock::for_config(Some(&backend))

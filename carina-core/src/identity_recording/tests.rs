@@ -156,8 +156,8 @@ fn identity_addresses_and_secret_hashes_are_identical_with_an_idle_or_active_rec
         assert!(inputs.iter().any(|input| input.boundary == boundary));
     }
 
-    let secret: SecretPayload<_, _> =
-        Box::new(Value::Concrete(ConcreteValue::Map(IndexMap::from([
+    let secret: SecretPayload<_, _> = crate::resource::SecretPayload::from_observation(
+        Value::Concrete(ConcreteValue::Map(IndexMap::from([
             (
                 "literal".to_owned(),
                 Value::Concrete(ConcreteValue::String("secret".into())),
@@ -168,8 +168,8 @@ fn identity_addresses_and_secret_hashes_are_identical_with_an_idle_or_active_rec
                     ConcreteValue::Int(7),
                 )])),
             ),
-        ]))))
-        .into();
+        ]))),
+    );
     let baseline = secret.hash(None).unwrap();
     let idle_hash = secret.hash(Some(&baseline)).unwrap();
     let (active_hash, material) = record(|| secret.hash(Some(&baseline)).unwrap());

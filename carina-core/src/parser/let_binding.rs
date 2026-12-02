@@ -32,6 +32,7 @@ use super::grammar::{ParserBindingName, PreprocessedFile};
 use super::parse_expression_eval;
 use super::util::descend_expression;
 use crate::eval_value::{EvalValue, UnexpandedStructuralHandle, UnexpandedStructuralHandleKind};
+use crate::parser::ParseErrorLeaf;
 use crate::parser::{ParsedDataSource as DataSource, ParsedResource as Resource};
 
 /// Tuple returned by the let-binding parser. The RHS is `EvalValue`
@@ -290,11 +291,11 @@ fn parsed_rhs_is_declaration(rhs: &LetBindingRhs) -> bool {
 }
 
 fn arithmetic_on_declaration_error(line: usize) -> ParseError {
-    ParseError::InvalidExpression {
+    ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
         line,
         message: "integer arithmetic cannot be applied to a resource, module, data-source, or import declaration"
             .to_string(),
-    }
+    })
 }
 
 /// Parse expression with potential resource, module call, or import.
@@ -312,10 +313,10 @@ fn parse_expression_with_resource_or_module(
                 descent,
                 loop_header,
             } = descend_let_rhs(binding_name.as_str(), pair)?.ok_or_else(|| {
-                ParseError::InternalError {
+                ParseError::Leaf(ParseErrorLeaf::InternalError {
                     expected: "expression precedence chain ending in a primary".to_string(),
                     context: "let-binding right-hand side".to_string(),
-                }
+                })
             })?;
             let primary = descent.primary();
             let let_mode = ExpressionMode::with_source(source_file, preprocessed_file);
@@ -362,12 +363,12 @@ fn parse_expression_with_resource_or_module(
                 .collect::<Vec<_>>();
             if !postfix_steps.is_empty() {
                 if is_declaration || matches!(binding_kind, LetBindingKind::StructuralAlias) {
-                    return Err(ParseError::InvalidExpression {
+                    return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                         line: postfix_line,
                         message:
                             "postfix access cannot be applied to a resource or module declaration"
                                 .to_string(),
-                    });
+                    }));
                 }
                 value = apply_postfix_steps(value, postfix_steps, ctx)?;
             }
@@ -626,10 +627,10 @@ fn parse_primary_inner_with_resource_or_module(
             let line = ctx.original_position(&inner)?.line();
             let us = parse_upstream_state_expr(inner, binding_name_str, ctx)?;
             if ctx.upstream_states.contains_key(us.binding.as_str()) {
-                return Err(ParseError::DuplicateBinding {
+                return Err(ParseError::Leaf(ParseErrorLeaf::DuplicateBinding {
                     name: us.binding.to_string(),
                     line,
-                });
+                }));
             }
             ctx.upstream_states.insert(us.binding.to_string(), us);
             Ok((
@@ -649,10 +650,10 @@ fn parse_primary_inner_with_resource_or_module(
                 .iter()
                 .any(|p| p.binding.as_deref() == Some(binding_name_str))
             {
-                return Err(ParseError::DuplicateBinding {
+                return Err(ParseError::Leaf(ParseErrorLeaf::DuplicateBinding {
                     name: binding_name_str.to_string(),
                     line,
-                });
+                }));
             }
             ctx.named_provider_instances.push(config);
             Ok((
@@ -668,10 +669,10 @@ fn parse_primary_inner_with_resource_or_module(
             let line = ctx.original_position(&inner)?.line();
             let wb = parse_wait_expr(inner, binding_name_str, ctx, preprocessed_file, source_file)?;
             if ctx.wait_bindings.contains_key(wb.binding.as_str()) {
-                return Err(ParseError::DuplicateBinding {
+                return Err(ParseError::Leaf(ParseErrorLeaf::DuplicateBinding {
                     name: wb.binding.into_string(),
                     line,
-                });
+                }));
             }
             ctx.wait_bindings
                 .insert(wb.binding.as_str().to_string(), wb);
@@ -704,10 +705,10 @@ fn parse_primary_inner_with_resource_or_module(
             let header = match loop_header {
                 Some(LoopRhs::Direct(header) | LoopRhs::Operand(header)) => header,
                 None => {
-                    return Err(ParseError::InternalError {
+                    return Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
                         expected: "classified loop RHS".into(),
                         context: "for expression".into(),
-                    });
+                    }));
                 }
             };
             let target = LoopParseTarget::bound(binding_name);

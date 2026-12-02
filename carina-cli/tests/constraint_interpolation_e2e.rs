@@ -221,17 +221,17 @@ fn round1_wait_condition_rejects_interpolation() {
 
 #[test]
 fn round1_require_message_keeps_proof_and_validation_message_keeps_secret_protection() {
-    let fixture = Fixture::new(
-        "",
-        Some(
-            r#"arguments { r: mock.test.resource { validation {
+    let module = format!(
+        "{}\nmock.test.resource {{ name = \"protected-child\" comment = secret({}) }}\n",
+        r#"arguments { r: mock.test.resource { validation {
 condition = r.identifier == 'impossible'
-error_message = "${secret('CANARY_4386')}"
+error_message = "invalid input"
 } }
 require r.identifier != 'x', 'safe message' }
 "#,
-        ),
+        serde_json::to_string(CANARY).unwrap(),
     );
+    let fixture = Fixture::new("", Some(&module));
     assert!(fixture.run(&["validate", "."]).status.success());
     assert!(
         fixture
@@ -248,7 +248,7 @@ require r.identifier != 'x', 'safe message' }
         .iter()
         .find(|c| c["id"] == "argument:r:0")
         .unwrap();
-    assert_eq!(validation["message"], "validation failed for argument 'r'");
+    assert_eq!(validation["message"], "invalid input");
     let apply = fixture.run(&["apply", "--auto-approve", "--lock=false", "plan.bin"]);
     assert!(!apply.status.success());
     let rendered = format!(
@@ -256,7 +256,7 @@ require r.identifier != 'x', 'safe message' }
         String::from_utf8_lossy(&apply.stdout),
         String::from_utf8_lossy(&apply.stderr)
     );
-    assert!(rendered.contains("validation failed for argument 'r'"));
+    assert!(rendered.contains("invalid input"));
     fixture.assert_no_written_canary();
 
     let require_index = object["compositions"][0]["pending_constraints"]
@@ -416,6 +416,11 @@ impl Fixture {
         // Authored inputs already contain the probe. Inspect every newly written
         // or changed file under both the project and HOME, without extension filters.
         for (path, bytes) in files(&self.project).into_iter().chain(files(&self.home)) {
+            // This fixture file stands in for the provider's remote storage.
+            // Carina's state, saved plans, logs, and other local files remain checked.
+            if path == self.home.join("mock-state.json") {
+                continue;
+            }
             if self.authored.get(&path) == Some(&bytes) {
                 continue;
             }
@@ -575,15 +580,15 @@ require r.identifier == 'impossible', "${secret('CANARY_4386')}" }"#,
 
 #[test]
 fn validation_error_message_keeps_secret_protection() {
-    let fixture = Fixture::new(
-        "",
-        Some(
-            r#"arguments { r: mock.test.resource { validation {
+    let module = format!(
+        "{}\nmock.test.resource {{ name = \"protected-child\" comment = secret({}) }}\n",
+        r#"arguments { r: mock.test.resource { validation {
 condition = r.identifier == 'impossible'
-error_message = "${secret('CANARY_4386')}"
+error_message = "invalid input"
 } } }"#,
-        ),
+        serde_json::to_string(CANARY).unwrap(),
     );
+    let fixture = Fixture::new("", Some(&module));
     assert!(fixture.run(&["validate", "."]).status.success());
     assert!(
         fixture
@@ -601,10 +606,7 @@ error_message = "${secret('CANARY_4386')}"
         String::from_utf8_lossy(&apply.stdout),
         String::from_utf8_lossy(&apply.stderr)
     );
-    assert!(
-        rendered.contains("validation failed for argument 'r'"),
-        "{rendered}"
-    );
+    assert!(rendered.contains("invalid input"), "{rendered}");
     fixture.assert_no_written_canary();
 }
 
@@ -649,10 +651,32 @@ require r["${secret('CANARY_4386')}"] == 'x', 'bad operand' }"#,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(
-            rendered.contains("index access key must be an integer or string, got secret"),
-            "{rendered}"
-        );
+        let expected =
+            carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message();
+        if args.contains(&"--json") {
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(
+                report["errors"].as_array().unwrap().iter().any(|error| {
+                    error["code"] == "secret-position"
+                        && error["message"] == expected
+                        && error["location"]["file"] == "checked/main.crn"
+                        && error["location"]["range"]
+                            == json!({
+                                "start": { "line": 2, "column": 14 },
+                                "end": { "line": 2, "column": 35 },
+                            })
+                }),
+                "{rendered}"
+            );
+        } else {
+            assert!(
+                rendered.contains(&format!(
+                    "checked/main.crn:2:14: [secret-position] {expected}"
+                )),
+                "{rendered}"
+            );
+        }
+        assert!(!rendered.contains(CANARY), "{rendered}");
     }
     assert!(!fixture.project.join("plan.bin").exists());
     fixture.assert_no_written_canary();

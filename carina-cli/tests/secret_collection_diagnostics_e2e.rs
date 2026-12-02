@@ -1,4 +1,4 @@
-//! Directory-scoped CLI/LSP parity for whole-secret collection validation (#4275).
+//! CLI/LSP rejection parity for whole-collection secret payloads (#4589).
 
 use std::sync::Arc;
 
@@ -81,34 +81,18 @@ impl ProviderFactory for CollectionFactory {
     }
 }
 
-fn assert_secret_collection_parity(
-    attribute: &str,
-    assignment: &str,
-    expected: &str,
-    private: &[&str],
-) {
+fn assert_secret_collection_parity(assignment: &str, private: &[&str]) {
     let directory = tempfile::tempdir().unwrap();
     let source = format!("mock.test.Collection {{\n  {assignment}\n}}\n");
     std::fs::write(directory.path().join("providers.crn"), "provider mock {}\n").unwrap();
     std::fs::write(directory.path().join("main.crn"), &source).unwrap();
-
+    let expected = carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message();
     let cli = carina_cli::commands::validate::validate_with_factories(
         &carina_core::paths::ResolvedPath::new(directory.path()).unwrap(),
         LoadedProviderFactory::for_test(vec![Box::new(CollectionFactory)]),
     );
     assert_eq!(cli.len(), 1, "CLI diagnostics: {cli:#?}");
-    // CLI prefixes the resource and spells list locations as a wrapper. LSP
-    // puts the same index in the attribute name, so normalize those labels.
-    let cli_messages = cli
-        .iter()
-        .map(|error| {
-            let (_, message) = error.split_once(": ").expect("CLI resource label");
-            message
-                .strip_prefix("List item at index 0: ")
-                .unwrap_or(message)
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(cli_messages, [expected], "CLI diagnostics: {cli:#?}");
+    assert!(cli[0].ends_with(expected), "{cli:#?}");
 
     let providers = loaded_provider_snapshot_from_factories(
         Arc::new(vec![Box::new(CollectionFactory) as Box<dyn ProviderFactory>]),
@@ -132,24 +116,27 @@ fn assert_secret_collection_parity(
         }
         lsp.extend(diagnostics);
     }
-    let lsp_messages = lsp
-        .iter()
-        .map(|diagnostic| {
-            assert_eq!(
-                diagnostic.range,
-                tower_lsp::lsp_types::Range::new(
-                    tower_lsp::lsp_types::Position::new(1, 2),
-                    tower_lsp::lsp_types::Position::new(1, 2 + attribute.len() as u32),
-                )
-            );
-            diagnostic
-                .message
-                .replace(&format!("'{attribute}[0]'"), &format!("'{attribute}'"))
-        })
-        .collect::<Vec<_>>();
+    assert_eq!(lsp.len(), 1, "{lsp:#?}");
+    let diagnostic = &lsp[0];
+    assert_eq!(diagnostic.message, expected);
     assert_eq!(
-        lsp_messages, cli_messages,
-        "LSP and CLI must report the same masked item error: {lsp:#?}"
+        diagnostic.severity,
+        Some(tower_lsp::lsp_types::DiagnosticSeverity::ERROR)
+    );
+    assert_eq!(
+        diagnostic.code,
+        Some(tower_lsp::lsp_types::NumberOrString::String(
+            "secret-position".into()
+        ))
+    );
+    let start = 2 + assignment.find("secret").unwrap() as u32;
+    let end = 2 + assignment.encode_utf16().count() as u32;
+    assert_eq!(
+        diagnostic.range,
+        tower_lsp::lsp_types::Range::new(
+            tower_lsp::lsp_types::Position::new(1, start),
+            tower_lsp::lsp_types::Position::new(1, end),
+        )
     );
     let rendered = format!("{cli:#?}\n{lsp:#?}");
     for value in private {
@@ -159,30 +146,18 @@ fn assert_secret_collection_parity(
 
 #[test]
 fn whole_secret_refined_list_directory_lsp_matches_cli() {
-    assert_secret_collection_parity(
-        "passwords",
-        "passwords = secret(['way-too-long'])",
-        "Invalid value (secret) for 'passwords': length 12 is outside allowed range 2..=4",
-        &["way-too-long"],
-    );
+    assert_secret_collection_parity("passwords = secret(['ok'])", &["'ok'"]);
 }
 
 #[test]
 fn whole_secret_enum_list_directory_lsp_matches_cli() {
-    assert_secret_collection_parity(
-        "modes",
-        "modes = secret([\"bogus\"])",
-        "'modes' (Mode) expects an enum identifier, got a string literal (secret). Use one of: allowed",
-        &["bogus"],
-    );
+    assert_secret_collection_parity("modes = secret([allowed])", &[]);
 }
 
 #[test]
 fn whole_secret_refined_map_directory_lsp_matches_cli() {
     assert_secret_collection_parity(
-        "password_map",
-        "password_map = secret({ private_key = 'way-too-long' })",
-        "Map value for key '(secret)': Invalid value (secret) for 'password_map': length 12 is outside allowed range 2..=4",
-        &["private_key", "way-too-long"],
+        "password_map = secret({ private_key = 'ok' })",
+        &["private_key", "'ok'"],
     );
 }

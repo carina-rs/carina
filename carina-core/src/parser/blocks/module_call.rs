@@ -2,6 +2,7 @@
 //!
 //! Extracted from `parser/mod.rs` per #2263 (part 2/2).
 
+use crate::parser::ParseErrorLeaf;
 use crate::parser::Rule;
 use crate::parser::ast::{
     AuthoredModuleArgument, ModuleArgument, ModuleCall, ModuleCallId, SourceSpan,
@@ -27,10 +28,10 @@ pub(crate) fn parse_module_call(
         .to_string();
 
     if module_name == "remote_state" {
-        return Err(ParseError::InvalidExpression {
+        return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: span.start_pos().line_col().0,
             message: "`remote_state` has been replaced by `let <binding> = upstream_state { source = \"...\" }`".to_string(),
-        });
+        }));
     }
 
     let mut arguments = IndexMap::new();
@@ -62,7 +63,7 @@ pub(crate) fn parse_module_call(
                 _ => {
                     let access_base = eval.module_argument_access_base();
                     let value = eval
-                        .into_value()
+                        .into_public_value()
                         .map_err(|error| ParseError::from_eval_value(error, value_line))?;
                     match access_base {
                         Some(access_base) => ModuleArgument::with_access_base(value, access_base),

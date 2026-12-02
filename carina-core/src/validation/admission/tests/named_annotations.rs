@@ -125,16 +125,20 @@ fn round12_unknown_function_return_rechecks_destination_member_at_resolution() {
         context,
     );
     for (length, accepted) in [(7, true), (20, false)] {
-        let value = crate::resource::Value::Deferred(
-            crate::resource::DeferredValue::ResolvedFunctionCall {
-                function: Arc::new(parsed.user_functions["forward"].clone()),
-                functions: Arc::new(parsed.user_functions.clone()),
-                args: vec![crate::resource::FunctionArgument::from_value(
-                    crate::resource::Value::root_resource_ref("source", "value0", vec![]),
-                )],
-                source_line: 1.into(),
-            },
-        );
+        let value =
+            crate::resource::Value::Deferred(
+                crate::resource::DeferredValue::ResolvedFunctionCall {
+                    function: Arc::new(parsed.user_functions["forward"].clone()),
+                    functions: Arc::new(parsed.user_functions.clone()),
+                    args: vec![crate::resource::FunctionArgument::from_value(
+                        crate::resource::PublicValue::admit(
+                            crate::resource::Value::root_resource_ref("source", "value0", vec![]),
+                        )
+                        .unwrap(),
+                    )],
+                    source_line: 1.into(),
+                },
+            );
         deferred_types::with_session_for_test(loaded.provider_context(), |session| {
             let (candidate, boundary) = Candidate::validation_classified(
                 value

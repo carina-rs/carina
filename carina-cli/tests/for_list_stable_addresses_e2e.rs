@@ -296,7 +296,10 @@ fn for_value_keys_whole_secret_rejected_before_apply() {
         let output = scenario.carina(&args);
         assert_rejected(
             &output,
-            "Protected values cannot be value keys. Use `for (i, x) in ...`.",
+            &format!(
+                "resources.crn:1:19: [secret-position] {}",
+                carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
+            ),
         );
         assert!(!String::from_utf8_lossy(&output.stdout).contains("WHOLE_KEY_CANARY"));
         assert!(!String::from_utf8_lossy(&output.stderr).contains("WHOLE_KEY_CANARY"));
@@ -1281,7 +1284,6 @@ fn for_value_keys_indexed_opt_in() {
         "[true, false]",
         "[{ action = 'a' }, { action = 'b' }]",
         "['same', 'same']",
-        "[secret('INDEX_MEMBER_CANARY'), secret('INDEX_MEMBER_CANARY')]",
     ] {
         let scenario = Scenario::new();
         scenario.write("iterable.crn", &format!("let items = {input}\n"));

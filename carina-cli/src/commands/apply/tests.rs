@@ -1274,7 +1274,7 @@ async fn run_saved_plan_schema_fingerprint_case(
         resource.set_attr(
             "name",
             Value::Deferred(DeferredValue::Secret(
-                Box::new(string_value(identity)).into(),
+                carina_core::resource::SecretPayload::from_observation(string_value(identity)),
             )),
         );
     }
@@ -1703,7 +1703,7 @@ fn saved_composition_argument<
     value: Value<P, B>,
 ) -> LiveCompositionArgument<P, B> {
     LiveCompositionArgument::from_value(
-        value,
+        carina_core::resource::PublicValue::admit(value).unwrap(),
         carina_core::validation::resolve_consumer_static_type_for_signature(
             &carina_core::parser::TypeExpr::String,
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
@@ -1829,16 +1829,18 @@ fn saved_plan_import_rehydration_respects_current_provider_instance() {
 }
 
 #[tokio::test]
-async fn saved_plan_does_not_match_anonymous_compositions_by_missing_binding() {
+async fn saved_plan_does_not_match_anonymous_legacy_compositions_by_missing_binding() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let saved_source = tmp.path().join("saved\u{1b}[31m.crn");
     let current_source = tmp.path().join("current.crn");
     std::fs::write(&saved_source, "saved fixture").unwrap();
     std::fs::write(&current_source, "current fixture").unwrap();
+    let public_argument = string_value("public");
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(string_value("public")).into(),
+        carina_core::resource::SecretPayload::from_observation(public_argument.clone()),
     ));
-    let mut saved = saved_module_composition(secret.clone(), "rejected");
+    let placeholder = carina_core::value::redact_secrets_in_value(&secret).unwrap();
+    let mut saved = saved_module_composition(public_argument.clone(), "rejected");
     saved.id = carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
         "_virtual",
         "saved.anonymous",
@@ -1854,7 +1856,17 @@ async fn saved_plan_does_not_match_anonymous_compositions_by_missing_binding() {
         .into_saved_with_resolver(&mut source_identities)
         .expect("save anonymous composition");
 
-    let mut current = saved_module_composition(secret, "rejected");
+    let mut wire = serde_json::to_value(&saved).unwrap();
+    let argument = wire["arguments"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap();
+    *argument = serde_json::to_value(placeholder).unwrap();
+    let saved: carina_core::resource::SavedComposition = serde_json::from_value(wire).unwrap();
+
+    let mut current = saved_module_composition(public_argument, "rejected");
     current.id = carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
         "_virtual",
         "current.anonymous",
@@ -2625,7 +2637,8 @@ async fn bootstrap_reloaded_snapshot_feeds_fresh_provider_resolution() {
     assert_eq!(
         stale_inputs.configs().as_provider_configs()[0]
             .attributes
-            .get("role_arn"),
+            .get("role_arn")
+            .map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String(
             "arn:aws:iam::111111111111:role/old".into()
         )))
@@ -4176,10 +4189,13 @@ let lookup = read mock.iam.Roles {{
     composition.signature.attributes.insert(
         "value".to_string(),
         carina_core::resource::LiveCompositionAttribute::from_value(
-            Value::<
+            carina_core::resource::PublicValue::admit(Value::<
                 carina_core::resource::ParserPlaceholder,
                 carina_core::resource::RelativeBindingName,
-            >::Concrete(ConcreteValue::String("^existing$".to_string().into())),
+            >::Concrete(
+                ConcreteValue::String("^existing$".to_string().into()),
+            ))
+            .unwrap(),
             None,
         ),
     );
@@ -4831,7 +4847,8 @@ async fn saved_plan_provider_validation_preserves_typed_source_and_replan_hint()
                 "target".to_string(),
                 root_resource_ref("mgmt", "region"),
             )]))
-            .into(),
+            .try_into()
+            .unwrap(),
             default_tags: Default::default(),
             source: Some("file://in-process-test.wasm".parse().unwrap()),
             version: None,
@@ -7019,7 +7036,7 @@ fn s3_backend_config_with_encrypt(encrypt: bool) -> carina_core::parser::Expande
     );
     carina_core::parser::BackendConfig {
         backend_type: "s3".to_string(),
-        attributes: (attributes).into(),
+        attributes: (attributes).try_into().unwrap(),
         attribute_spans: Default::default(),
     }
 }
@@ -7317,7 +7334,7 @@ impl BootstrapSecretPosition {
             (
                 "k".to_string(),
                 Value::Deferred(DeferredValue::Secret(
-                    Box::new(string_value(plaintext)).into(),
+                    carina_core::resource::SecretPayload::from_observation(string_value(plaintext)),
                 )),
             ),
             ("public".to_string(), string_value("p")),
@@ -7473,7 +7490,7 @@ async fn assert_bootstrap_secret_seed(
         .with_attribute(
             attribute,
             Value::Deferred(DeferredValue::Secret(
-                Box::new(string_value(plaintext)).into(),
+                carina_core::resource::SecretPayload::from_observation(string_value(plaintext)),
             )),
         );
     if matches!(behavior, BootstrapCreateBehavior::Success) {
@@ -8423,7 +8440,8 @@ fn saved_plan_backend_cross_check_preserves_typed_config_error() {
     let mut planned = s3_backend_config_with_encrypt(false);
     planned.attributes.insert(
         "bucket".to_string(),
-        Value::Concrete(ConcreteValue::Bool(true)),
+        carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::Bool(true)))
+            .unwrap(),
     );
     let current = s3_backend_config_with_encrypt(false);
 
@@ -9682,7 +9700,11 @@ fn resolve_exports_resolves_module_call_attribute_via_composition() {
     virt_attrs.insert(
         "role_arn".to_string(),
         carina_core::resource::LiveCompositionAttribute::from_value(
-            root_resource_ref("github_actions_carina.role", "arn"),
+            carina_core::resource::PublicValue::admit(root_resource_ref(
+                "github_actions_carina.role",
+                "arn",
+            ))
+            .unwrap(),
             None,
         ),
     );
@@ -9801,7 +9823,8 @@ fn resolve_exports_resolves_chained_module_call_attribute_via_two_compositions()
             attributes.insert(
                 attr.to_string(),
                 carina_core::resource::LiveCompositionAttribute::from_value(
-                    root_resource_ref(ref_b, ref_a),
+                    carina_core::resource::PublicValue::admit(root_resource_ref(ref_b, ref_a))
+                        .unwrap(),
                     None,
                 ),
             );
@@ -9999,7 +10022,7 @@ fn resolve_exports_picks_post_apply_role_arn_after_replace_3169() {
     virt_attrs.insert(
         "role_arn".to_string(),
         carina_core::resource::LiveCompositionAttribute::from_value(
-            root_resource_ref("role", "arn"),
+            carina_core::resource::PublicValue::admit(root_resource_ref("role", "arn")).unwrap(),
             None,
         ),
     );
@@ -11771,7 +11794,8 @@ async fn round3_bootstrap_default_tag_keys_are_plan_diagnostics() {
             "AWS:reserved".into(),
             Value::Concrete(ConcreteValue::String("value".into())),
         )]))
-        .into(),
+        .try_into()
+        .unwrap(),
         source: None,
         version: None,
         revision: None,
@@ -12064,6 +12088,12 @@ fn saved_plan_provider_config_conversion_error_keeps_its_diagnostic_during_secre
         name: "mock".into(),
         attributes: [("region", root_resource_ref("mgmt", "region"))]
             .into_iter()
+            .map(|(key, value)| {
+                (
+                    key,
+                    carina_core::resource::PublicValue::admit(value).unwrap(),
+                )
+            })
             .collect(),
         default_tags: Default::default(),
         source: None,

@@ -9,6 +9,7 @@
 //! - `<<'MARKER'` — literal heredoc (`${...}` is NOT expanded)
 //! - `<<-'MARKER'` — literal + indented
 
+use crate::parser::ParseErrorLeaf;
 use crate::parser::escape_double_quoted_character;
 
 /// Result of preprocessing: the transformed source and a list of heredoc
@@ -682,13 +683,13 @@ impl HeredocError {
     pub(crate) fn into_parse_error(self) -> crate::parser::ParseError {
         match self.diagnostic {
             HeredocDiagnostic::Public(diagnostic) => {
-                crate::parser::ParseError::InvalidAuthoredExpression {
+                crate::parser::ParseError::Leaf(ParseErrorLeaf::InvalidAuthoredExpression {
                     line: self.line,
                     diagnostic,
-                }
+                })
             }
             HeredocDiagnostic::Protected(failure) => {
-                crate::parser::ParseError::ProtectedFile(failure)
+                crate::parser::ParseError::Leaf(ParseErrorLeaf::ProtectedFile(failure))
             }
         }
     }

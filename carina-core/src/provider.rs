@@ -7244,7 +7244,8 @@ pub(crate) fn merge_default_tags_with_placeholders<S, D, P: crate::resource::Pla
                 default_tags.insert(key.clone(), value.clone());
             }
             Err(
-                error @ (SerializationError::UnknownNotAllowed { .. }
+                error @ (SerializationError::SecretInPublicPosition(_)
+                | SerializationError::UnknownNotAllowed { .. }
                 | SerializationError::UnresolvedResourceRef { .. }
                 | SerializationError::UnresolvedCoalesce { .. }
                 | SerializationError::UnresolvedIntegerArithmetic { .. }
@@ -7340,7 +7341,7 @@ pub(crate) fn merge_default_tags_with_placeholders<S, D, P: crate::resource::Pla
             Some(Value::Concrete(ConcreteValue::Map(existing_tags))) => {
                 for (key, value) in &default_tags {
                     if !existing_tags.contains_key(key) {
-                        existing_tags.insert(key.clone(), value.clone());
+                        existing_tags.insert(key.clone(), (value.clone()).into_value());
                         default_tag_keys.insert(key.clone());
                     }
                 }
@@ -7351,7 +7352,12 @@ pub(crate) fn merge_default_tags_with_placeholders<S, D, P: crate::resource::Pla
                 }
                 resource.attributes.insert(
                     TAGS_ATTRIBUTE.to_string(),
-                    Value::Concrete(ConcreteValue::Map(default_tags.clone())),
+                    Value::Concrete(ConcreteValue::Map(
+                        default_tags
+                            .iter()
+                            .map(|(key, value)| (key.clone(), value.as_value().clone()))
+                            .collect(),
+                    )),
                 );
             }
             _ => {
@@ -12412,10 +12418,9 @@ mod tests {
             ("$enum".to_string(), enum_shaped_user_map),
         ])));
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "guest-secret".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("guest-secret".into()),
+            )),
         ));
 
         let persisted = PersistedAttributes::from_persisted_values(HashMap::from([
@@ -12497,10 +12502,9 @@ mod tests {
     #[test]
     fn saved_plan_hash_inventory_ignores_non_placeholder_siblings() {
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "SAVED_PLAN_SECRET".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("SAVED_PLAN_SECRET".into()),
+            )),
         ));
         let placeholder =
             crate::value::redact_secrets_in_value(&secret).expect("redact saved-plan secret");
@@ -12561,7 +12565,9 @@ mod tests {
         let secret = |text: &str| {
             PersistedValue::encode_desired_value(
                 &Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String(text.into()))).into(),
+                    crate::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::String(text.into()),
+                    )),
                 )),
                 None,
             )
@@ -12612,7 +12618,9 @@ mod tests {
         let secret = |text: &str| {
             PersistedValue::encode_desired_value(
                 &Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String(text.into()))).into(),
+                    crate::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::String(text.into()),
+                    )),
                 )),
                 None,
             )
@@ -12673,7 +12681,9 @@ mod tests {
         let secret = |text: &str| {
             PersistedValue::encode_desired_value(
                 &Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String(text.into()))).into(),
+                    crate::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::String(text.into()),
+                    )),
                 )),
                 None,
             )
@@ -12708,7 +12718,9 @@ mod tests {
     fn merge_previous_secret_hashes_rehashes_plaintext_and_keeps_provider_hashes() {
         let previous = PersistedValue::encode_desired_value(
             &Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("before".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("before".into()),
+                )),
             )),
             None,
         )
@@ -12760,10 +12772,9 @@ mod tests {
     #[test]
     fn provider_secret_hashing_propagates_typed_unavailable_secret() {
         let secret = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String(
-                "previous secret".into(),
-            )))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("previous secret".into()),
+            )),
         ));
         let previous = PersistedValue::encode_desired_value(&secret, None).unwrap();
         let opaque = previous.decode().unwrap();
@@ -12819,7 +12830,7 @@ mod tests {
             .collect();
         let config = ProviderConfig {
             name: "aws".into(),
-            default_tags: tags.clone().into(),
+            default_tags: tags.clone().try_into().unwrap(),
             attributes: Default::default(),
             source: None,
             version: None,
@@ -12888,56 +12899,6 @@ mod tests {
     }
 
     #[test]
-    fn default_tag_opacity_preserves_attempted_failure_inside_secret() {
-        let unavailable = Value::Deferred(DeferredValue::Unavailable {
-            name: crate::builtins::BuiltinFunction::env,
-            args: vec![],
-            reason: crate::resource::UnavailableReason::from_builtin_error("attempted".into()),
-            source_line: 0.into(),
-        });
-        let protected = Value::Deferred(DeferredValue::Secret(Box::new(unavailable).into()));
-        let config = ProviderConfig {
-            name: "aws".into(),
-            attributes: Default::default(),
-            default_tags: (IndexMap::<String, _>::from([("Protected".into(), protected.clone())]))
-                .into(),
-            source: None,
-            version: None,
-            revision: None,
-            unresolved_attributes: Default::default(),
-            binding: None,
-        };
-        let mut resources: Vec<Resource> = vec![Resource::with_provider(
-            "aws",
-            "service.Widget",
-            "example",
-            None,
-        )];
-        let mut registry = SchemaRegistry::new();
-        registry.insert(
-            "aws",
-            PatternResourceSchema::new("service.Widget")
-                .attribute(
-                    PatternAttributeSchema::optional(
-                        "tags",
-                        PatternAttributeType::map(PatternAttributeType::string()),
-                    )
-                    .build(),
-                )
-                .validate()
-                .unwrap(),
-        );
-        merge_default_tags(&config, &mut resources, &registry).unwrap();
-        assert_eq!(
-            resources[0].get_attr("tags"),
-            Some(&Value::Concrete(ConcreteValue::Map(IndexMap::from([(
-                "Protected".into(),
-                protected
-            )]))))
-        );
-    }
-
-    #[test]
     fn default_tag_preview_does_not_invent_read_back_provenance() {
         let source: crate::resource::Value<crate::resource::ParserPlaceholder> =
             crate::resource::Value::Deferred(crate::resource::DeferredValue::Placeholder(
@@ -12979,7 +12940,8 @@ mod tests {
                     .expect("deferred integer fixture must be structurally valid"),
                 ),
             ]))
-            .into(),
+            .try_into()
+            .unwrap(),
             source: None,
             version: None,
             revision: None,
@@ -13082,7 +13044,10 @@ mod tests {
         .into_expanded(&schemas, &provider_context)
         .unwrap();
         assert!(matches!(
-            file.providers[0].default_tags.get("Owner"),
+            file.providers[0]
+                .default_tags
+                .get("Owner")
+                .map(|value| value.as_value()),
             Some(Value::Deferred(DeferredValue::ResourceRef { .. }))
         ));
         let error = crate::parser::ResolvedProviderConfigs::validate_known(&file.providers)
@@ -13102,7 +13067,8 @@ mod tests {
                 "ManagedBy".to_string(),
                 Value::Concrete(ConcreteValue::String("carina".into())),
             )]))
-            .into(),
+            .try_into()
+            .unwrap(),
             source: None,
             version: None,
             revision: None,
@@ -13155,11 +13121,19 @@ mod tests {
 
         config.default_tags.insert(
             "ManagedBy".to_string(),
-            Value::root_resource_ref("management", "owner", Vec::new()),
+            crate::resource::PublicValue::admit(Value::root_resource_ref(
+                "management",
+                "owner",
+                Vec::new(),
+            ))
+            .unwrap(),
         );
         config.default_tags.insert(
             "Team".to_string(),
-            Value::Concrete(ConcreteValue::String("platform".into())),
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "platform".into(),
+            )))
+            .unwrap(),
         );
         merge_default_tags(&config, &mut resources, &registry).expect_err(
             "unresolved defaults cannot cross provider-config knownness, even on remerge",
@@ -13170,7 +13144,10 @@ mod tests {
         );
         config.default_tags.insert(
             "ManagedBy",
-            Value::Concrete(ConcreteValue::String("new-default".into())),
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "new-default".into(),
+            )))
+            .unwrap(),
         );
         merge_default_tags(&config, &mut resources, &registry).unwrap();
 
@@ -15458,7 +15435,9 @@ mod tests {
                     (
                         "client_secret".to_string(),
                         Value::Deferred(DeferredValue::Secret(
-                            Box::new(patch_test_value("client-secret")).into(),
+                            crate::resource::SecretPayload::from_observation(patch_test_value(
+                                "client-secret",
+                            )),
                         )),
                     ),
                 ]))),
@@ -15515,7 +15494,9 @@ mod tests {
                 (
                     "client_secret".to_string(),
                     Value::Deferred(DeferredValue::Secret(
-                        Box::new(patch_test_value("client-secret")).into(),
+                        crate::resource::SecretPayload::from_observation(patch_test_value(
+                            "client-secret",
+                        )),
                     )),
                 ),
             ]))),
@@ -17039,190 +17020,6 @@ mod tests {
                 )
             ))
         ));
-    }
-}
-
-#[cfg(test)]
-mod provider_text_route_tests {
-    use super::*;
-    use std::sync::Mutex;
-
-    #[derive(Default)]
-    struct Seen(Mutex<Vec<Vec<String>>>);
-    #[derive(Clone)]
-    struct Probe(Arc<Seen>);
-    fn bindings<'a>(ids: impl Iterator<Item = &'a ResourceId>) -> Vec<String> {
-        let mut values = ids
-            .map(|id| id.provider_instance.clone().unwrap_or_default())
-            .collect::<Vec<_>>();
-        values.sort();
-        values
-    }
-    impl ProviderNormalizer for Probe {
-        fn normalize_desired<'a>(
-            &'a self,
-            resources: &'a mut [ProviderResource],
-        ) -> BoxFuture<'a, ProviderResult<()>> {
-            self.0
-                .0
-                .lock()
-                .unwrap()
-                .push(bindings(resources.iter().map(|r| &r.id)));
-            let echo = resources
-                .iter()
-                .map(|r| match &r.attributes["password"] {
-                    Value::Concrete(ConcreteValue::String(value)) => value.expose_plaintext(),
-                    _ => unreachable!(),
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            Box::pin(async move { Err(ProviderError::api_error(echo)) })
-        }
-        fn normalize_state<'a>(
-            &'a self,
-            states: &'a mut StateTransformMap,
-        ) -> BoxFuture<'a, ProviderResult<()>> {
-            self.0.0.lock().unwrap().push(bindings(states.keys()));
-            ready_noop()
-        }
-        fn hydrate_read_state<'a>(
-            &'a self,
-            states: &'a mut StateTransformMap,
-            saved: &'a SavedAttrs,
-        ) -> BoxFuture<'a, ProviderResult<()>> {
-            self.0.0.lock().unwrap().push(bindings(states.keys()));
-            self.0
-                .0
-                .lock()
-                .unwrap()
-                .push(bindings(saved.iter().map(|(id, _)| id)));
-            ready_noop()
-        }
-    }
-    struct Factory(Arc<Seen>);
-    impl ProviderFactory for Factory {
-        fn name(&self) -> &str {
-            "route-probe"
-        }
-        fn display_name(&self) -> &str {
-            "Route probe"
-        }
-
-        fn validate_config(
-            &self,
-            _: &CanonicalProviderConfigAttributes,
-            _: &ProviderValidationInputs,
-        ) -> ProviderResult<()> {
-            Ok(())
-        }
-        fn schemas(&self) -> Vec<ValidatedResourceSchema> {
-            Vec::new()
-        }
-        fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
-            ValidatedProviderSchemaWitness::new(
-                Vec::new(),
-                ValidatedConfigSchema::default(),
-                Default::default(),
-                Vec::new(),
-            )
-            .unwrap()
-        }
-        fn create_provider(
-            &self,
-            _: &ProviderSession,
-            _: InitializeOutcomeMint,
-        ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
-            unreachable!()
-        }
-        fn create_normalizer(
-            &self,
-            _: &ProviderSession,
-            _: crate::provider::InitializeOutcomeMint,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
-            let probe = Probe(self.0.clone());
-            Box::pin(async move { Ok(Box::new(probe) as Box<dyn ProviderNormalizer>) })
-        }
-    }
-    #[tokio::test]
-    async fn review_round4_normalization_routes_by_binding_before_provider_ingress() {
-        let mut desired = Vec::<Resource>::new();
-        for (binding, password) in [("first", "first-private"), ("second", "second-private")] {
-            let mut parsed = crate::parser::parse(
-                &format!(
-                    "let value = secret({})",
-                    crate::parser::display_string_literal(password)
-                ),
-                &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
-            )
-            .unwrap();
-            let value = parsed
-                .variables
-                .shift_remove("value")
-                .unwrap()
-                .resolve_root(&crate::resource::RootScope::new())
-                .into_expanded()
-                .unwrap();
-            let mut resource = Resource::with_provider("route-probe", "thing", binding, None)
-                .with_attribute("password", value);
-            resource.id.provider_instance = Some(binding.into());
-            desired.push(resource);
-        }
-        let session = prepare_provider_session("route-probe", Some("first"), None, &desired, &[]);
-        let seen = Arc::new(Seen::default());
-        let normalizer =
-            ProviderBoundary::initialize_normalizer_for_test(&Factory(seen.clone()), &session)
-                .await
-                .unwrap();
-        let mut router = NormalizerRouter::new();
-        router.add_initialized_normalizer(normalizer);
-        let mut resources = desired
-            .iter()
-            .cloned()
-            .map(Resource::into_provider_resource)
-            .collect::<Vec<_>>();
-        crate::executor::normalized::unwrap_dispatch_desired(&mut resources);
-        let error = router
-            .normalize_desired(&mut resources)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            !error.contains("second-private"),
-            "another binding's input leaked: {error}"
-        );
-        assert!(error.contains("(secret)"));
-        let mut states = StateTransformMap::from_states(
-            desired
-                .iter()
-                .map(|r| {
-                    (
-                        r.id.clone(),
-                        State::<crate::resource::NoPlaceholder>::existing(
-                            r.id.clone(),
-                            HashMap::new(),
-                        )
-                        .to_snapshot(),
-                    )
-                })
-                .collect(),
-        );
-        let saved = SavedAttrs(
-            desired
-                .iter()
-                .map(|r| (r.id.clone(), BTreeMap::new()))
-                .collect(),
-        );
-        router.normalize_state(&mut states).await.unwrap();
-        router
-            .hydrate_read_state(&mut states, &saved)
-            .await
-            .unwrap();
-        assert_eq!(*seen.0.lock().unwrap(), vec![vec!["first".to_owned()]; 4]);
-        assert_eq!(
-            states.len(),
-            2,
-            "routing must retain the other binding's state"
-        );
     }
 }
 

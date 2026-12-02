@@ -1582,6 +1582,40 @@ fn snapshot_secret_values() {
 
 #[test]
 fn snapshot_nested_write_only() {
+    // The shared export case reads a secret leaf. This public sibling read
+    // instead exercises conservative overlap when the Listener schema is absent.
+    let source = "let src = awscc.elasticloadbalancingv2.Listener { default_actions = [{ client_secret = secret('CANARY') }] ssl_policy = 'public' }\nexports { policy = src.ssl_policy }\n";
+    let inventory =
+        carina_core::parser::parse_syntax_inventory(source, std::path::Path::new("main.crn"))
+            .unwrap();
+    let report = inventory.syntax().judge_with_schemas(
+        None,
+        carina_core::validation::secret_uses::SecretUseSchemaSource::Unavailable,
+    );
+    let [finding] = report.findings() else {
+        panic!("expected one conservative export rejection: {report:?}");
+    };
+    assert_eq!(finding.code(), "secret-reference");
+    assert_eq!(
+        finding.message(),
+        "Cannot read an attribute or leaf containing secret() or decrypt(); move the public part into a let and use it from there."
+    );
+    assert_eq!(
+        finding.location().file().path(),
+        std::path::Path::new("main.crn")
+    );
+    let span = finding.location().span();
+    assert_eq!(
+        (
+            span.start_line(),
+            span.start_column(),
+            span.end_line(),
+            span.end_column()
+        ),
+        (2, 20, 2, 34)
+    );
+    assert!(!format!("{report:?} {report}").contains("CANARY"));
+
     let runtime = crate::test_support::TestCommandRuntime::new();
     let color_mode = crate::output_style::ColorMode::Plain;
     let fixture = build_plan_from_fixture_name(&runtime, "nested_write_only")

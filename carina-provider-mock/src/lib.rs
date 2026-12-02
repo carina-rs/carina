@@ -3101,7 +3101,7 @@ mod tests {
 
     fn valid_legacy_marker_shaped_string(plaintext: &str) -> String {
         let secret = Value::Deferred(carina_core::resource::DeferredValue::Secret(
-            Box::new(string_value(plaintext)).into(),
+            carina_core::resource::SecretPayload::from_observation(string_value(plaintext)),
         ));
         let encoded = PersistedValue::encode_provider_value(&secret, None)
             .expect("test secret must be persistable");

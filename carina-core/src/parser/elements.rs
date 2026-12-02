@@ -616,7 +616,7 @@ pub(in crate::parser) fn declaration_inventory(
             let mut parts = pair.into_inner();
             let name = parts.next().expect("named declaration grammar");
             // An unused value binding still owns its authored RHS, which
-            // structural secrecy checks independently of its evaluated value.
+            // secret-use validation checks independently of its evaluated value.
             let value = parts
                 .find(|part| part.as_rule() == Rule::expression)
                 .map(|value| DeclarationLocation::from_pair(&value, file, source));
@@ -1019,6 +1019,7 @@ pub struct SyntaxInventory<
     B: crate::resource::BindingAddress = crate::resource::RelativeBindingName,
 > {
     expressions: super::retained::Expressions<B>,
+    secret_uses: crate::validation::secret_uses::SecretUses<B>,
     declarations: Vec<Located<DeclarationRecord>>,
     // Keep authored names for declaration diagnostics, and scope membership
     // in the binding phase so module expansion cannot leak private names.
@@ -1037,6 +1038,7 @@ impl<B: crate::resource::BindingAddress> Default for SyntaxInventory<B> {
     fn default() -> Self {
         Self {
             expressions: Default::default(),
+            secret_uses: Default::default(),
             declarations: Vec::new(),
             binding_names: Vec::new(),
             type_annotations: Vec::new(),
@@ -1055,6 +1057,22 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
     pub fn expressions(&self) -> &super::retained::Expressions<B> {
         &self.expressions
     }
+    pub(crate) fn secret_uses(&self) -> &crate::validation::secret_uses::SecretUses<B> {
+        &self.secret_uses
+    }
+    pub(crate) fn instantiate_secret_outputs(&mut self, instance: B) {
+        self.secret_uses.instantiate_outputs(instance);
+    }
+    pub(crate) fn instantiate_secret_arguments(
+        &mut self,
+        caller: &crate::validation::secret_uses::SecretUses<B>,
+        call: &super::ModuleCallId,
+        instance: B,
+        parameters: impl IntoIterator<Item = (String, B)>,
+    ) {
+        self.secret_uses
+            .instantiate_arguments(caller, call, instance, parameters);
+    }
     pub(crate) fn expressions_mut(&mut self) -> &mut super::retained::Expressions<B> {
         &mut self.expressions
     }
@@ -1063,10 +1081,14 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
         &mut self,
         values: &indexmap::IndexMap<
             String,
-            crate::resource::Value<crate::resource::ParserPlaceholder, B>,
+            crate::resource::PublicValue<crate::resource::ParserPlaceholder, B>,
         >,
     ) {
-        self.expressions.attach_binding_projections(values);
+        let values = values
+            .iter()
+            .map(|(key, value)| (key.clone(), value.as_value().clone()))
+            .collect();
+        self.expressions.attach_binding_projections(&values);
     }
     pub fn configuration_blocks(&self) -> &[Located<ConfigurationBlock>] {
         &self.configuration_blocks
@@ -1103,6 +1125,7 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
     }
     pub(crate) fn extend(&mut self, other: Self) {
         self.expressions.extend(other.expressions);
+        self.secret_uses.extend(other.secret_uses);
         self.declarations.extend(other.declarations);
         self.binding_names.extend(other.binding_names);
         self.type_annotations.extend(other.type_annotations);
@@ -1121,6 +1144,7 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
     ) -> SyntaxInventory<C> {
         SyntaxInventory {
             expressions: self.expressions.map_bindings(map),
+            secret_uses: self.secret_uses.map_bindings(map),
             declarations: self.declarations,
             binding_names: self.binding_names.into_iter().map(&mut *map).collect(),
             type_annotations: self.type_annotations,
@@ -1164,6 +1188,7 @@ impl SyntaxInventory {
         let directive_findings =
             super::resource_body::directive_findings(pairs.clone(), file, source);
         let expressions = super::retained::Expressions::from_pairs(pairs.clone(), file, source);
+        let secret_uses = crate::validation::secret_uses::SecretUses::collect(&expressions);
         let declarations = declaration_inventory(pairs.clone(), file, source);
         use crate::validation::{
             TypeResolutionContext as Context, TypeResolutionDeclarationKind as Kind,
@@ -1208,6 +1233,7 @@ impl SyntaxInventory {
                 .collect(),
             declarations,
             expressions,
+            secret_uses,
             type_annotations,
             ..Self::default()
         };

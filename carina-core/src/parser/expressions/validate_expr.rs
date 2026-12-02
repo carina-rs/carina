@@ -6,6 +6,7 @@
 //! parser logic and the [`CompareOp`] enum live here.
 
 use super::integer_arithmetic::parse_integer_operator;
+use crate::parser::ParseErrorLeaf;
 use crate::parser::{
     ParseContext, ParseError, ParserValidateExpr as ValidateExpr, Rule, first_inner, next_pair,
 };
@@ -142,17 +143,17 @@ pub(in crate::parser) fn parse_constraint_string(
         let location = ctx.literal_string_location(&pair, error.interpolation.clone());
         let span = location.span();
         let error = if error.interpolation.is_some() {
-            ParseError::InterpolationInConstraintString {
+            ParseError::Leaf(ParseErrorLeaf::InterpolationInConstraintString {
                 kind,
                 line: span.start_line(),
                 column: span.start_column(),
                 span,
-            }
+            })
         } else {
-            ParseError::InvalidExpression {
+            ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line: span.start_line(),
                 message: format!("invalid string literal in a {kind}"),
-            }
+            })
         };
         error.at(&location)
     })
@@ -174,7 +175,7 @@ pub(in crate::parser) fn parse_literal_string_pair(
             })
             .map(|position| position.line_col().0)
             .unwrap_or_else(|| pair.line_col().0);
-        ParseError::InterpolationNotAllowedInLiteralString { line }
+        ParseError::Leaf(ParseErrorLeaf::InterpolationNotAllowedInLiteralString { line })
     })
 }
 
@@ -244,10 +245,10 @@ pub(crate) fn parse_validate_expr(
                     "==" => CompareOp::Eq,
                     "!=" => CompareOp::Ne,
                     other => {
-                        return Err(ParseError::InvalidExpression {
+                        return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                             line: 0,
                             message: format!("Unknown comparison operator: {}", other),
-                        });
+                        }));
                     }
                 };
                 let rhs_pair = next_pair(
@@ -300,7 +301,9 @@ pub(crate) fn parse_validate_expr(
                 crate::builtins::Builtin::from_name(&name),
                 Some(crate::builtins::Builtin::Secret)
             ) {
-                return Err(ParseError::SecretInConstraint { line });
+                return Err(ParseError::Leaf(ParseErrorLeaf::SecretInConstraint {
+                    line,
+                }));
             }
             let mut args = Vec::new();
             for arg_pair in inner {
@@ -315,13 +318,12 @@ pub(crate) fn parse_validate_expr(
             Ok(ValidateExpr::Float(f))
         }
         Rule::number => {
-            let n: i64 = pair
-                .as_str()
-                .parse()
-                .map_err(|e| ParseError::InvalidExpression {
+            let n: i64 = pair.as_str().parse().map_err(|e| {
+                ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line: 0,
                     message: format!("Invalid number: {}", e),
-                })?;
+                })
+            })?;
             Ok(ValidateExpr::Int(n))
         }
         Rule::duration_literal => {
@@ -347,10 +349,10 @@ pub(crate) fn parse_validate_expr(
                 Ok(ValidateExpr::Access { argument, path })
             }
         }
-        other => Err(ParseError::InvalidExpression {
+        other => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: 0,
             message: format!("Unexpected rule in validate expression: {:?}", other),
-        }),
+        })),
     }
 }
 

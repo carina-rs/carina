@@ -156,32 +156,12 @@ impl Document {
             .then(|| self.content.line(line as usize).len_chars())
     }
 
-    pub(crate) fn for_diagnostics(
-        &self,
-    ) -> Result<DiagnosticDocument<'_>, ProtectedDocumentDiagnostic> {
+    pub(crate) fn for_diagnostics(&self) -> Option<DiagnosticDocument<'_>> {
         let source = carina_core::parser::DiagnosticFileText::new(&self.source_text);
         if source.is_protected_failure() {
-            let failure = self
-                .parse_error()
-                .and_then(ParseError::protected_failure)
-                .expect("failed syntax/preprocessing is admitted through FailedFileText")
-                .clone();
-            let span = failure.range();
-            let position = |line: usize, column: usize| {
-                let line = (line - 1) as u32;
-                Position::new(
-                    line,
-                    self.scalar_utf16_column(line, column - 1)
-                        .unwrap_or((column - 1) as u32),
-                )
-            };
-            let range = tower_lsp::lsp_types::Range::new(
-                position(span.start_line, span.start_column),
-                position(span.end_line, span.end_column),
-            );
-            Err(ProtectedDocumentDiagnostic { failure, range })
+            None
         } else {
-            Ok(DiagnosticDocument {
+            Some(DiagnosticDocument {
                 document: self,
                 source,
             })
@@ -235,12 +215,6 @@ impl std::ops::Deref for DiagnosticDocument<'_> {
         self.document
     }
 }
-#[derive(Debug)]
-pub(crate) struct ProtectedDocumentDiagnostic {
-    pub(crate) failure: carina_core::parser::ProtectedParseFailure,
-    pub(crate) range: tower_lsp::lsp_types::Range,
-}
-
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '.'
 }

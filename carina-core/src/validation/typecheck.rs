@@ -1655,7 +1655,7 @@ mod tests {
             .unwrap();
         check_type_expr_value_inner(
             expected,
-            &loaded.parsed().variables["result"],
+            loaded.parsed().variables["result"].as_value(),
             TypecheckProviderContext::for_parser(&config),
             expression.ordinary().unwrap(),
         )
@@ -1733,7 +1733,7 @@ mod tests {
             .location();
         let inline = check_type_expr_value_inner(
             &expected,
-            &parsed.variables["constructed"],
+            parsed.variables["constructed"].as_value(),
             TypecheckProviderContext::for_parser(&config),
             (report.expression(location).unwrap()).ordinary().unwrap(),
         )
@@ -1761,7 +1761,7 @@ mod tests {
         ] {
             let result = check_type_expr_value_inner(
                 &sink,
-                &parsed.variables[name],
+                parsed.variables[name].as_value(),
                 TypecheckProviderContext::for_parser(&config),
                 (report.binding(&RelativeBindingName::new(name)).unwrap())
                     .ordinary()
@@ -1914,7 +1914,9 @@ mod tests {
                 string("account"),
             )]))),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::Bool(true))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::Bool(true),
+                )),
             )),
         ] {
             assert!(
@@ -3028,7 +3030,9 @@ mod tests {
     #[test]
     fn secret_checks_inner_value_without_leaking_validator_text() {
         let plaintext = "secret-invalid-ip-address";
-        let secret = Value::Deferred(DeferredValue::Secret(Box::new(string(plaintext)).into()));
+        let secret = Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(string(plaintext)),
+        ));
         let error = check(
             &crate::parser::bare_type_for_test("ipv4_address".to_string()),
             &secret,
@@ -3063,11 +3067,9 @@ mod tests {
     #[test]
     fn secret_errors_stop_at_the_secret_boundary() {
         let secret_map = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::Map(IndexMap::from([(
-                "private_key".to_string(),
-                string("not-a-bool"),
-            )]))))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Map(
+                IndexMap::from([("private_key".to_string(), string("not-a-bool"))]),
+            ))),
         ));
         let error = check(&TypeExpr::Map(Box::new(TypeExpr::Bool)), &secret_map).unwrap_err();
         assert!(matches!(
@@ -3083,7 +3085,9 @@ mod tests {
         assert!(!error.to_string().contains("private_key"));
 
         let secret_struct = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::Map(IndexMap::new()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Map(
+                IndexMap::new(),
+            ))),
         ));
         assert!(matches!(
             check(

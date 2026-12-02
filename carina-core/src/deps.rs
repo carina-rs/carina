@@ -214,7 +214,7 @@ pub(crate) fn dependency_order<B: BindingAddress>(
         Finish(usize),
     }
     // The same graph is checked by validate and editor diagnostics before
-    // publishing secrecy findings. A long acyclic reference chain must not
+    // publishing secret-use findings. A long acyclic reference chain must not
     // exhaust the stack here either. Preserve DFS order and cycle spelling.
     let mut work = Vec::new();
     let mut dependency_indices = Vec::new();
@@ -367,7 +367,12 @@ mod tests {
         attributes.insert(
             "role_arn".to_string(),
             crate::resource::ExpandedLiveCompositionAttribute::from_value(
-                Value::root_resource_ref("role".to_string(), "arn", vec![]),
+                crate::resource::PublicValue::admit(Value::root_resource_ref(
+                    "role".to_string(),
+                    "arn",
+                    vec![],
+                ))
+                .unwrap(),
                 None,
             ),
         );
@@ -409,7 +414,11 @@ mod tests {
         // `Deferred(Secret(_))` is reachable after resolution wraps a value
         // (for example in parser/resolve.rs), so pin this walker arm directly.
         let value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::root_resource_ref("role", "arn", vec![])).into(),
+            crate::resource::SecretPayload::from_observation(Value::root_resource_ref(
+                "role",
+                "arn",
+                vec![],
+            )),
         ));
         let mut deps = HashSet::new();
 
@@ -431,8 +440,12 @@ mod tests {
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::split,
                 args: vec![
-                    Value::Concrete(ConcreteValue::String("/".into())).into(),
-                    Value::root_resource_ref("role", "arn", vec![]).into(),
+                    Value::Concrete(ConcreteValue::String("/".into()))
+                        .try_into()
+                        .unwrap(),
+                    Value::root_resource_ref("role", "arn", vec![])
+                        .try_into()
+                        .unwrap(),
                 ],
                 source_line: (0).into(),
             }),

@@ -194,7 +194,7 @@ let wrapper = outer { label = "public" }
 let inner = use { source = '../inner' }
 
 let nested = inner {
-  value = secret("PORTABLE_NESTED_SECRET_4041")
+  value = "public"
 }
 "#,
     )
@@ -207,7 +207,7 @@ let nested = inner {
 
 let item = mock.test.resource {
   name    = "portable-nested"
-  comment = value
+  comment = secret("PORTABLE_NESTED_SECRET_4041")
 }
 "#,
     )
@@ -241,6 +241,29 @@ fn run_in_checkout(checkout: &Path, args: &[&str]) -> Output {
         .args(args)
         .output()
         .expect("run carina in copied-tree checkout")
+}
+
+// Exercise the historical composition-join diagnostic without authoring a
+// forbidden secret module argument. The saved representation is seeded directly.
+fn seed_legacy_composition_secret(path: &Path) {
+    use carina_core::resource::{ConcreteValue, DeferredValue, Value as CoreValue};
+    let value = CoreValue::Deferred(DeferredValue::Secret(
+        carina_core::resource::SecretPayload::from_observation(CoreValue::Concrete(
+            ConcreteValue::String("legacy-public-value".into()),
+        )),
+    ));
+    let placeholder =
+        serde_json::to_value(carina_core::value::redact_secrets_in_value(&value).unwrap()).unwrap();
+    let mut plan: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let mut seeded = false;
+    for composition in plan["compositions"].as_array_mut().unwrap() {
+        if composition["arguments"].get("value").is_some() {
+            composition["arguments"]["value"] = placeholder.clone();
+            seeded = true;
+        }
+    }
+    assert!(seeded, "nested composition argument must exist");
+    fs::write(path, serde_json::to_vec(&plan).unwrap()).unwrap();
 }
 
 fn saved_call_location(call: &Value, display_source: &Path) -> String {
@@ -366,6 +389,7 @@ fn moved_root_call_error_lists_saved_root_to_immediate_chain() {
         ),
     );
 
+    seed_legacy_composition_secret(&config.join("plan.json"));
     let (saved_json, _) = read_saved_plan(&config.join("plan.json"));
     let nested = saved_json["compositions"]
         .as_array()
@@ -479,6 +503,7 @@ fn saved_composition_mismatch_preserves_symlink_source_path() {
             &["plan", "--out", "infra/env/plan.json", "infra/env"],
         ),
     );
+    seed_legacy_composition_secret(&config.join("plan.json"));
     fs::write(&main, format!("# moved root call\n{source}")).unwrap();
 
     let apply = run_in_checkout(
@@ -514,9 +539,10 @@ fn saved_removed_nested_composition_hides_in_root_symlink_source_identity() {
         .replace("../../modules/outer", "./modules/alias");
     fs::write(checkout.join("main.crn"), source).unwrap();
     let inner = checkout.join("modules/inner/main.crn");
-    let source = fs::read_to_string(&inner)
-        .unwrap()
-        .replace("comment = value", "comment = \"public\"");
+    let source = fs::read_to_string(&inner).unwrap().replace(
+        "comment = secret(\"PORTABLE_NESTED_SECRET_4041\")",
+        "comment = \"public\"",
+    );
     fs::write(&inner, source).unwrap();
     assert_success(
         "init in-root symlinked module",
@@ -526,6 +552,7 @@ fn saved_removed_nested_composition_hides_in_root_symlink_source_identity() {
         "save in-root symlinked module plan",
         &run_in_checkout(&checkout, &["plan", "--out", "plan.json", "."]),
     );
+    seed_legacy_composition_secret(&checkout.join("plan.json"));
     let real = checkout.join("modules/real/main.crn");
     let source = fs::read_to_string(&real).unwrap();
     fs::write(&real, &source[..source.find("let nested =").unwrap()]).unwrap();
@@ -555,9 +582,10 @@ fn assert_external_nested_call_diagnostic(remove_call: bool) {
     // Keep the secret at the composition boundary so a removed call reaches
     // composition matching instead of failing resource rehydration first.
     let inner = checkout.join("modules/inner/main.crn");
-    let source = fs::read_to_string(&inner)
-        .unwrap()
-        .replace("comment = value", "comment = \"public\"");
+    let source = fs::read_to_string(&inner).unwrap().replace(
+        "comment = secret(\"PORTABLE_NESTED_SECRET_4041\")",
+        "comment = \"public\"",
+    );
     fs::write(&inner, source).unwrap();
     std::os::unix::fs::symlink("../../modules/outer", config.join("alias")).unwrap();
     let main = config.join("main.crn");
@@ -577,6 +605,7 @@ fn assert_external_nested_call_diagnostic(remove_call: bool) {
         ),
     );
 
+    seed_legacy_composition_secret(&config.join("plan.json"));
     let (saved_json, _) = read_saved_plan(&config.join("plan.json"));
     let nested = saved_json["compositions"]
         .as_array()
@@ -629,7 +658,7 @@ provider mock {}
 
 let component = use { source = "./module" }
 let instance = component {
-  value = secret("RELATIVE_PROJECT_SECRET_4041")
+  value = "public"
 }
 "#,
     )
@@ -642,7 +671,7 @@ let instance = component {
 
 let item = mock.test.resource {
   name    = "relative-project"
-  comment = value
+  comment = secret("RELATIVE_PROJECT_SECRET_4041")
 }
 "#,
     )

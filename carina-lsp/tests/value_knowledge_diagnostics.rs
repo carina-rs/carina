@@ -147,8 +147,8 @@ fn failed_secret_required_attribute_matches_unwrapped_diagnostic_order() {
         if !protected {
             let path = fixture.path().join("main.crn");
             let text = std::fs::read_to_string(&path).unwrap().replace(
-                &format!("secret(env(\"{MISSING}\"))"),
-                &format!("env(\"{MISSING}\")"),
+                &format!("secret(\"x-${{env(\"{MISSING}\")}}\")"),
+                &format!("\"x-${{env(\"{MISSING}\")}}\""),
             );
             std::fs::write(path, text).unwrap();
         }

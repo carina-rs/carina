@@ -336,10 +336,9 @@ fn offline_identity_probe_uses_only_the_supplied_environment() {
         .iter()
         .find(|secret| secret["path"] == "known")
         .unwrap();
-    assert_eq!(
-        known["inputs"][0]["writes"][0]["hex"],
-        "22656e762d6b6e6f776e22"
-    );
+    // Authored coalesced payloads remain pending until the plan resolver seals them.
+    assert_eq!(known["status"], "unavailable");
+    assert!(known.get("inputs").is_none());
 }
 
 #[test]
@@ -704,7 +703,7 @@ let module_named = for key, name in keyed { child { name = "${name}-module" } }
             carina_core::parser::resolve_resource_refs(&mut parsed, &config).unwrap();
             let carina_core::resource::Value::Concrete(
                 carina_core::resource::ConcreteValue::String(key),
-            ) = &parsed.variables["key"]
+            ) = parsed.variables["key"].as_value()
             else {
                 panic!("env must produce a string");
             };

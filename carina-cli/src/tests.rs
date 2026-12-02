@@ -986,7 +986,8 @@ fn plan_file_serde_round_trip() {
                     "region".to_string(),
                     Value::Concrete(ConcreteValue::String("aws.Region.ap_northeast_1".into())),
                 )]))
-                .into(),
+                .try_into()
+                .unwrap(),
                 default_tags: Default::default(),
                 source: Some("file:///aws.wasm".parse().unwrap()),
                 version: None,
@@ -1006,7 +1007,8 @@ fn plan_file_serde_round_trip() {
                         Value::Concrete(ConcreteValue::String("prod/carina.state".into())),
                     ),
                 ]))
-                .into(),
+                .try_into()
+                .unwrap(),
                 attribute_spans: Default::default(),
             })
             .into(),
@@ -1471,7 +1473,7 @@ fn make_awscc_provider(region_dsl: &str) -> ExpandedProviderConfig {
     );
     ProviderConfig {
         name: "awscc".to_string(),
-        attributes: (attrs).into(),
+        attributes: (attrs).try_into().unwrap(),
         default_tags: Default::default(),
         source: None,
         version: None,
@@ -2267,10 +2269,9 @@ async fn detect_drift_accepts_reference_form_equivalent_name_and_local_arn() {
 async fn detect_drift_restores_legacy_unlisted_write_only_secret_from_state_file() {
     let color_mode = crate::output_style::ColorMode::Plain;
     let secret = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
-            "secret-value".into(),
-        )))
-        .into(),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("secret-value".into()),
+        )),
     ));
     let persisted_secret = PersistedValue::encode_desired_value(&secret, None)
         .expect("secret is persistable")
@@ -3982,21 +3983,9 @@ fn plan_file_serialization_redacts_secrets() {
 
     // Build a plan with secrets in resources, states, and effects
     let secret_password = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String(
-            "super-secret-pw".into(),
-        )))
-        .into(),
-    ));
-    let secret_arithmetic = Value::Deferred(DeferredValue::IntegerArithmetic(
-        carina_core::integer_arithmetic::ValidatedIntegerExpr::new(
-            Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::Int(42))).into(),
-            )),
-            carina_core::integer_arithmetic::IntegerOp::Add,
-            Value::Concrete(ConcreteValue::Int(1)),
-            carina_core::integer_arithmetic::IntegerOperatorSpan::synthetic(),
-        )
-        .expect("a secret Int is a valid arithmetic operand"),
+        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::String("super-secret-pw".into()),
+        )),
     ));
 
     let resource_with_secret = Resource::with_provider("awscc", "rds.db_instance", "my-db", None)
@@ -4004,8 +3993,7 @@ fn plan_file_serialization_redacts_secrets() {
             "name",
             Value::Concrete(ConcreteValue::String("my-db".into())),
         )
-        .with_attribute("master_password", secret_password.clone())
-        .with_attribute("secret_number", secret_arithmetic.clone());
+        .with_attribute("master_password", secret_password.clone());
 
     let mut plan = Plan::new();
     plan.add(Effect::Create(resolved(resource_with_secret.clone())));
@@ -4016,7 +4004,7 @@ fn plan_file_serialization_redacts_secrets() {
         Value::Concrete(ConcreteValue::String("my-db".into())),
     );
     state_attrs.insert("master_password".to_string(), secret_password.clone());
-    state_attrs.insert("secret_number".to_string(), secret_arithmetic);
+
     let state_with_secret = State::<carina_core::resource::NoPlaceholder>::existing(
         ResourceId::with_provider_identity("awscc", "rds.db_instance", "my-db", None),
         state_attrs,
@@ -5714,7 +5702,9 @@ async fn finalize_apply_persists_resource_state_before_reporting_export_error() 
         HashMap::from([(
             "name".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("created".into()))).into(),
+                carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("created".into()),
+                )),
             )),
         )]),
     )

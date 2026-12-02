@@ -15,6 +15,7 @@ use super::error::{ParseError, ParseWarning};
 use super::{ParserProviderConfig as ProviderConfig, ParserWaitBinding as WaitBinding};
 use super::{ProviderContext, Rule};
 use crate::eval_value::{EvalValue, UnexpandedStructuralHandle, UnexpandedStructuralHandleKind};
+use crate::parser::ParseErrorLeaf;
 use crate::resource::{
     DiagnosticSourceSpan, ModuleSource, ParserPlaceholder, RelativeBindingName,
     Resource as GenericResource, ResourceId, Value as GenericValue,
@@ -31,6 +32,19 @@ type Resource = GenericResource<ModuleSource, ParserPlaceholder, RelativeBinding
 pub(crate) struct AuthoredDiagnosticSource {
     path: std::path::PathBuf,
     file: Arc<super::PreprocessedFile>,
+    syntax: Option<Arc<super::SyntaxInventory>>,
+    secret_positions: Arc<std::sync::OnceLock<crate::validation::secret_uses::SecretUseReport>>,
+}
+
+impl AuthoredDiagnosticSource {
+    fn new(path: std::path::PathBuf, file: Arc<super::PreprocessedFile>) -> Self {
+        Self {
+            path,
+            file,
+            syntax: None,
+            secret_positions: Arc::default(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -79,7 +93,14 @@ pub(super) enum ParsedKey {
 pub(super) enum ParseBinding {
     Value {
         value: Box<EvalValue>,
-        shared_value: OnceCell<Arc<Value>>,
+        shared_value: OnceCell<
+            Arc<
+                crate::resource::PublicValue<
+                    crate::resource::ParserPlaceholder,
+                    RelativeBindingName,
+                >,
+            >,
+        >,
         source_line: usize,
         declaration: crate::schema::BindingKind,
         declared_type: Option<Arc<TypeExpr>>,
@@ -170,7 +191,7 @@ impl SelectedBodyLoopChild {
         let value = lower(self.child.into_lookup().reference())?;
         Ok(match value {
             EvalValue::User(value) => {
-                EvalValue::from_value(value.with_reference_locations(&self.locations))
+                EvalValue::from_value(value.into_value().with_reference_locations(&self.locations))
             }
             other => other,
         })
@@ -220,6 +241,8 @@ pub(crate) struct ParseContext<'cfg, Source = AuthoredDiagnosticSource> {
     /// as disjoint variants. Value bindings carry `EvalValue` because partial
     /// applications can live until a later pipe finishes the application.
     pub(super) bindings: IndexMap<String, ParseBinding>,
+    pub(super) allowed_secret_positions:
+        Arc<Vec<crate::validation::secret_uses::AllowedSecretPosition>>,
     /// Dot addressing authority for function bodies; bare names and
     /// subscripts retain their existing isolated-function interpretation.
     function_body_loops: FunctionBodyLoopHeaders,
@@ -337,10 +360,7 @@ impl<'cfg> ParseContext<'cfg, AuthoredDiagnosticSource> {
         Self::with_source(
             config,
             source_file.to_path_buf(),
-            AuthoredDiagnosticSource {
-                path: source_file.to_path_buf(),
-                file: preprocessed_file,
-            },
+            AuthoredDiagnosticSource::new(source_file.to_path_buf(), preprocessed_file),
         )
     }
 
@@ -351,10 +371,44 @@ impl<'cfg> ParseContext<'cfg, AuthoredDiagnosticSource> {
     ) {
         self.binding_scope = BindingScopeId::root(source_file);
         self.binding_scope_source_file = source_file.to_path_buf();
-        self.diagnostic_source = AuthoredDiagnosticSource {
-            path: source_file.to_path_buf(),
-            file: preprocessed_file,
-        };
+        self.diagnostic_source =
+            AuthoredDiagnosticSource::new(source_file.to_path_buf(), preprocessed_file);
+    }
+
+    pub(super) fn set_syntax_inventory(&mut self, syntax: super::SyntaxInventory) {
+        self.set_authored_nodes(syntax.expressions().captured_nodes());
+        self.allowed_secret_positions = Arc::new(syntax.secret_uses().allowed_positions().to_vec());
+        self.diagnostic_source.syntax = Some(Arc::new(syntax));
+    }
+
+    pub(super) fn take_syntax_inventory(&mut self) -> super::SyntaxInventory {
+        Arc::unwrap_or_clone(
+            self.diagnostic_source
+                .syntax
+                .take()
+                .expect("file lowering retains its syntax inventory"),
+        )
+    }
+
+    pub(super) fn secret_position_report(&self) -> crate::validation::secret_uses::SecretUseReport {
+        let source = &self.diagnostic_source;
+        source
+            .secret_positions
+            .get_or_init(|| {
+                if let Some(syntax) = &source.syntax {
+                    return syntax.judge_failed_parse();
+                }
+                // Declaration-only prepasses have no retained inventory yet.
+                // Recover it from the same in-memory file, only on rejection.
+                let pairs = source
+                    .file
+                    .parse()
+                    .expect("semantic lowering has valid syntax");
+                let (syntax, _) =
+                    super::SyntaxInventory::from_pairs(pairs, &source.file, &source.path);
+                syntax.judge_failed_parse()
+            })
+            .clone()
     }
 
     pub(super) fn for_function_body(
@@ -621,6 +675,7 @@ impl<'cfg, Source: EvaluationSource> ParseContext<'cfg, Source> {
     ) -> Self {
         Self {
             bindings: IndexMap::new(),
+            allowed_secret_positions: Arc::default(),
             function_body_loops: FunctionBodyLoopHeaders::default(),
             resource_bindings: Arc::default(),
             imported_modules: HashMap::new(),
@@ -887,7 +942,12 @@ impl<'cfg, Source: EvaluationSource> ParseContext<'cfg, Source> {
         }
     }
 
-    fn shared_binding_value(&self, name: &str) -> Option<Arc<Value>> {
+    fn shared_binding_value(
+        &self,
+        name: &str,
+    ) -> Option<
+        Arc<crate::resource::PublicValue<crate::resource::ParserPlaceholder, RelativeBindingName>>,
+    > {
         let ParseBinding::Value {
             value,
             shared_value,
@@ -899,7 +959,7 @@ impl<'cfg, Source: EvaluationSource> ParseContext<'cfg, Source> {
         if let Some(value) = shared_value.get() {
             return Some(Arc::clone(value));
         }
-        let value = Arc::new(value.as_ref().clone().into_value().ok()?);
+        let value = Arc::new(value.as_ref().clone().into_public_value().ok()?);
         let _ = shared_value.set(Arc::clone(&value));
         Some(value)
     }
@@ -965,6 +1025,12 @@ struct ExpressionSink<'a> {
 }
 
 impl ExpressionMode<'_> {
+    pub(super) fn is_resource_input(&self) -> bool {
+        self.sink
+            .as_ref()
+            .is_some_and(|sink| matches!(sink.owner, BindingUseOwner::Resource(_)))
+    }
+
     pub(super) const fn untyped() -> Self {
         Self {
             sink: None,
@@ -1265,9 +1331,11 @@ pub(crate) fn next_pair<'a>(
     expected: &str,
     context: &str,
 ) -> Result<pest::iterators::Pair<'a, Rule>, ParseError> {
-    iter.next().ok_or_else(|| ParseError::InternalError {
-        expected: expected.to_string(),
-        context: context.to_string(),
+    iter.next().ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InternalError {
+            expected: expected.to_string(),
+            context: context.to_string(),
+        })
     })
 }
 
@@ -1283,14 +1351,16 @@ pub(crate) fn extract_key_string(
         Rule::identifier => Ok(pair.as_str().to_string()),
         Rule::string => super::expressions::validate_expr::parse_literal_string_pair(pair)
             .map(|literal| literal.as_str().to_owned())
-            .map_err(|_| ParseError::InternalError {
-                expected: "literal string".to_string(),
-                context: "interpolation not supported in map keys".to_string(),
+            .map_err(|_| {
+                ParseError::Leaf(ParseErrorLeaf::InternalError {
+                    expected: "literal string".to_string(),
+                    context: "interpolation not supported in map keys".to_string(),
+                })
             }),
-        _ => Err(ParseError::InternalError {
+        _ => Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
             expected: "identifier or literal string".to_string(),
             context: "map/attribute key".to_string(),
-        }),
+        })),
     }
 }
 
@@ -1300,12 +1370,12 @@ pub(crate) fn first_inner<'a>(
     expected: &str,
     context: &str,
 ) -> Result<pest::iterators::Pair<'a, Rule>, ParseError> {
-    pair.into_inner()
-        .next()
-        .ok_or_else(|| ParseError::InternalError {
+    pair.into_inner().next().ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InternalError {
             expected: expected.to_string(),
             context: context.to_string(),
         })
+    })
 }
 
 #[cfg(test)]

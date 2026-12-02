@@ -120,15 +120,24 @@ impl ProviderFactory for Fixture {
                                 StructField::required("revision", AttributeType::int()).build(),
                                 StructField::required(
                                     "payload",
-                                    AttributeType::union(vec![
-                                        AttributeType::map(AttributeType::string()),
-                                        AttributeType::list(AttributeType::refined_string(
-                                            None,
-                                            Some(PatternSpec::new("allowed", PatternMatch::Full)),
-                                            None,
-                                            None,
-                                        )),
-                                    ]),
+                                    AttributeType::union({
+                                        let mut variants = vec![
+                                            AttributeType::map(AttributeType::string()),
+                                            AttributeType::list(AttributeType::refined_string(
+                                                None,
+                                                Some(PatternSpec::new(
+                                                    "allowed",
+                                                    PatternMatch::Full,
+                                                )),
+                                                None,
+                                                None,
+                                            )),
+                                        ];
+                                        if self.0.lock().unwrap().string_list {
+                                            variants.push(AttributeType::string());
+                                        }
+                                        variants
+                                    }),
                                 )
                                 .build(),
                             ],
@@ -576,16 +585,15 @@ json_case!(
         assert_hash(p, &json!([DIFFERENT]));
     }
 );
-// RED (A6): WASM StringList, same positions/length, authored leaf secret.
+// A provider can return a WASM StringList where an authored scalar was secret.
 json_case!(
-    plan_json_wasm_string_list_matching_positions_masks_secret,
+    plan_json_wasm_string_list_from_secret_scalar_masks_observation,
     json!(["allowed"]),
-    "[secret('allowed')]",
+    "secret('allowed')",
     true,
     true,
     |p: &Json| {
-        assert!(p.get("List").is_some(), "StringList secret leaked: {p}");
-        assert_hash(&p["List"][0], &json!("allowed"));
+        assert_hash(p, &json!(["allowed"]));
     }
 );
 

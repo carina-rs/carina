@@ -1421,7 +1421,9 @@ fn estimator_default_tags_are_checked_through_the_host_merge_for_unknown_maps() 
         let config = crate::parser::ProviderConfig {
             name: "mock".into(),
             attributes: Default::default(),
-            default_tags: (IndexMap::<String, _>::from([(key.into(), value)])).into(),
+            default_tags: (IndexMap::<String, _>::from([(key.into(), value)]))
+                .try_into()
+                .unwrap(),
             source: None,
             version: None,
             revision: None,
@@ -1821,7 +1823,10 @@ fn estimator_unknown_composition_output_stays_pending_in_live_and_saved_contexts
             arguments: Default::default(),
             attributes: IndexMap::from([(
                 "name".into(),
-                LiveCompositionAttribute::from_value(unknown, None),
+                LiveCompositionAttribute::from_value(
+                    crate::resource::PublicValue::admit(unknown).unwrap(),
+                    None,
+                ),
             )]),
             pending_constraints: vec![],
         },

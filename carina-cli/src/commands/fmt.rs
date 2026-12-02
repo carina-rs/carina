@@ -160,7 +160,7 @@ fn formatting_discovery_retains_directory_config_with_unavailable_lets() {
     )
     .unwrap();
     fs::write(directory.path().join("providers.crn"),
-        "provider mock { version = '1.2.3' }\nlet named = provider mock {}\nlet token = secret(env('UNSET_X'))\nlet unused = env('UNSET_Y')\n").unwrap();
+        "provider mock { version = '1.2.3' }\nlet named = provider mock {}\nlet token = env('UNSET_X')\nlet unused = env('UNSET_Y')\n").unwrap();
     fs::write(
         directory.path().join("backend.crn"),
         "backend local { path = 'state.json' }\n",

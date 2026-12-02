@@ -1752,9 +1752,8 @@ fn resolve_file_error(error: carina_core::validation::ResolveFileError) -> AppEr
         carina_core::validation::ResolveFileError::Unjudged(error) => {
             AppError::Config(error.to_string())
         }
-        carina_core::validation::ResolveFileError::Secrecy(finding) => AppError::Secrecy(finding),
-        carina_core::validation::ResolveFileError::TemplateSecrecy(error) => {
-            AppError::Config(error.to_string())
+        carina_core::validation::ResolveFileError::SecretUse(finding) => {
+            AppError::SecretUse(finding)
         }
         carina_core::validation::ResolveFileError::Expression(finding) => {
             AppError::ExpressionType(finding)
@@ -4737,6 +4736,7 @@ pub(crate) fn compute_canonical_pair_anonymous_identifiers_with_ctx<
     )
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn compute_canonical_pair_anonymous_identifiers_with_policy_with_ctx<
     E,
     P: PlaceholderKind,

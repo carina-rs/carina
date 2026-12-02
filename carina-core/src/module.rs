@@ -1081,7 +1081,7 @@ impl ModuleSignature {
                     config,
                 ),
                 required: input.default.is_none(),
-                default: input.default.as_ref().map(format_value),
+                default: input.default.as_ref().map(|value| format_value(value)),
                 description: input.description.clone(),
             })
             .collect();
@@ -1156,21 +1156,17 @@ impl ModuleSignature {
                         .value
                         .as_ref()
                         .and_then(|expression| match expression {
-                            crate::parser::BoundaryExpression::Value(Value::Deferred(
-                                DeferredValue::ResourceRef { path },
-                            )) => Some(path.binding().to_string()),
+                            crate::parser::BoundaryExpression::Value(value) => {
+                                match value.as_value() {
+                                    Value::Deferred(DeferredValue::ResourceRef { path }) => {
+                                        Some(path.binding().to_string())
+                                    }
+                                    _ => None,
+                                }
+                            }
                             crate::parser::BoundaryExpression::Handle(handle) => {
                                 Some(handle.canonical_binding_name().to_string())
                             }
-                            crate::parser::BoundaryExpression::Value(
-                                Value::Concrete(_) | Value::Deferred(_),
-                            ) => None,
-                            crate::parser::BoundaryExpression::Value(
-                                crate::resource::Value::Reference(never),
-                            ) => match *never {},
-                            crate::parser::BoundaryExpression::Value(
-                                crate::resource::Value::Conversion(never),
-                            ) => match *never {},
                         });
 
                 TypedAttributeParam {
@@ -1743,12 +1739,11 @@ mod tests {
     #[test]
     fn review2_f8_signature_display_hides_secret_only_dependency_targets() {
         let value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::resource_ref(
+            crate::resource::SecretPayload::from_observation(Value::resource_ref(
                 "private_producer",
                 "private_attr",
                 vec![],
-            ))
-            .into(),
+            )),
         ));
         let mut graph = TypedDependencyGraph::new();
         RootConfigSignature::collect_typed_dependencies(
@@ -1778,12 +1773,11 @@ mod tests {
     #[test]
     fn review2_f8_dependency_graph_keeps_edges_without_displaying_secret_paths() {
         let value = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::resource_ref(
+            crate::resource::SecretPayload::from_observation(Value::resource_ref(
                 "private_producer",
                 "private_attr",
                 vec![],
-            ))
-            .into(),
+            )),
         ));
         let binding_types = HashMap::new();
         let mut root = TypedDependencyGraph::new();
@@ -1899,7 +1893,11 @@ mod tests {
 
     #[test]
     fn format_value_renders_unavailable_like_the_equivalent_function_call() {
-        let args = vec![Value::Concrete(ConcreteValue::String("NAME".into())).into()];
+        let args = vec![
+            Value::Concrete(ConcreteValue::String("NAME".into()))
+                .try_into()
+                .unwrap(),
+        ];
         let call = Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::env,
             args: args.clone(),

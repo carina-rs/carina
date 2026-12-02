@@ -446,6 +446,7 @@ pub(crate) fn admit_validation_attributes<
 
 /// Programmatic values enter a NoAuthored walk, with no callback or conversion
 /// channel. Parsed inputs must use the source-bearing factory above.
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn admit_value_only_attributes<
     K: RechecksResolved,
     P: PlaceholderKind,

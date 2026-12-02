@@ -2,6 +2,7 @@
 //!
 //! Extracted from `parser/mod.rs` per #2263 (part 2/2).
 
+use crate::parser::ParseErrorLeaf;
 use crate::parser::ParsedValue as Value;
 use crate::parser::ParserProviderConfig as ProviderConfig;
 use crate::parser::Rule;
@@ -23,14 +24,12 @@ fn take_provider_string_attribute(
     let Some(value) = attributes.shift_remove(attribute) else {
         return Ok(None);
     };
-    let line =
-        attribute_lines
-            .get(attribute)
-            .copied()
-            .ok_or_else(|| ParseError::InternalError {
-                expected: format!("source line for provider attribute '{attribute}'"),
-                context: format!("provider '{provider_name}' block"),
-            })?;
+    let line = attribute_lines.get(attribute).copied().ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InternalError {
+            expected: format!("source line for provider attribute '{attribute}'"),
+            context: format!("provider '{provider_name}' block"),
+        })
+    })?;
 
     let known = value
         .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
@@ -41,9 +40,13 @@ fn take_provider_string_attribute(
         .as_ref()
         .and_then(provider_string)
         .map(|value| Some((value, line)))
-        .ok_or_else(|| ParseError::InvalidExpression {
-            line,
-            message: format!("Provider '{provider_name}': '{attribute}' must be a string literal"),
+        .ok_or_else(|| {
+            ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                line,
+                message: format!(
+                    "Provider '{provider_name}': '{attribute}' must be a string literal"
+                ),
+            })
         })
 }
 
@@ -90,10 +93,10 @@ pub(in crate::parser) fn parse_provider_block(
             // Source classification is syntactic. Version and revision retain
             // evaluated-string support, but non-string results are rejected below.
             if key.matches("source") && !expression_is_plain_string_literal(value_pair.clone()) {
-                return Err(ParseError::InvalidExpression {
+                return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line: attr_line,
                     message: format!("Provider '{name}': '{key}' must be a string literal"),
-                });
+                }));
             }
             let value = parse_expression(value_pair, ctx)?
                 .projection()
@@ -125,10 +128,10 @@ pub(in crate::parser) fn parse_provider_block(
     let source =
         match take_provider_string_attribute(&mut attributes, &attribute_lines, &name, "source")? {
             Some((source, line)) => Some(source.into_plaintext().parse().map_err(|error| {
-                ParseError::InvalidExpression {
+                ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line,
                     message: format!("Provider '{name}': {error}"),
-                }
+                })
             })?),
             None => None,
         };
@@ -143,7 +146,7 @@ pub(in crate::parser) fn parse_provider_block(
         Some((version, line)) => Some(
             VersionConstraint::parse(version.expose_plaintext()).map_err(|error| {
                 let message = format!("Provider '{name}': {error}");
-                ParseError::InvalidExpression { line, message }
+                ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line, message })
             })?,
         ),
         None => None,
@@ -164,12 +167,13 @@ pub(in crate::parser) fn parse_provider_block(
 
     Ok(ProviderConfig {
         name,
-        attributes,
-        default_tags,
+        attributes: attributes.into_try_map(crate::resource::PublicValue::admit)?,
+        default_tags: default_tags.into_try_map(crate::resource::PublicValue::admit)?,
         source,
         version,
         revision,
-        unresolved_attributes,
+        unresolved_attributes: unresolved_attributes
+            .into_try_map(crate::resource::PublicValue::admit)?,
         binding: None,
     })
 }

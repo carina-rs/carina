@@ -1,6 +1,7 @@
 //! Function substitution stays inside the kernel; no protected child crosses
 //! an owner callback boundary.
 use super::*;
+use crate::parser::ParseErrorLeaf;
 use crate::{
     eval_value::{BareStructuralHandle, UnexpandedStructuralHandleKind},
     resource::Value as GenericValue,
@@ -102,9 +103,11 @@ impl<B: BindingAddress> ParserRewrite<B> for FunctionParameterRewrite<'_, B> {
                 };
                 substitute_reference_path(base.walker_value().clone(), path, source_line)
                     .map(Some)
-                    .map_err(|error| ParseError::InvalidExpression {
-                        line: source_line,
-                        message: error.to_string(),
+                    .map_err(|error| {
+                        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                            line: source_line,
+                            message: error.to_string(),
+                        })
                     })
             }
             LeafInput::BindingRef(_)
@@ -148,15 +151,17 @@ mod tests {
     fn share_fn_definition_memo_shares_completion_across_rewrites()
     -> Result<(), Box<dyn std::error::Error>> {
         let file = crate::parser::parse(
-            "fn leaf(input: String): String { secret('protected-4495') }",
+            "fn leaf(input: String): String { input }",
             &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
         )?;
         let value = AuthoredValue::Deferred(DeferredValue::ResolvedFunctionCall {
             function: Arc::new(file.user_functions["leaf"].clone()),
             functions: Arc::new(file.user_functions),
-            args: vec![FunctionArgument::from_value(AuthoredValue::Concrete(
-                ConcreteValue::String("input".into()),
-            ))],
+            args: vec![FunctionArgument::from_value(
+                crate::resource::PublicValue::admit(AuthoredValue::Concrete(
+                    ConcreteValue::String("input".into()),
+                ))?,
+            )],
             source_line: 3.into(),
         });
         let definitions = DefinitionMemo::default();
@@ -198,13 +203,16 @@ mod tests {
         )?;
         let unchanged_expression = AuthoredValue::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::upper,
-            args: vec![FunctionArgument::from_value(AuthoredValue::Concrete(
-                ConcreteValue::String("literal".into()),
-            ))],
+            args: vec![FunctionArgument::from_value(
+                crate::resource::PublicValue::admit(AuthoredValue::Concrete(
+                    ConcreteValue::String("literal".into()),
+                ))?,
+            )],
             source_line: 3.into(),
         });
         for definition in file.user_functions.values_mut() {
-            definition.body.value = unchanged_expression.clone();
+            definition.body.value =
+                crate::resource::PublicValue::admit(unchanged_expression.clone())?;
         }
         let function = Arc::new(file.user_functions["keep"].clone());
         let functions = Arc::new(file.user_functions);
@@ -212,7 +220,9 @@ mod tests {
             function: function.clone(),
             functions: functions.clone(),
             args: vec![
-                FunctionArgument::from_value(unchanged_expression),
+                FunctionArgument::from_value(crate::resource::PublicValue::admit(
+                    unchanged_expression,
+                )?),
                 FunctionArgument::from_handle(
                     crate::eval_value::UnexpandedStructuralHandle::module_parameter(
                         "unchanged_handle",
@@ -260,7 +270,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn root_argument_substitution_preserves_handles_and_secret_boundaries()
+    fn root_argument_substitution_preserves_handles_and_rejects_secret_arguments()
     -> Result<(), Box<dyn std::error::Error>> {
         let parameter =
             AuthoredValue::Deferred(DeferredValue::Placeholder(ParserPlaceholder::FnLocal {
@@ -274,25 +284,13 @@ mod tests {
         );
         let substitutions = HashMap::from([("local".into(), handle)]);
         let plain = substitute_function_call_argument(
-            &FunctionArgument::from_value(parameter.clone()),
+            &FunctionArgument::from_value(crate::resource::PublicValue::admit(parameter.clone())?),
             &substitutions,
             7,
             &Default::default(),
         )?;
         assert!(plain.handle().is_some());
-        let protected = substitute_function_call_argument(
-            &FunctionArgument::from_value(parameter.into_secret()),
-            &substitutions,
-            7,
-            &Default::default(),
-        )
-        .unwrap_err();
-        assert!(
-            protected
-                .to_string()
-                .contains(crate::resource::INSIDE_SECRET_MESSAGE)
-        );
-        assert!(!format!("{protected:?} {protected}").contains("private-handle"));
+        assert!(crate::resource::PublicValue::admit(parameter.into_secret()).is_err());
         Ok(())
     }
 }

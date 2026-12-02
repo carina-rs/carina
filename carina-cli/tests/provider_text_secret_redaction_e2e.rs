@@ -395,13 +395,13 @@ fn plan_failure_using(failure: Failure, json: bool) {
         ) {
             "provider mock {}\n".to_owned()
         } else {
-            format!("provider mock {{ password = secret(\"{SECRET}\") }}\n")
+            format!("provider mock {{ password = \"{SECRET}\" }}\n")
         },
     )
     .unwrap();
     let source = if matches!(failure, Failure::DataSource | Failure::DataSourceEvents) {
         format!(
-            "let probe = read mock.test.lookup {{ password = secret(\"{SECRET}\") strings = split(',', secret(\"{SECRET}\")) }}\n"
+            "let probe = read mock.test.lookup {{ password = secret(\"{SECRET}\") strings = secret(\"{SECRET}\") }}\n"
         )
     } else {
         format!(
@@ -498,11 +498,14 @@ fn data_source_read_secret_is_redacted_from_cli_stderr() {
 }
 
 #[test]
-fn provider_config_cause_secret_is_redacted_from_cli_validate() {
+fn provider_causes_preserve_public_config_and_mask_secret_resource_values() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(
         directory.path().join("providers.crn"),
-        format!("provider mock {{ password = secret(\"{SECRET}\") }}\n"),
+        format!(
+            "provider mock {{ password = {} }}\n",
+            serde_json::to_string(PUBLIC).unwrap()
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -516,14 +519,23 @@ fn provider_config_cause_secret_is_redacted_from_cli_validate() {
     );
     let text = errors.join("\n");
     assert!(
-        !errors.is_empty() && text.contains("failed validation"),
+        !errors.is_empty()
+            && text.contains("mock config rejected")
+            && text.contains("invalid config password"),
         "config validation was not reached:\n{text}"
     );
     assert!(
         text.contains(PUBLIC),
         "non-secret cause context was lost:\n{text}"
     );
-    assert_redacted(&text, SECRET);
+    assert!(!text.contains(SECRET));
+    // Configuration is public under the new rule. Exercise private cause-chain
+    // redaction with the same CLI observer and a resource's own annotation.
+    assert_crud(
+        "provider_causes_preserve_public_config_and_mask_secret_resource_values",
+        Failure::CreateCause,
+        SECRET,
+    );
 }
 
 #[test]
@@ -565,13 +577,17 @@ fn review_b1_scalar_secrets_preserve_http_status_through_executor() {
                 raw.attributes.insert(
                     "numeric".into(),
                     Value::Deferred(carina_core::resource::DeferredValue::Secret(
-                        Box::new(Value::Concrete(ConcreteValue::Int(3))).into(),
+                        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                            ConcreteValue::Int(3),
+                        )),
                     )),
                 );
                 raw.attributes.insert(
                     "boolean".into(),
                     Value::Deferred(carina_core::resource::DeferredValue::Secret(
-                        Box::new(Value::Concrete(ConcreteValue::Bool(true))).into(),
+                        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                            ConcreteValue::Bool(true),
+                        )),
                     )),
                 );
                 let instance = fixture::text_fixtures::initialized_for_desired(
@@ -746,8 +762,8 @@ fn round4_short_secrets_keep_missing_attribute_and_unknown_on_next_plan() {
         || {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
             let mut raw = resource(SECRET, true).as_resource().clone();
-            raw.attributes.insert("numeric".into(), Value::Deferred(carina_core::resource::DeferredValue::Secret(Box::new(Value::Concrete(ConcreteValue::Int(1))).into())));
-            raw.attributes.insert("boolean".into(), Value::Deferred(carina_core::resource::DeferredValue::Secret(Box::new(Value::Concrete(ConcreteValue::Bool(true))).into())));
+            raw.attributes.insert("numeric".into(), Value::Deferred(carina_core::resource::DeferredValue::Secret(carina_core::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Int(1))))));
+            raw.attributes.insert("boolean".into(), Value::Deferred(carina_core::resource::DeferredValue::Secret(carina_core::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::Bool(true))))));
             raw.attributes.insert("subnet_1_id".into(), Value::Concrete(ConcreteValue::String("wanted".into())));
             let desired = ResolvedResource::new(raw);
             let provider = fixture::text_fixtures::initialized_for_desired(Box::new(EchoMock::new(Failure::ShortMissing)), std::slice::from_ref(desired.as_resource()));
@@ -855,7 +871,7 @@ fn round4_transient_classification_survives_boundary_and_executor() {
 }
 
 #[test]
-fn round4_state_only_destroy_uses_config_and_desired_set() {
+fn round4_state_only_destroy_uses_desired_set_and_keeps_public_config() {
     use carina_core::provider::*;
     use carina_core::schema::{ValidatedProviderSchemaWitness, ValidatedResourceSchema};
     use std::sync::{
@@ -906,10 +922,10 @@ fn round4_state_only_destroy_uses_config_and_desired_set() {
         }
     }
     if let Some(stderr) = in_child(
-        "round4_state_only_destroy_uses_config_and_desired_set",
+        "round4_state_only_destroy_uses_desired_set_and_keeps_public_config",
         || {
             let directory = tempfile::tempdir().unwrap();
-            std::fs::write(directory.path().join("main.crn"), "provider mock { password = secret(\"cfg-secret\") }\nlet probe = mock.test.resource { name = \"probe\" password = secret(\"desired-secret\") }\n").unwrap();
+            std::fs::write(directory.path().join("main.crn"), "provider mock { password = \"cfg-secret\" }\nlet probe = mock.test.resource { name = \"probe\" password = secret(\"desired-secret\") }\n").unwrap();
             let mut state = StateFile::new();
             state.upsert_resource(ResourceState::try_applied("test.resource", "orphan", "mock", "mock-id").unwrap().with_attribute("name", serde_json::json!("orphan")).with_attribute("password", serde_json::json!({carina_core::value::PERSISTED_SECRET_KEY: format!("argon2-legacy:73616c74:{}", "01".repeat(32))}))).unwrap();
             let state_path = directory.path().join("carina.state.json");
@@ -938,10 +954,10 @@ fn round4_state_only_destroy_uses_config_and_desired_set() {
         },
     ) {
         assert!(
-            stderr.contains("inventory (secret) (secret) state-only-public"),
+            stderr.contains("inventory cfg-secret (secret) state-only-public"),
             "{stderr}"
         );
-        assert!(!stderr.contains("cfg-secret"));
+        assert!(stderr.contains("cfg-secret"));
         assert!(!stderr.contains("desired-secret"));
     }
 }

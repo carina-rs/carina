@@ -23,11 +23,12 @@ fn round13_protected_ast_evaluation_retains_only_kind_and_position() {
         "let hidden = { CANARY = 1 } + 1 |> secret() ?? 1",
     ] {
         let error = parse_error(source);
-        for rendered in [
-            error.to_string(),
-            error.diagnostic_message(),
-            format!("{error:?}"),
-        ] {
+        for rendered in [error.to_string(), format!("{error:?}")].into_iter().chain(
+            error
+                .diagnostics(None, carina_core::parser::ParseDiagnosticStyle::Machine)
+                .into_iter()
+                .map(|diagnostic| diagnostic.message().to_owned()),
+        ) {
             assert!(!rendered.contains("CANARY"), "{rendered}");
             assert!(!rendered.contains("private"), "{rendered}");
         }
@@ -44,7 +45,9 @@ fn round13_public_ast_evaluation_keeps_its_original_error() {
     for (source, line) in [
         ("let visible = { private = 1 }['CANARY']", 1),
         (
-            "let hidden = secret('safe')\nlet visible = { private = 1 }['CANARY']",
+            // The shared secret-position case `let_unused` covers the rejected
+            // top-level binding; this control must reach the public failure.
+            "mock.test.resource { comment = secret('safe') }\nlet visible = { private = 1 }['CANARY']",
             2,
         ),
     ] {
@@ -73,11 +76,12 @@ fn round13_deferred_function_secret_evaluation_has_no_authored_payload() {
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         )
         .unwrap_err();
-        for text in [
-            error.to_string(),
-            format!("{error:?}"),
-            error.diagnostic_message(),
-        ] {
+        for text in [error.to_string(), format!("{error:?}")].into_iter().chain(
+            error
+                .diagnostics(None, carina_core::parser::ParseDiagnosticStyle::Machine)
+                .into_iter()
+                .map(|diagnostic| diagnostic.message().to_owned()),
+        ) {
             assert!(
                 !text.contains("CANARY") && !text.contains("private"),
                 "{text}"

@@ -72,6 +72,7 @@ pub struct AdmittedUpstreamExports {
 
 #[derive(Debug)]
 pub enum UpstreamExportAdmissionError {
+    AuthoredPayload(crate::resolver::ResolutionError),
     InvalidValue {
         binding: String,
         key: String,
@@ -91,16 +92,19 @@ pub enum UpstreamExportAdmissionError {
 
 impl std::fmt::Display for UpstreamExportAdmissionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::InvalidValue { binding, key, .. }
-        | Self::UnresolvedValue { binding, key, .. }
-        | Self::Decode { binding, key, .. }) = self;
-        write!(f, "upstream export '{binding}.{key}'")
+        match self {
+            Self::AuthoredPayload(error) => error.fmt(f),
+            Self::InvalidValue { binding, key, .. }
+            | Self::UnresolvedValue { binding, key, .. }
+            | Self::Decode { binding, key, .. } => write!(f, "upstream export '{binding}.{key}'"),
+        }
     }
 }
 
 impl std::error::Error for UpstreamExportAdmissionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(match self {
+            Self::AuthoredPayload(error) => error,
             Self::InvalidValue { error, .. } => error.as_ref(),
             Self::UnresolvedValue { error, .. } => error,
             Self::Decode { error, .. } => error,
@@ -122,6 +126,7 @@ impl ResolvedUpstreamSource {
             values,
             |value| Ok(Some(value)),
             context,
+            &[],
         )
     }
 
@@ -138,6 +143,29 @@ impl ResolvedUpstreamSource {
             values,
             PersistedExportValue::decode,
             context,
+            &[],
+        )
+    }
+}
+
+impl ResolvedUpstreamSource {
+    /// Source admission remains mandatory. If its contract fails, first resolve
+    /// pending authored payloads against the decoded snapshot so their own
+    /// fallible mint can report the authored position. No provisional bindings
+    /// can be returned or installed by this path.
+    pub fn decode_and_admit_with_authored_payloads<'a>(
+        &self,
+        values: impl IntoIterator<Item = (String, &'a PersistedExportValue)>,
+        context: &dyn ProviderTypeCheckContext,
+        authored: &[Value],
+    ) -> Result<AdmittedUpstreamExports, UpstreamExportAdmissionError> {
+        AdmittedUpstreamExports::admit_supplied(
+            self.binding(),
+            &self.surface,
+            values,
+            PersistedExportValue::decode,
+            context,
+            authored,
         )
     }
 }
@@ -149,17 +177,18 @@ impl AdmittedUpstreamExports {
         values: impl IntoIterator<Item = (String, S)>,
         decode: impl Fn(S) -> Result<Option<Value>, PersistedValueDecodeError>,
         context: &dyn ProviderTypeCheckContext,
+        authored: &[Value],
     ) -> Result<Self, UpstreamExportAdmissionError> {
         let supplied: BTreeMap<_, _> = values.into_iter().collect();
-        let mut admitted = BTreeMap::new();
+        let mut decoded = BTreeMap::new();
         for (key, supplied) in supplied {
-            let declaration = match &surface.entries {
-                Some(entries) => match entries.get(&key) {
-                    Some(declaration) => Some(declaration),
-                    None => continue,
-                },
-                None => None,
-            };
+            if surface
+                .entries
+                .as_ref()
+                .is_some_and(|entries| !entries.contains_key(&key))
+            {
+                continue;
+            }
             let Some(value) =
                 decode(supplied).map_err(|error| UpstreamExportAdmissionError::Decode {
                     binding: binding.into(),
@@ -169,6 +198,14 @@ impl AdmittedUpstreamExports {
             else {
                 continue;
             };
+            decoded.insert(key, value);
+        }
+        let mut admitted = BTreeMap::new();
+        for (key, value) in &decoded {
+            let declaration = surface
+                .entries
+                .as_ref()
+                .and_then(|entries| entries.get(key));
             let known = value
                 .knowledge(&KnowledgeContext::validation())
                 .and_then(|proof| proof.into_classification().into_known())
@@ -183,17 +220,22 @@ impl AdmittedUpstreamExports {
                 UpstreamExportType::Static(static_type) => static_type.known(),
                 UpstreamExportType::InferenceNotRun => None,
             });
-            if let Some(expected) = expected {
-                TypecheckProviderContext::for_session(context)
+            if let Some(expected) = expected
+                && let Err(error) = TypecheckProviderContext::for_session(context)
                     .check_upstream_export_constraints(expected, &known)
                     .require_provider_schemas()
-                    .map_err(|error| UpstreamExportAdmissionError::InvalidValue {
-                        binding: binding.into(),
-                        key: key.clone(),
-                        error: Box::new(error.into_upstream_diagnostic()),
-                    })?;
+            {
+                crate::binding_index::ResolvedBindings::check_authored_payloads_for_snapshot(
+                    binding, &decoded, authored, context,
+                )
+                .map_err(UpstreamExportAdmissionError::AuthoredPayload)?;
+                return Err(UpstreamExportAdmissionError::InvalidValue {
+                    binding: binding.into(),
+                    key: key.clone(),
+                    error: Box::new(error.into_upstream_diagnostic()),
+                });
             }
-            admitted.insert(key, value);
+            admitted.insert(key.clone(), value.clone());
         }
         Ok(Self {
             values: Arc::new(admitted),

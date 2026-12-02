@@ -403,12 +403,11 @@ async fn assert_public_desired_commands(shape: PublicDesiredCase) {
     let marker = std::env::var("CARINA_RETAINED_SECRET_MARKER").unwrap();
     let hash = PersistedValue::encode_desired_value(
         &Value::Deferred(DeferredValue::Secret(
-            Box::new(
+            carina_core::resource::SecretPayload::from_observation(
                 initial_material
                     .clone()
                     .unwrap_or_else(|| string_value(&marker)),
-            )
-            .into(),
+            ),
         )),
         None,
     )
@@ -426,7 +425,9 @@ async fn assert_public_desired_commands(shape: PublicDesiredCase) {
                 .with_attribute("name", string_value("sink"))
                 .with_attribute(
                     "computed",
-                    Value::Deferred(DeferredValue::Secret(Box::new(material.clone()).into())),
+                    Value::Deferred(DeferredValue::Secret(
+                        carina_core::resource::SecretPayload::from_observation(material.clone()),
+                    )),
                 );
         let resolved = carina_core::resource::ResolvedResource::resolve_raw_fixture(
             resource,

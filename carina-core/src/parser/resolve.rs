@@ -12,6 +12,7 @@ use crate::config_loader::analysis_resolution_context;
 use crate::config_loader::{
     ResolutionContext, diagnostics_resolution_context, strict_resolution_context,
 };
+use crate::parser::ParseErrorLeaf;
 use crate::resource::{
     AbsoluteBindingAddress, AccessMissPolicy, AccessPath, BindingAddress, ConcreteValue,
     ConcreteValue as GenericConcreteValue, DeferredValue, DiagnosticSourceLine, InterpolationPart,
@@ -38,7 +39,10 @@ trait ResolveKind: ValueShape {
     fn embed_plain<B: BindingAddress>(value: S<B>) -> V<Self, B>;
     fn project<B: BindingAddress>(value: &V<Self, B>) -> Cow<'_, S<B>>;
     fn split_operand<B: BindingAddress>(value: V<Self, B>) -> (S<B>, Self::Operand<B>);
-    fn protect_operand<B: BindingAddress>(operand: Self::Operand<B>) -> Self::Operand<B>;
+    fn protect_operand<B: BindingAddress>(
+        payload: &crate::resource::SecretPayload<ParserPlaceholder, B>,
+        operand: Self::Operand<B>,
+    ) -> Self::Operand<B>;
     fn read<B: BindingAddress>(path: &AccessPath<B>, plain_result: S<B>) -> V<Self, B>;
     fn computed<B: BindingAddress>(
         operands: Vec<Self::Operand<B>>,
@@ -57,7 +61,11 @@ impl ResolveKind for ParserPlaceholder {
     fn split_operand<B: BindingAddress>(value: S<B>) -> (S<B>, ()) {
         (value, ())
     }
-    fn protect_operand<B: BindingAddress>((): ()) {}
+    fn protect_operand<B: BindingAddress>(
+        _: &crate::resource::SecretPayload<ParserPlaceholder, B>,
+        (): (),
+    ) {
+    }
     fn read<B: BindingAddress>(_: &AccessPath<B>, plain_result: S<B>) -> S<B> {
         plain_result
     }
@@ -121,9 +129,6 @@ mod kind_tests;
 mod oracle;
 #[cfg(feature = "test-utils")]
 mod output_kind;
-#[cfg(feature = "test-utils")]
-pub(crate) use output_kind::SecretStorageOperand;
-
 /// Authored provider attribute holding defaults for desired resource tags.
 pub const DEFAULT_TAGS_ATTRIBUTE: &str = "default_tags";
 
@@ -138,7 +143,7 @@ pub trait ProviderConfiguration:
     provider_configuration_sealed::Configuration + Send + Sync
 {
     fn name(&self) -> &str;
-    fn attributes(&self) -> &super::ConfigurationAttributes<RuntimeValue>;
+    fn attributes(&self) -> &super::ConfigurationAttributes<crate::resource::PublicValue>;
     fn source(&self) -> Option<&crate::provider_source::ProviderSource>;
     fn binding(&self) -> Option<&str>;
     fn is_default(&self) -> bool {
@@ -174,7 +179,9 @@ impl AnalysisResolutionError {
     pub(crate) fn from_parse_failure(error: ParseError) -> Self {
         match error {
             ParseError::AtElement(finding) => Self::Diagnostic(finding),
-            error => Self::Invariant(super::AnalysisTreeError::new(
+            error @ (ParseError::Located { .. }
+            | ParseError::DeferredForBodyTemplate { .. }
+            | ParseError::Leaf(_)) => Self::Invariant(super::AnalysisTreeError::new(
                 super::AnalysisTreeErrorKind::MissingSyntaxProvenance {
                     element: format!("semantic failure: {error}"),
                 },
@@ -189,9 +196,14 @@ fn provider_analysis_failure(
     key: &super::AttributeKey,
     error: ParseError,
 ) -> AnalysisResolutionError {
-    if let ParseError::AtElement(finding) = error {
-        return AnalysisResolutionError::Diagnostic(finding);
-    }
+    let error = match error {
+        ParseError::AtElement(finding) => {
+            return AnalysisResolutionError::Diagnostic(finding);
+        }
+        error @ (ParseError::Located { .. }
+        | ParseError::DeferredForBodyTemplate { .. }
+        | ParseError::Leaf(_)) => error,
+    };
     match locations
         .get(index)
         .and_then(|attributes| attributes.get(key))
@@ -298,7 +310,7 @@ impl ResolvedProviderConfig {
         &self.config.name
     }
 
-    pub fn attributes(&self) -> &super::ConfigurationAttributes<RuntimeValue> {
+    pub fn attributes(&self) -> &super::ConfigurationAttributes<crate::resource::PublicValue> {
         &self.config.attributes
     }
 
@@ -327,7 +339,7 @@ impl ProviderConfiguration for ResolvedProviderConfig {
     fn name(&self) -> &str {
         self.name()
     }
-    fn attributes(&self) -> &super::ConfigurationAttributes<RuntimeValue> {
+    fn attributes(&self) -> &super::ConfigurationAttributes<crate::resource::PublicValue> {
         self.attributes()
     }
     fn source(&self) -> Option<&crate::provider_source::ProviderSource> {
@@ -544,7 +556,7 @@ impl PlanProviderConfigurations for PlanPreviewProviderConfigs {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadOnlyProviderConfig {
     name: String,
-    attributes: super::ConfigurationAttributes<RuntimeValue>,
+    attributes: super::ConfigurationAttributes<crate::resource::PublicValue>,
     source: Option<crate::provider_source::ProviderSource>,
     binding: Option<String>,
 }
@@ -564,7 +576,7 @@ impl ProviderConfiguration for ReadOnlyProviderConfig {
     fn name(&self) -> &str {
         &self.name
     }
-    fn attributes(&self) -> &super::ConfigurationAttributes<RuntimeValue> {
+    fn attributes(&self) -> &super::ConfigurationAttributes<crate::resource::PublicValue> {
         &self.attributes
     }
     fn source(&self) -> Option<&crate::provider_source::ProviderSource> {
@@ -642,7 +654,7 @@ const PROVIDER_CONFIG_SECTIONS: [ProviderConfigSection; 2] = [
 fn provider_config_section<P: crate::resource::ValueKind>(
     config: &ProviderConfig<P, AbsoluteBindingAddress>,
     section: ProviderConfigSection,
-) -> &super::ConfigurationAttributes<GenericValue<P>> {
+) -> &super::ConfigurationAttributes<crate::resource::PublicValue<P>> {
     match section {
         ProviderConfigSection::Attribute => &config.attributes,
         ProviderConfigSection::DefaultTag => &config.default_tags,
@@ -652,7 +664,7 @@ fn provider_config_section<P: crate::resource::ValueKind>(
 fn provider_config_section_mut<P: crate::resource::ValueKind>(
     config: &mut ProviderConfig<P, AbsoluteBindingAddress>,
     section: ProviderConfigSection,
-) -> &mut super::ConfigurationAttributes<GenericValue<P>> {
+) -> &mut super::ConfigurationAttributes<crate::resource::PublicValue<P>> {
     match section {
         ProviderConfigSection::Attribute => &mut config.attributes,
         ProviderConfigSection::DefaultTag => &mut config.default_tags,
@@ -690,7 +702,7 @@ impl<P: crate::resource::PlanValueKind> SavedProviderConfigs<P> {
                 .values()
                 .chain(config.default_tags.values())
                 .chain(config.unresolved_attributes.values())
-                .any(crate::value::contains_redacted_secret)
+                .any(|value| crate::value::contains_redacted_secret(value))
         })
     }
 
@@ -743,7 +755,7 @@ impl SavedProviderConfigs {
                             None => value.to_value_at(location)?,
                         };
                         provider_config_section_mut(&mut out, section)
-                            .insert(key.clone(), restored);
+                            .insert(key.clone(), crate::resource::PublicValue::admit(restored)?);
                     }
                 }
                 Ok(out)
@@ -761,7 +773,7 @@ impl From<&ResolvedProviderConfigs> for SavedProviderConfigs {
                 .iter()
                 .map(|config| {
                     config.try_map_value_stage(&mut |value| {
-                        Ok::<_, std::convert::Infallible>(value.to_snapshot())
+                        Ok::<_, crate::resource::SecretInPublicPosition>(value.to_snapshot())
                     })
                 })
                 .collect::<Result<_, _>>()
@@ -793,24 +805,22 @@ impl<P: crate::resource::PlanValueKind> TryFrom<SavedProviderConfigs<P>>
 #[cfg(test)]
 mod saved_provider_config_secret_tests {
     use super::*;
-    use crate::resource::DeferredValue as GenericDeferredValue;
-
-    fn secret(value: &str) -> RuntimeValue {
-        GenericValue::Deferred(GenericDeferredValue::Secret(
-            Box::new(GenericValue::Concrete(GenericConcreteValue::String(
-                value.into(),
-            )))
-            .into(),
-        ))
-    }
 
     fn provider(token: &str) -> RuntimeProviderConfig {
         ProviderConfig {
             name: "mock".to_string(),
-            attributes: (IndexMap::<String, _>::from([("token".to_string(), secret(token))]))
-                .into(),
-            default_tags: (IndexMap::<String, _>::from([("Token".to_string(), secret(token))]))
-                .into(),
+            attributes: (IndexMap::<String, _>::from([(
+                "token".to_string(),
+                GenericValue::Concrete(GenericConcreteValue::String(token.into())),
+            )]))
+            .try_into()
+            .unwrap(),
+            default_tags: (IndexMap::<String, _>::from([(
+                "Token".to_string(),
+                GenericValue::Concrete(GenericConcreteValue::String(token.into())),
+            )]))
+            .try_into()
+            .unwrap(),
             source: None,
             version: None,
             revision: None,
@@ -826,7 +836,10 @@ mod saved_provider_config_secret_tests {
         config.default_tags.clear();
         config.unresolved_attributes.insert(
             DEFAULT_TAGS_ATTRIBUTE,
-            RuntimeValue::Concrete(GenericConcreteValue::String("private-invalid-map".into())),
+            crate::resource::PublicValue::admit(RuntimeValue::Concrete(
+                GenericConcreteValue::String("private-invalid-map".into()),
+            ))
+            .unwrap(),
         );
         let file = crate::parser::ExpandedInferredFile {
             providers: vec![config],
@@ -861,6 +874,7 @@ mod saved_provider_config_secret_tests {
             RuntimeValue::root_resource_ref("management", "owner", vec![]),
         )]
         .into_iter()
+        .map(|(key, value)| (key, crate::resource::PublicValue::admit(value).unwrap()))
         .collect();
         let live = ResolvedProviderConfigs::from_resolved(vec![config.clone()]).unwrap_err();
         let editor = ResolvedProviderConfigs::validate_known(&[config]).unwrap_err();
@@ -881,9 +895,11 @@ mod saved_provider_config_secret_tests {
                 config.binding = binding.map(str::to_owned);
                 config.attributes = [("token", unknown()), ("region", unknown())]
                     .into_iter()
+                    .map(|(key, value)| (key, crate::resource::PublicValue::admit(value).unwrap()))
                     .collect();
                 config.default_tags = [("Owner", unknown()), ("Team", unknown())]
                     .into_iter()
+                    .map(|(key, value)| (key, crate::resource::PublicValue::admit(value).unwrap()))
                     .collect();
                 config
             })
@@ -951,6 +967,9 @@ mod saved_provider_config_secret_tests {
     #[test]
     fn provider_config_gate_rejects_coalesce_with_known_collection_children() {
         for value in crate::resource::known_value_gate_tests::coalesces() {
+            let Ok(value) = crate::resource::PublicValue::admit(value) else {
+                continue;
+            };
             let mut config = provider("unused");
             config.attributes = [("token", value)].into_iter().collect();
             assert!(matches!(
@@ -969,62 +988,12 @@ mod saved_provider_config_secret_tests {
                 .map(|config| {
                     config
                         .try_map_value_stage(&mut |value| {
-                            Ok::<_, std::convert::Infallible>(value.to_snapshot())
+                            Ok::<_, crate::resource::SecretInPublicPosition>(value.to_snapshot())
                         })
                         .expect("infallible saved config projection")
                 })
                 .collect(),
         )
-    }
-
-    fn placeholder_hash(
-        value: &crate::resource::SnapshotValue,
-    ) -> &crate::resource::RedactedSecretHash {
-        match value {
-            crate::resource::Value::Deferred(crate::resource::DeferredValue::Placeholder(
-                crate::resource::SnapshotLeaf::RedactedSecret { hash },
-            )) => hash,
-            other => panic!("expected saved-plan secret placeholder, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn provider_secret_placeholders_are_distinct_and_rehydrate() {
-        let evaluated = SavedProviderConfigs(vec![provider("SAME_SECRET")]);
-        let redacted = evaluated
-            .redact_secrets()
-            .expect("provider secrets should redact");
-        let saved = &redacted.0[0];
-
-        assert_ne!(
-            placeholder_hash(saved.attributes.get("token").expect("token")),
-            placeholder_hash(saved.default_tags.get("Token").expect("default tag")),
-            "independent provider secrets must use independent random salts",
-        );
-
-        assert_eq!(
-            redacted
-                .rehydrate_secrets(&snapshot_configs(&evaluated))
-                .expect("unchanged provider secrets should rehydrate"),
-            evaluated,
-        );
-    }
-
-    #[test]
-    fn provider_secret_rehydration_rejects_missing_matching_instance() {
-        let planned = SavedProviderConfigs(vec![provider("SAME_SECRET")]);
-        let redacted = planned.redact_secrets().expect("redact provider secret");
-        let mut mismatched = provider("SAME_SECRET");
-        mismatched.binding = Some("different-instance".to_string());
-
-        let error = redacted
-            .rehydrate_secrets(&snapshot_configs(&SavedProviderConfigs(vec![mismatched])))
-            .expect_err("a placeholder must map to its provider instance");
-        assert!(matches!(
-            error.source,
-            crate::value::SecretRehydrationError::HashMismatch
-                | crate::value::SecretRehydrationError::ShapeMismatch
-        ));
     }
 }
 
@@ -1612,7 +1581,7 @@ fn resolve_resource_refs_output<P: ResolveKind, E: ExportParamLike>(
         .rev()
         .find(|record| record.kind() == kind && record.name() == name)
     {
-        // Retaining a let's RHS for structural secrecy must not move ordinary
+        // Retaining a let's authored RHS must not move ordinary
         // evaluation errors off the binding name. In the LSP that would also
         // make this backstop suppress the authored call's type diagnostic.
         Some(record) if kind == crate::config_loader::DeclarationKind::Binding => {
@@ -1751,18 +1720,18 @@ fn resolve_resource_refs_output<P: ResolveKind, E: ExportParamLike>(
             .map_err(RootInputFailure::Backend)?;
             if resolution.backend_is_demanded() && crate::value::contains_secret(&evaluated) {
                 let span = backend.attribute_spans.get(key).copied().ok_or_else(|| {
-                    ParseError::InternalError {
+                    ParseError::Leaf(ParseErrorLeaf::InternalError {
                         expected: format!("source span for backend attribute '{key}'"),
                         context: "secret-derived backend attribute validation".to_string(),
-                    }
+                    })
                 })?;
-                let error = ParseError::SecretDerivedBackendAttribute {
+                let error = ParseError::Leaf(ParseErrorLeaf::SecretDerivedBackendAttribute {
                     backend_type: backend.backend_type.clone(),
                     attribute: key.clone(),
                     line: span.start_line(),
                     start_column: span.start_column(),
                     end_column: span.end_column(),
-                };
+                });
                 return Err(RootInputFailure::Backend(
                     match syntax
                         .backend_keys()
@@ -1775,7 +1744,9 @@ fn resolve_resource_refs_output<P: ResolveKind, E: ExportParamLike>(
                     },
                 ));
             }
-            *value = evaluated;
+            *value = crate::resource::PublicValue::admit(evaluated)
+                .map_err(ParseError::from)
+                .map_err(RootInputFailure::Backend)?;
         }
     }
 
@@ -1925,7 +1896,12 @@ fn resolve_resource_refs_output<P: ResolveKind, E: ExportParamLike>(
         .map_err(|error| {
             locate_named(crate::config_loader::DeclarationKind::Binding, &key, error)
         })?;
-        parsed.variables[&key] = publish(&expr, RootKind::CallsOnly, &binding_map, resolved);
+        parsed.variables[&key] = crate::resource::PublicValue::admit(publish(
+            &expr,
+            RootKind::CallsOnly,
+            &binding_map,
+            resolved,
+        ))?;
     }
 
     // Resolve calls in every other value-bearing declaration as well. These
@@ -1965,7 +1941,12 @@ fn resolve_resource_refs_output<P: ResolveKind, E: ExportParamLike>(
                     error,
                 )
             })?;
-            *default = publish(default, RootKind::CallsOnly, &binding_map, lowered);
+            *default = crate::resource::PublicValue::admit(publish(
+                default,
+                RootKind::CallsOnly,
+                &binding_map,
+                lowered,
+            ))?;
         }
     }
     for attribute in &mut parsed.attribute_params {
@@ -1990,7 +1971,12 @@ fn resolve_resource_refs_output<P: ResolveKind, E: ExportParamLike>(
                     error,
                 )
             })?;
-            *value = publish(value, RootKind::CallsOnly, &binding_map, lowered);
+            *value = crate::resource::PublicValue::admit(publish(
+                value,
+                RootKind::CallsOnly,
+                &binding_map,
+                lowered,
+            ))?;
         }
     }
     for export in &mut parsed.export_params {
@@ -2014,7 +2000,7 @@ fn resolve_resource_refs_output<P: ResolveKind, E: ExportParamLike>(
                 )
             })?;
             let resolved = publish(value, RootKind::CallsOnly, &binding_map, resolved);
-            export.replace_value(resolved);
+            export.replace_value(crate::resource::PublicValue::admit(resolved)?);
         }
     }
 
@@ -2073,7 +2059,10 @@ pub(crate) fn collect_seed_bindings_merged(parsed: &ParsedFile) -> Vec<BindingSe
 pub(crate) fn collect_seed_bindings_from_parts<'a>(
     structural: &HashSet<&'a str>,
     module_parameters: &HashMap<&'a str, &'a super::TypeExpr>,
-    variables: &'a IndexMap<String, Value>,
+    variables: &'a IndexMap<
+        String,
+        crate::resource::PublicValue<ParserPlaceholder, RelativeBindingName>,
+    >,
     metadata: &'a impl super::ast::BindingSeedMetadata,
 ) -> Vec<BindingSeed<'a>> {
     let mut names: Vec<&'a str> = structural.iter().copied().collect();
@@ -2129,18 +2118,24 @@ pub(crate) fn reject_cyclic_let_bindings(parsed: &ParsedFile) -> Result<(), Pars
 }
 
 pub(crate) fn reject_cyclic_let_bindings_in_variables(
-    variables: &IndexMap<String, Value>,
+    variables: &IndexMap<
+        String,
+        crate::resource::PublicValue<ParserPlaceholder, RelativeBindingName>,
+    >,
     structural: &HashSet<&str>,
 ) -> Result<(), ParseError> {
     if let Some(chain) = find_let_binding_cycle(variables, structural) {
-        return Err(ParseError::CyclicLetBinding { chain });
+        return Err(ParseError::Leaf(ParseErrorLeaf::CyclicLetBinding { chain }));
     }
 
     Ok(())
 }
 
 fn find_let_binding_cycle(
-    variables: &IndexMap<String, Value>,
+    variables: &IndexMap<
+        String,
+        crate::resource::PublicValue<ParserPlaceholder, RelativeBindingName>,
+    >,
     structural: &HashSet<&str>,
 ) -> Option<Vec<DiagnosticPath<RelativeBindingName>>> {
     enum Work {
@@ -2205,7 +2200,10 @@ fn find_let_binding_cycle(
 
 fn collect_reference_roots(
     value: &Value,
-    variables: &IndexMap<String, Value>,
+    variables: &IndexMap<
+        String,
+        crate::resource::PublicValue<ParserPlaceholder, RelativeBindingName>,
+    >,
     structural: &HashSet<&str>,
     scope: DiagnosticScope,
     roots: &mut IndexMap<usize, DiagnosticPath<RelativeBindingName>>,
@@ -2292,7 +2290,10 @@ fn collect_reference_roots(
 
 fn push_root(
     root: &str,
-    variables: &IndexMap<String, Value>,
+    variables: &IndexMap<
+        String,
+        crate::resource::PublicValue<ParserPlaceholder, RelativeBindingName>,
+    >,
     structural: &HashSet<&str>,
     scope: DiagnosticScope,
     roots: &mut IndexMap<usize, DiagnosticPath<RelativeBindingName>>,
@@ -2504,7 +2505,7 @@ fn resolve_value_with_config<P: ResolveKind, B: ProviderAttributeBindingPhase>(
 
 // Referenced values can contain more expressions and references. Keep their
 // dependencies and continuations on the heap; node policy never re-enters this
-// traversal. The authored secrecy pass owns the unchanged validation budgets.
+// traversal.
 fn resolve_value_with_binding_lookup<P: ResolveKind, B: ProviderAttributeBindingPhase>(
     value: &S<B>,
     binding_lookup: &impl Fn(&B, &str) -> Option<S<B>>,
@@ -2563,6 +2564,20 @@ fn resolve_value_with_binding_lookup<P: ResolveKind, B: ProviderAttributeBinding
                             None
                         };
                         if let Some(target) = target {
+                            let target = crate::resolver::project_public_binding_read(
+                                &target,
+                                &[],
+                                AccessMissPolicy::Error,
+                            )
+                            .map_err(|error| {
+                                ParseError::from_resolution(
+                                    error,
+                                    path.reference_locations().map_or(0, |locations| {
+                                        locations.occurrence().span().start_line()
+                                    }),
+                                )
+                            })?
+                            .into_value();
                             count(Event::LookupHit);
                             if !plain {
                                 work.push(Work::Read(value));
@@ -2736,6 +2751,19 @@ fn resolve_value_with_binding_lookup<P: ResolveKind, B: ProviderAttributeBinding
                 else {
                     unreachable!("read continuation retains its reference")
                 };
+                let result = crate::resolver::project_public_binding_read(
+                    &result,
+                    &[],
+                    AccessMissPolicy::Error,
+                )
+                .map_err(|error| {
+                    ParseError::from_resolution(
+                        error,
+                        path.reference_locations()
+                            .map_or(0, |locations| locations.occurrence().span().start_line()),
+                    )
+                })?
+                .into_value();
                 values.push(Resolved::Output(P::read(path, result)));
             }
         }
@@ -3015,7 +3043,9 @@ fn resolve_value_node<P: ResolveKind, B: ProviderAttributeBindingPhase>(
                     count(Event::BuiltinSuccess);
                     result.into_value().map_err(|error| match authored_line {
                         Some(line) => ParseError::from_eval_value(error, line),
-                        None => ParseError::UserFunctionError(error.to_string()),
+                        None => {
+                            ParseError::Leaf(ParseErrorLeaf::UserFunctionError(error.to_string()))
+                        }
                     })
                 }
                 Err(e) => {
@@ -3053,9 +3083,11 @@ fn resolve_value_node<P: ResolveKind, B: ProviderAttributeBindingPhase>(
             count(Event::Access);
             let plain = access
                 .rebuild_with_base(resolved_base, AccessMissPolicy::Error)
-                .map_err(|error| ParseError::InvalidExpression {
-                    line: access.source_line(),
-                    message: error.to_string(),
+                .map_err(|error| {
+                    ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                        line: access.source_line(),
+                        message: error.to_string(),
+                    })
                 })?;
             Ok(P::computed(vec![operand], plain))
         }
@@ -3064,7 +3096,7 @@ fn resolve_value_node<P: ResolveKind, B: ProviderAttributeBindingPhase>(
             let plain = inner.try_map(|value| {
                 let lowered = resolve(value)?;
                 let (plain, operand) = P::split_operand(lowered);
-                operands.push(P::protect_operand(operand));
+                operands.push(P::protect_operand(inner, operand));
                 Ok::<_, ParseError>(plain)
             })?;
             Ok(P::computed(
@@ -3102,8 +3134,8 @@ fn unavailable_builtin_error(
 ) -> ParseError {
     let message = format!("{name}(): {reason}");
     match source_line.get() {
-        Some(line) => ParseError::InvalidExpression { line, message },
-        None => ParseError::UserFunctionError(message),
+        Some(line) => ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line, message }),
+        None => ParseError::Leaf(ParseErrorLeaf::UserFunctionError(message)),
     }
 }
 
@@ -3422,7 +3454,9 @@ where
                 config,
                 None,
                 strict_resolution_context(),
-            ) {
+            )
+            .and_then(|value| crate::resource::PublicValue::admit(value).map_err(ParseError::from))
+            {
                 Ok(value) => value,
                 Err(error) => match report_error(index, key, error) {
                     std::ops::ControlFlow::Break(error) => return Err(error),
@@ -3515,10 +3549,13 @@ impl ProviderAttributeBindings {
 
     fn resolve(
         &self,
-        expr: &RuntimeValue,
+        expr: &crate::resource::PublicValue,
         session: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
-    ) -> Result<RuntimeValue, ProviderConfigResolutionError> {
-        let parser_expr = expr.clone().into_placeholder_type::<ParserPlaceholder>();
+    ) -> Result<crate::resource::PublicValue, ProviderConfigResolutionError> {
+        let parser_expr = expr
+            .as_value()
+            .clone()
+            .into_placeholder_type::<ParserPlaceholder>();
         let parser_resolved = resolve_value_with_binding_lookup::<ParserPlaceholder, _>(
             &parser_expr,
             &|binding: &AbsoluteBindingAddress, attribute: &str| {
@@ -3534,18 +3571,24 @@ impl ProviderAttributeBindings {
             DiagnosticScope::Public,
         )?;
         let expanded = parser_resolved.into_expanded()?;
-        Ok(crate::resolver::resolve_ref_value_with_config(
-            &expanded,
-            &self.resolved,
-            session,
-        )?)
+        Ok(
+            crate::resource::PublicValue::admit(crate::resolver::resolve_ref_value_with_config(
+                &expanded,
+                &self.resolved,
+                session,
+            )?)
+            .map_err(crate::resolver::ResolutionError::from)?,
+        )
     }
 
     fn attributes(
         &self,
-        attributes: &super::ConfigurationAttributes<RuntimeValue>,
+        attributes: &super::ConfigurationAttributes<crate::resource::PublicValue>,
         session: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
-    ) -> Result<super::ConfigurationAttributes<RuntimeValue>, ProviderConfigResolutionError> {
+    ) -> Result<
+        super::ConfigurationAttributes<crate::resource::PublicValue>,
+        ProviderConfigResolutionError,
+    > {
         attributes.try_map(|value| self.resolve(value, session))
     }
 }
@@ -3612,9 +3655,11 @@ fn resolve_desired_provider_configs<E, D>(
             .shift_remove(DEFAULT_TAGS_ATTRIBUTE)
         {
             let value = bindings.resolve(&expr, session)?;
-            provider.default_tags = match value {
+            provider.default_tags = match value.into_value() {
                 GenericValue::Concrete(GenericConcreteValue::Map(tags)) => {
                     super::ConfigurationAttributes::from_literal_map(tags)
+                        .into_try_map(crate::resource::PublicValue::admit)
+                        .map_err(crate::resolver::ResolutionError::from)?
                 }
                 value => {
                     ResolvedProviderConfigs::check_value(
@@ -3733,7 +3778,15 @@ fn finalize_provider_configs_mapped<E, B: BindingAddress, D, Failure>(
             provider.default_tags = super::ConfigurationAttributes::from_literal_map(
                 provider_default_tags_map(&provider.name, &value)
                     .map_err(|error| map_error(index, &DEFAULT_TAGS_ATTRIBUTE.into(), error))?
-                    .clone(),
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            key.clone(),
+                            crate::resource::PublicValue::admit(value.clone())
+                                .expect("children of a public map are public"),
+                        )
+                    })
+                    .collect::<IndexMap<_, _>>(),
             );
         }
         debug_assert!(
@@ -3750,12 +3803,12 @@ fn provider_default_tags_map<'a, B: BindingAddress>(
 ) -> Result<&'a IndexMap<String, GenericValue<ParserPlaceholder, B>>, ParseError> {
     match value {
         GenericValue::Concrete(GenericConcreteValue::Map(tags)) => Ok(tags),
-        other => Err(ParseError::InvalidExpression {
+        other => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line: 0,
             message: format!(
                 "Provider '{name}': {DEFAULT_TAGS_ATTRIBUTE} must resolve to a map, got {other:?}"
             ),
-        }),
+        })),
     }
 }
 
@@ -3813,8 +3866,17 @@ where
         {
             match provider_default_tags_map(&provider.name, &value) {
                 Ok(tags) => {
-                    provider.default_tags =
-                        super::ConfigurationAttributes::from_literal_map(tags.clone())
+                    provider.default_tags = super::ConfigurationAttributes::from_literal_map(
+                        tags.iter()
+                            .map(|(key, value)| {
+                                (
+                                    key.clone(),
+                                    crate::resource::PublicValue::admit(value.clone())
+                                        .expect("children of a public map are public"),
+                                )
+                            })
+                            .collect::<IndexMap<_, _>>(),
+                    )
                 }
                 Err(_error) => {
                     statuses[index] = ProviderInputStatus::Failed;
@@ -4105,7 +4167,10 @@ mod seed_precedence_tests {
         let mut parsed = ParsedFile::default();
         parsed.variables.insert(
             "bad_name".to_string(),
-            Value::Concrete(ConcreteValue::String("literal".into())),
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "literal".into(),
+            )))
+            .unwrap(),
         );
 
         let seeds = collect_seed_bindings_merged(&parsed);
@@ -4195,14 +4260,38 @@ mod review2_cycle_tests {
             }
             variables.insert("r0".into(), Value::Concrete(ConcreteValue::Int(0)));
             let structural = HashSet::new();
-            assert!(find_let_binding_cycle(&variables, &structural).is_none());
+            assert!(
+                find_let_binding_cycle(
+                    &variables
+                        .iter()
+                        .map(|(key, value)| (
+                            key.clone(),
+                            crate::resource::PublicValue::admit(value.clone()).unwrap()
+                        ))
+                        .collect(),
+                    &structural
+                )
+                .is_none()
+            );
             variables.insert(
                 "r0".into(),
                 Value::Deferred(DeferredValue::BindingRef {
                     binding: format!("r{last}").into(),
                 }),
             );
-            let cycle = find_let_binding_cycle(&variables, &structural).unwrap();
+            let cycle = find_let_binding_cycle(
+                &variables
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            key.clone(),
+                            crate::resource::PublicValue::admit(value.clone()).unwrap(),
+                        )
+                    })
+                    .collect(),
+                &structural,
+            )
+            .unwrap();
             assert_eq!(cycle.len(), last + 2);
             assert!(cycle.iter().all(|path| !path.is_secret()));
         }
@@ -4216,24 +4305,28 @@ mod review2_cycle_tests {
         };
         let public = IndexMap::from([("a".into(), reference("b")), ("b".into(), reference("a"))]);
         assert_eq!(
-            reject_cyclic_let_bindings_in_variables(&public, &HashSet::new())
-                .unwrap_err()
-                .to_string(),
+            reject_cyclic_let_bindings_in_variables(
+                &public
+                    .into_iter()
+                    .map(|(key, value)| (key, crate::resource::PublicValue::admit(value).unwrap()))
+                    .collect(),
+                &HashSet::new()
+            )
+            .unwrap_err()
+            .to_string(),
             "Cyclic let binding detected: a -> b -> a"
         );
-        let private = IndexMap::from([
-            (
-                "public".into(),
-                Value::Deferred(DeferredValue::Secret(
-                    Box::new(reference("private_root")).into(),
-                )),
-            ),
-            ("private_root".into(), reference("public")),
-        ]);
-        let error = reject_cyclic_let_bindings_in_variables(&private, &HashSet::new()).unwrap_err();
         assert!(
-            !format!("{error} {error:?}").contains("private_root"),
-            "{error:?}"
+            crate::resource::PublicValue::admit(Value::Deferred(DeferredValue::Secret(
+                crate::resource::SecretPayload::from_observation(reference("root")),
+            )))
+            .is_err()
         );
+    }
+}
+
+impl From<crate::resource::SecretInPublicPosition> for RootInputFailure {
+    fn from(error: crate::resource::SecretInPublicPosition) -> Self {
+        ParseError::from(error).into()
     }
 }

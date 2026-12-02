@@ -108,8 +108,9 @@ async fn late_execution(failure: Failure) -> ExecutionResult {
     desired.attributes.insert(
         "password".into(),
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::resource_ref("source", "computed", vec![]).resolve_root_for_test())
-                .into(),
+            carina_core::resource::SecretPayload::from_observation(
+                Value::resource_ref("source", "computed", vec![]).resolve_root_for_test(),
+            ),
         )),
     );
     if failure == Failure::ScalarStatus {
@@ -117,8 +118,9 @@ async fn late_execution(failure: Failure) -> ExecutionResult {
             desired.attributes.insert(
                 attribute.into(),
                 Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::resource_ref("source", output, vec![]).resolve_root_for_test())
-                        .into(),
+                    carina_core::resource::SecretPayload::from_observation(
+                        Value::resource_ref("source", output, vec![]).resolve_root_for_test(),
+                    ),
                 )),
             );
         }

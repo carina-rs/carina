@@ -74,7 +74,10 @@ impl ExpansionBoundaryScope {
 fn value_depends_on_module_output<'a>(
     value: &'a Value,
     module_bindings: &HashSet<RelativeBindingName>,
-    variables: &'a indexmap::IndexMap<String, Value>,
+    variables: &'a indexmap::IndexMap<
+        String,
+        carina_core::resource::PublicValue<ParserPlaceholder, RelativeBindingName>,
+    >,
     visiting_variables: &mut HashSet<RelativeBindingName>,
 ) -> bool {
     let mut pending = vec![value];
@@ -930,40 +933,57 @@ impl DiagnosticRun<'_> {
         if let Some(error) = residual.analysis_invariant() {
             return render_analysis_invariant(doc, error).into_iter().collect();
         }
-        let message = residual.display_relative_to(&base.source_label());
-        let element = residual.element_diagnostic();
-        let mut diagnostics = element
-            .and_then(|finding| {
-                render_merged(doc, finding, DiagnosticSeverity::ERROR, message.clone())
-            })
+        use carina_core::parser::ParseDiagnostic;
+        residual
+            .diagnostics_relative_to(&base.source_label())
             .into_iter()
-            .collect::<Vec<_>>();
-        if matches!(
-            residual.call_source(),
-            carina_core::module_resolver::ModuleErrorCallSource::Unavailable
-        ) && element.is_none()
-            && let Some(finding) = residual.file_diagnostic(base)
-        {
-            return render_parse(doc, &finding, DiagnosticSeverity::ERROR, message)
-                .into_iter()
-                .collect();
-        }
-        diagnostics.extend(
-            residual
-                .call_diagnostics(tree)
-                .iter()
-                // Keep caller-owned failures, but prefer the precise semantic
-                // element when a call and its error share the current file.
-                .filter(|finding| {
-                    element.is_none_or(|element| {
-                        finding.location().file() != element.location().file()
-                    })
-                })
-                .filter_map(|finding| {
-                    render_merged(doc, finding, DiagnosticSeverity::ERROR, message.clone())
-                }),
-        );
-        diagnostics
+            .flat_map(|diagnostic| match diagnostic {
+                ParseDiagnostic::Finding(finding) => {
+                    self.render_parse_diagnostics(doc, vec![ParseDiagnostic::Finding(finding)])
+                }
+                ParseDiagnostic::Parser(parser) => {
+                    let message = parser.into_parts().0;
+                    let element = residual.element_diagnostic();
+                    let mut diagnostics = element
+                        .and_then(|finding| {
+                            render_merged(doc, finding, DiagnosticSeverity::ERROR, message.clone())
+                        })
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    if matches!(
+                        residual.call_source(),
+                        carina_core::module_resolver::ModuleErrorCallSource::Unavailable
+                    ) && element.is_none()
+                        && let Some(finding) = residual.file_diagnostic(base)
+                    {
+                        return render_parse(doc, &finding, DiagnosticSeverity::ERROR, message)
+                            .into_iter()
+                            .collect();
+                    }
+                    diagnostics.extend(
+                        residual
+                            .call_diagnostics(tree)
+                            .iter()
+                            // Keep caller-owned failures, but prefer the precise semantic
+                            // element when a call and its error share the current file.
+                            .filter(|finding| {
+                                element.is_none_or(|element| {
+                                    finding.location().file() != element.location().file()
+                                })
+                            })
+                            .filter_map(|finding| {
+                                render_merged(
+                                    doc,
+                                    finding,
+                                    DiagnosticSeverity::ERROR,
+                                    message.clone(),
+                                )
+                            }),
+                    );
+                    diagnostics
+                }
+            })
+            .collect()
     }
 
     /// Check tag-key casing against the directory-wide CLI population while
@@ -1140,20 +1160,30 @@ impl DiagnosticRun<'_> {
         tree: &carina_core::parser::AnalysisTree<'_>,
         exports: &carina_core::upstream_exports::UpstreamExports,
         resolve_errors: &[carina_core::parser::Located<
-            carina_core::upstream_exports::UpstreamResolveError,
+            carina_core::upstream_exports::UpstreamResolveFailure,
         >],
     ) -> Vec<Diagnostic> {
-        let mut diagnostics: Vec<_> = resolve_errors
-            .iter()
-            .filter_map(|finding| {
-                render_merged(
-                    doc,
-                    finding,
-                    DiagnosticSeverity::ERROR,
-                    finding.detail().to_string(),
-                )
-            })
-            .collect();
+        let mut diagnostics = Vec::new();
+        for finding in resolve_errors {
+            for diagnostic in finding.detail().diagnostics() {
+                match diagnostic {
+                    carina_core::parser::ParseDiagnostic::Finding(finding) => {
+                        diagnostics.extend(self.render_parse_diagnostics(
+                            doc,
+                            vec![carina_core::parser::ParseDiagnostic::Finding(finding)],
+                        ))
+                    }
+                    carina_core::parser::ParseDiagnostic::Parser(parser) => {
+                        diagnostics.extend(render_merged(
+                            doc,
+                            finding,
+                            DiagnosticSeverity::ERROR,
+                            parser.into_parts().0,
+                        ))
+                    }
+                }
+            }
+        }
         macro_rules! render_references {
             ($check:ident) => {
                 diagnostics.extend(
@@ -1554,7 +1584,7 @@ impl DiagnosticRun<'_> {
 
     /// Validate export parameter values against their type annotations.
     ///
-    /// The expanded graph, when available, feeds inference and secrecy checks so
+    /// The expanded graph, when available, feeds inference and secret-use checks so
     /// module-call / `upstream_state` bindings declared in sibling
     /// `.crn` files are visible — without it the export inference would
     /// raise spurious `unknown binding` for an `exports.crn` that
@@ -1646,10 +1676,26 @@ impl DiagnosticRun<'_> {
                             let Some(value) = semantic_view.value_for_typecheck(param) else {
                                 continue;
                             };
+                            let public =
+                                match carina_core::resource::PublicValue::admit(value.clone()) {
+                                    Ok(public) => public,
+                                    Err(error) => {
+                                        let finding = carina_core::parser::Located::new(
+                                            name_location(param),
+                                            error.to_string(),
+                                        );
+                                        diagnostics.extend(render_merged(
+                                            doc,
+                                            &finding,
+                                            DiagnosticSeverity::ERROR,
+                                            finding.detail().clone(),
+                                        ));
+                                        continue;
+                                    }
+                                };
                             fallback = param.clone();
-                            fallback.value = Some(carina_core::parser::BoundaryExpression::Value(
-                                value.clone(),
-                            ));
+                            fallback.value =
+                                Some(carina_core::parser::BoundaryExpression::Value(public));
                             &fallback
                         }
                     };
@@ -1702,8 +1748,8 @@ impl DiagnosticRun<'_> {
             expression.check_owner()
                 == carina_core::parser::retained::ExpressionCheckOwner::BindingIndex
         }) {
-            // BindingIndex owns reference type diagnostics. Secrecy is an
-            // independent export obligation, including removed attributes.
+            // BindingIndex owns reference types; secret_uses owns authored reads.
+            // Retain the separate guard for removed historical secret inputs.
             let value = param.value()?;
             let mut removed_secret = false;
             value.visit_resource_refs(&mut |path, usage| {
@@ -1713,15 +1759,8 @@ impl DiagnosticRun<'_> {
                     removed_secret = true;
                 }
             });
-            let secret = match carina_core::resolver::resolve_ref_value_with_config(
-                value,
-                value_bindings,
-                self.provider_context,
-            ) {
-                Ok(resolved) => removed_secret || carina_core::value::contains_secret(&resolved),
-                Err(_) => removed_secret, // Reference validation owns resolution failures.
-            };
-            return secret.then(|| format!("export '{}' cannot hold a secret value", param.name));
+            return removed_secret
+                .then(|| format!("export '{}' cannot hold a secret value", param.name));
         }
         error
     }

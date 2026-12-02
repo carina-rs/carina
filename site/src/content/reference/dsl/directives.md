@@ -230,8 +230,9 @@ Managed-resource observations retain their configured secret sensitivity in text
 plans, JSON and saved plans, destroy and orphan rows, saved-apply drift text,
 apply diagnostics and provider free text, including when the provider returns
 different text or a different container shape. This output protection does not
-apply to data-source read values or reference bindings; those retain their
-existing annotation rules. Provider free-text substitution enrolls strings
+apply to data-source read values. It does not permit expressions to read a
+secret-authored attribute or any node containing one; reuse the public part
+from a `let` instead. Provider free-text substitution enrolls strings
 classified secret in the actual sent patch. A change of value
 kind on a path to a configured secret, or a length change in a secret-bearing
 list, hides the observed subtree at the first divergence on these output surfaces. `StringList` and `List` are treated as the same kind. Maps match

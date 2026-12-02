@@ -79,17 +79,16 @@ mod tests {
                 "env",
                 &(args)
                     .iter()
-                    .map(|value| value
-                        .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
-                        .map(|proof| proof.into_classification())
-                        .unwrap()
-                        .into_known()
-                        .unwrap())
+                    .cloned()
+                    .map(|value| crate::resource::PublicValue::admit(value).unwrap())
                     .collect::<Vec<_>>(),
                 &config
             )
             .unwrap(),
-            Value::Concrete(ConcreteValue::String("captured".into())),
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "captured".into()
+            )))
+            .unwrap(),
         );
         let invalid = crate::builtins::evaluate_builtin_to_value::<
             crate::resource::RelativeBindingName,
@@ -132,16 +131,16 @@ mod tests {
             evaluate_builtin("env", &args, &config).unwrap_err(),
             "environment variable 'NON_UTF8' is not set"
         );
-        let parsed = crate::parser::parse("let name = secret('NON_UTF8')", &config).unwrap();
-        let argument = parsed.variables["name"]
-            .clone()
+        let parsed =
+            crate::parser::parse("mock.test.fixture { name = secret('NON_UTF8') }", &config)
+                .unwrap();
+        let argument = (parsed.resources[0].attributes["name"].clone())
             .resolve_root(&crate::resource::RootScope::new())
             .into_expanded()
             .unwrap();
-        assert_eq!(
-            evaluate_builtin("env", &[argument], &config).unwrap_err(),
-            crate::resource::INSIDE_SECRET_MESSAGE
-        );
+        let error = evaluate_builtin("env", &[argument], &config).unwrap_err();
+        assert!(error.contains("secret-reference"));
+        assert!(!error.contains(name));
     }
 
     #[test]
@@ -195,30 +194,30 @@ mod tests {
     }
 
     #[test]
-    fn env_preserves_origin_main_secret_argument_behavior() {
+    fn env_rejects_protected_arguments_and_keeps_public_type_errors() {
         let config = ProviderContext::new(EnvironmentSnapshot::new([(
             "SECRET_NAME".to_string(),
             "captured".into(),
         )]));
         let secret = |value: Value| {
             Value::Deferred(crate::resource::ExpandedDeferredValue::Secret(
-                Box::new(value).into(),
+                crate::resource::SecretPayload::from_observation(value),
             ))
         };
         let name = Value::Concrete(ConcreteValue::String("SECRET_NAME".into()));
-        let expected = secret(Value::Concrete(ConcreteValue::String("captured".into())));
-        for argument in [secret(name.clone()), secret(secret(name))] {
-            assert_eq!(
-                evaluate_builtin("env", &[argument], &config).unwrap(),
-                expected
-            );
-        }
+
+        assert!(
+            evaluate_builtin("env", &[secret(name)], &config)
+                .unwrap_err()
+                .contains("secret-reference")
+        );
         let missing = secret(Value::Concrete(ConcreteValue::String(
             "MISSING_SECRET_NAME".into(),
         )));
-        assert_eq!(
-            evaluate_builtin("env", &[missing], &config).unwrap_err(),
-            crate::resource::INSIDE_SECRET_MESSAGE,
+        assert!(
+            evaluate_builtin("env", &[missing], &config)
+                .unwrap_err()
+                .contains("secret-reference")
         );
         for (value, kind) in [
             (Value::Concrete(ConcreteValue::Int(42)), "Int"),
@@ -229,9 +228,10 @@ mod tests {
                 evaluate_builtin("env", std::slice::from_ref(&value), &config).unwrap_err(),
                 format!("env() argument must be a string, got {kind}"),
             );
-            assert_eq!(
-                evaluate_builtin("env", &[secret(value)], &config).unwrap_err(),
-                crate::resource::INSIDE_SECRET_MESSAGE,
+            assert!(
+                evaluate_builtin("env", &[secret(value)], &config)
+                    .unwrap_err()
+                    .contains("secret-reference")
             );
         }
     }
@@ -327,14 +327,6 @@ mod tests {
                     Value::Concrete(ConcreteValue::Int(0)),
                 ],
             ),
-            ("decrypt", vec![value.clone()]),
-            (
-                "decrypt key",
-                vec![
-                    Value::Concrete(ConcreteValue::String("ciphertext".into())),
-                    value.clone(),
-                ],
-            ),
             ("env", vec![value.clone()]),
             (
                 "map",
@@ -415,8 +407,7 @@ mod tests {
             let message = match crate::parser::parse(source, &config) {
                 Err(error) => error.to_string(),
                 Ok(parsed) => {
-                    let value = parsed.variables["v"]
-                        .clone()
+                    let value = (parsed.variables["v"].as_value().clone())
                         .resolve_root(&crate::resource::RootScope::new())
                         .into_expanded()
                         .unwrap();
@@ -429,8 +420,6 @@ mod tests {
             ("description", "string 'env-diagnostic-value'"),
             ("enum literal", "Mode expects an enum identifier, got a string literal 'env-diagnostic-value'. Use one of: allowed"),
             ("cidr_subnet", "cidr_subnet() invalid CIDR format: 'env-diagnostic-value' (expected 'address/prefix')"),
-            ("decrypt", "decrypt failed: env-diagnostic-value, key=None"),
-            ("decrypt key", "decrypt failed: ciphertext, key=Some(\"env-diagnostic-value\")"),
             ("env", "environment variable 'env-diagnostic-value' is not set"),
             ("map", "map(): field 'env-diagnostic-field' not found in map element"),
             ("provider text", "provider saw env-diagnostic-value"),

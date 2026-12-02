@@ -1188,7 +1188,9 @@ fn secret_errors_remain_protected() {
         |catalog, _, bindings, destination| {
             with_session_for_test(catalog, |session| {
                 let value = Value::Deferred(crate::resource::DeferredValue::Secret(
-                    Box::new(text("admission-secret-plaintext")).into(),
+                    crate::resource::SecretPayload::from_observation(text(
+                        "admission-secret-plaintext",
+                    )),
                 ));
                 let error = validate(destination, &value, bindings, session).unwrap_err();
                 assert!(!format!("{error:?}").contains("admission-secret-plaintext"));
@@ -1726,10 +1728,12 @@ fn protected_pending_local_paths_never_expose_map_keys() {
         |catalog, _, bindings, destination| {
             with_session_for_test(catalog, |session| {
                 let value = Value::Deferred(crate::resource::DeferredValue::Secret(
-                    Box::new(Value::Concrete(crate::resource::ConcreteValue::Map(
-                        indexmap::IndexMap::from([("private-admission-key".into(), reference())]),
-                    )))
-                    .into(),
+                    crate::resource::SecretPayload::from_observation(Value::Concrete(
+                        crate::resource::ConcreteValue::Map(indexmap::IndexMap::from([(
+                            "private-admission-key".into(),
+                            reference(),
+                        )])),
+                    )),
                 ));
                 let pending = validate(destination, &value, bindings, session)
                     .unwrap()

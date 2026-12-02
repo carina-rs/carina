@@ -85,8 +85,8 @@ fn backend_config_directory_admits_before_concrete_extraction() {
         ("backend gcs {}", "Unsupported backend type: gcs"),
         ("backend local { path = missing.path }", "Type mismatch"),
         (
-            "backend local { path = secret('do-not-show') }",
-            "Type mismatch",
+            "backend local { path = 42 }",
+            "Type mismatch: expected String, got Int",
         ),
         (
             "backend s3 { bucket = 'b' key = 'k' encrypt = missing.flag region = missing.region }",
@@ -97,8 +97,7 @@ fn backend_config_directory_admits_before_concrete_extraction() {
             ("backend.crn", source),
             ("values.crn", "let ordinary_value = 'value'\n"),
         ]);
-        // Exercise raw-candidate admission too: the directory resolver already
-        // rejects secret-derived fields before this boundary can see them.
+        // Exercise admission before concrete value extraction.
         let path = root.path().join("backend.crn");
         let parsed = carina_core::parser::parse_file(
             &std::fs::read_to_string(&path).unwrap(),
@@ -192,10 +191,6 @@ fn github_admission_rejects_missing_invalid_secret_and_unresolved_fields() {
             "path",
         ),
         (
-            "repository = secret('never-print-token') branch = 'b' path = 's.json'",
-            "repository",
-        ),
-        (
             "repository = pending.repo branch = 'b' path = 's.json'",
             "repository",
         ),
@@ -212,6 +207,26 @@ fn github_admission_rejects_missing_invalid_secret_and_unresolved_fields() {
         assert!(error.to_string().contains(expected), "{source}: {error}");
         assert!(!format!("{error:?} {error}").contains("never-print-token"));
     }
+    let source =
+        "backend github { repository = secret('never-print-token') branch = 'b' path = 's.json' }";
+    let error =
+        carina_core::parser::parse_file(source, std::path::Path::new("backend.crn"), &context)
+            .unwrap_err();
+    assert!(error.is_secret_position_failure());
+    let report = error
+        .protected_failure()
+        .unwrap()
+        .secret_position_report()
+        .unwrap();
+    let [finding] = report.findings() else {
+        panic!("expected one typed secret-position finding: {report:?}");
+    };
+    assert_eq!(finding.code(), "secret-position");
+    assert_eq!(
+        finding.position_kind(),
+        Some(carina_core::validation::secret_uses::SecretPositionKind::ConfigurationAttribute)
+    );
+    assert!(!format!("{error:?} {error}").contains("never-print-token"));
 }
 
 #[test]

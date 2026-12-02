@@ -1407,10 +1407,11 @@ fn resolved_resource_constructor_rejects_nested_deferred() {
     map.insert(
         "secret".to_string(),
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Deferred(DeferredValue::ResourceRef {
-                path: AccessPath::root("cert", "domain_validation_options"),
-            }))
-            .into(),
+            crate::resource::SecretPayload::from_observation(Value::Deferred(
+                DeferredValue::ResourceRef {
+                    path: AccessPath::root("cert", "domain_validation_options"),
+                },
+            )),
         )),
     );
     let nested = Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
@@ -1853,7 +1854,7 @@ fn provider_config_with_default_tags(
     crate::parser::ProviderConfig {
         name: "test".to_string(),
         attributes: Default::default(),
-        default_tags: (tags).into(),
+        default_tags: (tags).try_into().unwrap(),
         source: None,
         version: None,
         revision: None,
@@ -3387,10 +3388,9 @@ async fn resume_writeback_retains_desired_secret_for_every_record() {
         let source = make_resource("source", &[]).with_attribute(
             "computed",
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    "resume-secret".into(),
-                )))
-                .into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("resume-secret".into()),
+                )),
             )),
         );
         let id = source.id.clone();
@@ -4082,10 +4082,9 @@ async fn invalid_secret_create_value_is_masked_and_never_reaches_provider() {
         HashMap::from([(
             "value".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    plaintext.to_string().into(),
-                )))
-                .into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String(plaintext.to_string().into()),
+                )),
             )),
         )]),
         BindingValueSource::Local,
@@ -4124,7 +4123,7 @@ async fn invalid_secret_create_value_is_masked_and_never_reaches_provider() {
     assert_eq!(result.success_count, 0);
     assert_eq!(result.failure_count(), 1);
     assert!(provider.calls().is_empty());
-    assert!(events.contains("(secret)"), "events: {events}");
+    assert!(events.contains("secret-reference"), "events: {events}");
     assert!(
         !events.contains(plaintext),
         "secret leaked in apply error: {events}"
@@ -5285,7 +5284,7 @@ fn pending_module_composition(
                     (
                         name.to_string(),
                         LiveCompositionArgument::from_value(
-                            value,
+                            crate::resource::PublicValue::admit(value).unwrap(),
                             crate::validation::resolve_consumer_static_type_for_signature(
                                 &TypeExpr::String,
                                 &crate::parser::ProviderContext::new(
@@ -5376,7 +5375,12 @@ async fn plan_normalized_apply_resolved_data_source_module_violation_blocks_read
     composition.signature.attributes.insert(
         "value".to_string(),
         LiveCompositionAttribute::from_value(
-            Value::root_resource_ref("module-data-source-producer", "value", vec![]),
+            crate::resource::PublicValue::admit(Value::root_resource_ref(
+                "module-data-source-producer",
+                "value",
+                vec![],
+            ))
+            .unwrap(),
             None,
         ),
     );
@@ -5653,7 +5657,10 @@ async fn outer_module_constraint_blocks_nested_inner_consumer_provider_dispatch(
     outer.binding = Some(absolute_binding("outer_call"));
     outer.signature.attributes.insert(
         "forwarded".to_string(),
-        LiveCompositionAttribute::from_value(violating, None),
+        LiveCompositionAttribute::from_value(
+            crate::resource::PublicValue::admit(violating).unwrap(),
+            None,
+        ),
     );
 
     let mut inner_resource = make_resource("nested-inner-consumer", &[]);
@@ -5728,7 +5735,10 @@ async fn module_export_constraint_blocks_top_level_consumer_provider_dispatch() 
     composition.binding = Some(absolute_binding("exporter"));
     composition.signature.attributes.insert(
         "forwarded".to_string(),
-        LiveCompositionAttribute::from_value(violating, None),
+        LiveCompositionAttribute::from_value(
+            crate::resource::PublicValue::admit(violating).unwrap(),
+            None,
+        ),
     );
 
     let mut top_level = make_resource("top-level-consumer", &[]);
@@ -6359,7 +6369,9 @@ fn module_constraint_resolution_keeps_unavailable_secret_typed() {
     use crate::parser::ValidateExpr;
 
     let hash = crate::value::redact_secrets_in_value(&Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String("private".into()))).into(),
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
+            "private".into(),
+        ))),
     )))
     .unwrap();
     let mut bindings = ResolvedBindings::default();
@@ -8251,7 +8263,9 @@ async fn test_apply_effective_changed_skips_matching_unwrapped_secret_hash() {
     let rid = to_resource.id.clone();
 
     let secret_value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
+            "my-password".into(),
+        ))),
     ));
     to_resource.set_attr("master_password", secret_value.clone());
 
@@ -8311,7 +8325,9 @@ async fn test_apply_effective_changed_skips_secret_shape_divergence() {
     let rid = to_resource.id.clone();
 
     let secret_value = Value::Deferred(DeferredValue::Secret(
-        Box::new(Value::Concrete(ConcreteValue::String("my-password".into()))).into(),
+        crate::resource::SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
+            "my-password".into(),
+        ))),
     ));
     to_resource.set_attr(
         "master_password",
@@ -13768,10 +13784,11 @@ fn issue_4283_deferred_prior_snapshot_redacts_secrets() {
         previous_attributes: std::collections::BTreeMap::from([(
             "secret".into(),
             crate::resource::SnapshotValue::Deferred(crate::resource::DeferredValue::Secret(
-                Box::new(crate::resource::SnapshotValue::Concrete(
-                    crate::resource::ConcreteValue::String("OLD_CHILD_SECRET_PLAINTEXT".into()),
-                ))
-                .into(),
+                crate::resource::SecretPayload::from_observation(
+                    crate::resource::SnapshotValue::Concrete(
+                        crate::resource::ConcreteValue::String("OLD_CHILD_SECRET_PLAINTEXT".into()),
+                    ),
+                ),
             )),
         )]),
     };
@@ -13801,10 +13818,9 @@ fn issue_4283_deferred_prior_snapshot_uses_persisted_secret_shape() {
     let id = test_resolved_id("test", "validation_records[0]");
     let secret: crate::resource::SnapshotValue =
         crate::resource::Value::Deferred(crate::resource::DeferredValue::Secret(
-            Box::new(crate::resource::Value::Concrete(
+            crate::resource::SecretPayload::from_observation(crate::resource::Value::Concrete(
                 crate::resource::ConcreteValue::String("OLD_CHILD_SECRET_PLAINTEXT".into()),
-            ))
-            .into(),
+            )),
         ));
     let guide = crate::value::redact_secrets_in_state(&State::existing(
         id.as_inner().clone(),
@@ -14479,12 +14495,13 @@ fn review_4283_redacted_deferred_debug_drops_preview_snapshots() {
         HashMap::from([(
             "secret".into(),
             crate::resource::SnapshotValue::Deferred(crate::resource::DeferredValue::Secret(
-                Box::new(crate::resource::SnapshotValue::Concrete(
-                    crate::resource::ConcreteValue::String(
-                        "REVIEW_DEFERRED_SECRET_PLAINTEXT".into(),
+                crate::resource::SecretPayload::from_observation(
+                    crate::resource::SnapshotValue::Concrete(
+                        crate::resource::ConcreteValue::String(
+                            "REVIEW_DEFERRED_SECRET_PLAINTEXT".into(),
+                        ),
                     ),
-                ))
-                .into(),
+                ),
             )),
         )]),
     ))
@@ -14795,10 +14812,11 @@ fn review6_4283_historical_secret_rehydration_preserves_approval_order() {
             HashMap::from([(
                 "secret".into(),
                 crate::resource::SnapshotValue::Deferred(crate::resource::DeferredValue::Secret(
-                    Box::new(crate::resource::SnapshotValue::Concrete(
-                        crate::resource::ConcreteValue::String("historical-secret".into()),
-                    ))
-                    .into(),
+                    crate::resource::SecretPayload::from_observation(
+                        crate::resource::SnapshotValue::Concrete(
+                            crate::resource::ConcreteValue::String("historical-secret".into()),
+                        ),
+                    ),
                 )),
             )]),
         );
@@ -14855,10 +14873,9 @@ fn review2_4283_secret_wrapped_deferred_history_uses_shared_hashes() {
     let previous = std::collections::BTreeMap::from([(
         "secret".into(),
         SnapshotValue::Deferred(crate::resource::DeferredValue::Secret(
-            Box::new(SnapshotValue::Concrete(
+            crate::resource::SecretPayload::from_observation(SnapshotValue::Concrete(
                 crate::resource::ConcreteValue::String("old-secret".into()),
-            ))
-            .into(),
+            )),
         )),
     )]);
     let verified = State::existing(id.as_inner().clone(), previous.clone());
@@ -14906,10 +14923,11 @@ fn review2_4283_secret_wrapped_update_history_uses_shared_hashes() {
         HashMap::from([(
             "secret".into(),
             crate::resource::SnapshotValue::Deferred(crate::resource::DeferredValue::Secret(
-                Box::new(crate::resource::SnapshotValue::Concrete(
-                    crate::resource::ConcreteValue::String("historical-secret".into()),
-                ))
-                .into(),
+                crate::resource::SecretPayload::from_observation(
+                    crate::resource::SnapshotValue::Concrete(
+                        crate::resource::ConcreteValue::String("historical-secret".into()),
+                    ),
+                ),
             )),
         )]),
     );
@@ -14965,7 +14983,11 @@ async fn plan_normalized_secret_reference_keeps_apply_constraint_checks() {
     resource.set_attr(
         "target",
         Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::root_resource_ref("secret-source", "value", vec![])).into(),
+            crate::resource::SecretPayload::from_observation(Value::root_resource_ref(
+                "secret-source",
+                "value",
+                vec![],
+            )),
         )),
     );
     let id = resource.id.clone();
@@ -14979,10 +15001,9 @@ async fn plan_normalized_secret_reference_keeps_apply_constraint_checks() {
         HashMap::from([(
             "value".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(
-                    plaintext.to_string().into(),
-                )))
-                .into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String(plaintext.to_string().into()),
+                )),
             )),
         )]),
         BindingValueSource::Local,
@@ -15021,7 +15042,7 @@ async fn plan_normalized_secret_reference_keeps_apply_constraint_checks() {
     assert_eq!(result.success_count, 0);
     assert_eq!(result.failure_count(), 1);
     assert!(provider.calls().is_empty());
-    assert!(events.contains("(secret)"), "events: {events}");
+    assert!(events.contains("secret-reference"), "events: {events}");
     assert!(
         !events.contains(plaintext),
         "secret leaked in apply error: {events}"

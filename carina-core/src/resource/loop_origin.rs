@@ -1,3 +1,4 @@
+use crate::parser::ParseErrorLeaf;
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -711,11 +712,11 @@ impl UnboundLoopTemplate {
     }
 
     pub(crate) fn unbound_read_error(&self, kind: LoopKind) -> crate::parser::ParseError {
-        crate::parser::ParseError::UnboundLoopRead {
+        crate::parser::ParseError::Leaf(ParseErrorLeaf::UnboundLoopRead {
             kind,
             line: self.source.line(),
             span: self.source.source_span(),
-        }
+        })
     }
 
     pub(crate) fn matches_legacy_binding(&self, binding: &str) -> bool {
@@ -884,25 +885,18 @@ mod for_key_type_tests {
 
     #[test]
     fn for_value_keys_protected_non_simple_validation_is_unchanged() {
-        let mut failures = Vec::new();
         for header in [
             "for (_, x) in secret(['CONTROL'])",
             "for k, x in secret({ key = 'CONTROL' })",
         ] {
             let source = format!("let rs = {header} {{ mock.test.resource {{ name = x }} }}");
-            let parsed = crate::parser::parse(
+            let error = crate::parser::parse(
                 &source,
                 &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
             )
-            .unwrap();
-            assert_eq!(parsed.parsed_deferred_for_expressions().len(), 1);
-            for deferred in parsed.parsed_deferred_for_expressions() {
-                if let Err(error) = deferred.clone().into_resource_expression(&[]) {
-                    failures.push(format!("{header}: {error:?}"));
-                }
-            }
+            .unwrap_err();
+            assert!(error.protected_failure().is_some());
         }
-        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

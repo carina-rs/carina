@@ -4,6 +4,7 @@
 //! design. The grammar piece lives in `carina.pest::wait_expr`.
 
 use super::primary::parse_duration_secs;
+use crate::parser::ParseErrorLeaf;
 use crate::parser::UnexpandedDependencies;
 use crate::parser::context::ParseContext;
 use crate::parser::error::ParseError;
@@ -26,7 +27,7 @@ type ConcreteValue = GenericConcreteValue<NoPlaceholder, RelativeBindingName>;
 ///   `wait_depends_on_attr`.
 ///
 /// Semantic rules enforced here:
-/// - `until` is required; absence is an [`ParseError::InvalidExpression`].
+/// - `until` is required; absence is an [`crate::parser::ParseErrorLeaf::InvalidExpression`].
 /// - `until` must be `<target-binding>.<attr-path> == <value>` (MVP).
 /// - Each `wait_attr` may appear at most once; duplicates are rejected.
 pub(crate) fn parse_wait_expr(
@@ -42,9 +43,11 @@ pub(crate) fn parse_wait_expr(
     let (line, _) = pair.as_span().start_pos().line_col();
     let mut inner = pair.into_inner();
 
-    let target_pair = inner.next().ok_or_else(|| ParseError::InternalError {
-        expected: "wait target identifier".to_string(),
-        context: "wait_expr".to_string(),
+    let target_pair = inner.next().ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InternalError {
+            expected: "wait target identifier".to_string(),
+            context: "wait_expr".to_string(),
+        })
     })?;
     let target = target_pair.as_str().to_string();
 
@@ -61,10 +64,10 @@ pub(crate) fn parse_wait_expr(
         match child.as_rule() {
             Rule::wait_until_attr => {
                 if until_predicate.is_some() {
-                    return Err(ParseError::InvalidExpression {
+                    return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                         line,
                         message: format!("duplicate `until` in `wait {}` block", target),
-                    });
+                    }));
                 }
                 let attr_line = child.as_span().start_pos().line_col().0;
                 let authored = crate::parser::AuthoredExpressionText::redact(child.clone(), None);
@@ -85,10 +88,10 @@ pub(crate) fn parse_wait_expr(
             }
             Rule::wait_timeout_attr => {
                 if timeout_seen {
-                    return Err(ParseError::InvalidExpression {
+                    return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                         line,
                         message: format!("duplicate `timeout` in `wait {}` block", target),
-                    });
+                    }));
                 }
                 timeout_seen = true;
                 let dur_pair = first_inner(child, "duration_literal", "wait_timeout_attr")?;
@@ -97,10 +100,10 @@ pub(crate) fn parse_wait_expr(
             }
             Rule::wait_depends_on_attr => {
                 if depends_on_seen {
-                    return Err(ParseError::InvalidExpression {
+                    return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                         line,
                         message: format!("duplicate `depends_on` in `wait {}` block", target),
-                    });
+                    }));
                 }
                 depends_on_seen = true;
                 let list = first_inner(child, "list", "wait_depends_on_attr")?;
@@ -117,20 +120,20 @@ pub(crate) fn parse_wait_expr(
                 }
             }
             other => {
-                return Err(ParseError::InternalError {
+                return Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
                     expected: "wait_until_attr | wait_timeout_attr | wait_depends_on_attr"
                         .to_string(),
                     context: format!("wait_attr child rule {:?}", other),
-                });
+                }));
             }
         }
     }
 
     let (Some(until_raw), Some(until_predicate)) = (until_raw, until_predicate) else {
-        return Err(ParseError::InvalidExpression {
+        return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: format!("`wait {}` block requires `until = <predicate>`", target),
-        });
+        }));
     };
 
     Ok(WaitBinding {
@@ -163,27 +166,33 @@ fn lower_validate_expr_to_until(
     // `validate_comparison` has shape:
     // validate_additive_expr (compare_op validate_additive_expr)?
     let mut iter = cmp.into_inner();
-    let lhs_pair = iter.next().ok_or_else(|| ParseError::InvalidExpression {
-        line,
-        message: "`until`: missing LHS of comparison".to_string(),
+    let lhs_pair = iter.next().ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+            line,
+            message: "`until`: missing LHS of comparison".to_string(),
+        })
     })?;
-    let op_pair = iter.next().ok_or_else(|| ParseError::InvalidExpression {
-        line,
-        message: "`until`: comparison operator required (only `==` is supported)".to_string(),
+    let op_pair = iter.next().ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+            line,
+            message: "`until`: comparison operator required (only `==` is supported)".to_string(),
+        })
     })?;
-    let rhs_pair = iter.next().ok_or_else(|| ParseError::InvalidExpression {
-        line,
-        message: "`until`: missing RHS of comparison".to_string(),
+    let rhs_pair = iter.next().ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+            line,
+            message: "`until`: missing RHS of comparison".to_string(),
+        })
     })?;
 
     if op_pair.as_rule() != Rule::compare_op || op_pair.as_str() != "==" {
-        return Err(ParseError::InvalidExpression {
+        return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: format!(
                 "`until`: only `==` is supported in this version (got `{}`)",
                 op_pair.as_str()
             ),
-        });
+        }));
     }
 
     let lhs_pair = unwrap_wait_arithmetic(lhs_pair, line)?;
@@ -223,26 +232,28 @@ fn unwrap_wait_arithmetic<'i>(
     // Scan the whole operand first so they cannot hide an arithmetic node from
     // the targeted wait-predicate diagnostic.
     if contains_integer_arithmetic(&pair) {
-        return Err(ParseError::InvalidExpression {
+        return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: "`until`: integer arithmetic is not supported in wait predicates".to_string(),
-        });
+        }));
     }
 
     match pair.as_rule() {
         Rule::validate_additive_expr | Rule::validate_multiplicative_expr => {
             let mut inner = pair.into_inner();
-            let first = inner.next().ok_or_else(|| ParseError::InvalidExpression {
-                line,
-                message: "`until`: empty predicate operand".to_string(),
+            let first = inner.next().ok_or_else(|| {
+                ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                    line,
+                    message: "`until`: empty predicate operand".to_string(),
+                })
             })?;
             unwrap_wait_arithmetic(first, line)
         }
         Rule::validate_primary => Ok(pair),
-        other => Err(ParseError::InvalidExpression {
+        other => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: format!("`until`: unexpected predicate operand ({other:?})"),
-        }),
+        })),
     }
 }
 
@@ -257,27 +268,29 @@ fn descend_to_compare<'i>(pair: Pair<'i, Rule>, line: usize) -> Result<Pair<'i, 
             | Rule::validate_and_expr
             | Rule::validate_not_expr => {
                 let mut inner = pair.into_inner();
-                let first = inner.next().ok_or_else(|| ParseError::InvalidExpression {
-                    line,
-                    message: "`until`: empty predicate".to_string(),
+                let first = inner.next().ok_or_else(|| {
+                    ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                        line,
+                        message: "`until`: empty predicate".to_string(),
+                    })
                 })?;
                 if inner.next().is_some() {
-                    return Err(ParseError::InvalidExpression {
+                    return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                         line,
                         message: "`until`: boolean combinators (`&&`/`||`) and `!` are not supported in this version"
                             .to_string(),
-                    });
+                    }));
                 }
                 step(first, line)
             }
             Rule::validate_comparison => Ok(pair),
-            _ => Err(ParseError::InvalidExpression {
+            _ => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line,
                 message: format!(
                     "`until`: unexpected predicate shape (rule {:?})",
                     pair.as_rule()
                 ),
-            }),
+            })),
         }
     }
     step(pair, line)
@@ -293,13 +306,13 @@ fn lower_until_lhs(
     // validate_primary wraps a single child; descend to it.
     let primary = first_inner(pair, "validate_primary inner", "until LHS")?;
     if primary.as_rule() != Rule::variable_ref {
-        return Err(ParseError::InvalidExpression {
+        return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: format!(
                 "`until`: LHS must be `<target>.<attribute>` (got {:?})",
                 primary.as_rule()
             ),
-        });
+        }));
     }
     let mut segments: Vec<String> = Vec::new();
     for child in primary.into_inner() {
@@ -310,42 +323,42 @@ fn lower_until_lhs(
                 segments.push(id.as_str().to_string());
             }
             Rule::index_access => {
-                return Err(ParseError::InvalidExpression {
+                return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line,
                     message: "`until`: index access in LHS is not supported".to_string(),
-                });
+                }));
             }
             other => {
-                return Err(ParseError::InternalError {
+                return Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
                     expected: "identifier | field_access | index_access".to_string(),
                     context: format!("variable_ref child {:?}", other),
-                });
+                }));
             }
         }
     }
     if segments.is_empty() {
-        return Err(ParseError::InvalidExpression {
+        return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: "`until`: LHS is empty".to_string(),
-        });
+        }));
     }
     if segments.len() < 2 {
-        return Err(ParseError::InvalidExpression {
+        return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: format!(
                 "`until`: LHS must reference an attribute of `{}` (e.g. `{0}.status`), got bare binding `{}`",
                 target_binding, segments[0]
             ),
-        });
+        }));
     }
     if segments[0] != target_binding {
-        return Err(ParseError::InvalidExpression {
+        return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: format!(
                 "`until`: LHS must reference target `{}` (got `{}`); cross-target predicates are not supported",
                 target_binding, segments[0]
             ),
-        });
+        }));
     }
     Ok(segments)
 }
@@ -369,13 +382,12 @@ fn lower_until_rhs(
             return Ok(crate::wait::WaitRhs::literal(literal));
         }
         Rule::number => {
-            let n: i64 = primary
-                .as_str()
-                .parse()
-                .map_err(|e| ParseError::InvalidExpression {
+            let n: i64 = primary.as_str().parse().map_err(|e| {
+                ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line,
                     message: format!("`until`: invalid integer: {}", e),
-                })?;
+                })
+            })?;
             Ok(Value::Concrete(ConcreteValue::Int(n)))
         }
         Rule::float => {
@@ -406,16 +418,16 @@ fn lower_until_rhs(
                         segments.push(id.as_str().to_string());
                     }
                     Rule::index_access => {
-                        return Err(ParseError::InvalidExpression {
+                        return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                             line,
                             message: "`until`: index access in RHS is not supported".to_string(),
-                        });
+                        }));
                     }
                     other => {
-                        return Err(ParseError::InternalError {
+                        return Err(ParseError::Leaf(ParseErrorLeaf::InternalError {
                             expected: "identifier | field_access | index_access".to_string(),
                             context: format!("variable_ref child {:?}", other),
-                        });
+                        }));
                     }
                 }
             }
@@ -426,22 +438,24 @@ fn lower_until_rhs(
                 segments.join("."),
             )))
         }
-        Rule::null_literal => Err(ParseError::InvalidExpression {
+        Rule::null_literal => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: "`until`: `null` is not a valid comparison value".to_string(),
-        }),
-        Rule::validate_function_call => Err(ParseError::InvalidExpression {
+        })),
+        Rule::validate_function_call => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: "`until`: function calls in the RHS are not supported".to_string(),
-        }),
-        other => Err(ParseError::InvalidExpression {
+        })),
+        other => Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
             line,
             message: format!("`until`: unsupported RHS shape ({:?})", other),
-        }),
+        })),
     }?;
-    crate::wait::WaitRhs::try_from(value).map_err(|_| ParseError::InvalidExpression {
-        line,
-        message: "invalid wait literal".to_string(),
+    crate::wait::WaitRhs::try_from(value).map_err(|_| {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+            line,
+            message: "invalid wait literal".to_string(),
+        })
     })
 }
 

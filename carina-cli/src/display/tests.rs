@@ -32,7 +32,9 @@ fn observed_secret_nested_divergence_renders_changed_and_unchanged_marks() {
                 map(vec![(
                     "original",
                     Value::Deferred(DeferredValue::Secret(
-                        Box::new(string("authored-private")).into(),
+                        carina_core::resource::SecretPayload::from_observation(string(
+                            "authored-private",
+                        )),
                     )),
                 )]),
             ),
@@ -1678,11 +1680,14 @@ fn colored_value_keeps_interpolation_with_quoted_argument_as_one_list_element() 
             Value::Deferred(DeferredValue::FunctionCall {
                 name: carina_core::builtins::BuiltinFunction::join,
                 args: vec![
-                    Value::Concrete(ConcreteValue::String("it's".into())).into(),
+                    Value::Concrete(ConcreteValue::String("it's".into()))
+                        .try_into()
+                        .unwrap(),
                     Value::Deferred(DeferredValue::BindingRef {
                         binding: absolute_binding("x"),
                     })
-                    .into(),
+                    .try_into()
+                    .unwrap(),
                 ],
                 source_line: (1).into(),
             }),
@@ -2062,6 +2067,7 @@ fn plan_export_shows_env_plaintext() {
     carina_core::parser::resolve_resource_refs_with_config(&mut parsed, &context)
         .expect("resolve env value");
     let value = parsed.variables["value"]
+        .as_value()
         .clone()
         .into_expanded()
         .expect("expanded env value")

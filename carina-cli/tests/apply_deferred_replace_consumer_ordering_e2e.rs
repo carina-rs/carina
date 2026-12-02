@@ -426,7 +426,8 @@ fn deferred_replace_consumer_ordering_plan_file(project: &Path, state: &StateFil
                 "path".to_string(),
                 Value::Concrete(ConcreteValue::String("carina.state.json".into())),
             )]))
-            .into(),
+            .try_into()
+            .unwrap(),
             attribute_spans: Default::default(),
         })
         .into(),

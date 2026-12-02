@@ -5699,7 +5699,7 @@ fn write_bootstrap_completion_directory(directory: &std::path::Path, main: &str)
     std::fs::create_dir_all(directory).unwrap();
     std::fs::write(directory.join("main.crn"), main).unwrap();
     std::fs::write(directory.join("providers.crn"),
-        "provider test {}\nlet remote = provider test {}\nlet token = secret(env('UNSET_X'))\nlet unused = env('UNSET_Y')\n").unwrap();
+        "provider test {}\nlet remote = provider test {}\nlet token = env('UNSET_X')\nlet unused = env('UNSET_Y')\n").unwrap();
     std::fs::write(
         directory.join("backend.crn"),
         "backend local { path = 'state.json' }\n",

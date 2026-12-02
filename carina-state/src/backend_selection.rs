@@ -756,7 +756,8 @@ mod tests {
                 "path".to_string(),
                 Value::Concrete(ConcreteValue::String(path.to_string().into())),
             )]))
-            .into(),
+            .try_into()
+            .unwrap(),
             attribute_spans: Default::default(),
         }
     }
@@ -778,7 +779,8 @@ mod tests {
                     Value::Concrete(ConcreteValue::String("us-east-1".into())),
                 ),
             ]))
-            .into(),
+            .try_into()
+            .unwrap(),
             attribute_spans: Default::default(),
         }
     }
@@ -1014,6 +1016,12 @@ mod configured_backend_selection_tests {
                 ),
             )]
             .into_iter()
+            .map(|(key, value)| {
+                (
+                    key,
+                    carina_core::resource::PublicValue::admit(value).unwrap(),
+                )
+            })
             .collect(),
             attribute_spans: Default::default(),
         }

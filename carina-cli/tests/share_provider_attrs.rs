@@ -57,26 +57,26 @@ fn share_provider_attrs_resolves_default_tags() {
 
     let tags = &provider.default_tags;
     assert_eq!(
-        tags.get("ManagedBy"),
+        tags.get("ManagedBy").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String("carina".into()))),
     );
     assert_eq!(
-        tags.get("Project"),
+        tags.get("Project").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String("carina-rs".into()))),
     );
     assert_eq!(
-        tags.get("Repository"),
+        tags.get("Repository").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String(
             "carina-rs/infra".into()
         ))),
     );
     assert_eq!(
-        tags.get("Environment"),
+        tags.get("Environment").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String("dev".into()))),
         "Environment must come from the module-call argument; got {tags:?}",
     );
     assert_eq!(
-        tags.get("Component"),
+        tags.get("Component").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String("registry".into()))),
     );
 }

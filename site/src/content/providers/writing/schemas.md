@@ -214,8 +214,14 @@ values also support uniqueness.
 
 Elements containing secrets or unresolved values are excluded from duplicate
 comparison; known public elements in the same list are still checked.
-Environment values participate in comparison unless wrapped in `secret(env('NAME'))`.
-A secret wrapping the whole list is also excluded. Provider read-back, persisted state values, and
+Environment values are public and participate in duplicate comparison. A
+sensitive scalar can use `secret(env('NAME'))` at a literal map/struct field
+inside a resource's list element; that containing element is excluded from
+duplicate comparison. A call wrapping the whole list or used as a bare list
+element is a validation error. Calls are also forbidden in provider
+configuration and ordinary expressions; see the
+[security function reference](/reference/dsl/built-in-functions/#secret).
+Provider read-back, persisted state values, and
 wait-condition right-hand sides are not checked for uniqueness. List length
 constraints still apply in all these cases. `list()` and `unordered_list()`
 allow duplicates.
@@ -331,9 +337,10 @@ value that may resolve later. Literal prefixes, prefix expressions, ordinary
 identity expressions, written values, and when-present absence occupy distinct
 hash kinds. An absent required-mode identity cannot address an anonymous
 resource. An absent when-present identity is complete and cannot collide with
-any written value, including `""`. A written unknown, unavailable, placeholder,
-secret, or an expression containing such a leaf remains incomplete rather than
-becoming absent. During address migration, desired when-present absence matches
+any written value, including `""`. An unknown, unavailable or placeholder value,
+including one inside an expression, remains incomplete rather than becoming
+absent. A secret-authored scalar is also incomplete; it cannot be used inside
+another expression. During address migration, desired when-present absence matches
 only a state row where the same attribute or field is absent; it does not match
 an empty string or another written value. A concrete module argument can supply
 a written identity value.

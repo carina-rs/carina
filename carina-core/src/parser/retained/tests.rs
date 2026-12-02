@@ -11,60 +11,6 @@ fn config() -> ProviderContext {
 }
 
 #[test]
-fn merged_syntax_invalidates_the_shared_secrecy_index() {
-    let config = config();
-    let schemas = SchemaRegistry::new();
-    let first = crate::parser::parse_file(
-        "let first = mock.Resource { name = 'first' }",
-        Path::new("first.crn"),
-        &config,
-    )
-    .unwrap();
-    let second = crate::parser::parse_file(
-        "let second = mock.Resource { name = 'second' }",
-        Path::new("second.crn"),
-        &config,
-    )
-    .unwrap();
-    let first_location = first.parser_binding_metadata.syntax().expressions().roots()[0].location();
-    let second_location = second
-        .parser_binding_metadata
-        .syntax()
-        .expressions()
-        .roots()[0]
-        .location();
-    let mut report = judge_expressions(&first, &schemas, &config);
-    let second_report = judge_expressions(&second, &schemas, &config);
-    assert!(report.secrecy_at(first_location).is_some());
-    assert!(report.secrecy_at(second_location).is_none());
-    report.extend(second_report);
-    assert!(report.secrecy_at(first_location).is_some());
-    assert!(report.secrecy_at(second_location).is_some());
-}
-
-#[test]
-fn expressions_equality_includes_authored_secrecy_argument_roots() {
-    let parsed =
-        crate::parser::parse_file("let value = 'public'", Path::new("equality.crn"), &config())
-            .unwrap();
-    let location = parsed
-        .parser_binding_metadata
-        .syntax()
-        .expressions()
-        .roots()[0]
-        .location()
-        .clone();
-    let original = Expressions::<RelativeBindingName>::default();
-    let mut changed = original.clone();
-    changed.secrecy_argument_roots.insert(
-        ExpressionLocation::new(ExpressionInstance::Root, &location),
-        "argument".into(),
-    );
-    assert_eq!(original, original.clone());
-    assert_ne!(original, changed);
-}
-
-#[test]
 fn heterogeneous_record_keeps_its_field_constraint_checks() {
     let parsed =
         crate::parser::parse_and_resolve("let value = { label = 'x' inner = { leaf = 'bad' } }")
@@ -90,7 +36,7 @@ fn heterogeneous_record_keeps_its_field_constraint_checks() {
     );
     let error = check_type_expr_value_providerless(
         &expected,
-        &parsed.variables["value"],
+        parsed.variables["value"].as_value(),
         &config,
         (expression).ordinary().unwrap(),
     )
@@ -465,12 +411,15 @@ fn single_reference_interpolation_preserves_child_judgement_and_literal_folding(
                 );
             }
             if matches!(
-                (parsed.variables["direct"])
+                (parsed.variables["direct"].as_value())
                     .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
                     .map(|proof| proof.into_classification()),
                 Ok(crate::resource::knowledge::Classification::Known(_))
             ) {
-                assert_eq!(parsed.variables["wrapped"], parsed.variables["direct"]);
+                assert_eq!(
+                    parsed.variables["wrapped"].as_value(),
+                    parsed.variables["direct"].as_value()
+                );
             }
         }
     }
@@ -503,8 +452,12 @@ fn single_reference_interpolation_stringifies_non_string_scalars() {
         assert!(admit_expression(wrapped, &TypeExpr::Int).is_err());
         if let Some(expected) = expected {
             assert_eq!(
-                parsed.variables["wrapped"],
-                Value::Concrete(crate::resource::ConcreteValue::String(expected.into())),
+                parsed.variables["wrapped"].as_value(),
+                crate::resource::PublicValue::admit(Value::Concrete(
+                    crate::resource::ConcreteValue::String(expected.into())
+                ))
+                .unwrap()
+                .as_value(),
                 "{definition}"
             );
         }
@@ -584,7 +537,7 @@ fn literal_access_preserves_interpolation_judgement() {
         assert_eq!(
             check_type_expr_value_providerless(
                 &sink,
-                &parsed.variables["result"],
+                parsed.variables["result"].as_value(),
                 &config(),
                 (result).ordinary().unwrap()
             )
@@ -712,7 +665,7 @@ fn composite_collections_preserve_child_interpolation_judgements() {
             let expression = report.binding(&RelativeBindingName::new("result")).unwrap();
             let result = check_type_expr_value_providerless(
                 &sink,
-                &parsed.variables["result"],
+                parsed.variables["result"].as_value(),
                 &config(),
                 (expression).ordinary().unwrap(),
             )
@@ -1052,7 +1005,7 @@ fn boundary_value_check_enforces_binding_owned_admission() {
     let checked = crate::validation::typecheck::TypecheckProviderContext::providerless(&context)
         .check_boundary_values_at(
             &TypeExpr::String,
-            &parsed.variables["result"],
+            parsed.variables["result"].as_value(),
             result.ordinary().unwrap(),
             crate::validation::deferred_types::ProviderTypeCheckSite::new(
                 location,
@@ -1096,7 +1049,6 @@ fn issue_4282_deferred_builtin_construction_matches_interpolation_admission() {
         "replace('a', 'b', src.name)",
         "trim(src.name)",
         "cidr_subnet(src.name, 4, 1)",
-        "secret(join('', [src.name, '-suffix']))",
         "split(',', src.name)[0]",
     ] {
         let (_, report) = source_schema_report(&format!(
@@ -1207,36 +1159,4 @@ fn condition_history_lookup_and_drop_use_heap_storage() {
     assert_eq!(snapshot.get(known), Some(true));
     assert_eq!(snapshot.get(missing), None);
     drop(snapshot);
-}
-
-#[test]
-fn structural_secrecy_is_lazy_and_owned_by_the_immutable_judged_graph() {
-    let config = config();
-    let schemas = SchemaRegistry::new();
-    let parsed = crate::parser::parse("let input = secret('value') ?? 'public'", &config).unwrap();
-    let judged = JudgedFile::new(parsed, &schemas, &config);
-    assert!(judged.secrecy.get().is_none());
-    assert!(judged.report().findings().is_empty());
-    assert!(
-        judged.secrecy.get().is_none(),
-        "type queries must not derive secrecy"
-    );
-
-    let secrecy = judged.secrecy();
-    assert_eq!(secrecy.findings().len(), 1);
-    assert_eq!(
-        secrecy.findings()[0].cause(),
-        &crate::secrecy::DerivationError::MixedAlternatives(crate::secrecy::MixedAlternatives {
-            operator: crate::secrecy::Alternatives::Coalesce,
-        })
-    );
-    assert!(std::ptr::eq(secrecy, judged.secrecy()));
-    let findings = secrecy.findings().to_vec();
-
-    let rejudged = JudgedFile::new(judged.into_file(), &schemas, &config);
-    assert!(
-        rejudged.secrecy.get().is_none(),
-        "a new graph must derive its own evidence"
-    );
-    assert_eq!(rejudged.secrecy().findings(), findings.as_slice());
 }

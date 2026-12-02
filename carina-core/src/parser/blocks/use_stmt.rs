@@ -2,6 +2,7 @@
 //!
 //! Extracted from `parser/mod.rs` per #2263 (part 2/2).
 
+use crate::parser::ParseErrorLeaf;
 use crate::parser::Rule;
 use crate::parser::ast::UseStatement;
 use crate::parser::context::{ParseContext, next_pair};
@@ -34,33 +35,35 @@ pub(in crate::parser) fn parse_use_expr(
         )?);
         let value_pair = next_pair(&mut attr_inner, "attribute value", "use expression")?;
         if !key.matches("source") {
-            return Err(ParseError::InvalidExpression {
+            return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line: attr_line,
                 message: format!("`use` block only accepts a `source` attribute, got `{key}`"),
-            });
+            }));
         }
         let value = parse_expression(value_pair, ctx)?
             .projection()
             .expect("materialized parser expression")
             .clone();
         let Value::Concrete(ConcreteValue::String(path)) = value else {
-            return Err(ParseError::InvalidExpression {
+            return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line: attr_line,
                 message: "`use` block `source` must be a string literal".to_string(),
-            });
+            }));
         };
         if source.is_some() {
-            return Err(ParseError::InvalidExpression {
+            return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line: attr_line,
                 message: "`use` block has more than one `source` attribute".to_string(),
-            });
+            }));
         }
         source = Some(path.into_plaintext());
     }
 
-    let path = source.ok_or_else(|| ParseError::InvalidExpression {
-        line,
-        message: "`use` block must have a `source` attribute".to_string(),
+    let path = source.ok_or_else(|| {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+            line,
+            message: "`use` block must have a `source` attribute".to_string(),
+        })
     })?;
 
     Ok(UseStatement::new_in_source(

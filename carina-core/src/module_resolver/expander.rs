@@ -1,7 +1,9 @@
 //! Module-call expansion, argument substitution, and intra-module
 //! reference rewriting.
 
+use crate::parser::ParseErrorLeaf;
 use crate::resource::ValueKind;
+use crate::validation::secret_uses::SecretUses;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -112,10 +114,10 @@ struct ModuleExpansionSource<'a> {
     source: Option<&'a str>,
     directory: Option<&'a crate::paths::ResolvedPath>,
     scope: Option<&'a ModuleInstanceScope>,
-    caller_scope: Option<&'a ModuleInstanceScope>,
     parent_call_path: Option<&'a crate::resource::ExpandedCompositionCallPath>,
     caller_judgements:
         &'a HashMap<crate::parser::DeclarationLocation, crate::parser::retained::JudgedExpr>,
+    caller_secret_uses: Arc<SecretUses<AbsoluteBindingAddress>>,
 }
 
 impl<'a> ModuleExpansionSource<'a> {
@@ -124,15 +126,16 @@ impl<'a> ModuleExpansionSource<'a> {
             crate::parser::DeclarationLocation,
             crate::parser::retained::JudgedExpr,
         >,
+        caller_secret_uses: &SecretUses<AbsoluteBindingAddress>,
     ) -> Self {
         Self {
             module: None,
             source: None,
             directory: None,
             scope: None,
-            caller_scope: None,
             parent_call_path: None,
             caller_judgements,
+            caller_secret_uses: Arc::new(caller_secret_uses.clone()),
         }
     }
 }
@@ -176,9 +179,9 @@ struct ExpansionInput<'a> {
     source: Option<String>,
     directory: Option<crate::paths::ResolvedPath>,
     scope: ModuleInstanceScope,
-    caller_scope: Option<ModuleInstanceScope>,
     parent_call_path: Option<crate::resource::ExpandedCompositionCallPath>,
     caller_judgements: ExpansionJudgements<'a>,
+    caller_secret_uses: Arc<SecretUses<AbsoluteBindingAddress>>,
     binding_index: Option<ExpansionBindings<'a>>,
 }
 
@@ -262,7 +265,7 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
                 instance_prefix,
                 binding_index,
                 resolved_bindings,
-                ModuleExpansionSource::imported(&ref_check.0),
+                ModuleExpansionSource::imported(&ref_check.judgements, &ref_check.secret_uses),
             )
             .map_err(|error| error.with_failing_call(call.id().clone()))?;
         if let Some(error) =
@@ -289,7 +292,7 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
                 instance_prefix,
                 binding_index,
                 resolved_bindings,
-                ModuleExpansionSource::imported(&ref_check.0),
+                ModuleExpansionSource::imported(&ref_check.judgements, &ref_check.secret_uses),
             )
             .map_err(|error| vec![error.with_failing_call(call.id().clone())])?;
         let errors = super::resolver::deferred_for_body_errors(&expanded)
@@ -336,9 +339,9 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
             source: expansion_source.source.map(str::to_string),
             directory: expansion_source.directory.cloned(),
             scope,
-            caller_scope: expansion_source.caller_scope.cloned(),
             parent_call_path: expansion_source.parent_call_path.cloned(),
             caller_judgements: ExpansionJudgements::Borrowed(expansion_source.caller_judgements),
+            caller_secret_uses: expansion_source.caller_secret_uses,
             binding_index: binding_index.map(ExpansionBindings::Borrowed),
         };
         #[cfg(feature = "test-utils")]
@@ -465,9 +468,9 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
             source: input.source.as_deref(),
             directory: input.directory.as_ref(),
             scope: Some(&input.scope),
-            caller_scope: input.caller_scope.as_ref(),
             parent_call_path: input.parent_call_path.as_ref(),
             caller_judgements: input.caller_judgements.get(),
+            caller_secret_uses: Arc::clone(&input.caller_secret_uses),
         };
         let call_source_file = call.source_file();
         let call_source_path = crate::utils::normalize_source_path(call_source_file)
@@ -638,6 +641,8 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
                         .map_err(contextualize_access_error)?
                 };
                 let next = ModuleArgument::from_substituted(next, next_access)
+                    .map_err(ArgumentSubstitutionError::from)
+                    .map_err(contextualize_access_error)?
                     .combine_origin(current.argument.value_origin.clone());
                 let caller_reference = current.caller_reference.clone().or_else(|| {
                     module_parameter_postfix(current.walker_value(), &snapshot).and_then(
@@ -734,10 +739,10 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
             })
             .collect::<Result<_, _>>()
             .map_err(|error: crate::parser::retained::MissingEvidence| {
-                ModuleError::Parse(ParseError::InvalidExpression {
+                ModuleError::Parse(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line: call_line,
                     message: error.to_string(),
-                })
+                }))
             })?;
 
         // Type-check argument values against declared types
@@ -757,10 +762,10 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
             let Some(resolved_parameter) =
                 crate::validation::resolve_parameter_type_for_check(type_expr, self.config())
                     .map_err(|error| {
-                        ModuleError::Parse(ParseError::InvalidExpression {
+                        ModuleError::Parse(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                             line,
                             message: error.to_string(),
-                        })
+                        }))
                     })?
             else {
                 continue;
@@ -978,7 +983,10 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
                     (
                         name.clone(),
                         ResolvedArgument::<RelativeBindingName> {
-                            argument: ModuleArgument::new(placeholder),
+                            argument: ModuleArgument::new(
+                                crate::resource::PublicValue::admit(placeholder)
+                                    .expect("neutral parameter placeholder is public"),
+                            ),
                             origin: ArgumentOrigin::Defaulted,
                             caller_reference: None,
                             forwarded_from_enclosing_parameter: false,
@@ -1023,6 +1031,25 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
         instance
             .parser_binding_metadata
             .syntax
+            .instantiate_secret_outputs(module_instance_scope.binding_identity());
+        instance
+            .parser_binding_metadata
+            .syntax
+            .instantiate_secret_arguments(
+                &input.caller_secret_uses,
+                authored_call.id(),
+                module_instance_scope.binding_identity(),
+                module.arguments.iter().map(|argument| {
+                    (
+                        argument.name.clone(),
+                        module_instance_scope
+                            .resolve(RelativeBindingName::new(argument.name.as_str())),
+                    )
+                }),
+            );
+        instance
+            .parser_binding_metadata
+            .syntax
             .expressions_mut()
             .bind_arguments(
                 &module_instance_scope,
@@ -1039,30 +1066,6 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
             .syntax
             .expressions_mut()
             .substitute_projections(module_scope_resolver.arguments);
-        instance
-            .parser_binding_metadata
-            .syntax
-            .expressions_mut()
-            .retain_secrecy_arguments(
-                &module_instance_scope,
-                authored_call,
-                expansion_source.caller_scope,
-                module
-                    .arguments
-                    .iter()
-                    .map(|argument| (argument.name.as_str(), argument.default.as_ref())),
-            );
-        instance
-            .parser_binding_metadata
-            .syntax
-            .expressions_mut()
-            .retain_secrecy_call(
-                call.binding_name
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| call.module_name.clone()),
-                call.id().declaration_location().clone(),
-            );
         crate::parser::retained::judge_configuration(&mut instance, self.schemas, self.config());
 
         let ModuleScopeResolver {
@@ -1159,9 +1162,16 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
             source: Some(child_source),
             directory: Some(child_directory),
             scope: child_scope,
-            caller_scope: Some(input.scope.clone()),
             parent_call_path: Some(prepared.expanded_call_path.clone()),
             caller_judgements: ExpansionJudgements::Shared(prepared.instance_judgements.clone()),
+            caller_secret_uses: Arc::new(
+                prepared
+                    .instance
+                    .parser_binding_metadata
+                    .syntax()
+                    .secret_uses()
+                    .clone(),
+            ),
             binding_index: Some(ExpansionBindings::Shared(
                 prepared.nested_binding_index.clone(),
             )),
@@ -1406,7 +1416,7 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
                     composition_attrs.insert(
                         attr_param.name.clone(),
                         crate::resource::LiveCompositionAttribute::from_value_with_static_type(
-                            substituted,
+                            crate::resource::PublicValue::admit(substituted)?,
                             declared_type,
                         )
                         .with_source_argument(source_argument),
@@ -1429,7 +1439,7 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
                     let recorded = match argument.value_ref() {
                         StructuralOperandRef::Value(value) => {
                             crate::resource::LiveCompositionArgument::from_value_with_static_type(
-                                value.clone(),
+                                crate::resource::PublicValue::admit(value.clone())?,
                                 static_type.clone(),
                                 argument.origin,
                             )
@@ -1439,7 +1449,7 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
                             access_base,
                         } => {
                             crate::resource::LiveCompositionArgument::from_handle_with_static_type(
-                                access_base.clone(),
+                                crate::resource::PublicValue::admit(access_base.clone())?,
                                 static_type.clone(),
                                 handle.clone(),
                                 argument.origin,
@@ -1449,7 +1459,7 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
                             name: _,
                             access_base,
                         } => crate::resource::LiveCompositionArgument::from_value_with_static_type(
-                            access_base.clone(),
+                            crate::resource::PublicValue::admit(access_base.clone())?,
                             static_type.clone(),
                             argument.origin,
                         ),
@@ -1653,8 +1663,9 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
             call,
             &expanded_call,
             instance_prefix,
-            &super::resolver::RefCheckWitness(
-                call.arguments()
+            &super::resolver::RefCheckWitness {
+                judgements: call
+                    .arguments()
                     .filter_map(|(name, _)| {
                         call.id().argument_value_location(name).map(|location| {
                             (
@@ -1664,7 +1675,8 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
                         })
                     })
                     .collect(),
-            ),
+                secret_uses: SecretUses::default(),
+            },
             None,
             None,
         )
@@ -1772,7 +1784,7 @@ fn resolve_nested_module_call(
                 .access_base()
                 .map(|base| resolver.resolve_value(base, ArgumentSubstitutionPosition::AccessBase))
                 .transpose()?;
-            Ok(ModuleArgument::from_substituted(value, access_base))
+            ModuleArgument::from_substituted(value, access_base).map_err(Into::into)
         }
 
         StructuralOperandRef::Handle {
@@ -2883,7 +2895,7 @@ fn resolve_module_binding_uses<P: TypeResolutionPolicy>(
                         name,
                         diagnostic: _,
                     },
-                )) = value.as_ref()
+                )) = value.as_ref().as_value()
                 {
                     Some(name)
                 } else {
@@ -2914,7 +2926,9 @@ fn resolve_module_binding_uses<P: TypeResolutionPolicy>(
                     parameter_name.and_then(|name| resolver.arguments.arguments.get(name));
                 match parameter.map(|argument| argument.value_ref()) {
                     Some(StructuralOperandRef::Value(value)) => BareBindingSource::Value {
-                        value: std::sync::Arc::new(value.clone()),
+                        value: std::sync::Arc::new(crate::resource::PublicValue::admit(
+                            value.clone(),
+                        )?),
                         declared_type: declared_type.clone(),
                     },
                     Some(StructuralOperandRef::Handle {
@@ -2927,11 +2941,15 @@ fn resolve_module_binding_uses<P: TypeResolutionPolicy>(
                         name: _,
                         access_base,
                     }) => BareBindingSource::Value {
-                        value: std::sync::Arc::new(access_base.clone()),
+                        value: std::sync::Arc::new(crate::resource::PublicValue::admit(
+                            access_base.clone(),
+                        )?),
                         declared_type: declared_type.clone(),
                     },
                     None => BareBindingSource::Value {
-                        value: std::sync::Arc::new(resolve_plain_module_value(value, resolver)?),
+                        value: std::sync::Arc::new(crate::resource::PublicValue::admit(
+                            resolve_plain_module_value(value, resolver)?,
+                        )?),
                         declared_type: declared_type.clone(),
                     },
                 }
@@ -2946,7 +2964,9 @@ fn resolve_module_binding_uses<P: TypeResolutionPolicy>(
                     name: _,
                     access_base,
                 }) => BareBindingSource::Value {
-                    value: std::sync::Arc::new(access_base.clone()),
+                    value: std::sync::Arc::new(crate::resource::PublicValue::admit(
+                        access_base.clone(),
+                    )?),
                     declared_type: None,
                 },
                 Some(
@@ -3705,14 +3725,16 @@ fn expand_module_composition(
                     match forwarded_handle {
                         Some((parameter, handle, access_base)) => {
                             crate::resource::LiveCompositionArgument::from_handle_with_static_type(
-                                access_base.clone(),
+                                crate::resource::PublicValue::admit(access_base.clone())?,
                                 declared_type.clone(),
                                 handle.clone().with_alias(parameter),
                                 origin,
                             )
                         }
                         None => crate::resource::LiveCompositionArgument::from_value(
-                            resolve_plain_module_value(value, resolver)?,
+                            crate::resource::PublicValue::admit(resolve_plain_module_value(
+                                value, resolver,
+                            )?)?,
                             declared_type.clone(),
                             origin,
                         ),
@@ -3722,10 +3744,10 @@ fn expand_module_composition(
                     handle,
                     access_base,
                 } => crate::resource::LiveCompositionArgument::from_handle_with_static_type(
-                    resolver.resolve_plain_value(
+                    crate::resource::PublicValue::admit(resolver.resolve_plain_value(
                         access_base,
                         ArgumentSubstitutionPosition::AccessBase,
-                    )?,
+                    )?)?,
                     declared_type.clone(),
                     resolver.resolve_structural_handle(handle)?,
                     origin,
@@ -3741,7 +3763,7 @@ fn expand_module_composition(
                     match substituted.value_ref() {
                         StructuralOperandRef::Value(value) => {
                             crate::resource::LiveCompositionArgument::from_value(
-                                value.clone(),
+                                crate::resource::PublicValue::admit(value.clone())?,
                                 declared_type.clone(),
                                 origin,
                             )
@@ -3751,7 +3773,7 @@ fn expand_module_composition(
                             access_base,
                         } => {
                             crate::resource::LiveCompositionArgument::from_handle_with_static_type(
-                                access_base.clone(),
+                                crate::resource::PublicValue::admit(access_base.clone())?,
                                 declared_type.clone(),
                                 handle.clone().with_alias(parameter),
                                 origin,
@@ -3761,7 +3783,7 @@ fn expand_module_composition(
                             access_base: forwarded_access_base,
                             ..
                         } => crate::resource::LiveCompositionArgument::from_value(
-                            forwarded_access_base.clone(),
+                            crate::resource::PublicValue::admit(forwarded_access_base.clone())?,
                             declared_type.clone(),
                             origin,
                         ),
@@ -4339,7 +4361,7 @@ impl ArgumentSubstitutionError {
                 parse_error: Some(Box::new(ParseError::AtElement(Box::new(
                     crate::parser::Located::new(
                         location.clone(),
-                        ParseError::InsideSecret { line },
+                        ParseError::Leaf(ParseErrorLeaf::InsideSecret { line }),
                     ),
                 )))),
             },
@@ -4409,7 +4431,9 @@ pub(super) fn substitute_arguments(
                     (
                         name.clone(),
                         ResolvedArgument {
-                            argument: ModuleArgument::new(value.clone()),
+                            argument: ModuleArgument::new(
+                                crate::resource::PublicValue::admit(value.clone()).unwrap(),
+                            ),
                             origin: ArgumentOrigin::Defaulted,
                             caller_reference: None,
                             forwarded_from_enclosing_parameter: false,
@@ -4748,6 +4772,17 @@ fn rewrite_binding_prefix(
     binding.remap_instance_prefix(prefix, &new_prefix)
 }
 
+impl From<crate::resource::SecretInPublicPosition> for ArgumentSubstitutionError {
+    fn from(error: crate::resource::SecretInPublicPosition) -> Self {
+        Self::Evaluation {
+            source_file: None,
+            line: 0,
+            message: error.into(),
+            parse_error: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4877,13 +4912,11 @@ mod tests {
         use crate::resource::{DeferredValue, Value};
         let value: ModuleResolvedValue =
             crate::resource::Value::Deferred(crate::resource::DeferredValue::Secret(
-                Box::new(crate::resource::Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String(
-                        "private-depth".into(),
-                    )))
-                    .into(),
-                )))
-                .into(),
+                crate::resource::SecretPayload::from_observation(crate::resource::Value::Deferred(
+                    DeferredValue::Secret(crate::resource::SecretPayload::from_observation(
+                        Value::Concrete(ConcreteValue::String("private-depth".into())),
+                    )),
+                )),
             ));
         let config = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
         for result in [
@@ -4913,7 +4946,8 @@ mod tests {
         )
         .unwrap();
         let argument = crate::resource::AuthoredLiveCompositionArgument::from_value(
-            parsed.variables["result"].clone(),
+            crate::resource::PublicValue::admit(parsed.variables["result"].as_value().clone())
+                .unwrap(),
             crate::validation::resolve_consumer_static_type_for_signature(
                 &crate::parser::TypeExpr::Int,
                 &config,
@@ -4980,7 +5014,7 @@ mod tests {
                         "instance",
                         None,
                         None,
-                        ModuleExpansionSource::imported(&HashMap::new()),
+                        ModuleExpansionSource::imported(&HashMap::new(), &SecretUses::default()),
                     )
                     .unwrap();
                 let DeferredForBody::ModuleCall(call) =
@@ -5174,7 +5208,10 @@ mod tests {
                             name.to_owned(),
                             ResolvedArgument {
                                 argument: ModuleArgument::new(
-                                    Value::resource_ref(name, "id", vec![]).resolve_root(&root),
+                                    crate::resource::PublicValue::admit(
+                                        Value::resource_ref(name, "id", vec![]).resolve_root(&root),
+                                    )
+                                    .unwrap(),
                                 ),
                                 origin: ArgumentOrigin::Defaulted,
                                 caller_reference: None,

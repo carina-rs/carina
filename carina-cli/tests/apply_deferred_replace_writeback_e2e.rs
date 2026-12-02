@@ -353,7 +353,8 @@ fn deferred_replace_plan_file(project: &Path, state: &StateFile) -> PlanFile {
                 "path".to_string(),
                 Value::Concrete(ConcreteValue::String("carina.state.json".into())),
             )]))
-            .into(),
+            .try_into()
+            .unwrap(),
             attribute_spans: Default::default(),
         })
         .into(),
@@ -498,7 +499,8 @@ fn apply_saved_plan_deposed_delete_renders_state_file_attributes() {
                 "path".to_string(),
                 Value::Concrete(ConcreteValue::String("carina.state.json".into())),
             )]))
-            .into(),
+            .try_into()
+            .unwrap(),
             attribute_spans: Default::default(),
         })
         .into(),

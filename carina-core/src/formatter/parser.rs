@@ -1,5 +1,6 @@
 //! Pest parser for the formatter grammar
 
+use crate::parser::ParseErrorLeaf;
 use pest::Parser;
 use pest_derive::Parser;
 
@@ -62,10 +63,19 @@ pub(super) fn parse_preprocessed(
 ) -> Result<pest::iterators::Pairs<'_, Rule>, FormatParseError> {
     let syntax = crate::parser::preprocess_file(source.authored_source())
         .and_then(|file| file.parse().map(|_| ()));
-    if let Err(error @ crate::parser::ParseError::RequireOutsideArguments { .. }) = syntax {
+    if let Err(
+        error @ crate::parser::ParseError::Leaf(ParseErrorLeaf::RequireOutsideArguments { .. }),
+    ) = syntax
+    {
         let range = error.diagnostic_range().expect("syntax keyword range");
         return Err(FormatParseError {
-            message: error.diagnostic_message(),
+            message: error
+                .diagnostics(None, crate::parser::ParseDiagnosticStyle::Machine)
+                .into_iter()
+                .next()
+                .expect("one require keyword diagnostic")
+                .message()
+                .to_owned(),
             line: range.start_line,
             column: range.start_column,
         });

@@ -20,6 +20,7 @@ use crate::eval_value::{
     UnexpandedResourceHandle, UnexpandedStructuralHandle, UnexpandedStructuralHandleKind,
     UnexpandedStructuralHandleMetadata,
 };
+use crate::parser::ParseErrorLeaf;
 use crate::provider_source::ProviderSource;
 use crate::resource::{
     AbsoluteBindingAddress, BindingAddress, ConcreteValue, DataSource, DeferredValue, Directives,
@@ -29,7 +30,6 @@ use crate::resource::{
     Resource, ResourceId, ResourceIdentity, ResourceIdentityError, RootScope, SavedModuleSource,
     StructuralOperand, StructuralOperandRef, UnboundLoopTemplate, Value, ValueKind,
 };
-use crate::secrecy::{ChildSecrecy, TemplateEvidence, TemplateSecrecy};
 use crate::static_type::{ConsumerStaticType, ExportStaticType};
 use crate::version_constraint::VersionConstraint;
 use indexmap::IndexMap;
@@ -581,12 +581,9 @@ pub struct DeferredForExpression<
     pub binding: ForBinding,
     template_resource: DeferredForTemplateResource<S, T, B, D>,
     deferred_effect_id: ResolvedResourceId,
-    secrecy: TemplateSecrecy,
 }
 
-// Admission metadata is excluded from value equality, just as a resource's
-// authored slots are. Saved-plan round trips keep their existing value semantics
-// even though their in-memory secrecy is unavailable.
+// Authored slot metadata is excluded from resource value equality.
 impl<S: PartialEq, P: ValueKind, T: ValueKind, B: BindingAddress, D: PartialEq> PartialEq
     for DeferredForExpression<S, P, T, B, D>
 {
@@ -599,7 +596,6 @@ impl<S: PartialEq, P: ValueKind, T: ValueKind, B: BindingAddress, D: PartialEq> 
             binding,
             template_resource,
             deferred_effect_id,
-            secrecy: _secrecy,
         } = self;
         let Self {
             location: other_location,
@@ -609,7 +605,6 @@ impl<S: PartialEq, P: ValueKind, T: ValueKind, B: BindingAddress, D: PartialEq> 
             binding: other_binding,
             template_resource: other_resource,
             deferred_effect_id: other_effect_id,
-            secrecy: _other_secrecy,
         } = other;
         (
             location,
@@ -663,7 +658,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<
             binding,
             template_resource: _,
             deferred_effect_id: _,
-            secrecy,
         } = self;
         DeferredForExpression::from_template_resource(
             location,
@@ -672,7 +666,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<
             iterable,
             binding,
             DeferredForTemplateResource::new(resource),
-            secrecy,
         )
     }
 
@@ -693,7 +686,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<
             iterable,
             binding,
             template_resource,
-            TemplateSecrecy::default(),
         )
     }
 
@@ -704,7 +696,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<
         iterable: Value<P, B>,
         binding: ForBinding,
         template_resource: DeferredForTemplateResource<S, T, B, D>,
-        secrecy: TemplateSecrecy,
     ) -> Self {
         let template_resource = template_resource.into_materialized_for_target(&target);
         let deferred_effect_id = deferred_effect_id(&target, &template_resource);
@@ -716,7 +707,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<
             binding,
             template_resource,
             deferred_effect_id,
-            secrecy,
         }
     }
 
@@ -750,14 +740,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<
 
     pub fn template_resource(&self) -> &DeferredForTemplateResource<S, T, B, D> {
         &self.template_resource
-    }
-
-    pub fn secrecy(&self) -> &TemplateSecrecy {
-        &self.secrecy
-    }
-
-    pub(crate) fn attach_template_evidence(&mut self, evidence: Arc<TemplateEvidence>) {
-        self.secrecy = TemplateSecrecy::Derived(evidence);
     }
 
     pub fn template_resource_binding(&self) -> Option<&str> {
@@ -829,7 +811,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress> DeferredForExpression<S, 
             binding,
             template_resource,
             deferred_effect_id: _,
-            secrecy,
         } = self;
         DeferredForExpression::from_template_resource(
             location,
@@ -838,7 +819,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress> DeferredForExpression<S, 
             iterable,
             binding,
             template_resource.map_resource(|resource| resource.with_dependency_phase(())),
-            secrecy,
         )
     }
 }
@@ -1152,7 +1132,7 @@ impl<B: BindingAddress> ParsedDeferredForExpression<ParserPlaceholder, B> {
                 let substitute = |value: Value<ParserPlaceholder, B>| {
                     let value = value
                         .try_map_placeholder(&mut |placeholder| {
-                            Ok::<_, std::convert::Infallible>(match placeholder {
+                            Ok::<_, crate::resource::SecretInPublicPosition>(match placeholder {
                                 ParserPlaceholder::Loop(LoopSlot::Value) => item.clone(),
                                 ParserPlaceholder::Loop(LoopSlot::Index) => Value::Concrete(
                                     ConcreteValue::Int(index.expect("indexed binding")),
@@ -1165,7 +1145,7 @@ impl<B: BindingAddress> ParsedDeferredForExpression<ParserPlaceholder, B> {
                                 other => Value::Deferred(DeferredValue::Placeholder(other)),
                             })
                         })
-                        .unwrap_or_else(|never| match never {});
+                        .expect("loop placeholder substitution preserves public values");
                     Ok::<_, std::convert::Infallible>(crate::resource::Substituted::new(
                         value.canonicalize(),
                         crate::resource::ArgumentValueOrigin::Explicit,
@@ -1308,7 +1288,7 @@ impl<B: BindingAddress> ParsedDeferredForExpression<ParserPlaceholder, B> {
                             .location()
                             .expect("deferred for expression must retain parser provenance")
                             .clone(),
-                        ParseError::DeferredForBodyUnsupported(Box::new(
+                        ParseError::Leaf(ParseErrorLeaf::DeferredForBodyUnsupported(Box::new(
                             DeferredForBodyUnsupportedError {
                                 line: location.line(),
                                 header,
@@ -1320,7 +1300,7 @@ impl<B: BindingAddress> ParsedDeferredForExpression<ParserPlaceholder, B> {
                                 phase_detail,
                                 value_keys_pending,
                             },
-                        )),
+                        ))),
                     )),
                 });
             }
@@ -1335,7 +1315,7 @@ impl<B: BindingAddress> ParsedDeferredForExpression<ParserPlaceholder, B> {
                             .location()
                             .expect("deferred for expression must retain parser provenance")
                             .clone(),
-                        ParseError::DeferredForBodyUnsupported(Box::new(
+                        ParseError::Leaf(ParseErrorLeaf::DeferredForBodyUnsupported(Box::new(
                             DeferredForBodyUnsupportedError {
                                 line: location.line(),
                                 header,
@@ -1347,7 +1327,7 @@ impl<B: BindingAddress> ParsedDeferredForExpression<ParserPlaceholder, B> {
                                 phase_detail,
                                 value_keys_pending,
                             },
-                        )),
+                        ))),
                     )),
                 });
             }
@@ -1359,7 +1339,6 @@ impl<B: BindingAddress> ParsedDeferredForExpression<ParserPlaceholder, B> {
             iterable,
             binding,
             template_resource,
-            TemplateSecrecy::default(),
         ))
     }
 }
@@ -1455,7 +1434,6 @@ impl<P: ValueKind, T: ValueKind> DeferredForExpression<ModuleSource, P, T, Absol
             binding: _binding,
             template_resource,
             deferred_effect_id,
-            secrecy: _secrecy,
         } = self;
         match target {
             DeferredForTarget::Bound(bound) => {
@@ -1515,7 +1493,6 @@ impl<P: ValueKind, T: ValueKind, D>
             binding,
             mut template_resource,
             deferred_effect_id: _,
-            secrecy,
         } = expression;
         if let Some(root) = location.source_root() {
             T::make_directive_sources_relative(template_resource.directives_mut(), &root);
@@ -1528,7 +1505,6 @@ impl<P: ValueKind, T: ValueKind, D>
             binding,
             template_resource
                 .map_resource(Resource::<SavedModuleSource, T, AbsoluteBindingAddress, D>::from),
-            secrecy,
         )
     }
 }
@@ -1863,7 +1839,6 @@ where
             wire.iterable,
             wire.binding,
             template_resource,
-            TemplateSecrecy::Unavailable(crate::secrecy::TemplateEvidenceUnavailable::SavedPlan),
         ))
     }
 }
@@ -1950,7 +1925,6 @@ impl<S, B: BindingAddress> DeferredForExpression<S, ParserPlaceholder, ParserPla
             binding,
             template_resource,
             deferred_effect_id: _,
-            secrecy,
         } = self;
         let template_resource = template_resource.try_map_resource(|resource| {
             resource.into_loop_template(schemas, element_type.as_ref())
@@ -1962,7 +1936,6 @@ impl<S, B: BindingAddress> DeferredForExpression<S, ParserPlaceholder, ParserPla
             iterable.into_expanded()?,
             binding,
             template_resource,
-            secrecy,
         ))
     }
 }
@@ -1978,10 +1951,6 @@ pub struct ShapeMismatch {
 pub enum DeferredForExpansionError {
     #[error(transparent)]
     ForKey(#[from] crate::resource::ForKeyError),
-    #[error(transparent)]
-    TemplateSecrecy(#[from] crate::secrecy::TemplateEvidenceMismatch),
-    #[error(transparent)]
-    ChildSecrecy(#[from] crate::secrecy::ChildEvidenceInsertError),
     #[error(transparent)]
     UnavailableSecret(#[from] crate::resource::UnavailableSecretError),
     #[error(transparent)]
@@ -2048,7 +2017,9 @@ impl DeferredForExpansionError {
                 expression,
                 error,
             },
-            error @ (crate::resolver::ResolutionError::Context { .. }
+            error @ (crate::resolver::ResolutionError::SecretInPublicPosition(_)
+            | crate::resolver::ResolutionError::CollectionPayload(_)
+            | crate::resolver::ResolutionError::Context { .. }
             | crate::resolver::ResolutionError::AdmissionConstraints(_)) => Self::Evaluation {
                 line,
                 expression,
@@ -2661,7 +2632,7 @@ pub struct ArgumentParameter<
 > {
     pub name: String,
     pub static_type: T,
-    pub default: Option<Value<P, B>>,
+    pub default: Option<crate::resource::PublicValue<P, B>>,
     /// Optional description (from block form)
     pub description: Option<String>,
     /// Optional validation blocks (from block form). Multiple blocks are allowed.
@@ -2678,7 +2649,10 @@ impl<T, B: BindingAddress> ArgumentParameter<T, ParserPlaceholder, B> {
         Ok(ArgumentParameter {
             name: self.name,
             static_type: self.static_type,
-            default: self.default.map(Value::into_expanded).transpose()?,
+            default: self
+                .default
+                .map(crate::resource::PublicValue::into_expanded)
+                .transpose()?,
             description: self.description,
             validations: self
                 .validations
@@ -3121,7 +3095,7 @@ pub enum BoundaryExpression<
     P: ValueKind = ParserPlaceholder,
     B: BindingAddress = RelativeBindingName,
 > {
-    Value(Value<P, B>),
+    Value(crate::resource::PublicValue<P, B>),
     Handle(UnexpandedResourceHandle<B>),
 }
 
@@ -3139,8 +3113,10 @@ impl<P: ValueKind, B: BindingAddress> BoundaryExpression<P, B> {
         }
     }
 }
-impl<P: ValueKind, B: BindingAddress> From<Value<P, B>> for BoundaryExpression<P, B> {
-    fn from(value: Value<P, B>) -> Self {
+impl<P: ValueKind, B: BindingAddress> From<crate::resource::PublicValue<P, B>>
+    for BoundaryExpression<P, B>
+{
+    fn from(value: crate::resource::PublicValue<P, B>) -> Self {
         Self::Value(value)
     }
 }
@@ -3249,7 +3225,7 @@ impl<P: ValueKind, B: BindingAddress> AttributeParameter<TypeExpr, P, B> {
     pub(crate) fn dummy(
         name: String,
         type_expr: Option<TypeExpr>,
-        value: Option<Value<P, B>>,
+        value: Option<crate::resource::PublicValue<P, B>>,
     ) -> Self {
         let mut parameter = Self::new_in_source(
             name,
@@ -3386,7 +3362,9 @@ impl<P: ValueKind, B: BindingAddress> ParsedExportParam<P, B> {
         let mut parameter = Self::new_in_source(
             name,
             type_expr,
-            value.map(BoundaryExpression::Value),
+            value.map(|value| {
+                BoundaryExpression::Value(crate::resource::PublicValue::admit(value).unwrap())
+            }),
             SourceSpan::dummy(),
             ModuleCallId::test_dummy_in("test.crn").location,
         );
@@ -3444,7 +3422,7 @@ pub trait ExportParamLike<P: ValueKind = ParserPlaceholder, B: BindingAddress = 
     fn source_file(&self) -> &Path;
     fn source_span(&self) -> SourceSpan;
     fn type_check_location(&self) -> &super::DeclarationLocation;
-    fn replace_value(&mut self, value: Value<P, B>);
+    fn replace_value(&mut self, value: crate::resource::PublicValue<P, B>);
     fn type_expr_opt(&self) -> Option<&TypeExpr>;
     fn type_expr_opt_mut(&mut self) -> Option<&mut TypeExpr>;
     fn inference_failed(&self) -> bool;
@@ -3493,7 +3471,7 @@ impl<P: ValueKind + PartialEq, B: BindingAddress> ExportParamLike<P, B>
     fn source_span(&self) -> SourceSpan {
         self.source.span
     }
-    fn replace_value(&mut self, value: Value<P, B>) {
+    fn replace_value(&mut self, value: crate::resource::PublicValue<P, B>) {
         self.value = Some(BoundaryExpression::Value(value));
     }
     fn type_expr_opt(&self) -> Option<&TypeExpr> {
@@ -3927,7 +3905,7 @@ pub struct FnParam<B: BindingAddress = RelativeBindingName> {
     pub name: String,
     pub param_type: Option<TypeExpr>,
     pub type_span: Option<SourceSpan>,
-    pub default: Option<Value<ParserPlaceholder, B>>,
+    pub default: Option<crate::resource::PublicValue<ParserPlaceholder, B>>,
 }
 
 /// The body of a user-defined function: a value expression.
@@ -3935,7 +3913,7 @@ pub struct FnParam<B: BindingAddress = RelativeBindingName> {
 #[derive(Debug, Clone)]
 pub struct UserFunctionBody<B: BindingAddress = RelativeBindingName> {
     pub(crate) location: super::DeclarationLocation,
-    pub value: Value<ParserPlaceholder, B>,
+    pub value: crate::resource::PublicValue<ParserPlaceholder, B>,
     pub source_line: usize,
     /// Owning `.crn` file, stamped by the directory loader after parsing.
     pub source_file: Option<std::path::PathBuf>,
@@ -3953,7 +3931,11 @@ pub struct UserFunction<B: BindingAddress = RelativeBindingName> {
     /// Authored owner of parameter and return annotations, including orphan documents.
     pub annotation_source_file: Option<PathBuf>,
     /// Local let bindings inside the function body (name, expression)
-    pub local_lets: Vec<(String, Value<ParserPlaceholder, B>, usize)>,
+    pub local_lets: Vec<(
+        String,
+        crate::resource::PublicValue<ParserPlaceholder, B>,
+        usize,
+    )>,
     /// The body of the function
     pub body: UserFunctionBody<B>,
 }
@@ -3994,14 +3976,17 @@ impl<P: ValueKind, B: BindingAddress> ModuleArgument<P, B> {
         self.operand.value_ref()
     }
 
-    pub(crate) fn from_parts(value: Value<P, B>, access_base: Option<Value<P, B>>) -> Self {
+    pub(crate) fn from_parts(
+        value: crate::resource::PublicValue<P, B>,
+        access_base: Option<Value<P, B>>,
+    ) -> Self {
         Self {
             operand: StructuralOperand::from_value_with_access_base(value, access_base),
             value_origin: crate::resource::ArgumentValueOrigin::Explicit,
         }
     }
 
-    pub fn new(value: Value<P, B>) -> Self {
+    pub fn new(value: crate::resource::PublicValue<P, B>) -> Self {
         Self::from_parts(value, None)
     }
 
@@ -4013,7 +3998,7 @@ impl<P: ValueKind, B: BindingAddress> ModuleArgument<P, B> {
     pub(crate) fn from_substituted(
         value: crate::resource::Substituted<Value<P, B>>,
         access_base: Option<crate::resource::Substituted<Value<P, B>>>,
-    ) -> Self {
+    ) -> Result<Self, crate::resource::SecretInPublicPosition> {
         let (value, origin) = value.into_parts();
         let (access_base, origin) = match access_base {
             Some(access) => {
@@ -4022,10 +4007,16 @@ impl<P: ValueKind, B: BindingAddress> ModuleArgument<P, B> {
             }
             None => (None, origin),
         };
-        Self::from_parts(value, access_base).combine_origin(origin)
+        Ok(
+            Self::from_parts(crate::resource::PublicValue::admit(value)?, access_base)
+                .combine_origin(origin),
+        )
     }
 
-    pub(crate) fn with_access_base(value: Value<P, B>, access_base: Value<P, B>) -> Self {
+    pub(crate) fn with_access_base(
+        value: crate::resource::PublicValue<P, B>,
+        access_base: Value<P, B>,
+    ) -> Self {
         Self::from_parts(value, Some(access_base))
     }
 
@@ -4064,7 +4055,7 @@ impl<P: ValueKind, B: BindingAddress> ModuleArgument<P, B> {
         self.operand.try_visit_values(visit)
     }
 
-    pub(crate) fn try_rewrite<E>(
+    pub(crate) fn try_rewrite<E: From<crate::resource::SecretInPublicPosition>>(
         &mut self,
         rewrite: impl FnMut(&Value<P, B>) -> Result<Value<P, B>, E>,
     ) -> Result<(), E> {
@@ -4094,8 +4085,10 @@ impl<B: BindingAddress> ModuleArgument<ParserPlaceholder, B> {
     }
 }
 
-impl<P: ValueKind, B: BindingAddress> From<Value<P, B>> for ModuleArgument<P, B> {
-    fn from(value: Value<P, B>) -> Self {
+impl<P: ValueKind, B: BindingAddress> From<crate::resource::PublicValue<P, B>>
+    for ModuleArgument<P, B>
+{
+    fn from(value: crate::resource::PublicValue<P, B>) -> Self {
         Self::new(value)
     }
 }
@@ -4358,7 +4351,7 @@ pub struct PendingValueSlot {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum BareBindingSource<B: BindingAddress = RelativeBindingName> {
     Value {
-        value: Arc<Value<ParserPlaceholder, B>>,
+        value: Arc<crate::resource::PublicValue<ParserPlaceholder, B>>,
         declared_type: Option<Arc<TypeExpr>>,
     },
     Structural(UnexpandedStructuralHandle<B>),
@@ -5977,7 +5970,7 @@ impl ParserBindingMetadata<AbsoluteBindingAddress> {
 ))]
 pub struct ProviderConfig<P: ValueKind = NoPlaceholder, B: BindingAddress = RelativeBindingName> {
     pub name: String,
-    pub attributes: super::ConfigurationAttributes<Value<P, B>>,
+    pub attributes: super::ConfigurationAttributes<crate::resource::PublicValue<P, B>>,
     /// Default tags to apply to all resources that support tags.
     /// Extracted from `default_tags = { ... }` in the provider block.
     #[serde(
@@ -5985,7 +5978,7 @@ pub struct ProviderConfig<P: ValueKind = NoPlaceholder, B: BindingAddress = Rela
         skip_serializing_if = "IndexMap::is_empty",
         deserialize_with = "super::ConfigurationAttributes::deserialize_literal"
     )]
-    pub default_tags: super::ConfigurationAttributes<Value<P, B>>,
+    pub default_tags: super::ConfigurationAttributes<crate::resource::PublicValue<P, B>>,
     /// Provider source (e.g., "carina-rs/awscc", "github.com/carina-rs/carina-provider-awscc",
     /// or "file:///path/to/binary").
     /// Extracted from the provider block and not passed to the provider.
@@ -6003,7 +5996,7 @@ pub struct ProviderConfig<P: ValueKind = NoPlaceholder, B: BindingAddress = Rela
     /// drained and validated by the post-resolver finalize step. Invariant:
     /// empty after finalization. In-memory transit only — never serialized.
     #[serde(skip)]
-    pub unresolved_attributes: super::ConfigurationAttributes<Value<P, B>>,
+    pub unresolved_attributes: super::ConfigurationAttributes<crate::resource::PublicValue<P, B>>,
     /// The sole source of truth for whether this entry is default or named.
     /// `Some(name)` identifies a named instance declared via
     /// `let <name> = provider <kind> { ... }`; `None` identifies the default
@@ -6016,7 +6009,10 @@ pub struct ProviderConfig<P: ValueKind = NoPlaceholder, B: BindingAddress = Rela
 }
 
 impl<P: ValueKind, B: BindingAddress> ProviderConfig<P, B> {
-    pub(crate) fn try_map_value_stage<Q: ValueKind, E>(
+    pub(crate) fn try_map_value_stage<
+        Q: ValueKind,
+        E: From<crate::resource::SecretInPublicPosition>,
+    >(
         &self,
         map: &mut impl FnMut(&Value<P, B>) -> Result<Value<Q, B>, E>,
     ) -> Result<ProviderConfig<Q, B>, E> {
@@ -6030,12 +6026,17 @@ impl<P: ValueKind, B: BindingAddress> ProviderConfig<P, B> {
             unresolved_attributes,
             binding,
         } = self;
-        let mut section = |values: &super::ConfigurationAttributes<Value<P, B>>| {
-            values
-                .iter()
-                .map(|(key, value)| map(value).map(|value| (key.clone(), value)))
-                .collect::<Result<super::ConfigurationAttributes<_>, E>>()
-        };
+        let mut section =
+            |values: &super::ConfigurationAttributes<crate::resource::PublicValue<P, B>>| {
+                values
+                    .iter()
+                    .map(|(key, value)| {
+                        let value =
+                            crate::resource::PublicValue::admit(map(value)?).map_err(E::from)?;
+                        Ok((key.clone(), value))
+                    })
+                    .collect::<Result<super::ConfigurationAttributes<_>, E>>()
+            };
         Ok(ProviderConfig {
             name: name.clone(),
             attributes: section(attributes)?,
@@ -6093,14 +6094,18 @@ impl<B: BindingAddress> ProviderConfig<ParserPlaceholder, B> {
     ) -> Result<ProviderConfig<NoPlaceholder, B>, crate::resource::LeftoverPlaceholder> {
         Ok(ProviderConfig {
             name: self.name,
-            attributes: self.attributes.into_try_map(Value::into_expanded)?,
-            default_tags: self.default_tags.into_try_map(Value::into_expanded)?,
+            attributes: self
+                .attributes
+                .into_try_map(crate::resource::PublicValue::into_expanded)?,
+            default_tags: self
+                .default_tags
+                .into_try_map(crate::resource::PublicValue::into_expanded)?,
             source: self.source,
             version: self.version,
             revision: self.revision,
             unresolved_attributes: self
                 .unresolved_attributes
-                .into_try_map(Value::into_expanded)?,
+                .into_try_map(crate::resource::PublicValue::into_expanded)?,
             binding: self.binding,
         })
     }
@@ -6112,7 +6117,7 @@ pub struct BackendConfig<P: ValueKind = NoPlaceholder, B: BindingAddress = Relat
     /// Backend type (e.g., "s3", "gcs", "local")
     pub backend_type: String,
     /// Backend-specific attributes
-    pub attributes: super::ConfigurationAttributes<Value<P, B>>,
+    pub attributes: super::ConfigurationAttributes<crate::resource::PublicValue<P, B>>,
     /// Parser-authored source spans for attribute keys. Runtime and saved-plan
     /// representations deliberately omit this diagnostic-only metadata.
     #[serde(skip)]
@@ -6125,7 +6130,9 @@ impl<B: BindingAddress> BackendConfig<ParserPlaceholder, B> {
     ) -> Result<BackendConfig<NoPlaceholder, B>, crate::resource::LeftoverPlaceholder> {
         Ok(BackendConfig {
             backend_type: self.backend_type,
-            attributes: self.attributes.into_try_map(Value::into_expanded)?,
+            attributes: self
+                .attributes
+                .into_try_map(crate::resource::PublicValue::into_expanded)?,
             attribute_spans: self.attribute_spans,
         })
     }
@@ -6284,7 +6291,7 @@ pub struct InferredExportParam<
 > {
     pub name: String,
     pub static_type: ExportStaticType,
-    pub value: Option<Value<P, B>>,
+    pub value: Option<crate::resource::PublicValue<P, B>>,
     pub(crate) source: DeclarationSource,
 }
 
@@ -6303,7 +6310,7 @@ impl<P: ValueKind, B: BindingAddress> InferredExportParam<P, B> {
     pub(crate) fn from_parsed(
         parameter: &ParsedExportParam<P, B>,
         static_type: ExportStaticType,
-        value: Option<Value<P, B>>,
+        value: Option<crate::resource::PublicValue<P, B>>,
     ) -> Self {
         Self {
             name: parameter.name.clone(),
@@ -6321,7 +6328,9 @@ impl<P: ValueKind, B: BindingAddress> InferredExportParam<P, B> {
         Self {
             name: name.into(),
             static_type,
-            value,
+            value: value.map(|value| {
+                crate::resource::PublicValue::admit(value).expect("fixture export must be public")
+            }),
             source: DeclarationSource::default(),
         }
     }
@@ -6358,7 +6367,7 @@ impl<P: ValueKind + PartialEq, B: BindingAddress> ExportParamLike<P, B>
         &self.name
     }
     fn value(&self) -> Option<&Value<P, B>> {
-        self.value.as_ref()
+        self.value.as_ref().map(|value| value.as_value())
     }
     fn handle(&self) -> Option<&UnexpandedResourceHandle<B>> {
         None
@@ -6372,7 +6381,7 @@ impl<P: ValueKind + PartialEq, B: BindingAddress> ExportParamLike<P, B>
     fn source_span(&self) -> SourceSpan {
         self.source.span
     }
-    fn replace_value(&mut self, value: Value<P, B>) {
+    fn replace_value(&mut self, value: crate::resource::PublicValue<P, B>) {
         self.value = Some(value);
     }
     fn type_expr_opt(&self) -> Option<&TypeExpr> {
@@ -6432,7 +6441,7 @@ impl<B: BindingAddress> IntoExpandedExportParam<B> for InferredExportParam<Parse
             static_type,
             source,
             value: value
-                .map(Value::into_expanded)
+                .map(crate::resource::PublicValue::into_expanded)
                 .transpose()
                 .map_err(|error| error.in_export(name))?,
         })
@@ -6967,7 +6976,7 @@ pub struct File<
     pub resources: Vec<Resource<ModuleSource, P, B>>,
     pub data_sources: Vec<DataSource<ModuleSource, P, B>>,
     pub compositions: Vec<LiveComposition<P, B>>,
-    pub variables: IndexMap<String, Value<P, B>>,
+    pub variables: IndexMap<String, crate::resource::PublicValue<P, B>>,
     pub uses: Vec<UseStatement>,
     pub module_calls: Vec<ModuleCall<P, B>>,
     pub arguments: Vec<ArgumentParameter<TypeExpr, P, B>>,
@@ -7773,7 +7782,10 @@ where
             if let Some(value) = export.value() {
                 let mut value = value.clone();
                 value.map_absolute_bindings(map);
-                export.replace_value(value);
+                export.replace_value(
+                    crate::resource::PublicValue::admit(value)
+                        .expect("identity remapping preserves public exports"),
+                );
             }
         }
         if let Some(backend) = backend {
@@ -9080,7 +9092,10 @@ impl<E: IntoExpandedExportParam<AbsoluteBindingAddress>>
                 .into_iter()
                 .map(LiveComposition::into_expanded)
                 .collect::<Result<_, _>>()?,
-            variables: crate::resource::into_expanded_value_map(variables, None)?,
+            variables: variables
+                .into_iter()
+                .map(|(name, value)| value.into_expanded().map(|value| (name, value)))
+                .collect::<Result<_, _>>()?,
             uses,
             module_calls: module_calls
                 .into_iter()
@@ -9317,19 +9332,6 @@ impl<E> ExpandedFile<E> {
                     // Iterable is not a list or map — leave deferred
                 }
             }
-        }
-
-        // Insert into a private copy first so a failed hand-over leaves both
-        // the file and its attached graph unchanged.
-        if !expanded_resources.is_empty()
-            && let Some(inputs) = &self.authored_inputs
-            && let Ok(graph) = inputs.validated_secrecy()
-        {
-            let mut graph = graph.clone();
-            for child in &expanded_resources {
-                graph.insert_child(child)?;
-            }
-            self.attach_authored_inputs(inputs.with_validated_secrecy(graph));
         }
 
         // Remove parse-time warnings for mismatched entries (the new
@@ -9571,14 +9573,6 @@ fn deferred_iterable_kind<P: crate::resource::PlaceholderKind, B: BindingAddress
     }
 }
 
-pub(super) struct DeferredChildSecrecy(ChildSecrecy);
-
-impl DeferredChildSecrecy {
-    pub(super) fn into_inner(self) -> ChildSecrecy {
-        self.0
-    }
-}
-
 fn build_expanded_child<
     S: Clone,
     D: crate::resource::DeferredDependencyPhase<AbsoluteBindingAddress>,
@@ -9607,7 +9601,7 @@ fn build_expanded_child<
         deferred.root_bindings(),
         deferred.site().iterable_location,
     );
-    let mut resource = substitute_attrs(
+    let resource = substitute_attrs(
         resource,
         child.index(),
         child.key(),
@@ -9627,15 +9621,6 @@ fn build_expanded_child<
             }
         }
     })?;
-    let secrecy = match deferred.secrecy() {
-        TemplateSecrecy::Derived(evidence) => ChildSecrecy::Row(Arc::new(
-            evidence.instantiate_child(deferred, &child, &resource)?,
-        )),
-        TemplateSecrecy::Unavailable(reason) => ChildSecrecy::Unavailable(*reason),
-    };
-    resource
-        .authored_slots
-        .set_child_secrecy(DeferredChildSecrecy(secrecy));
     Ok(resource)
 }
 
@@ -9850,7 +9835,7 @@ fn normalize_substituted_value<B: BindingAddress>(
             | DeferredValue::ResolvedFunctionCall { args, .. },
         ) => {
             for arg in args.iter_mut() {
-                normalize_substituted_value(arg.walker_value_mut(), miss_policy)
+                arg.try_mutate_values(|value| normalize_substituted_value(value, miss_policy))
                     .map_err(nested_placeholder_error)?;
             }
         }
@@ -9886,7 +9871,7 @@ fn normalize_substituted_value<B: BindingAddress>(
                         || {
                             let mut resolved_default = default.as_ref().clone();
                             normalize_substituted_value(&mut resolved_default, miss_policy)?;
-                            Ok(resolved_default)
+                            Ok::<_, PlaceholderAccessError>(resolved_default)
                         },
                     )?;
                 }
@@ -10007,7 +9992,8 @@ fn normalize_substituted_lazily<B: BindingAddress>(
             | DeferredValue::ResolvedFunctionCall { args, .. },
         ) => {
             for argument in args {
-                normalize_substituted_lazily(argument.walker_value_mut())
+                argument
+                    .try_mutate_values(normalize_substituted_lazily)
                     .map_err(nested_placeholder_error)?;
             }
         }
@@ -10138,16 +10124,19 @@ mod substitute_placeholder_tests {
         let call = |value: &str| {
             AuthoredValue::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::upper,
-                args: vec![string(value).into()],
+                args: vec![string(value).try_into().unwrap()],
                 source_line: (0).into(),
             })
         };
-        let mut argument = ModuleArgument::with_access_base(call("value"), call("access"));
+        let mut argument = ModuleArgument::with_access_base(
+            crate::resource::PublicValue::admit(call("value")).unwrap(),
+            call("access"),
+        );
 
         argument
             .try_rewrite(|value| match value {
                 AuthoredValue::Deferred(DeferredValue::FunctionCall { args, .. }) => {
-                    Ok::<_, std::convert::Infallible>(args[0].walker_value().clone())
+                    Ok::<_, crate::resource::SecretInPublicPosition>(args[0].walker_value().clone())
                 }
                 other => Ok(other.clone()),
             })
@@ -10244,7 +10233,10 @@ mod substitute_placeholder_tests {
                     location: ModuleCallId::test_dummy_in("test.crn")
                         .declaration_location()
                         .clone(),
-                    value: Value::Concrete(ConcreteValue::Int(1)),
+                    value: crate::resource::PublicValue::admit(Value::Concrete(
+                        ConcreteValue::Int(1),
+                    ))
+                    .unwrap(),
                     source_line: 1,
                     source_file: None,
                 },
@@ -10265,7 +10257,10 @@ mod substitute_placeholder_tests {
             .insert(RelativeBindingName::new("structural_name"));
         parsed.variables.insert(
             "plain_value_name".to_string(),
-            Value::Concrete(ConcreteValue::String("literal".into())),
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "literal".into(),
+            )))
+            .unwrap(),
         );
 
         let names = parsed.structural_binding_names();
@@ -12017,5 +12012,15 @@ mod diagnostic_order_tests {
             })
             .unwrap();
         assert_eq!(seen, ["zulu", "alpha", "quartz", "bravo", "mango", "delta"]);
+    }
+}
+
+impl From<crate::resource::SecretInPublicPosition> for PlaceholderAccessError {
+    fn from(error: crate::resource::SecretInPublicPosition) -> Self {
+        Self {
+            line: 0,
+            message: error.to_string(),
+            absence: None,
+        }
     }
 }

@@ -15,14 +15,6 @@
     "child/arguments.crn": "arguments { prefix: String }\n",
     "child/main.crn": "mock.test.resource { name = 'x'  name_prefix = prefix }\n"
   },
-  "m1b_secret": {
-    "providers.crn": "provider mock {}\n",
-    "backend.crn": "backend local { path = 'carina.state.json' }\n",
-    "lets.crn": "",
-    "main.crn": "let c = use { source = './child' }\nc { prefix = secret('x') }\n",
-    "child/arguments.crn": "arguments { prefix: String }\n",
-    "child/main.crn": "mock.test.resource { name_prefix = prefix }\n"
-  },
   "m1c_parse": {
     "providers.crn": "provider mock {}\n",
     "backend.crn": "backend local { path = 'carina.state.json' }\n",

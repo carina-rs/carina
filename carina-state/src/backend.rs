@@ -1144,6 +1144,12 @@ mod tests {
                     ),
                 ]
                 .into_iter()
+                .map(|(key, value)| {
+                    (
+                        key,
+                        carina_core::resource::PublicValue::admit(value).unwrap(),
+                    )
+                })
                 .collect(),
                 attribute_spans: Default::default(),
             };

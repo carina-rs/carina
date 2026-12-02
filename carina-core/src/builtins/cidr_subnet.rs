@@ -153,14 +153,13 @@ mod tests {
         for (prefix, newbits, netnum) in [("private-token", 1, 0), ("10.0.0.0/16", -1, 0)] {
             let parsed = crate::parser::parse(
                 &format!(
-                    "let prefix = secret({})",
+                    "mock.test.fixture {{ prefix = secret({}) }}",
                     crate::parser::display_string_literal(prefix)
                 ),
                 &config,
             )
             .unwrap();
-            let value = parsed.variables["prefix"]
-                .clone()
+            let value = (parsed.resources[0].attributes["prefix"].clone())
                 .resolve_root(&crate::resource::RootScope::new())
                 .into_expanded()
                 .unwrap();
@@ -175,7 +174,7 @@ mod tests {
             )
             .unwrap_err();
             assert!(!error.contains(prefix), "{error}");
-            assert_eq!(error, crate::resource::INSIDE_SECRET_MESSAGE);
+            assert!(error.contains("secret-reference"));
         }
     }
 

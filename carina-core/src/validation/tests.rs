@@ -1,3 +1,4 @@
+use crate::parser::ParseErrorLeaf;
 use crate::test_utils::legacy_validate_resources as validate_resources;
 static TEST_OWNER: std::sync::LazyLock<crate::parser::SchemaTypeOwner> =
     std::sync::LazyLock::new(|| crate::parser::SchemaTypeOwner::Provider("test".into()));
@@ -454,8 +455,7 @@ fn single_reference_integer_interpolation_checks_resolved_string_constraints() {
         crate::parser::retained::admit_expression(expression, &expected),
         Ok(crate::parser::retained::ExpressionAdmission::DeferredInterpolation)
     );
-    let authored = parsed.variables["result"]
-        .clone()
+    let authored = (parsed.variables["result"].as_value().clone())
         .resolve_root(&RootScope::new())
         .into_expanded()
         .unwrap();
@@ -687,7 +687,6 @@ fn authored_expression_judges_coalesce_before_enclosing_reduction() {
         "['ok', ('present' ?? 42)][0]",
         "\"${'present' ?? 42}\"",
         "length({key = 'present' ?? 42})",
-        "secret('present' ?? 42)",
         "['present' ?? 42]",
         "{key = 'present' ?? 42}",
     ] {
@@ -702,28 +701,12 @@ fn authored_expression_judges_coalesce_before_enclosing_reduction() {
             .binding(&RelativeBindingName::new("result"))
             .unwrap()
             .static_type();
-        let expected_failure = if expression.starts_with("secret(") {
-            for rendered in [
-                result.as_ref().unwrap_err().to_string(),
-                format!("{result:?}"),
-            ] {
-                assert!(!rendered.contains("present"), "{rendered}");
-                assert!(!rendered.contains("42"), "{rendered}");
-            }
-            matches!(
-                result,
-                Err(crate::static_type::InferenceIssue::Failed(
-                    inference::InferenceError::IncompatibleCoalesceTypes { .. }
-                ))
-            )
-        } else {
-            matches!(
-                result,
-                Err(crate::static_type::InferenceIssue::Failed(
-                    inference::InferenceError::IncompatibleCoalesceTypes { .. }
-                ))
-            )
-        };
+        let expected_failure = matches!(
+            result,
+            Err(crate::static_type::InferenceIssue::Failed(
+                inference::InferenceError::IncompatibleCoalesceTypes { .. }
+            ))
+        );
         if !expected_failure {
             missed.push(format!("{expression}: {result:?}"));
         }
@@ -808,10 +791,8 @@ fn authored_expression_nested_operands_and_lexical_scopes_survive() {
 #[test]
 fn authored_expression_judgement_does_not_evaluate_lazy_or_secret_values() {
     const SECRET: &str = "expression-typing-secret-must-not-leak";
-    for source in [
-        "let result = 'present' ?? env('CARINA_UNSELECTED_I4255_MISSING')".to_string(),
-        format!("let result = 'present' ?? secret('{SECRET}')"),
-    ] {
+    {
+        let source = "let result = 'present' ?? env('CARINA_UNSELECTED_I4255_MISSING')".to_string();
         let parsed = crate::parser::parse_and_resolve(&source).unwrap();
         let report = crate::parser::retained::judge_expressions(
             &parsed,
@@ -820,8 +801,12 @@ fn authored_expression_judgement_does_not_evaluate_lazy_or_secret_values() {
         );
         assert!(report.findings().is_empty(), "{:?}", report.findings());
         assert_eq!(
-            parsed.variables["result"],
-            Value::Concrete(ConcreteValue::String("present".into()))
+            parsed.variables["result"].as_value(),
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "present".into()
+            )))
+            .unwrap()
+            .as_value()
         );
         let judged = report.binding(&RelativeBindingName::new("result")).unwrap();
         assert_eq!(judged.static_type().unwrap(), &TypeExpr::String);
@@ -908,7 +893,12 @@ fn module_arguments(
 ) -> indexmap::IndexMap<String, ModuleArgument> {
     values
         .into_iter()
-        .map(|(name, value)| (name, ModuleArgument::new(value)))
+        .map(|(name, value)| {
+            (
+                name,
+                ModuleArgument::new(crate::resource::PublicValue::admit(value).unwrap()),
+            )
+        })
         .collect()
 }
 
@@ -1276,7 +1266,11 @@ fn authored_binding_view(source: &str) -> crate::config_loader::AuthoredBindingV
 fn ref_walker_does_not_inherit_function_result_sink_for_arguments() {
     let value = Value::Deferred(DeferredValue::FunctionCall {
         name: crate::builtins::BuiltinFunction::upper,
-        args: vec![Value::resource_ref("source".to_string(), "value".to_string(), vec![]).into()],
+        args: vec![
+            Value::resource_ref("source".to_string(), "value".to_string(), vec![])
+                .try_into()
+                .unwrap(),
+        ],
         source_line: (0).into(),
     });
     let result_type = TypeExpr::String;
@@ -1299,7 +1293,7 @@ fn ref_walker_does_not_inherit_function_result_sink_for_arguments() {
     );
 }
 
-fn validate_resource_ref_types_for_test<
+pub(super) fn validate_resource_ref_types_for_test<
     E: crate::parser::ExportParamLike<ParserPlaceholder, RelativeBindingName> + Clone,
 >(
     parsed: &crate::parser::File<E>,
@@ -1860,20 +1854,24 @@ fn nested_user_function_call_uses_declared_return_type_as_argument_source() {
         .expect("function declarations must parse");
         parsed.variables.insert(
             "result".to_string(),
-            Value::Deferred(DeferredValue::ResolvedFunctionCall {
-                function: std::sync::Arc::new(parsed.user_functions["f"].clone()),
-                functions: std::sync::Arc::new(parsed.user_functions.clone()),
-                args: vec![
-                    Value::Deferred(DeferredValue::ResolvedFunctionCall {
-                        function: std::sync::Arc::new(parsed.user_functions["g"].clone()),
-                        functions: std::sync::Arc::new(parsed.user_functions.clone()),
-                        args: vec![Value::Concrete(ConcreteValue::Int(1)).into()],
-                        source_line: (0).into(),
-                    })
-                    .into(),
-                ],
-                source_line: (0).into(),
-            }),
+            crate::resource::PublicValue::admit(Value::Deferred(
+                DeferredValue::ResolvedFunctionCall {
+                    function: std::sync::Arc::new(parsed.user_functions["f"].clone()),
+                    functions: std::sync::Arc::new(parsed.user_functions.clone()),
+                    args: vec![
+                        Value::Deferred(DeferredValue::ResolvedFunctionCall {
+                            function: std::sync::Arc::new(parsed.user_functions["g"].clone()),
+                            functions: std::sync::Arc::new(parsed.user_functions.clone()),
+                            args: vec![Value::Concrete(ConcreteValue::Int(1)).try_into().unwrap()],
+                            source_line: (0).into(),
+                        })
+                        .try_into()
+                        .unwrap(),
+                    ],
+                    source_line: (0).into(),
+                },
+            ))
+            .unwrap(),
         );
         parsed
     }
@@ -3209,11 +3207,14 @@ fn binding_referenced_in_attributes_not_warned() {
         .push(crate::parser::AttributeParameter::dummy(
             "vpc_id".to_string(),
             Some(TypeExpr::String),
-            Some(Value::resource_ref(
-                "vpc".to_string(),
-                "vpc_id".to_string(),
-                vec![],
-            )),
+            Some(
+                crate::resource::PublicValue::admit(Value::resource_ref(
+                    "vpc".to_string(),
+                    "vpc_id".to_string(),
+                    vec![],
+                ))
+                .unwrap(),
+            ),
         ));
 
     assert!(check_unused_bindings_in_file(&parsed).is_empty());
@@ -3571,7 +3572,10 @@ fn make_composition(binding: &str, attributes: &[&str]) -> LiveComposition {
                     (
                         (*name).to_string(),
                         LiveCompositionAttribute::from_value(
-                            Value::Concrete(ConcreteValue::String(format!("{name}-value").into())),
+                            crate::resource::PublicValue::admit(Value::Concrete(
+                                ConcreteValue::String(format!("{name}-value").into()),
+                            ))
+                            .unwrap(),
                             None,
                         ),
                     )
@@ -3873,8 +3877,12 @@ fn postfix_access_rejects_steps_that_do_not_fit_known_base_types() {
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::split,
                 args: vec![
-                    Value::Concrete(ConcreteValue::String("/".into())).into(),
-                    Value::resource_ref("q", "identifier", vec![]).into(),
+                    Value::Concrete(ConcreteValue::String("/".into()))
+                        .try_into()
+                        .unwrap(),
+                    Value::resource_ref("q", "identifier", vec![])
+                        .try_into()
+                        .unwrap(),
                 ],
                 source_line: (0).into(),
             }),
@@ -3888,7 +3896,11 @@ fn postfix_access_rejects_steps_that_do_not_fit_known_base_types() {
         apply_postfix_access(
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::upper,
-                args: vec![Value::resource_ref("q", "identifier", vec![]).into()],
+                args: vec![
+                    Value::resource_ref("q", "identifier", vec![])
+                        .try_into()
+                        .unwrap(),
+                ],
                 source_line: (0).into(),
             }),
             PathSegment::Field {
@@ -3921,8 +3933,12 @@ fn postfix_function_result_type_is_checked_against_resource_attribute_type() {
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::split,
                 args: vec![
-                    Value::Concrete(ConcreteValue::String("/".into())).into(),
-                    Value::resource_ref("q", "identifier", vec![]).into(),
+                    Value::Concrete(ConcreteValue::String("/".into()))
+                        .try_into()
+                        .unwrap(),
+                    Value::resource_ref("q", "identifier", vec![])
+                        .try_into()
+                        .unwrap(),
                 ],
                 source_line: (0).into(),
             }),
@@ -3956,17 +3972,13 @@ fn secret_preserves_its_argument_type_through_postfix_access() {
         Value::Concrete(ConcreteValue::String("unused".into())),
         PatternAttributeType::string(),
     );
-    for collection in [
-        r#"secret(split("-", q.identifier))"#,
-        r#"secret(secret(split("-", q.identifier)))"#,
-        "private_values",
-    ] {
+    for collection in [r#"split("-", q.identifier)"#, "private_values"] {
         let parsed = crate::parser::parse(
             &format!(
                 r#"
                     let q = mock.test.Queue {{ identifier = "a-b" }}
-                    let private_values = secret(split("-", q.identifier))
-                    mock.test.Consumer {{ value = {collection}[0] }}
+                    let private_values = split("-", q.identifier)
+                    mock.test.Consumer {{ value = secret({collection}[0]) }}
                 "#,
             ),
             &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
@@ -4547,7 +4559,12 @@ fn provider_in_module_with_attributes_errors() {
         .push(crate::parser::AttributeParameter::dummy(
             "vpc_id".to_string(),
             Some(TypeExpr::String),
-            Some(Value::Concrete(ConcreteValue::String("dummy".into()))),
+            Some(
+                crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                    "dummy".into(),
+                )))
+                .unwrap(),
+            ),
         ));
 
     let result = validate_no_provider_in_module(&parsed);
@@ -4659,7 +4676,12 @@ fn state_block_in_module_with_attributes_errors() {
         .push(crate::parser::AttributeParameter::dummy(
             "resource_id".to_string(),
             Some(TypeExpr::String),
-            Some(Value::Concrete(ConcreteValue::String("dummy".into()))),
+            Some(
+                crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                    "dummy".into(),
+                )))
+                .unwrap(),
+            ),
         ));
 
     let result = validate_no_state_blocks_in_module(&parsed);
@@ -4727,7 +4749,12 @@ fn backend_in_module_with_attributes_errors() {
         .push(crate::parser::AttributeParameter::dummy(
             "resource_id".to_string(),
             Some(TypeExpr::String),
-            Some(Value::Concrete(ConcreteValue::String("dummy".into()))),
+            Some(
+                crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                    "dummy".into(),
+                )))
+                .unwrap(),
+            ),
         ));
     parsed.backend = Some(crate::parser::BackendConfig {
         backend_type: "local".to_string(),
@@ -4795,7 +4822,12 @@ fn upstream_state_in_module_with_attributes_errors() {
         .push(crate::parser::AttributeParameter::dummy(
             "resource_id".to_string(),
             Some(TypeExpr::String),
-            Some(Value::Concrete(ConcreteValue::String("dummy".into()))),
+            Some(
+                crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                    "dummy".into(),
+                )))
+                .unwrap(),
+            ),
         ));
 
     let result = validate_no_upstream_states_in_module(&parsed);
@@ -4843,7 +4875,12 @@ fn exports_in_module_with_attributes_errors() {
         .push(crate::parser::AttributeParameter::dummy(
             "resource_id".to_string(),
             Some(TypeExpr::String),
-            Some(Value::Concrete(ConcreteValue::String("dummy".into()))),
+            Some(
+                crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                    "dummy".into(),
+                )))
+                .unwrap(),
+            ),
         ));
 
     let result = validate_no_exports_in_module(&parsed);
@@ -6648,7 +6685,7 @@ fn provider_custom_type_validation_gets_api_spelling_at_every_type_expr_boundary
                 &[AttributeParameter::dummy(
                     "mode".to_string(),
                     Some(schema_type.clone()),
-                    Some(authored()),
+                    Some(crate::resource::PublicValue::admit(authored()).unwrap()),
                 )],
                 session,
             )
@@ -6661,10 +6698,13 @@ fn provider_custom_type_validation_gets_api_spelling_at_every_type_expr_boundary
         name: "mode".to_string(),
         static_type: crate::static_type::ExportStaticType::Declared(local_type(schema_type)),
         value: Some(
-            authored()
-                .resolve_root(&RootScope::new())
-                .into_expanded()
-                .expect("authored enum contains no parser placeholders"),
+            crate::resource::PublicValue::admit(
+                authored()
+                    .resolve_root(&RootScope::new())
+                    .into_expanded()
+                    .expect("authored enum contains no parser placeholders"),
+            )
+            .unwrap(),
         ),
     }];
     crate::validation::deferred_types::with_session_for_test(&config, |session| {
@@ -6766,11 +6806,14 @@ fn attribute_param_ref_type_mismatch_detected() {
         Some(crate::parser::bare_type_for_test(
             "iam_role_arn".to_string(),
         )),
-        Some(Value::resource_ref(
-            "role".to_string(),
-            "role_name".to_string(),
-            vec![],
-        )),
+        Some(
+            crate::resource::PublicValue::admit(Value::resource_ref(
+                "role".to_string(),
+                "role_name".to_string(),
+                vec![],
+            ))
+            .unwrap(),
+        ),
     )];
 
     let result = validate_attribute_param_ref_types_with_bindings(&params_mismatch, &bindings);
@@ -6788,11 +6831,14 @@ fn attribute_param_ref_type_mismatch_detected() {
         Some(crate::parser::bare_type_for_test(
             "iam_role_arn".to_string(),
         )),
-        Some(Value::resource_ref(
-            "role".to_string(),
-            "arn".to_string(),
-            vec![],
-        )),
+        Some(
+            crate::resource::PublicValue::admit(Value::resource_ref(
+                "role".to_string(),
+                "arn".to_string(),
+                vec![],
+            ))
+            .unwrap(),
+        ),
     )];
 
     let result = validate_attribute_param_ref_types_with_bindings(&params_match, &bindings);
@@ -6835,11 +6881,14 @@ fn attribute_param_ref_type_resolves_terminal_schema_ref() {
     let params = vec![AttributeParameter::dummy(
         "value".to_string(),
         Some(TypeExpr::String),
-        Some(Value::resource_ref(
-            "source".to_string(),
-            "value".to_string(),
-            vec![],
-        )),
+        Some(
+            crate::resource::PublicValue::admit(Value::resource_ref(
+                "source".to_string(),
+                "value".to_string(),
+                vec![],
+            ))
+            .unwrap(),
+        ),
     )];
 
     let result = validate_attribute_param_ref_types_with_bindings(&params, &bindings);
@@ -6857,20 +6906,26 @@ fn attribute_param_ref_existence_checks_composition_attribute_membership_only() 
         AttributeParameter::dummy(
             "valid".to_string(),
             None,
-            Some(Value::resource_ref(
-                "instance".to_string(),
-                "target_group_arn".to_string(),
-                vec!["runtime_field".to_string()],
-            )),
+            Some(
+                crate::resource::PublicValue::admit(Value::resource_ref(
+                    "instance".to_string(),
+                    "target_group_arn".to_string(),
+                    vec!["runtime_field".to_string()],
+                ))
+                .unwrap(),
+            ),
         ),
         AttributeParameter::dummy(
             "invalid".to_string(),
             None,
-            Some(Value::resource_ref(
-                "instance".to_string(),
-                "target_group_ar".to_string(),
-                vec![],
-            )),
+            Some(
+                crate::resource::PublicValue::admit(Value::resource_ref(
+                    "instance".to_string(),
+                    "target_group_ar".to_string(),
+                    vec![],
+                ))
+                .unwrap(),
+            ),
         ),
     ];
     let mut parsed = empty_parsed();
@@ -6907,22 +6962,28 @@ fn attribute_param_ref_type_checks_composition_attribute_membership_only() {
             Some(crate::parser::bare_type_for_test(
                 "unrelated_type".to_string(),
             )),
-            Some(Value::resource_ref(
-                "instance".to_string(),
-                "target_group_arn".to_string(),
-                vec!["runtime_field".to_string()],
-            )),
+            Some(
+                crate::resource::PublicValue::admit(Value::resource_ref(
+                    "instance".to_string(),
+                    "target_group_arn".to_string(),
+                    vec!["runtime_field".to_string()],
+                ))
+                .unwrap(),
+            ),
         ),
         AttributeParameter::dummy(
             "invalid".to_string(),
             Some(crate::parser::bare_type_for_test(
                 "unrelated_type".to_string(),
             )),
-            Some(Value::resource_ref(
-                "instance".to_string(),
-                "target_group_ar".to_string(),
-                vec![],
-            )),
+            Some(
+                crate::resource::PublicValue::admit(Value::resource_ref(
+                    "instance".to_string(),
+                    "target_group_ar".to_string(),
+                    vec![],
+                ))
+                .unwrap(),
+            ),
         ),
     ];
     let mut parsed = empty_parsed();
@@ -6963,7 +7024,10 @@ fn post_expansion_composition_argument_schema_types_use_directional_relation() {
     source.signature.attributes.insert(
         "security_group_id".to_string(),
         LiveCompositionAttribute::from_value(
-            Value::Concrete(ConcreteValue::String("sg-123".into())),
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "sg-123".into(),
+            )))
+            .unwrap(),
             Some(consumer_type(schema_type("ec2.SecurityGroup"))),
         ),
     );
@@ -6971,7 +7035,12 @@ fn post_expansion_composition_argument_schema_types_use_directional_relation() {
     consumer.signature.arguments.insert(
         "vpc_id".to_string(),
         LiveCompositionArgument::from_value(
-            Value::resource_ref("inner".to_string(), "security_group_id".to_string(), vec![]),
+            crate::resource::PublicValue::admit(Value::resource_ref(
+                "inner".to_string(),
+                "security_group_id".to_string(),
+                vec![],
+            ))
+            .unwrap(),
             consumer_type(schema_type("ec2.Vpc")),
             ArgumentOrigin::Defaulted,
         ),
@@ -7023,7 +7092,10 @@ fn composition_ref_error_dedup_uses_the_full_call_path() {
     source.signature.attributes.insert(
         "group_id".to_string(),
         LiveCompositionAttribute::from_value(
-            Value::Concrete(ConcreteValue::String("sg-123".into())),
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "sg-123".into(),
+            )))
+            .unwrap(),
             Some(consumer_type(schema_type("ec2.SecurityGroup"))),
         ),
     );
@@ -7038,7 +7110,12 @@ fn composition_ref_error_dedup_uses_the_full_call_path() {
         consumer.signature.arguments.insert(
             "vpc_id".to_string(),
             LiveCompositionArgument::from_value(
-                Value::resource_ref("source", "group_id", vec![]),
+                crate::resource::PublicValue::admit(Value::resource_ref(
+                    "source",
+                    "group_id",
+                    vec![],
+                ))
+                .unwrap(),
                 consumer_type(schema_type("ec2.Vpc")),
                 ArgumentOrigin::Defaulted,
             ),
@@ -7079,7 +7156,12 @@ fn post_expansion_composition_attribute_typo_is_reported_once() {
     consumer.signature.attributes.insert(
         "x".to_string(),
         LiveCompositionAttribute::from_value(
-            Value::resource_ref("inner".to_string(), "typo".to_string(), vec![]),
+            crate::resource::PublicValue::admit(Value::resource_ref(
+                "inner".to_string(),
+                "typo".to_string(),
+                vec![],
+            ))
+            .unwrap(),
             Some(consumer_type(TypeExpr::String)),
         ),
     );
@@ -7127,7 +7209,10 @@ fn post_expansion_module_attribute_error_is_per_declaration_and_names_module() {
         source.signature.attributes.insert(
             "group_id".to_string(),
             LiveCompositionAttribute::from_value(
-                Value::Concrete(ConcreteValue::String("sg-123".into())),
+                crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                    "sg-123".into(),
+                )))
+                .unwrap(),
                 Some(consumer_type(schema_type("ec2.SecurityGroup"))),
             ),
         );
@@ -7137,7 +7222,12 @@ fn post_expansion_module_attribute_error_is_per_declaration_and_names_module() {
         consumer.signature.attributes.insert(
             "bad".to_string(),
             LiveCompositionAttribute::from_value(
-                Value::resource_ref(source_binding, "group_id".to_string(), vec![]),
+                crate::resource::PublicValue::admit(Value::resource_ref(
+                    source_binding,
+                    "group_id".to_string(),
+                    vec![],
+                ))
+                .unwrap(),
                 Some(consumer_type(schema_type("ec2.Vpc"))),
             ),
         );
@@ -7175,7 +7265,10 @@ fn module_attribute_errors_deduplicate_directory_spellings_with_both_call_paths(
     source.signature.attributes.insert(
         "value".to_string(),
         LiveCompositionAttribute::from_value(
-            Value::Concrete(ConcreteValue::String("text".into())),
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "text".into(),
+            )))
+            .unwrap(),
             Some(consumer_type(TypeExpr::String)),
         ),
     );
@@ -7191,7 +7284,12 @@ fn module_attribute_errors_deduplicate_directory_spellings_with_both_call_paths(
         consumer.signature.attributes.insert(
             "bad".to_string(),
             LiveCompositionAttribute::from_value(
-                Value::resource_ref("source".to_string(), "value".to_string(), vec![]),
+                crate::resource::PublicValue::admit(Value::resource_ref(
+                    "source".to_string(),
+                    "value".to_string(),
+                    vec![],
+                ))
+                .unwrap(),
                 Some(consumer_type(TypeExpr::Bool)),
             ),
         );
@@ -7235,7 +7333,10 @@ fn post_expansion_module_attribute_dedup_keeps_distinct_errors() {
         source.signature.attributes.insert(
             "group_id".to_string(),
             LiveCompositionAttribute::from_value(
-                Value::Concrete(ConcreteValue::String("sg-123".into())),
+                crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                    "sg-123".into(),
+                )))
+                .unwrap(),
                 Some(consumer_type(security_group_id.clone())),
             ),
         );
@@ -7246,10 +7347,11 @@ fn post_expansion_module_attribute_dedup_keeps_distinct_errors() {
         consumer.signature.attributes.insert(
             "both".to_string(),
             LiveCompositionAttribute::from_value(
-                Value::Concrete(ConcreteValue::List(vec![
+                crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::List(vec![
                     Value::resource_ref(source_binding.clone(), "group_id".to_string(), vec![]),
                     Value::resource_ref(source_binding, "nonexistent_attr".to_string(), vec![]),
-                ])),
+                ])))
+                .unwrap(),
                 Some(consumer_type(TypeExpr::List(Box::new(TypeExpr::Bool)))),
             ),
         );
@@ -7307,7 +7409,10 @@ fn post_expansion_anonymous_call_error_uses_module_label() {
     source.signature.attributes.insert(
         "group_id".to_string(),
         LiveCompositionAttribute::from_value(
-            Value::Concrete(ConcreteValue::String("sg-123".into())),
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+                "sg-123".into(),
+            )))
+            .unwrap(),
             Some(consumer_type(schema_type("ec2.SecurityGroup"))),
         ),
     );
@@ -7318,7 +7423,12 @@ fn post_expansion_anonymous_call_error_uses_module_label() {
     consumer.signature.arguments.insert(
         "vpc_id".to_string(),
         LiveCompositionArgument::from_value(
-            Value::resource_ref("source".to_string(), "group_id".to_string(), vec![]),
+            crate::resource::PublicValue::admit(Value::resource_ref(
+                "source".to_string(),
+                "group_id".to_string(),
+                vec![],
+            ))
+            .unwrap(),
             consumer_type(schema_type("ec2.Vpc")),
             ArgumentOrigin::Defaulted,
         ),
@@ -7510,7 +7620,10 @@ fn attribute_param_ref_types_flags_unknown_attribute_inside_nested_struct() {
     let params = vec![AttributeParameter::dummy(
         "network".to_string(),
         Some(crate::parser::bare_type_for_test("vpc_id".to_string())),
-        Some(Value::Concrete(ConcreteValue::Map(nested))),
+        Some(
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::Map(nested)))
+                .unwrap(),
+        ),
     )];
 
     let mut parsed = empty_parsed();
@@ -7557,11 +7670,14 @@ fn attribute_param_ref_types_flags_unknown_attribute_through_wait_binding() {
     let params = vec![AttributeParameter::dummy(
         "certificate_arn".to_string(),
         Some(crate::parser::bare_type_for_test("string".to_string())),
-        Some(Value::resource_ref(
-            "cert_issued".to_string(),
-            "bad_attr".to_string(),
-            vec![],
-        )),
+        Some(
+            crate::resource::PublicValue::admit(Value::resource_ref(
+                "cert_issued".to_string(),
+                "bad_attr".to_string(),
+                vec![],
+            ))
+            .unwrap(),
+        ),
     )];
 
     let mut parsed = empty_parsed();
@@ -7624,7 +7740,10 @@ fn attribute_param_ref_types_does_not_misreport_type_mismatch_for_nested_ref_to_
     let params = vec![AttributeParameter::dummy(
         "network".to_string(),
         Some(crate::parser::bare_type_for_test("vpc_id".to_string())),
-        Some(Value::Concrete(ConcreteValue::Map(nested))),
+        Some(
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::Map(nested)))
+                .unwrap(),
+        ),
     )];
 
     let mut parsed = empty_parsed();
@@ -7725,11 +7844,14 @@ fn attribute_param_nested_unknown_field_reports_suggestion() {
     let params = vec![AttributeParameter::dummy(
         "x".to_string(),
         None,
-        Some(Value::resource_ref(
-            "target_group".to_string(),
-            "tags".to_string(),
-            vec!["bad_field".to_string()],
-        )),
+        Some(
+            crate::resource::PublicValue::admit(Value::resource_ref(
+                "target_group".to_string(),
+                "tags".to_string(),
+                vec!["bad_field".to_string()],
+            ))
+            .unwrap(),
+        ),
     )];
 
     let err = validate_attribute_params_against_target_group_tags(&params).unwrap_err();
@@ -7755,11 +7877,14 @@ fn attribute_param_nested_known_field_is_valid() {
     let params = vec![AttributeParameter::dummy(
         "x".to_string(),
         None,
-        Some(Value::resource_ref(
-            "target_group".to_string(),
-            "tags".to_string(),
-            vec!["environment".to_string()],
-        )),
+        Some(
+            crate::resource::PublicValue::admit(Value::resource_ref(
+                "target_group".to_string(),
+                "tags".to_string(),
+                vec!["environment".to_string()],
+            ))
+            .unwrap(),
+        ),
     )];
 
     let result = validate_attribute_params_against_target_group_tags(&params);
@@ -7779,11 +7904,14 @@ fn attribute_param_nested_simple_annotation_uses_leaf_type() {
         Some(crate::parser::bare_type_for_test(
             "environment_name".to_string(),
         )),
-        Some(Value::resource_ref(
-            "target_group".to_string(),
-            "tags".to_string(),
-            vec!["environment".to_string()],
-        )),
+        Some(
+            crate::resource::PublicValue::admit(Value::resource_ref(
+                "target_group".to_string(),
+                "tags".to_string(),
+                vec!["environment".to_string()],
+            ))
+            .unwrap(),
+        ),
     )];
 
     let result = validate_attribute_params_against_target_group_tags(&params);
@@ -7801,11 +7929,14 @@ fn unannotated_attribute_param_flags_unknown_resource_attribute_with_suggestion(
     let params = vec![AttributeParameter::dummy(
         "target_group_arn".to_string(),
         None,
-        Some(Value::resource_ref(
-            "target_group".to_string(),
-            "target_group_ar".to_string(),
-            vec![],
-        )),
+        Some(
+            crate::resource::PublicValue::admit(Value::resource_ref(
+                "target_group".to_string(),
+                "target_group_ar".to_string(),
+                vec![],
+            ))
+            .unwrap(),
+        ),
     )];
 
     let err = validate_attribute_params_against_target_group(&params).unwrap_err();
@@ -7827,11 +7958,14 @@ fn primitive_annotated_attribute_param_flags_unknown_resource_attribute() {
     let params = vec![AttributeParameter::dummy(
         "target_group_arn".to_string(),
         Some(TypeExpr::String),
-        Some(Value::resource_ref(
-            "target_group".to_string(),
-            "arn".to_string(),
-            vec![],
-        )),
+        Some(
+            crate::resource::PublicValue::admit(Value::resource_ref(
+                "target_group".to_string(),
+                "arn".to_string(),
+                vec![],
+            ))
+            .unwrap(),
+        ),
     )];
 
     let err = validate_attribute_params_against_target_group(&params).unwrap_err();
@@ -7846,9 +7980,12 @@ fn unannotated_attribute_param_flags_unknown_resource_attribute_in_nested_value(
     let params = vec![AttributeParameter::dummy(
         "target_group_arns".to_string(),
         None,
-        Some(Value::Concrete(ConcreteValue::List(vec![
-            Value::resource_ref("target_group".to_string(), "arn".to_string(), vec![]),
-        ]))),
+        Some(
+            crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::List(vec![
+                Value::resource_ref("target_group".to_string(), "arn".to_string(), vec![]),
+            ])))
+            .unwrap(),
+        ),
     )];
 
     let err = validate_attribute_params_against_target_group(&params).unwrap_err();
@@ -7865,11 +8002,14 @@ fn simple_annotated_plain_ref_reports_unknown_attribute_once() {
         Some(crate::parser::bare_type_for_test(
             "target_group_arn".to_string(),
         )),
-        Some(Value::resource_ref(
-            "target_group".to_string(),
-            "target_group_ar".to_string(),
-            vec![],
-        )),
+        Some(
+            crate::resource::PublicValue::admit(Value::resource_ref(
+                "target_group".to_string(),
+                "target_group_ar".to_string(),
+                vec![],
+            ))
+            .unwrap(),
+        ),
     )];
 
     let err = validate_attribute_params_against_target_group(&params).unwrap_err();
@@ -7899,7 +8039,13 @@ fn resolve_and_validate_export_params(
                 static_type: export.static_type,
                 value: export
                     .value
-                    .map(|value| value.resolve_root(&RootScope::new()).into_expanded())
+                    .map(|value| {
+                        value
+                            .into_value()
+                            .resolve_root(&RootScope::new())
+                            .into_expanded()
+                            .map(|value| crate::resource::PublicValue::admit(value).unwrap())
+                    })
                     .transpose()?,
             })
         })
@@ -7937,9 +8083,12 @@ fn unloaded_export_context_checks_builtins_but_cannot_check_provider_custom_type
         source: Default::default(),
         name: "flag".to_string(),
         static_type: crate::static_type::ExportStaticType::Declared(TypeExpr::Bool),
-        value: Some(RuntimeValue::Concrete(RuntimeConcreteValue::String(
-            "not-a-bool".into(),
-        ))),
+        value: Some(
+            crate::resource::PublicValue::admit(RuntimeValue::Concrete(
+                RuntimeConcreteValue::String("not-a-bool".into()),
+            ))
+            .unwrap(),
+        ),
     };
     let error = crate::validation::deferred_types::with_session_for_test(
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
@@ -7974,9 +8123,12 @@ fn unloaded_export_context_checks_builtins_but_cannot_check_provider_custom_type
                 .unbounded_witness_for_test(),
             },
         ))),
-        value: Some(RuntimeValue::Concrete(RuntimeConcreteValue::StringList(
-            vec!["identifier".to_string().into()],
-        ))),
+        value: Some(
+            crate::resource::PublicValue::admit(RuntimeValue::Concrete(
+                RuntimeConcreteValue::StringList(vec!["identifier".to_string().into()]),
+            ))
+            .unwrap(),
+        ),
     };
     crate::validation::deferred_types::with_session_for_test(
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
@@ -8002,9 +8154,12 @@ fn unloaded_export_context_checks_builtins_but_cannot_check_provider_custom_type
         static_type: crate::static_type::ExportStaticType::Declared(
             crate::parser::bare_type_for_test("ipv4_cidr".to_string()),
         ),
-        value: Some(RuntimeValue::Concrete(RuntimeConcreteValue::String(
-            "10.0.0.0/16".to_string().into(),
-        ))),
+        value: Some(
+            crate::resource::PublicValue::admit(RuntimeValue::Concrete(
+                RuntimeConcreteValue::String("10.0.0.0/16".to_string().into()),
+            ))
+            .unwrap(),
+        ),
     };
     crate::validation::deferred_types::with_session_for_test(
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
@@ -8120,139 +8275,62 @@ fn validate_export_params_rejects_type_mismatch() {
 }
 
 #[test]
-fn validate_export_params_rejects_decrypt_result_as_secret_export() {
+fn persisted_export_encoder_rejects_decrypt_result() {
     let plaintext = "hunter2SECRET";
     let config = loaded_context_for_test(ProviderContext {
         decryptor: Some(std::sync::Arc::new(move |_, _| Ok(plaintext.to_string()))),
         ..crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty())
     });
-    let value = crate::builtins::evaluate_builtin_with_config_to_value(
-        "decrypt",
-        &[RuntimeValue::Concrete(RuntimeConcreteValue::String(
-            "ciphertext".into(),
-        ))],
-        &config,
-    )
-    .expect("test decryptor");
-    let exports = vec![RuntimeInferredExportParam {
-        source: Default::default(),
-        name: "count".to_string(),
-        static_type: crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::Int)),
-        value: Some(value),
-    }];
-
-    let error = resolve_and_validate_expanded_export_params(&exports, &config)
-        .expect_err("secret cannot be exported");
-
-    assert_eq!(error, "export 'count' cannot hold a secret value");
-    assert!(!error.contains(plaintext), "error={error}");
+    let mut parsed =
+        crate::parser::parse("mock.test.fixture { value = decrypt('cipher') }", &config).unwrap();
+    let value = parsed
+        .resources
+        .remove(0)
+        .attributes
+        .shift_remove("value")
+        .unwrap()
+        .resolve_root(&RootScope::new())
+        .into_expanded()
+        .unwrap();
+    let error = crate::value::PersistedExportValue::encode(&value)
+        .expect_err("persisted exports must reject protected runtime values");
+    assert!(matches!(
+        error,
+        crate::value::SerializationError::SecretNotAllowed { .. }
+    ));
+    assert!(!error.to_string().contains(plaintext));
 }
 
 #[test]
-fn validate_export_params_rejects_every_secret_value_shape_uniformly() {
-    fn secret(value: RuntimeValue) -> RuntimeValue {
-        RuntimeValue::Deferred(RuntimeDeferredValue::Secret(Box::new(value).into()))
-    }
-
-    let secret_string = || {
-        secret(RuntimeValue::Concrete(RuntimeConcreteValue::String(
-            "topsecretXYZ".into(),
-        )))
+fn persisted_export_encoder_rejects_every_secret_value_shape_uniformly() {
+    let secret = || {
+        RuntimeValue::Deferred(RuntimeDeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(RuntimeValue::Concrete(
+                RuntimeConcreteValue::String("private-export-fixture".into()),
+            )),
+        ))
     };
-    let builtin = crate::builtins::evaluate_builtin_to_value_for_tests("upper", &[secret_string()])
-        .expect("upper(secret(...)) must evaluate");
-    let config = loaded_context_for_test(ProviderContext {
-        decryptor: Some(std::sync::Arc::new(|_, _| {
-            Ok("decrypted-secret".to_string())
-        })),
-        ..crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty())
-    });
-    let decrypt = crate::builtins::evaluate_builtin_with_config_to_value(
-        "decrypt",
-        &[RuntimeValue::Concrete(RuntimeConcreteValue::String(
-            "ciphertext".into(),
-        ))],
-        &config,
-    )
-    .expect("test decryptor");
-    let exports = vec![
-        RuntimeInferredExportParam {
-            source: Default::default(),
-            name: "direct".into(),
-            static_type: crate::static_type::ExportStaticType::Declared(local_type(
-                TypeExpr::String,
-            )),
-            value: Some(secret_string()),
-        },
-        RuntimeInferredExportParam {
-            source: Default::default(),
-            name: "builtin".into(),
-            static_type: crate::static_type::ExportStaticType::Declared(local_type(
-                TypeExpr::String,
-            )),
-            value: Some(builtin),
-        },
-        RuntimeInferredExportParam {
-            source: Default::default(),
-            name: "interpolated".into(),
-            static_type: crate::static_type::ExportStaticType::Declared(local_type(
-                TypeExpr::String,
-            )),
-            value: Some(RuntimeValue::Deferred(RuntimeDeferredValue::Interpolation(
-                vec![
-                    RuntimeInterpolationPart::Literal("prefix-".into()),
-                    RuntimeInterpolationPart::Expr(secret_string()),
-                ],
-            ))),
-        },
-        RuntimeInferredExportParam {
-            source: Default::default(),
-            name: "nested_list".into(),
-            static_type: crate::static_type::ExportStaticType::Declared(local_type(
-                TypeExpr::List(Box::new(TypeExpr::String)),
-            )),
-            value: Some(RuntimeValue::Concrete(RuntimeConcreteValue::List(vec![
-                secret_string(),
-            ]))),
-        },
-        RuntimeInferredExportParam {
-            source: Default::default(),
-            name: "nested_map".into(),
-            static_type: crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::Map(
-                Box::new(TypeExpr::String),
-            ))),
-            value: Some(RuntimeValue::Concrete(RuntimeConcreteValue::Map(
-                IndexMap::from([("key".into(), secret_string())]),
-            ))),
-        },
-        RuntimeInferredExportParam {
-            source: Default::default(),
-            name: "decrypted".into(),
-            static_type: crate::static_type::ExportStaticType::Declared(local_type(
-                TypeExpr::String,
-            )),
-            value: Some(decrypt),
-        },
+    let values = [
+        secret(),
+        RuntimeValue::Deferred(RuntimeDeferredValue::Interpolation(vec![
+            RuntimeInterpolationPart::Literal("prefix".into()),
+            RuntimeInterpolationPart::Expr(secret()),
+        ])),
+        RuntimeValue::Concrete(RuntimeConcreteValue::List(vec![secret()])),
+        RuntimeValue::Concrete(RuntimeConcreteValue::Map(IndexMap::from([(
+            "key".into(),
+            secret(),
+        )]))),
     ];
-
-    let error = resolve_and_validate_expanded_export_params(&exports, &config)
-        .expect_err("secrets cannot be exported");
-
-    for name in [
-        "direct",
-        "builtin",
-        "interpolated",
-        "nested_list",
-        "nested_map",
-        "decrypted",
-    ] {
-        assert!(
-            error.contains(&format!("export '{name}' cannot hold a secret value")),
-            "missing uniform error for {name}: {error}",
-        );
+    for value in values {
+        assert!(crate::resource::PublicValue::admit(value.clone()).is_err());
+        let error = crate::value::PersistedExportValue::encode(&value).unwrap_err();
+        assert!(matches!(
+            error,
+            crate::value::SerializationError::SecretNotAllowed { .. }
+        ));
+        assert!(!error.to_string().contains("private-export-fixture"));
     }
-    assert!(!error.contains("topsecretXYZ"), "error={error}");
-    assert!(!error.contains("decrypted-secret"), "error={error}");
 }
 
 #[test]
@@ -8283,7 +8361,14 @@ fn pre_apply_export_check_retains_expression_for_post_apply_resolution() {
         source: Default::default(),
         name: "id".into(),
         static_type: crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::String)),
-        value: Some(RuntimeValue::root_resource_ref("r", "identifier", vec![])),
+        value: Some(
+            crate::resource::PublicValue::admit(RuntimeValue::root_resource_ref(
+                "r",
+                "identifier",
+                vec![],
+            ))
+            .unwrap(),
+        ),
     }];
     let provider_context =
         loaded_context_for_test(ProviderContext::new(crate::EnvironmentSnapshot::empty()));
@@ -8300,10 +8385,14 @@ fn pre_apply_export_check_retains_expression_for_post_apply_resolution() {
         })
         .expect("pre-apply export check");
     assert_eq!(
-        pre_apply.display_values()[0].value,
+        pre_apply.display_values()[0]
+            .value
+            .as_ref()
+            .map(|value| value.as_value()),
         Some(RuntimeValue::Concrete(RuntimeConcreteValue::String(
             "alpha-id".into(),
-        ))),
+        )))
+        .as_ref(),
     );
 
     let post_apply =
@@ -8319,10 +8408,14 @@ fn pre_apply_export_check_retains_expression_for_post_apply_resolution() {
         })
         .expect("post-apply export resolution");
     assert_eq!(
-        post_apply.as_slice()[0].value,
+        post_apply.as_slice()[0]
+            .value
+            .as_ref()
+            .map(|value| value.as_value()),
         Some(RuntimeValue::Concrete(RuntimeConcreteValue::String(
             "beta-id".into(),
-        ))),
+        )))
+        .as_ref(),
     );
 }
 
@@ -10067,7 +10160,7 @@ fn validate_provider_config_skips_attributes_with_deferred_refs() {
 
     let pc = ProviderConfig {
         name: "aws".to_string(),
-        attributes: (attrs).into(),
+        attributes: (attrs).try_into().unwrap(),
         default_tags: Default::default(),
         source: None,
         version: None,
@@ -10177,7 +10270,8 @@ fn validate_provider_config_canonicalizes_enum_before_plugin_call() {
                 "awscc.Region.ap_northeast_1",
             )),
         )]))
-        .into(),
+        .try_into()
+        .unwrap(),
         default_tags: Default::default(),
         source: None,
         version: None,
@@ -10279,10 +10373,11 @@ fn value_contains_unresolved_ref_unwraps_secret() {
     use crate::resource::AccessPath;
 
     let secret_with_ref = RuntimeValue::Deferred(RuntimeDeferredValue::Secret(
-        Box::new(RuntimeValue::Deferred(RuntimeDeferredValue::ResourceRef {
-            path: AccessPath::root("vault", "token"),
-        }))
-        .into(),
+        crate::resource::SecretPayload::from_observation(RuntimeValue::Deferred(
+            RuntimeDeferredValue::ResourceRef {
+                path: AccessPath::root("vault", "token"),
+            },
+        )),
     ));
     assert!(
         matches!(
@@ -10295,10 +10390,9 @@ fn value_contains_unresolved_ref_unwraps_secret() {
     );
 
     let secret_literal = RuntimeValue::Deferred(RuntimeDeferredValue::Secret(
-        Box::new(RuntimeValue::Concrete(RuntimeConcreteValue::String(
-            "plaintext".into(),
-        )))
-        .into(),
+        crate::resource::SecretPayload::from_observation(RuntimeValue::Concrete(
+            RuntimeConcreteValue::String("plaintext".into()),
+        )),
     ));
     assert!(
         matches!(
@@ -10362,19 +10456,19 @@ fn file_type_resolution_parser_error_coverage_ignores_rendered_wording() {
     let enriched_context = enriched_context_with_iam_policy_arn();
     let strict_error = crate::parser::parse_file(source, source_file, &enriched_context)
         .expect_err("enriched parsing must emit a typed unresolved declaration");
-    let crate::parser::ParseError::UnresolvedDeclarationType {
+    let crate::parser::ParseError::Leaf(ParseErrorLeaf::UnresolvedDeclarationType {
         token,
         line,
         message: _message,
-    } = strict_error
+    }) = strict_error
     else {
         panic!("unexpected strict parser error: {strict_error:?}");
     };
-    let parser_error = crate::parser::ParseError::UnresolvedDeclarationType {
+    let parser_error = crate::parser::ParseError::Leaf(ParseErrorLeaf::UnresolvedDeclarationType {
         token,
         line,
         message: "wording drift must not change typed coverage".to_string(),
-    };
+    });
 
     let bootstrap_report = crate::validation::deferred_types::with_session_for_test(
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
@@ -10382,7 +10476,10 @@ fn file_type_resolution_parser_error_coverage_ignores_rendered_wording() {
             resolve_file_type_exprs_report(
                 &mut parsed,
                 session,
-                Some(TypeResolutionParserError::new(source_file, &parser_error)),
+                Some(TypeResolutionParserError::new(
+                    Some(source_file),
+                    &parser_error,
+                )),
             )
             .unwrap()
         },
@@ -10395,7 +10492,10 @@ fn file_type_resolution_parser_error_coverage_ignores_rendered_wording() {
             resolve_file_type_exprs_report(
                 &mut parsed,
                 session,
-                Some(TypeResolutionParserError::new(source_file, &parser_error)),
+                Some(TypeResolutionParserError::new(
+                    Some(source_file),
+                    &parser_error,
+                )),
             )
             .unwrap()
         });
@@ -10413,6 +10513,68 @@ fn file_type_resolution_parser_error_coverage_ignores_rendered_wording() {
         diagnostic.to_string(),
         "arguments.crn:2:12: argument 'bad_arg': unknown custom type 'TotallyMadeUpType'",
     );
+}
+
+#[test]
+fn file_type_resolution_parser_error_covers_nested_context_in_authored_file() {
+    use crate::parser::{Located, ParseError};
+
+    let authored_file = std::path::Path::new("child/arguments.crn");
+    let wrapper_file = std::path::Path::new("main.crn");
+    let source = "arguments {\n  bad_arg: TotallyMadeUpType\n}\n";
+    let context = enriched_context_with_iam_policy_arn();
+    let resolve = |file| {
+        let mut parsed = crate::parser::parse_file(
+            source,
+            file,
+            &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+        )
+        .unwrap();
+        crate::validation::deferred_types::with_session_for_test(&context, |session| {
+            resolve_file_type_exprs_report(&mut parsed, session, None).unwrap()
+        })
+    };
+    let authored = resolve(authored_file);
+    let wrapper = resolve(wrapper_file);
+    let cause = || crate::parser::parse_file(source, authored_file, &context).unwrap_err();
+    let nested = || {
+        ParseError::AtElement(Box::new(Located::new(
+            wrapper.diagnostics()[0].location().clone(),
+            ParseError::Located {
+                path: authored_file.to_path_buf(),
+                error: Box::new(cause()),
+            },
+        )))
+    };
+    let errors = [
+        nested(),
+        ParseError::Located {
+            path: wrapper_file.to_path_buf(),
+            error: Box::new(ParseError::AtElement(Box::new(Located::new(
+                authored.diagnostics()[0].location().clone(),
+                cause(),
+            )))),
+        },
+        ParseError::DeferredForBodyTemplate {
+            line: 1,
+            header: crate::parser::AuthoredExpressionText::test_for_header(
+                "arguments { items: list(String) }\nfor x in items { mock.test.resource { name = x } }",
+            ),
+            span: wrapper.diagnostics()[0].location().span(),
+            error: Box::new(nested()),
+        },
+    ];
+    for error in errors {
+        let parser_error = TypeResolutionParserError::new(Some(wrapper_file), &error);
+        assert!(
+            type_resolution_parser_error_is_covered(authored.diagnostics(), parser_error),
+            "the innermost authored file must own the covered cause: {error:?}",
+        );
+        assert!(
+            !type_resolution_parser_error_is_covered(wrapper.diagnostics(), parser_error),
+            "equal type tokens and spans in the wrapper's file must not claim the cause",
+        );
+    }
 }
 
 #[test]
@@ -11671,31 +11833,6 @@ fn schema_bundle_replaces_findings_from_a_different_registry() {
 }
 
 #[test]
-fn review2_f7_secret_coalesce_keeps_main_type_only_error() {
-    let parsed =
-        crate::parser::parse_and_resolve("let a = 'present'\nlet result = secret(a ?? 42)\n")
-            .unwrap();
-    let report = crate::parser::retained::judge_expressions(
-        &parsed,
-        &SchemaRegistry::new(),
-        &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
-    );
-    let error = report
-        .binding(&RelativeBindingName::new("result"))
-        .unwrap()
-        .static_type()
-        .unwrap_err();
-    assert!(
-        matches!(&error, crate::static_type::InferenceIssue::Failed(inference::InferenceError::IncompatibleCoalesceTypes { types }) if types.expected() == "String" && types.actual() == "Int"),
-        "{error:?}"
-    );
-    assert_eq!(
-        error.to_string(),
-        "coalesce default type `Int` does not match left type `String`"
-    );
-}
-
-#[test]
 fn review2_resource_type_mismatch_preserves_main_origin_text() {
     let finding = ReferenceFinding::new(
         &ReferenceFindingLocation::Resource {
@@ -11759,7 +11896,6 @@ fn issue_4282_deferred_builtin_results_use_existing_resolved_value_checks() {
     for (expression, list) in [
         ("join('', [src.name, ''])", false),
         ("trim(src.name)", false),
-        ("secret(join('', [src.name, '']))", false),
         ("split(',', src.name)", true),
     ] {
         let parsed = crate::parser::parse_and_resolve(&format!(
@@ -11778,8 +11914,7 @@ fn issue_4282_deferred_builtin_results_use_existing_resolved_value_checks() {
             Ok(crate::parser::retained::ExpressionAdmission::DeferredInterpolation),
             "{expression}",
         );
-        let authored = parsed.variables["result"]
-            .clone()
+        let authored = (parsed.variables["result"].as_value().clone())
             .resolve_root(&RootScope::new())
             .into_expanded()
             .unwrap();

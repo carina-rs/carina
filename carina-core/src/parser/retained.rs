@@ -7,6 +7,7 @@
 
 use super::resource_body::{AuthoredSlotKind, resource_child_kind};
 use super::{DeclarationLocation, Located, PreprocessedFile, Rule, TypeExpr};
+use crate::parser::ParseErrorLeaf;
 use crate::resource::DiagnosticScope;
 use crate::resource::InsideSecret;
 use crate::resource::{
@@ -30,14 +31,6 @@ mod tests;
 #[cfg(test)]
 thread_local! {
     static PROJECTION_COPY_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SECRECY_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn count_secrecy_index_builds<T>(run: impl FnOnce() -> T) -> (T, usize) {
-    SECRECY_INDEX_BUILDS.set(0);
-    let result = run();
-    (result, SECRECY_INDEX_BUILDS.get())
 }
 
 #[cfg(test)]
@@ -79,8 +72,8 @@ pub use cursor::{
     SlotDeclarationId, UnreachedSlot, UseId,
 };
 pub(crate) use cursor::{
-    AuthoredForm, AuthoredNavigation, CursorKind, ProjectionAuthority, RowAttributes,
-    SourceReference, SyntheticSource, ValidationProjection,
+    AuthoredForm, AuthoredNavigation, CursorKind, ProjectionAuthority, SourceReference,
+    SyntheticSource, ValidationProjection,
 };
 pub use function_promises::FunctionTypePromise;
 
@@ -333,7 +326,10 @@ struct AuthoredExpr<P: ValueKind, B: BindingAddress> {
     location: ExpressionLocation,
     kind: ExprKind<B>,
     roles: AuthoredChildRoles,
-    secrecy_operator: Option<DeclarationLocation>,
+    pipe_call: bool,
+    module_arguments: Vec<(String, NodeId)>,
+    module_output: Option<String>,
+    operator_location: Option<DeclarationLocation>,
     first_conversion: Option<Arc<ConversionSite>>,
     parse_ownership: ParseOwnership,
     children: Vec<ExprValue<P, B>>,
@@ -551,11 +547,11 @@ impl<P: ValueKind, B: BindingAddress> AuthoredExpr<P, B> {
             | ExprKind::Wait
             | ExprKind::Compose
             | ExprKind::DynamicAccess
-            | ExprKind::ModuleCall
+            | ExprKind::ModuleCall { .. }
             | ExprKind::Boolean
             | ExprKind::Declaration
             | ExprKind::RequireCondition
-            | ExprKind::ProviderDeclaration
+            | ExprKind::ConfigurationDeclaration
             | ExprKind::Unsupported(_) => false,
         }
     }
@@ -676,10 +672,12 @@ pub(crate) enum ExprKind<B: BindingAddress> {
     Wait,
     Compose,
     DynamicAccess,
-    ModuleCall,
+    ModuleCall {
+        call: Arc<super::ModuleCallId>,
+    },
     Boolean,
     Declaration,
-    ProviderDeclaration,
+    ConfigurationDeclaration,
     Unsupported(String),
 }
 
@@ -703,71 +701,44 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
         self.authored.id
     }
 
-    pub(crate) fn secrecy_kind(&self) -> &ExprKind<B> {
+    pub(crate) fn authored_kind(&self) -> &ExprKind<B> {
         &self.authored.kind
     }
-    pub(crate) fn secrecy_children(&self) -> &[Self] {
+
+    pub(crate) fn authored_module_arguments(&self) -> &[(String, NodeId)] {
+        &self.authored.module_arguments
+    }
+    pub(crate) fn authored_module_output(&self) -> Option<&str> {
+        self.authored.module_output.as_deref()
+    }
+
+    pub(crate) fn authored_children(&self) -> &[Self] {
         &self.authored.children
     }
-    pub(crate) fn secrecy_instance(&self) -> &ExpressionInstance {
-        &self.authored.location.instance
-    }
-    pub(crate) fn secrecy_operator(&self) -> &DeclarationLocation {
+
+    pub(crate) fn authored_operator_location(&self) -> &DeclarationLocation {
         self.authored
-            .secrecy_operator
+            .operator_location
             .as_ref()
             .unwrap_or(self.location())
     }
-    pub(crate) fn secrecy_sink(&self) -> Option<&Self> {
-        self.authored.sink_value()
-    }
-    pub(crate) fn secrecy_condition(&self) -> Option<usize> {
-        self.authored.condition_index()
-    }
-    pub(crate) fn secrecy_function_body(&self) -> Option<&Self> {
-        match &self.authored.kind {
-            ExprKind::Function { signature, .. } => self
-                .authored
-                .children
-                .iter()
-                .find(|child| child.node_id() == signature.body),
-            ExprKind::Convert { .. }
-            | ExprKind::Scalar(_)
-            | ExprKind::RequireCondition
-            | ExprKind::Binding { .. }
-            | ExprKind::Reference { .. }
-            | ExprKind::Parameter(_)
-            | ExprKind::LoopSlot(_)
-            | ExprKind::UntypedParameter
-            | ExprKind::List
-            | ExprKind::Map(_)
-            | ExprKind::NestedBlock { .. }
-            | ExprKind::Interpolation { .. }
-            | ExprKind::EmptyInterpolation
-            | ExprKind::Secret
-            | ExprKind::Call(_)
-            | ExprKind::Sequence
-            | ExprKind::Access(_)
-            | ExprKind::Integer { .. }
-            | ExprKind::Coalesce
-            | ExprKind::Element
-            | ExprKind::Iterable
-            | ExprKind::Resource { .. }
-            | ExprKind::Sink { .. }
-            | ExprKind::If
-            | ExprKind::For { .. }
-            | ExprKind::Wait
-            | ExprKind::Compose
-            | ExprKind::DynamicAccess
-            | ExprKind::ModuleCall
-            | ExprKind::Boolean
-            | ExprKind::Declaration
-            | ExprKind::ProviderDeclaration
-            | ExprKind::Unsupported(_)
-            | ExprKind::Alias
-            | ExprKind::Parens
-            | ExprKind::Definition => None,
+
+    pub(crate) fn authored_attribute_value(&self) -> Option<&Self> {
+        match self.authored.roles {
+            AuthoredChildRoles::Sink {
+                placement: SinkPlacement::Value,
+                ..
+            } => self.authored.sink_value(),
+            _ => None,
         }
+    }
+
+    pub(crate) fn authored_instance(&self) -> &ExpressionInstance {
+        &self.authored.location.instance
+    }
+
+    pub(crate) fn condition_index(&self) -> Option<usize> {
+        self.authored.condition_index()
     }
 
     pub fn projection(&self) -> Option<&Value<P, B>> {
@@ -861,10 +832,10 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
             ExprKind::Wait => ExprKind::Wait,
             ExprKind::Compose => ExprKind::Compose,
             ExprKind::DynamicAccess => ExprKind::DynamicAccess,
-            ExprKind::ModuleCall => ExprKind::ModuleCall,
+            ExprKind::ModuleCall { call } => ExprKind::ModuleCall { call },
             ExprKind::Boolean => ExprKind::Boolean,
             ExprKind::Declaration => ExprKind::Declaration,
-            ExprKind::ProviderDeclaration => ExprKind::ProviderDeclaration,
+            ExprKind::ConfigurationDeclaration => ExprKind::ConfigurationDeclaration,
             ExprKind::Unsupported(rule) => ExprKind::Unsupported(rule),
         };
         let authored = Arc::new(AuthoredExpr {
@@ -873,7 +844,10 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
             location: authored.location.clone(),
             kind,
             roles: authored.roles.clone(),
-            secrecy_operator: authored.secrecy_operator.clone(),
+            pipe_call: authored.pipe_call,
+            module_arguments: authored.module_arguments.clone(),
+            module_output: authored.module_output.clone(),
+            operator_location: authored.operator_location.clone(),
             first_conversion: authored.first_conversion.clone(),
             parse_ownership: authored.parse_ownership,
             children: std::mem::take(&mut authored.children)
@@ -995,7 +969,6 @@ pub(in crate::parser) fn resource_slots(
     }
     let instance = ExpansionInstanceId::fresh();
     let mut slots = AuthoredSlots::default();
-    slots.set_instance(instance);
     slots.set_declaration(
         captures
             .resource_declarations
@@ -1064,10 +1037,6 @@ pub struct Expressions<B: BindingAddress = RelativeBindingName> {
     binding_names: IndexMap<B, RelativeBindingName>,
     report: Arc<ExpressionReport<B>>,
     arguments: IndexMap<B, TypeExpr>,
-    secrecy_arguments: IndexMap<B, Value<ParserPlaceholder, B>>,
-    secrecy_argument_modules: IndexMap<B, B>,
-    secrecy_argument_roots: IndexMap<ExpressionLocation, String>,
-    secrecy_calls: IndexMap<ExpressionInstance, crate::secrecy::CallSite>,
     instance: ExpressionInstance,
     captures: Arc<CapturedNodes>,
     projections: Arc<IndexMap<(ExpressionInstance, NodeId), Value<ParserPlaceholder, B>>>,
@@ -1086,10 +1055,6 @@ impl<B: BindingAddress> PartialEq for Expressions<B> {
             binding_names,
             report,
             arguments,
-            secrecy_arguments,
-            secrecy_argument_modules,
-            secrecy_argument_roots,
-            secrecy_calls,
             instance,
             captures: _,
             projections: _,
@@ -1101,10 +1066,6 @@ impl<B: BindingAddress> PartialEq for Expressions<B> {
             && binding_names == &other.binding_names
             && report == &other.report
             && arguments == &other.arguments
-            && secrecy_arguments == &other.secrecy_arguments
-            && secrecy_argument_modules == &other.secrecy_argument_modules
-            && secrecy_argument_roots == &other.secrecy_argument_roots
-            && secrecy_calls == &other.secrecy_calls
             && instance == &other.instance
     }
 }
@@ -1128,72 +1089,11 @@ impl<B: BindingAddress> Default for Expressions<B> {
             binding_names: IndexMap::new(),
             report: Arc::new(ExpressionReport::empty()),
             arguments: IndexMap::new(),
-            secrecy_arguments: IndexMap::new(),
-            secrecy_argument_modules: IndexMap::new(),
-            secrecy_argument_roots: IndexMap::new(),
-            secrecy_calls: IndexMap::new(),
             instance: ExpressionInstance::Root,
             captures: Arc::default(),
             projections: Arc::default(),
             template_placements: Default::default(),
             body_loop_handles: Arc::default(),
-        }
-    }
-}
-
-/// Resolve a let-bound builtin closure from authored definitions. Captures
-/// stay in application order, and no evaluated value can supply this identity.
-fn builtin_closure<B: BindingAddress>(
-    definitions: &IndexMap<B, ExprValue<ParserPlaceholder, B>>,
-    instance: &ExpressionInstance,
-    name: &str,
-) -> Option<(
-    crate::builtins::Builtin,
-    Vec<ExprValue<ParserPlaceholder, B>>,
-)> {
-    let named = |instance: &ExpressionInstance, name: &str| {
-        let scope = match instance {
-            ExpressionInstance::Root => None,
-            ExpressionInstance::Module(environment) => Some(environment.scope.as_ref()),
-        };
-        let binding: B = crate::resource::binding_address::binding_in_scope(
-            RelativeBindingName::new(name),
-            scope,
-        );
-        definitions
-            .get(&binding)
-            .filter(|definition| definition.secrecy_instance() == instance)
-    };
-    let mut definition = named(instance, name)?;
-    let mut seen = HashSet::new();
-    let mut captures = Vec::new();
-    loop {
-        if !seen.insert((definition.secrecy_instance().clone(), definition.node_id())) {
-            return None;
-        }
-        match definition.secrecy_kind() {
-            ExprKind::Alias | ExprKind::Parens | ExprKind::Definition => {
-                definition = definition.secrecy_children().last()?;
-            }
-            ExprKind::Binding {
-                binding,
-                authored_binding: _,
-            } => definition = definitions.get(binding)?,
-            ExprKind::Call(name) => {
-                captures.push(definition.secrecy_children());
-                if let Some(builtin) = crate::builtins::Builtin::from_name(name) {
-                    let captures = captures
-                        .into_iter()
-                        .rev()
-                        .flatten()
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    return (!captures.is_empty() && captures.len() < builtin.arity())
-                        .then_some((builtin, captures));
-                }
-                definition = named(definition.secrecy_instance(), name)?;
-            }
-            _ => return None,
         }
     }
 }
@@ -1211,6 +1111,12 @@ impl<B: BindingAddress> Expressions<B> {
 
     pub fn roots(&self) -> &[ExprValue<ParserPlaceholder, B>] {
         &self.roots
+    }
+
+    pub(crate) fn authored_definitions(
+        &self,
+    ) -> impl Iterator<Item = (&B, &ExprValue<ParserPlaceholder, B>)> {
+        self.definitions.iter()
     }
 
     pub(crate) fn authored_binding_name(&self, binding: &B) -> Option<&RelativeBindingName> {
@@ -1302,7 +1208,6 @@ impl<B: BindingAddress> Expressions<B> {
                 Projection::Value(value) => Some(value),
                 Projection::Pending => None,
             })
-            .or_else(|| self.secrecy_arguments.get(binding))
     }
 
     pub(super) fn extend(&mut self, other: Self) {
@@ -1310,12 +1215,6 @@ impl<B: BindingAddress> Expressions<B> {
         self.definitions.extend(other.definitions);
         self.binding_names.extend(other.binding_names);
         self.arguments.extend(other.arguments);
-        self.secrecy_arguments.extend(other.secrecy_arguments);
-        self.secrecy_argument_modules
-            .extend(other.secrecy_argument_modules);
-        self.secrecy_argument_roots
-            .extend(other.secrecy_argument_roots);
-        self.secrecy_calls.extend(other.secrecy_calls);
         Arc::make_mut(&mut self.body_loop_handles)
             .extend(Arc::unwrap_or_clone(other.body_loop_handles));
         self.template_placements.append(other.template_placements);
@@ -1329,18 +1228,6 @@ impl<B: BindingAddress> Expressions<B> {
     ) -> Expressions<C> {
         let mut memo = HashMap::new();
         Expressions {
-            secrecy_arguments: self
-                .secrecy_arguments
-                .into_iter()
-                .map(|(name, value)| (map(name), value.map_bindings(map)))
-                .collect(),
-            secrecy_argument_modules: self
-                .secrecy_argument_modules
-                .into_iter()
-                .map(|(name, module)| (map(name), map(module)))
-                .collect(),
-            secrecy_argument_roots: self.secrecy_argument_roots,
-            secrecy_calls: self.secrecy_calls,
             body_loop_handles: Arc::new(
                 self.body_loop_handles
                     .iter()
@@ -1415,13 +1302,6 @@ impl<B: BindingAddress> Expressions<B> {
         self.report = Arc::new(ExpressionReport::empty());
     }
 
-    pub(crate) fn retain_secrecy_call(&mut self, name: String, location: DeclarationLocation) {
-        self.secrecy_calls.insert(
-            self.instance.clone(),
-            crate::secrecy::CallSite { name, location },
-        );
-    }
-
     pub(crate) fn bind_arguments(
         &mut self,
         scope: &crate::resource::ModuleInstanceScope,
@@ -1471,95 +1351,6 @@ impl<B: BindingAddress> Expressions<B> {
     }
 }
 
-impl Expressions<crate::resource::AbsoluteBindingAddress> {
-    pub(crate) fn retain_secrecy_arguments<'a>(
-        &mut self,
-        scope: &crate::resource::ModuleInstanceScope,
-        call: &super::ModuleCall,
-        caller_scope: Option<&crate::resource::ModuleInstanceScope>,
-        parameters: impl IntoIterator<
-            Item = (
-                &'a str,
-                Option<&'a Value<ParserPlaceholder, RelativeBindingName>>,
-            ),
-        >,
-    ) {
-        for (name, default) in parameters {
-            if let Some(location) = call.id().argument_value_location(name) {
-                let instance = caller_scope
-                    .map(ExpressionInstance::for_scope)
-                    .unwrap_or(ExpressionInstance::Root);
-                self.secrecy_argument_roots.insert(
-                    ExpressionLocation::new(instance, location),
-                    name.to_string(),
-                );
-            }
-            let explicit = call.argument(name).map(super::ModuleArgument::walker_value);
-            let Some(value) = explicit.or(default) else {
-                continue;
-            };
-            let reference_scope = if explicit.is_some() {
-                caller_scope
-            } else {
-                Some(scope)
-            };
-            if let Some(reference_scope) = reference_scope {
-                self.secrecy_argument_modules.insert(
-                    scope.resolve(RelativeBindingName::new(name)),
-                    crate::resource::RootScope::new()
-                        .resolve(RelativeBindingName::new(reference_scope.key())),
-                );
-            }
-            let resolve = |binding: RelativeBindingName| {
-                reference_scope.map_or_else(
-                    || crate::resource::RootScope::new().resolve(binding.clone()),
-                    |scope| scope.resolve(binding.clone()),
-                )
-            };
-            // Preserve the call's authored value before the resolver consults
-            // observations. A provider return cannot turn an authored Secret
-            // reference into a Public literal in this context.
-            let value = value.clone().map_bindings(&mut |binding| resolve(binding));
-            let value = value
-                .try_map_placeholder::<ParserPlaceholder, std::convert::Infallible>(
-                    &mut |placeholder| {
-                        Ok(match placeholder {
-                            ParserPlaceholder::ModuleArgument {
-                                name,
-                                diagnostic: _,
-                            } => Value::Deferred(crate::resource::DeferredValue::BindingRef {
-                                binding: resolve(RelativeBindingName::new(name)),
-                            }),
-                            ParserPlaceholder::FnParam { name } => {
-                                Value::Deferred(crate::resource::DeferredValue::Placeholder(
-                                    ParserPlaceholder::FnParam { name },
-                                ))
-                            }
-                            ParserPlaceholder::FnLocal { name } => {
-                                Value::Deferred(crate::resource::DeferredValue::Placeholder(
-                                    ParserPlaceholder::FnLocal { name },
-                                ))
-                            }
-                            ParserPlaceholder::Loop(slot) => {
-                                Value::Deferred(crate::resource::DeferredValue::Placeholder(
-                                    ParserPlaceholder::Loop(slot),
-                                ))
-                            }
-                            ParserPlaceholder::EmptyInterpolation { source } => {
-                                Value::Deferred(crate::resource::DeferredValue::Placeholder(
-                                    ParserPlaceholder::EmptyInterpolation { source },
-                                ))
-                            }
-                        })
-                    },
-                )
-                .expect("authored argument placeholder mapping is infallible");
-            self.secrecy_arguments
-                .insert(scope.resolve(RelativeBindingName::new(name)), value);
-        }
-    }
-}
-
 /// A schema-judged configuration owns its file and report and borrows the
 /// caller's schema registry. Parsing alone cannot construct this type.
 /// Consumers borrow this bundle so the file and schemas stay paired.
@@ -1567,7 +1358,7 @@ impl Expressions<crate::resource::AbsoluteBindingAddress> {
 pub struct JudgedFile<'a, E, D, B: BindingAddress = RelativeBindingName> {
     file: super::File<E, ParserPlaceholder, ParserPlaceholder, D, B>,
     schemas: &'a crate::schema::SchemaRegistry,
-    secrecy: OnceLock<crate::secrecy::SecrecyReport>,
+    secret_uses: OnceLock<crate::validation::secret_uses::SecretUseReport>,
 }
 
 impl<'a, E, D, B: BindingAddress> JudgedFile<'a, E, D, B> {
@@ -1579,6 +1370,17 @@ impl<'a, E, D, B: BindingAddress> JudgedFile<'a, E, D, B> {
     }
     pub fn schemas(&self) -> &'a crate::schema::SchemaRegistry {
         self.schemas
+    }
+    pub fn secret_uses(&self) -> &crate::validation::secret_uses::SecretUseReport {
+        self.secret_uses.get_or_init(|| {
+            self.file
+                .parser_binding_metadata
+                .syntax()
+                .judge_with_schemas(
+                    Some(self.report()),
+                    crate::validation::secret_uses::SecretUseSchemaSource::Available(self.schemas),
+                )
+        })
     }
     pub fn has_user_functions(&self) -> bool {
         self.report()
@@ -1615,19 +1417,6 @@ impl<'a, E, D, B: BindingAddress> JudgedFile<'a, E, D, B> {
     }
 }
 
-impl<E, D, B: BindingAddress> JudgedFile<'_, E, D, B>
-where
-    D: super::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
-{
-    /// Derive once for this immutable graph and schema registry. Type-only
-    /// consumers never need to walk structural secrecy. Consuming this owner
-    /// and editing its file requires a new judgement before admission.
-    pub fn secrecy(&self) -> &crate::secrecy::SecrecyReport {
-        self.secrecy
-            .get_or_init(|| crate::secrecy::derive(&self.file, self.report(), self.schemas))
-    }
-}
-
 impl<'a, E: super::ExportParamLike<ParserPlaceholder, B>, D, B: BindingAddress>
     JudgedFile<'a, E, D, B>
 where
@@ -1643,7 +1432,7 @@ where
         Self {
             file,
             schemas,
-            secrecy: OnceLock::new(),
+            secret_uses: OnceLock::new(),
         }
     }
 }
@@ -2031,11 +1820,11 @@ fn node_at_with_roles(
         | ExprKind::For { .. }
         | ExprKind::Wait
         | ExprKind::Compose
-        | ExprKind::ModuleCall
+        | ExprKind::ModuleCall { .. }
         | ExprKind::Boolean
         | ExprKind::Declaration
         | ExprKind::RequireCondition
-        | ExprKind::ProviderDeclaration
+        | ExprKind::ConfigurationDeclaration
         | ExprKind::Unsupported(_) => ParseOwnership::Ordinary,
     };
     ExprValue {
@@ -2045,7 +1834,10 @@ fn node_at_with_roles(
             location: ExpressionLocation::new(ExpressionInstance::Root, &location),
             kind,
             roles,
-            secrecy_operator: None,
+            pipe_call: false,
+            module_arguments: Vec::new(),
+            module_output: None,
+            operator_location: None,
             first_conversion,
             parse_ownership,
             children,
@@ -2078,7 +1870,10 @@ fn lower_blocks(children: Vec<ExprValue>) -> Vec<ExprValue> {
                     location: ExpressionLocation::new(ExpressionInstance::Root, &headers[&name]),
                     kind: ExprKind::List,
                     roles: AuthoredChildRoles::Positional,
-                    secrecy_operator: None,
+                    pipe_call: false,
+                    module_arguments: Vec::new(),
+                    module_output: None,
+                    operator_location: None,
                     first_conversion: records
                         .iter()
                         .find_map(|child| child.authored.first_conversion.clone()),
@@ -2105,7 +1900,10 @@ fn lower_blocks(children: Vec<ExprValue>) -> Vec<ExprValue> {
                             key: None,
                             placement: SinkPlacement::Value,
                         },
-                        secrecy_operator: None,
+                        pipe_call: false,
+                        module_arguments: Vec::new(),
+                        module_output: None,
+                        operator_location: None,
                         first_conversion: groups[name].authored.first_conversion.clone(),
                         parse_ownership: ParseOwnership::Ordinary,
                         children: vec![groups[name].clone()],
@@ -2550,7 +2348,7 @@ fn compile_form(
             let mut right = children.pop().expect("coalesce operand");
             for (left, operator) in children.into_iter().zip(operators).rev() {
                 right = node(&pair, ExprKind::Coalesce, vec![left, right], file, source);
-                Arc::make_mut(&mut right.authored).secrecy_operator = Some(operator);
+                Arc::make_mut(&mut right.authored).operator_location = Some(operator);
             }
             right
         }
@@ -2633,6 +2431,7 @@ fn compile_remaining_form(
             for function in parts {
                 let mut call = compile(function, file, source, scope, captures);
                 let authored = Arc::make_mut(&mut call.authored);
+                authored.pipe_call = true;
                 if matches!(authored.kind, ExprKind::Secret) {
                     // The piped input is part of the intrinsic's protected subtree.
                     authored.location = ExpressionLocation::new(
@@ -3202,9 +3001,50 @@ fn compile_remaining_form(
                 .filter(|part| part.as_rule() == Rule::expression)
                 .map(|part| compile(part, file, source, scope, captures))
                 .collect();
-            node(&pair, ExprKind::Declaration, values, file, source)
+            let mut expression = node(&pair, ExprKind::Declaration, values, file, source);
+            if pair.as_rule() == Rule::attributes_param {
+                Arc::make_mut(&mut expression.authored).module_output = Some(
+                    pair.clone()
+                        .into_inner()
+                        .next()
+                        .expect("module output name")
+                        .as_str()
+                        .to_string(),
+                );
+            }
+            expression
         }
-        Rule::module_call => node(&pair, ExprKind::ModuleCall, children(), file, source),
+        Rule::module_call => {
+            let children = children();
+            let arguments = pair
+                .clone()
+                .into_inner()
+                .zip(&children)
+                .filter_map(|(part, child)| {
+                    (part.as_rule() == Rule::module_call_arg).then(|| {
+                        (
+                            part.into_inner()
+                                .next()
+                                .expect("module argument name")
+                                .as_str()
+                                .to_string(),
+                            child.node_id(),
+                        )
+                    })
+                })
+                .collect();
+            let mut expression = node(
+                &pair,
+                ExprKind::ModuleCall {
+                    call: Arc::new(super::ModuleCallId::from_pair(&pair, file, source)),
+                },
+                children,
+                file,
+                source,
+            );
+            Arc::make_mut(&mut expression.authored).module_arguments = arguments;
+            expression
+        }
         Rule::nested_block => {
             let name_pair = pair.clone().into_inner().next().expect("nested block name");
             let name = super::AttributeKey::authored_in_file(name_pair.clone(), file);
@@ -3231,9 +3071,9 @@ fn compile_remaining_form(
                 source,
             )
         }
-        Rule::provider_block | Rule::provider_expr => node(
+        Rule::provider_block | Rule::provider_expr | Rule::backend_block => node(
             &pair,
-            ExprKind::ProviderDeclaration,
+            ExprKind::ConfigurationDeclaration,
             children(),
             file,
             source,
@@ -3248,7 +3088,6 @@ fn compile_remaining_form(
         | Rule::validation_error_message_attr
         | Rule::attributes_block
         | Rule::exports_block
-        | Rule::backend_block
         | Rule::require_statement
         | Rule::require_keyword
         | Rule::wait_attr
@@ -5100,56 +4939,6 @@ mod judgement {
         }
     }
 
-    /// One pass over the syntax inventory, shared by all resource snapshots.
-    /// Preserve first-authored-node wins when several edges share an origin.
-    #[derive(Default)]
-    struct SecrecyIndex {
-        locations: HashMap<ExpressionLocation, NodeId>,
-        authored_locations: HashMap<DeclarationLocation, Vec<(ExpressionInstance, NodeId)>>,
-        attributes: HashMap<(ExpressionInstance, NodeId), DeclarationLocation>,
-        functions: HashMap<(ExpressionInstance, String), NodeId>,
-        modules: HashMap<String, ExpressionInstance>,
-    }
-
-    impl SecrecyIndex {
-        fn build<B: BindingAddress>(nodes: &AuthoredNodes<B>) -> Self {
-            #[cfg(test)]
-            SECRECY_INDEX_BUILDS.update(|builds| builds + 1);
-            let mut index = Self::default();
-            for ((instance, id), node) in nodes {
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    index.locations.entry(node.location.clone())
-                {
-                    entry.insert(*id);
-                    index
-                        .authored_locations
-                        .entry(node.location.authored.clone())
-                        .or_default()
-                        .push((instance.clone(), *id));
-                }
-                if let Some(value) = node.sink_value() {
-                    index
-                        .attributes
-                        .entry((instance.clone(), value.node_id()))
-                        .or_insert_with(|| node.location.authored.clone());
-                }
-                if let ExprKind::Function { name, .. } = &node.kind {
-                    index
-                        .functions
-                        .entry((instance.clone(), name.clone()))
-                        .or_insert(*id);
-                }
-                if let ExpressionInstance::Module(environment) = instance {
-                    index
-                        .modules
-                        .entry(environment.scope.to_string())
-                        .or_insert_with(|| instance.clone());
-                }
-            }
-            index
-        }
-    }
-
     /// A source-owned missing body-loop child. Only the body judgement can
     /// construct this diagnostic; runtime resolution cannot reclassify errors.
     #[derive(Debug, Clone, PartialEq)]
@@ -5168,7 +4957,6 @@ mod judgement {
         pub(super) nodes: Arc<HashMap<(ExpressionInstance, NodeId), JudgedExpr>>,
         pub(crate) placements: Arc<crate::ConversionChannel>,
         pub(super) syntax_nodes: Arc<AuthoredNodes<B>>,
-        secrecy_index: Arc<OnceLock<SecrecyIndex>>,
         pub(super) use_roots: Arc<Vec<cursor::UseRoot<B>>>,
         pub(super) use_interner: Arc<cursor::UseInterner>,
         pub(super) definitions: Arc<IndexMap<B, ExprValue<ParserPlaceholder, B>>>,
@@ -5182,10 +4970,6 @@ mod judgement {
         module_attributes: Arc<IndexMap<(B, String), JudgedExpr>>,
         resource_reports: Arc<IndexMap<crate::resource::ResourceId, Arc<ExpressionReport<B>>>>,
         parameters: Arc<HashMap<String, JudgedExpr>>,
-        secrecy_arguments: Arc<IndexMap<B, Value<ParserPlaceholder, B>>>,
-        secrecy_argument_modules: Arc<IndexMap<B, B>>,
-        secrecy_argument_roots: Arc<IndexMap<ExpressionLocation, String>>,
-        secrecy_calls: Arc<IndexMap<ExpressionInstance, crate::secrecy::CallSite>>,
         pub(super) instance: ExpressionInstance,
         authored: bool,
     }
@@ -5218,6 +5002,21 @@ mod judgement {
     }
 
     impl<B: BindingAddress> ExpressionReport<B> {
+        /// Collection evidence for authored payloads, including every expanded
+        /// module instance. Unresolved or missing inference supplies no evidence.
+        pub(crate) fn collection_node_ids(&self) -> std::collections::HashSet<NodeId> {
+            self.nodes
+                .iter()
+                .filter_map(|((_, id), expression)| {
+                    matches!(
+                        expression.static_type(),
+                        Ok(TypeExpr::Map(_) | TypeExpr::List(_) | TypeExpr::Struct { .. })
+                    )
+                    .then_some(*id)
+                })
+                .collect()
+        }
+
         pub(super) fn node(
             &self,
             instance: &ExpressionInstance,
@@ -5248,7 +5047,6 @@ mod judgement {
                 nodes: Arc::default(),
                 placements: Arc::default(),
                 syntax_nodes: Arc::default(),
-                secrecy_index: Arc::default(),
                 use_roots: Arc::default(),
                 use_interner: Arc::default(),
                 definitions: Arc::default(),
@@ -5261,24 +5059,11 @@ mod judgement {
                 module_attributes: Arc::default(),
                 resource_reports: Arc::default(),
                 parameters: Arc::default(),
-                secrecy_arguments: Arc::default(),
-                secrecy_argument_modules: Arc::default(),
-                secrecy_argument_roots: Arc::default(),
-                secrecy_calls: Arc::default(),
                 instance: ExpressionInstance::Root,
                 authored: false,
             }
         }
         pub(super) fn extend(&mut self, other: Self) {
-            self.secrecy_index = Arc::default();
-            Arc::make_mut(&mut self.secrecy_argument_roots)
-                .extend(Arc::unwrap_or_clone(other.secrecy_argument_roots));
-            Arc::make_mut(&mut self.secrecy_argument_modules)
-                .extend(Arc::unwrap_or_clone(other.secrecy_argument_modules));
-            Arc::make_mut(&mut self.secrecy_arguments)
-                .extend(Arc::unwrap_or_clone(other.secrecy_arguments));
-            Arc::make_mut(&mut self.secrecy_calls)
-                .extend(Arc::unwrap_or_clone(other.secrecy_calls));
             Arc::make_mut(&mut self.bindings).extend(Arc::unwrap_or_clone(other.bindings));
             Arc::make_mut(&mut self.expressions).extend(Arc::unwrap_or_clone(other.expressions));
             Arc::make_mut(&mut self.nodes).extend(Arc::unwrap_or_clone(other.nodes));
@@ -5410,45 +5195,25 @@ mod judgement {
                     .collect::<IndexMap<_, _>>()
                     .into(),
                 resource_reports,
-                secrecy_index: self.secrecy_index.clone(),
                 parameters: self.parameters.clone(),
-                secrecy_arguments: Arc::new(
-                    self.secrecy_arguments
-                        .iter()
-                        .map(|(name, value)| (map(name.clone()), value.clone().map_bindings(map)))
-                        .collect(),
-                ),
-                secrecy_argument_modules: Arc::new(
-                    self.secrecy_argument_modules
-                        .iter()
-                        .map(|(name, module)| (map(name.clone()), map(module.clone())))
-                        .collect(),
-                ),
-                secrecy_argument_roots: self.secrecy_argument_roots.clone(),
-                secrecy_calls: self.secrecy_calls.clone(),
             }
         }
-        pub(crate) fn has_failed_expressions(&self) -> bool {
-            self.expressions.values().any(JudgedExpr::failed)
-        }
-        pub(crate) fn secrecy_instance(&self) -> &ExpressionInstance {
-            &self.instance
-        }
-        pub(crate) fn secrecy_condition_value(
+
+        pub(crate) fn condition_value(
             &self,
             expression: &ExprValue<ParserPlaceholder, B>,
         ) -> Option<bool> {
-            let index = expression.secrecy_condition()?;
-            let condition = expression.secrecy_children().get(index)?;
-            self.secrecy_boolean(condition)
+            let index = expression.condition_index()?;
+            let condition = expression.authored_children().get(index)?;
+            self.known_boolean(condition)
         }
-        pub(crate) fn secrecy_boolean(
+        pub(crate) fn known_boolean(
             &self,
             expression: &ExprValue<ParserPlaceholder, B>,
         ) -> Option<bool> {
             let value = self
                 .projections
-                .get(&(expression.secrecy_instance().clone(), expression.node_id()))?;
+                .get(&(expression.authored_instance().clone(), expression.node_id()))?;
             let proof = value
                 .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
                 .ok()?
@@ -5458,254 +5223,6 @@ mod judgement {
             crate::resource::knowledge::known_bool(&proof)
         }
 
-        pub(crate) fn secrecy_string(
-            &self,
-            expression: &ExprValue<ParserPlaceholder, B>,
-        ) -> Option<String> {
-            let value = self
-                .projections
-                .get(&(expression.secrecy_instance().clone(), expression.node_id()))?;
-            let proof = value
-                .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
-                .ok()?
-                .into_classification()
-                .into_known()
-                .ok()?;
-            proof.visit(
-                |view| match view {
-                    crate::resource::knowledge::KnownView::String(value) => {
-                        Some(value.expose_plaintext().to_owned())
-                    }
-                    _ => None,
-                },
-                |_| None,
-            )
-        }
-
-        pub(crate) fn secrecy_non_list(
-            &self,
-            expression: &ExprValue<ParserPlaceholder, B>,
-        ) -> bool {
-            fn non_list(ty: &TypeExpr) -> bool {
-                match ty {
-                    TypeExpr::String
-                    | TypeExpr::Bool
-                    | TypeExpr::Int
-                    | TypeExpr::Float
-                    | TypeExpr::Duration
-                    | TypeExpr::Simple(_)
-                    | TypeExpr::SchemaType { .. }
-                    | TypeExpr::Map(_)
-                    | TypeExpr::Struct { .. }
-                    | TypeExpr::StringLiteral(_) => true,
-                    TypeExpr::Union(types) => types.iter().all(non_list),
-                    TypeExpr::List(_)
-                    | TypeExpr::Ref(_)
-                    | TypeExpr::DottedUnresolved(_)
-                    | TypeExpr::UnloadedSchemaType(_) => false,
-                }
-            }
-            self.node(expression.secrecy_instance(), expression.node_id())
-                .and_then(|node| node.static_type().ok())
-                .is_some_and(non_list)
-        }
-
-        pub(crate) fn secrecy_definition(
-            &self,
-            binding: &B,
-        ) -> Option<&ExprValue<ParserPlaceholder, B>> {
-            self.definitions.get(binding)
-        }
-        pub(crate) fn secrecy_builtin_closure(
-            &self,
-            instance: &ExpressionInstance,
-            name: &str,
-        ) -> Option<(
-            crate::builtins::Builtin,
-            Vec<ExprValue<ParserPlaceholder, B>>,
-        )> {
-            builtin_closure(&self.definitions, instance, name)
-        }
-        pub(crate) fn secrecy_argument(&self, binding: &B) -> Option<&Value<ParserPlaceholder, B>> {
-            self.secrecy_arguments.get(binding)
-        }
-        pub(crate) fn secrecy_argument_module(&self, binding: &B) -> Option<&B> {
-            self.secrecy_argument_modules.get(binding)
-        }
-        pub(crate) fn secrecy_call(
-            &self,
-            instance: &ExpressionInstance,
-        ) -> Option<&crate::secrecy::CallSite> {
-            self.secrecy_calls.get(instance)
-        }
-        fn secrecy_index(&self) -> &SecrecyIndex {
-            self.secrecy_index
-                .get_or_init(|| SecrecyIndex::build(&self.syntax_nodes))
-        }
-        fn secrecy_at_in(
-            &self,
-            location: &ExpressionLocation,
-        ) -> Option<ExprValue<ParserPlaceholder, B>> {
-            let id = self.secrecy_index().locations.get(location)?;
-            self.secrecy_node(&location.instance, *id)
-        }
-        pub(crate) fn secrecy_at(
-            &self,
-            location: &DeclarationLocation,
-        ) -> Option<ExprValue<ParserPlaceholder, B>> {
-            self.secrecy_at_in(&ExpressionLocation::new(self.instance.clone(), location))
-        }
-        pub(crate) fn secrecy_at_instances<'a>(
-            &'a self,
-            location: &'a DeclarationLocation,
-        ) -> impl Iterator<Item = ExprValue<ParserPlaceholder, B>> + 'a {
-            self.secrecy_index()
-                .authored_locations
-                .get(location)
-                .into_iter()
-                .flatten()
-                .filter_map(move |(instance, id)| self.secrecy_node(instance, *id))
-        }
-        pub(crate) fn secrecy_literal(&self, expression: &ExprValue<ParserPlaceholder, B>) -> bool {
-            self.node(expression.secrecy_instance(), expression.node_id())
-                .is_some_and(|judged| {
-                    matches!(
-                        judged.judgement,
-                        ExprJudgement::Typed {
-                            kind: InferredKind::Literal | InferredKind::EnumIdentifier,
-                            ..
-                        }
-                    )
-                })
-        }
-        pub(crate) fn secrecy_is_structural(
-            &self,
-            source: &ExprValue<ParserPlaceholder, B>,
-        ) -> bool {
-            self.node(source.secrecy_instance(), source.node_id())
-                .is_some_and(|expression| expression.structural_source)
-        }
-        pub(crate) fn secrecy_node(
-            &self,
-            instance: &ExpressionInstance,
-            id: NodeId,
-        ) -> Option<ExprValue<ParserPlaceholder, B>> {
-            self.syntax_nodes
-                .get(&(instance.clone(), id))
-                .map(|authored| ExprValue {
-                    authored: authored.clone(),
-                    payload: Projection::Pending,
-                })
-        }
-        pub(crate) fn secrecy_functions(
-            &self,
-        ) -> impl Iterator<Item = ExprValue<ParserPlaceholder, B>> + '_ {
-            self.syntax_nodes
-                .values()
-                .filter(|authored| matches!(authored.kind, ExprKind::Function { .. }))
-                .map(|authored| ExprValue {
-                    authored: authored.clone(),
-                    payload: Projection::Pending,
-                })
-        }
-        pub(crate) fn secrecy_attribute_location(
-            &self,
-            id: &crate::resource::ResourceId,
-            value: NodeId,
-        ) -> Option<DeclarationLocation> {
-            let instance = self
-                .resource_reports
-                .get(id)
-                .map_or(&self.instance, |report| &report.instance);
-            self.secrecy_index()
-                .attributes
-                .get(&(instance.clone(), value))
-                .cloned()
-        }
-        pub(crate) fn secrecy_root(
-            &self,
-            id: &crate::resource::ResourceId,
-            node: NodeId,
-        ) -> Option<ExprValue<ParserPlaceholder, B>> {
-            let instance = self
-                .resource_reports
-                .get(id)
-                .map_or(&self.instance, |report| &report.instance);
-            self.secrecy_node(instance, node)
-        }
-        pub(crate) fn secrecy_arguments_authored(
-            &self,
-        ) -> impl Iterator<Item = (String, ExprValue<ParserPlaceholder, B>)> + '_ {
-            self.secrecy_argument_roots
-                .iter()
-                .filter_map(move |(location, name)| {
-                    self.secrecy_at_in(location)
-                        .map(|node| (name.clone(), node))
-                })
-        }
-        pub(crate) fn secrecy_lexical_function(
-            &self,
-            module: Option<&B>,
-            name: &str,
-        ) -> Option<ExprValue<ParserPlaceholder, B>> {
-            let instance = if let Some(module) = module {
-                self.secrecy_index().modules.get(module.as_str())?.clone()
-            } else {
-                ExpressionInstance::Root
-            };
-            self.secrecy_function(&instance, name)
-        }
-        pub(crate) fn secrecy_resources(
-            &self,
-        ) -> impl Iterator<Item = ExprValue<ParserPlaceholder, B>> + '_ {
-            self.syntax_nodes
-                .values()
-                .filter(|node| {
-                    matches!(
-                        node.kind,
-                        ExprKind::Resource {
-                            provider: _,
-                            resource_type: _,
-                            read: _
-                        }
-                    )
-                })
-                .map(|node| ExprValue {
-                    authored: node.clone(),
-                    payload: Projection::Pending,
-                })
-        }
-        pub(crate) fn secrecy_conditions(
-            &self,
-        ) -> impl Iterator<Item = ExprValue<ParserPlaceholder, B>> + '_ {
-            self.syntax_nodes
-                .values()
-                .filter(|node| matches!(node.kind, ExprKind::If))
-                .filter_map(|node| node.condition().cloned())
-        }
-        pub(crate) fn secrecy_function(
-            &self,
-            instance: &ExpressionInstance,
-            name: &str,
-        ) -> Option<ExprValue<ParserPlaceholder, B>> {
-            let id = self
-                .secrecy_index()
-                .functions
-                .get(&(instance.clone(), name.to_string()))?;
-            self.secrecy_node(instance, *id)
-        }
-        pub(crate) fn secrecy_output(
-            &self,
-            binding: &B,
-            name: &str,
-        ) -> Option<ExprValue<ParserPlaceholder, B>> {
-            let origin = self
-                .module_attributes
-                .get(&(binding.clone(), name.to_string()))?
-                .origin
-                .as_ref()?;
-            self.secrecy_at_in(origin)
-        }
         pub(crate) fn has_authored_judgement(&self) -> bool {
             self.authored
         }
@@ -6025,10 +5542,10 @@ mod judgement {
 
     fn first_error(findings: &[Located<InferenceError>]) -> Option<super::super::ParseError> {
         findings.first().map(|finding| {
-            super::super::ParseError::InvalidExpression {
+            super::super::ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                 line: finding.location().span().start_line(),
                 message: finding.detail().to_string(),
-            }
+            })
             .at(finding.location())
         })
     }
@@ -6287,7 +5804,6 @@ mod judgement {
             nodes: Arc::new(judge.by_node),
             placements: Arc::new(judge.placements.into_findings()),
             syntax_nodes: Arc::new(judge.syntax_nodes),
-            secrecy_index: Arc::default(),
             use_roots: Arc::default(),
             use_interner: Arc::default(),
             definitions: Arc::new(expressions.definitions.clone()),
@@ -6299,26 +5815,7 @@ mod judgement {
             operands: Arc::new(judge.operands),
             module_attributes: Arc::new(module_attributes),
             resource_reports: Arc::default(),
-            secrecy_arguments: {
-                let mut arguments = (*expressions.report.secrecy_arguments).clone();
-                arguments.extend(expressions.secrecy_arguments.clone());
-                Arc::new(arguments)
-            },
-            secrecy_argument_modules: {
-                let mut modules = (*expressions.report.secrecy_argument_modules).clone();
-                modules.extend(expressions.secrecy_argument_modules.clone());
-                Arc::new(modules)
-            },
-            secrecy_argument_roots: {
-                let mut roots = (*expressions.report.secrecy_argument_roots).clone();
-                roots.extend(expressions.secrecy_argument_roots.clone());
-                Arc::new(roots)
-            },
-            secrecy_calls: {
-                let mut calls = (*expressions.report.secrecy_calls).clone();
-                calls.extend(expressions.secrecy_calls.clone());
-                Arc::new(calls)
-            },
+
             parameters: file
                 .arguments
                 .iter()
@@ -6736,11 +6233,11 @@ mod judgement {
                 | ExprKind::Wait
                 | ExprKind::Compose
                 | ExprKind::DynamicAccess
-                | ExprKind::ModuleCall
+                | ExprKind::ModuleCall { .. }
                 | ExprKind::Boolean
                 | ExprKind::Declaration
                 | ExprKind::RequireCondition
-                | ExprKind::ProviderDeclaration
+                | ExprKind::ConfigurationDeclaration
                 | ExprKind::Unsupported(_) => None,
             }
         }
@@ -7139,11 +6636,11 @@ mod judgement {
                 | ExprKind::Wait
                 | ExprKind::Compose
                 | ExprKind::DynamicAccess
-                | ExprKind::ModuleCall
+                | ExprKind::ModuleCall { .. }
                 | ExprKind::Boolean
                 | ExprKind::Declaration
                 | ExprKind::RequireCondition
-                | ExprKind::ProviderDeclaration
+                | ExprKind::ConfigurationDeclaration
                 | ExprKind::Unsupported(_) => E::Follow {
                     inherited: &inherited,
                     children: &children,
@@ -7155,7 +6652,7 @@ mod judgement {
                 ExprKind::Resource { .. }
                     | ExprKind::For { .. }
                     | ExprKind::Wait
-                    | ExprKind::ModuleCall
+                    | ExprKind::ModuleCall { .. }
             ) {
                 result.data_mut().structural_source = true;
             }
@@ -8556,12 +8053,12 @@ mod judgement {
                     result
                 }
                 ExprKind::NestedBlock { .. } => InferredExpr::from(&children[0]),
-                ExprKind::ModuleCall => {
+                ExprKind::ModuleCall { .. } => {
                     let mut result = value_dependent("module call result requires its signature");
                     result.report_at(FailureOwner::Boundary);
                     result
                 }
-                ExprKind::Declaration | ExprKind::ProviderDeclaration | ExprKind::Compose => {
+                ExprKind::Declaration | ExprKind::ConfigurationDeclaration | ExprKind::Compose => {
                     declaration()
                 }
                 ExprKind::Unsupported(rule) => {

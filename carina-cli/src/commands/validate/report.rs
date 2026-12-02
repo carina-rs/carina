@@ -262,16 +262,10 @@ fn error_diagnostics(error: &AppError) -> Vec<Diagnostic> {
             return module_error_diagnostics(failure.individual_errors());
         }
         AppError::UpstreamResolution(finding) => {
-            if let Some(error) = finding.detail().parse_failure() {
-                if let Some(element) = error.element_diagnostic() {
-                    return vec![Diagnostic::located(
-                        element.detail().diagnostic_message(),
-                        element.location(),
-                    )];
-                }
-                if let Some(parse) = error.parse_error() {
-                    return vec![parse_diagnostic(parse, error.source_file())];
-                }
+            if let Some(error) = finding.detail().parse_failure()
+                && let Some(parse) = error.parse_error()
+            {
+                return parse_diagnostics(parse, error.source_file());
             }
             if let Some((_, error)) = finding.detail().module_failure() {
                 return module_error_diagnostics(error.individual_errors());
@@ -328,13 +322,9 @@ fn error_diagnostics(error: &AppError) -> Vec<Diagnostic> {
                 })
                 .collect();
         }
-        AppError::Secrecy(finding) => Diagnostic {
-            related: finding
-                .call_site()
-                .map(|call| Location::authored(&call.location))
-                .into_iter()
-                .collect(),
-            ..Diagnostic::located(finding.message(), finding.location())
+        AppError::SecretUse(finding) => Diagnostic {
+            code: Some(finding.code().to_string()),
+            ..Diagnostic::located(finding.message().to_string(), finding.location())
         },
         AppError::ExpressionType(finding) => {
             Diagnostic::located(finding.detail().to_string(), finding.location())
@@ -363,18 +353,18 @@ fn error_diagnostics(error: &AppError) -> Vec<Diagnostic> {
             return failure
                 .diagnostics()
                 .iter()
-                .map(|diagnostic| match diagnostic {
+                .flat_map(|diagnostic| match diagnostic {
                     ConfigurationLoadDiagnostic::Parse { file, error } => {
-                        parse_diagnostic(error, file.as_deref())
+                        parse_diagnostics(error, file.as_deref())
                     }
-                    ConfigurationLoadDiagnostic::Message { file, message } => Diagnostic {
+                    ConfigurationLoadDiagnostic::Message { file, message } => vec![Diagnostic {
                         location: file.as_deref().map(Location::file),
                         ..Diagnostic::new(message.clone(), "error")
-                    },
+                    }],
                 })
                 .collect();
         }
-        AppError::Parse(error) => parse_diagnostic(error, error.source_file()),
+        AppError::Parse(error) => return parse_diagnostics(error, error.source_file()),
         AppError::ValidationFileRead { file, .. } => Diagnostic {
             location: Some(Location::file(file)),
             ..Diagnostic::new(format_error_with_source_chain(error), "error")
@@ -382,7 +372,27 @@ fn error_diagnostics(error: &AppError) -> Vec<Diagnostic> {
         AppError::AnalysisInvariant(error) => analysis_invariant_diagnostic(error),
         AppError::AnalysisResolution(error) => match error.as_ref() {
             carina_core::parser::AnalysisResolutionError::Diagnostic(finding) => {
-                Diagnostic::located(finding.detail().diagnostic_message(), finding.location())
+                return finding
+                    .detail()
+                    .diagnostics(
+                        Some(finding.location().file().path()),
+                        carina_core::parser::ParseDiagnosticStyle::Machine,
+                    )
+                    .into_iter()
+                    .map(|diagnostic| {
+                        use carina_core::parser::{ParseDiagnostic, ParseDiagnosticLocation};
+                        let diagnostic = match diagnostic {
+                            ParseDiagnostic::Finding(finding) => ParseDiagnostic::Finding(finding),
+                            ParseDiagnostic::Parser(mut parser) => {
+                                parser.set_location(ParseDiagnosticLocation::Authored(
+                                    finding.location().clone(),
+                                ));
+                                ParseDiagnostic::Parser(parser)
+                            }
+                        };
+                        parse_diagnostic(diagnostic)
+                    })
+                    .collect();
             }
             carina_core::parser::AnalysisResolutionError::Invariant(error) => {
                 analysis_invariant_diagnostic(error)
@@ -423,10 +433,8 @@ fn module_error_diagnostics(
                 ModuleErrorCallSource::Unavailable => None,
             };
             let mut diagnostics = match finding.error {
-                ModuleError::Parse(error) => vec![parse_diagnostic(error, error.source_file())],
-                ModuleError::ParseInFile { path, error } => {
-                    vec![parse_diagnostic(error, Some(path))]
-                }
+                ModuleError::Parse(error) => parse_diagnostics(error, error.source_file()),
+                ModuleError::ParseInFile { path, error } => parse_diagnostics(error, Some(path)),
                 ModuleError::ReferenceType(errors) => errors
                     .iter()
                     .map(|error| Diagnostic::new(error.to_string(), "error"))
@@ -444,29 +452,43 @@ fn module_error_diagnostics(
         .collect()
 }
 
-fn parse_diagnostic(error: &carina_core::parser::ParseError, file: Option<&Path>) -> Diagnostic {
-    use carina_core::parser::ParseError;
-    if let ParseError::Located { path, error, .. } = error {
-        return parse_diagnostic(error, Some(path));
-    }
-    if let Some(finding) = error.element_diagnostic() {
-        return Diagnostic::located(finding.detail().diagnostic_message(), finding.location());
-    }
-    Diagnostic {
-        location: file.map(|file| Location {
-            file: DisplayPath::for_diagnostics(file),
-            range: error.diagnostic_range().map(|span| Range {
-                start: Position {
-                    line: span.start_line,
-                    column: span.start_column,
-                },
-                end: Position {
-                    line: span.end_line,
-                    column: span.end_column,
-                },
-            }),
+fn parse_diagnostics(
+    error: &carina_core::parser::ParseError,
+    file: Option<&Path>,
+) -> Vec<Diagnostic> {
+    error
+        .diagnostics(file, carina_core::parser::ParseDiagnosticStyle::Machine)
+        .into_iter()
+        .map(parse_diagnostic)
+        .collect()
+}
+
+fn parse_diagnostic(finding: carina_core::parser::ParseDiagnostic) -> Diagnostic {
+    use carina_core::parser::ParseDiagnostic;
+    let location = finding.file().map(|file| Location {
+        file: DisplayPath::for_diagnostics(file),
+        range: finding.range().map(|span| Range {
+            start: Position {
+                line: span.start_line,
+                column: span.start_column,
+            },
+            end: Position {
+                line: span.end_line,
+                column: span.end_column,
+            },
         }),
-        ..Diagnostic::new(error.diagnostic_message(), "error")
+    });
+    let (message, code) = match finding {
+        ParseDiagnostic::Finding(finding) => (
+            finding.message().to_string(),
+            Some(finding.code().to_owned()),
+        ),
+        ParseDiagnostic::Parser(parser) => (parser.into_parts().0, None),
+    };
+    Diagnostic {
+        code,
+        location,
+        ..Diagnostic::new(message, "error")
     }
 }
 
@@ -1029,6 +1051,40 @@ pub(super) fn test_inventory(report: ValidateReport) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use carina_core::validation::secret_uses::SecretUseCode;
+
+    #[test]
+    fn failed_secret_position_json_uses_parse_snapshot_after_file_removal() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("removed.crn");
+        let payload = "PXold9";
+        let source = format!("let x = secret(\"{payload}\")\n");
+        std::fs::write(&path, &source).unwrap();
+        let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+        let error = carina_core::parser::parse_file(&source, &path, &context).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+
+        let diagnostics = parse_diagnostics(&error, Some(&path));
+        let json = serde_json::to_string(&diagnostics).unwrap();
+        assert!(
+            !json
+                .to_ascii_lowercase()
+                .contains(&payload.to_ascii_lowercase())
+        );
+        assert!(!json.contains(source.trim()));
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 1);
+        assert_eq!(json[0]["code"], SecretUseCode::SecretPosition.code());
+        assert_eq!(json[0]["message"], SecretUseCode::SecretPosition.message());
+        assert!(
+            json[0]["location"]["file"]
+                .as_str()
+                .unwrap()
+                .ends_with("removed.crn")
+        );
+        assert_eq!(json[0]["location"]["range"]["start"]["line"], 1);
+        assert_eq!(json[0]["location"]["range"]["start"]["column"], 9);
+    }
 
     #[test]
     fn issue_4304_3a_merge_provider_config_findings_are_individual_json_diagnostics() {
@@ -1047,6 +1103,12 @@ mod tests {
             attributes: Default::default(),
             default_tags: [("Owner", reference.clone()), ("Team", reference)]
                 .into_iter()
+                .map(|(key, value)| {
+                    (
+                        key,
+                        carina_core::resource::PublicValue::admit(value).unwrap(),
+                    )
+                })
                 .collect(),
             source: None,
             version: None,

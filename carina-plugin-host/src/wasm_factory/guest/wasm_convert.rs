@@ -357,7 +357,7 @@ pub(crate) fn wit_to_core_value(v: &wit::Value) -> Result<CoreValue, WasmValueDe
             })?;
             let inner = json_to_core_value(&inner_json, WitValueVariant::Secret)?;
             Ok(CoreValue::Deferred(DeferredValue::Secret(
-                Box::new(inner).into(),
+                carina_core::resource::SecretPayload::from_observation(inner),
             )))
         }
     }
@@ -2639,7 +2639,9 @@ mod tests {
 
     fn redacted_secret_and_digest(plaintext: &str) -> (CoreSnapshotValue, String) {
         let secret: CoreValue = CoreValue::Deferred(DeferredValue::Secret(
-            Box::new(CoreValue::Concrete(ConcreteValue::String(plaintext.into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(CoreValue::Concrete(
+                ConcreteValue::String(plaintext.into()),
+            )),
         ));
         let persisted = carina_core::value::PersistedValue::encode_provider_value(&secret, None)
             .expect("serialize test secret")
@@ -3902,10 +3904,9 @@ mod tests {
     fn secret_enum_identifier_error_is_masked_by_scalar_wit_encoder() {
         let plaintext = "scalar-secret-plaintext-must-not-leak";
         let value = CoreValue::Deferred(DeferredValue::Secret(
-            Box::new(CoreValue::Concrete(ConcreteValue::enum_identifier(
-                plaintext,
-            )))
-            .into(),
+            carina_core::resource::SecretPayload::from_observation(CoreValue::Concrete(
+                ConcreteValue::enum_identifier(plaintext),
+            )),
         ));
 
         let error = core_to_wit_value(&value).expect_err("the unresolved enum must be rejected");
@@ -3918,9 +3919,9 @@ mod tests {
     fn secret_enum_identifier_error_is_masked_by_nested_json_encoder() {
         let plaintext = "nested-secret-plaintext-must-not-leak";
         let value = CoreValue::Concrete(ConcreteValue::Map(indexmap::indexmap! {
-            "items".to_string() => CoreValue::Deferred(DeferredValue::Secret(Box::new(
+            "items".to_string() => CoreValue::Deferred(DeferredValue::Secret(carina_core::resource::SecretPayload::from_observation(
                 CoreValue::Concrete(ConcreteValue::enum_identifier(plaintext)),
-            ).into())),
+            ))),
         }));
 
         let error = core_value_to_json(&value).expect_err("the unresolved enum must be rejected");
@@ -3986,7 +3987,9 @@ mod tests {
     fn persisted_state_rejects_live_secret_without_exposing_plaintext() {
         let plaintext = "persisted-boundary-secret-must-not-leak";
         let secret: CoreValue = CoreValue::Deferred(DeferredValue::Secret(
-            Box::new(CoreValue::Concrete(ConcreteValue::String(plaintext.into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(CoreValue::Concrete(
+                ConcreteValue::String(plaintext.into()),
+            )),
         ));
         let nested = CoreValue::Concrete(ConcreteValue::Map(indexmap::indexmap! {
             "token".to_string() => secret.clone(),
@@ -4350,11 +4353,14 @@ mod tests {
         let v = CoreValue::Deferred(DeferredValue::FunctionCall {
             name: carina_core::builtins::BuiltinFunction::join,
             args: vec![
-                CoreValue::Concrete(ConcreteValue::String("-".into())).into(),
+                CoreValue::Concrete(ConcreteValue::String("-".into()))
+                    .try_into()
+                    .unwrap(),
                 CoreValue::Deferred(DeferredValue::ResourceRef {
                     path: AccessPath::new("vpc", "id").resolve_root_for_test(),
                 })
-                .into(),
+                .try_into()
+                .unwrap(),
             ],
             source_line: 0.into(),
         });
@@ -4419,10 +4425,9 @@ mod tests {
     #[test]
     fn secret_string_emits_secret_val_variant() {
         let v = CoreValue::Deferred(DeferredValue::Secret(
-            Box::new(CoreValue::Concrete(ConcreteValue::String(
-                "password".into(),
-            )))
-            .into(),
+            carina_core::resource::SecretPayload::from_observation(CoreValue::Concrete(
+                ConcreteValue::String("password".into()),
+            )),
         ));
         let wit_v = core_to_wit_value(&v).unwrap();
         match wit_v {
@@ -4436,7 +4441,9 @@ mod tests {
         // Audit (carina#2390 step 12) confirmed `secret()` accepts any
         // scalar; pin the wire format for non-string inner values too.
         let v = CoreValue::Deferred(DeferredValue::Secret(
-            Box::new(CoreValue::Concrete(ConcreteValue::Int(42))).into(),
+            carina_core::resource::SecretPayload::from_observation(CoreValue::Concrete(
+                ConcreteValue::Int(42),
+            )),
         ));
         let wit_v = core_to_wit_value(&v).unwrap();
         match wit_v {
@@ -4451,7 +4458,9 @@ mod tests {
         // `Secret` wrapper so host-side machinery (state hashing, plan
         // redaction) keeps recognising it after a guest call returns.
         let original = CoreValue::Deferred(DeferredValue::Secret(
-            Box::new(CoreValue::Concrete(ConcreteValue::String("hunter2".into()))).into(),
+            carina_core::resource::SecretPayload::from_observation(CoreValue::Concrete(
+                ConcreteValue::String("hunter2".into()),
+            )),
         ));
         let wit_v = core_to_wit_value(&original).unwrap();
         let back = wit_to_core_value(&wit_v).unwrap();
@@ -4473,9 +4482,9 @@ mod tests {
         // *attribute*-level secret signal goes through `secret-val` via
         // `core_to_wit_value`, not this path.
         let v = CoreValue::Concrete(ConcreteValue::List(vec![CoreValue::Deferred(
-            DeferredValue::Secret(
-                Box::new(CoreValue::Concrete(ConcreteValue::String("p".into()))).into(),
-            ),
+            DeferredValue::Secret(carina_core::resource::SecretPayload::from_observation(
+                CoreValue::Concrete(ConcreteValue::String("p".into())),
+            )),
         )]));
         let wit_v = core_to_wit_value(&v).unwrap();
         match wit_v {
@@ -5217,7 +5226,7 @@ mod tests {
     #[tokio::test]
     async fn review2_f4_dispatch_uses_main_wit_variants_for_top_level_secrets() {
         carina_core::validation::deferred_types::with_session_for_test_async(&carina_core::parser::LoadedProviderContext::empty_for_test(), async |type_checks| {
-            let secret = |value: CoreValue| CoreValue::Deferred(DeferredValue::Secret(Box::new(value).into()));
+            let secret = |value: CoreValue| CoreValue::Deferred(DeferredValue::Secret(carina_core::resource::SecretPayload::from_observation(value)));
             let resource = CoreResource::new("test", "secret-inputs")
                 .with_attribute("text", secret(CoreValue::Concrete(ConcreteValue::String("t".into()))))
                 .with_attribute("list", secret(CoreValue::Concrete(ConcreteValue::StringList(vec!["a".into(), "b".into()]))))
@@ -5250,9 +5259,9 @@ mod tests {
             {
                 Box::pin(async move {
                     let secret = |text: &str| {
-                        CoreValue::Deferred(DeferredValue::Secret(Box::new(CoreValue::Concrete(
+                        CoreValue::Deferred(DeferredValue::Secret(carina_core::resource::SecretPayload::from_observation(CoreValue::Concrete(
                             ConcreteValue::String(text.into()),
-                        )).into()))
+                        ))))
                     };
                     for resource in resources {
                         resource.set_attr("top", secret("top-plaintext"));

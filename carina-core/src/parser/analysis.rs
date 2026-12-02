@@ -158,6 +158,7 @@ impl DeclarationLocation {
                 | Rule::discard_pattern
                 | Rule::string
                 | Rule::expression
+                | Rule::pipe_expr
                 | Rule::for_iterable
                 | Rule::namespaced_id
                 | Rule::reference_prefix
@@ -3014,7 +3015,12 @@ where
         self.backend_location
     }
     pub fn backend_attribute_value(&self, name: &super::AttributeKey) -> Option<&'a Value<P, B>> {
-        self.file.backend.as_ref()?.attributes.get(name)
+        self.file
+            .backend
+            .as_ref()?
+            .attributes
+            .get(name)
+            .map(|value| value.as_value())
     }
     pub fn backend_attribute_location<Q: indexmap::Equivalent<super::AttributeKey> + ?Sized>(
         &self,
@@ -3728,7 +3734,9 @@ mod location_tests {
                 .to_string()
                 .contains("private_producer.private_attr")
         );
-        let secret = ExpandedValue::Deferred(DeferredValue::Secret(Box::new(reference).into()));
+        let secret = ExpandedValue::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(reference),
+        ));
         let error =
             collect_iterable_result_references(&secret, "iterable", &mut references).unwrap_err();
         assert!(
@@ -3767,7 +3775,10 @@ mod location_tests {
                     .attributes
                     .insert("count".into(), arithmetic);
             } else {
-                parsed.variables.insert("count".into(), arithmetic);
+                parsed.variables.insert(
+                    "count".into(),
+                    crate::resource::PublicValue::admit(arithmetic).unwrap(),
+                );
             }
             let error = match AnalysisTree::try_from_file(&parsed) {
                 Ok(_) => panic!("integer operator without provenance entered analysis"),

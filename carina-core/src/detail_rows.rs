@@ -3885,7 +3885,9 @@ mod tests {
     fn redacted_saved_plan_update_and_replace_render_before_rehydration() {
         let secret = |plaintext: &str| {
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(plaintext.into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String(plaintext.into()),
+                )),
             ))
         };
         let attributes = |plaintext: &str| {
@@ -4029,7 +4031,9 @@ mod tests {
     fn saved_plan_secret_rehydration_renders_from_rehydrated_effect() {
         let secret = |plaintext: &str| {
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String(plaintext.into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String(plaintext.into()),
+                )),
             ))
         };
         let mut registry = SchemaRegistry::new();
@@ -4531,7 +4535,7 @@ mod tests {
         let config = ProviderConfig {
             name: "test".to_string(),
             attributes: Default::default(),
-            default_tags: (default_tags).into(),
+            default_tags: (default_tags).try_into().unwrap(),
             source: None,
             version: None,
             revision: None,
@@ -4624,7 +4628,8 @@ mod tests {
                 "ManagedBy".to_string(),
                 Value::Concrete(ConcreteValue::String("carina".into())),
             )]))
-            .into(),
+            .try_into()
+            .unwrap(),
             source: None,
             version: None,
             revision: None,
@@ -5303,7 +5308,9 @@ mod tests {
         let to = Resource::new("test.Widget", "widget").with_attribute(
             "comment",
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("rotated".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("rotated".into()),
+                )),
             )),
         );
         let mut plan = Plan::new();
@@ -7900,7 +7907,9 @@ mod tests {
             [(
                 "password".to_string(),
                 Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String("old-secret".into()))).into(),
+                    crate::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::String("old-secret".into()),
+                    )),
                 )),
             )]
             .into_iter()
@@ -7909,7 +7918,9 @@ mod tests {
         let to = Resource::new("x.Thing", "t").with_attribute(
             "password",
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("new-secret".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("new-secret".into()),
+                )),
             )),
         );
         let effect = Effect::Update {
@@ -8026,14 +8037,18 @@ mod tests {
         old_map.insert(
             "password".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("old".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("old".into()),
+                )),
             )),
         );
         let mut new_map = indexmap::IndexMap::new();
         new_map.insert(
             "password".to_string(),
             Value::Deferred(DeferredValue::Secret(
-                Box::new(Value::Concrete(ConcreteValue::String("new".into()))).into(),
+                crate::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String("new".into()),
+                )),
             )),
         );
         let old_value = Value::Concrete(ConcreteValue::Map(old_map));
@@ -8062,10 +8077,14 @@ mod tests {
     #[test]
     fn list_of_maps_modified_keeps_secret_rotation_visible() {
         let secret_old = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("old".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("old".into()),
+            )),
         ));
         let secret_new = Value::Deferred(DeferredValue::Secret(
-            Box::new(Value::Concrete(ConcreteValue::String("new".into()))).into(),
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("new".into()),
+            )),
         ));
 
         // Same `sid` on both sides so the similarity score is positive → Phase 2

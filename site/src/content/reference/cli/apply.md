@@ -83,20 +83,26 @@ New saved secret hashes are PHC strings that embed their random salt and
 Argon2id parameters; an unchanged secret may reuse the exact digest and salt
 already in state. Upgraded pre-v12 values use the self-contained
 `argon2-legacy` form until a plaintext write replaces them with PHC. Carina
-verifies the re-evaluated plaintext against the digest, including for resource
-attributes, provider configuration, and deferred templates. The provider then
+verifies the re-evaluated scalar resource input against the digest, including
+literal map/struct fields and resource attributes in deferred templates.
+Provider configuration accepts public expressions only. The provider then
 receives the rehydrated plaintext, while state stores the exact digest carried
 by the plan placeholder. If a secret changed or can no longer be found, apply stops
 before planned provider mutations and asks you to run
-`carina plan --out` again. Data-source cleanup may already have been persisted under the lock. A secret
-that came through a module call is matched to that call by its position in the
-source, not by its name. Apply therefore also
+`carina plan --out` again. Data-source cleanup may already have been persisted under the lock.
+A secret authored at a resource attribute inside a module is matched to that
+module instance by the call's position in the source, not by its name. Apply therefore also
 stops if such a call has moved since the plan was made, for example when a line
 was added above it or its file was renamed. The error names the call's file and
 line. Saved-plan verification may perform additional
 provider reads, including reads for resources scheduled for deletion. A saved
 plan without secret placeholders does not revalidate unrelated source
 configuration.
+
+The same [authored-position restrictions](/reference/dsl/built-in-functions/#secret)
+apply to live and saved plans. A map/list payload whose type was unresolved at
+validation is rejected when planning resolves it, before either apply route
+can dispatch a provider mutation.
 
 Before applying either a live configuration or a saved plan, Carina also
 checks the current project backend against `carina-backend.lock`. If the

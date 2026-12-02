@@ -17,13 +17,6 @@ pub(super) struct EnrichedConversion<B: BindingAddress> {
     operands: Vec<V<EnrichedAuthored, B>>,
     plain_result: Box<S<B>>,
 }
-// Only this module can mint an operand for the unmarked storage constructor.
-pub(crate) struct SecretStorageOperand<P: ValueShape, B: BindingAddress>(V<P, B>);
-impl<P: ValueShape, B: BindingAddress> SecretStorageOperand<P, B> {
-    pub(crate) fn into_value(self) -> V<P, B> {
-        self.0
-    }
-}
 // Do not format retained plaintext, even if someone accidentally formats a payload.
 impl<B: BindingAddress> fmt::Debug for EnrichedReference<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -39,6 +32,20 @@ impl ValueShapeSealed for EnrichedAuthored {}
 impl ValueShape for EnrichedAuthored {
     type ReferencePayload<B: BindingAddress> = Arc<EnrichedReference<B>>;
     type ConversionPayload<B: BindingAddress> = Arc<EnrichedConversion<B>>;
+    fn admit_reference<B: BindingAddress>(
+        reference: &Self::ReferencePayload<B>,
+    ) -> Result<(), crate::resource::SecretInPublicPosition> {
+        crate::resource::PublicValue::admit(reference.plain_result.as_ref().clone()).map(|_| ())
+    }
+    fn admit_conversion<B: BindingAddress>(
+        conversion: &Self::ConversionPayload<B>,
+    ) -> Result<(), crate::resource::SecretInPublicPosition> {
+        crate::resource::PublicValue::admit(conversion.plain_result.as_ref().clone())?;
+        for operand in &conversion.operands {
+            crate::resource::PublicValue::admit(operand.clone())?;
+        }
+        Ok(())
+    }
 }
 impl ResolveKind for EnrichedAuthored {
     type Operand<B: BindingAddress> = V<Self, B>;
@@ -57,10 +64,13 @@ impl ResolveKind for EnrichedAuthored {
     fn split_operand<B: BindingAddress>(value: V<Self, B>) -> (S<B>, V<Self, B>) {
         (own_projection(Self::project(&value)), value)
     }
-    fn protect_operand<B: BindingAddress>(operand: V<Self, B>) -> V<Self, B> {
-        V::Deferred(DeferredValue::Secret(SecretPayload::wrap_storage(
-            SecretStorageOperand(operand),
-        )))
+    fn protect_operand<B: BindingAddress>(
+        payload: &SecretPayload<ParserPlaceholder, B>,
+        operand: V<Self, B>,
+    ) -> V<Self, B> {
+        V::Deferred(DeferredValue::Secret(
+            payload.copy_storage(&mut |_| operand.clone()),
+        ))
     }
     fn read<B: BindingAddress>(path: &AccessPath<B>, plain_result: S<B>) -> V<Self, B> {
         count(Event::ReferenceEnvelope);

@@ -3,6 +3,7 @@
 //! inside the kernel. Owners supply inventories, never protected-child callbacks.
 
 use super::*;
+use crate::parser::ParseErrorLeaf;
 mod functions;
 mod modules;
 use crate::{
@@ -22,18 +23,6 @@ pub(crate) use modules::{
 pub(crate) enum RewritePosition {
     Value,
     AccessBase,
-}
-
-/// Lower a value constructor's operand without classifying a forwarded module
-/// parameter as a resource handle. A real structural handle remains invalid.
-pub(crate) fn value_argument<P: ValueKind, B: BindingAddress>(
-    argument: FunctionArgument<P, B>,
-) -> Option<Value<P, B>> {
-    if argument.pending_parameter().is_some() {
-        Some(argument.walker_value().clone())
-    } else {
-        argument.into_value()
-    }
 }
 
 /// Nonrecursive semantic operations private to the kernel. Raw protected
@@ -99,10 +88,10 @@ pub(super) trait ParserRewrite<B: BindingAddress> {
         access
             .rebuild_with_base(base, crate::resource::AccessMissPolicy::Error)
             .map_err(|error| {
-                self.error(ParseError::InvalidExpression {
+                self.error(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line: access.source_line(),
                     message: error.to_string(),
-                })
+                }))
             })
     }
     fn arithmetic(
@@ -220,9 +209,10 @@ impl<'a, B: BindingAddress, R: ParserRewrite<B>> ParserTransform<'a, R, R::Error
     }
 
     fn take_error(&mut self, error: WalkError) -> R::Error {
-        self.error
-            .take()
-            .unwrap_or_else(|| self.policy.error(ParseError::ValueWalk(error)))
+        self.error.take().unwrap_or_else(|| {
+            self.policy
+                .error(ParseError::Leaf(ParseErrorLeaf::ValueWalk(error)))
+        })
     }
 
     fn operand(
@@ -633,9 +623,9 @@ mod argument_tests {
             _: DiagnosticSourceLine,
         ) -> Result<Option<FunctionArgument<ParserPlaceholder, RelativeBindingName>>, ParseError>
         {
-            Ok(Some(FunctionArgument::from_value(Value::Concrete(
-                ConcreteValue::Int(2),
-            ))))
+            Ok(Some(FunctionArgument::from_value(
+                crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::Int(2)))?,
+            )))
         }
     }
 
@@ -644,7 +634,8 @@ mod argument_tests {
         let value = AuthoredValue::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::length,
             args: vec![FunctionArgument::from_value(
-                AuthoredValue::Concrete(ConcreteValue::Int(1)).into_secret(),
+                crate::resource::PublicValue::admit(AuthoredValue::Concrete(ConcreteValue::Int(1)))
+                    .unwrap(),
             )],
             source_line: DiagnosticSourceLine::authored(1),
         });

@@ -41,10 +41,9 @@ async fn probe_calls(
             .with_attribute(
                 "password",
                 Value::Deferred(DeferredValue::Secret(
-                    Box::new(Value::Concrete(ConcreteValue::String(
-                        "input-secret-canary".into(),
-                    )))
-                    .into(),
+                    carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                        ConcreteValue::String("input-secret-canary".into()),
+                    )),
                 )),
             );
     let plan = provider_text_fixtures::plan_for_desired(std::slice::from_ref(&resource));

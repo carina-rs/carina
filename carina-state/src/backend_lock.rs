@@ -236,7 +236,7 @@ impl BackendLock {
                         )));
                     }
                 };
-                Ok((key.clone(), value))
+                Ok((key.clone(), carina_core::resource::PublicValue::admit(value).expect("decoded backend scalars are public")))
             })
             .collect::<BackendResult<_>>()?;
         let raw: carina_core::parser::BackendConfig<NoPlaceholder, AbsoluteBindingAddress> =
@@ -306,7 +306,7 @@ mod tests {
     fn resolve(backend_type: &str, attributes: HashMap<String, Value>) -> BackendConfig {
         let raw = carina_core::parser::BackendConfig {
             backend_type: backend_type.to_string(),
-            attributes: (attributes).into(),
+            attributes: (attributes).try_into().unwrap(),
             attribute_spans: Default::default(),
         };
         BackendConfig::try_from(&raw).unwrap()

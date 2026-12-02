@@ -1483,9 +1483,10 @@ async fn github_different_state_paths_share_branch_contention_but_not_lease_owne
     let mut other = config;
     other.attributes.insert(
         "path",
-        carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::String(
-            "other.json".into(),
-        )),
+        carina_core::resource::PublicValue::admit(carina_core::resource::Value::Concrete(
+            carina_core::resource::ConcreteValue::String("other.json".into()),
+        ))
+        .unwrap(),
     );
     let BackendConfig::GitHub(settings) = BackendConfig::try_from(&other).unwrap() else {
         panic!("github");

@@ -264,14 +264,33 @@ fn ignored_map_leaf_beside_desired_secret_keeps_previous_secret_hash() {
 fn ignored_map_leaf_under_opaque_hash_beside_desired_secret_remains_writable() {
     let scenario = Scenario::new(
         "test.resource",
-        "name = 'sink'\ntags = secret({ retained = '__MARKER__' changing = 'before' })",
+        "name = 'sink'\ntags = { retained = secret('__MARKER__') changing = 'before' }",
     );
     scenario.run(&["init", "."]);
     scenario.run(&["apply", "--auto-approve", "--parallelism=1", "."]);
+    // Seed the historical whole-attribute hash directly: its old authoring
+    // syntax is no longer legal, but compatibility with this state must survive.
+    let state_path = scenario.project.path().join("carina.state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let material: carina_core::resource::ExpandedValue = carina_core::resource::Value::Deferred(
+        carina_core::resource::DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(
+                carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::Map(
+                    indexmap::indexmap! {
+                        "retained".into() => carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::String(scenario.marker.clone().into())),
+                        "changing".into() => carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::String("before".into())),
+                    },
+                )),
+            ),
+        ),
+    );
+    state["resources"][0]["current"]["attributes"]["tags"] =
+        carina_core::value::value_to_json(&material).unwrap();
+    fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
     let before = scenario.attributes();
     assert!(
         before["tags"][PERSISTED_SECRET_KEY].is_string(),
-        "the authored secret map must start as one opaque hash"
+        "the historical secret map must start as one opaque hash"
     );
 
     scenario.write(

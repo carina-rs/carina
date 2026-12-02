@@ -124,36 +124,61 @@ fn init_defers_unconsumed_top_level_let_values() {
 
 #[test]
 fn bootstrap_multifile_metadata_commands_defer_plain_and_secret_lets() {
-    let project = Project::new("let item = mock.test.resource { name = 'item' }\n");
-    fs::write(project.0.path().join("providers.crn"),
-        "provider mock {}\nlet named = provider mock {}\nlet token = secret(env('UNSET_X'))\nlet unused = env('UNSET_Y')\n").unwrap();
-    fs::write(
-        project.0.path().join("backend.crn"),
-        "backend local { path = 'state.json' }\n",
-    )
-    .unwrap();
-    for arguments in [
-        vec!["init", "."],
-        vec!["fmt", "."],
-        vec!["module", "list", "."],
-    ] {
-        let output = project.run(&arguments);
-        assert!(
-            output.status.success(),
-            "{arguments:?}: {}",
-            rendered(&output)
-        );
-    }
-    for arguments in [["validate", "."], ["plan", "."]] {
-        let output = project.run(&arguments);
-        let message = rendered(&output);
-        assert_eq!(output.status.code(), Some(1), "{message}");
-        assert!(
-            message.contains(carina_core::resource::INSIDE_SECRET_MESSAGE)
-                || message.contains("environment variable 'UNSET_Y' is not set"),
-            "{message}"
-        );
-        assert!(!message.contains("UNSET_X"), "{message}");
+    for secret in [false, true] {
+        let project = Project::new("let item = mock.test.resource { name = 'item' }\n");
+        let bindings = if secret {
+            "let token = secret(env('UNSET_X'))\n"
+        } else {
+            "let unused = env('UNSET_Y')\n"
+        };
+        fs::write(
+            project.0.path().join("providers.crn"),
+            format!("provider mock {{}}\nlet named = provider mock {{}}\n{bindings}"),
+        )
+        .unwrap();
+        fs::write(
+            project.0.path().join("backend.crn"),
+            "backend local { path = 'state.json' }\n",
+        )
+        .unwrap();
+        for arguments in [
+            vec!["init", "."],
+            vec!["fmt", "."],
+            vec!["module", "list", "."],
+        ] {
+            let accepts = !secret || arguments[0] == "fmt";
+            let output = project.run(&arguments);
+            let message = rendered(&output);
+            assert_eq!(
+                output.status.success(),
+                accepts,
+                "secret={secret}, {arguments:?}: {message}"
+            );
+            if !accepts {
+                assert_eq!(output.status.code(), Some(1), "{arguments:?}: {message}");
+                assert!(
+                    message.contains(
+                        carina_core::validation::secret_uses::SecretUseCode::SecretPosition
+                            .message()
+                    ),
+                    "{arguments:?}: {message}"
+                );
+            }
+            assert!(!message.contains("UNSET_X"), "{arguments:?}: {message}");
+            assert!(!message.contains("UNSET_Y"), "{arguments:?}: {message}");
+        }
+        for arguments in [["validate", "."], ["plan", "."]] {
+            let output = project.run(&arguments);
+            let message = rendered(&output);
+            assert_eq!(output.status.code(), Some(1), "{message}");
+            let expected = if secret {
+                carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
+            } else {
+                "environment variable 'UNSET_Y' is not set"
+            };
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains("UNSET_X"), "{message}");
+        }
     }
 }
 
@@ -171,7 +196,10 @@ fn bootstrap_backend_secret_failure_is_located_and_masked() {
     assert_eq!(output.status.code(), Some(1), "{message}");
     assert!(message.contains("backend.crn:1:"), "{message}");
     assert!(
-        message.contains("secret()- and decrypt()-derived values are not allowed"),
+        message.contains(
+            carina_core::validation::secret_uses::SecretPositionKind::ConfigurationAttribute
+                .message()
+        ),
         "{message}"
     );
     assert!(!message.contains("UNSET_X"), "{message}");

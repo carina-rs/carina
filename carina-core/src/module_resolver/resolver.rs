@@ -189,6 +189,10 @@ impl ResidualModuleResolutionError {
         self.0.display_relative_to(root)
     }
 
+    pub fn diagnostics_relative_to(&self, root: &Path) -> Vec<crate::parser::ParseDiagnostic> {
+        self.0.diagnostics(Some(root))
+    }
+
     pub fn file_diagnostic(
         &self,
         base: &crate::paths::ResolvedPath,
@@ -303,17 +307,21 @@ impl ResidualModuleResolutionError {
                 line: *line,
             }),
             ModuleError::UnexpandedModuleTemplate { context: _context } => None,
-            ModuleError::Parse(error) => match error {
-                ParseError::Located { path, error } => {
+            ModuleError::Parse(error) => match error.layer() {
+                crate::parser::ParseErrorLayer::Located { path, inner } => {
                     Some(ResidualModuleResolutionDiagnostic::Parse {
                         source_path: Some(path),
+                        error: inner,
+                    })
+                }
+                crate::parser::ParseErrorLayer::AtElement { .. }
+                | crate::parser::ParseErrorLayer::DeferredForBodyTemplate { .. }
+                | crate::parser::ParseErrorLayer::Leaf(_) => {
+                    Some(ResidualModuleResolutionDiagnostic::Parse {
+                        source_path: None,
                         error,
                     })
                 }
-                error => Some(ResidualModuleResolutionDiagnostic::Parse {
-                    source_path: None,
-                    error,
-                }),
             },
             ModuleError::ParseInFile { path, error } => {
                 Some(ResidualModuleResolutionDiagnostic::Parse {
@@ -435,119 +443,20 @@ impl ResidualModuleResolutionError {
             }
             | ModuleError::UnexpandedModuleTemplate { context: _ } => false,
             ModuleError::Io(_) => false,
-            ModuleError::Parse(error) => match error {
-                ParseError::Located { path, error } => {
-                    crate::validation::type_resolution_parser_error_is_covered(
-                        findings
-                            .iter()
-                            .filter_map(|finding| finding.message().type_resolution_diagnostic()),
-                        crate::validation::TypeResolutionParserError::new(path, error),
-                    )
-                }
-                ParseError::AtElement(finding) => {
-                    crate::validation::type_resolution_parser_error_is_covered(
-                        findings
-                            .iter()
-                            .filter_map(|finding| finding.message().type_resolution_diagnostic()),
-                        crate::validation::TypeResolutionParserError::new(
-                            finding.location().file().path(),
-                            finding.detail(),
-                        ),
-                    )
-                }
-                ParseError::Syntax(_)
-                | ParseError::ProtectedFile(_)
-                | ParseError::Evaluation { .. }
-                | ParseError::UnavailableSecret(_)
-                | ParseError::InvalidFloatLiteral { line: _, source: _ }
-                | ParseError::ForKey(_)
-                | ParseError::ValueKeyedSubscript { .. }
-                | ParseError::ForIterableShape { .. }
-                | ParseError::InvalidExpression {
-                    line: _,
-                    message: _,
-                }
-                | ParseError::InvalidAuthoredExpression { .. }
-                | ParseError::IntegerArithmetic {
-                    line: _,
-                    column: _,
-                    end_column: _,
-                    message: _,
-                }
-                | ParseError::UnboundLoopRead {
-                    kind: _,
-                    line: _,
-                    span: _,
-                }
-                | ParseError::DeferredForBodyUnsupported(_)
-                | ParseError::DeferredForBodyTemplate {
-                    line: _,
-                    header: _,
-                    span: _,
-                    error: _,
-                }
-                | ParseError::UnresolvedDeclarationType {
-                    token: _,
-                    line: _,
-                    message: _,
-                }
-                | ParseError::UnknownFunction {
-                    name: _,
-                    line: _,
-                    column: _,
-                }
-                | ParseError::ReservedResourceAttribute {
-                    attribute: _,
-                    line: _,
-                    column: _,
-                    end_line: _,
-                    end_column: _,
-                }
-                | ParseError::SecretDerivedBackendAttribute {
-                    backend_type: _,
-                    attribute: _,
-                    line: _,
-                    start_column: _,
-                    end_column: _,
-                }
-                | ParseError::InterpolationNotAllowedInLiteralString { line: _ }
-                | ParseError::InvalidResourceIdentity { line: _, error: _ }
-                | ParseError::InvalidResourceType(_)
-                | ParseError::DuplicateBinding { name: _, line: _ }
-                | ParseError::UndefinedIdentifier {
-                    name: _,
-                    line: _,
-                    span: _,
-                    suggestion: _,
-                    in_scope: _,
-                }
-                | ParseError::UndefinedDeferredIterable {
-                    name: _,
-                    line: _,
-                    span: _,
-                    suggestion: _,
-                    in_scope: _,
-                }
-                | ParseError::InternalError {
-                    expected: _,
-                    context: _,
-                }
-                | ParseError::RecursiveFunction(_)
-                | ParseError::CyclicLetBinding { chain: _ }
-                | ParseError::InsideSecret { .. }
-                | ParseError::SecretInConstraint { .. }
-                | ParseError::InterpolationInConstraintString { .. }
-                | ParseError::ValueWalk(_)
-                | ParseError::UserFunctionError(_)
-                | ParseError::RetainedEvidence(_)
-                | ParseError::RequireOutsideArguments { .. } => false,
-            },
+            ModuleError::Parse(error) => {
+                crate::validation::type_resolution_parser_error_is_covered(
+                    findings
+                        .iter()
+                        .filter_map(|finding| finding.message().type_resolution_diagnostic()),
+                    crate::validation::TypeResolutionParserError::new(None, error),
+                )
+            }
             ModuleError::ParseInFile { path, error } => {
                 crate::validation::type_resolution_parser_error_is_covered(
                     findings
                         .iter()
                         .filter_map(|finding| finding.message().type_resolution_diagnostic()),
-                    crate::validation::TypeResolutionParserError::new(path, error),
+                    crate::validation::TypeResolutionParserError::new(Some(path), error),
                 )
             }
             ModuleError::TypeResolution(diagnostic) => findings.iter().any(|finding| {
@@ -672,6 +581,63 @@ fn without_covered_reference_type_members(
 #[cfg(test)]
 mod diagnostic_status_tests {
     use super::*;
+
+    #[test]
+    fn type_resolution_covers_nested_parser_context_in_parse_in_file() {
+        let source_file = std::path::Path::new("child/arguments.crn");
+        let caller_file = std::path::Path::new("main.crn");
+        let source = "arguments { value: MissingType }\n";
+        let context = ProviderContext {
+            custom_types: crate::parser::ProviderCustomTypes::loaded(
+                Default::default(),
+                Box::new(|_, _| Ok(())),
+            ),
+            ..ProviderContext::new(crate::EnvironmentSnapshot::empty())
+        };
+        let mut parsed = crate::parser::parse_file(
+            source,
+            source_file,
+            &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+        )
+        .unwrap();
+        let findings =
+            crate::validation::deferred_types::with_session_for_test(&context, |session| {
+                crate::validation::resolve_file_type_exprs(&mut parsed, session).unwrap()
+            });
+        assert_eq!(findings.len(), 1);
+        let location = findings[0].location().clone();
+        let findings: Vec<_> = findings
+            .into_iter()
+            .map(crate::validation::ModuleCallFinding::from_type_resolution)
+            .collect();
+        let nested = || {
+            ParseError::AtElement(Box::new(crate::parser::Located::new(
+                location.clone(),
+                ParseError::Located {
+                    path: source_file.to_path_buf(),
+                    error: Box::new(
+                        crate::parser::parse_file(source, source_file, &context).unwrap_err(),
+                    ),
+                },
+            )))
+        };
+        for error in [
+            ModuleError::Parse(nested()),
+            ModuleError::Parse(ParseError::Located {
+                path: caller_file.to_path_buf(),
+                error: Box::new(nested()),
+            }),
+            ModuleError::ParseInFile {
+                path: caller_file.to_path_buf(),
+                error: Box::new(nested()),
+            },
+        ] {
+            assert!(
+                ResidualModuleResolutionError::new(error, &findings).is_none(),
+                "a covered nested parser cause must not survive as a coarse module diagnostic",
+            );
+        }
+    }
 
     #[test]
     fn constraint_failure_does_not_publish_the_expanded_directory_graph() {
@@ -902,12 +868,13 @@ struct UpstreamRefCheckedModuleGraph<'parsed, 'cfg, E> {
 }
 
 /// Private capability produced only by `ModuleResolver::validate_reference_types`.
-pub(super) struct RefCheckWitness(
-    pub(super)  std::collections::HashMap<
+pub(super) struct RefCheckWitness {
+    pub(super) judgements: std::collections::HashMap<
         crate::parser::DeclarationLocation,
         crate::parser::retained::JudgedExpr,
     >,
-);
+    pub(super) secret_uses: crate::validation::secret_uses::SecretUses<AbsoluteBindingAddress>,
+}
 
 /// Compile-time policy for resolving type annotations in loaded modules.
 pub(crate) trait TypeResolutionPolicy {
@@ -1211,7 +1178,15 @@ impl<'cfg, P: TypeResolutionPolicy> ModuleResolver<'cfg, P> {
             &imported_modules,
             &bindings,
         )
-        .map(|()| RefCheckWitness(parsed.expression_report().locations()))
+        .map(|()| RefCheckWitness {
+            judgements: parsed.expression_report().locations(),
+            secret_uses: parsed
+                .parser_binding_metadata
+                .syntax()
+                .secret_uses()
+                .clone()
+                .map_bindings(&mut |binding| RootScope::new().resolve(binding)),
+        })
         .map_err(ModuleError::ReferenceType)
     }
 
@@ -2553,7 +2528,9 @@ fn deferred_for_resource_expression_error(
 fn parse_error_to_module_error(error: ParseError) -> ModuleError {
     match error {
         ParseError::Located { path, error } => ModuleError::ParseInFile { path, error },
-        error => ModuleError::Parse(error),
+        error @ (ParseError::AtElement(_)
+        | ParseError::DeferredForBodyTemplate { .. }
+        | ParseError::Leaf(_)) => ModuleError::Parse(error),
     }
 }
 

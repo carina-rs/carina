@@ -78,8 +78,12 @@ fn functions_keep_directory_declaration_order_after_forward_resolution() {
         ["zebra", "mango", "alpha", "bravo"],
     );
     assert_eq!(
-        parsed.variables["result"],
-        Value::Concrete(ConcreteValue::String("works".into()))
+        parsed.variables["result"].as_value(),
+        carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+            "works".into()
+        )))
+        .unwrap()
+        .as_value()
     );
 }
 
@@ -266,8 +270,12 @@ fn duplicate_sibling_functions_keep_the_existing_last_definition_and_rejection()
         ["zebra", "mango", "alpha"]
     );
     assert_eq!(
-        parsed.parsed().variables["result"],
-        Value::Concrete(ConcreteValue::String("last".into()))
+        parsed.parsed().variables["result"].as_value(),
+        carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+            "last".into()
+        )))
+        .unwrap()
+        .as_value()
     );
     let loaded = carina_core::config_loader::load_configuration_for_bootstrap(
         &ResolvedPath::new(&root).unwrap(),

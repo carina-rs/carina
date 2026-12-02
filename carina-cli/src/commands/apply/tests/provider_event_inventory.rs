@@ -49,17 +49,15 @@ async fn exercise(deferred: bool) {
     let directory = fixture.config_path();
     let source_text = if deferred {
         format!(
-            "let producer = mock.test.resource {{ name = 'producer' password = 'public' tags = {{ one = 'public' }} }}\nlet children = for key, _ in producer.tags {{ mock.test.resource {{ name = key password = secret('{SECRET}') strings = secret(['{SECRET}']) }} }}\n"
+            "let producer = mock.test.resource {{ name = 'producer' password = 'public' tags = {{ one = 'public' }} }}\nlet children = for key, _ in producer.tags {{ mock.test.resource {{ name = key password = secret('{SECRET}') strings = secret('{SECRET}') }} }}\n"
         )
     } else {
-        "let probe = mock.test.resource { name = 'probe' password = 'public' }\n".to_owned()
+        format!(
+            "let probe = mock.test.resource {{ name = 'probe' password = 'public' tags = {{ Private = secret('{SECRET}') }} }}\n"
+        )
     };
     std::fs::write(directory.join("main.crn"), source_text).unwrap();
-    let provider_text = if deferred {
-        "provider mock {}\n".to_owned()
-    } else {
-        format!("provider mock {{ default_tags = {{ Private = secret('{SECRET}') }} }}\n")
-    };
+    let provider_text = "provider mock {}\n".to_owned();
     // Use an explicit source so the saved artifact expects the injected factory,
     // rather than the built-in mock. No provider installation is involved.
     let artifact = directory.join("fixture.wasm");
