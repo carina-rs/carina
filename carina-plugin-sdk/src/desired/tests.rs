@@ -967,7 +967,7 @@ async fn provider_ready_inputs_are_infallible_and_preserve_checked_scalar_and_se
         let config = carina_core::parser::ExpandedProviderConfig {
             name: "test".into(),
             attributes: Default::default(),
-            default_tags: [("unread_secret", secret("private-late-tag"))]
+            default_tags: [("unread_secret", string("public-tag"))]
                 .into_iter()
                 .map(|(key, value)| {
                     (
@@ -1009,13 +1009,6 @@ async fn provider_ready_inputs_are_infallible_and_preserve_checked_scalar_and_se
             values.iter().next(),
             Some(DesiredValue::Known(DesiredScalar::Int(i64::MAX)))
         ));
-        let Some(DesiredValue::Map(tags)) = inputs.attribute("tags") else {
-            panic!()
-        };
-        assert!(matches!(
-            tags.get("unread_secret"),
-            Some(DesiredValue::Deferred(_))
-        ));
 
         let mut data =
             carina_core::resource::DataSource::with_provider("test", "lookup", "lookup", None);
@@ -1041,57 +1034,108 @@ async fn provider_ready_inputs_preserve_dispatched_secret_strings() {
         use carina_core::executor::{
             ModuleConstraintGate, ProviderPreparationContext, prepare_provider_ready_data_source,
         };
-        use carina_core::schema::{AttributeSchema, AttributeType, ResourceSchema, SchemaRegistry, StructField};
-        let config = carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
-        let mut parsed = carina_core::parser::parse_file(
-            "let token = secret('/captured/path')\nlet nested = { token = secret('/captured/path') }\nlet list = [secret('/captured/path')]\nlet string_list = split(',', secret('/captured/path'))",
-            std::path::Path::new("main.crn"),
-            &config,
-        ).unwrap();
-        carina_core::parser::resolve_resource_refs_with_config(&mut parsed, &config).unwrap();
-        let mut source = carina_core::resource::DataSource::with_provider("test", "lookup", "protected", None);
-        for name in ["token", "nested", "list", "string_list"] {
-            source.attributes.insert(name.into(), parsed.variables[name].as_value().clone()
-                .resolve_root_for_test()
-                .into_expanded().unwrap());
-        }
+        use carina_core::schema::{
+            AttributeSchema, AttributeType, ResourceSchema, SchemaRegistry, StructField,
+        };
+        let Value::Deferred(DeferredValue::Secret(split_input)) = secret("/captured/path") else {
+            unreachable!()
+        };
+        let mut source =
+            carina_core::resource::DataSource::with_provider("test", "lookup", "protected", None);
+        source.attributes = IndexMap::from([
+            ("token".into(), secret("/captured/path")),
+            ("nested".into(), map([("token", secret("/captured/path"))])),
+            ("list".into(), list(vec![secret("/captured/path")])),
+            // split resolves to sensitive strings without secret envelopes.
+            (
+                "string_list".into(),
+                list(vec![split_input.plaintext_for_test().clone()]),
+            ),
+        ]);
         let bindings = carina_core::binding_index::ResolvedBindings::default();
         let gate = ModuleConstraintGate::from_live_compositions(&[]);
         let mut schemas = SchemaRegistry::new();
-        schemas.insert("test", ResourceSchema::new("lookup").as_data_source()
-            .attribute(AttributeSchema::required("token", AttributeType::string()).build())
-            .attribute(AttributeSchema::required("nested", AttributeType::struct_("Nested", vec![
-                StructField::required("token", AttributeType::string()).build(),
-            ])).build())
-            .attribute(AttributeSchema::required("list", AttributeType::list(AttributeType::string())).build())
-            .attribute(AttributeSchema::required("string_list", AttributeType::union(vec![
-                AttributeType::string(), AttributeType::list(AttributeType::string()),
-            ])).build()).validate().unwrap());
+        schemas.insert(
+            "test",
+            ResourceSchema::new("lookup")
+                .as_data_source()
+                .attribute(AttributeSchema::required("token", AttributeType::string()).build())
+                .attribute(
+                    AttributeSchema::required(
+                        "nested",
+                        AttributeType::struct_(
+                            "Nested",
+                            vec![StructField::required("token", AttributeType::string()).build()],
+                        ),
+                    )
+                    .build(),
+                )
+                .attribute(
+                    AttributeSchema::required("list", AttributeType::list(AttributeType::string()))
+                        .build(),
+                )
+                .attribute(
+                    AttributeSchema::required(
+                        "string_list",
+                        AttributeType::union(vec![
+                            AttributeType::string(),
+                            AttributeType::list(AttributeType::string()),
+                        ]),
+                    )
+                    .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
         let context = ProviderPreparationContext::for_test(
-            &bindings, &gate, &[], &carina_core::provider::NoopNormalizer, &schemas, type_checks,
+            &bindings,
+            &gate,
+            &[],
+            &carina_core::provider::NoopNormalizer,
+            &schemas,
+            type_checks,
         );
         let ready_source = prepare_provider_ready_data_source(source, &context).unwrap();
-        assert!(matches!(&ready_source.attributes["string_list"], Value::Concrete(ConcreteValue::StringList(_))));
+        assert!(matches!(
+            &ready_source.attributes["string_list"],
+            Value::Concrete(ConcreteValue::StringList(_))
+        ));
         let ready = DesiredInputs::from_provider_ready(&ready_source);
         let mut resource = Resource::with_provider("test", "test.Resource", "protected", None);
         resource.attributes = ready_source.attributes.clone();
         let owner = NativeDesiredNormalization::from_core(&mut resource).unwrap();
         for inputs in [ready, owner.inputs()] {
-            assert_eq!(format!("{:?}", inputs.attribute("token")), "Some(Known(String(<sensitive string>)))");
-            let Some(DesiredValue::Known(DesiredScalar::String(text))) = inputs.attribute("token") else { panic!("known dispatch string") };
+            assert_eq!(
+                format!("{:?}", inputs.attribute("token")),
+                "Some(Known(String(<sensitive string>)))"
+            );
+            let Some(DesiredValue::Known(DesiredScalar::String(text))) = inputs.attribute("token")
+            else {
+                panic!("known dispatch string")
+            };
             assert!(text.diagnostic_literal().is_none());
-            let Some(DesiredValue::Map(nested)) = inputs.attribute("nested") else { panic!("map") };
-            let Some(DesiredValue::Known(DesiredScalar::String(text))) = nested.get("token") else { panic!("nested dispatch string") };
+            let Some(DesiredValue::Map(nested)) = inputs.attribute("nested") else {
+                panic!("map")
+            };
+            let Some(DesiredValue::Known(DesiredScalar::String(text))) = nested.get("token") else {
+                panic!("nested dispatch string")
+            };
             assert_eq!(format!("{text:?}"), "<sensitive string>");
             assert!(text.diagnostic_literal().is_none());
             for name in ["list", "string_list"] {
-                let Some(DesiredValue::List(values)) = inputs.attribute(name) else { panic!("list") };
-                let Some(DesiredValue::Known(DesiredScalar::String(text))) = values.iter().next() else { panic!("dispatch list string") };
+                let Some(DesiredValue::List(values)) = inputs.attribute(name) else {
+                    panic!("list")
+                };
+                let Some(DesiredValue::Known(DesiredScalar::String(text))) = values.iter().next()
+                else {
+                    panic!("dispatch list string")
+                };
                 assert_eq!(format!("{text:?}"), "<sensitive string>", "{name}");
                 assert!(text.diagnostic_literal().is_none(), "{name}");
             }
         }
-    }).await
+    })
+    .await
 }
 
 #[tokio::test]

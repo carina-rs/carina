@@ -61,12 +61,7 @@ fn secret_use_ranges_require_their_own_analyzed_source_and_suppress_stale_buffer
     std::fs::write(&module, source).unwrap();
     let context = ProviderContext::new(carina_core::EnvironmentSnapshot::new([(
         "SOURCE_TEST_TOKEN".into(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-            .to_string()
-            .into(),
+        "source-test-token".into(),
     )]));
     let parsed = carina_core::parser::parse_file(source, &module, &context).unwrap();
     let schemas = SchemaRegistry::new();
