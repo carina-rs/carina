@@ -104,7 +104,8 @@ fn tp6_computed_string_attribute_and_module_call_admission_is_unchanged() {
         "arguments { role_name: test.RoleName }\nattributes { name: test.RoleName = role_name }\n",
     )
     .unwrap();
-    parity(&directory, &[]);
+    // The resource attribute still accepts the construction; only the module boundary requires proof.
+    assert_root_module_promise(&directory, fixture::MODULE_ROLE_PROMISE, 21, 43);
 }
 
 #[test]

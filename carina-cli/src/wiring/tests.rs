@@ -12270,6 +12270,7 @@ fn module_checker_and_provider_wrappers_accept_empty_input() {
                     reference_checks: carina_core::validation::ModuleCallReferenceChecks::Enabled,
                 },
             )
+            .map(carina_core::test_utils::ordinary_sink_findings_for_test)
             .unwrap()
         });
     assert!(findings.is_empty(), "module_calls: got {findings:?}");

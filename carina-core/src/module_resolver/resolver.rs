@@ -781,6 +781,7 @@ mod diagnostic_status_tests {
                                     crate::validation::ModuleCallReferenceChecks::Skipped,
                             },
                         )
+                        .map(crate::test_utils::ordinary_sink_findings_for_test)
                         .unwrap()
                     },
                 );

@@ -1169,6 +1169,7 @@ fn call_findings(
             bindings: &bindings,
             reference_checks: ModuleCallReferenceChecks::Enabled,
         })
+        .map(crate::test_utils::ordinary_sink_findings_for_test)
         .unwrap()
     })
 }

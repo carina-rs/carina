@@ -35,7 +35,8 @@ fn assert_child_call(diagnostics: &ValidateDiagnostics) {
 #[test]
 fn tp4_module_declared_union_proves_unknown_argument() {
     let directory = module_argument("env: 'dev' | 'prod'", "src.identifier");
-    assert_accepted(&directory);
+    // The child's declared union still proves its function call; the root must prove the module argument.
+    assert_root_module_promise(&directory, fixture::MODULE_ENV_PROMISE, 15, 29);
 }
 
 #[test]
@@ -102,7 +103,8 @@ fn tp4_module_argument_alias_keeps_declared_type() {
     directory.write_source(&format!(
         "arguments {{ env: {ENVIRONMENT} }}\nfn pick(x: {ENVIRONMENT}): String {{ 'accepted' }}\nlet alias = env\ntest.Sink {{ name = 'sink' value = pick(alias) }}\n"
     ));
-    assert_accepted(&directory);
+    // The alias still proves the child's function call from its declared module argument type.
+    assert_root_module_promise(&directory, fixture::MODULE_ENV_PROMISE, 15, 29);
 }
 
 #[test]

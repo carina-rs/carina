@@ -3241,7 +3241,9 @@ fn access_step(pair: Pair<'_, Rule>) -> Option<PathSegment> {
 
 use judgement::ConversionEvidence;
 pub(in crate::parser) use judgement::unjudged as missing_judgement;
-pub(crate) use judgement::{AdmissionContext, admit_ordinary_with_context, admit_with_context};
+pub(crate) use judgement::{
+    AdmissionContext, OrdinarySinkJudgedExpr, admit_ordinary_with_context, admit_with_context,
+};
 pub use judgement::{
     CollectionKind, ExpressionAdmission, ExpressionCheckOwner, ExpressionReport,
     FunctionBodyLoopScopeFinding, JudgedExpr, JudgedExprData, NoConversion, NoTypeProjection,
@@ -3909,10 +3911,19 @@ mod judgement {
             if let Some((_, owner)) = self.failure() {
                 return owner;
             }
-            if let Some(branch) = self
-                .alternatives
-                .iter()
-                .find(|branch| admit_expression(branch, sink).is_err())
+            if let Some(branch) =
+                self.alternatives
+                    .iter()
+                    .find(|branch| match admit_expression(branch, sink) {
+                        Ok(
+                            ExpressionAdmission::ValueCheck
+                            | ExpressionAdmission::DeferredInterpolation
+                            | ExpressionAdmission::UnprovenValueCheck
+                            | ExpressionAdmission::UnprovenInterpolation
+                            | ExpressionAdmission::ProviderPending(_),
+                        ) => false,
+                        Err(_) => true,
+                    })
             {
                 return branch.sink_owner(sink);
             }
@@ -4350,7 +4361,14 @@ mod judgement {
                 return Err(MissingEvidence::new("static source receipt destination").into());
             }
             match &self.result {
-                Ok(_) | Err(static_admission::JudgeSourceError::Conversion) => Ok(()),
+                Ok(
+                    ExpressionAdmission::ValueCheck
+                    | ExpressionAdmission::DeferredInterpolation
+                    | ExpressionAdmission::UnprovenValueCheck
+                    | ExpressionAdmission::UnprovenInterpolation
+                    | ExpressionAdmission::ProviderPending(_),
+                )
+                | Err(static_admission::JudgeSourceError::Conversion) => Ok(()),
                 Err(static_admission::JudgeSourceError::Ordinary(error)) => Err(error.clone()),
             }
         }
@@ -4390,7 +4408,16 @@ mod judgement {
             let view = self.for_sink(expected.unwrap_or(fallback), config);
             if view.is_interpolation()
                 || (view.is_single_string_construction()
-                    && expected.is_some_and(|sink| admit_expression(self, sink).is_ok()))
+                    && expected.is_some_and(|sink| match admit_expression(self, sink) {
+                        Ok(
+                            ExpressionAdmission::ValueCheck
+                            | ExpressionAdmission::DeferredInterpolation
+                            | ExpressionAdmission::UnprovenValueCheck
+                            | ExpressionAdmission::UnprovenInterpolation
+                            | ExpressionAdmission::ProviderPending(_),
+                        ) => true,
+                        Err(_) => false,
+                    }))
             {
                 BindingDiagnosticOwner::AuthoredExpression
             } else {
@@ -4533,6 +4560,10 @@ mod judgement {
     pub enum ExpressionAdmission {
         ValueCheck,
         DeferredInterpolation,
+        // These retain main's continuation while recording the String allowance
+        // that a declared module boundary cannot treat as a type proof.
+        UnprovenValueCheck,
+        UnprovenInterpolation,
         ProviderPending(ProviderAuthorityUnavailable),
     }
 
@@ -4540,13 +4571,32 @@ mod judgement {
         left: ExpressionAdmission,
         right: ExpressionAdmission,
     ) -> ExpressionAdmission {
-        use ExpressionAdmission::{DeferredInterpolation, ProviderPending, ValueCheck};
+        use ExpressionAdmission::{
+            DeferredInterpolation, ProviderPending, UnprovenInterpolation, UnprovenValueCheck,
+            ValueCheck,
+        };
         match (left, right) {
             (
                 pending @ ProviderPending(_),
-                ValueCheck | DeferredInterpolation | ProviderPending(_),
+                ValueCheck
+                | DeferredInterpolation
+                | UnprovenValueCheck
+                | UnprovenInterpolation
+                | ProviderPending(_),
             )
-            | (ValueCheck | DeferredInterpolation, pending @ ProviderPending(_)) => pending,
+            | (
+                ValueCheck | DeferredInterpolation | UnprovenValueCheck | UnprovenInterpolation,
+                pending @ ProviderPending(_),
+            ) => pending,
+            (
+                UnprovenInterpolation,
+                ValueCheck | DeferredInterpolation | UnprovenValueCheck | UnprovenInterpolation,
+            )
+            | (ValueCheck | DeferredInterpolation | UnprovenValueCheck, UnprovenInterpolation)
+            | (UnprovenValueCheck, DeferredInterpolation)
+            | (DeferredInterpolation, UnprovenValueCheck) => UnprovenInterpolation,
+            (UnprovenValueCheck, ValueCheck | UnprovenValueCheck)
+            | (ValueCheck, UnprovenValueCheck) => UnprovenValueCheck,
             (DeferredInterpolation, ValueCheck | DeferredInterpolation)
             | (ValueCheck, DeferredInterpolation) => DeferredInterpolation,
             (ValueCheck, ValueCheck) => ValueCheck,
@@ -4569,7 +4619,19 @@ mod judgement {
     ) -> Result<ExpressionAdmission, SinkRejection<InferenceError>> {
         match &expression.authority {
             Some(authority) => {
-                admit_with_context(expression, sink, AdmissionContext::Assignment, authority)
+                admit_with_context(expression, sink, AdmissionContext::Assignment, authority).map(
+                    |admission| match admission {
+                        ExpressionAdmission::ValueCheck
+                        | ExpressionAdmission::UnprovenValueCheck => {
+                            ExpressionAdmission::ValueCheck
+                        }
+                        ExpressionAdmission::DeferredInterpolation
+                        | ExpressionAdmission::UnprovenInterpolation => {
+                            ExpressionAdmission::DeferredInterpolation
+                        }
+                        pending @ ExpressionAdmission::ProviderPending(_) => pending,
+                    },
+                )
             }
             None => Err(InferenceError::from(MissingEvidence::new(
                 "expression judgement authority",
@@ -4584,6 +4646,9 @@ mod judgement {
         // Struct literal leaves retain their concrete value diagnostics.
         StructValue,
         Resource,
+        // Only the two declared boundaries prefer proof over an allowance.
+        Boundary,
+        BoundaryStructValue,
     }
 
     pub(crate) fn admit_with_context(
@@ -4629,7 +4694,10 @@ mod judgement {
         mode: &mut M,
         declaration: Option<&'d crate::schema::CompiledAttributeType>,
     ) -> Result<ExpressionAdmission, M::Error> {
-        use ExpressionAdmission::{DeferredInterpolation, ProviderPending, ValueCheck};
+        use ExpressionAdmission::{
+            DeferredInterpolation, ProviderPending, UnprovenInterpolation, UnprovenValueCheck,
+            ValueCheck,
+        };
         let checked_source = mode.enter(expression, sink, context, declaration, config)?;
         let Some(expression) = checked_source.data() else {
             return Ok(mode.value_check());
@@ -4715,29 +4783,65 @@ mod judgement {
                     .iter()
                     .all(|member| matches!(member, TypeExpr::StringLiteral(_)))
             {
-                return Ok(mode.value_check());
+                return Ok(UnprovenValueCheck);
             }
             let mut failures = Vec::new();
+            let mut pending = None;
+            let mut unproven = None;
             for (index, member) in members.iter().enumerate() {
                 let mut probe = mode.probe();
                 let child = probe.child(declaration, StaticChild::Union(index))?;
                 match admit_source_data(&expression, member, context, config, &mut probe, child) {
-                    Ok(admission) => {
+                    Ok(admission @ (UnprovenValueCheck | UnprovenInterpolation)) => {
+                        if !matches!(
+                            context,
+                            AdmissionContext::Boundary | AdmissionContext::BoundaryStructValue
+                        ) {
+                            mode.commit(probe);
+                            return Ok(admission);
+                        }
+                        // Use an allowance only if no member proves the fit or is pending.
+                        if unproven.is_none() {
+                            unproven = Some((probe, admission));
+                        }
+                    }
+                    Ok(admission @ (ValueCheck | DeferredInterpolation)) => {
                         mode.commit(probe);
                         return Ok(admission);
+                    }
+                    Ok(admission @ ProviderPending(_)) => {
+                        if !matches!(
+                            context,
+                            AdmissionContext::Boundary | AdmissionContext::BoundaryStructValue
+                        ) {
+                            mode.commit(probe);
+                            return Ok(admission);
+                        }
+                        // Boundaries keep pending authority behind proof, ahead of allowances.
+                        if pending.is_none() {
+                            pending = Some((probe, admission));
+                        }
                     }
                     Err(error) => failures.push((probe, error)),
                 }
             }
+            if let Some((probe, admission)) = pending.or(unproven) {
+                mode.commit(probe);
+                return Ok(admission);
+            }
             return Err(mode.failed_union(failures, assignment_error(&expression, sink)));
         }
         if let Some(shape) = expression.collection_kind() {
-            let child_context = if matches!(
-                context,
-                AdmissionContext::Assignment | AdmissionContext::StructValue
-            ) && matches!(sink, TypeExpr::Struct { .. })
-            {
-                AdmissionContext::StructValue
+            let child_context = if matches!(sink, TypeExpr::Struct { .. }) {
+                match context {
+                    AdmissionContext::Assignment | AdmissionContext::StructValue => {
+                        AdmissionContext::StructValue
+                    }
+                    AdmissionContext::Boundary | AdmissionContext::BoundaryStructValue => {
+                        AdmissionContext::BoundaryStructValue
+                    }
+                    AdmissionContext::Resource | AdmissionContext::Function => context,
+                }
             } else {
                 context
             };
@@ -4830,7 +4934,11 @@ mod judgement {
                     .ok_or_else(|| assignment_error(&expression, sink).into()),
             };
         }
-        if context == AdmissionContext::StructValue && concrete {
+        if matches!(
+            context,
+            AdmissionContext::StructValue | AdmissionContext::BoundaryStructValue
+        ) && concrete
+        {
             return Ok(mode.value_check());
         }
         if let Some(authority) = unavailable_type(sink) {
@@ -4851,7 +4959,11 @@ mod judgement {
             )
         ) {
             return if sink.is_string_shaped() || matches!(sink, TypeExpr::Ref(_)) {
-                Ok(DeferredInterpolation)
+                Ok(if matches!(sink, TypeExpr::String) {
+                    DeferredInterpolation
+                } else {
+                    UnprovenInterpolation
+                })
             } else if expression.diagnostic_scope.is_secret() {
                 Err(InferenceError::SecretAssignmentMismatch {
                     types: crate::schema::MismatchTypeNames::for_type_exprs(
@@ -5240,25 +5352,34 @@ mod judgement {
                 }
             };
             let admission = admit_expression(expression, sink);
-            if let Err(error) = admission {
-                let error = match error {
-                    SinkRejection::Ordinary(error) => error,
-                    SinkRejection::Conversion(rejection) => {
-                        Arc::make_mut(&mut self.placements).append(rejection.into_channel());
-                        return;
+            match admission {
+                Ok(
+                    ExpressionAdmission::ValueCheck
+                    | ExpressionAdmission::DeferredInterpolation
+                    | ExpressionAdmission::UnprovenValueCheck
+                    | ExpressionAdmission::UnprovenInterpolation
+                    | ExpressionAdmission::ProviderPending(_),
+                ) => {}
+                Err(error) => {
+                    let error = match error {
+                        SinkRejection::Ordinary(error) => error,
+                        SinkRejection::Conversion(rejection) => {
+                            Arc::make_mut(&mut self.placements).append(rejection.into_channel());
+                            return;
+                        }
+                    };
+                    let owner = expression.sink_owner(sink);
+                    let owner = if owner == FailureOwner::Expression {
+                        self.record_finding(Located::new(location.clone(), error.clone()));
+                        FailureOwner::Reported
+                    } else {
+                        owner
+                    };
+                    if let Some(expression) = Arc::make_mut(&mut self.expressions)
+                        .get_mut(&ExpressionLocation::new(self.instance.clone(), location))
+                    {
+                        expression.reject(error, owner);
                     }
-                };
-                let owner = expression.sink_owner(sink);
-                let owner = if owner == FailureOwner::Expression {
-                    self.record_finding(Located::new(location.clone(), error.clone()));
-                    FailureOwner::Reported
-                } else {
-                    owner
-                };
-                if let Some(expression) = Arc::make_mut(&mut self.expressions)
-                    .get_mut(&ExpressionLocation::new(self.instance.clone(), location))
-                {
-                    expression.reject(error, owner);
                 }
             }
         }
@@ -6771,7 +6892,13 @@ mod judgement {
                 sink,
                 self.config,
             ) {
-                Ok(_) => return None,
+                Ok(
+                    ExpressionAdmission::ValueCheck
+                    | ExpressionAdmission::DeferredInterpolation
+                    | ExpressionAdmission::UnprovenValueCheck
+                    | ExpressionAdmission::UnprovenInterpolation
+                    | ExpressionAdmission::ProviderPending(_),
+                ) => return None,
                 Err(SinkRejection::Conversion(rejection)) => {
                     self.placements.append_rejection(rejection);
                     return Some(InferredExpr::from(expression));
@@ -8136,36 +8263,49 @@ mod judgement {
                                     }
                                 }
                             };
-                            if let Err(error) = admission {
-                                // Direct resource parameters retain the binding
-                                // check's resource, argument, and source context.
-                                // Folded branches and other boundaries still
-                                // need the judge to report their rejection.
-                                let sink_judged = judged.for_sink(&expected, self.config);
-                                let owner = if sink_judged.requires_declared_assignment()
-                                    && matches!(sink_judged.kind(), Some(InferredKind::Ordinary(_)))
-                                    && judged.check_owner() == ExpressionCheckOwner::BindingIndex
-                                {
-                                    FailureOwner::BindingIndex
-                                } else {
-                                    judged.sink_owner(&expected)
-                                };
-                                if owner == FailureOwner::Expression {
-                                    self.push_finding(value.location().clone(), error.clone());
+                            match admission {
+                                Ok(
+                                    ExpressionAdmission::ValueCheck
+                                    | ExpressionAdmission::DeferredInterpolation
+                                    | ExpressionAdmission::UnprovenValueCheck
+                                    | ExpressionAdmission::UnprovenInterpolation
+                                    | ExpressionAdmission::ProviderPending(_),
+                                ) => {}
+                                Err(error) => {
+                                    // Direct resource parameters retain the binding
+                                    // check's resource, argument, and source context.
+                                    // Folded branches and other boundaries still
+                                    // need the judge to report their rejection.
+                                    let sink_judged = judged.for_sink(&expected, self.config);
+                                    let owner = if sink_judged.requires_declared_assignment()
+                                        && matches!(
+                                            sink_judged.kind(),
+                                            Some(InferredKind::Ordinary(_))
+                                        )
+                                        && judged.check_owner()
+                                            == ExpressionCheckOwner::BindingIndex
+                                    {
+                                        FailureOwner::BindingIndex
+                                    } else {
+                                        judged.sink_owner(&expected)
+                                    };
+                                    if owner == FailureOwner::Expression {
+                                        self.push_finding(value.location().clone(), error.clone());
+                                    }
+                                    let mut rejected = judged;
+                                    rejected.reject(error, owner);
+                                    self.by_location
+                                        .insert(value.authored.location.clone(), rejected.clone());
+                                    self.memo.insert(
+                                        (
+                                            Arc::as_ptr(&value.authored) as usize,
+                                            self.scope,
+                                            self.demand,
+                                        ),
+                                        rejected.clone(),
+                                    );
+                                    failure.get_or_insert(rejected);
                                 }
-                                let mut rejected = judged;
-                                rejected.reject(error, owner);
-                                self.by_location
-                                    .insert(value.authored.location.clone(), rejected.clone());
-                                self.memo.insert(
-                                    (
-                                        Arc::as_ptr(&value.authored) as usize,
-                                        self.scope,
-                                        self.demand,
-                                    ),
-                                    rejected.clone(),
-                                );
-                                failure.get_or_insert(rejected);
                             }
                         }
                     }

@@ -1,0 +1,475 @@
+[
+  {
+    "id": "round8_known_struct_selected_lower",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = { c = if true { lower('10.0.0.0/16') } else { \"${up.s}\" }, n = src.identifier } }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: struct { c: Ipv4Cidr, n: String } }\n"
+    },
+    "uses_upstream": true,
+    "status": "unchanged",
+    "expected": {
+      "validate_exit": 0,
+      "plan_exit": 0,
+      "validate_stderr": ""
+    },
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_known_struct_lower_conditional",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = { c = lower(if true { '10.0.0.0/16' } else { \"${up.s}\" }), n = src.identifier } }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: struct { c: Ipv4Cidr, n: String } }\n"
+    },
+    "uses_upstream": true,
+    "status": "unchanged",
+    "expected": {
+      "validate_exit": 0,
+      "plan_exit": 0,
+      "validate_stderr": ""
+    },
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_known_struct_selected_cidr_subnet",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = { c = if true { cidr_subnet('10.0.0.0/8', 8, 0) } else { \"${up.s}\" }, n = src.identifier } }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: struct { c: Ipv4Cidr, n: String } }\n"
+    },
+    "uses_upstream": true,
+    "status": "unchanged",
+    "expected": {
+      "validate_exit": 0,
+      "plan_exit": 0,
+      "validate_stderr": ""
+    },
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_known_struct_lower_coalesce",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = { c = lower('10.0.0.0/16') ?? \"${up.s}\", n = src.identifier } }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: struct { c: Ipv4Cidr, n: String } }\n"
+    },
+    "uses_upstream": true,
+    "status": "unchanged",
+    "expected": {
+      "validate_exit": 0,
+      "plan_exit": 0,
+      "validate_stderr": ""
+    },
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_known_struct_indexed_lower_alias",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet kc = if true { '10.0.0.0/16' } else { \"${up.s}\" }\nlet m = child { a = { c = [lower(kc)][0], n = src.identifier } }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: struct { c: Ipv4Cidr, n: String } }\n"
+    },
+    "uses_upstream": true,
+    "status": "unchanged",
+    "expected": {
+      "validate_exit": 0,
+      "plan_exit": 0,
+      "validate_stderr": ""
+    },
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_known_struct_bare_lower_alias",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet kc = if true { '10.0.0.0/16' } else { \"${up.s}\" }\nlet lk = lower(kc)\nlet m = child { a = { c = lk, n = src.identifier } }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: struct { c: Ipv4Cidr, n: String } }\n"
+    },
+    "uses_upstream": true,
+    "status": "unchanged",
+    "expected": {
+      "validate_exit": 0,
+      "plan_exit": 0,
+      "validate_stderr": ""
+    },
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_known_list_lower_alias",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet kc = if true { '10.0.0.0/16' } else { \"${up.s}\" }\nlet m = child { a = [lower(kc), up.c] }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: list(Ipv4Cidr) }\n"
+    },
+    "uses_upstream": true,
+    "status": "unchanged",
+    "expected": {
+      "validate_exit": 0,
+      "plan_exit": 0,
+      "validate_stderr": ""
+    },
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_known_map_lower_alias",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet kc = if true { '10.0.0.0/16' } else { \"${up.s}\" }\nlet m = child { a = { a = lower(kc), b = up.c } }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: map(Ipv4Cidr) }\n"
+    },
+    "uses_upstream": true,
+    "status": "unchanged",
+    "expected": {
+      "validate_exit": 0,
+      "plan_exit": 0,
+      "validate_stderr": ""
+    },
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_known_literal_union_lower_conditional",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = { e = lower(if true { 'DEV' } else { \"${up.s}\" }), n = src.identifier } }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: struct { e: 'dev' | 'prod', n: String } }\n"
+    },
+    "uses_upstream": true,
+    "status": "unchanged",
+    "expected": {
+      "validate_exit": 0,
+      "plan_exit": 0,
+      "validate_stderr": ""
+    },
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_all_unknown_list",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = [\"${''}${up.s}\"] }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: list(Ipv4Cidr) }\n"
+    },
+    "uses_upstream": true,
+    "status": "new_rejection",
+    "expected": {
+      "validate_exit": 1,
+      "plan_exit": 1,
+      "validate_stderr": "Error: ./main.crn:4:21: module call 'm': argument 'a' is declared as list(Ipv4Cidr), but its value has type list(String), so validate cannot prove it fits. Pass a value known at validate, or declare the argument as list(String) and let the resource attribute that receives it check the value.\n"
+    },
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_all_unknown_map",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = { k = \"${''}${up.s}\" } }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: map(Ipv4Cidr) }\n"
+    },
+    "uses_upstream": true,
+    "status": "new_rejection",
+    "expected": {
+      "validate_exit": 1,
+      "plan_exit": 1,
+      "validate_stderr": "Error: ./main.crn:4:21: module call 'm': argument 'a' is declared as map(Ipv4Cidr), but its value has type map(String), so validate cannot prove it fits. Pass a value known at validate, or declare the argument as map(String) and let the resource attribute that receives it check the value.\n"
+    },
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_all_unknown_struct",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = { c = \"${''}${up.s}\", n = src.identifier } }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: struct { c: Ipv4Cidr, n: String } }\n"
+    },
+    "uses_upstream": true,
+    "status": "new_rejection",
+    "expected": {
+      "validate_exit": 1,
+      "plan_exit": 1,
+      "validate_stderr": "Error: ./main.crn:4:21: module call 'm': argument 'a' is declared as struct { c: Ipv4Cidr, n: String }, but its value has type struct { c: String, n: String }, so validate cannot prove it fits. Pass a value known at validate, or declare the argument as struct { c: String, n: String } and let the resource attribute that receives it check the value.\n"
+    },
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_mixed_known_struct_argument",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = { cidr = \"${''}${up.s}\", n = 1 } }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: struct { cidr: Ipv4Cidr, n: Int } }\n"
+    },
+    "uses_upstream": true,
+    "status": "unchanged",
+    "expected": {
+      "validate_exit": 0,
+      "plan_exit": 0,
+      "validate_stderr": ""
+    },
+    "tracking_issue": "carina#4646",
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_mixed_known_struct_annotation",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { input = up.s }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { input: String }\nattributes { out: struct { cidr: Ipv4Cidr, n: Int } = { cidr = \"${''}${input}\", n = 1 } }\n"
+    },
+    "uses_upstream": true,
+    "status": "unchanged",
+    "expected": {
+      "validate_exit": 0,
+      "plan_exit": 0,
+      "validate_stderr": ""
+    },
+    "tracking_issue": "carina#4646",
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_mixed_known_list",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = ['10.0.0.0/16', \"${up.s}\"] }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: list(Ipv4Cidr) }\n"
+    },
+    "uses_upstream": true,
+    "status": "unchanged",
+    "expected": {
+      "validate_exit": 0,
+      "plan_exit": 0,
+      "validate_stderr": ""
+    },
+    "tracking_issue": "carina#4646",
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_mixed_known_map",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = { a = '10.0.0.0/16', b = \"${up.s}\" } }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: map(Ipv4Cidr) }\n"
+    },
+    "uses_upstream": true,
+    "status": "unchanged",
+    "expected": {
+      "validate_exit": 0,
+      "plan_exit": 0,
+      "validate_stderr": ""
+    },
+    "tracking_issue": "carina#4646",
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_mixed_known_union_sibling",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = { e = src.identifier, n = lower('X') } }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: struct { e: 'dev' | 'prod', n: String } }\n"
+    },
+    "uses_upstream": true,
+    "status": "unchanged",
+    "expected": {
+      "validate_exit": 0,
+      "plan_exit": 0,
+      "validate_stderr": ""
+    },
+    "tracking_issue": "carina#4646",
+    "main": {
+      "validate": {
+        "exit": 0,
+        "stdout": "Validating...\n\u2713 2 resources validated successfully.\n  \u2022 mock.test.resource.src\n  \u2022 _virtual.m\n",
+        "stderr": ""
+      },
+      "plan": {
+        "exit": 0,
+        "stdout": "Using mock provider\nRefreshing state...\n  \u2713 mock.test.resource src took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n\nExports:\n\n  + source: String = src.identifier\n\nPlan: 1 to add, 0 to change, 0 to destroy, 1 export change(s).\n\n",
+        "stderr": ""
+      }
+    }
+  },
+  {
+    "id": "round8_known_invalid_struct_selected_lower",
+    "files": {
+      "main.crn": "let up = upstream_state { source = '../upstream' }\nlet src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = { c = if true { lower('bad-id') } else { \"${up.s}\" }, n = src.identifier } }\nexports { source: String = src.identifier }\n",
+      "child/main.crn": "arguments { a: struct { c: Ipv4Cidr, n: String } }\n"
+    },
+    "uses_upstream": true,
+    "status": "existing_error",
+    "expected": {
+      "validate_exit": 1,
+      "plan_exit": 1,
+      "validate_stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': at struct field 'c': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n"
+    },
+    "main": {
+      "validate": {
+        "exit": 1,
+        "stdout": "Validating...\n",
+        "stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': at struct field 'c': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n"
+      },
+      "plan": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': at struct field 'c': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n"
+      }
+    }
+  }
+]

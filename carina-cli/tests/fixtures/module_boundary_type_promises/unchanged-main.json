@@ -1,0 +1,363 @@
+{
+  "1-1": {
+    "validate": {
+      "exit": 0,
+      "stdout": "Validating...\n✓ 2 resources validated successfully.\n  • mock.test.resource.m.mock_test_resource_e9abaed4\n  • _virtual.m\n",
+      "stderr": ""
+    },
+    "plan": {
+      "exit": 0,
+      "stdout": "Using mock provider\nRefreshing state...\n  ✓ mock.test.resource m.mock_test_resource_e9abaed4 took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource m.mock_test_resource_e9abaed4\n      name: '10.0.0.0/16'\n      identifier: (known after apply)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n\n",
+      "stderr": ""
+    }
+  },
+  "1-2": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: main.crn at line 2\nError: module call 'm': argument 'a': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 2\nError: module call 'm': argument 'a': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n"
+    }
+  },
+  "1-3": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: child: attribute 'out': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: child: attribute 'out': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n"
+    }
+  },
+  "1-4": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: main.crn at line 2\nError: module call 'm': argument 'a': at list element 1: expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 2\nError: module call 'm': argument 'a': at list element 1: expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n"
+    }
+  },
+  "1-5": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: main.crn at line 2\nError: module call 'm': argument 'a': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 2\nError: module call 'm': argument 'a': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n"
+    }
+  },
+  "1-6": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n"
+    }
+  },
+  "2-9": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': expected 'dev' | 'prod', got interpolation\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': expected 'dev' | 'prod', got interpolation\n"
+    }
+  },
+  "2-10": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': expected Int, got String\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': expected Int, got String\n"
+    }
+  },
+  "2-11": {
+    "validate": {
+      "exit": 0,
+      "stdout": "Validating...\n✓ 2 resources validated successfully.\n  • mock.test.resource.m.mock_test_resource_6cfd6bb3\n  • _virtual.m\n",
+      "stderr": ""
+    },
+    "plan": {
+      "exit": 0,
+      "stdout": "Using mock provider\nRefreshing state...\n  ✓ mock.test.resource m.mock_test_resource_6cfd6bb3 took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource m.mock_test_resource_6cfd6bb3\n      name: 'bad-id'\n      identifier: (known after apply)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n\n",
+      "stderr": ""
+    }
+  },
+  "2-12": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': expected Ipv4Cidr, got String\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': expected Ipv4Cidr, got String\n"
+    }
+  },
+  "3-1": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from up.s)\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from up.s)\n"
+    }
+  },
+  "3-2": {
+    "validate": {
+      "exit": 0,
+      "stdout": "Validating...\n✓ 2 resources validated successfully.\n  • mock.test.resource.m.mock_test_resource_88c1071e\n  • _virtual.m\n",
+      "stderr": ""
+    },
+    "plan": {
+      "exit": 0,
+      "stdout": "Using mock provider\nRefreshing state...\n  ✓ mock.test.resource m.mock_test_resource_88c1071e took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource m.mock_test_resource_88c1071e\n      name: 'bad-id'\n      identifier: (known after apply)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n\n",
+      "stderr": ""
+    }
+  },
+  "3-3": {
+    "validate": {
+      "exit": 0,
+      "stdout": "Validating...\n✓ 2 resources validated successfully.\n  • mock.test.resource.m.mock_test_resource_0ce55feb\n  • _virtual.m\n",
+      "stderr": ""
+    },
+    "plan": {
+      "exit": 0,
+      "stdout": "Using mock provider\nRefreshing state...\n  ✓ mock.test.resource m.mock_test_resource_0ce55feb took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource m.mock_test_resource_0ce55feb\n      name: '10.0.0.0/16'\n      identifier: (known after apply)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n\n",
+      "stderr": ""
+    }
+  },
+  "3-4": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: ./child/main.crn at line 2\nError: expected Ipv4Cidr, got String\nError: child: attribute 'out': type mismatch: expected Ipv4Cidr, got String (from input)\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: ./child/main.crn at line 2\nError: expected Ipv4Cidr, got String\nError: child: attribute 'out': type mismatch: expected Ipv4Cidr, got String (from input)\n"
+    }
+  },
+  "3-9": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: ./child/main.crn at line 2\nError: expected Ipv4Cidr, got String\nError: child: attribute 'out': type mismatch: expected Ipv4Cidr, got String (from input)\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: ./child/main.crn at line 2\nError: expected Ipv4Cidr, got String\nError: child: attribute 'out': type mismatch: expected Ipv4Cidr, got String (from input)\n"
+    }
+  },
+  "3-5": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': expected 'dev' | 'prod', got resource reference\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': expected 'dev' | 'prod', got resource reference\n"
+    }
+  },
+  "3-6": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: ./main.crn:4:21: function 'f': parameter 'x' is declared as Ipv4Cidr, but its argument has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the parameter as String and let the resource attribute that receives it check the value.\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: ./main.crn:4:21: function 'f': parameter 'x' is declared as Ipv4Cidr, but its argument has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the parameter as String and let the resource attribute that receives it check the value.\n"
+    }
+  },
+  "3-8": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: ./main.crn:4:21: function 'f': parameter 'x' is declared as Ipv4Cidr, but its argument comes from upstream export 'up.raw', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type.\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: ./main.crn:4:21: function 'f': parameter 'x' is declared as Ipv4Cidr, but its argument comes from upstream export 'up.raw', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type.\n"
+    }
+  },
+  "4-1": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from src.identifier)\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from src.identifier)\n"
+    },
+    "apply": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from src.identifier)\n"
+    }
+  },
+  "4-4": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: ./child/main.crn at line 2\nError: expected Ipv4Cidr, got String\nError: child: attribute 'out': type mismatch: expected Ipv4Cidr, got String (from src.identifier)\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: ./child/main.crn at line 2\nError: expected Ipv4Cidr, got String\nError: child: attribute 'out': type mismatch: expected Ipv4Cidr, got String (from src.identifier)\n"
+    },
+    "apply": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: ./child/main.crn at line 2\nError: expected Ipv4Cidr, got String\nError: child: attribute 'out': type mismatch: expected Ipv4Cidr, got String (from src.identifier)\n"
+    }
+  },
+  "4-6": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from src.identifier)\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from src.identifier)\n"
+    },
+    "apply": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from src.identifier)\n"
+    }
+  },
+  "4-9": {
+    "validate": {
+      "exit": 0,
+      "stdout": "Validating...\n✓ 3 resources validated successfully.\n  • mock.test.resource.src\n  • mock.test.resource.m.mock_test_resource_7d048dbf\n  • _virtual.m\n",
+      "stderr": ""
+    },
+    "plan": {
+      "exit": 0,
+      "stdout": "Using mock provider\nRefreshing state...\n  ✓ mock.test.resource src took 0.0s\n  ✓ mock.test.resource m.mock_test_resource_7d048dbf took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n        │\n        └─ + mock.test.resource m.mock_test_resource_7d048dbf\n              name: src.identifier\n              identifier: (known after apply)\n\nPlan: 2 to add, 0 to change, 0 to destroy.\n\n",
+      "stderr": ""
+    },
+    "apply": {
+      "exit": 0,
+      "stdout": "Acquiring state lock...\n  ✓ Lock acquired\nUsing mock provider\nRefreshing state...\n  ✓ mock.test.resource src took 0.0s\n  ✓ mock.test.resource m.mock_test_resource_7d048dbf took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource src\n      name: 'src'\n      identifier: (known after apply)\n        │\n        └─ + mock.test.resource m.mock_test_resource_7d048dbf\n              name: src.identifier\n              identifier: (known after apply)\n\nPlan: 2 to add, 0 to change, 0 to destroy.\n\nApplying changes...\n\n  ✓ Create mock.test.resource src took 0.0s 1/2\n  ✓ Create mock.test.resource m.mock_test_resource_7d048dbf took 0.0s 2/2\n\nSaving state...\n  ✓ State saved (serial: 2)\n\nApply complete! 2 changes applied.\n  ✓ Lock released\nDone in 0.0s.\n",
+      "stderr": ""
+    }
+  },
+  "4-10": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Int, got String (from src.identifier)\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Int, got String (from src.identifier)\n"
+    }
+  },
+  "4-11": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from src.identifier)\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from src.identifier)\n"
+    },
+    "apply": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from src.identifier)\n"
+    }
+  },
+  "5-1": {
+    "validate": {
+      "exit": 0,
+      "stdout": "Validating...\n✓ 3 resources validated successfully.\n  • mock.test.resource.m.mock_test_resource_5fabf53c\n  • _virtual.one\n  • _virtual.m\n",
+      "stderr": ""
+    },
+    "plan": {
+      "exit": 0,
+      "stdout": "Using mock provider\nRefreshing state...\n  ✓ mock.test.resource m.mock_test_resource_5fabf53c took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource m.mock_test_resource_5fabf53c\n      name: '10.0.0.0/16'\n      identifier: (known after apply)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n\n",
+      "stderr": ""
+    }
+  },
+  "5-2": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from one.out)\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from one.out)\n"
+    }
+  },
+  "5-3": {
+    "validate": {
+      "exit": 0,
+      "stdout": "Validating...\n✓ 3 resources validated successfully.\n  • mock.test.resource.m.mock_test_resource_e9abaed4\n  • _virtual.m.g\n  • _virtual.m\n",
+      "stderr": ""
+    },
+    "plan": {
+      "exit": 0,
+      "stdout": "Using mock provider\nRefreshing state...\n  ✓ mock.test.resource m.mock_test_resource_e9abaed4 took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource m.mock_test_resource_e9abaed4\n      name: '10.0.0.0/16'\n      identifier: (known after apply)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n\n",
+      "stderr": ""
+    }
+  },
+  "5-4": {
+    "validate": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: child/main.crn at line 3\nError: module call 'g': argument 'b': cannot assign String to 'b': expected Ipv4Cidr, got String (from a)\n"
+    },
+    "plan": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: child/main.crn at line 3\nError: module call 'g': argument 'b': cannot assign String to 'b': expected Ipv4Cidr, got String (from a)\n"
+    }
+  }
+}

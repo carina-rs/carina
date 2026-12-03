@@ -13,10 +13,10 @@ pub use directive_keys::{ResourceDirectiveFinding, resource_directive_findings};
 mod parameter_findings;
 pub(crate) mod presentation;
 pub use presentation::{
-    ClientFindingKind, ConversionValidation, FindingSubject, OrdinaryFailure, OrdinaryFinding,
-    PresentedConversion, PresentedFinding, PresentedFindings, ResourceAdmissionStep,
-    ResourceValidationReport, SinkFindings, ValidationClientError, ValidationClientFailure,
-    merge_function_promise_diagnostics,
+    BoundaryPromiseCapability, ClientFindingKind, ConversionValidation, FindingSubject,
+    OrdinaryFailure, OrdinaryFinding, PresentedConversion, PresentedFinding, PresentedFindings,
+    ResourceAdmissionStep, ResourceValidationReport, SinkFindings, ValidationClientError,
+    ValidationClientFailure, merge_function_promise_diagnostics,
 };
 pub mod routing;
 pub mod secret_uses;
@@ -1491,11 +1491,17 @@ fn precheck_value_source<B: BindingAddress>(
             error,
         }))
     });
-    if matches!(
-        admission,
-        Ok(crate::parser::retained::ExpressionAdmission::DeferredInterpolation)
-    ) {
-        return None;
+    match &admission {
+        Ok(
+            crate::parser::retained::ExpressionAdmission::DeferredInterpolation
+            | crate::parser::retained::ExpressionAdmission::UnprovenInterpolation,
+        ) => return None,
+        Ok(
+            crate::parser::retained::ExpressionAdmission::ValueCheck
+            | crate::parser::retained::ExpressionAdmission::UnprovenValueCheck
+            | crate::parser::retained::ExpressionAdmission::ProviderPending(_),
+        )
+        | Err(_) => {}
     }
     let interpolation_sink =
         lift_type_expr(&INTERPOLATION_REF_SINK).expect("built-in interpolation operand types lift");
@@ -1556,7 +1562,13 @@ fn precheck_value_source<B: BindingAddress>(
         } else {
             error
         }),
-        Ok(_) => diagnostic,
+        Ok(
+            crate::parser::retained::ExpressionAdmission::ValueCheck
+            | crate::parser::retained::ExpressionAdmission::DeferredInterpolation
+            | crate::parser::retained::ExpressionAdmission::UnprovenValueCheck
+            | crate::parser::retained::ExpressionAdmission::UnprovenInterpolation
+            | crate::parser::retained::ExpressionAdmission::ProviderPending(_),
+        ) => diagnostic,
     }
 }
 
@@ -9468,6 +9480,8 @@ struct ModuleCallChecker<'a> {
     provider_context: typecheck::TypecheckProviderContext<'a>,
     schemas: &'a SchemaRegistry,
     findings: Vec<ModuleCallFinding>,
+    promises:
+        IndexMap<crate::parser::DeclarationLocation, crate::parser::retained::FunctionTypePromise>,
     active_modules: HashSet<crate::paths::CanonicalPath>,
     module_cache: std::collections::HashMap<crate::paths::CanonicalPath, crate::parser::ParsedFile>,
 }
@@ -9501,6 +9515,15 @@ struct ModuleReferenceCheckContext<'a, 'bindings, E> {
 }
 
 impl ModuleCallChecker<'_> {
+    fn push_promise(
+        &mut self,
+        promise: crate::parser::Located<crate::parser::retained::FunctionTypePromise>,
+    ) {
+        let (location, promise) = promise.into_parts();
+        // Each visit judges the authored declaration, independent of its root owner.
+        self.promises.entry(location).or_insert(promise);
+    }
+
     fn push_finding(&mut self, finding: ModuleCallFinding) {
         if let Some(actions) = &mut self.module_actions {
             actions.push(ModuleCheckAction::Finding(Box::new(finding)));
@@ -9896,33 +9919,52 @@ impl ModuleCallChecker<'_> {
                     matches!(expression.static_type(), Err(crate::static_type::InferenceIssue::Failed(error))
                         if authority_file.expression_report().findings().iter().any(|finding| finding.detail() == &error))
                 });
-            if let Err(error) = inference.and_then(|expression| {
-                self.provider_context.check_at(
+            let site = deferred_types::ProviderTypeCheckSite::new(
+                location.clone(),
+                format!("{call_label} argument '{argument}'"),
+            );
+            let check = match inference {
+                Err(error) => typecheck::BoundaryValueCheck::ExistingError(error),
+                Ok(expression) => self.provider_context.check_boundary_values_at(
                     &resolved_parameter.as_type_expr(),
                     value,
                     expression,
-                    deferred_types::ProviderTypeCheckSite::new(
-                        authored_call
-                            .id()
-                            .argument_value_location(argument)
-                            .expect("parser-owned argument value")
-                            .clone(),
-                        format!("{call_label} argument '{argument}'"),
-                    ),
-                )
-            }) && reports_here
-            {
-                self.push_finding(ModuleCallFinding::argument_value(
-                    ModuleCallFindingKind::ValueType,
-                    owner.clone(),
-                    authored_call.id(),
-                    ModuleCallFindingMessage::ValueType {
-                        call_label: call_label.clone(),
-                        argument: argument.to_string(),
-                        error: Box::new(error),
-                    },
-                    None,
-                ));
+                    site,
+                ),
+            };
+            match check {
+                typecheck::BoundaryValueCheck::Accepted => {}
+                typecheck::BoundaryValueCheck::ExistingError(error) => {
+                    if !reports_here {
+                        continue;
+                    }
+                    self.push_finding(ModuleCallFinding::argument_value(
+                        ModuleCallFindingKind::ValueType,
+                        owner.clone(),
+                        authored_call.id(),
+                        ModuleCallFindingMessage::ValueType {
+                            call_label: call_label.clone(),
+                            argument: argument.to_string(),
+                            error: Box::new(error),
+                        },
+                        None,
+                    ));
+                }
+                typecheck::BoundaryValueCheck::Unproven(proof) => {
+                    if !reports_here {
+                        continue;
+                    }
+                    self.push_promise(crate::parser::Located::new(
+                        location.clone(),
+                        crate::parser::retained::FunctionTypePromise::boundary(
+                            proof,
+                            typecheck::BoundaryTypePosition::ModuleArgument {
+                                call: &call_label,
+                                argument,
+                            },
+                        ),
+                    ));
+                }
             }
         }
 
@@ -10533,7 +10575,7 @@ fn module_call_value_is_context_free(value: &Value) -> bool {
 /// Collect module-call findings from authored source and its imported graph.
 pub fn check_module_calls<E>(
     input: ModuleCallCheckInput<'_, '_, E, dyn deferred_types::ProviderTypeCheckContext + '_>,
-) -> Result<Vec<ModuleCallFinding>, crate::parser::AnalysisTreeError> {
+) -> Result<SinkFindings<Vec<ModuleCallFinding>>, crate::parser::AnalysisTreeError> {
     check_module_calls_with_overrides(input, &Default::default())
 }
 
@@ -10553,7 +10595,7 @@ pub fn check_module_calls_from_analysis(
     schemas: &SchemaRegistry,
     upstream_exports: &crate::upstream_exports::UpstreamExports,
     overrides: &crate::config_loader::SourceOverrides,
-) -> Result<Vec<ModuleCallFinding>, crate::parser::AnalysisTreeError> {
+) -> Result<SinkFindings<Vec<ModuleCallFinding>>, crate::parser::AnalysisTreeError> {
     let parsed = tree.file();
     let signatures = crate::module_resolver::load_resolved_module_signatures_with_overrides(
         parsed,
@@ -10594,7 +10636,7 @@ pub fn check_module_calls_from_analysis(
 pub fn check_module_calls_with_overrides<E>(
     input: ModuleCallCheckInput<'_, '_, E, dyn deferred_types::ProviderTypeCheckContext + '_>,
     overrides: &crate::config_loader::SourceOverrides,
-) -> Result<Vec<ModuleCallFinding>, crate::parser::AnalysisTreeError> {
+) -> Result<SinkFindings<Vec<ModuleCallFinding>>, crate::parser::AnalysisTreeError> {
     let provider_context = typecheck::TypecheckProviderContext::for_session(input.provider_context);
     check_module_calls_with_provider_context(input, provider_context, overrides)
 }
@@ -10604,7 +10646,7 @@ pub fn check_module_calls_with_overrides<E>(
 /// sent to an unloaded resolver.
 pub fn check_module_calls_providerless<E>(
     input: ModuleCallCheckInput<'_, '_, E, dyn deferred_types::ProviderTypeCheckContext + '_>,
-) -> Result<Vec<ModuleCallFinding>, crate::parser::AnalysisTreeError> {
+) -> Result<SinkFindings<Vec<ModuleCallFinding>>, crate::parser::AnalysisTreeError> {
     let provider_context = typecheck::TypecheckProviderContext::for_session(input.provider_context);
     check_module_calls_with_provider_context(input, provider_context, &Default::default())
 }
@@ -10613,7 +10655,7 @@ fn check_module_calls_with_provider_context<'a, 'bindings, E, C: ?Sized>(
     input: ModuleCallCheckInput<'a, 'bindings, E, C>,
     provider_context: typecheck::TypecheckProviderContext<'a>,
     overrides: &crate::config_loader::SourceOverrides,
-) -> Result<Vec<ModuleCallFinding>, crate::parser::AnalysisTreeError> {
+) -> Result<SinkFindings<Vec<ModuleCallFinding>>, crate::parser::AnalysisTreeError> {
     let ModuleCallCheckInput {
         authored,
         semantic,
@@ -10631,6 +10673,7 @@ fn check_module_calls_with_provider_context<'a, 'bindings, E, C: ?Sized>(
         provider_context,
         schemas,
         findings: Vec::new(),
+        promises: IndexMap::new(),
         active_modules: HashSet::new(),
         module_cache: std::collections::HashMap::new(),
     };
@@ -10646,7 +10689,15 @@ fn check_module_calls_with_provider_context<'a, 'bindings, E, C: ?Sized>(
             reference_checks,
         },
     )?;
-    Ok(checker.findings)
+    Ok(SinkFindings::new(
+        checker.findings,
+        Default::default(),
+        checker
+            .promises
+            .into_iter()
+            .map(|(location, promise)| crate::parser::Located::new(location, promise))
+            .collect(),
+    ))
 }
 
 /// Collect only findings whose authoritative inputs exist after expansion.
@@ -10662,6 +10713,7 @@ pub fn check_expanded_module_calls<P: PlaceholderKind>(
         provider_context: typecheck::TypecheckProviderContext::providerless(provider_context),
         schemas: &schemas,
         findings: Vec::new(),
+        promises: IndexMap::new(),
         active_modules: HashSet::new(),
         module_cache: std::collections::HashMap::new(),
     };
@@ -11003,6 +11055,7 @@ where
             display_params,
         }),
         conversions,
+        Vec::new(),
     )
 }
 
@@ -11066,16 +11119,20 @@ pub fn attribute_value_findings<P: PlaceholderKind, B: BindingAddress>(
     )
 }
 
+type AttributeValueResult<R> = (
+    Vec<crate::parser::Located<ParameterValueFinding>>,
+    Vec<R>,
+    Vec<crate::parser::Located<crate::parser::retained::FunctionTypePromise>>,
+);
+
 fn attribute_value_findings_from<S: ExportSource, P: PlaceholderKind, B: BindingAddress>(
     attribute_params: &[crate::parser::AttributeParameter<TypeExpr, P, B>],
     config: typecheck::TypecheckProviderContext<'_>,
     source: S,
-) -> (
-    Vec<crate::parser::Located<ParameterValueFinding>>,
-    Vec<S::Rejection>,
-) {
+) -> AttributeValueResult<S::Rejection> {
     let mut errors = Vec::new();
     let mut rejections = Vec::new();
+    let mut promises = Vec::new();
 
     for param in attribute_params {
         let invalid = |error, line| {
@@ -11147,7 +11204,7 @@ fn attribute_value_findings_from<S: ExportSource, P: PlaceholderKind, B: Binding
                         continue;
                     }
                 };
-                if let Err(error) = config.check_boundary_values_at(
+                match config.check_boundary_values_at(
                     type_expr,
                     value,
                     expression,
@@ -11156,7 +11213,22 @@ fn attribute_value_findings_from<S: ExportSource, P: PlaceholderKind, B: Binding
                         format!("attribute '{}'", param.name),
                     ),
                 ) {
-                    errors.push(invalid(error.into(), None));
+                    typecheck::BoundaryValueCheck::Accepted => {}
+                    typecheck::BoundaryValueCheck::ExistingError(error) => {
+                        errors.push(invalid(error.into(), None));
+                    }
+                    typecheck::BoundaryValueCheck::Unproven(proof) => {
+                        promises.push(crate::parser::Located::new(
+                            param
+                                .value_location()
+                                .expect("authored attribute value")
+                                .clone(),
+                            crate::parser::retained::FunctionTypePromise::boundary(
+                                proof,
+                                typecheck::BoundaryTypePosition::Attribute(&param.name),
+                            ),
+                        ));
+                    }
                 }
             }
             crate::parser::BoundaryExpression::Handle(handle) => {
@@ -11199,19 +11271,20 @@ fn attribute_value_findings_from<S: ExportSource, P: PlaceholderKind, B: Binding
         }
     }
 
-    (errors, rejections)
+    (errors, rejections, promises)
 }
 
 fn attribute_value_findings_impl<P: PlaceholderKind, B: BindingAddress>(
     params: &[crate::parser::AttributeParameter<TypeExpr, P, B>],
     config: typecheck::TypecheckProviderContext<'_>,
 ) -> SinkFindings<Vec<crate::parser::Located<ParameterValueFinding>>> {
-    let (errors, rejections) = attribute_value_findings_from(params, config, ValidationExport);
+    let (errors, rejections, promises) =
+        attribute_value_findings_from(params, config, ValidationExport);
     let mut conversions = crate::ConversionChannel::default();
     for rejection in rejections {
         conversions.append(rejection.into_channel());
     }
-    SinkFindings::new(errors, conversions)
+    SinkFindings::new(errors, conversions, promises)
 }
 
 /// A separate metadata parse may query ordinary types but cannot publish
@@ -11219,13 +11292,13 @@ fn attribute_value_findings_impl<P: PlaceholderKind, B: BindingAddress>(
 pub fn query_attribute_value_findings<P: PlaceholderKind, B: BindingAddress>(
     params: &[crate::parser::AttributeParameter<TypeExpr, P, B>],
     config: &dyn deferred_types::ProviderTypeCheckContext,
-) -> Vec<crate::parser::Located<ParameterValueFinding>> {
-    let (errors, _unprojectable) = attribute_value_findings_from(
+) -> SinkFindings<Vec<crate::parser::Located<ParameterValueFinding>>> {
+    let (errors, _unprojectable, promises) = attribute_value_findings_from(
         params,
         typecheck::TypecheckProviderContext::for_session(config),
         MetadataSource,
     );
-    errors
+    SinkFindings::new(errors, Default::default(), promises)
 }
 
 /// Check for unused `let` bindings and return the unused binding names.

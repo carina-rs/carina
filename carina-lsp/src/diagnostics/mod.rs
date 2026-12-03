@@ -925,6 +925,8 @@ impl std::ops::Deref for DiagnosticRun<'_> {
     }
 }
 
+impl carina_core::validation::BoundaryPromiseCapability for DiagnosticRun<'_> {}
+
 impl DiagnosticRun<'_> {
     fn publication_key(&self, doc: &Document, file: &carina_core::parser::SourceFileId) -> PathBuf {
         let identity = PathIdentity::new(file.path());
@@ -2860,7 +2862,14 @@ impl DiagnosticRun<'_> {
                             carina_core::validation::ModuleCallReferenceChecks::Enabled,
                     },
                     &overrides,
-                );
+                )
+                .map(|findings| {
+                    findings.into_full_validation(
+                        conversion_validation,
+                        carina_core::validation::FindingSubject::Root,
+                        self,
+                    )
+                });
                 analysis_result(doc, result, &mut diagnostics).unwrap_or_default()
             };
             let expanded_binding_findings = match expanded_compositions {
@@ -3267,6 +3276,14 @@ impl DiagnosticRun<'_> {
                 &known_bindings,
                 conversion_validation,
             ));
+            if let Some(base) = base_path {
+                self.check_imported_attribute_values(
+                    pre_expansion_input,
+                    base,
+                    &overrides,
+                    conversion_validation,
+                );
+            }
 
             diagnostics.extend(self.check_exports_blocks(
                 doc,

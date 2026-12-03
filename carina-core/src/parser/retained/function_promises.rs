@@ -20,10 +20,21 @@ use crate::validation::typecheck::{
 };
 use std::collections::BTreeSet;
 
-/// A non-stopping function finding. Only this policy pass can construct one.
+/// A non-stopping declared-type finding, shared with module boundaries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionTypePromise {
     reason: String,
+}
+
+impl FunctionTypePromise {
+    pub(crate) fn boundary(
+        proof: crate::validation::typecheck::UnprovenBoundaryType,
+        position: crate::validation::typecheck::BoundaryTypePosition<'_>,
+    ) -> Self {
+        Self {
+            reason: proof.message(position),
+        }
+    }
 }
 
 impl std::fmt::Display for FunctionTypePromise {
