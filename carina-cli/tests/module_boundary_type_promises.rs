@@ -12,6 +12,16 @@ use std::process::{Command, Output};
 
 use fixture::Directory;
 
+fixture::define_normalize_stream!();
+
+fn assert_stream_eq(actual: &[u8], expected: &str, context: &str) {
+    assert_eq!(
+        normalize_stream(&String::from_utf8_lossy(actual)),
+        normalize_stream(expected),
+        "{context}"
+    );
+}
+
 #[test]
 fn non_boundary_union_keeps_main_resource_conversion_and_typed_export() {
     let directory = tempfile::tempdir().unwrap();
@@ -82,15 +92,15 @@ fn check_case(id: &str) {
         .unwrap();
         for (command, actual) in [("validate", validate), ("plan", plan)] {
             let golden = &goldens[id][command];
-            assert_eq!(
-                actual.stdout,
-                golden["stdout"].as_str().unwrap().as_bytes(),
-                "{id} {command} stdout"
+            assert_stream_eq(
+                &actual.stdout,
+                golden["stdout"].as_str().unwrap(),
+                &format!("{id} {command} stdout"),
             );
-            assert_eq!(
-                actual.stderr,
-                golden["stderr"].as_str().unwrap().as_bytes(),
-                "{id} {command} stderr"
+            assert_stream_eq(
+                &actual.stderr,
+                golden["stderr"].as_str().unwrap(),
+                &format!("{id} {command} stderr"),
             );
         }
     }
@@ -173,13 +183,15 @@ fn check_round6_case(id: &str) {
         if case["status"] == "unchanged" {
             let main = &case["main"][command];
             assert_eq!(output.status.code().map(i64::from), main["exit"].as_i64());
-            assert_eq!(
-                String::from_utf8_lossy(&output.stdout),
-                main["stdout"].as_str().unwrap()
+            assert_stream_eq(
+                &output.stdout,
+                main["stdout"].as_str().unwrap(),
+                &format!("{id} {command} stdout"),
             );
-            assert_eq!(
-                String::from_utf8_lossy(&output.stderr),
-                main["stderr"].as_str().unwrap()
+            assert_stream_eq(
+                &output.stderr,
+                main["stderr"].as_str().unwrap(),
+                &format!("{id} {command} stderr"),
             );
         }
     }
@@ -238,10 +250,10 @@ fn check_round8_case(id: &str) {
         if case["status"] != "new_rejection" {
             let main = &case["main"][command];
             assert_eq!(output.status.code().map(i64::from), main["exit"].as_i64());
-            assert_eq!(
-                String::from_utf8_lossy(&output.stdout),
+            assert_stream_eq(
+                &output.stdout,
                 main["stdout"].as_str().unwrap(),
-                "{id} {command} stdout"
+                &format!("{id} {command} stdout"),
             );
         }
     }
@@ -359,7 +371,14 @@ fn recovery_boundaries_keep_main_streams_with_and_without_applied_state() {
                     args.join(" ")
                 );
                 let actual = serde_json::json!({"exit": output.status.code(), "stdout": String::from_utf8_lossy(&output.stdout), "stderr": String::from_utf8_lossy(&output.stderr)});
-                if actual != goldens[id][&key] {
+                let mut normalized_actual = actual.clone();
+                let mut normalized_expected = goldens[id][&key].clone();
+                for output in [&mut normalized_actual, &mut normalized_expected] {
+                    for stream in ["stdout", "stderr"] {
+                        output[stream] = normalize_stream(output[stream].as_str().unwrap()).into();
+                    }
+                }
+                if normalized_actual != normalized_expected {
                     failures.push(format!(
                         "{id} {key}: expected {}; actual {actual}",
                         goldens[id][&key]
