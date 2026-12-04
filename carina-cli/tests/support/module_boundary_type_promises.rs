@@ -4,26 +4,6 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-// Resolve regex_lite only in the CLI target; LSP tests also include this module.
-macro_rules! define_normalize_stream {
-    () => {
-        fn normalize_stream(stream: &str) -> String {
-            // The state flush count and elapsed time are timing-dependent on main, so this
-            // test does not pin the final serial or duration.
-            let stream = regex_lite::Regex::new(r"State saved \(serial: [0-9]+\)")
-                .unwrap()
-                .replace_all(stream, "State saved (serial: N)");
-            regex_lite::Regex::new(r"took [0-9]+\.[0-9]+s")
-                .unwrap()
-                .replace_all(&stream, "took N.Ns")
-                .into_owned()
-        }
-    };
-}
-
-#[allow(unused_imports)]
-pub(crate) use define_normalize_stream;
-
 pub fn table() -> Value {
     serde_json::from_str(include_str!(
         "../fixtures/module_boundary_type_promises/expected.json"
