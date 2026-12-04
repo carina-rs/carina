@@ -1,0 +1,92 @@
+[
+  {
+    "id": "known_alias_leaf",
+    "files": {
+      "main.crn": "let src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet k = lower('DEV')\nlet m = child { a = { e = k, n = src.identifier } }\n",
+      "child/main.crn": "arguments { a: struct { e: 'dev' | 'prod', n: String } }\n"
+    },
+    "expected": {
+      "validate_exit": 0,
+      "validate_stderr": ""
+    }
+  },
+  {
+    "id": "known_annotation_leaf",
+    "files": {
+      "main.crn": "let src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = { e = 'dev', n = src.identifier } }\n",
+      "child/main.crn": "arguments { a: struct { e: String, n: String } }\nattributes { o: struct { e: 'dev' | 'prod', n: String } = { e = lower('DEV'), n = a.n } }\n"
+    },
+    "expected": {
+      "validate_exit": 0,
+      "validate_stderr": ""
+    }
+  },
+  {
+    "id": "known_upper_leaf",
+    "files": {
+      "main.crn": "let src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = { e = upper('a'), n = src.identifier } }\n",
+      "child/main.crn": "arguments { a: struct { e: 'A' | 'B', n: String } }\n"
+    },
+    "expected": {
+      "validate_exit": 0,
+      "validate_stderr": ""
+    }
+  },
+  {
+    "id": "known_list_leaf",
+    "files": {
+      "main.crn": "let src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = [{ e = lower('DEV'), n = 'x' }, { e = 'prod', n = src.identifier }] }\n",
+      "child/main.crn": "arguments { a: list(struct { e: 'dev' | 'prod', n: String }) }\n"
+    },
+    "expected": {
+      "validate_exit": 0,
+      "validate_stderr": ""
+    }
+  },
+  {
+    "id": "known_invalid_leaf",
+    "files": {
+      "main.crn": "let src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet k = lower('NOPE')\nlet m = child { a = { e = k, n = src.identifier } }\n",
+      "child/main.crn": "arguments { a: struct { e: 'dev' | 'prod', n: String } }\n"
+    },
+    "expected": {
+      "validate_exit": 1,
+      "validate_stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': at struct field 'e': expected 'dev' | 'prod', got string 'nope'\n"
+    }
+  },
+  {
+    "id": "unknown_union_leaf",
+    "files": {
+      "main.crn": "let src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = { e = src.identifier, n = lower('X') } }\n",
+      "child/main.crn": "arguments { a: struct { e: 'dev' | 'prod', n: String } }\n"
+    },
+    "expected": {
+      "validate_exit": 0,
+      "validate_stderr": ""
+    },
+    "tracking_issue": "carina#4646"
+  },
+  {
+    "id": "binding_alias_still_accepted",
+    "files": {
+      "main.crn": "let src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet k = src.identifier\nlet m = child { a = k }\n",
+      "child/main.crn": "arguments { a: 'dev' | 'prod' }\n"
+    },
+    "expected": {
+      "validate_exit": 0,
+      "validate_stderr": ""
+    }
+  },
+  {
+    "id": "forwarded_argument_still_accepted",
+    "files": {
+      "main.crn": "let src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = src.identifier }\n",
+      "child/main.crn": "arguments { a: String }\nlet gc = use { source = './grandchild' }\nlet g = gc { b = a }\n",
+      "child/grandchild/main.crn": "arguments { b: 'dev' | 'prod' }\n"
+    },
+    "expected": {
+      "validate_exit": 0,
+      "validate_stderr": ""
+    }
+  }
+]

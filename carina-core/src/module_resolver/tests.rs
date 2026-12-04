@@ -11907,6 +11907,7 @@ fn assert_nested_module_chain_validates(depth: usize) {
             &Default::default(),
             &Default::default(),
         )
+        .map(crate::test_utils::ordinary_sink_findings_for_test)
         .unwrap();
         assert!(findings.is_empty(), "{depth} nested modules: {findings:?}");
         let graph =

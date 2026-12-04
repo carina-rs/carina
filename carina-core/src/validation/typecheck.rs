@@ -53,6 +53,17 @@ pub(crate) fn admit_function_expression(
         config,
     )
     .map_err(|error| error.map_ordinary(Into::into))
+    .map(|admission| match admission {
+        crate::parser::retained::ExpressionAdmission::ValueCheck
+        | crate::parser::retained::ExpressionAdmission::UnprovenValueCheck => {
+            crate::parser::retained::ExpressionAdmission::ValueCheck
+        }
+        crate::parser::retained::ExpressionAdmission::DeferredInterpolation
+        | crate::parser::retained::ExpressionAdmission::UnprovenInterpolation => {
+            crate::parser::retained::ExpressionAdmission::DeferredInterpolation
+        }
+        pending @ crate::parser::retained::ExpressionAdmission::ProviderPending(_) => pending,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +189,91 @@ pub(crate) fn format_function_type_promise_error(
     )
 }
 
+#[derive(Debug)]
+pub(crate) enum BoundaryValueCheck {
+    Accepted,
+    ExistingError(TypeExprValueError),
+    Unproven(UnprovenBoundaryType),
+}
+
+/// Only the declared-boundary judgement can mint this missing proof.
+#[derive(Debug)]
+pub(crate) struct UnprovenBoundaryType {
+    declared: TypeExpr,
+    source: TypeExpr,
+}
+
+pub(crate) enum BoundaryTypePosition<'a> {
+    ModuleArgument { call: &'a str, argument: &'a str },
+    Attribute(&'a str),
+}
+
+impl UnprovenBoundaryType {
+    pub(crate) fn message(self, position: BoundaryTypePosition<'_>) -> String {
+        let (position, repair) = match position {
+            BoundaryTypePosition::ModuleArgument { call, argument } => (
+                format!("module call '{call}': argument '{argument}'"),
+                "argument",
+            ),
+            BoundaryTypePosition::Attribute(name) => (format!("attribute '{name}'"), "attribute"),
+        };
+        let Self { declared, source } = self;
+        format!(
+            "{position} is declared as {declared}, but its value has type {source}, so validate cannot prove it fits. Pass a value known at validate, or declare the {repair} as {source} and let the resource attribute that receives it check the value."
+        )
+    }
+}
+
+/// Widen exactly the String refinements covered by the two admission
+/// allowances, retaining every container, field and other declared leaf.
+fn widen_boundary_allowances(declared: &TypeExpr) -> TypeExpr {
+    match declared {
+        TypeExpr::Simple(_) | TypeExpr::SchemaType { .. } if declared.is_string_shaped() => {
+            TypeExpr::String
+        }
+        TypeExpr::List(inner) => TypeExpr::List(Box::new(widen_boundary_allowances(inner))),
+        TypeExpr::Map(inner) => TypeExpr::Map(Box::new(widen_boundary_allowances(inner))),
+        TypeExpr::Struct { fields } => TypeExpr::Struct {
+            fields: fields
+                .iter()
+                .map(|(name, ty)| (name.clone(), widen_boundary_allowances(ty)))
+                .collect(),
+        },
+        TypeExpr::Union(members)
+            if !members.is_empty()
+                && members
+                    .iter()
+                    .all(|member| matches!(member, TypeExpr::StringLiteral(_))) =>
+        {
+            TypeExpr::String
+        }
+        TypeExpr::Union(members) => {
+            let mut widened = Vec::new();
+            for member in members.iter().map(widen_boundary_allowances) {
+                if !widened.contains(&member) {
+                    widened.push(member);
+                }
+            }
+            if widened.len() == 1 {
+                widened.remove(0)
+            } else {
+                TypeExpr::Union(widened)
+            }
+        }
+        TypeExpr::String
+        | TypeExpr::Bool
+        | TypeExpr::Int
+        | TypeExpr::Float
+        | TypeExpr::Duration
+        | TypeExpr::Simple(_)
+        | TypeExpr::SchemaType { .. }
+        | TypeExpr::UnloadedSchemaType(_)
+        | TypeExpr::Ref(_)
+        | TypeExpr::DottedUnresolved(_)
+        | TypeExpr::StringLiteral(_) => declared.clone(),
+    }
+}
+
 /// Provider authority available to internal value-checking pipelines.
 ///
 /// Construction is crate-private: loaded paths retain the opaque production
@@ -274,30 +370,109 @@ impl<'a> TypecheckProviderContext<'a> {
         }
     }
 
+    /// Walk evaluated collection members, keeping unknown constructions opaque.
+    /// Reuse validation's value projection and knowledge rather than operands.
+    fn has_known_part_at_validate<P: PlaceholderKind, B: BindingAddress>(
+        value: &Value<P, B>,
+        config: &ProviderContext,
+    ) -> bool {
+        use crate::resolver::ValueResolution;
+        use crate::resource::knowledge::KnowledgeContext;
+
+        let projected;
+        let value = if matches!(value, Value::Deferred(_)) {
+            projected = match crate::resolver::project_ref_value_status(
+                value,
+                &crate::binding_index::ResolvedBindings::default(),
+                config,
+            ) {
+                Ok(ValueResolution::Present(value) | ValueResolution::Unknown(value)) => value,
+                _ => return false,
+            };
+            &projected
+        } else {
+            value
+        };
+        match value {
+            Value::Concrete(ConcreteValue::List(items)) => {
+                items.is_empty()
+                    || items
+                        .iter()
+                        .any(|value| Self::has_known_part_at_validate(value, config))
+            }
+            Value::Concrete(ConcreteValue::Map(fields)) => {
+                fields.is_empty()
+                    || fields
+                        .values()
+                        .any(|value| Self::has_known_part_at_validate(value, config))
+            }
+            Value::Concrete(ConcreteValue::StringList(_)) => true,
+            _ => value
+                .knowledge(&KnowledgeContext::validation())
+                .is_ok_and(|proof| proof.into_classification().into_known().is_ok()),
+        }
+    }
+
     /// The module boundary pairs this value-constraint pass with BindingIndex
-    /// reference validation. Every child still requires authored evidence.
+    /// reference validation. Missing proof rejects only wholly unknown values.
     pub(crate) fn check_boundary_values_at<P: PlaceholderKind, B: BindingAddress>(
         self,
         expected: &TypeExpr,
         value: &Value<P, B>,
         expression: OrdinaryJudgedExpr<'_>,
         site: super::deferred_types::ProviderTypeCheckSite,
-    ) -> Result<(), TypeExprValueError> {
-        let check = check_type_expr_value_inner_with_mode(
+    ) -> BoundaryValueCheck {
+        let config = self.as_provider_context();
+        let source = expression.for_sink(expected, config);
+        let admission = crate::parser::retained::admit_ordinary_with_context(
+            source.source(),
             expected,
-            value,
-            self.as_provider_context(),
-            ValueCheckEvidence::Authored(expression),
-            if self.requires_provider_schemas() {
-                ProviderCustomTypeValidation::Loaded
-            } else {
-                ProviderCustomTypeValidation::Providerless
-            },
+            crate::parser::retained::AdmissionContext::Boundary,
+            config,
         );
-        match self.session() {
+        let check = check_protected_value(expected, value, |value| {
+            check_admitted_type_expr_value(
+                expected,
+                value,
+                config,
+                &source,
+                admission.clone(),
+                if self.requires_provider_schemas() {
+                    ProviderCustomTypeValidation::Loaded
+                } else {
+                    ProviderCustomTypeValidation::Providerless
+                },
+            )
+        });
+        let deferred = matches!(check, TypeExprValueCheck::Deferred(_));
+        let existing = match self.session() {
             Some(session) if !self.requires_provider_schemas() => check.record_at(session, site),
             _ => check.require_provider_schemas(),
+        };
+        if let Err(error) = existing {
+            return BoundaryValueCheck::ExistingError(error);
         }
+        if deferred || Self::has_known_part_at_validate(value, config) {
+            return BoundaryValueCheck::Accepted;
+        }
+        match admission {
+            Ok(
+                crate::parser::retained::ExpressionAdmission::UnprovenValueCheck
+                | crate::parser::retained::ExpressionAdmission::UnprovenInterpolation,
+            ) => {}
+            Ok(
+                crate::parser::retained::ExpressionAdmission::ValueCheck
+                | crate::parser::retained::ExpressionAdmission::DeferredInterpolation
+                | crate::parser::retained::ExpressionAdmission::ProviderPending(_),
+            )
+            | Err(_) => return BoundaryValueCheck::Accepted,
+        }
+        // Admission alone owns the missing proof. Diagnostic spelling must
+        // never turn a missing display type into acceptance.
+        let declared =
+            super::resolve_type_expr(expected, config).unwrap_or_else(|_| expected.clone());
+        let source = widen_boundary_allowances(&declared);
+        BoundaryValueCheck::Unproven(UnprovenBoundaryType { declared, source })
     }
 
     pub(crate) fn check_resolved_constraints<P: PlaceholderKind, B: BindingAddress>(
@@ -827,6 +1002,43 @@ fn deferred_provider_check<'s, P: PlaceholderKind, B: BindingAddress>(
     })
 }
 
+fn check_protected_value<'s, P: PlaceholderKind, B: BindingAddress>(
+    expected: &TypeExpr,
+    value: &Value<P, B>,
+    check: impl FnOnce(&Value<P, B>) -> TypeExprValueCheck<'s>,
+) -> TypeExprValueCheck<'s> {
+    use TypeExprValueCheck::{Assignable, Mismatch};
+    let Value::Deferred(DeferredValue::Secret(inner)) = value else {
+        return check(value);
+    };
+    let checked =
+        inner.try_project_plaintext(
+            |value| match check_protected_value(expected, value, check) {
+                Mismatch(_) => Err(()),
+                checked => Ok(checked),
+            },
+        );
+    match checked {
+        Err(()) => Mismatch(mismatch(expected, value)),
+        Ok(TypeExprValueCheck::Deferred(mut deferred)) => {
+            fn protect<P: PlaceholderKind, B: BindingAddress>(
+                deferred: &mut TypeExprValueDeferral<'_>,
+                secret: &Value<P, B>,
+            ) {
+                deferred.path.clear();
+                *deferred.actual = ValueDescription::of(secret);
+                for child in &mut deferred.additional {
+                    protect(child, secret);
+                }
+            }
+            protect(&mut deferred, value);
+            TypeExprValueCheck::Deferred(deferred)
+        }
+        Ok(Assignable) => Assignable,
+        Ok(Mismatch(_)) => unreachable!("mismatches cross the protected error channel"),
+    }
+}
+
 fn check_type_expr_value_inner_with_mode<'s, P: PlaceholderKind, B: BindingAddress>(
     expected: &TypeExpr,
     value: &Value<P, B>,
@@ -834,52 +1046,47 @@ fn check_type_expr_value_inner_with_mode<'s, P: PlaceholderKind, B: BindingAddre
     inference: ValueCheckEvidence<'_>,
     provider_custom_types: ProviderCustomTypeValidation,
 ) -> TypeExprValueCheck<'s> {
-    use TypeExprValueCheck::{Assignable, Mismatch};
-    if let Value::Deferred(DeferredValue::Secret(inner)) = value {
-        let checked = inner.try_project_plaintext(|value| {
-            match check_type_expr_value_inner_with_mode(
+    check_protected_value(expected, value, |value| {
+        let ValueCheckEvidence::Authored(expression) = inference else {
+            return check_constraint_value(
                 expected,
                 value,
                 config,
                 inference,
                 provider_custom_types,
-            ) {
-                Mismatch(_) => Err(()),
-                checked => Ok(checked),
-            }
-        });
-        return match checked {
-            Err(()) => Mismatch(mismatch(expected, value)),
-            Ok(TypeExprValueCheck::Deferred(mut deferred)) => {
-                fn protect<P: PlaceholderKind, B: BindingAddress>(
-                    deferred: &mut TypeExprValueDeferral<'_>,
-                    secret: &Value<P, B>,
-                ) {
-                    deferred.path.clear();
-                    *deferred.actual = ValueDescription::of(secret);
-                    for child in &mut deferred.additional {
-                        protect(child, secret);
-                    }
-                }
-                protect(&mut deferred, value);
-                TypeExprValueCheck::Deferred(deferred)
-            }
-            Ok(Assignable) => Assignable,
-            Ok(Mismatch(_)) => unreachable!("mismatches cross the protected error channel"),
+            );
         };
-    }
+        let expression = expression.for_sink(expected, config);
+        let admission = crate::parser::retained::admit_ordinary_with_context(
+            expression.source(),
+            expected,
+            crate::parser::retained::AdmissionContext::Assignment,
+            config,
+        );
+        check_admitted_type_expr_value(
+            expected,
+            value,
+            config,
+            &expression,
+            admission,
+            provider_custom_types,
+        )
+    })
+}
 
-    let ValueCheckEvidence::Authored(expression) = inference else {
-        return check_constraint_value(expected, value, config, inference, provider_custom_types);
-    };
-    let expression = expression.for_sink(expected, config);
+fn check_admitted_type_expr_value<'s, P: PlaceholderKind, B: BindingAddress>(
+    expected: &TypeExpr,
+    value: &Value<P, B>,
+    config: &'s ProviderContext,
+    expression: &crate::parser::retained::OrdinarySinkJudgedExpr<'_>,
+    admission: Result<
+        crate::parser::retained::ExpressionAdmission,
+        crate::static_type::InferenceError,
+    >,
+    provider_custom_types: ProviderCustomTypeValidation,
+) -> TypeExprValueCheck<'s> {
+    use TypeExprValueCheck::{Assignable, Mismatch};
     let inference = ValueCheckEvidence::Authored(expression.source());
-    let admission = crate::parser::retained::admit_ordinary_with_context(
-        expression.source(),
-        expected,
-        crate::parser::retained::AdmissionContext::Assignment,
-        config,
-    );
     match admission {
         Err(error) => {
             // Concrete recursion may supply a more precise field/index diagnostic,
@@ -929,6 +1136,13 @@ fn check_type_expr_value_inner_with_mode<'s, P: PlaceholderKind, B: BindingAddre
             }
         }
         Ok(admission) => {
+            let interpolation = match &admission {
+                crate::parser::retained::ExpressionAdmission::DeferredInterpolation
+                | crate::parser::retained::ExpressionAdmission::UnprovenInterpolation => true,
+                crate::parser::retained::ExpressionAdmission::ValueCheck
+                | crate::parser::retained::ExpressionAdmission::UnprovenValueCheck
+                | crate::parser::retained::ExpressionAdmission::ProviderPending(_) => false,
+            };
             if matches!(
                 expression.static_type(),
                 Err(crate::static_type::InferenceIssue::NotInferable(
@@ -942,15 +1156,18 @@ fn check_type_expr_value_inner_with_mode<'s, P: PlaceholderKind, B: BindingAddre
                 .map(|proof| proof.into_classification())
                 .is_ok_and(|value| value.into_known().is_ok())
                 && (expression.requires_declared_assignment()
-                    || (expression.is_single_string_construction()
-                        && admission
-                            == crate::parser::retained::ExpressionAdmission::DeferredInterpolation))
+                    || (expression.is_single_string_construction() && interpolation))
             {
                 return match admission {
                     crate::parser::retained::ExpressionAdmission::ProviderPending(_) => {
                         deferred_provider_check(expected, value)
                     }
-                    _ => Assignable,
+                    crate::parser::retained::ExpressionAdmission::ValueCheck
+                    | crate::parser::retained::ExpressionAdmission::DeferredInterpolation
+                    | crate::parser::retained::ExpressionAdmission::UnprovenValueCheck
+                    | crate::parser::retained::ExpressionAdmission::UnprovenInterpolation => {
+                        Assignable
+                    }
                 };
             }
             let inference = if value
@@ -1660,6 +1877,236 @@ mod tests {
             expression.ordinary().unwrap(),
         )
         .require_provider_schemas()
+    }
+
+    fn round6_pending_boundary_probe(
+        declared: &str,
+        value: &str,
+    ) -> (
+        crate::parser::retained::ExpressionAdmission,
+        bool,
+        BoundaryValueCheck,
+    ) {
+        let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let expected = crate::parser::parse_type_expr_str(declared, &config).unwrap();
+        let parsed = crate::parser::parse_and_resolve(&format!(
+            "arguments {{ unknown: Int }}\nlet result = {value}\n"
+        ))
+        .unwrap();
+        let schemas = crate::schema::SchemaRegistry::new();
+        let loaded = crate::config_loader::load_buffer_configuration(&parsed, &schemas, &config);
+        let expression = loaded
+            .judged()
+            .report()
+            .binding(&RelativeBindingName::new("result"))
+            .unwrap()
+            .ordinary()
+            .unwrap();
+        let value = loaded.parsed().variables["result"].as_value();
+        let admission = crate::parser::retained::admit_ordinary_with_context(
+            expression,
+            &expected,
+            crate::parser::retained::AdmissionContext::Boundary,
+            &config,
+        )
+        .unwrap();
+        // HEAD uses this providerless value checker at module boundaries. A
+        // Deferred result is accepted while the session records its pending type.
+        let main = check_type_expr_value_providerless(&expected, value, &config, expression);
+        assert!(!matches!(main, TypeExprValueCheck::Mismatch(_)), "{main:?}");
+        let main_deferred = matches!(main, TypeExprValueCheck::Deferred(_));
+        let boundary =
+            crate::validation::deferred_types::with_session_for_test(&config, |session| {
+                TypecheckProviderContext::for_session(session).check_boundary_values_at(
+                    &expected,
+                    value,
+                    expression,
+                    crate::validation::deferred_types::ProviderTypeCheckSite::directory_scoped(
+                        "round-6 pending boundary probe",
+                    ),
+                )
+            });
+        (admission, main_deferred, boundary)
+    }
+
+    #[test]
+    fn round8_boundary_accepts_a_known_scalar_anywhere_in_the_evaluated_value() {
+        for (declared, value) in [
+            ("list(Ipv4Cidr)", r#"['10.0.0.0/16', "${unknown}"]"#),
+            (
+                "map(Ipv4Cidr)",
+                r#"{ a = '10.0.0.0/16', b = "${unknown}" }"#,
+            ),
+            (
+                "struct { c: Ipv4Cidr, rest: list(list(Int)) }",
+                r#"{ c = "${unknown}", rest = [[1]] }"#,
+            ),
+        ] {
+            let (_, _, boundary) = round6_pending_boundary_probe(declared, value);
+            assert!(
+                matches!(boundary, BoundaryValueCheck::Accepted),
+                "{value}: {boundary:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round9_known_empty_collection_siblings_are_known_parts() {
+        // carina#4646 tracks these accepted containers with an unknown CIDR leaf.
+        for value in [
+            r#"{ c = "${''}${unknown}", rest = [] }"#,
+            r#"{ c = "${''}${unknown}", rest = [[]] }"#,
+        ] {
+            let (_, _, boundary) = round6_pending_boundary_probe(
+                "struct { c: Ipv4Cidr, rest: list(list(Int)) }",
+                value,
+            );
+            assert!(
+                matches!(boundary, BoundaryValueCheck::Accepted),
+                "{value}: {boundary:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round9_selected_empty_collection_is_a_known_part() {
+        for (declared, value) in [
+            (
+                "list(Ipv4Cidr)",
+                r#"if true { [] } else { ["${unknown}"] }"#,
+            ),
+            (
+                "map(Ipv4Cidr)",
+                r#"if true { {} } else { { k = "${unknown}" } }"#,
+            ),
+        ] {
+            let (_, _, boundary) = round6_pending_boundary_probe(declared, value);
+            assert!(
+                matches!(boundary, BoundaryValueCheck::Accepted),
+                "{value}: {boundary:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round8_module_template_annotation_keeps_a_known_builtin_sibling() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("backend.crn"),
+            "backend local { path = 'carina.state.json' }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("main.crn"),
+            "arguments { a: struct { e: String, n: String } }\nattributes { o: struct { e: 'dev' | 'prod', n: String } = { e = lower('DEV'), n = a.n } }\n",
+        ).unwrap();
+        let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let path = crate::paths::ResolvedPath::new(directory.path()).unwrap();
+        let module = crate::module_resolver::load_module_with_diagnostics(&path, &config).unwrap();
+        let schemas = crate::schema::SchemaRegistry::new();
+        let mut template = module.preflight();
+        crate::validation::deferred_types::with_session_for_test(&config, |session| {
+            assert!(template.resolve_type_exprs(session).unwrap().is_empty());
+        });
+        let configuration = template.judge(&schemas, &config);
+        let parsed = configuration.judged().parsed();
+        let parameter = &parsed.attribute_params[0];
+        let crate::parser::BoundaryExpression::Value(value) = parameter.value.as_ref().unwrap()
+        else {
+            panic!("annotation value");
+        };
+        let value = value.as_value();
+        let boundary = TypecheckProviderContext::providerless(&config).check_boundary_values_at(
+            parameter.static_type.as_ref().unwrap(),
+            value,
+            parameter.judgement().unwrap().ordinary().unwrap(),
+            crate::validation::deferred_types::ProviderTypeCheckSite::directory_scoped(
+                "known module annotation sibling",
+            ),
+        );
+        assert!(
+            matches!(boundary, BoundaryValueCheck::Accepted),
+            "value={value:#?}; knowledge={:#?}; boundary={boundary:#?}",
+            value
+                .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
+                .map(|proof| proof.into_classification()),
+        );
+    }
+
+    #[test]
+    fn round6_pending_struct_accepts_an_unproven_sibling_like_main() {
+        use crate::parser::retained::ExpressionAdmission;
+
+        let (admission, main_deferred, boundary) = round6_pending_boundary_probe(
+            "struct { v: Pending, c: Ipv4Cidr }",
+            r#"{ v = 'x', c = "${unknown}" }"#,
+        );
+        assert_eq!(admission, ExpressionAdmission::UnprovenInterpolation);
+        assert!(main_deferred);
+        assert!(
+            matches!(boundary, BoundaryValueCheck::Accepted),
+            "{boundary:?}"
+        );
+
+        let (admission, main_deferred, boundary) =
+            round6_pending_boundary_probe("Ipv4Cidr", r#""${unknown}""#);
+        assert_eq!(admission, ExpressionAdmission::UnprovenInterpolation);
+        assert!(!main_deferred);
+        assert!(
+            matches!(boundary, BoundaryValueCheck::Unproven(_)),
+            "{boundary:?}"
+        );
+    }
+
+    #[test]
+    fn boundary_pending_union_is_accepted_in_both_orders_like_main() {
+        use crate::parser::retained::ExpressionAdmission;
+
+        for declared in ["Ipv4Cidr | Pending", "Pending | Ipv4Cidr"] {
+            let (admission, main_deferred, boundary) =
+                round6_pending_boundary_probe(declared, r#""${unknown}""#);
+            assert!(
+                matches!(admission, ExpressionAdmission::ProviderPending(_)),
+                "{declared}: {admission:?}; boundary: {boundary:?}"
+            );
+            assert!(!main_deferred, "{declared}");
+            assert!(
+                matches!(boundary, BoundaryValueCheck::Accepted),
+                "{declared}: {boundary:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn boundary_union_with_string_proves_fit_but_int_does_not() {
+        use crate::parser::retained::ExpressionAdmission;
+
+        for declared in ["Ipv4Cidr | String", "String | Ipv4Cidr"] {
+            let (admission, _, boundary) =
+                round6_pending_boundary_probe(declared, r#""${unknown}""#);
+            assert_eq!(
+                admission,
+                ExpressionAdmission::DeferredInterpolation,
+                "{declared}"
+            );
+            assert!(
+                matches!(boundary, BoundaryValueCheck::Accepted),
+                "{declared}: {boundary:?}"
+            );
+        }
+        for declared in ["Ipv4Cidr | Int", "Int | Ipv4Cidr"] {
+            let (admission, _, boundary) =
+                round6_pending_boundary_probe(declared, r#""${unknown}""#);
+            assert_eq!(
+                admission,
+                ExpressionAdmission::UnprovenInterpolation,
+                "{declared}"
+            );
+            assert!(
+                matches!(boundary, BoundaryValueCheck::Unproven(_)),
+                "{declared}: {boundary:?}"
+            );
+        }
     }
 
     #[test]

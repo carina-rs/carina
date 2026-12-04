@@ -114,10 +114,10 @@ fn single_reference_interpolation_scalar_constraints_and_module_call() {
             ("let port = 1", "\"${port}\"", "digits", false),
             ("let port = 12345", "\"${port}\"", "digits", false),
             ("let port = -42", "\"${port}\"", "digits", false),
-            ("let port = source.port", "\"${port}\"", "digits", true),
+            ("let port = source.port", "\"${port}\"", "digits", !module),
             ("let x = source.value", "\"${x}\"", "digits", false),
             ("let x = source.digits", "\"${x}\"", "digits", true),
-            ("let x = source.value", "\"${x}-inline\"", "digits", true),
+            ("let x = source.value", "\"${x}-inline\"", "digits", !module),
         ] {
             let fixture = write_fixture(&[
                 ("providers.crn", "provider test {}\n"),

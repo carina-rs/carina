@@ -70,10 +70,9 @@ fn boundary_factories() -> Vec<LoadedProviderFactory> {
     LoadedProviderFactory::for_test(vec![Box::new(BoundaryFactory)])
 }
 
-// origin/main 980fff07f admits these deferred boundaries but does not revisit
-// their named rule at plan time. The consumer has only plain String sinks, so
-// a resource constraint cannot accidentally stand in for a boundary check.
-fn assert_unchecked_boundary_plan(expression: &str, ty: &str, attribute: &str) {
+// The consumer has plain String sinks; the declaration must own its promise
+// before plan can substitute an upstream value into either boundary.
+fn assert_unproven_boundary_plan(expression: &str, ty: &str, attribute: &str) {
     for module in [false, true] {
         let scenario = Scenario::new("");
         fs::create_dir(scenario.project.path().join("child")).unwrap();
@@ -99,51 +98,41 @@ fn assert_unchecked_boundary_plan(expression: &str, ty: &str, attribute: &str) {
             &carina_core::paths::ResolvedPath::new(scenario.project.path()).unwrap(),
             boundary_factories(),
         );
-        assert!(
-            validate.is_empty(),
+        let (position, repair) = if module {
+            ("module call 'child': argument 'value'", "argument")
+        } else {
+            ("attribute 'checked'", "attribute")
+        };
+        let actual = if attribute == "list" {
+            "list(String)"
+        } else {
+            "String"
+        };
+        let expected = format!(
+            "{position} is declared as {ty}, but its value has type {actual}, so validate cannot prove it fits. Pass a value known at validate, or declare the {repair} as {actual} and let the resource attribute that receives it check the value."
+        );
+        assert_eq!(
+            validate.len(),
+            1,
             "{expression}, module={module}: {validate:#?}"
         );
-        scenario.seed_output("bad-id");
-        let fixture = build_plan_from_fixture_path_using(
-            &TestCommandRuntime::new(),
-            scenario.project.path(),
-            |_| boundary_factories(),
-        )
-        .unwrap();
         assert!(
-            fixture.plan.errors().is_empty(),
-            "{expression}, module={module}: {:?}",
-            fixture.plan.errors()
+            validate[0].to_string().ends_with(&expected),
+            "{validate:#?}"
         );
-        let resolved = fixture
-            .desired_resources
-            .iter()
-            .find(|resource| resource.id.resource_type == "test.Boundary")
-            .unwrap();
-        let expected = Value::Concrete(ConcreteValue::String("bad-id".into()));
-        let expected = if attribute == "list" {
-            Value::Concrete(ConcreteValue::List(vec![expected]))
-        } else {
-            expected
-        };
-        assert_eq!(
-            resolved.attributes[attribute], expected,
-            "the deferred output must actually resolve"
-        );
+        scenario.seed_output("bad-id");
         carina_state::BackendLock::local_default()
             .save(&carina_core::paths::ResolvedPath::new(scenario.project.path()).unwrap())
             .unwrap();
-        let result = tokio::runtime::Runtime::new()
+        let error = tokio::runtime::Runtime::new()
             .unwrap()
             .block_on(run_plan_with_factories(
                 &TestCommandRuntime::new(),
                 scenario.project.path(),
                 boundary_factories(),
-            ));
-        assert!(
-            result.unwrap(),
-            "main accepts the resolved value at this boundary"
-        );
+            ))
+            .expect_err("plan must reject the declaration before reading its value");
+        assert!(error.to_string().ends_with(&expected), "{error:?}");
     }
 }
 
@@ -161,7 +150,7 @@ fn issue_4282_round2_plan_preserves_unchecked_interpolation_boundaries_on_main()
             "list",
         ),
     ] {
-        assert_unchecked_boundary_plan(expression, ty, attribute);
+        assert_unproven_boundary_plan(expression, ty, attribute);
     }
 }
 
@@ -184,7 +173,7 @@ fn issue_4282_round2_plan_builtin_boundaries_match_interpolation() {
             "list",
         ),
     ] {
-        assert_unchecked_boundary_plan(expression, ty, attribute);
+        assert_unproven_boundary_plan(expression, ty, attribute);
     }
 }
 

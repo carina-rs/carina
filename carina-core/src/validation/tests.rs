@@ -1250,6 +1250,7 @@ fn module_call_findings_for_test(
             bindings: &bindings,
             reference_checks: ModuleCallReferenceChecks::Enabled,
         })
+        .map(crate::test_utils::ordinary_sink_findings_for_test)
         .unwrap()
     })
 }
@@ -5913,6 +5914,7 @@ fn check_module_calls_providerless_defers_unloaded_bare_count_argument() {
             bindings: &bindings,
             reference_checks: ModuleCallReferenceChecks::Enabled,
         })
+        .map(crate::test_utils::ordinary_sink_findings_for_test)
         .unwrap()
     });
     assert!(findings.is_empty(), "{findings:#?}");
@@ -6109,6 +6111,79 @@ fn check_module_calls_reports_unnameable_signature_type_resolution_errors() {
 }
 
 #[test]
+fn module_argument_promises_follow_authored_value_identity() {
+    for calls in [1, 2] {
+        let fixture = tempfile::tempdir().unwrap();
+        std::fs::create_dir(fixture.path().join("child")).unwrap();
+        std::fs::create_dir(fixture.path().join("grandchild")).unwrap();
+        std::fs::write(
+            fixture.path().join("main.crn"),
+            "let child = use { source = './child' }\nlet first = child { input = 'one' }\nlet second = child { input = 'two' }\n",
+        )
+        .unwrap();
+        // Identical anonymous calls are different declarations on different lines.
+        let call = "grandchild { value = \"${''}${input}\" }\n";
+        std::fs::write(
+            fixture.path().join("child/main.crn"),
+            format!(
+                "arguments {{ input: String }}\nlet grandchild = use {{ source = '../grandchild' }}\n{}",
+                call.repeat(calls),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            fixture.path().join("grandchild/main.crn"),
+            "arguments { value: Ipv4Cidr }\n",
+        )
+        .unwrap();
+        let config = LoadedProviderContext::empty_for_test();
+        let schemas = SchemaRegistry::new();
+        let directory = crate::paths::ResolvedPath::new(fixture.path()).unwrap();
+        let parsed = crate::config_loader::parse_directory(&directory, &config)
+            .unwrap()
+            .into_parsed();
+        let signatures =
+            crate::module_resolver::load_resolved_module_signatures(&parsed, &directory, &config);
+        let configuration =
+            crate::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, &config);
+        let binding_use_report = check_bare_binding_uses(
+            &configuration
+                .judged()
+                .validation_context(&config, &signatures),
+        );
+        let bindings = BindingIndex::from_parsed_with_module_signatures(
+            configuration.file(),
+            &schemas,
+            &signatures,
+            &config,
+        );
+        let findings = deferred_types::with_session_for_test(&config, |session| {
+            check_module_calls(ModuleCallCheckInput {
+                authored: configuration.file(),
+                semantic: Some(configuration.file()),
+                base_dir: Some(&directory),
+                imported_signatures: &signatures,
+                provider_context: session,
+                schemas: &schemas,
+                binding_use_report: &binding_use_report,
+                bindings: &bindings,
+                reference_checks: ModuleCallReferenceChecks::Enabled,
+            })
+            .unwrap()
+        });
+        assert!(findings.ordinary.is_empty(), "{findings:?}");
+        assert_eq!(findings.promises.len(), calls, "{findings:?}");
+        for (index, promise) in findings.promises.iter().enumerate() {
+            assert_eq!(
+                promise.location().file().path(),
+                fixture.path().join("child/main.crn")
+            );
+            assert_eq!(promise.location().span().start_line(), index + 3);
+        }
+    }
+}
+
+#[test]
 fn check_module_calls_reports_nested_file_type_resolution_errors() {
     let fixture = tempfile::tempdir().expect("nested type-resolution fixture");
     let child = fixture.path().join("child");
@@ -6161,6 +6236,7 @@ fn check_module_calls_reports_nested_file_type_resolution_errors() {
                 bindings: &bindings,
                 reference_checks: ModuleCallReferenceChecks::Enabled,
             })
+            .map(crate::test_utils::ordinary_sink_findings_for_test)
             .unwrap()
         });
 
@@ -6522,6 +6598,7 @@ let child = child_module { value = forwarded }
                 bindings: &bindings,
                 reference_checks: ModuleCallReferenceChecks::Enabled,
             })
+            .map(crate::test_utils::ordinary_sink_findings_for_test)
             .unwrap()
         },
     );

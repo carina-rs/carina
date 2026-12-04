@@ -1514,7 +1514,17 @@ fn tp4_module_function_promise_is_routed_to_child() {
                 Range::new(Position::new(2, column), Position::new(2, column + 9))
             );
         } else {
-            assert!(errors.is_empty(), "{diagnostics:#?}");
+            // The declared union no longer proves the unknown root argument (carina#4302); the function promise stays absent.
+            assert_eq!(errors.len(), 1, "{diagnostics:#?}");
+            assert_eq!(errors[0].0, &path);
+            assert_eq!(
+                errors[0].1.range,
+                Range::new(Position::new(3, 14), Position::new(3, 24))
+            );
+            assert_eq!(
+                errors[0].1.message,
+                "module call 'child (anonymous call)': argument 'env' is declared as 'dev' | 'prod', but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the argument as String and let the resource attribute that receives it check the value."
+            );
         }
     }
 }

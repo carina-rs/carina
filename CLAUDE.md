@@ -695,6 +695,10 @@ type each bullet names; read that type's rustdoc for the details.
   `parser/retained/function_promises.rs`, carried in its own type, and never a
   stop/parse error. Unknown returns reuse the body typed with declared parameter
   types; nested-call verdicts are reused for relevant unknown outer arguments.
+  Typed module arguments and `attributes` annotations reuse the same promise
+  type (carina#4302): `check_boundary_values_at` reports an unknown value with
+  no part known at validate and no type proof, and `validation/mod.rs` builds
+  the promise through `FunctionTypePromise::boundary`.
   Calls inside modules use the child's declared argument types. Unavailable
   schemas or upstream loads defer. Destroy/state refresh skip this pass through
   `ValidationMode` (the `FullValidation` capability). Some String references into

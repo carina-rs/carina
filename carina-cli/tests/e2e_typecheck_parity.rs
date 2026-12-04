@@ -579,7 +579,7 @@ fn authored_expression_coalesce_cli_lsp_directory_parity() {
 fn named_module_sink(through_let: bool) {
     for (interpolation, accepted) in [
         ("\"${source.value}\"", false),
-        ("\"${source.value}-suffix\"", true),
+        ("\"${source.value}-suffix\"", false),
     ] {
         let rhs = if through_let {
             "constructed"
@@ -691,7 +691,7 @@ fn attribute_parameter_mismatch_has_exactly_one_lsp_diagnostic() {
 
 #[test]
 fn declared_string_sink_policy_cli_lsp_parity() {
-    for (sink, accepted) in [("'admin' | 'guest'", true), ("test.r.RoleName", false)] {
+    for sink in ["'admin' | 'guest'", "test.r.RoleName"] {
         let source =
             format!("arguments {{ name: String }}\nattributes {{ result: {sink} = name }}\n");
         let fixture = write_fixture(&[
@@ -708,8 +708,26 @@ fn declared_string_sink_policy_cli_lsp_parity() {
         let schemas = expression_typing_schemas();
         let cli = cli_diagnostics(factories_for(&schemas), &fixture);
         let lsp = lsp_diagnostics(&engine_with_schemas(schemas), &fixture, "child/main.crn");
-        assert_eq!(cli.is_empty(), accepted, "{sink}: {cli:#?}");
-        assert_eq!(lsp.is_empty(), accepted, "{sink}: {lsp:#?}");
+        if sink == "'admin' | 'guest'" {
+            let message = "attribute 'result' is declared as 'admin' | 'guest', but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the attribute as String and let the resource attribute that receives it check the value.";
+            assert_eq!(
+                cli,
+                vec![format!(
+                    "{}:2:42: {message}",
+                    fixture.path().join("child/main.crn").display()
+                )]
+            );
+            assert_eq!(lsp.len(), 1, "{lsp:#?}");
+            assert_eq!(lsp[0].message, message);
+            assert_eq!(lsp[0].severity, Some(DiagnosticSeverity::ERROR));
+            assert_eq!(
+                lsp[0].range,
+                Range::new(Position::new(1, 41), Position::new(1, 45))
+            );
+        } else {
+            assert!(!cli.is_empty(), "{sink}: {cli:#?}");
+            assert!(!lsp.is_empty(), "{sink}: {lsp:#?}");
+        }
     }
 }
 
@@ -920,7 +938,7 @@ fn single_reference_interpolation_scalar_string_constraints_cli_lsp() {
             ("let port = 1", "digits", false),
             ("let port = 12345", "digits", false),
             ("let port = -42", "digits", false),
-            ("let port = source.port", "digits", true),
+            ("let port = source.port", "digits", !module),
         ] {
             let fixture = write_fixture(&[
                 ("providers.crn", "provider test {}\n"),
@@ -2130,6 +2148,7 @@ fn assert_module_resolution_expands(base_dir: &std::path::Path, schemas: &Schema
                 reference_checks: carina_core::validation::ModuleCallReferenceChecks::Enabled,
             },
         )
+        .map(carina_core::test_utils::ordinary_sink_findings_for_test)
         .unwrap();
         match carina_core::module_resolver::resolve_modules_with_diagnostics(
             &directory.parsed,

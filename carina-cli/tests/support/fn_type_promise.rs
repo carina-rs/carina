@@ -13,6 +13,8 @@ use carina_core::schema::{
 
 pub const SOURCE: &str = "let src = test.Thing { name = 'src' }\n";
 pub const ENVIRONMENT: &str = "'dev' | 'prod'";
+pub const MODULE_ENV_PROMISE: &str = "module call 'child (anonymous call)': argument 'env' is declared as 'dev' | 'prod', but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the argument as String and let the resource attribute that receives it check the value.";
+pub const MODULE_ROLE_PROMISE: &str = "module call 'child (anonymous call)': argument 'role_name' is declared as test.RoleName, but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the argument as String and let the resource attribute that receives it check the value.";
 
 #[derive(Clone, Copy)]
 pub enum Scope {

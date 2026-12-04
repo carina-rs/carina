@@ -1,0 +1,977 @@
+{
+ "main_sha": "1cb1b574d4eb89a0049321de4f82fa823d322d34",
+ "common": {
+  "providers.crn": "provider mock {}\n",
+  "backend.crn": "backend local { path = 'carina.state.json' }\n"
+ },
+ "upstream": {
+  "main.crn": "let u = mock.test.resource { name = 'bad-id' }\nlet g = mock.test.resource { name = '10.0.0.0/16' }\n",
+  "exports.crn": "exports {\n  s: String = u.name\n  good: String = g.name\n  raw = u.name\n  c: Ipv4Cidr = '10.0.0.0/16'\n}\n"
+ },
+ "cases": [
+  {
+   "id": "1-1",
+   "title": "引数Ipv4Cidrに、合うリテラル",
+   "status": "unchanged",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let child = use { source = './child' }\nlet m = child { a = '10.0.0.0/16' }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0,
+    "plan_sink_lines": [
+     "name: '10.0.0.0/16'"
+    ]
+   }
+  },
+  {
+   "id": "1-2",
+   "title": "引数Ipv4Cidrに、合わないリテラル",
+   "status": "unchanged",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let child = use { source = './child' }\nlet m = child { a = 'bad-id' }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 2\nError: module call 'm': argument 'a': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 2\nError: module call 'm': argument 'a': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "1-3",
+   "title": "注釈Ipv4Cidrに、合わないリテラル",
+   "status": "unchanged",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "attributes { out: Ipv4Cidr = 'bad-id' }\n",
+    "main.crn": "let child = use { source = './child' }\nlet m = child {}\nmock.test.resource { name = m.out }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: child: attribute 'out': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: child: attribute 'out': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "1-4",
+   "title": "引数list(Ipv4Cidr)に、合わない要素を含むリテラル",
+   "status": "unchanged",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: list(Ipv4Cidr) }\nmock.test.resource {\n  name = 'l'\n  domain_validation_options = a\n}\n",
+    "main.crn": "let child = use { source = './child' }\nlet m = child { a = ['10.0.0.0/16', 'bad-id'] }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 2\nError: module call 'm': argument 'a': at list element 1: expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 2\nError: module call 'm': argument 'a': at list element 1: expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "1-5",
+   "title": "引数Ipv4Cidrに、リテラルだけの埋め込み",
+   "status": "unchanged",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let child = use { source = './child' }\nlet m = child { a = \"${''}bad-id\" }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 2\nError: module call 'm': argument 'a': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 2\nError: module call 'm': argument 'a': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "1-6",
+   "title": "引数Ipv4Cidrに、letで束ねたリテラル",
+   "status": "unchanged",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let k = 'bad-id'\nlet child = use { source = './child' }\nlet m = child { a = k }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': expected Ipv4Cidr, got string 'bad-id': Validation failed: Invalid CIDR format 'bad-id': expected IP/prefix\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "2-1",
+   "title": "引数Ipv4Cidrに、planで決まる値の埋め込み（値は合わない）",
+   "status": "new_rejection",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { a = \"${''}${up.s}\" }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./main.crn:3:21: module call 'm': argument 'a' is declared as Ipv4Cidr, but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the argument as String and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "2-2",
+   "title": "引数Ipv4Cidrに、planで決まる値の埋め込み（値は合う）",
+   "status": "new_rejection",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { a = \"${''}${up.good}\" }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./main.crn:3:21: module call 'm': argument 'a' is declared as Ipv4Cidr, but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the argument as String and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "2-3",
+   "title": "注釈Ipv4Cidrに、letを通した埋め込み（issueの形）",
+   "status": "new_rejection",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { input: String }\nlet checked = \"${''}${input}\"\nattributes { checked: Ipv4Cidr = checked }\nmock.test.resource { name = checked }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { input = up.s }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./child/main.crn:3:34: attribute 'checked' is declared as Ipv4Cidr, but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the attribute as String and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "2-4",
+   "title": "注釈Ipv4Cidrに、埋め込みを直接書く",
+   "status": "new_rejection",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { input: String }\nattributes { out: Ipv4Cidr = \"${''}${input}\" }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { input = up.s }\nmock.test.resource { name = m.out }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./child/main.crn:2:30: attribute 'out' is declared as Ipv4Cidr, but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the attribute as String and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "2-5",
+   "title": "引数list(Ipv4Cidr)に、planで決まる値の埋め込みを要素に持つlist",
+   "status": "new_rejection",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: list(Ipv4Cidr) }\nmock.test.resource {\n  name = 'l'\n  domain_validation_options = a\n}\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { a = [\"${''}${up.s}\"] }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./main.crn:3:21: module call 'm': argument 'a' is declared as list(Ipv4Cidr), but its value has type list(String), so validate cannot prove it fits. Pass a value known at validate, or declare the argument as list(String) and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "2-6",
+   "title": "注釈list(Ipv4Cidr)に、埋め込みを要素に持つlist",
+   "status": "new_rejection",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { input: String }\nattributes { out: list(Ipv4Cidr) = [\"${''}${input}\"] }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { input = up.s }\nmock.test.resource {\n  name = 'l'\n  domain_validation_options = m.out\n}\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./child/main.crn:2:36: attribute 'out' is declared as list(Ipv4Cidr), but its value has type list(String), so validate cannot prove it fits. Pass a value known at validate, or declare the attribute as list(String) and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "2-7",
+   "title": "引数Ipv4Cidrに、参照1つだけの埋め込み",
+   "status": "new_rejection",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { a = \"${up.s}\" }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./main.crn:3:21: module call 'm': argument 'a' is declared as Ipv4Cidr, but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the argument as String and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "2-8",
+   "title": "引数Ipv4Cidrに、前置きのある埋め込み",
+   "status": "new_rejection",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { a = \"x${up.s}\" }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./main.crn:3:21: module call 'm': argument 'a' is declared as Ipv4Cidr, but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the argument as String and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "2-9",
+   "title": "引数'dev' | 'prod'に、planで決まる値の埋め込み",
+   "status": "unchanged",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: 'dev' | 'prod' }\nmock.test.resource { name = a }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { a = \"${''}${up.s}\" }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': expected 'dev' | 'prod', got interpolation\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': expected 'dev' | 'prod', got interpolation\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "2-10",
+   "title": "引数Intに、planで決まる値の埋め込み",
+   "status": "unchanged",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: Int }\nmock.test.resource { name = \"n${a}\" }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { a = \"${''}${up.s}\" }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': expected Int, got String\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': expected Int, got String\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "2-11",
+   "title": "引数Stringに、planで決まる値の埋め込み",
+   "status": "unchanged",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: String }\nmock.test.resource { name = a }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { a = \"${''}${up.s}\" }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0,
+    "plan_sink_lines": [
+     "name: 'bad-id'"
+    ]
+   }
+  },
+  {
+   "id": "2-12",
+   "title": "引数Ipv4Cidrに、関数を通したplanで決まる値",
+   "status": "unchanged",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nfn f(x: String): String { x }\nlet child = use { source = './child' }\nlet m = child { a = f(\"${''}${up.s}\") }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': expected Ipv4Cidr, got String\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': expected Ipv4Cidr, got String\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "2-13",
+   "title": "注釈Ipv4Cidrに埋め込みを書いたmoduleを、合うリテラルで呼ぶ",
+   "status": "new_rejection",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { input: String }\nattributes { out: Ipv4Cidr = \"${''}${input}\" }\n",
+    "main.crn": "let child = use { source = './child' }\nlet m = child { input = '10.0.0.0/16' }\nmock.test.resource { name = m.out }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./child/main.crn:2:30: attribute 'out' is declared as Ipv4Cidr, but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the attribute as String and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "2-14",
+   "title": "注釈Ipv4Cidrに埋め込みを書いたmoduleを、合わないリテラルで呼ぶ",
+   "status": "new_rejection",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { input: String }\nattributes { out: Ipv4Cidr = \"${''}${input}\" }\n",
+    "main.crn": "let child = use { source = './child' }\nlet m = child { input = 'bad-id' }\nmock.test.resource { name = m.out }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./child/main.crn:2:30: attribute 'out' is declared as Ipv4Cidr, but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the attribute as String and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "2-15",
+   "title": "引数map(Ipv4Cidr)に、planで決まる値の埋め込みを値に持つmap",
+   "status": "new_rejection",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: map(Ipv4Cidr) }\nmock.test.resource {\n  name = 'm'\n  tags = a\n}\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { a = { k = \"${''}${up.s}\" } }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./main.crn:3:21: module call 'm': argument 'a' is declared as map(Ipv4Cidr), but its value has type map(String), so validate cannot prove it fits. Pass a value known at validate, or declare the argument as map(String) and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "3-1",
+   "title": "引数Ipv4Cidrに、String型のupstream exportをそのまま渡す",
+   "status": "unchanged",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { a = up.s }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from up.s)\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from up.s)\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "3-2",
+   "title": "引数Ipv4Cidrに、型を書いていないupstream exportをそのまま渡す",
+   "status": "unchanged",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { a = up.raw }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0,
+    "plan_sink_lines": [
+     "name: 'bad-id'"
+    ]
+   }
+  },
+  {
+   "id": "3-3",
+   "title": "引数Ipv4Cidrに、Ipv4Cidr型のupstream exportをそのまま渡す",
+   "status": "unchanged",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { a = up.c }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0,
+    "plan_sink_lines": [
+     "name: '10.0.0.0/16'"
+    ]
+   }
+  },
+  {
+   "id": "3-4",
+   "title": "注釈Ipv4Cidrに、String型の引数をそのまま書く",
+   "status": "unchanged",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { input: String }\nattributes { out: Ipv4Cidr = input }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { input = up.s }\nmock.test.resource { name = m.out }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./child/main.crn at line 2\nError: expected Ipv4Cidr, got String\nError: child: attribute 'out': type mismatch: expected Ipv4Cidr, got String (from input)\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./child/main.crn at line 2\nError: expected Ipv4Cidr, got String\nError: child: attribute 'out': type mismatch: expected Ipv4Cidr, got String (from input)\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "3-9",
+   "title": "注釈Ipv4CidrにString型の引数をそのまま書いたmoduleを、合うリテラルで呼ぶ",
+   "status": "unchanged",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { input: String }\nattributes { out: Ipv4Cidr = input }\n",
+    "main.crn": "let child = use { source = './child' }\nlet m = child { input = '10.0.0.0/16' }\nmock.test.resource { name = m.out }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./child/main.crn at line 2\nError: expected Ipv4Cidr, got String\nError: child: attribute 'out': type mismatch: expected Ipv4Cidr, got String (from input)\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./child/main.crn at line 2\nError: expected Ipv4Cidr, got String\nError: child: attribute 'out': type mismatch: expected Ipv4Cidr, got String (from input)\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "3-5",
+   "title": "引数'dev' | 'prod'に、String型のupstream exportをそのまま渡す",
+   "status": "unchanged",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: 'dev' | 'prod' }\nmock.test.resource { name = a }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { a = up.s }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': expected 'dev' | 'prod', got resource reference\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': expected 'dev' | 'prod', got resource reference\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "3-6",
+   "title": "（比較）関数の引数Ipv4Cidrに、planで決まる値の埋め込み",
+   "status": "unchanged",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: String }\nmock.test.resource { name = a }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nfn f(x: Ipv4Cidr): String { x }\nlet child = use { source = './child' }\nlet m = child { a = f(\"${''}${up.s}\") }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./main.crn:4:21: function 'f': parameter 'x' is declared as Ipv4Cidr, but its argument has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the parameter as String and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./main.crn:4:21: function 'f': parameter 'x' is declared as Ipv4Cidr, but its argument has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the parameter as String and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "3-8",
+   "title": "（比較）関数の引数Ipv4Cidrに、型を書いていないupstream exportをそのまま渡す",
+   "status": "unchanged",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: String }\nmock.test.resource { name = a }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nfn f(x: Ipv4Cidr): String { x }\nlet child = use { source = './child' }\nlet m = child { a = f(up.raw) }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./main.crn:4:21: function 'f': parameter 'x' is declared as Ipv4Cidr, but its argument comes from upstream export 'up.raw', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type.\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./main.crn:4:21: function 'f': parameter 'x' is declared as Ipv4Cidr, but its argument comes from upstream export 'up.raw', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "4-1",
+   "title": "引数Ipv4Cidrに、作成後に決まる属性をそのまま渡す",
+   "status": "unchanged",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = src.identifier }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from src.identifier)\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from src.identifier)\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "4-2",
+   "title": "引数Ipv4Cidrに、作成後に決まる属性の埋め込み",
+   "status": "new_rejection",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = \"${''}${src.identifier}\" }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./main.crn:3:21: module call 'm': argument 'a' is declared as Ipv4Cidr, but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the argument as String and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "4-3",
+   "title": "注釈Ipv4Cidrに、作成後に決まる属性の埋め込み",
+   "status": "new_rejection",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "let src = mock.test.resource { name = 'src' }\nattributes { out: Ipv4Cidr = \"${''}${src.identifier}\" }\n",
+    "main.crn": "let child = use { source = './child' }\nlet m = child {}\nmock.test.resource { name = m.out }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./child/main.crn:2:30: attribute 'out' is declared as Ipv4Cidr, but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the attribute as String and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "4-4",
+   "title": "注釈Ipv4Cidrに、作成後に決まる属性をそのまま書く",
+   "status": "unchanged",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "let src = mock.test.resource { name = 'src' }\nattributes { out: Ipv4Cidr = src.identifier }\n",
+    "main.crn": "let child = use { source = './child' }\nlet m = child {}\nmock.test.resource { name = m.out }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./child/main.crn at line 2\nError: expected Ipv4Cidr, got String\nError: child: attribute 'out': type mismatch: expected Ipv4Cidr, got String (from src.identifier)\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./child/main.crn at line 2\nError: expected Ipv4Cidr, got String\nError: child: attribute 'out': type mismatch: expected Ipv4Cidr, got String (from src.identifier)\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "4-5",
+   "title": "引数list(Ipv4Cidr)に、作成後に決まる属性の埋め込みを要素に持つlist",
+   "status": "new_rejection",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: list(Ipv4Cidr) }\nmock.test.resource {\n  name = 'l'\n  domain_validation_options = a\n}\n",
+    "main.crn": "let src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = [\"${''}${src.identifier}\"] }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./main.crn:3:21: module call 'm': argument 'a' is declared as list(Ipv4Cidr), but its value has type list(String), so validate cannot prove it fits. Pass a value known at validate, or declare the argument as list(String) and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "4-6",
+   "title": "引数list(Ipv4Cidr)に、作成後に決まる属性を要素に持つlist",
+   "status": "unchanged",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: list(Ipv4Cidr) }\nmock.test.resource {\n  name = 'l'\n  domain_validation_options = a\n}\n",
+    "main.crn": "let src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = [src.identifier] }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from src.identifier)\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from src.identifier)\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "4-7",
+   "title": "引数'dev' | 'prod'に、作成後に決まる属性をそのまま渡す",
+   "status": "new_rejection",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: 'dev' | 'prod' }\nmock.test.resource { name = a }\n",
+    "main.crn": "let src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = src.identifier }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./main.crn:3:21: module call 'm': argument 'a' is declared as 'dev' | 'prod', but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the argument as String and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "4-8",
+   "title": "引数'dev' | 'prod'に、作成後に決まる属性の埋め込み",
+   "status": "new_rejection",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: 'dev' | 'prod' }\nmock.test.resource { name = a }\n",
+    "main.crn": "let src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = \"${src.identifier}\" }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./main.crn:3:21: module call 'm': argument 'a' is declared as 'dev' | 'prod', but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the argument as String and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "4-9",
+   "title": "引数Stringに、作成後に決まる属性をそのまま渡す",
+   "status": "unchanged",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: String }\nmock.test.resource { name = a }\n",
+    "main.crn": "let src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = src.identifier }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0,
+    "plan_sink_lines": [
+     "name: src.identifier"
+    ]
+   }
+  },
+  {
+   "id": "4-10",
+   "title": "引数Intに、作成後に決まる属性をそのまま渡す",
+   "status": "unchanged",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: Int }\nmock.test.resource { name = \"n${a}\" }\n",
+    "main.crn": "let src = mock.test.resource { name = 'src' }\nlet child = use { source = './child' }\nlet m = child { a = src.identifier }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Int, got String (from src.identifier)\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Int, got String (from src.identifier)\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "4-11",
+   "title": "引数Ipv4Cidrに、関数を通した作成後に決まる属性",
+   "status": "unchanged",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let src = mock.test.resource { name = 'src' }\nfn f(x: String): String { x }\nlet child = use { source = './child' }\nlet m = child { a = f(src.identifier) }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from src.identifier)\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from src.identifier)\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "5-1",
+   "title": "引数Ipv4Cidrに、Ipv4Cidrと注釈したmoduleの出力を渡す",
+   "status": "unchanged",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let origin = use { source = './one' }\nlet one = origin {}\nlet child = use { source = './child' }\nlet m = child { a = one.out }\n",
+    "one/main.crn": "attributes { out: Ipv4Cidr = '10.0.0.0/16' }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0,
+    "plan_sink_lines": [
+     "name: '10.0.0.0/16'"
+    ]
+   }
+  },
+  {
+   "id": "5-2",
+   "title": "引数Ipv4Cidrに、Stringと注釈したmoduleの出力を渡す",
+   "status": "unchanged",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
+    "main.crn": "let origin = use { source = './one' }\nlet one = origin {}\nlet child = use { source = './child' }\nlet m = child { a = one.out }\n",
+    "one/main.crn": "attributes { out: String = 'bad-id' }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from one.out)\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 4\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from one.out)\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "5-3",
+   "title": "孫moduleの引数Ipv4Cidrに、Ipv4Cidr型の引数をそのまま渡す",
+   "status": "unchanged",
+   "uses_upstream": false,
+   "files": {
+    "child/main.crn": "arguments { a: Ipv4Cidr }\nlet gc = use { source = './grandchild' }\nlet g = gc { b = a }\n",
+    "main.crn": "let child = use { source = './child' }\nlet m = child { a = '10.0.0.0/16' }\n",
+    "child/grandchild/main.crn": "arguments { b: Ipv4Cidr }\nmock.test.resource { name = b }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0,
+    "plan_sink_lines": [
+     "name: '10.0.0.0/16'"
+    ]
+   }
+  },
+  {
+   "id": "5-4",
+   "title": "孫moduleの引数Ipv4Cidrに、String型の引数をそのまま渡す",
+   "status": "unchanged",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: String }\nlet gc = use { source = './grandchild' }\nlet g = gc { b = a }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { a = up.s }\n",
+    "child/grandchild/main.crn": "arguments { b: Ipv4Cidr }\nmock.test.resource { name = b }\n"
+   },
+   "main": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: child/main.crn at line 3\nError: module call 'g': argument 'b': cannot assign String to 'b': expected Ipv4Cidr, got String (from a)\n",
+    "plan_exit": 1
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: child/main.crn at line 3\nError: module call 'g': argument 'b': cannot assign String to 'b': expected Ipv4Cidr, got String (from a)\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  },
+  {
+   "id": "5-5",
+   "title": "孫moduleの引数Ipv4Cidrに、String型の引数の埋め込みを渡す",
+   "status": "new_rejection",
+   "uses_upstream": true,
+   "files": {
+    "child/main.crn": "arguments { a: String }\nlet gc = use { source = './grandchild' }\nlet g = gc { b = \"${''}${a}\" }\n",
+    "main.crn": "let up = upstream_state { source = '../upstream' }\nlet child = use { source = './child' }\nlet m = child { a = up.s }\n",
+    "child/grandchild/main.crn": "arguments { b: Ipv4Cidr }\nmock.test.resource { name = b }\n"
+   },
+   "main": {
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0
+   },
+   "expected": {
+    "validate_exit": 1,
+    "validate_stderr": "Error: ./child/main.crn:3:18: module call 'g': argument 'b' is declared as Ipv4Cidr, but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the argument as String and let the resource attribute that receives it check the value.\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
+   }
+  }
+ ]
+}

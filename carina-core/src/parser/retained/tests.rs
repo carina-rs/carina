@@ -1013,7 +1013,10 @@ fn boundary_value_check_enforces_binding_owned_admission() {
             ),
         );
     assert!(
-        checked.is_err(),
+        matches!(
+            checked,
+            crate::validation::typecheck::BoundaryValueCheck::ExistingError(_)
+        ),
         "the value checker admitted a binding-owned list into String"
     );
 }
@@ -1159,4 +1162,105 @@ fn condition_history_lookup_and_drop_use_heap_storage() {
     assert_eq!(snapshot.get(known), Some(true));
     assert_eq!(snapshot.get(missing), None);
     drop(snapshot);
+}
+
+#[test]
+fn boundary_union_admission_precedence_is_independent_of_member_order() {
+    let (_, report) =
+        source_schema_report("arguments { unknown: Int }\nlet result = \"${unknown}\"");
+    let expression = report
+        .binding(&RelativeBindingName::new("result"))
+        .unwrap()
+        .ordinary()
+        .unwrap();
+    let config = config();
+    // The same unknown construction has proof at String, pending authority at
+    // Pending, and an unproven allowance at Ipv4Cidr.
+    let members = [
+        TypeExpr::String,
+        crate::parser::parse_type_expr_str("Pending", &config).unwrap(),
+        crate::parser::parse_type_expr_str("Ipv4Cidr", &config).unwrap(),
+    ];
+    let mut failures = Vec::new();
+    for (context, label) in [
+        (AdmissionContext::Boundary, "Boundary"),
+        (AdmissionContext::BoundaryStructValue, "BoundaryStructValue"),
+    ] {
+        let pending =
+            admit_ordinary_with_context(expression, &members[1], context, &config).unwrap();
+        assert!(matches!(pending, ExpressionAdmission::ProviderPending(_)));
+        assert_eq!(
+            admit_ordinary_with_context(expression, &members[0], context, &config),
+            Ok(ExpressionAdmission::DeferredInterpolation)
+        );
+        assert_eq!(
+            admit_ordinary_with_context(expression, &members[2], context, &config),
+            Ok(ExpressionAdmission::UnprovenInterpolation)
+        );
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            // The six three-member permutations also give every ordering of
+            // each two-kind subset exactly once in their first two members.
+            for len in [3, 2] {
+                let order = &order[..len];
+                let sink = TypeExpr::Union(order.iter().map(|&i| members[i].clone()).collect());
+                let expected = if order.contains(&0) {
+                    ExpressionAdmission::DeferredInterpolation
+                } else {
+                    pending.clone()
+                };
+                let actual = admit_ordinary_with_context(expression, &sink, context, &config);
+                if actual != Ok(expected.clone()) {
+                    failures.push(format!(
+                        "{label} {sink}: expected {expected:?}, got {actual:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn union_proof_preference_keeps_provider_pending_and_function_precedence() {
+    let (_, report) =
+        source_schema_report("arguments { input: String }\nlet result = \"${''}${input}\"");
+    let result = report.binding(&RelativeBindingName::new("result")).unwrap();
+    let context = config();
+    let refined = crate::parser::parse_type_expr_str("Ipv4Cidr", &context).unwrap();
+    let pending = TypeExpr::DottedUnresolved(crate::parser::ResourceTypePath::new(
+        "mock",
+        "test.Unavailable",
+    ));
+    for pending_first in [false, true] {
+        let members = if pending_first {
+            vec![pending.clone(), refined.clone()]
+        } else {
+            vec![refined.clone(), pending.clone()]
+        };
+        let sink = TypeExpr::Union(members);
+        let ordinary = admit_expression(result, &sink).unwrap();
+        let function =
+            crate::validation::typecheck::admit_function_expression(result, &sink, &context)
+                .unwrap();
+        if pending_first {
+            assert!(
+                matches!(ordinary, ExpressionAdmission::ProviderPending(_)),
+                "{ordinary:?}"
+            );
+            assert!(
+                matches!(function, ExpressionAdmission::ProviderPending(_)),
+                "{function:?}"
+            );
+        } else {
+            assert_eq!(ordinary, ExpressionAdmission::DeferredInterpolation);
+            assert_eq!(function, ExpressionAdmission::DeferredInterpolation);
+        }
+    }
 }

@@ -83,6 +83,61 @@ fn assert_accepted(directory: &Directory) {
     );
 }
 
+fn assert_root_module_promise(directory: &Directory, expected: &str, start: u32, end: u32) {
+    use carina_core::{
+        EnvironmentSnapshot, parser::ProviderContext, provider::*, schema::SchemaRegistry,
+    };
+    use carina_lsp::{diagnostics::DiagnosticEngine, document::Document};
+    use std::sync::Arc;
+    use tower_lsp::lsp_types::{DiagnosticSeverity, Position, Range};
+
+    let cli = validate(directory);
+    assert_eq!(messages(&cli), [expected], "{}", cli.json);
+    let location = &cli.json["errors"][0]["location"];
+    assert_eq!(
+        location["file"].as_str().unwrap(),
+        directory.root().join("main.crn").to_str().unwrap()
+    );
+    assert_eq!(
+        location["range"],
+        serde_json::json!({"start": {"line": 3, "column": start}, "end": {"line": 3, "column": end}})
+    );
+
+    let loaded = loaded_provider_snapshot_from_factories(
+        Arc::new(vec![Box::new(PromiseFactory) as Box<dyn ProviderFactory>]),
+        SchemaRegistry::new(),
+        EnvironmentSnapshot::empty(),
+    );
+    let engine = DiagnosticEngine::new(Arc::new(loaded), vec!["test".into()]);
+    let document = |file: &str| {
+        let path = directory.root().join(file);
+        Document::new_with_path(
+            std::fs::read_to_string(&path).unwrap(),
+            path,
+            Arc::new(ProviderContext::new(EnvironmentSnapshot::empty())),
+        )
+    };
+    let root = document("main.crn");
+    let child = document("child/main.crn");
+    let report = engine.analyze_document_set(&root, Some(root.source_file()), &[&root, &child]);
+    let errors: Vec<_> = report
+        .iter()
+        .flat_map(|(path, diagnostics)| {
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+                .map(move |diagnostic| (path, diagnostic))
+        })
+        .collect();
+    assert_eq!(errors.len(), 1, "{report:#?}");
+    assert_eq!(errors[0].0, root.source_file());
+    assert_eq!(errors[0].1.message, expected);
+    assert_eq!(
+        errors[0].1.range,
+        Range::new(Position::new(2, start - 1), Position::new(2, end - 1))
+    );
+}
+
 fn assert_message(directory: &Directory, expected: &str) {
     assert_messages(directory, &[expected]);
 }

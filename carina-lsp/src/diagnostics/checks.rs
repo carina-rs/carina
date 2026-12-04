@@ -843,7 +843,11 @@ impl DiagnosticRun<'_> {
             upstream_exports,
             source_overrides,
         ) {
-            Ok(findings) => findings,
+            Ok(findings) => findings.into_full_validation(
+                conversion_validation,
+                carina_core::validation::FindingSubject::Root,
+                self,
+            ),
             Err(error) => {
                 result.analysis_errors.push(error);
                 return;
@@ -1355,6 +1359,80 @@ impl DiagnosticRun<'_> {
         names
     }
 
+    /// Check imported annotations before caller substitution, once per directory.
+    pub(super) fn check_imported_attribute_values(
+        &self,
+        parsed: &ParsedFile,
+        base: &carina_core::paths::ResolvedPath,
+        overrides: &carina_core::config_loader::SourceOverrides,
+        validation: &mut carina_core::validation::ConversionValidation<super::OrdinaryDiagnostic>,
+    ) {
+        let mut pending = parsed
+            .uses
+            .iter()
+            .filter_map(|import| base.join(&import.path).ok())
+            .collect::<Vec<_>>();
+        let mut visited = HashSet::from([base.identity()]);
+        while let Some(directory) = pending.pop() {
+            if !visited.insert(directory.identity()) {
+                continue;
+            }
+            let Ok(loaded) = carina_core::config_loader::parse_directory_for_metadata(
+                &directory,
+                self.provider_context.catalog(),
+                overrides,
+                &self.schemas,
+            ) else {
+                continue;
+            };
+            let mut module = loaded.parsed().clone();
+            pending.extend(
+                module
+                    .uses
+                    .iter()
+                    .filter_map(|import| directory.join(&import.path).ok()),
+            );
+            if !carina_core::validation::resolve_file_type_exprs(&mut module, self.provider_context)
+                .is_ok_and(|errors| errors.is_empty())
+            {
+                continue;
+            }
+            let configuration = carina_core::config_loader::load_buffer_configuration(
+                &module,
+                &self.schemas,
+                self.provider_context.catalog(),
+            );
+            let parsed = configuration.parsed();
+            let signatures = carina_core::module_resolver::load_resolved_module_signatures(
+                parsed,
+                &directory,
+                self.provider_context.catalog(),
+            );
+            let bindings =
+                BindingIndex::from_parsed_with_upstream_exports_and_module_signatures_in_session(
+                    parsed,
+                    &self.schemas,
+                    None,
+                    &signatures,
+                    self.provider_context,
+                );
+            for parameter in &parsed.attribute_params {
+                let parameters = std::slice::from_ref(parameter);
+                // CLI preflight gives reference findings precedence over the
+                // annotation promise; retain the same declaration judgement.
+                if carina_core::validation::attribute_param_ref_findings(parameters, &bindings)
+                    .is_empty()
+                {
+                    carina_core::validation::query_attribute_value_findings(
+                        parameters,
+                        self.provider_context,
+                    )
+                    .include_boundary_promises(validation, self);
+                }
+            }
+        }
+    }
+
     /// Check attributes blocks for type mismatches and undefined binding references.
     /// Buffer parameters are iterated while directory-wide context provides binding authority.
     pub(super) fn check_attributes_blocks(
@@ -1511,6 +1589,16 @@ impl DiagnosticRun<'_> {
                         )
                         .err(),
                     };
+                    let mut parameter = semantic_view
+                        .lookup(attr_param)
+                        .unwrap_or(attr_param)
+                        .clone();
+                    parameter.static_type = Some(resolved_type);
+                    carina_core::validation::query_attribute_value_findings(
+                        std::slice::from_ref(&parameter),
+                        self.provider_context,
+                    )
+                    .include_boundary_promises(conversion_validation, self);
                     if let Some(type_error) = type_error
                         && expression.check_owner()
                             == carina_core::parser::retained::ExpressionCheckOwner::Expression

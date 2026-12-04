@@ -764,11 +764,16 @@ impl<E: ValidationClientError> ConversionValidation<E> {
     }
 }
 
+/// Permission supplied by a full-validation owner to report boundary promises.
+/// Recovery collectors have no such capability.
+pub trait BoundaryPromiseCapability {}
+
 /// Authored sink checks transfer their conversion channel to the run before
 /// exposing their ordinary result. This is not a presentation exit.
 pub struct SinkFindings<T> {
     pub(super) ordinary: T,
     pub(super) conversions: crate::ConversionChannel,
+    pub(super) promises: Vec<crate::parser::Located<crate::parser::retained::FunctionTypePromise>>,
 }
 impl<T> SinkFindings<T> {
     #[cfg(any(test, feature = "test-utils"))]
@@ -777,19 +782,30 @@ impl<T> SinkFindings<T> {
             self.conversions.findings().is_empty(),
             "conversion fixture must use the production validation driver"
         );
+        assert!(
+            self.promises.is_empty(),
+            "type-promise fixture must consume the production validation report: {:?}",
+            self.promises
+        );
         self.ordinary
     }
 
-    pub(super) fn new(ordinary: T, conversions: crate::ConversionChannel) -> Self {
+    pub(super) fn new(
+        ordinary: T,
+        conversions: crate::ConversionChannel,
+        promises: Vec<crate::parser::Located<crate::parser::retained::FunctionTypePromise>>,
+    ) -> Self {
         Self {
             ordinary,
             conversions,
+            promises,
         }
     }
     pub(super) fn map<U>(self, map: impl FnOnce(T) -> U) -> SinkFindings<U> {
         SinkFindings {
             ordinary: map(self.ordinary),
             conversions: self.conversions,
+            promises: self.promises,
         }
     }
     pub fn into_validation<E: ValidationClientError>(
@@ -800,12 +816,42 @@ impl<T> SinkFindings<T> {
         run.conversions.extend(self.conversions.in_subject(subject));
         self.ordinary
     }
+
+    /// Full validation is the only sink exit that can report boundary promises.
+    ///
+    /// ```compile_fail,E0061
+    /// use carina_core::validation::{ConversionValidation, FindingSubject, SinkFindings};
+    /// fn without_permission(findings: SinkFindings<()>, run: &mut ConversionValidation) {
+    ///     findings.into_full_validation(run, FindingSubject::Root);
+    /// }
+    /// ```
+    pub fn into_full_validation<E: ValidationClientError>(
+        self,
+        run: &mut ConversionValidation<E>,
+        subject: FindingSubject,
+        _full: &impl BoundaryPromiseCapability,
+    ) -> T {
+        run.conversions.extend(self.conversions.in_subject(subject));
+        run.include_function_promises(self.promises);
+        self.ordinary
+    }
+
+    /// Editor clients retain their existing ordinary/conversion judgement and
+    /// add only the promise from the shared boundary judgement.
+    pub fn include_boundary_promises<E: ValidationClientError>(
+        self,
+        run: &mut ConversionValidation<E>,
+        _full: &impl BoundaryPromiseCapability,
+    ) {
+        run.include_function_promises(self.promises);
+    }
 }
 impl<T: std::fmt::Debug> std::fmt::Debug for SinkFindings<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SinkFindings")
             .field("ordinary", &self.ordinary)
             .field("conversions", &self.conversions)
+            .field("promises", &self.promises)
             .finish()
     }
 }

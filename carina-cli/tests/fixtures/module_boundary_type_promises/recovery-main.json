@@ -1,0 +1,68 @@
+{
+  "2-1": {
+    "False state refresh": {
+      "exit": 0,
+      "stdout": "Acquiring state lock...\n  \u2713 Lock acquired\nNo state file found. Nothing to refresh.\n",
+      "stderr": ""
+    },
+    "False destroy --auto-approve": {
+      "exit": 0,
+      "stdout": "Acquiring state lock...\n  \u2713 Lock acquired\nUsing mock provider\nRefreshing state...\n\nNo resources to destroy.\n  \u2713 Lock released\n",
+      "stderr": ""
+    },
+    "True state refresh": {
+      "exit": 0,
+      "stdout": "Acquiring state lock...\n  \u2713 Lock acquired\nUsing mock provider\n\nRefreshing state...\n\nState refreshed: 0 resources updated, 1 resource unchanged.\n  \u2713 State saved (serial: 3)\n",
+      "stderr": ""
+    },
+    "True destroy --auto-approve": {
+      "exit": 0,
+      "stdout": "Acquiring state lock...\n  \u2713 Lock acquired\nUsing mock provider\nRefreshing state...\n  \u2713 mock.test.resource m.mock_test_resource_e9abaed4 took 0.0s\n\nDestroy Plan:\n\n  - mock.test.resource m.mock_test_resource_e9abaed4\n      identifier: '10.0.0.0/16-id'\n      name: '10.0.0.0/16'\n\nPlan: 1 to destroy.\n\nDestroying resources...\n\n  \u2713 Delete mock.test.resource m.mock_test_resource_e9abaed4 took 0.0s 1/1\n\nSaving state...\n  \u2713 State saved (serial: 3)\n\nDestroy complete! 1 resources destroyed.\n  \u2713 Lock released\n",
+      "stderr": ""
+    }
+  },
+  "2-13": {
+    "False state refresh": {
+      "exit": 0,
+      "stdout": "Acquiring state lock...\n  \u2713 Lock acquired\nNo state file found. Nothing to refresh.\n",
+      "stderr": ""
+    },
+    "False destroy --auto-approve": {
+      "exit": 0,
+      "stdout": "Acquiring state lock...\n  \u2713 Lock acquired\nUsing mock provider\nRefreshing state...\n\nNo resources to destroy.\n  \u2713 Lock released\n",
+      "stderr": ""
+    },
+    "True state refresh": {
+      "exit": 0,
+      "stdout": "Acquiring state lock...\n  \u2713 Lock acquired\nUsing mock provider\n\nRefreshing state...\n\nState refreshed: 0 resources updated, 1 resource unchanged.\n  \u2713 State saved (serial: 3)\n",
+      "stderr": ""
+    },
+    "True destroy --auto-approve": {
+      "exit": 0,
+      "stdout": "Acquiring state lock...\n  \u2713 Lock acquired\nUsing mock provider\nRefreshing state...\n  \u2713 mock.test.resource mock_test_resource_3dc9aab3 took 0.0s\n\nDestroy Plan:\n\n  - mock.test.resource mock_test_resource_3dc9aab3\n      identifier: '10.0.0.0/16-id'\n      name: '10.0.0.0/16'\n\nPlan: 1 to destroy.\n\nDestroying resources...\n\n  \u2713 Delete mock.test.resource mock_test_resource_3dc9aab3 took 0.0s 1/1\n\nSaving state...\n  \u2713 State saved (serial: 3)\n\nDestroy complete! 1 resources destroyed.\n  \u2713 Lock released\n",
+      "stderr": ""
+    }
+  },
+  "5-5": {
+    "False state refresh": {
+      "exit": 0,
+      "stdout": "Acquiring state lock...\n  \u2713 Lock acquired\nNo state file found. Nothing to refresh.\n",
+      "stderr": ""
+    },
+    "False destroy --auto-approve": {
+      "exit": 0,
+      "stdout": "Acquiring state lock...\n  \u2713 Lock acquired\nUsing mock provider\nRefreshing state...\n\nNo resources to destroy.\n  \u2713 Lock released\n",
+      "stderr": ""
+    },
+    "True state refresh": {
+      "exit": 0,
+      "stdout": "Acquiring state lock...\n  \u2713 Lock acquired\nUsing mock provider\n\nRefreshing state...\n\nState refreshed: 0 resources updated, 1 resource unchanged.\n  \u2713 State saved (serial: 3)\n",
+      "stderr": ""
+    },
+    "True destroy --auto-approve": {
+      "exit": 0,
+      "stdout": "Acquiring state lock...\n  \u2713 Lock acquired\nUsing mock provider\nRefreshing state...\n  \u2713 mock.test.resource m.mock_test_resource_e9abaed4 took 0.0s\n\nDestroy Plan:\n\n  - mock.test.resource m.mock_test_resource_e9abaed4\n      identifier: '10.0.0.0/16-id'\n      name: '10.0.0.0/16'\n\nPlan: 1 to destroy.\n\nDestroying resources...\n\n  \u2713 Delete mock.test.resource m.mock_test_resource_e9abaed4 took 0.0s 1/1\n\nSaving state...\n  \u2713 State saved (serial: 3)\n\nDestroy complete! 1 resources destroyed.\n  \u2713 Lock released\n",
+      "stderr": ""
+    }
+  }
+}

@@ -992,9 +992,10 @@ fn validate_and_resolve_configuration<'s>(
     if let Err(error) = parsed.resolve_resource_refs_in_session(enriched_context) {
         errors.push(AppError::AnalysisResolution(Box::new(error)));
     }
-    if mode.checks_resources() {
+    if let ValidationMode::Full(full) = mode {
         let mut module_warnings = Vec::new();
         validate_module_internal_ref_types(
+            &full,
             ctx,
             &module_walk,
             enriched_context,
@@ -1070,6 +1071,17 @@ fn validate_and_resolve_configuration<'s>(
             binding_use_report: &binding_use_report,
             bindings: &module_call_bindings,
             reference_checks,
+        })
+        .map(|findings| match mode {
+            ValidationMode::Full(full) => crate::wiring::complete_boundary_findings(
+                &full,
+                findings,
+                errors,
+                carina_core::validation::FindingSubject::Root,
+            ),
+            ValidationMode::Recovery => {
+                findings.into_validation(errors, carina_core::validation::FindingSubject::Root)
+            }
         })
     };
 
@@ -1482,8 +1494,17 @@ fn validate_and_resolve_configuration<'s>(
         let attribute_findings = carina_core::validation::attribute_value_findings(
             parsed.attribute_params,
             enriched_context,
-        )
-        .into_validation(errors, carina_core::validation::FindingSubject::Root);
+        );
+        let attribute_findings = match mode {
+            ValidationMode::Full(full) => crate::wiring::complete_boundary_findings(
+                &full,
+                attribute_findings,
+                errors,
+                carina_core::validation::FindingSubject::Root,
+            ),
+            ValidationMode::Recovery => attribute_findings
+                .into_validation(errors, carina_core::validation::FindingSubject::Root),
+        };
         errors.extend(
             attribute_findings
                 .into_iter()

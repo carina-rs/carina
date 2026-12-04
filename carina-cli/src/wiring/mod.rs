@@ -677,6 +677,21 @@ pub(crate) enum ValidationMode {
 #[derive(Clone, Copy)]
 pub(crate) struct FullValidation(());
 
+/// The CLI's only boundary-promise exit borrows the existing full-check
+/// capability. Neither validation mode nor its capability needs a new state.
+pub(crate) fn complete_boundary_findings<T>(
+    full: &FullValidation,
+    findings: validation::SinkFindings<T>,
+    errors: &mut validation::ConversionValidation<AppError>,
+    subject: validation::FindingSubject,
+) -> T {
+    struct Permission<'a> {
+        _full: &'a FullValidation,
+    }
+    impl validation::BoundaryPromiseCapability for Permission<'_> {}
+    findings.into_full_validation(errors, subject, &Permission { _full: full })
+}
+
 impl ValidationMode {
     fn from_skip_resource_validation(skip: bool) -> Self {
         if skip {
@@ -5424,6 +5439,7 @@ pub(crate) fn validate_module_attribute_refs_after_expansion_failure(
 /// as the source type, so diagnostics belong to the module definition rather
 /// than to whichever caller value happened to be expanded into it.
 pub(crate) fn validate_module_internal_ref_types(
+    full: &FullValidation,
     ctx: &WiringContext,
     module_walk: &ModuleWalk,
     config: &ValidationProviderCatalog<'_>,
@@ -5494,6 +5510,12 @@ pub(crate) fn validate_module_internal_ref_types(
             let values = validation::query_attribute_value_findings(parameters, config);
             let references = validation::attribute_param_ref_findings(parameters, &bindings);
             if references.is_empty() {
+                let values = complete_boundary_findings(
+                    full,
+                    values,
+                    errors,
+                    validation::FindingSubject::Module(prefix.clone()),
+                );
                 errors.extend(values.into_iter().map(|finding| AppError::ParameterValue {
                     prefix: Some(prefix.clone()),
                     finding: Box::new(finding),

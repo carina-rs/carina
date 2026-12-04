@@ -562,6 +562,7 @@ fn unknown_module_argument_findings_keep_authored_order() {
             &Default::default(),
             &Default::default(),
         )
+        .map(carina_core::test_utils::ordinary_sink_findings_for_test)
         .unwrap();
         assert_eq!(
             findings
