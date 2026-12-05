@@ -15,7 +15,7 @@ use crate::effect::Effect;
 use crate::plan::{DeferredSummaryAction, DeferredSummaryEntry, Plan, ReplaceDisplayInfo};
 use crate::resource::{AbsoluteBindingAddress, ConcreteValue, DeferredValue, Value};
 use crate::value::{
-    RenderedValue, is_upstream_deferred_marker_value, render_value_with_upstream_deferred_label,
+    RenderedValue, is_deferred_loop_marker_value, render_value_with_deferred_loop_label,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,8 +104,8 @@ pub fn deferred_for_display_name<
     template: &crate::parser::DeferredForExpression<S, P, T, AbsoluteBindingAddress, D>,
     verb: &str,
 ) -> String {
-    let upstream_binding = template.binding_description();
-    let note = format!("(N records after {upstream_binding} {verb})");
+    let iterable_binding = template.binding_description();
+    let note = format!("(N records after {iterable_binding} {verb})");
     match template.target() {
         crate::parser::DeferredForTarget::Bound(target) => {
             format!("{}[*] {note}", target.binding())
@@ -121,7 +121,7 @@ pub fn deferred_for_detail_rows<
     T: crate::resource::ValueKind,
 >(
     template: &crate::parser::DeferredForExpression<S, P, T, AbsoluteBindingAddress, D>,
-    upstream_binding: &str,
+    iterable_binding: &str,
     verb: &str,
 ) -> Vec<DetailRow> {
     let mut rows = vec![DetailRow::Text {
@@ -131,7 +131,7 @@ pub fn deferred_for_detail_rows<
     attrs.sort_by_key(|(name, _)| *name);
     rows.extend(attrs.into_iter().map(|(key, value)| DetailRow::Attribute {
         key: key.clone(),
-        value: render_deferred_for_template_value(value, upstream_binding, verb),
+        value: render_deferred_for_template_value(value, iterable_binding, verb),
         ref_binding: None,
         annotation: None,
     }));
@@ -140,16 +140,16 @@ pub fn deferred_for_detail_rows<
 
 pub fn render_deferred_for_template_value<P: crate::resource::ValueKind>(
     value: &Value<P, AbsoluteBindingAddress>,
-    upstream_binding: &str,
+    iterable_binding: &str,
     verb: &str,
 ) -> RenderedValue {
     let value = match value {
-        Value::Concrete(ConcreteValue::List(items)) if matches!(items.as_slice(), [item] if is_upstream_deferred_marker_value(item)) => {
+        Value::Concrete(ConcreteValue::List(items)) if matches!(items.as_slice(), [item] if is_deferred_loop_marker_value(item)) => {
             &items[0]
         }
         _ => value,
     };
-    render_value_with_upstream_deferred_label(value, upstream_binding, verb)
+    render_value_with_deferred_loop_label(value, iterable_binding, verb)
 }
 
 /// Intermediate data for tree-building: maps from effect indices to their

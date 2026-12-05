@@ -10854,11 +10854,6 @@ mod tests {
     type ConcreteValue = crate::resource::ExpandedConcreteValue;
     type DeferredValue = crate::resource::ExpandedDeferredValue;
 
-    fn absolute_binding(binding: &str) -> crate::resource::AbsoluteBindingAddress {
-        crate::resource::RootScope::new()
-            .resolve(crate::resource::RelativeBindingName::new(binding))
-    }
-
     fn initialized(provider: impl Provider + 'static) -> InitializedProvider {
         InitializedProvider::for_test(Box::new(provider), ReferenceScope::Unavailable)
     }
@@ -14073,9 +14068,7 @@ mod tests {
             };
             assert_eq!(pending, expected);
             let rendered =
-                crate::value::render_unknown(&ApplyTimeUnknown::<
-                    crate::resource::AbsoluteBindingAddress,
-                >::PendingReRead(pending.clone()));
+                crate::value::render_unknown(&ApplyTimeUnknown::PendingReRead(pending.clone()));
             assert_eq!(
                 rendered,
                 "(unknown until next refresh: read after apply was incomplete — provider returned a partial read)"
@@ -16997,9 +16990,9 @@ mod tests {
 
         let peer_ref = Value::root_resource_ref("peer", "identifier", Vec::new());
         let pending = Value::Deferred(DeferredValue::Unknown(
-            crate::resource::ApplyTimeUnknown::UpstreamAllExports {
-                binding: absolute_binding("upstream"),
-            },
+            crate::resource::ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ),
         ));
         let resource: Resource = Resource::with_provider("normalizing", "test", "example", None)
             .with_attribute("key", Value::Concrete(ConcreteValue::String("val".into())))
@@ -17016,7 +17009,7 @@ mod tests {
             resources[0].get_attr("pending"),
             Some(crate::resource::Value::Deferred(
                 crate::resource::DeferredValue::Unknown(
-                    crate::resource::ApplyTimeUnknown::UpstreamAllExports { .. }
+                    crate::resource::ApplyTimeUnknown::PendingReRead(_)
                 )
             ))
         ));

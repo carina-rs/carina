@@ -715,19 +715,6 @@ fn same_deferred<B: BindingAddress>(
         DeferredValue::Placeholder(a) => {
             matches!(b,DeferredValue::Placeholder(b) if same_placeholder(a,b))
         }
-        DeferredValue::Unknown(a) => match b {
-            DeferredValue::Unknown(b) => match a {
-                ApplyTimeUnknown::UpstreamExport { path: a } => {
-                    matches!(b,ApplyTimeUnknown::UpstreamExport {path:b} if same_path(a,b))
-                }
-                ApplyTimeUnknown::UpstreamAllExports { binding: a } => {
-                    matches!(b,ApplyTimeUnknown::UpstreamAllExports {binding:b} if a==b)
-                }
-                ApplyTimeUnknown::PendingReRead(a) => {
-                    matches!(b,ApplyTimeUnknown::PendingReRead(b) if a==b)
-                }
-            },
-            _ => false,
-        },
+        DeferredValue::Unknown(a) => matches!(b, DeferredValue::Unknown(b) if a == b),
     }
 }

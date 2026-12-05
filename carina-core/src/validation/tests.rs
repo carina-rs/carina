@@ -9877,14 +9877,12 @@ fn rendered_typecheck_result_skips_value_unknown() {
     // (e.g. from a deferred-for body where a typed module-call argument
     // is bound to the loop var) must short-circuit rather than emit
     // `expected <type>, got unknown`.
-    use crate::resource::{AuthoredApplyTimeUnknown as ApplyTimeUnknown, DeferredValue};
+    use crate::resource::{ApplyTimeUnknown, DeferredValue};
     use crate::validation::TypeExpr;
 
-    let unknown = Value::Deferred(DeferredValue::Unknown(
-        ApplyTimeUnknown::UpstreamAllExports {
-            binding: "upstream".into(),
-        },
-    ));
+    let unknown = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+        crate::resource::PendingReRead::not_found(),
+    )));
     let cfg = ProviderContext::new(crate::EnvironmentSnapshot::empty());
 
     assert!(rendered_typecheck_result(&TypeExpr::String, &unknown, &cfg).is_none());
@@ -9896,9 +9894,9 @@ fn rendered_typecheck_result_skips_value_unknown() {
     };
     assert!(rendered_typecheck_result(&struct_ty, &unknown, &cfg).is_none());
 
-    let upstream = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-        path: crate::resource::AccessPath::with_fields("net", "vpc", vec!["vpc_id".into()]),
-    }));
+    let upstream = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+        crate::resource::PendingReRead::not_found(),
+    )));
     assert!(rendered_typecheck_result(&TypeExpr::String, &upstream, &cfg).is_none());
     assert!(rendered_typecheck_result(&struct_ty, &upstream, &cfg).is_none());
 }

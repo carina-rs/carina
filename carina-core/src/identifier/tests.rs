@@ -5722,27 +5722,6 @@ fn canonical_enum_create_only_comparison_preserves_identity_hash_material() {
 }
 
 #[test]
-fn upstream_unknown_identity_hash_strings_remain_stable() {
-    let export = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-        path: AccessPath::root("network", "vpc_id"),
-    }));
-    assert_eq!(
-        deterministic_value_string(&export),
-        "Unknown(UpstreamRef(network.vpc_id))"
-    );
-
-    let all_exports = Value::Deferred(DeferredValue::Unknown(
-        ApplyTimeUnknown::UpstreamAllExports {
-            binding: absolute_binding("network"),
-        },
-    ));
-    assert_eq!(
-        deterministic_value_string(&all_exports),
-        "Unknown(UpstreamBareRef(network))"
-    );
-}
-
-#[test]
 fn test_canonical_create_only_string_matches_state_round_trip() {
     let values = {
         let mut map = IndexMap::new();

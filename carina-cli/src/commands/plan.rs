@@ -572,17 +572,16 @@ mod provider_scope_evidence_tests {
         let Value::Deferred(DeferredValue::IntegerArithmetic(expression)) = arithmetic else {
             panic!("resource arithmetic must remain deferred");
         };
-        let stamped_unknown = expression
+        let runtime_unknown = expression
             .evaluate_with_operands(
                 Value::Deferred(DeferredValue::Unknown(
-                    carina_core::resource::ApplyTimeUnknown::UpstreamExport {
-                        path: carina_core::resource::AccessPath::new("source", "seconds")
-                            .resolve_root_for_test(),
-                    },
+                    carina_core::resource::ApplyTimeUnknown::PendingReRead(
+                        carina_core::resource::PendingReRead::not_found(),
+                    ),
                 )),
                 Value::Concrete(ConcreteValue::Int(60)),
             )
-            .expect("the validated Int slot admits an unresolved upstream marker");
+            .expect("the validated Int slot admits a pending managed-resource reread");
         let snapshot_expression =
             Value::Deferred(DeferredValue::IntegerArithmetic(expression.clone())).to_snapshot();
         let Value::Deferred(DeferredValue::IntegerArithmetic(snapshot_expression)) =
@@ -590,7 +589,7 @@ mod provider_scope_evidence_tests {
         else {
             panic!("snapshot preserves the deferred arithmetic slot");
         };
-        let stamped_redacted = Value::Deferred(DeferredValue::IntegerArithmetic(
+        let runtime_redacted = Value::Deferred(DeferredValue::IntegerArithmetic(
             snapshot_expression
                 .rebuild(
                     SnapshotValue::redacted(
@@ -607,8 +606,8 @@ mod provider_scope_evidence_tests {
         contents.upstream_snapshot.insert(
             "upstream".to_string(),
             std::collections::BTreeMap::from([
-                ("minutes".to_string(), stamped_unknown.to_snapshot()),
-                ("secret_minutes".to_string(), stamped_redacted),
+                ("minutes".to_string(), runtime_unknown.to_snapshot()),
+                ("secret_minutes".to_string(), runtime_redacted),
             ]),
         );
         let plan = contents
@@ -638,7 +637,7 @@ mod provider_scope_evidence_tests {
         assert_eq!(decoded.provider_scopes(), &provider.provider_scopes());
         assert_eq!(
             carina_core::value::format_value(&decoded.upstream_snapshot["upstream"]["minutes"]),
-            "(known after upstream apply: source.seconds) / 60",
+            "(unknown until next refresh: resource was not found during read after apply) / 60",
         );
         assert!(matches!(
             &decoded.upstream_snapshot["upstream"]["secret_minutes"],
@@ -2088,7 +2087,7 @@ impl UnresolvedPlanFileContents {
 }
 
 impl PlanFile {
-    pub const CURRENT_VERSION: u32 = 47;
+    pub const CURRENT_VERSION: u32 = 48;
 
     #[cfg(test)]
     pub(crate) fn decode_for_test(self) -> DecodedPlanFile {
@@ -5343,17 +5342,9 @@ fn build_plan_file_contents<E>(
     })
 }
 
-/// Preserve typed plan-save failures where available, while adding the CLI's
-/// display-only fallback guidance to serialization failures that need it.
-fn map_plan_save_error(error: PlanSaveError, flag: &str) -> AppError {
+/// Preserve typed plan-save failures at the CLI boundary.
+fn map_plan_save_error(error: PlanSaveError) -> AppError {
     match error {
-        PlanSaveError::Serialization(
-            carina_core::value::SerializationError::UnknownNotAllowed { reason, .. },
-        ) => AppError::Config(format!(
-            "Cannot save plan: it depends on values that are not yet \
-             applied ({reason}). Apply the upstream module(s) first, \
-             or rerun without {flag}."
-        )),
         PlanSaveError::Serialization(error) => AppError::from(error),
         PlanSaveError::CompositionSourceIdentity(error) => AppError::from(error),
         PlanSaveError::ProviderEvidence(error) => {
@@ -6070,7 +6061,7 @@ pub(crate) async fn run_plan_using(
             &validated_plan,
             planned.checked(),
         )
-        .map_err(|error| map_plan_save_error(error, "--json"))?;
+        .map_err(map_plan_save_error)?;
         let json_str = serde_json::to_string_pretty(&plan_file)
             .map_err(|e| format!("Failed to serialize plan: {}", e))?;
         println!("{}", json_str);
@@ -6158,7 +6149,7 @@ pub(crate) async fn run_plan_using(
             &validated_plan,
             planned.checked(),
         )
-        .map_err(|error| map_plan_save_error(error, "--out"))?;
+        .map_err(map_plan_save_error)?;
         let json_out = carina_core::utils::pretty_with_newline(&plan_file)
             .map_err(|e| format!("Failed to serialize plan: {}", e))?;
         Some((pinned, json_out, *authored))
@@ -10286,7 +10277,7 @@ mod run_plan_out_tests {
             ) if provider == "aws"
         ));
         assert_eq!(
-            map_plan_save_error(error, "--out").to_string(),
+            map_plan_save_error(error).to_string(),
             "Cannot save plan: invalid saved-plan provider evidence: provider_artifacts is missing expected provider `aws`"
         );
     }
@@ -10300,10 +10291,7 @@ mod run_plan_out_tests {
         )
         .expect_err("missing source root must fail canonicalization");
 
-        let error = map_plan_save_error(
-            PlanSaveError::CompositionSourceIdentity(identity_error),
-            "--out",
-        );
+        let error = map_plan_save_error(PlanSaveError::CompositionSourceIdentity(identity_error));
         let AppError::CompositionSourceIdentity(identity_error) = error else {
             panic!("plan save flattened the composition identity error: {error:?}");
         };
@@ -10522,37 +10510,31 @@ mod plan_serialization_error_tests {
     //! Verify the actionable wording and that every effect shape
     //! (top-level attributes, nested List/Map, Replace cascade) propagates
     //! the error.
-    use carina_core::resource::{
-        AccessPath, ApplyTimeUnknown, ConcreteValue, DeferredValue, Resource, Value,
-    };
+    use carina_core::resource::{ApplyTimeUnknown, ConcreteValue, DeferredValue, Resource, Value};
     use carina_core::value::{PersistedValue, SerializationError, redact_secrets_in_resource};
 
-    fn upstream_unknown() -> Value {
-        let path = AccessPath::with_fields("network", "vpc", vec!["vpc_id".into()])
-            .resolve_root_for_test();
-        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-            path,
-        }))
+    fn apply_time_unknown() -> Value {
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            carina_core::resource::PendingReRead::not_found(),
+        )))
     }
 
     #[test]
-    fn secret_origin_4275_unknown_secret_keeps_upstream_guidance() {
+    fn secret_origin_4275_unknown_secret_keeps_reread_reason() {
         use carina_core::resource::InsideSecret;
-        let error = PersistedValue::encode_provider_value(&upstream_unknown(), None)
+        let error = PersistedValue::encode_provider_value(&apply_time_unknown(), None)
             .unwrap_err()
             .inside_secret();
         assert!(
             matches!(&error, SerializationError::UnknownNotAllowed { reason, .. }
-            if matches!(reason.as_ref(), ApplyTimeUnknown::UpstreamExport { .. })),
+            if matches!(reason.as_ref(), ApplyTimeUnknown::PendingReRead(_))),
             "{error:?}"
         );
-        let error = super::map_plan_save_error(error.into(), "--out");
-        let message = error.to_string();
-        assert!(
-            message.contains("Apply the upstream module(s) first"),
-            "{message}"
-        );
-        assert!(message.contains("network.vpc.vpc_id"), "{message}");
+        let error = super::map_plan_save_error(error.into());
+        assert!(matches!(error, crate::error::AppError::Serialization(
+            SerializationError::UnknownNotAllowed { reason, .. }
+        ) if matches!(reason.as_ref(), ApplyTimeUnknown::PendingReRead(pending)
+            if pending == &carina_core::resource::PendingReRead::not_found())));
     }
 
     #[test]
@@ -10616,7 +10598,7 @@ mod plan_serialization_error_tests {
                 assert!(!rendered.contains("token"), "{rendered}");
             }
             let error = match flag {
-                Some(flag) => super::map_plan_save_error(error.into(), flag),
+                Some(_) => super::map_plan_save_error(error.into()),
                 None => AppError::from(error),
             };
             assert!(
@@ -10633,23 +10615,16 @@ mod plan_serialization_error_tests {
 
     #[test]
     fn value_to_json_errors_on_top_level_unknown() {
-        let err = PersistedValue::encode_provider_value(&upstream_unknown(), None).unwrap_err();
+        let err = PersistedValue::encode_provider_value(&apply_time_unknown(), None).unwrap_err();
         match err {
             SerializationError::UnknownNotAllowed {
                 reason,
                 context: _context,
-            } => match *reason {
-                ApplyTimeUnknown::UpstreamExport { path } => {
-                    assert_eq!(path.to_dot_string(), "network.vpc.vpc_id");
-                }
-                ApplyTimeUnknown::UpstreamAllExports { binding } => {
-                    panic!("expected an upstream export path, got all exports for {binding}")
-                }
-                ApplyTimeUnknown::PendingReRead(pending) => {
-                    panic!("expected an upstream export path, got pending reread: {pending}")
-                }
-            },
-            other => panic!("expected UnknownNotAllowed/UpstreamExport, got: {other:?}"),
+            } => {
+                let ApplyTimeUnknown::PendingReRead(pending) = *reason;
+                assert_eq!(pending, carina_core::resource::PendingReRead::not_found());
+            }
+            other => panic!("expected UnknownNotAllowed/PendingReRead, got: {other:?}"),
         }
     }
 
@@ -10657,7 +10632,7 @@ mod plan_serialization_error_tests {
     fn value_to_json_errors_on_unknown_inside_list_or_map() {
         let list_val = Value::Concrete(ConcreteValue::List(vec![
             Value::Concrete(ConcreteValue::String("a".into())),
-            upstream_unknown(),
+            apply_time_unknown(),
         ]));
         assert!(matches!(
             PersistedValue::encode_provider_value(&list_val, None).unwrap_err(),
@@ -10665,7 +10640,7 @@ mod plan_serialization_error_tests {
         ));
 
         let mut m: indexmap::IndexMap<String, Value> = indexmap::IndexMap::new();
-        m.insert("Name".into(), upstream_unknown());
+        m.insert("Name".into(), apply_time_unknown());
         assert!(matches!(
             PersistedValue::encode_provider_value(&Value::Concrete(ConcreteValue::Map(m)), None,)
                 .unwrap_err(),
@@ -10676,7 +10651,7 @@ mod plan_serialization_error_tests {
     #[test]
     fn redact_secrets_in_resource_errors_on_unknown_attribute() {
         let mut r = Resource::new("test.resource", "name");
-        r.attributes.insert("vpc_id".into(), upstream_unknown());
+        r.attributes.insert("vpc_id".into(), apply_time_unknown());
         let err = redact_secrets_in_resource(&r).unwrap_err();
         assert!(matches!(err, SerializationError::UnknownNotAllowed { .. }));
     }

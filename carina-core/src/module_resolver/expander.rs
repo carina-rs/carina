@@ -1741,11 +1741,7 @@ fn source_argument_name<B: BindingAddress, C: BindingAddress>(
                 }
                 | DeferredValue::Access(_)
                 | DeferredValue::Secret(_)
-                | DeferredValue::Unknown(
-                    ApplyTimeUnknown::UpstreamExport { path: _ }
-                    | ApplyTimeUnknown::UpstreamAllExports { binding: _ }
-                    | ApplyTimeUnknown::PendingReRead(_),
-                )
+                | DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(_))
                 | DeferredValue::Placeholder(
                     ParserPlaceholder::FnParam { name: _ }
                     | ParserPlaceholder::ModuleArgument {
@@ -2101,11 +2097,7 @@ fn authored_value_reference_path(value: &Value) -> Option<crate::resource::Autho
             }
             | DeferredValue::Access(_)
             | DeferredValue::Secret(_)
-            | DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamExport { path: _ }
-                | ApplyTimeUnknown::UpstreamAllExports { binding: _ }
-                | ApplyTimeUnknown::PendingReRead(_),
-            )
+            | DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(_))
             | DeferredValue::Placeholder(
                 ParserPlaceholder::FnParam { name: _ }
                 | ParserPlaceholder::ModuleArgument {
@@ -2245,11 +2237,7 @@ pub(crate) fn module_parameter_postfix<B: BindingAddress>(
                     source_line: _,
                 }
                 | DeferredValue::Secret(_)
-                | DeferredValue::Unknown(
-                    ApplyTimeUnknown::UpstreamExport { path: _ }
-                    | ApplyTimeUnknown::UpstreamAllExports { binding: _ }
-                    | ApplyTimeUnknown::PendingReRead(_),
-                )
+                | DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(_))
                 | DeferredValue::Placeholder(
                     ParserPlaceholder::FnParam { name: _ }
                     | ParserPlaceholder::ModuleArgument {
@@ -3272,8 +3260,6 @@ fn expanded_if_dependency(
                 PendingReason::ModuleArgument => ExpandedIfDependency::ModuleArgument,
                 PendingReason::ResourceSelection
                 | PendingReason::BindingSelection
-                | PendingReason::UpstreamExport
-                | PendingReason::UpstreamAllExports
                 | PendingReason::ReadBack
                 | PendingReason::FunctionParameter
                 | PendingReason::FunctionLocal
@@ -3686,11 +3672,7 @@ fn expand_module_composition(
                             }
                             | DeferredValue::Access(_)
                             | DeferredValue::Secret(_)
-                            | DeferredValue::Unknown(
-                                ApplyTimeUnknown::UpstreamExport { path: _ }
-                                | ApplyTimeUnknown::UpstreamAllExports { binding: _ }
-                                | ApplyTimeUnknown::PendingReRead(_),
-                            )
+                            | DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(_))
                             | DeferredValue::Placeholder(
                                 ParserPlaceholder::FnParam { name: _ }
                                 | ParserPlaceholder::FnLocal { name: _ }

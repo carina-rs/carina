@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use crate::resource::{
-    ApplyTimeUnknown, BindingAddress, ConcreteValue, DeferredValue, LoopSlot, NoPlaceholder,
-    ParserPlaceholder, PlaceholderKind, Value,
+    BindingAddress, ConcreteValue, DeferredValue, LoopSlot, NoPlaceholder, ParserPlaceholder,
+    PlaceholderKind, Value,
 };
 
 pub(super) trait ModuleIfAuditPlaceholder: PlaceholderKind {
@@ -153,9 +153,7 @@ fn value_contains_module_if_inner<P: ModuleIfAuditPlaceholder, B: BindingAddress
         | Value::Deferred(
             DeferredValue::ResourceRef { path: _ } | DeferredValue::BindingRef { binding: _ },
         ) => false,
-        Value::Deferred(DeferredValue::Unknown(reason)) => {
-            unknown_reason_contains_module_if(reason)
-        }
+        Value::Deferred(DeferredValue::Unknown(_)) => false,
         Value::Deferred(DeferredValue::Placeholder(placeholder)) => {
             placeholder.contains_module_if()
         }
@@ -165,14 +163,6 @@ fn value_contains_module_if_inner<P: ModuleIfAuditPlaceholder, B: BindingAddress
         crate::resource::Value::Conversion(never) => {
             match *<P as crate::resource::ValueKind>::no_conversion_payload::<B>(never) {}
         }
-    }
-}
-
-fn unknown_reason_contains_module_if<B: BindingAddress>(reason: &ApplyTimeUnknown<B>) -> bool {
-    match reason {
-        ApplyTimeUnknown::UpstreamExport { path: _ }
-        | ApplyTimeUnknown::UpstreamAllExports { binding: _ }
-        | ApplyTimeUnknown::PendingReRead(_) => false,
     }
 }
 

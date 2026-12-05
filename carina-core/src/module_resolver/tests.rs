@@ -532,10 +532,9 @@ fn module_loop_directives_are_strictly_resolved_for_each_child() {
         ),
         (
             Value::Deferred(DeferredValue::Unknown(
-                crate::resource::ApplyTimeUnknown::UpstreamAllExports {
-                    binding: crate::resource::RootScope::new()
-                        .resolve(RelativeBindingName::new("upstream")),
-                },
+                crate::resource::ApplyTimeUnknown::PendingReRead(
+                    crate::resource::PendingReRead::not_found(),
+                ),
             )),
             "unknown until apply",
         ),

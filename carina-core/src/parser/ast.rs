@@ -9762,8 +9762,7 @@ pub(crate) fn resolve_loop_directive_value<B: BindingAddress>(
 /// into all compound Value variants so placeholders nested inside
 /// interpolations / function calls / secrets are reached.
 ///
-/// `ApplyTimeUnknown::UpstreamExport` is the upstream-export marker, not a
-/// for-binding placeholder, so it is preserved unchanged.
+/// Apply-time unknowns are preserved unchanged during loop-slot substitution.
 #[cfg(test)]
 fn substitute_placeholder(
     v: Value<LoopSlot>,
@@ -11728,11 +11727,11 @@ mod substitute_placeholder_tests {
     }
 
     #[test]
-    fn leaves_upstream_export_unchanged() {
-        let path = AccessPath::root_with_fields("network", "vpc", vec!["vpc_id".into()]);
-        let v = LoopValue::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-            path: path.clone(),
-        }));
+    fn leaves_pending_reread_unchanged() {
+        let pending = crate::resource::PendingReRead::read_failed("retry");
+        let v = LoopValue::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            pending.clone(),
+        )));
         let v = substitute_placeholder(
             v,
             Some(0),
@@ -11740,18 +11739,12 @@ mod substitute_placeholder_tests {
             &Value::Concrete(ConcreteValue::String("anything".into())),
         )
         .unwrap();
-        // `Value::Deferred(DeferredValue::Unknown)` never compares equal (see `impl PartialEq for Value`),
-        // so destructure to verify the path survives.
+        // Unknowns never compare equal, so inspect the surviving reason.
         match v {
-            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-                path: p,
-            })) => {
-                assert_eq!(p, path)
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(actual))) => {
+                assert_eq!(actual, pending);
             }
-            other => panic!(
-                "UpstreamExport must pass through unchanged, got {:?}",
-                other
-            ),
+            other => panic!("PendingReRead must pass through unchanged, got {other:?}"),
         }
     }
 

@@ -1572,11 +1572,9 @@ mod tests {
             Value::Deferred(DeferredValue::BindingRef {
                 binding: RelativeBindingName::new("peer"),
             }),
-            Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamAllExports {
-                    binding: RelativeBindingName::new("upstream"),
-                },
-            )),
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ))),
             Value::Deferred(DeferredValue::Coalesce {
                 value: Box::new(Value::Deferred(DeferredValue::Placeholder(
                     ParserPlaceholder::Loop(LoopSlot::Value),
@@ -1738,11 +1736,9 @@ mod tests {
                     "got a resource reference (unknown until apply)",
                 ),
                 (
-                    Value::Deferred(DeferredValue::Unknown(
-                        ApplyTimeUnknown::UpstreamAllExports {
-                            binding: RelativeBindingName::new("upstream"),
-                        },
-                    )),
+                    Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                        crate::resource::PendingReRead::not_found(),
+                    ))),
                     "unknown until apply",
                 ),
                 (

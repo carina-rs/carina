@@ -5879,10 +5879,9 @@ mod tests {
                 source_line: 1.into(),
             }),
             Value::Deferred(DeferredValue::Unknown(
-                crate::resource::ApplyTimeUnknown::UpstreamAllExports {
-                    binding: crate::resource::RootScope::new()
-                        .resolve(crate::resource::RelativeBindingName::new("upstream")),
-                },
+                crate::resource::ApplyTimeUnknown::PendingReRead(
+                    crate::resource::PendingReRead::not_found(),
+                ),
             )),
         ] {
             let checked = ValueValidator::new(&defs, Some(&lookup)).walk(

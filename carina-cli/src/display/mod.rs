@@ -1064,12 +1064,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
                 }
             }
             Effect::Import { id, identifier } => {
-                // carina#3329: render the identifier through
-                // `format_import_identifier` so a concrete cloud
-                // identifier prints bare (`vpc-0abc…`) while a
-                // deferred-upstream interpolation keeps its
-                // `(known after upstream apply: …)` marker rather than
-                // being silently substituted to empty.
+                // Concrete identifiers print bare; deferred expressions stay visible.
                 let identifier_str = carina_core::effect::format_import_identifier(identifier);
                 writeln!(
                     self.out,

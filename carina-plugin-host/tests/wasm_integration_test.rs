@@ -37,7 +37,6 @@ use carina_core::resource::{
     ApplyTimeUnknown, ConcreteValue, DataSource, DeferredValue, EnumValueResolver,
     ProviderResource, RawEnumIdentifier, RedactedSecretHash, ResolvedResource, Resource,
     ResourceId, SnapshotLeaf, SnapshotState, SnapshotValue, State, StateValueLeaf, Value,
-    absolute_binding_address_for_test,
 };
 use carina_core::schema::{CompiledAttributeType as AttributeType, TypeIdentity};
 use carina_core::test_utils::loopback::{
@@ -5812,9 +5811,9 @@ async fn test_wasm_normalize_desired_preserves_ref_and_unknown_bearing_attribute
     resource.set_attr(
         "pending",
         Value::Concrete(ConcreteValue::List(vec![Value::Deferred(
-            DeferredValue::Unknown(ApplyTimeUnknown::UpstreamAllExports {
-                binding: absolute_binding_address_for_test("pending"),
-            }),
+            DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                carina_core::resource::PendingReRead::not_found(),
+            )),
         )])),
     );
     let mut resources = provider_resources(vec![resource]);
@@ -5835,8 +5834,8 @@ async fn test_wasm_normalize_desired_preserves_ref_and_unknown_bearing_attribute
             if matches!(
                 values.as_slice(),
                 [Value::Deferred(DeferredValue::Unknown(
-                    ApplyTimeUnknown::UpstreamAllExports { binding }
-                ))] if binding.as_str() == "pending"
+                    ApplyTimeUnknown::PendingReRead(pending)
+                ))] if pending == &carina_core::resource::PendingReRead::not_found()
             )
     ));
     assert_eq!(

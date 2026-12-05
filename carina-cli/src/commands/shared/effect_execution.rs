@@ -457,11 +457,7 @@ mod tests {
         let id = ResourceId::with_identity("aws.route53.RecordSet", "r");
         let deferred = Value::Deferred(DeferredValue::Interpolation(vec![
             InterpolationPart::Expr(Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamAllExports {
-                    binding: carina_core::resource::absolute_binding_address_for_test(
-                        "management_route53",
-                    ),
-                },
+                ApplyTimeUnknown::PendingReRead(carina_core::resource::PendingReRead::not_found()),
             ))),
             InterpolationPart::Literal("|registry-dev.carina-rs.dev|NS".into()),
         ]));

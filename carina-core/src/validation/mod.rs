@@ -3358,9 +3358,6 @@ fn prove_integer_operand<B: BindingAddress>(
         GenericValue::Deferred(crate::resource::DeferredValue::BindingRef { binding }) => {
             Some(binding_index.ref_type(ReferencePathRef::Binding(binding)))
         }
-        GenericValue::Deferred(crate::resource::DeferredValue::Unknown(
-            crate::resource::ApplyTimeUnknown::UpstreamExport { path },
-        )) => Some(binding_index.postfix_ref_type(path)),
         GenericValue::Deferred(crate::resource::DeferredValue::Secret(inner)) => {
             return {
                 inner.try_inspect(|secret_value| {

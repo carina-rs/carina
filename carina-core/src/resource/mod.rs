@@ -4017,7 +4017,7 @@ pub enum DeferredValue<P: ValueShape = NoPlaceholder, B: BindingAddress = Absolu
     /// stored as an Argon2id hash in state.
     Secret(SecretPayload<P, B>),
     /// A value not known at plan time. RFC #2371.
-    Unknown(ApplyTimeUnknown<B>),
+    Unknown(ApplyTimeUnknown),
     /// A stage-specific slot that must be consumed at its phase boundary.
     Placeholder(P),
 }
@@ -4347,8 +4347,8 @@ where
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         #[serde(untagged)]
-        enum SerializableUnknown<'a, B: BindingAddress> {
-            ApplyTime(&'a ApplyTimeUnknown<B>),
+        enum SerializableUnknown<'a> {
+            ApplyTime(&'a ApplyTimeUnknown),
             LoopSlot(LoopSlot),
         }
 
@@ -4377,7 +4377,7 @@ where
             RedactedSecret {
                 hash: &'a RedactedSecretHash,
             },
-            Unknown(SerializableUnknown<'a, B>),
+            Unknown(SerializableUnknown<'a>),
             Placeholder(&'a P),
         }
 
@@ -4456,8 +4456,8 @@ where
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(untagged)]
-        enum DeserializableUnknown<B: BindingAddress> {
-            ApplyTime(ApplyTimeUnknown<B>),
+        enum DeserializableUnknown {
+            ApplyTime(ApplyTimeUnknown),
             LoopSlot(LoopSlot),
         }
 
@@ -4487,7 +4487,7 @@ where
             RedactedSecret {
                 hash: RedactedSecretHash,
             },
-            Unknown(DeserializableUnknown<B>),
+            Unknown(DeserializableUnknown),
             Placeholder(P),
         }
 
@@ -4565,8 +4565,8 @@ where
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(untagged)]
-        enum DeserializableUnknown<B: BindingAddress> {
-            ApplyTime(ApplyTimeUnknown<B>),
+        enum DeserializableUnknown {
+            ApplyTime(ApplyTimeUnknown),
             LoopSlot(LoopSlot),
         }
 
@@ -4607,7 +4607,7 @@ where
             RedactedSecret {
                 hash: RedactedSecretHash,
             },
-            Unknown(DeserializableUnknown<B>),
+            Unknown(DeserializableUnknown),
             Placeholder(P),
         }
 
@@ -5139,7 +5139,7 @@ pub enum DeferredValueRef<
         source_line: usize,
     },
     Secret(&'a SecretPayload<P, B>),
-    Unknown(&'a ApplyTimeUnknown<B>),
+    Unknown(&'a ApplyTimeUnknown),
     Placeholder(&'a P),
 }
 
@@ -5464,26 +5464,7 @@ pub enum LoopSlot {
 
 /// Why a value remains unknown until apply or a later refresh.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ApplyTimeUnknown<B: BindingAddress = AbsoluteBindingAddress> {
-    /// One export reached through an attribute path on an `upstream_state`
-    /// binding that did not resolve (state file missing, or the export was absent).
-    /// Renders as `(known after upstream apply: <path.to_dot_string()>)`.
-    /// Retains the original `AccessPath` so display preserves subscripts and
-    /// chained field access (`network.accounts[0]`, `vpc.tags["Name"]`).
-    // Keep the wire tag independent of the Rust variant name.
-    #[serde(rename = "UpstreamRef")]
-    UpstreamExport { path: AccessPath<B> },
-    /// The complete set of exports from an `upstream_state` binding referenced
-    /// without an attribute selector — `let v = bootstrap` (since the type-split
-    /// in #2856 lowers a bare identifier to `Value::BindingRef`). Renders as
-    /// `(known after upstream apply: <binding>)`. Parallel to
-    /// `UpstreamExport`; kept as a distinct variant so the type system
-    /// carries the "no attribute" condition rather than a runtime
-    /// `path.attribute().is_empty()` check inside `UpstreamExport`. See
-    /// #2876.
-    // Keep the wire tag independent of the Rust variant name.
-    #[serde(rename = "UpstreamBareRef")]
-    UpstreamAllExports { binding: B },
+pub enum ApplyTimeUnknown {
     /// An apply completed, but its follow-up read did not resolve the value.
     PendingReRead(PendingReRead),
 }
@@ -6092,9 +6073,9 @@ impl ValueKind for LoopSlot {
 
     fn render(&self) -> String {
         match self {
-            Self::Key => "(known after upstream apply: key)".to_string(),
-            Self::Index => "(known after upstream apply: index)".to_string(),
-            Self::Value => "(known after upstream apply)".to_string(),
+            Self::Key => "(known after iterable resolves: key)".to_string(),
+            Self::Index => "(known after iterable resolves: index)".to_string(),
+            Self::Value => "(known after iterable resolves)".to_string(),
         }
     }
     fn map_absolute_directive_values(
@@ -6631,8 +6612,6 @@ pub type AuthoredDeferredValue = DeferredValue<ParserPlaceholder, RelativeBindin
 pub type ExpandedDeferredValue = DeferredValue<NoPlaceholder, AbsoluteBindingAddress>;
 pub type AuthoredInterpolationPart = InterpolationPart<ParserPlaceholder, RelativeBindingName>;
 pub type ExpandedInterpolationPart = InterpolationPart<NoPlaceholder, AbsoluteBindingAddress>;
-pub type AuthoredApplyTimeUnknown = ApplyTimeUnknown<RelativeBindingName>;
-pub type ExpandedApplyTimeUnknown = ApplyTimeUnknown<AbsoluteBindingAddress>;
 
 impl<P: ValueKind> Value<P, RelativeBindingName> {
     pub fn resource_ref(
@@ -6925,26 +6904,8 @@ impl<P: ValueKind, B: BindingAddress> DeferredValue<P, B> {
                     })
                     .unwrap(),
             ),
-            DeferredValue::Unknown(reason) => {
-                DeferredValue::Unknown(reason.map_bindings(&mut |binding| map.binding(binding)))
-            }
+            DeferredValue::Unknown(reason) => DeferredValue::Unknown(reason),
             DeferredValue::Placeholder(placeholder) => DeferredValue::Placeholder(placeholder),
-        }
-    }
-}
-
-impl<B: BindingAddress> ApplyTimeUnknown<B> {
-    fn map_bindings<T: BindingAddress>(self, map: &mut impl FnMut(B) -> T) -> ApplyTimeUnknown<T> {
-        match self {
-            ApplyTimeUnknown::UpstreamExport { path } => ApplyTimeUnknown::UpstreamExport {
-                path: path.map_bindings(map),
-            },
-            ApplyTimeUnknown::UpstreamAllExports { binding } => {
-                ApplyTimeUnknown::UpstreamAllExports {
-                    binding: map(binding),
-                }
-            }
-            ApplyTimeUnknown::PendingReRead(value) => ApplyTimeUnknown::PendingReRead(value),
         }
     }
 }
@@ -7435,11 +7396,6 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
             | Value::Concrete(ConcreteValue::Duration(_))
             | Value::Concrete(ConcreteValue::StringList(_))
             | Value::Deferred(DeferredValue::BindingRef { .. }) => {}
-            // `Value::Unknown` is what a previously-unresolved
-            // `ResourceRef` was *replaced with* by `stamp_unresolved_upstream`.
-            // It carries an `AccessPath` for display, but it is no longer
-            // a live reference to walk — dependency analysis happens
-            // upstream of the stamping pass.
             Value::Deferred(DeferredValue::Unknown(_)) => {}
             Value::Deferred(DeferredValue::Placeholder(_)) => {}
             crate::resource::Value::Reference(never) => {
@@ -7781,11 +7737,6 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
                 // matters between concrete values.
                 std::mem::discriminant(reason).hash(hasher);
                 match reason {
-                    // Reuse `AccessPath`'s native `Hash` impl (matches
-                    // the `ResourceRef` arm above) — no per-call String
-                    // allocation.
-                    ApplyTimeUnknown::UpstreamExport { path } => path.hash(hasher),
-                    ApplyTimeUnknown::UpstreamAllExports { binding } => binding.hash(hasher),
                     ApplyTimeUnknown::PendingReRead(pending) => pending.hash(hasher),
                 }
             }

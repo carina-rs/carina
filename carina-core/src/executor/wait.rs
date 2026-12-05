@@ -1559,12 +1559,9 @@ mod tests {
             last_attrs: crate::test_support::snapshot_attributes(HashMap::from([
                 (
                     "status".to_string(),
-                    Value::Deferred(DeferredValue::Unknown(
-                        ApplyTimeUnknown::UpstreamAllExports {
-                            binding: crate::resource::RootScope::new()
-                                .resolve(crate::resource::RelativeBindingName::new("upstream")),
-                        },
-                    )),
+                    Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                        crate::resource::PendingReRead::not_found(),
+                    ))),
                 ),
                 (
                     "target".to_string(),
@@ -1578,7 +1575,7 @@ mod tests {
 
         assert!(
             message.contains(
-                "last observed attributes: status=(known after upstream apply: upstream), target=vpc.id"
+                "last observed attributes: status=(unknown until next refresh: resource was not found during read after apply), target=vpc.id"
             ),
             "{message}"
         );

@@ -3453,7 +3453,6 @@ fn import_identifiers_from_current_config<S, V: PlanValueKind>(
 ) -> Result<HashMap<ResourceId, Value>, carina_core::resolver::ResolutionError> {
     let mut identifiers = HashMap::new();
     let bindings = bootstrap_resolved_bindings(parsed);
-    let unresolved_upstream_bindings = HashSet::new();
     for effect in plan.effects() {
         let carina_core::effect::Effect::Import { id, .. } = effect else {
             continue;
@@ -3463,14 +3462,9 @@ fn import_identifiers_from_current_config<S, V: PlanValueKind>(
                 to,
                 to_span: _,
                 id: value,
-            } if crate::wiring::resolve_import_target(to, &parsed.resources) == *id => {
-                Some(carina_core::resolver::resolve_value_for_plan(
-                    value,
-                    &bindings,
-                    &unresolved_upstream_bindings,
-                    session,
-                ))
-            }
+            } if crate::wiring::resolve_import_target(to, &parsed.resources) == *id => Some(
+                carina_core::resolver::resolve_value_for_plan(value, &bindings, session),
+            ),
             _ => None,
         }) {
             identifiers.insert(id.as_inner().clone(), value?);

@@ -517,15 +517,6 @@ pub enum ResolvedResourceOriginIndexError {
     Duplicate { id: ResolvedResourceId },
 }
 
-/// Reference-resolution mode for an evaluated/authored resource pair.
-#[derive(Debug, Clone, Copy)]
-pub enum OverrideAwareBuildMode<'a> {
-    Apply,
-    Plan {
-        unresolved_upstream_bindings: &'a HashSet<&'a str>,
-    },
-}
-
 /// Resources whose evaluated and authored inputs crossed schema block-name
 /// resolution together.
 ///
@@ -534,7 +525,7 @@ pub enum OverrideAwareBuildMode<'a> {
 /// ```compile_fail,E0308
 /// # use std::collections::HashMap;
 /// # use carina_core::binding_index::LivePreApplyInputs;
-/// # use carina_cli::wiring::{OverrideAwareBuildMode, OverrideAwareResources};
+/// # use carina_cli::wiring::OverrideAwareResources;
 /// # use carina_core::resource::Resource;
 /// # fn bypass(raw: Vec<Resource>, inputs: LivePreApplyInputs<'_>) {
 /// let _ = OverrideAwareResources::build_pair_with_stability(
@@ -542,7 +533,6 @@ pub enum OverrideAwareBuildMode<'a> {
 ///     todo!(),
 ///     inputs,
 ///     &HashMap::new(),
-///     OverrideAwareBuildMode::Apply,
 /// );
 /// # }
 /// ```
@@ -577,14 +567,11 @@ impl OverrideAwareResources {
         state: &ProjectedStateRead<'_>,
         inputs: LivePreApplyInputs<'_>,
         managed_stability: &HashMap<ResourceId, ManagedBindingStability>,
-        mode: OverrideAwareBuildMode<'_>,
         session: &super::ValidationProviderCatalog,
     ) -> Result<(Self, Self), carina_core::resolver::ResolutionError> {
         let (evaluated, unresolved) = resources.resources_for_build()?;
-        let evaluated =
-            Self::build_inner(evaluated, state, &inputs, managed_stability, mode, session)?;
-        let unresolved =
-            Self::build_inner(unresolved, state, &inputs, managed_stability, mode, session)?;
+        let evaluated = Self::build_inner(evaluated, state, &inputs, managed_stability, session)?;
+        let unresolved = Self::build_inner(unresolved, state, &inputs, managed_stability, session)?;
         Ok((evaluated, unresolved))
     }
 
@@ -593,7 +580,6 @@ impl OverrideAwareResources {
         resources: &CanonicalResourcePair<E>,
         inputs: LivePreApplyInputs<'_>,
         managed_stability: &HashMap<ResourceId, ManagedBindingStability>,
-        mode: OverrideAwareBuildMode<'_>,
     ) -> Result<(Self, Self), carina_core::resolver::ResolutionError> {
         let state = ProjectedStateRead::for_test_unmoved(None);
         carina_core::validation::deferred_types::with_session_for_test(
@@ -604,7 +590,6 @@ impl OverrideAwareResources {
                     &state,
                     inputs,
                     managed_stability,
-                    mode,
                     session,
                 )
             },
@@ -616,7 +601,6 @@ impl OverrideAwareResources {
         state: &ProjectedStateRead<'_>,
         inputs: &LivePreApplyInputs<'_>,
         managed_stability: &HashMap<ResourceId, ManagedBindingStability>,
-        mode: OverrideAwareBuildMode<'_>,
         session: &super::ValidationProviderCatalog,
     ) -> Result<Self, carina_core::resolver::ResolutionError> {
         let mut resources = unresolved.clone();
@@ -631,7 +615,11 @@ impl OverrideAwareResources {
             },
             managed_stability,
         );
-        resolve_resources(&mut resources, &bindings, &mode, session)?;
+        carina_core::resolver::resolve_refs_with_state_and_remote(
+            &mut resources,
+            &bindings,
+            session,
+        )?;
 
         let snapshot = resources.clone();
         let mut unresolved_resources = unresolved;
@@ -679,7 +667,11 @@ impl OverrideAwareResources {
             },
             managed_stability,
         );
-        resolve_resources(&mut resources, &bindings, &mode, session)?;
+        carina_core::resolver::resolve_refs_with_state_and_remote(
+            &mut resources,
+            &bindings,
+            session,
+        )?;
 
         Ok(Self {
             resources,
@@ -892,27 +884,6 @@ fn unresolved_map_from_paired(
     Ok(by_id)
 }
 
-fn resolve_resources(
-    resources: &mut [Resource],
-    bindings: &ResolvedBindings,
-    mode: &OverrideAwareBuildMode<'_>,
-    session: &super::ValidationProviderCatalog,
-) -> Result<(), carina_core::resolver::ResolutionError> {
-    match mode {
-        OverrideAwareBuildMode::Apply => {
-            carina_core::resolver::resolve_refs_with_state_and_remote(resources, bindings, session)
-        }
-        OverrideAwareBuildMode::Plan {
-            unresolved_upstream_bindings,
-        } => carina_core::resolver::resolve_refs_for_plan(
-            resources,
-            bindings,
-            unresolved_upstream_bindings,
-            session,
-        ),
-    }
-}
-
 fn concrete_string(value: &Value) -> Option<&str> {
     match value {
         Value::Concrete(ConcreteValue::String(value)) => Some(value.expose_plaintext()),
@@ -1012,7 +983,6 @@ mod tests {
                         wait_aliases: &wait_aliases,
                     },
                     &HashMap::new(),
-                    OverrideAwareBuildMode::Apply,
                     session,
                 )
             },

@@ -393,15 +393,14 @@ fn resolve_refs_for_plan_chains_through_virtual_in_multi_file_fixture() {
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
-            carina_core::resolver::resolve_refs_for_plan(
+            carina_core::resolver::resolve_refs_with_state_and_remote(
                 &mut resources,
                 &bindings,
-                &std::collections::HashSet::new(),
                 session,
             )
         },
     )
-    .expect("resolve_refs_for_plan should succeed");
+    .expect("resource resolution should succeed");
 
     let policy = resources
         .iter()

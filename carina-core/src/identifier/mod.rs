@@ -2042,12 +2042,6 @@ fn deterministic_value_string<P: crate::resource::ValueKind, B: BindingAddress>(
             use crate::resource::ApplyTimeUnknown;
             // Variant labels feed identity hashes; keep them stable across Rust renames.
             match reason {
-                ApplyTimeUnknown::UpstreamExport { path } => {
-                    format!("Unknown(UpstreamRef({}))", path.to_plaintext_dot_string())
-                }
-                ApplyTimeUnknown::UpstreamAllExports { binding } => {
-                    format!("Unknown(UpstreamBareRef({}))", binding)
-                }
                 ApplyTimeUnknown::PendingReRead(pending) => match pending.reason() {
                     crate::resource::ReReadReason::Incomplete { detail } => {
                         format!("Unknown(PendingReRead(Incomplete({:?})))", detail.as_str())

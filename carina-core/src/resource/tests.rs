@@ -132,11 +132,9 @@ fn secret_origin_4275_round2_deferred_projection_keeps_payload_opaque() {
 #[test]
 fn desired_leaf_deferral_keeps_containers_structural() {
     let reference = Value::root_resource_ref("peer", "id", vec![]);
-    let unknown = Value::Deferred(DeferredValue::Unknown(
-        ApplyTimeUnknown::UpstreamAllExports {
-            binding: absolute_binding("peer"),
-        },
-    ));
+    let unknown = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+        crate::resource::PendingReRead::not_found(),
+    )));
     let known = Value::Concrete(ConcreteValue::String("known".into()));
     let secret = Value::Deferred(DeferredValue::Secret(
         crate::resource::SecretPayload::from_observation(known.clone()),
@@ -273,12 +271,12 @@ fn loop_slot_display_is_error_style_while_render_stays_plan_style() {
     assert_eq!(error.to_string(), "deferred for-binding value");
     assert_eq!(
         LoopSlot::Value.render(),
-        "(known after upstream apply)",
-        "plan rendering must remain unchanged",
+        "(known after iterable resolves)",
+        "plan rendering must use neutral iterable wording",
     );
     assert_eq!(
         ParserPlaceholder::Loop(LoopSlot::Value).render(),
-        "(known after upstream apply)",
+        "(known after iterable resolves)",
         "parser-stage loop slots must delegate to the same plan renderer",
     );
 }
@@ -2412,11 +2410,9 @@ fn pair_list_elements_handles_unknown_and_mixed_shapes_in_both_paths() {
         "id".to_string(),
         Value::Concrete(ConcreteValue::Int(7)),
     )])));
-    let unknown = Value::Deferred(DeferredValue::Unknown(
-        ApplyTimeUnknown::UpstreamAllExports {
-            binding: absolute_binding("deferred"),
-        },
-    ));
+    let unknown = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+        crate::resource::PendingReRead::not_found(),
+    )));
     let defs = crate::schema::empty_defs_for_schema_walks();
 
     for len in [3, HASH_THRESHOLD] {
@@ -3995,14 +3991,13 @@ fn unknown_never_equals_unknown() {
     // are identical — an unknown value is, by definition, not equal to
     // anything (including itself). Without this, the differ would
     // suppress real diffs between two attributes that both happen to
-    // be "unresolved upstream" of the same binding.
-    let path = AccessPath::root_with_fields("network", "vpc", vec!["vpc_id".into()]);
-    let a = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-        path: path.clone(),
-    }));
-    let b = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-        path,
-    }));
+    // have the same pending readback reason.
+    let a = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+        crate::resource::PendingReRead::not_found(),
+    )));
+    let b = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+        crate::resource::PendingReRead::not_found(),
+    )));
     assert_ne!(
         a, b,
         "two `Value::Deferred(DeferredValue::Unknown)`s must never compare equal"
@@ -4011,11 +4006,9 @@ fn unknown_never_equals_unknown() {
 
 #[test]
 fn unknown_never_equals_concrete() {
-    let a = Value::Deferred(DeferredValue::Unknown(
-        ApplyTimeUnknown::UpstreamAllExports {
-            binding: absolute_binding("deferred"),
-        },
-    ));
+    let a = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+        crate::resource::PendingReRead::not_found(),
+    )));
     let b = Value::Concrete(ConcreteValue::String("anything".into()));
     assert_ne!(a, b);
     assert_ne!(b, a);
@@ -4024,69 +4017,58 @@ fn unknown_never_equals_concrete() {
 #[test]
 fn unknown_for_variants_never_equal() {
     assert_ne!(
-        Value::Deferred(DeferredValue::Unknown(
-            ApplyTimeUnknown::UpstreamAllExports {
-                binding: absolute_binding("deferred"),
-            }
-        )),
-        Value::Deferred(DeferredValue::Unknown(
-            ApplyTimeUnknown::UpstreamAllExports {
-                binding: absolute_binding("deferred"),
-            }
-        ))
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            crate::resource::PendingReRead::not_found()
+        ))),
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            crate::resource::PendingReRead::not_found()
+        )))
     );
     assert_ne!(
-        Value::Deferred(DeferredValue::Unknown(
-            ApplyTimeUnknown::UpstreamAllExports {
-                binding: absolute_binding("left"),
-            }
-        )),
-        Value::Deferred(DeferredValue::Unknown(
-            ApplyTimeUnknown::UpstreamAllExports {
-                binding: absolute_binding("right"),
-            }
-        ))
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            crate::resource::PendingReRead::not_found()
+        ))),
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            crate::resource::PendingReRead::read_failed("provider unavailable")
+        )))
     );
 }
 
 #[test]
-fn unknown_hash_is_deterministic_per_path() {
+fn unknown_hash_is_deterministic_per_reason() {
     use std::hash::Hasher;
     fn hash_of(v: &Value) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         v.hash_into(&mut h);
         h.finish()
     }
-    let path = AccessPath::root_with_fields("network", "vpc", vec!["vpc_id".into()]);
-    let a = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-        path: path.clone(),
-    }));
-    let b = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-        path,
-    }));
+    let a = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+        crate::resource::PendingReRead::not_found(),
+    )));
+    let b = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+        crate::resource::PendingReRead::not_found(),
+    )));
     assert_eq!(
         hash_of(&a),
         hash_of(&b),
-        "same UpstreamExport path must hash to the same value"
+        "same PendingReRead reason must hash to the same value"
     );
 }
 
 #[test]
-fn unknown_hash_differs_per_path() {
+fn unknown_hash_differs_per_reason() {
     use std::hash::Hasher;
     fn hash_of(v: &Value) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         v.hash_into(&mut h);
         h.finish()
     }
-    let p1 = AccessPath::root_with_fields("network", "vpc", vec!["vpc_id".into()]);
-    let p2 = AccessPath::root_with_fields("network", "vpc", vec!["cidr_block".into()]);
-    let a = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-        path: p1,
-    }));
-    let b = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-        path: p2,
-    }));
+    let a = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+        crate::resource::PendingReRead::not_found(),
+    )));
+    let b = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+        crate::resource::PendingReRead::read_failed("provider unavailable"),
+    )));
     assert_ne!(hash_of(&a), hash_of(&b));
 }
 
@@ -4094,31 +4076,25 @@ fn unknown_hash_differs_per_path() {
 fn unknown_hash_does_not_panic_for_apply_time_variants() {
     use std::hash::Hasher;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    Value::Deferred(DeferredValue::Unknown(
-        ApplyTimeUnknown::UpstreamAllExports {
-            binding: absolute_binding("deferred"),
-        },
-    ))
+    Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+        crate::resource::PendingReRead::not_found(),
+    )))
     .hash_into(&mut h);
     let _ = h.finish();
 }
 
 #[test]
 fn unknown_round_trips_through_saved_plan_serde() {
-    // Residual deferred-for templates in saved plans need the typed reason in
-    // order to substitute their loop key/value at apply time. Runtime
-    // provider/state conversion still rejects Unknown through value_to_json.
-    let path = AccessPath::root_with_fields("network", "vpc", vec!["vpc_id".into()]);
-    let value = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-        path: path.clone(),
-    }));
+    // Saved-plan expressions preserve pending managed-resource readback reasons.
+    // Provider/state conversion still rejects Unknown through value_to_json.
+    let value = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+        crate::resource::PendingReRead::not_found(),
+    )));
     let json = serde_json::to_string(&value).expect("serialize saved-plan unknown");
     let decoded: Value = serde_json::from_str(&json).expect("deserialize saved-plan unknown");
     assert!(matches!(
         decoded,
-        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-            path: decoded_path,
-        })) if decoded_path == path
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(pending))) if pending == crate::resource::PendingReRead::not_found()
     ));
 }
 
@@ -4156,42 +4132,6 @@ fn deserializing_access_that_resolves_to_concrete_is_rejected() {
             .contains("serialized deferred access resolved to a concrete value"),
         "unexpected error: {error}",
     );
-}
-
-#[test]
-fn upstream_unknown_wire_tags_remain_stable() {
-    let path = AccessPath::root("network", "vpc_id");
-    let export = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-        path: path.clone(),
-    }));
-    let export_json =
-        r#"{"Unknown":{"UpstreamRef":{"path":{"binding":"network","attribute":"vpc_id"}}}}"#;
-    assert_eq!(serde_json::to_string(&export).unwrap(), export_json);
-    match serde_json::from_str::<Value>(export_json).unwrap() {
-        crate::resource::Value::Deferred(crate::resource::DeferredValue::Unknown(
-            ApplyTimeUnknown::UpstreamExport { path: decoded_path },
-        )) => assert_eq!(decoded_path, path),
-        other => panic!("expected UpstreamExport, got {other:?}"),
-    }
-
-    let all_exports = Value::Deferred(DeferredValue::Unknown(
-        ApplyTimeUnknown::UpstreamAllExports {
-            binding: absolute_binding("network"),
-        },
-    ));
-    let all_exports_json = r#"{"Unknown":{"UpstreamBareRef":{"binding":"network"}}}"#;
-    assert_eq!(
-        serde_json::to_string(&all_exports).unwrap(),
-        all_exports_json
-    );
-    match serde_json::from_str::<Value>(all_exports_json).unwrap() {
-        crate::resource::Value::Deferred(crate::resource::DeferredValue::Unknown(
-            ApplyTimeUnknown::UpstreamAllExports { binding },
-        )) => {
-            assert_eq!(binding.as_str(), "network")
-        }
-        other => panic!("expected UpstreamAllExports, got {other:?}"),
-    }
 }
 
 #[test]
@@ -4314,11 +4254,9 @@ fn as_deferred_returns_projection_for_deferred_variants() {
             "Secret",
         ),
         (
-            Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamAllExports {
-                    binding: absolute_binding("deferred"),
-                },
-            )),
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ))),
             "Unknown",
         ),
     ];
@@ -4494,11 +4432,9 @@ mod navigate_value_path_tests {
     fn deferred_hop_is_not_reported_as_a_concrete_navigation_result() {
         let root = map(&[(
             "nested",
-            Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamAllExports {
-                    binding: absolute_binding("deferred"),
-                },
-            )),
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ))),
         )]);
         let path = AccessPath::root_with_fields("o", "nested", vec!["name".into()]);
 

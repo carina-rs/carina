@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use indexmap::IndexMap;
 
 use crate::binding_index::{BindingValueSource, ResolvedBindings};
-use crate::integer_arithmetic::IntegerExpressionError;
 #[cfg(test)]
 use crate::resource::State;
 use crate::resource::{
@@ -316,45 +315,9 @@ pub fn resolve_refs_with_state(
 /// [`ResolvedBindings::pre_apply`], so this entry point is a pure
 /// transform that takes the view as input.
 ///
-/// Use this on the apply path. Use [`resolve_refs_for_plan`] on the
-/// plan path — it additionally stamps any surviving
-/// `ResourceRef` whose root binding is named in
-/// `bindings_upstream_keys` as
-/// `Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport { path }))` so plan
-/// display can render it as `(known after upstream apply: <ref>)`
-/// instead of the raw dot-form.
 pub fn resolve_refs_with_state_and_remote(
     resources: &mut [Resource],
     bindings: &ResolvedBindings,
-    config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
-) -> Result<(), ResolutionError> {
-    resolve_refs_inner(
-        resources,
-        bindings,
-        &std::collections::HashSet::new(),
-        config,
-    )
-}
-
-/// Plan-only counterpart of [`resolve_refs_with_state_and_remote`].
-/// Same input/output shape (pre-built `ResolvedBindings`), with the
-/// addition of `unresolved_upstream_bindings`: the set of upstream-
-/// state binding names whose surviving refs should be stamped as
-/// `Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport { path }))` for display.
-/// `apply` continues to call the strict variant. See #2366 / RFC #2371.
-pub fn resolve_refs_for_plan(
-    resources: &mut [Resource],
-    bindings: &ResolvedBindings,
-    unresolved_upstream_bindings: &std::collections::HashSet<&str>,
-    config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
-) -> Result<(), ResolutionError> {
-    resolve_refs_inner(resources, bindings, unresolved_upstream_bindings, config)
-}
-
-fn resolve_refs_inner(
-    resources: &mut [Resource],
-    bindings: &ResolvedBindings,
-    unresolved_upstream_bindings: &std::collections::HashSet<&str>,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
 ) -> Result<(), ResolutionError> {
     // Save dependency bindings before resolution destroys ResourceRef values.
@@ -378,8 +341,6 @@ fn resolve_refs_inner(
         }
     }
 
-    let mark_unresolved_upstream = !unresolved_upstream_bindings.is_empty();
-
     // Resolve ResourceRef values in all resources. Stay in `IndexMap`
     // so the user's authored attribute order survives resolution
     // (#2222).
@@ -388,13 +349,7 @@ fn resolve_refs_inner(
         for (key, value) in &resource.attributes {
             let resolved = resolve_ref_value(value, bindings, config)
                 .map_err(|error| error.at_public_slot(&resource.authored_slots, key))?;
-            let final_value = if mark_unresolved_upstream {
-                stamp_unresolved_upstream(resolved, unresolved_upstream_bindings)
-                    .map_err(|error| error.to_string())?
-            } else {
-                resolved
-            };
-            resolved_attrs.insert(key.clone(), final_value);
+            resolved_attrs.insert(key.clone(), resolved);
         }
         resource.attributes = resolved_attrs;
     }
@@ -423,7 +378,7 @@ pub fn resolve_managed_refs_with_state_and_remote(
     bindings: &ResolvedBindings,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
 ) -> Result<(), ResolutionError> {
-    resolve_refs_inner(managed, bindings, &std::collections::HashSet::new(), config)
+    resolve_refs_with_state_and_remote(managed, bindings, config)
 }
 
 /// Resolve desired expression roots after upstream loading and before provider
@@ -515,37 +470,10 @@ where
 /// or other data sources, so the binding map the caller passes must
 /// include all kinds via [`ResolvedBindings::pre_apply`]. Each data
 /// source's `dependency_bindings` is recorded before resolution
-/// destroys the `ResourceRef` values, mirroring [`resolve_refs_inner`].
+/// destroys the `ResourceRef` values, mirroring [`resolve_refs_with_state_and_remote`].
 pub fn resolve_data_source_refs(
     data_sources: &mut [DataSource],
     bindings: &ResolvedBindings,
-    config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
-) -> Result<(), ResolutionError> {
-    resolve_data_source_refs_inner(
-        data_sources,
-        bindings,
-        &std::collections::HashSet::new(),
-        config,
-    )
-}
-
-/// Plan-only counterpart of [`resolve_data_source_refs`]. Mirrors
-/// [`resolve_refs_for_plan`]: takes the set of upstream-binding
-/// names whose surviving refs should be stamped as
-/// `Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport { path }))`.
-pub fn resolve_data_source_refs_for_plan(
-    data_sources: &mut [DataSource],
-    bindings: &ResolvedBindings,
-    unresolved_upstream_bindings: &std::collections::HashSet<&str>,
-    config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
-) -> Result<(), ResolutionError> {
-    resolve_data_source_refs_inner(data_sources, bindings, unresolved_upstream_bindings, config)
-}
-
-fn resolve_data_source_refs_inner(
-    data_sources: &mut [DataSource],
-    bindings: &ResolvedBindings,
-    unresolved_upstream_bindings: &std::collections::HashSet<&str>,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
 ) -> Result<(), ResolutionError> {
     for data_source in data_sources.iter_mut() {
@@ -566,19 +494,12 @@ fn resolve_data_source_refs_inner(
             data_source.dependencies.value_bindings = deps.into_iter().collect();
         }
     }
-    let mark_unresolved_upstream = !unresolved_upstream_bindings.is_empty();
     for data_source in data_sources.iter_mut() {
         let mut resolved_attrs: IndexMap<String, Value> = IndexMap::new();
         for (key, value) in &data_source.attributes {
             let resolved = resolve_ref_value(value, bindings, config)
                 .map_err(|error| error.at_public_slot(&data_source.authored_slots, key))?;
-            let final_value = if mark_unresolved_upstream {
-                stamp_unresolved_upstream(resolved, unresolved_upstream_bindings)
-                    .map_err(|error| error.to_string())?
-            } else {
-                resolved
-            };
-            resolved_attrs.insert(key.clone(), final_value);
+            resolved_attrs.insert(key.clone(), resolved);
         }
         data_source.attributes = resolved_attrs;
     }
@@ -672,163 +593,11 @@ fn resolve_composition_attributes<A: RuntimeCompositionAttribute>(
         .collect()
 }
 
-/// Replace any `Value::ResourceRef` whose root binding is in
-/// `upstream_binding_names` with the unresolved-upstream marker string.
-/// Recurses through `List` / `Map` / `Interpolation` / `FunctionCall` /
-/// `Secret` so nested upstream refs (e.g. inside a `tags` map) are also
-/// stamped. Subtrees containing no upstream refs are returned by move
-/// without rebuilding.
-fn stamp_unresolved_upstream(
-    value: Value,
-    upstream_binding_names: &std::collections::HashSet<&str>,
-) -> Result<Value, IntegerExpressionError> {
-    Ok(match value {
-        Value::Deferred(DeferredValue::ModuleIf(deferred)) => {
-            let deferred = deferred.try_map(|value| {
-                stamp_unresolved_upstream(value.clone(), upstream_binding_names)
-            })?;
-            Value::Deferred(DeferredValue::ModuleIf(Box::new(deferred)))
-        }
-        Value::Deferred(DeferredValue::ResourceRef { path })
-            if upstream_binding_names.contains(path.binding()) =>
-        {
-            Value::Deferred(DeferredValue::Unknown(
-                crate::resource::ApplyTimeUnknown::UpstreamExport { path },
-            ))
-        }
-        Value::Deferred(DeferredValue::BindingRef { binding })
-            if upstream_binding_names.contains(binding.as_str()) =>
-        {
-            Value::Deferred(DeferredValue::Unknown(
-                crate::resource::ApplyTimeUnknown::UpstreamAllExports { binding },
-            ))
-        }
-        Value::Deferred(DeferredValue::Coalesce { value, default }) => {
-            Value::Deferred(DeferredValue::Coalesce {
-                value: Box::new(stamp_unresolved_upstream(*value, upstream_binding_names)?),
-                default: Box::new(stamp_unresolved_upstream(*default, upstream_binding_names)?),
-            })
-        }
-        Value::Deferred(DeferredValue::IntegerArithmetic(expression)) => {
-            let lhs = stamp_unresolved_upstream(expression.lhs().clone(), upstream_binding_names)?;
-            let rhs = stamp_unresolved_upstream(expression.rhs().clone(), upstream_binding_names)?;
-            expression.evaluate_with_operands(lhs, rhs)?
-        }
-        Value::Concrete(ConcreteValue::List(items)) => Value::Concrete(ConcreteValue::List(
-            items
-                .into_iter()
-                .map(|v| stamp_unresolved_upstream(v, upstream_binding_names))
-                .collect::<Result<Vec<_>, _>>()?,
-        )),
-        Value::Concrete(ConcreteValue::Map(map)) => {
-            let mut out: IndexMap<String, Value> = IndexMap::new();
-            for (k, v) in map {
-                out.insert(k, stamp_unresolved_upstream(v, upstream_binding_names)?);
-            }
-            Value::Concrete(ConcreteValue::Map(out))
-        }
-        Value::Deferred(DeferredValue::Interpolation(parts)) => {
-            Value::Deferred(DeferredValue::Interpolation(
-                parts
-                    .into_iter()
-                    .map(|p| match p {
-                        InterpolationPart::Expr(v) => {
-                            stamp_unresolved_upstream(v, upstream_binding_names)
-                                .map(InterpolationPart::Expr)
-                        }
-                        other => Ok(other),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            ))
-        }
-        Value::Deferred(DeferredValue::FunctionCall {
-            name,
-            args,
-            source_line,
-        }) => Value::Deferred(DeferredValue::FunctionCall {
-            name,
-            args: args
-                .iter()
-                .map(|argument| {
-                    argument.try_map_value(|value| {
-                        stamp_unresolved_upstream(value.clone(), upstream_binding_names)
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            source_line,
-        }),
-        Value::Deferred(DeferredValue::ResolvedFunctionCall {
-            function,
-            functions,
-            args,
-            source_line,
-        }) => Value::Deferred(DeferredValue::ResolvedFunctionCall {
-            function,
-            functions,
-            args: args
-                .iter()
-                .map(|argument| {
-                    argument.try_map_value(|value| {
-                        stamp_unresolved_upstream(value.clone(), upstream_binding_names)
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            source_line,
-        }),
-        Value::Deferred(DeferredValue::Access(access)) => {
-            let original = Value::Deferred(DeferredValue::Access(access.clone()));
-            access
-                .rebuild_with_base(
-                    stamp_unresolved_upstream(access.base().clone(), upstream_binding_names)?,
-                    AccessMissPolicy::Error,
-                )
-                .unwrap_or(original)
-        }
-        Value::Deferred(DeferredValue::Secret(inner)) => {
-            Value::Deferred(DeferredValue::Secret(inner.try_map(|value| {
-                stamp_unresolved_upstream(value.clone(), upstream_binding_names)
-            })?))
-        }
-        // Already-stamped or non-reference leaves pass through unchanged.
-        value @ Value::Concrete(
-            ConcreteValue::String(_)
-            | ConcreteValue::EnumIdentifier(_)
-            | ConcreteValue::CanonicalEnum(_)
-            | ConcreteValue::Int(_)
-            | ConcreteValue::Float(_)
-            | ConcreteValue::Bool(_)
-            | ConcreteValue::Duration(_)
-            | ConcreteValue::StringList(_),
-        )
-        | value @ Value::Deferred(
-            DeferredValue::ResourceRef { .. }
-            | DeferredValue::BindingRef { .. }
-            | DeferredValue::Unavailable { .. }
-            | DeferredValue::Unknown(_),
-        ) => value,
-        Value::Deferred(DeferredValue::Placeholder(never)) => match never {},
-    })
-}
-
-/// Plan-only single-value counterpart of [`resolve_refs_for_plan`].
-///
-/// Resolves `ResourceRef` segments against `bindings` and then stamps
-/// any surviving ref whose root binding is in
-/// `unresolved_upstream_bindings` as
-/// `Value::Deferred(DeferredValue::Unknown(UpstreamExport { path }))` so
-/// plan display renders it as `(known after upstream apply: …)`.
-///
-/// Used by `carina_cli::wiring::add_state_block_effects` for the `id`
-/// value of an `import { … }` block: a `"${X.attr}|…"`
-/// interpolation that references a deferred upstream-state value must
-/// either fold to a concrete cloud identifier (when `X.attr` is in
-/// scope) or carry the deferred marker through plan display (carina#3329).
-/// Failed live expressions retain their authored form for plan display.
-/// Selecting an unavailable historical secret returns its typed error.
+/// Resolve a plan value, retaining failed live expressions for display while
+/// preserving typed upstream and public-boundary errors.
 pub fn resolve_value_for_plan(
     value: &Value,
     bindings: &ResolvedBindings,
-    unresolved_upstream_bindings: &std::collections::HashSet<&str>,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
 ) -> Result<Value, ResolutionError> {
     let resolved = match resolve_ref_value(value, bindings, config) {
@@ -850,12 +619,7 @@ pub fn resolve_value_for_plan(
             | ResolutionError::Context { .. },
         ) => value.clone(),
     };
-    Ok(if unresolved_upstream_bindings.is_empty() {
-        resolved
-    } else {
-        stamp_unresolved_upstream(resolved, unresolved_upstream_bindings)
-            .unwrap_or_else(|_| value.clone())
-    })
+    Ok(resolved)
 }
 
 /// Recursively resolve a single Value, replacing ResourceRef with the referenced value.
@@ -2460,7 +2224,7 @@ mod tests {
                     Err(expected.clone()),
                 );
                 assert_eq!(
-                    resolve_value_for_plan(&reference, &bindings, &HashSet::from(["up"]), session),
+                    resolve_value_for_plan(&reference, &bindings, session),
                     Err(expected.clone()),
                     "import IDs must propagate the error instead of stamping a placeholder",
                 );
@@ -3166,37 +2930,6 @@ mod tests {
         crate::validation::deferred_types::with_session_for_test(
             &crate::parser::LoadedProviderContext::empty_for_test(),
             |session| resolve_refs_with_state_and_remote(resources, &bindings, session),
-        )
-    }
-
-    /// Test-only adapter for the plan-path resolver (mirrors
-    /// `resolve_refs_with_state_and_remote_legacy`).
-    fn resolve_refs_for_plan_legacy(
-        resources: &mut [Resource],
-        current_states: &HashMap<ResourceId, State>,
-        remote_bindings: &HashMap<String, HashMap<String, Value>>,
-        wait_aliases: &[crate::binding_index::WaitAliasSpec],
-    ) -> Result<(), ResolutionError> {
-        let plan_input_states = crate::resource::into_plan_input_current_map_from_states(
-            current_states.clone(),
-            &crate::schema::SchemaRegistry::new(),
-            &[],
-        );
-        let bindings = ResolvedBindings::pre_apply_live(crate::binding_index::LivePreApplyInputs {
-            managed: resources,
-            compositions: &[],
-            managed_current: &plan_input_states,
-            data_source_values: &crate::data_source_value::DataSourceValues::empty(),
-            remote_bindings: &crate::upstream_exports::remote_bindings_for_test(
-                remote_bindings.clone(),
-            ),
-            wait_aliases,
-        });
-        let upstream_keys: std::collections::HashSet<&str> =
-            remote_bindings.keys().map(String::as_str).collect();
-        crate::validation::deferred_types::with_session_for_test(
-            &crate::parser::LoadedProviderContext::empty_for_test(),
-            |session| resolve_refs_for_plan(resources, &bindings, &upstream_keys, session),
         )
     }
 
@@ -4342,7 +4075,7 @@ mod tests {
         // (concrete `Value::Map`) but the requested string key is not
         // among its entries, the resolver must surface a clear error
         // naming the binding, attribute, and key — otherwise a typo
-        // silently degrades to "(known after upstream apply: …)".
+        // silently leaves the missing export unresolved.
         let mut resources = vec![make_resource(
             "policy",
             None,
@@ -4442,10 +4175,8 @@ mod tests {
     #[test]
     fn test_resolve_upstream_state_map_subscript_unloaded_keeps_ref() {
         // The new missing-key error must NOT fire when the upstream
-        // binding itself isn't loaded yet (e.g. plan-time before the
-        // upstream apply has run). The resolver should keep the ref so
-        // `resolve_refs_for_plan` can stamp it as
-        // `Unknown(UpstreamExport)`. Guards against a future refactor that
+        // binding itself is not in the resolver's input view. Keep the ref
+        // until the caller installs bindings. This guards against a refactor that
         // hoists the subscript walk above the binding-presence check.
         let mut resources = vec![make_resource(
             "policy",
@@ -4634,7 +4365,12 @@ mod tests {
         remote_bindings.insert("network".to_string(), HashMap::new());
 
         assert_eq!(
-            resolve_refs_for_plan_legacy(&mut resources, &HashMap::new(), &remote_bindings, &[]),
+            resolve_refs_with_state_and_remote_legacy(
+                &mut resources,
+                &HashMap::new(),
+                &remote_bindings,
+                &[]
+            ),
             Err(ResolutionError::MissingUpstreamExport {
                 binding: "network".into(),
                 export: "vpc".into(),
@@ -4674,94 +4410,6 @@ mod tests {
         );
     }
 
-    /// Bare-binding refs into an upstream_state binding must also be
-    /// stamped — `let v = bootstrap` (no `.attr`) parses as
-    /// `Value::BindingRef { binding: "bootstrap" }` since #2856.
-    /// Without a dedicated arm in `stamp_unresolved_upstream`, the
-    /// `BindingRef` would slip past the marker and surface in plan
-    /// display as a plain identifier instead of the
-    /// `(known after upstream apply: bootstrap)` form. #2876.
-    #[test]
-    fn test_resolve_refs_for_plan_stamps_upstream_all_exports_ref() {
-        use crate::resource::ApplyTimeUnknown;
-        let mut resources = vec![make_resource(
-            "consumer",
-            None,
-            vec![(
-                "raw",
-                Value::Deferred(DeferredValue::BindingRef {
-                    binding: absolute_binding("bootstrap"),
-                }),
-            )],
-        )];
-        let mut remote_bindings: HashMap<String, HashMap<String, Value>> = HashMap::new();
-        remote_bindings.insert("bootstrap".to_string(), HashMap::new());
-
-        resolve_refs_for_plan_legacy(&mut resources, &HashMap::new(), &remote_bindings, &[])
-            .unwrap();
-
-        match resources[0].get_attr("raw") {
-            Some(Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamAllExports { binding },
-            ))) => {
-                assert_eq!(binding.as_str(), "bootstrap");
-            }
-            other => panic!(
-                "expected Value::Unknown(UpstreamAllExports), got {:?}",
-                other
-            ),
-        }
-    }
-
-    /// `UpstreamAllExports` unknowns nested inside a `List` must reach the
-    /// stamping arm via the existing recursion. Locks in the recursive
-    /// contract symmetrically with the `UpstreamExport`-inside-list test
-    /// above. #2876.
-    #[test]
-    fn test_resolve_refs_for_plan_stamps_upstream_all_exports_inside_list() {
-        use crate::resource::ApplyTimeUnknown;
-        let mut resources = vec![make_resource(
-            "consumer",
-            None,
-            vec![(
-                "raws",
-                Value::Concrete(ConcreteValue::List(vec![
-                    Value::Deferred(DeferredValue::BindingRef {
-                        binding: absolute_binding("bootstrap"),
-                    }),
-                    Value::Deferred(DeferredValue::BindingRef {
-                        binding: absolute_binding("secondary"),
-                    }),
-                ])),
-            )],
-        )];
-        let mut remote_bindings: HashMap<String, HashMap<String, Value>> = HashMap::new();
-        remote_bindings.insert("bootstrap".to_string(), HashMap::new());
-        remote_bindings.insert("secondary".to_string(), HashMap::new());
-
-        resolve_refs_for_plan_legacy(&mut resources, &HashMap::new(), &remote_bindings, &[])
-            .unwrap();
-
-        match resources[0].get_attr("raws") {
-            Some(crate::resource::Value::Concrete(crate::resource::ConcreteValue::List(items))) => {
-                assert_eq!(items.len(), 2);
-                let bindings: Vec<&str> = items
-                    .iter()
-                    .map(|v| match v {
-                        crate::resource::Value::Deferred(
-                            crate::resource::DeferredValue::Unknown(
-                                ApplyTimeUnknown::UpstreamAllExports { binding },
-                            ),
-                        ) => binding.as_str(),
-                        other => panic!("expected UpstreamAllExports, got {:?}", other),
-                    })
-                    .collect();
-                assert_eq!(bindings, vec!["bootstrap", "secondary"]);
-            }
-            other => panic!("expected List, got {:?}", other),
-        }
-    }
-
     /// Refs to non-upstream bindings must not be marked, so existing
     /// diagnostics for in-DSL `let` typos keep working.
     #[test]
@@ -4776,8 +4424,13 @@ mod tests {
         )];
         let remote_bindings: HashMap<String, HashMap<String, Value>> = HashMap::new();
 
-        resolve_refs_for_plan_legacy(&mut resources, &HashMap::new(), &remote_bindings, &[])
-            .unwrap();
+        resolve_refs_with_state_and_remote_legacy(
+            &mut resources,
+            &HashMap::new(),
+            &remote_bindings,
+            &[],
+        )
+        .unwrap();
 
         assert!(matches!(
             resources[0].get_attr("vpc_id"),
@@ -4812,7 +4465,12 @@ mod tests {
         remote_bindings.insert("network".to_string(), HashMap::new());
 
         assert_eq!(
-            resolve_refs_for_plan_legacy(&mut resources, &HashMap::new(), &remote_bindings, &[]),
+            resolve_refs_with_state_and_remote_legacy(
+                &mut resources,
+                &HashMap::new(),
+                &remote_bindings,
+                &[]
+            ),
             Err(ResolutionError::MissingUpstreamExport {
                 binding: "network".into(),
                 export: "public_sg".into(),
@@ -4839,7 +4497,12 @@ mod tests {
         remote_bindings.insert("network".to_string(), HashMap::new());
 
         assert_eq!(
-            resolve_refs_for_plan_legacy(&mut resources, &HashMap::new(), &remote_bindings, &[]),
+            resolve_refs_with_state_and_remote_legacy(
+                &mut resources,
+                &HashMap::new(),
+                &remote_bindings,
+                &[]
+            ),
             Err(ResolutionError::MissingUpstreamExport {
                 binding: "network".into(),
                 export: "vpc".into(),
@@ -4874,7 +4537,12 @@ mod tests {
         remote_bindings.insert("network".to_string(), HashMap::new());
 
         assert_eq!(
-            resolve_refs_for_plan_legacy(&mut resources, &HashMap::new(), &remote_bindings, &[]),
+            resolve_refs_with_state_and_remote_legacy(
+                &mut resources,
+                &HashMap::new(),
+                &remote_bindings,
+                &[]
+            ),
             Err(ResolutionError::MissingUpstreamExport {
                 binding: "network".into(),
                 export: "vpc".into(),

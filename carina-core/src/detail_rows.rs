@@ -1063,10 +1063,7 @@ pub fn build_detail_rows_by_instance<S, V: crate::resource::PlanValueKind>(
             )
         }
         Effect::Import { identifier, .. } => {
-            // carina#3329: the identifier is carried as a `Value` so a
-            // deferred upstream-state reference inside a `"${X.attr}|…"`
-            // interpolation renders as `(known after upstream apply: …)`
-            // instead of being silently substituted to empty.
+            // Keep deferred identifier expressions visible in plan details.
             // `format_import_identifier` prints concrete identifiers bare
             // and falls back to the structured canonical value formatter
             // shape only for the deferred / interpolation case.

@@ -1338,11 +1338,9 @@ async fn unequal_raw_references_compare_only_canonical_identity_and_preserve_raw
 #[tokio::test]
 async fn unknown_and_deferred_reference_values_are_not_resolved() {
     for unknown in [
-        Value::Deferred(DeferredValue::Unknown(
-            ApplyTimeUnknown::UpstreamAllExports {
-                binding: crate::resource::absolute_binding_address_for_test("upstream"),
-            },
-        )),
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            crate::resource::PendingReRead::not_found(),
+        ))),
         Value::root_resource_ref("producer", "key", Vec::new()),
     ] {
         for desired_unknown in [true, false] {

@@ -464,8 +464,6 @@ pub enum SubstitutionKind {
 pub enum PendingReason {
     ResourceSelection,
     BindingSelection,
-    UpstreamExport,
-    UpstreamAllExports,
     ReadBack,
     ModuleArgument,
     FunctionParameter,
@@ -495,7 +493,7 @@ pub enum OperandStep {
 pub enum WaitOn<B: BindingAddress = AbsoluteBindingAddress> {
     Resource(AccessPath<B>),
     Binding(B),
-    Unknown(ApplyTimeUnknown<B>),
+    Unknown(ApplyTimeUnknown),
     Substitution(SubstitutionKind),
     Evaluation(EvaluationKind),
 }
@@ -3006,19 +3004,12 @@ fn classify_value<
             reference_phase(cx, binding, None, pos)?,
             PendingReason::BindingSelection,
         )),
-        Value::Deferred(DeferredValue::Unknown(unknown)) => {
-            let reason = match unknown {
-                ApplyTimeUnknown::UpstreamExport { .. } => PendingReason::UpstreamExport,
-                ApplyTimeUnknown::UpstreamAllExports { .. } => PendingReason::UpstreamAllExports,
-                ApplyTimeUnknown::PendingReRead(_) => PendingReason::ReadBack,
-            };
-            Ok(pending(
-                value,
-                WaitOn::Unknown(unknown.clone()),
-                Phase::Apply,
-                reason,
-            ))
-        }
+        Value::Deferred(DeferredValue::Unknown(unknown)) => Ok(pending(
+            value,
+            WaitOn::Unknown(unknown.clone()),
+            Phase::Apply,
+            PendingReason::ReadBack,
+        )),
         Value::Deferred(DeferredValue::Placeholder(slot)) => {
             let kind = slot.substitution_kind();
             if pos.lexical_body
@@ -3477,21 +3468,11 @@ mod classification_contract {
         use crate::{
             builtins::BuiltinFunction,
             integer_arithmetic::{IntegerOp, IntegerOperatorSpan, evaluate_integer_values},
-            resource::{AccessMissPolicy, AccessPath, PathSegment},
+            resource::{AccessMissPolicy, PathSegment},
         };
-        let unknowns: Vec<V> = vec![
-            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-                path: AccessPath::new("up", "items"),
-            })),
-            Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamAllExports {
-                    binding: RelativeBindingName::new("up"),
-                },
-            )),
-            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
-                PendingReRead::not_found(),
-            ))),
-        ];
+        let unknowns: Vec<V> = vec![Value::Deferred(DeferredValue::Unknown(
+            ApplyTimeUnknown::PendingReRead(PendingReRead::not_found()),
+        ))];
         for value in &unknowns {
             let Classification::Pending(value) = value
                 .knowledge(&KnowledgeContext::validation())
