@@ -98,7 +98,6 @@ async fn issue_4304_3a_review2_read_only_validation_preserves_authored_defaults(
         &project,
         &context,
         validated.context().schemas(),
-        crate::commands::plan::UpstreamMissingStatePolicy::Strict,
     )
     .await
     .unwrap();
@@ -15563,7 +15562,6 @@ exports { team_prefix: String = "x" }"#,
             &carina_core::paths::ResolvedPath::new(&consumer_dir).unwrap(),
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &mut cycle_guard,
-            crate::commands::plan::UpstreamMissingStatePolicy::Lenient,
         )
         .await
         .expect("upstream state fixture must load");

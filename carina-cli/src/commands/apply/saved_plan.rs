@@ -20,9 +20,8 @@ use super::{ApplyTarget, saved_plan_secret_rehydration_error};
 use crate::commands::plan::{
     DecodedPlanFile, MovedOrigins, PlanSchemaReferences, PlanWaitBinding, PreparedPlanIdentityData,
     RecordedProviderArtifact, RecordedProviderScopes, ReloadedCurrentStateEntry, ReloadedPlanFile,
-    ResolvedProviderInputs, SavedPlanResource, UnresolvedReloadedPlanFile,
-    UpstreamMissingStatePolicy, UpstreamSource, prepare_plan_identity_and_provider_inputs,
-    recorded_provider_artifacts,
+    ResolvedProviderInputs, SavedPlanResource, UnresolvedReloadedPlanFile, UpstreamSource,
+    prepare_plan_identity_and_provider_inputs, recorded_provider_artifacts,
 };
 use crate::error::{
     AppError, SavedPlanProviderArtifactDifference, SavedPlanProviderArtifactMismatchError,
@@ -552,7 +551,6 @@ pub(super) async fn prepare_current_candidates(
         state_file,
         base_dir,
         provider_context,
-        UpstreamMissingStatePolicy::Strict,
     )
     .await?;
     Ok((
@@ -2496,7 +2494,6 @@ mod tests {
                     &base,
                     context.context().provider_context().as_provider_context(),
                     context.context().schemas(),
-                    crate::commands::plan::UpstreamMissingStatePolicy::Strict,
                 )
                 .await
                 .unwrap();

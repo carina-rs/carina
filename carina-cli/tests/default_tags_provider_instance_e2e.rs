@@ -368,7 +368,7 @@ fn apply_updates_default_tags_without_persisting_host_metadata() {
 }
 
 #[test]
-fn issue_4304_3a_review3_plain_plan_warns_when_missing_upstream_default_is_omitted() {
+fn issue_4304_3a_review3_plain_plan_rejects_missing_upstream_default() {
     let root = tempfile::tempdir().expect("create temporary root");
     let project = root.path().join("project");
     let missing = root.path().join("missing");
@@ -400,22 +400,14 @@ mock.test.resource {
 
     assert_success(&run_cli(&project, &["init", "."]), "init");
     let output = run_cli(&project, &["plan", "."]);
-    assert_success(&output, "plain plan");
+    assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("WARN"),
-        "expected warning-level omission: {stderr}"
+        stderr.contains("upstream_state 'mgmt': no state found at"),
+        "{stderr}"
     );
-    for part in ["mock", "default_tags.Owner", "mgmt"] {
-        assert!(
-            stderr.contains(part),
-            "missing omission context {part}: {stderr}"
-        );
-    }
-    assert!(
-        !stderr.contains("ERROR"),
-        "preview omission is a warning: {stderr}"
-    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Execution Plan:"));
+    assert!(!project.join("carina.state.json").exists());
 }
 
 #[test]
@@ -440,35 +432,20 @@ fn issue_4304_3a_review4_default_tag_diagnostics_only_name_referenced_missing_up
     fs::write(project.join("main.crn"), "backend local { path = 'carina.state.json' }\nlet mgmt = upstream_state { source = '../used' }\nlet unrelated = upstream_state { source = '../unrelated' }\nmock.test.resource { name = 'tagged' }\n").unwrap();
     assert_success(&run_cli(&project, &["init", "."]), "init");
 
-    let preview = run_cli(&project, &["plan", "."]);
-    assert_success(&preview, "plain plan");
-    let stderr = String::from_utf8_lossy(&preview.stderr);
-    let warning = stderr
-        .lines()
-        .find(|line| line.contains("omitting default_tags.Owner"))
-        .expect("preview must report the omitted default");
-    assert!(warning.contains("mgmt"), "{warning}");
-    assert!(
-        !warning.contains("unrelated"),
-        "tag warning named an unrelated upstream: {warning}"
-    );
-
-    let saved = run_cli(&project, &["plan", "--out", "plan.json", "."]);
-    assert!(
-        !saved.status.success(),
-        "missing default must prevent saving"
-    );
-    let stderr = String::from_utf8_lossy(&saved.stderr);
-    let diagnostic = stderr
-        .lines()
-        .find(|line| line.contains("default_tags.Owner"))
-        .expect("strict plan must name the unresolved default");
-    assert!(diagnostic.contains("mgmt"), "{diagnostic}");
-    assert!(
-        !diagnostic.contains("unrelated"),
-        "tag error named an unrelated upstream: {diagnostic}"
-    );
+    for args in [vec!["plan", "."], vec!["plan", "--out", "plan.json", "."]] {
+        let output = run_cli(&project, &args);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let diagnostic = stderr
+            .lines()
+            .find(|line| line.contains("no state found at"))
+            .expect("plan must fail at the first missing upstream state");
+        assert!(diagnostic.contains("upstream_state 'mgmt'"), "{diagnostic}");
+        assert!(!diagnostic.contains("unrelated"), "{diagnostic}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("Execution Plan:"));
+    }
     assert!(!project.join("plan.json").exists());
+    assert!(!project.join("carina.state.json").exists());
 }
 
 #[test]

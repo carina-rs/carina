@@ -36,7 +36,7 @@ fn write_common_files(dir: &Path) {
 }
 
 #[test]
-fn unresolved_upstream_builtin_arguments_stay_deferred() {
+fn upstream_builtin_arguments_require_saved_state() {
     let root = tempfile::tempdir().expect("create temporary root");
     let upstream = root.path().join("up");
     let downstream = root.path().join("down");
@@ -88,27 +88,29 @@ let piped = mock.test.resource {
     // its declared export has no state value for the downstream plan to read.
     assert_success(&run_cli(&downstream, &["init", "."]), "init downstream");
 
+    let missing = run_cli(&downstream, &["plan", "."]);
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("upstream_state 'network': no state found at"),
+        "{stderr}"
+    );
+    assert!(!String::from_utf8_lossy(&missing.stdout).contains("Execution Plan:"));
+    assert!(!downstream.join("carina.state.json").exists());
+
+    assert_success(&run_cli(&upstream, &["init", "."]), "init upstream");
+    assert_success(
+        &run_cli(&upstream, &["apply", "--auto-approve", "--lock=false", "."]),
+        "apply upstream",
+    );
     let plan = run_cli(&downstream, &["plan", "."]);
-    assert_success(&plan, "plan downstream");
+    assert_success(&plan, "plan downstream with saved upstream");
     let stdout = String::from_utf8_lossy(&plan.stdout);
     assert!(
-        !stdout.contains("Error") && !stdout.contains("got Unknown"),
-        "built-ins must not evaluate unknown upstream exports:\n{stdout}",
+        stdout.matches("name: 'VPC-ABC123'").count() >= 4,
+        "{stdout}"
     );
-
-    let deferred_upper = "name: upper((known after upstream apply: network.vpc_id))";
-    assert!(
-        stdout.matches(deferred_upper).count() >= 3,
-        "direct, let-bound, and piped calls must stay deferred:\n{stdout}",
-    );
-    for expected in [
-        "name: upper(lower((known after upstream apply: network.vpc_id)))",
-        "name: \"${upper((known after upstream apply: network.vpc_id))}-x\"",
-        "name: join('-', [(known after upstream apply: network.vpc_id), 'a'])",
-    ] {
-        assert!(
-            stdout.contains(expected),
-            "plan output must contain `{expected}`:\n{stdout}",
-        );
+    for expected in ["name: 'VPC-ABC123-x'", "name: 'vpc-abc123-a'"] {
+        assert!(stdout.contains(expected), "missing {expected}: {stdout}");
     }
 }

@@ -438,21 +438,19 @@ fn valid_upstream_exports_load_unchanged_in_directory_plan() {
 }
 
 #[test]
-fn missing_upstream_state_still_warns_and_stays_unknown_in_directory_plan() {
+fn missing_upstream_state_fails_at_load_in_directory_plan() {
     let root = tempfile::tempdir().unwrap();
     let (upstream, downstream) = write_fixture(root.path());
     let output = run_cli(&downstream, &["plan", "."]);
-    let stdout = assert_success(&output, "plan missing upstream state");
+    assert!(!output.status.success(), "missing state must fail at load");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("Warning:") && stderr.contains("orgs") && stderr.contains("no state found"),
-        "missing state under Lenient must still warn:\n{stderr}",
+        stderr.contains("upstream_state 'orgs': no state found at"),
+        "{stderr}",
     );
-    assert!(
-        stdout.contains("known after upstream apply: orgs.count"),
-        "an omitted upstream binding must remain unknown:\n{stdout}",
-    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Execution Plan:"));
     assert!(!upstream.join("carina.state.json").exists());
+    assert!(!downstream.join("carina.state.json").exists());
 }
 
 #[test]

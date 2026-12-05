@@ -531,10 +531,7 @@ where
     )
     .expect("fixture deferred-for prelude must resolve");
 
-    // Insert every upstream binding — even when the state file is
-    // unreadable — so `resolve_refs_for_plan` knows the binding name
-    // and can stamp surviving refs as `(known after upstream apply: <ref>)`
-    // instead of leaving the raw dot-form (#2366).
+    // Fixture plans use the same missing-state contract as the CLI loader.
     let mut remote_bindings: carina_core::upstream_exports::AdmittedRemoteBindings =
         Default::default();
     for us in &parsed.upstream_states {
@@ -546,30 +543,28 @@ where
             .read()
             .ok()
             .map(|bytes| PublishedExports::from_state_bytes(&bytes))
-            .transpose()?;
+            .transpose()?
+            .ok_or_else(|| {
+                AppError::Config(format!(
+                    "upstream_state '{}': no state found at {}",
+                    us.binding,
+                    dir.display()
+                ))
+            })?;
         let bindings = carina_core::validation::deferred_types::with_session_for_test(
             &carina_core::parser::ProviderContext::new(runtime.environment().clone()),
             |session| {
-                match exports {
-                    Some(exports) => {
-                        carina_core::upstream_exports::ResolvedUpstreamSource::for_test(
-                            us.binding.as_str(),
-                            None,
-                        )
-                        .decode_and_admit(
-                            exports
-                                .values()
-                                .iter()
-                                .map(|(key, value)| (key.clone(), value)),
-                            session,
-                        )
-                    }
-                    None => carina_core::upstream_exports::ResolvedUpstreamSource::for_test(
-                        us.binding.as_str(),
-                        None,
-                    )
-                    .admit_snapshot(HashMap::new(), session),
-                }
+                carina_core::upstream_exports::ResolvedUpstreamSource::for_test(
+                    us.binding.as_str(),
+                    None,
+                )
+                .decode_and_admit(
+                    exports
+                        .values()
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value)),
+                    session,
+                )
                 .map_err(|error| AppError::UpstreamExportAdmission(Box::new(error)))
             },
         )?;

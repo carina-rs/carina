@@ -52,8 +52,8 @@ use super::{DriftCommand, verify_for_mutation};
 use crate::DetailLevel;
 use crate::commands::plan::{
     CheckExportsPreApplyInput, LivePlanFileValues, PlanFile, PlanFileDecodeError, ReloadedPlanFile,
-    ResolvedProviderInputs, SavedDataSourceValue, UpstreamMissingStatePolicy,
-    collect_historical_display_attributes, load_and_resolve_provider_configs,
+    ResolvedProviderInputs, SavedDataSourceValue, collect_historical_display_attributes,
+    load_and_resolve_provider_configs,
 };
 use crate::commands::shared::effect_execution::{
     execute_import_effects, execute_state_only_effects,
@@ -986,7 +986,6 @@ async fn verify_upstream_snapshot(
             provider_context,
             &mut cycle_guard,
             wiring.schemas(),
-            super::plan::UpstreamMissingStatePolicy::Strict,
             None,
         )
         .await
@@ -2394,15 +2393,7 @@ async fn load_apply_provider_inputs<E>(
     provider_context: &ProviderContext,
     schemas: &carina_core::schema::SchemaRegistry,
 ) -> Result<ResolvedProviderInputs, AppError> {
-    load_and_resolve_provider_configs(
-        runtime,
-        parsed,
-        base_dir,
-        provider_context,
-        schemas,
-        UpstreamMissingStatePolicy::Strict,
-    )
-    .await
+    load_and_resolve_provider_configs(runtime, parsed, base_dir, provider_context, schemas).await
 }
 
 async fn create_state_bucket_bootstrap_provider<R>(

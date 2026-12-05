@@ -5749,9 +5749,8 @@ pub async fn run_plan(
     .await
 }
 
-/// The output request is carried through provider resolution: only saveable
-/// output acquires strict configurations. Formatting and file destinations
-/// remain attached to those configurations through both save branches.
+/// The output request retains resolved provider configurations alongside
+/// formatting and file destinations through both save branches.
 enum PlanOutput<'a, C = ResolvedProviderConfigs> {
     Preview,
     Saveable {
@@ -5888,45 +5887,21 @@ pub(crate) async fn run_plan_using(
         .context()
         .provider_context()
         .with_runtime(provider_context);
-    // Resolve the single output decision. Preview resolution has a distinct
-    // result type; the resolved saveable variant carries strict configs.
-    let (provider_inputs, output): (_, PlanOutput<'_>) = match output_request {
-        PlanOutput::Saveable { json, file, .. } => {
-            let ResolvedProviderInputs {
-                configs,
-                remote_bindings,
-            } = load_and_resolve_provider_configs(
-                validated_config.context().runtime(),
-                validated_config.resources().parsed(),
-                base_dir,
-                &catalog,
-                validated_config.context().schemas(),
-                UpstreamMissingStatePolicy::Lenient,
-            )
-            .await?;
-            (
-                ResolvedProviderInputs {
-                    configs: carina_core::parser::PlanPreviewProviderConfigs::from(&configs),
-                    remote_bindings,
-                },
-                PlanOutput::Saveable {
-                    provider_configs: configs,
-                    json,
-                    file,
-                },
-            )
-        }
-        PlanOutput::Preview => (
-            load_and_resolve_plan_preview_provider_configs(
-                validated_config.context().runtime(),
-                validated_config.resources().parsed(),
-                base_dir,
-                &catalog,
-                validated_config.context().schemas(),
-            )
-            .await?,
-            PlanOutput::Preview,
-        ),
+    let provider_inputs = load_and_resolve_provider_configs(
+        validated_config.context().runtime(),
+        validated_config.resources().parsed(),
+        base_dir,
+        &catalog,
+        validated_config.context().schemas(),
+    )
+    .await?;
+    let output: PlanOutput<'_> = match output_request {
+        PlanOutput::Saveable { json, file, .. } => PlanOutput::Saveable {
+            provider_configs: provider_inputs.configs().clone(),
+            json,
+            file,
+        },
+        PlanOutput::Preview => PlanOutput::Preview,
     };
     if !refresh {
         eprintln!(
@@ -6276,9 +6251,8 @@ fn write_plan_artifacts(
     Ok(rendered_inline_image)
 }
 
-/// Strict identity and provider-input preparation for apply and saved-plan
-/// secret verification. Display planning uses the same identity reconciliation
-/// before selecting its distinct preview configuration route.
+/// Identity and provider-input preparation for apply and saved-plan
+/// secret verification. Display planning uses the same loading contract.
 pub(crate) struct PreparedPlanIdentityData {
     pub(crate) state_blocks: crate::wiring::StateBlockResolution,
     pub(crate) provider_inputs: ResolvedProviderInputs,
@@ -6289,7 +6263,6 @@ pub(crate) async fn prepare_plan_identity_and_provider_inputs(
     state_file: &mut Option<StateFile>,
     base_dir: &ResolvedPath,
     provider_context: &ProviderContext,
-    upstream_policy: UpstreamMissingStatePolicy,
 ) -> Result<PreparedPlanIdentityData, AppError> {
     let state_blocks = validated_config.reconcile_identities_with_state(state_file);
 
@@ -6302,7 +6275,6 @@ pub(crate) async fn prepare_plan_identity_and_provider_inputs(
             .provider_context()
             .with_runtime(provider_context),
         validated_config.context().schemas(),
-        upstream_policy,
     )
     .await?;
 
@@ -6491,19 +6463,6 @@ pub(crate) fn seed_cycle_guard(base_dir: &ResolvedPath) -> HashSet<CanonicalPath
     HashSet::from([base_dir.identity()])
 }
 
-/// How a missing upstream state file is handled while loading upstreams.
-/// `apply` and recursive walks for cycle detection use [`Strict`] (error);
-/// `plan` uses [`Lenient`] so a missing state demotes to a warning and
-/// the upstream binding is recorded with no values (#2366).
-///
-/// [`Strict`]: UpstreamMissingStatePolicy::Strict
-/// [`Lenient`]: UpstreamMissingStatePolicy::Lenient
-#[derive(Clone, Copy)]
-pub(crate) enum UpstreamMissingStatePolicy {
-    Strict,
-    Lenient,
-}
-
 /// Provider configs and upstream values from one admitted snapshot. The config
 /// parameter keeps read/delete results distinct from desired-input results.
 pub(crate) struct ResolvedProviderInputs<C = ResolvedProviderConfigs> {
@@ -6548,7 +6507,6 @@ pub(crate) async fn load_and_resolve_provider_configs<E>(
     base_dir: &ResolvedPath,
     provider_context: &ProviderContext,
     schemas: &carina_core::schema::SchemaRegistry,
-    policy: UpstreamMissingStatePolicy,
 ) -> Result<ResolvedProviderInputs, AppError> {
     crate::wiring::settle_type_checks(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
@@ -6561,7 +6519,6 @@ pub(crate) async fn load_and_resolve_provider_configs<E>(
                     provider_context,
                     &mut seed_cycle_guard(base_dir),
                     schemas,
-                    policy,
                     None,
                     &parsed
                         .resources
@@ -6590,59 +6547,8 @@ pub(crate) async fn load_and_resolve_provider_configs<E>(
     )
 }
 
-/// Display-only resolution has no saved-plan or execution conversion.
-async fn load_and_resolve_plan_preview_provider_configs<E>(
-    runtime: &crate::runtime::CommandRuntime,
-    parsed: &carina_core::parser::ExpandedFile<E>,
-    base_dir: &ResolvedPath,
-    provider_context: &ProviderContext,
-    schemas: &carina_core::schema::SchemaRegistry,
-) -> Result<ResolvedProviderInputs<carina_core::parser::PlanPreviewProviderConfigs>, AppError> {
-    crate::wiring::settle_type_checks(
-        carina_core::validation::deferred_types::TypeCheckSession::run_async(
-            provider_context,
-            async |session| {
-                let remote_bindings = load_selected_upstream_states_with_authored_payloads(
-                    runtime,
-                    &parsed.upstream_states,
-                    base_dir,
-                    provider_context,
-                    &mut seed_cycle_guard(base_dir),
-                    schemas,
-                    UpstreamMissingStatePolicy::Lenient,
-                    None,
-                    &parsed
-                        .resources
-                        .iter()
-                        .flat_map(|resource| resource.attributes.values().cloned())
-                        .chain(
-                            parsed
-                                .data_sources
-                                .iter()
-                                .flat_map(|source| source.attributes.values().cloned()),
-                        )
-                        .collect::<Vec<_>>(),
-                )
-                .await?;
-                let configs = carina_core::parser::PlanPreviewProviderConfigs::resolve_with_remote(
-                    parsed,
-                    &remote_bindings,
-                    session,
-                )
-                .map_err(provider_config_resolution_error)?;
-                Ok(ResolvedProviderInputs {
-                    configs,
-                    remote_bindings,
-                })
-            },
-        )
-        .await,
-        AppError::Validation,
-    )
-}
-
 /// Read/delete commands load only construction-attribute upstreams. This entry
-/// cannot return desired configurations or select the plan omission policy.
+/// cannot return desired configurations.
 pub(crate) async fn load_and_resolve_read_only_provider_configs<E>(
     runtime: &crate::runtime::CommandRuntime,
     parsed: &carina_core::parser::ExpandedFile<E>,
@@ -6661,7 +6567,6 @@ pub(crate) async fn load_and_resolve_read_only_provider_configs<E>(
                     provider_context,
                     &mut seed_cycle_guard(base_dir),
                     schemas,
-                    UpstreamMissingStatePolicy::Strict,
                 )
                 .await?;
                 let configs = carina_core::parser::ReadOnlyProviderConfigs::resolve_with_remote(
@@ -6702,7 +6607,6 @@ async fn load_provider_referenced_upstream_states<E>(
     provider_context: &ProviderContext,
     cycle_guard: &mut HashSet<CanonicalPath>,
     schemas: &carina_core::schema::SchemaRegistry,
-    policy: UpstreamMissingStatePolicy,
 ) -> Result<AdmittedRemoteBindings, AppError> {
     let mut remote_bindings = AdmittedRemoteBindings::new();
     for referenced in provider_referenced_upstream_states(parsed) {
@@ -6718,7 +6622,6 @@ async fn load_provider_referenced_upstream_states<E>(
             provider_context,
             cycle_guard,
             schemas,
-            policy,
             keys.as_ref(),
         )
         .await
@@ -6925,13 +6828,7 @@ fn provider_referenced_upstream_states<E>(
 /// being resolved. An upstream whose source canonicalizes to a path already in
 /// the guard is a cycle (A → B → A) and produces an error naming the path.
 ///
-/// `policy` controls only the "state file is missing" case and propagates
-/// through the recursive cycle-walk so a chained upstream (A → B → C) that
-/// is partially unapplied still produces warnings + display markers under
-/// `Lenient` instead of a hard error. Cycle detection, source-path
-/// resolution failures, upstream `.crn` parse errors, and backend I/O
-/// errors remain hard errors regardless — they indicate structural
-/// problems the user must fix before plan output can mean anything.
+/// A missing state file is an error for every command using this loader.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn load_selected_upstream_states<B: carina_core::resource::BindingAddress>(
     runtime: &crate::runtime::CommandRuntime,
@@ -6940,7 +6837,6 @@ pub(crate) async fn load_selected_upstream_states<B: carina_core::resource::Bind
     provider_context: &ProviderContext,
     cycle_guard: &mut HashSet<CanonicalPath>,
     schemas: &carina_core::schema::SchemaRegistry,
-    policy: UpstreamMissingStatePolicy,
     selected_keys: Option<&HashSet<carina_core::resource::DependencyKey<String>>>,
 ) -> Result<AdmittedRemoteBindings, crate::error::UpstreamLoadFailure> {
     load_selected_upstream_states_with_authored_payloads(
@@ -6950,7 +6846,6 @@ pub(crate) async fn load_selected_upstream_states<B: carina_core::resource::Bind
         provider_context,
         cycle_guard,
         schemas,
-        policy,
         selected_keys,
         &[],
     )
@@ -6967,11 +6862,9 @@ async fn load_selected_upstream_states_with_authored_payloads<
     provider_context: &ProviderContext,
     cycle_guard: &mut HashSet<CanonicalPath>,
     schemas: &carina_core::schema::SchemaRegistry,
-    policy: UpstreamMissingStatePolicy,
     selected_keys: Option<&HashSet<carina_core::resource::DependencyKey<String>>>,
     authored: &[Value],
 ) -> Result<AdmittedRemoteBindings, crate::error::UpstreamLoadFailure> {
-    let color_mode = runtime.color_mode();
     let mut result = AdmittedRemoteBindings::new();
 
     for us in upstream_states {
@@ -7014,8 +6907,8 @@ async fn load_selected_upstream_states_with_authored_payloads<
                 },
             )))
         })?;
-        match (published_exports, policy) {
-            (Some(exports), _) => {
+        match published_exports {
+            Some(exports) => {
                 let exports = crate::wiring::settle_upstream_admission(
                     carina_core::validation::deferred_types::TypeCheckSession::run(
                         provider_context,
@@ -7038,26 +6931,13 @@ async fn load_selected_upstream_states_with_authored_payloads<
                 )?;
                 result.insert(metadata.binding().to_owned(), exports);
             }
-            (None, UpstreamMissingStatePolicy::Strict) => {
+            None => {
                 return Err(AppError::Config(format!(
                     "upstream_state '{}': no state found at {}",
                     us.binding,
                     source_abs.display()
                 ))
                 .into());
-            }
-            (None, UpstreamMissingStatePolicy::Lenient) => {
-                let msg = format!(
-                    "Warning: upstream_state '{}': no state found at {}; \
-                     dependent values will display as `(known after upstream apply: ...)`",
-                    us.binding,
-                    source_abs.display()
-                );
-                eprintln!("{}", msg.yellow(color_mode));
-                // Omit the binding entirely. In the typed resolver, a loaded
-                // empty export map is complete (`Absent`) while no snapshot is
-                // available yet is `Unknown`; representing both as an empty
-                // map would make `??` select its default too early.
             }
         }
     }
@@ -7123,7 +7003,6 @@ pub(crate) async fn load_upstream_states<B: carina_core::resource::BindingAddres
     base_dir: &ResolvedPath,
     provider_context: &ProviderContext,
     cycle_guard: &mut HashSet<CanonicalPath>,
-    policy: UpstreamMissingStatePolicy,
 ) -> Result<AdmittedRemoteBindings, AppError> {
     load_selected_upstream_states(
         runtime,
@@ -7132,7 +7011,6 @@ pub(crate) async fn load_upstream_states<B: carina_core::resource::BindingAddres
         provider_context,
         cycle_guard,
         &carina_core::schema::SchemaRegistry::new(),
-        policy,
         None,
     )
     .await
@@ -7142,7 +7020,7 @@ pub(crate) async fn load_upstream_states<B: carina_core::resource::BindingAddres
 /// Resolve an upstream's backend: parse its `.crn`, walk its own upstream
 /// chain (cycle detection only — never state I/O — see
 /// carina-rs/carina#2608), then build the backend honoring local-path
-/// anchoring. Shared between strict and lenient upstream loaders.
+/// anchoring.
 async fn build_upstream_backend(
     runtime: &crate::runtime::CommandRuntime,
     identity: &carina_core::upstream_exports::UpstreamSourceIdentity,
@@ -7319,7 +7197,6 @@ mod load_upstream_states_tests {
                 &context,
                 &mut seed_cycle_guard(&base),
                 wiring.schemas(),
-                UpstreamMissingStatePolicy::Strict,
                 None,
             )
             .await
@@ -7396,7 +7273,6 @@ mod load_upstream_states_tests {
                     &context,
                     &mut seed_cycle_guard(&base),
                     wiring.schemas(),
-                    UpstreamMissingStatePolicy::Strict,
                     None,
                 )
                 .await
@@ -7429,19 +7305,12 @@ mod load_upstream_states_tests {
                 ("retired", serde_json::json!(["legacy", null])),
             ],
         );
-        for policy in [
-            UpstreamMissingStatePolicy::Strict,
-            UpstreamMissingStatePolicy::Lenient,
-        ] {
-            let loaded = load_upstream_admission_fixture(dir.path(), policy)
-                .await
-                .unwrap();
-            assert_eq!(loaded["orgs"].len(), 1);
-            assert_eq!(
-                loaded["orgs"]["count"],
-                Value::Concrete(ConcreteValue::Int(42))
-            );
-        }
+        let loaded = load_upstream_admission_fixture(dir.path()).await.unwrap();
+        assert_eq!(loaded["orgs"].len(), 1);
+        assert_eq!(
+            loaded["orgs"]["count"],
+            Value::Concrete(ConcreteValue::Int(42))
+        );
     }
 
     #[tokio::test]
@@ -7466,19 +7335,14 @@ mod load_upstream_states_tests {
                     ("legacy", serde_json::json!(true)),
                 ],
             );
-            for policy in [
-                UpstreamMissingStatePolicy::Strict,
-                UpstreamMissingStatePolicy::Lenient,
-            ] {
-                let loaded = load_upstream_admission_fixture(dir.path(), policy)
-                    .await
-                    .expect("unavailable source declarations leave values for consumer checks");
-                assert_eq!(loaded["orgs"].len(), 2);
-                assert_eq!(
-                    loaded["orgs"]["count"],
-                    Value::Concrete(ConcreteValue::String("unchecked value".into()))
-                );
-            }
+            let loaded = load_upstream_admission_fixture(dir.path())
+                .await
+                .expect("unavailable source declarations leave values for consumer checks");
+            assert_eq!(loaded["orgs"].len(), 2);
+            assert_eq!(
+                loaded["orgs"]["count"],
+                Value::Concrete(ConcreteValue::String("unchecked value".into()))
+            );
         }
     }
 
@@ -7502,7 +7366,6 @@ mod load_upstream_states_tests {
             &context,
             &mut HashSet::new(),
             &schemas,
-            UpstreamMissingStatePolicy::Strict,
             None,
         )
         .await
@@ -7521,7 +7384,6 @@ mod load_upstream_states_tests {
             &context,
             &mut HashSet::new(),
             &schemas,
-            UpstreamMissingStatePolicy::Strict,
             None,
         )
         .await
@@ -7539,7 +7401,6 @@ mod load_upstream_states_tests {
                 &context,
                 &mut HashSet::new(),
                 &schemas,
-                UpstreamMissingStatePolicy::Strict,
                 None,
             )
             .await
@@ -7624,7 +7485,6 @@ mod load_upstream_states_tests {
             &base,
             &context,
             &schemas,
-            UpstreamMissingStatePolicy::Strict,
         )
         .await
         .unwrap();
@@ -7722,7 +7582,6 @@ mod load_upstream_states_tests {
             &ResolvedPath::new(dir.path().parent().unwrap()).unwrap(),
             &context,
             &mut HashSet::new(),
-            UpstreamMissingStatePolicy::Strict,
         )
         .await
         .unwrap();
@@ -7774,7 +7633,6 @@ mod load_upstream_states_tests {
                 warm_context,
                 &mut HashSet::new(),
                 &carina_core::schema::SchemaRegistry::new(),
-                UpstreamMissingStatePolicy::Strict,
                 None,
             )
             .await
@@ -7787,7 +7645,6 @@ mod load_upstream_states_tests {
                 &context,
                 &mut HashSet::new(),
                 wiring.schemas(),
-                UpstreamMissingStatePolicy::Strict,
                 None,
             )
             .await
@@ -7865,7 +7722,6 @@ mod load_upstream_states_tests {
             &context,
             &mut HashSet::new(),
             wiring.schemas(),
-            UpstreamMissingStatePolicy::Strict,
             None,
         )
         .await
@@ -7880,7 +7736,6 @@ mod load_upstream_states_tests {
             &context,
             &mut HashSet::new(),
             wiring.schemas(),
-            UpstreamMissingStatePolicy::Strict,
             None,
         )
         .await
@@ -7964,7 +7819,6 @@ mod load_upstream_states_tests {
             &carina_core::paths::ResolvedPath::new(dir.path()).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &carina_core::schema::SchemaRegistry::new(),
-            UpstreamMissingStatePolicy::Strict,
         )
         .await
         {
@@ -8014,7 +7868,6 @@ mod load_upstream_states_tests {
             &carina_core::paths::ResolvedPath::new(dir.path()).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &carina_core::schema::SchemaRegistry::new(),
-            UpstreamMissingStatePolicy::Strict,
         )
         .await
         {
@@ -8192,7 +8045,6 @@ mod load_upstream_states_tests {
             &carina_core::paths::ResolvedPath::new(base_dir).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &mut HashSet::new(),
-            UpstreamMissingStatePolicy::Strict,
         )
         .await
         .unwrap();
@@ -8233,21 +8085,16 @@ mod load_upstream_states_tests {
         write_upstream_admission_source(dir.path(), "count: Int = seed");
         write_state(dir.path(), &[("count", serde_json::Value::Null)]);
 
-        for policy in [
-            UpstreamMissingStatePolicy::Strict,
-            UpstreamMissingStatePolicy::Lenient,
-        ] {
-            let bindings = load_upstream_admission_fixture(dir.path(), policy)
-                .await
-                .expect("a top-level null export means absence, not corruption");
-            let exports = bindings
-                .get("orgs")
-                .expect("an existing upstream snapshot must remain loaded");
-            assert!(
-                exports.is_empty(),
-                "a top-level null export must stay absent, got: {exports:?}",
-            );
-        }
+        let bindings = load_upstream_admission_fixture(dir.path())
+            .await
+            .expect("a top-level null export means absence, not corruption");
+        let exports = bindings
+            .get("orgs")
+            .expect("an existing upstream snapshot must remain loaded");
+        assert!(
+            exports.is_empty(),
+            "a top-level null export must stay absent, got: {exports:?}",
+        );
     }
 
     #[tokio::test]
@@ -8265,19 +8112,14 @@ mod load_upstream_states_tests {
                 ("retired", serde_json::json!("persisted-retired-value")),
             ],
         );
-        for policy in [
-            UpstreamMissingStatePolicy::Strict,
-            UpstreamMissingStatePolicy::Lenient,
-        ] {
-            let bindings = load_upstream_admission_fixture(dir.path(), policy)
-                .await
-                .expect("both declared exports must load before removing a declaration");
-            assert_eq!(bindings["orgs"].len(), 2);
-            assert_eq!(
-                bindings["orgs"]["retired"],
-                Value::Concrete(ConcreteValue::String("persisted-retired-value".into())),
-            );
-        }
+        let bindings = load_upstream_admission_fixture(dir.path())
+            .await
+            .expect("both declared exports must load before removing a declaration");
+        assert_eq!(bindings["orgs"].len(), 2);
+        assert_eq!(
+            bindings["orgs"]["retired"],
+            Value::Concrete(ConcreteValue::String("persisted-retired-value".into())),
+        );
 
         // Leave the persisted snapshot intact while removing its source declaration.
         fs::write(
@@ -8285,23 +8127,18 @@ mod load_upstream_states_tests {
             "exports { count: Int = seed }\n",
         )
         .unwrap();
-        for (name, policy) in [
-            ("Strict", UpstreamMissingStatePolicy::Strict),
-            ("Lenient", UpstreamMissingStatePolicy::Lenient),
-        ] {
-            let bindings = load_upstream_admission_fixture(dir.path(), policy)
-                .await
-                .expect("a stale undeclared upstream export key must not be an error");
-            assert_eq!(
-                bindings["orgs"]["count"],
-                Value::Concrete(ConcreteValue::Int(42))
-            );
-            assert!(
-                !bindings["orgs"].contains_key("retired"),
-                "stale undeclared upstream export 'orgs.retired' must be omitted without error; {name} installed {:?}",
-                bindings["orgs"],
-            );
-        }
+        let bindings = load_upstream_admission_fixture(dir.path())
+            .await
+            .expect("a stale undeclared upstream export key must not be an error");
+        assert_eq!(
+            bindings["orgs"]["count"],
+            Value::Concrete(ConcreteValue::Int(42))
+        );
+        assert!(
+            !bindings["orgs"].contains_key("retired"),
+            "stale undeclared upstream export 'orgs.retired' must be omitted without error; installed {:?}",
+            bindings["orgs"],
+        );
     }
 
     #[tokio::test]
@@ -8368,7 +8205,6 @@ mod load_upstream_states_tests {
 
     async fn load_upstream_admission_fixture(
         dir: &Path,
-        policy: UpstreamMissingStatePolicy,
     ) -> Result<AdmittedRemoteBindings, AppError> {
         load_upstream_states(
             &crate::test_support::TestCommandRuntime::new(),
@@ -8379,7 +8215,6 @@ mod load_upstream_states_tests {
             &ResolvedPath::new(dir.parent().unwrap()).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &mut HashSet::new(),
-            policy,
         )
         .await
     }
@@ -8397,39 +8232,29 @@ mod load_upstream_states_tests {
         // Prove the same declaration, backend and persisted envelope load
         // successfully before replacing only the export value.
         write_state(dir.path(), &[(key, valid.clone())]);
-        for policy in [
-            UpstreamMissingStatePolicy::Strict,
-            UpstreamMissingStatePolicy::Lenient,
-        ] {
-            let bindings = load_upstream_admission_fixture(dir.path(), policy)
-                .await
-                .expect("valid control must load before corrupting the export");
-            assert_eq!(bindings["orgs"].len(), 1);
-            assert_eq!(
-                PersistedExportValue::encode(&bindings["orgs"][key])
-                    .unwrap()
-                    .decoded_json(),
-                valid,
-            );
-        }
+        let bindings = load_upstream_admission_fixture(dir.path())
+            .await
+            .expect("valid control must load before corrupting the export");
+        assert_eq!(bindings["orgs"].len(), 1);
+        assert_eq!(
+            PersistedExportValue::encode(&bindings["orgs"][key])
+                .unwrap()
+                .decoded_json(),
+            valid,
+        );
 
         write_state(dir.path(), &[(key, invalid)]);
-        for (name, policy) in [
-            ("Strict", UpstreamMissingStatePolicy::Strict),
-            ("Lenient", UpstreamMissingStatePolicy::Lenient),
-        ] {
-            let error = load_upstream_admission_fixture(dir.path(), policy)
-                .await
-                .expect_err(
-                    "present invalid upstream export must fail before remote binding installation",
-                );
-            let message = crate::error::format_error_with_source_chain(&error);
-            for fragment in std::iter::once("orgs").chain(error_path.iter().copied()) {
-                assert!(
-                    message.contains(fragment),
-                    "{name} must name the upstream binding and export path {error_path:?}: {message}",
-                );
-            }
+        let error = load_upstream_admission_fixture(dir.path())
+            .await
+            .expect_err(
+                "present invalid upstream export must fail before remote binding installation",
+            );
+        let message = crate::error::format_error_with_source_chain(&error);
+        for fragment in std::iter::once("orgs").chain(error_path.iter().copied()) {
+            assert!(
+                message.contains(fragment),
+                "must name the upstream binding and export path {error_path:?}: {message}",
+            );
         }
     }
 
@@ -8457,29 +8282,24 @@ mod load_upstream_states_tests {
             ),
         ];
         write_state(dir.path(), &exports);
-        for policy in [
-            UpstreamMissingStatePolicy::Strict,
-            UpstreamMissingStatePolicy::Lenient,
-        ] {
-            let bindings = load_upstream_admission_fixture(dir.path(), policy)
-                .await
-                .expect("valid built-in export types must load");
-            assert_eq!(bindings.len(), 1);
-            assert_eq!(bindings["orgs"].len(), exports.len());
-            for (key, expected) in &exports {
-                assert_eq!(
-                    &PersistedExportValue::encode(&bindings["orgs"][*key])
-                        .unwrap()
-                        .decoded_json(),
-                    expected,
-                    "orgs.{key} must retain its persisted value",
-                );
-            }
+        let bindings = load_upstream_admission_fixture(dir.path())
+            .await
+            .expect("valid built-in export types must load");
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings["orgs"].len(), exports.len());
+        for (key, expected) in &exports {
+            assert_eq!(
+                &PersistedExportValue::encode(&bindings["orgs"][*key])
+                    .unwrap()
+                    .decoded_json(),
+                expected,
+                "orgs.{key} must retain its persisted value",
+            );
         }
     }
 
     #[tokio::test]
-    async fn load_upstream_states_preserves_finite_float_bits_under_both_policies() {
+    async fn load_upstream_states_preserves_finite_float_bits() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("exports.crn"),
@@ -8500,30 +8320,24 @@ mod load_upstream_states_tests {
                 dir.path(),
                 &[("ratio", serde_json::to_value(crate::finite(raw)).unwrap())],
             );
-            for policy in [
-                UpstreamMissingStatePolicy::Strict,
-                UpstreamMissingStatePolicy::Lenient,
-            ] {
-                let bindings = load_upstream_states(
-                    &crate::test_support::TestCommandRuntime::new(),
-                    &upstream_states,
-                    &ResolvedPath::new(dir.path().parent().unwrap()).unwrap(),
-                    &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-                    &mut HashSet::new(),
-                    policy,
-                )
-                .await
-                .unwrap();
-                let Value::Concrete(ConcreteValue::Float(value)) = bindings["orgs"]["ratio"] else {
-                    panic!("expected float")
-                };
-                assert_eq!(value.get().to_bits(), raw.to_bits());
-            }
+            let bindings = load_upstream_states(
+                &crate::test_support::TestCommandRuntime::new(),
+                &upstream_states,
+                &ResolvedPath::new(dir.path().parent().unwrap()).unwrap(),
+                &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+                &mut HashSet::new(),
+            )
+            .await
+            .unwrap();
+            let Value::Concrete(ConcreteValue::Float(value)) = bindings["orgs"]["ratio"] else {
+                panic!("expected float")
+            };
+            assert_eq!(value.get().to_bits(), raw.to_bits());
         }
     }
 
     #[tokio::test]
-    async fn load_upstream_states_rejects_float_overflow_under_both_policies_without_writing() {
+    async fn load_upstream_states_rejects_float_overflow_without_writing() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("main.crn"),
@@ -8542,23 +8356,17 @@ mod load_upstream_states_tests {
         for raw in ["1e999", "-1e999", "[1e999]", r#"{"nested":-1e999}"#] {
             let bytes = template.replace("\"RAW_FLOAT\"", raw).into_bytes();
             fs::write(&state_path, &bytes).unwrap();
-            for policy in [
-                UpstreamMissingStatePolicy::Strict,
-                UpstreamMissingStatePolicy::Lenient,
-            ] {
-                let error = load_upstream_states(
-                    &crate::test_support::TestCommandRuntime::new(),
-                    &upstream_states,
-                    &ResolvedPath::new(dir.path().parent().unwrap()).unwrap(),
-                    &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-                    &mut HashSet::new(),
-                    policy,
-                )
-                .await
-                .unwrap_err();
-                assert!(matches!(error, AppError::Backend(_)), "{error}");
-                assert_eq!(fs::read(&state_path).unwrap(), bytes);
-            }
+            let error = load_upstream_states(
+                &crate::test_support::TestCommandRuntime::new(),
+                &upstream_states,
+                &ResolvedPath::new(dir.path().parent().unwrap()).unwrap(),
+                &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+                &mut HashSet::new(),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(error, AppError::Backend(_)), "{error}");
+            assert_eq!(fs::read(&state_path).unwrap(), bytes);
         }
     }
 
@@ -8612,7 +8420,6 @@ mod load_upstream_states_tests {
             &carina_core::paths::ResolvedPath::new(dir.path().parent().unwrap()).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &mut HashSet::new(),
-            UpstreamMissingStatePolicy::Strict,
         )
         .await
         .unwrap();
@@ -8667,7 +8474,6 @@ mod load_upstream_states_tests {
             &carina_core::paths::ResolvedPath::new(dir.path().parent().unwrap()).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &mut HashSet::new(),
-            UpstreamMissingStatePolicy::Strict,
         )
         .await
         .expect("exports-only upstream read must ignore the future resource schema");
@@ -8710,7 +8516,6 @@ mod load_upstream_states_tests {
             &carina_core::paths::ResolvedPath::new(&dir_a).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &mut guard,
-            UpstreamMissingStatePolicy::Strict,
         )
         .await
         .unwrap_err();
@@ -8736,7 +8541,6 @@ mod load_upstream_states_tests {
             &carina_core::paths::ResolvedPath::new(temp.path()).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &mut guard,
-            UpstreamMissingStatePolicy::Strict,
         )
         .await
         .unwrap_err()
@@ -8775,7 +8579,6 @@ mod load_upstream_states_tests {
             &carina_core::paths::ResolvedPath::new(Path::new("/")).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &mut HashSet::new(),
-            UpstreamMissingStatePolicy::Strict,
         )
         .await
         .unwrap_err();
@@ -8786,9 +8589,7 @@ mod load_upstream_states_tests {
         );
     }
 
-    /// Strict policy with a parseable upstream that has *no* `carina.state.json`
-    /// must error with `"no state found at <path>"` — this is the contract
-    /// `apply` relies on (#2366).
+    /// A parseable upstream without state fails with the shared load error.
     #[tokio::test]
     async fn load_upstream_states_strict_errors_when_state_file_missing() {
         let dir = tempfile::tempdir().unwrap();
@@ -8810,7 +8611,6 @@ mod load_upstream_states_tests {
             &carina_core::paths::ResolvedPath::new(base_dir).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &mut HashSet::new(),
-            UpstreamMissingStatePolicy::Strict,
         )
         .await
         .unwrap_err();
@@ -8827,11 +8627,9 @@ mod load_upstream_states_tests {
         );
     }
 
-    /// Lenient policy with the same setup must NOT error. The unavailable
-    /// snapshot is omitted so resolution distinguishes it from a successfully
-    /// loaded upstream that exports no keys.
+    /// Missing snapshots must fail before an omitted binding can reach resolution.
     #[tokio::test]
-    async fn load_upstream_states_lenient_omits_unknown_binding_when_state_file_missing() {
+    async fn load_upstream_states_missing_snapshot_cannot_omit_binding() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("main.crn"),
@@ -8844,19 +8642,20 @@ mod load_upstream_states_tests {
             source: dir.path().to_path_buf(),
         }];
         let base_dir = dir.path().parent().unwrap();
-        let result = load_upstream_states(
+        let error = load_upstream_states(
             &crate::test_support::TestCommandRuntime::new(),
             &upstream_states,
             &carina_core::paths::ResolvedPath::new(base_dir).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &mut HashSet::new(),
-            UpstreamMissingStatePolicy::Lenient,
         )
         .await
-        .expect("lenient must not error");
+        .expect_err("missing state must fail before returning bindings");
         assert!(
-            !result.contains_key("orgs"),
-            "an unavailable snapshot must remain unknown, not look like a complete empty map"
+            error
+                .to_string()
+                .contains("upstream_state 'orgs': no state found at"),
+            "{error}"
         );
     }
 
@@ -8933,7 +8732,6 @@ let internal = upstream_state {{ source = '{}' }}"#,
             &carina_core::paths::ResolvedPath::new(&a_dir).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &mut HashSet::new(),
-            UpstreamMissingStatePolicy::Strict,
         )
         .await;
 
@@ -9003,7 +8801,6 @@ let back = upstream_state {{ source = '{}' }}"#,
             &carina_core::paths::ResolvedPath::new(root.path()).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &mut guard,
-            UpstreamMissingStatePolicy::Strict,
         )
         .await
         .expect_err("two-hop cycle must error");
@@ -9104,7 +8901,6 @@ exports { region: String = "ap-northeast-1" }"#,
             &carina_core::paths::ResolvedPath::new(&dir_b).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &mut guard,
-            UpstreamMissingStatePolicy::Strict,
         )
         .await
         .expect("upstream bindings");
@@ -9149,7 +8945,7 @@ exports { region: String = "ap-northeast-1" }"#,
     }
 
     #[tokio::test]
-    async fn run_plain_plan_allows_missing_upstream_referenced_only_by_default_tags() {
+    async fn run_plain_plan_rejects_missing_upstream_referenced_only_by_default_tags() {
         let runtime = crate::test_support::TestCommandRuntime::new();
         let tmp = tempfile::tempdir().unwrap();
         let project = tmp.path().join("project");
@@ -9176,7 +8972,7 @@ exports { region: String = "ap-northeast-1" }"#,
         )
         .unwrap();
 
-        run_plan(
+        let error = run_plan(
             &runtime,
             &project,
             None,
@@ -9191,7 +8987,13 @@ exports { region: String = "ap-northeast-1" }"#,
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         )
         .await
-        .expect("plain plan must allow a preview that omits missing-upstream defaults");
+        .expect_err("plain plan must fail at load before omitting a default tag");
+        let message = crate::error::format_error_with_source_chain(&error);
+        assert!(
+            message.contains("upstream_state 'mgmt': no state found at"),
+            "{message}"
+        );
+        assert!(!project.join("carina.state.json").exists());
     }
 }
 
