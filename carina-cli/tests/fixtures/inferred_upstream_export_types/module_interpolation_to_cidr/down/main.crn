@@ -1,0 +1,3 @@
+let up = upstream_state { source = "../up" }
+let child = use { source = "./child" }
+child { a = "x${up.s}" }

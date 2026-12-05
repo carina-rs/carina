@@ -1,0 +1,1 @@
+Error: ./main.crn:4:13: function 'f': parameter 'x' is declared as String, but its argument comes from upstream export 'up.raw', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type.

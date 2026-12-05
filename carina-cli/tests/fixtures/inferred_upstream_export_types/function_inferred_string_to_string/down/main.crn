@@ -1,0 +1,4 @@
+let up = upstream_state { source = "../up" }
+fn f(x: String): String { x }
+let child = use { source = "./child" }
+child { a = f(up.raw) }

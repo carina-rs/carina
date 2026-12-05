@@ -15,6 +15,7 @@ mod configuration_builtin_diagnostics;
 mod conversion;
 mod enum_continuation;
 mod extended;
+mod inferred_upstream_export_types;
 mod located;
 mod review_round10;
 mod seam_review;

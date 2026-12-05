@@ -1,0 +1,2 @@
+let up = upstream_state { source = "../up" }
+mock.example.consumer { name = "d" plain = "v-${up.x}" }

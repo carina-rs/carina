@@ -1,0 +1,4 @@
+let up = upstream_state { source = "../up" }
+let direct = mock.actions.OidcSubject { claim_keys = [up.direct] }
+let via_let = mock.actions.OidcSubject { claim_keys = [up.via_let] }
+let interpolated = mock.actions.OidcSubject { claim_keys = [up.interpolated] }
