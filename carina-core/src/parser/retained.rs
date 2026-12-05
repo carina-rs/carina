@@ -606,6 +606,8 @@ impl<P: ValueKind, B: BindingAddress> std::fmt::Debug for AuthoredExpr<P, B> {
     }
 }
 
+pub(crate) mod exact_sources;
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ExprKind<B: BindingAddress> {
     Convert {
@@ -3273,10 +3275,14 @@ mod judgement {
     #[cfg(test)]
     mod diagnostic_order_tests;
     #[cfg(test)]
+    mod projection_tests;
+    #[cfg(test)]
     mod round2_tests;
 
     use super::*;
-    use crate::static_type::{InferenceError, InferenceIssue, NotInferableReason};
+    use crate::static_type::{
+        InferenceError, InferenceIssue, NotInferableReason, SchemaTypeProjection,
+    };
     use crate::validation::inference::{self, InferenceBinding, InferenceBindings};
 
     #[derive(Clone, Copy)]
@@ -3436,7 +3442,7 @@ mod judgement {
     #[derive(Debug, Clone, PartialEq)]
     enum ExprJudgement {
         Typed {
-            ty: TypeExpr,
+            ty: SchemaTypeProjection,
             kind: InferredKind,
             owner: FailureOwner,
         },
@@ -3462,10 +3468,13 @@ mod judgement {
 
     impl ExprJudgement {
         fn static_type(&self) -> Result<&TypeExpr, InferenceIssue> {
+            self.projected_type().map(|ty| ty.legacy_type())
+        }
+        fn projected_type(&self) -> Result<&SchemaTypeProjection, InferenceIssue> {
             match self {
                 ExprJudgement::Typed { ty, .. } => Ok(ty),
                 ExprJudgement::Failed { error, .. } => Err(error.clone().into()),
-                ExprJudgement::Rejected { source, .. } => source.static_type(),
+                ExprJudgement::Rejected { source, .. } => source.projected_type(),
                 ExprJudgement::ValueDependent { reason, .. } => {
                     Err(InferenceIssue::NotInferable(reason.clone()))
                 }
@@ -4146,6 +4155,14 @@ mod judgement {
         pub fn static_type(&self) -> Result<&TypeExpr, InferenceIssue> {
             self.judgement.static_type()
         }
+        /// Precision belongs to the typed judgement, so selecting or deriving
+        /// a child type retains its schema evidence without a separate flag.
+        pub(crate) fn schema_type_projection(
+            &self,
+        ) -> Result<SchemaTypeProjection, InferenceIssue> {
+            self.judgement.projected_type().cloned()
+        }
+
         pub(crate) fn has_list_elements(&self) -> bool {
             !self.elements.is_empty()
         }
@@ -4181,9 +4198,9 @@ mod judgement {
         }
         pub(crate) fn assignment_source_type(&self) -> Option<&TypeExpr> {
             match &self.judgement {
-                ExprJudgement::Typed { ty, .. } => Some(ty),
+                ExprJudgement::Typed { ty, .. } => Some(ty.legacy_type()),
                 ExprJudgement::Rejected { source, .. } => match source.as_ref() {
-                    ExprJudgement::Typed { ty, .. } => Some(ty),
+                    ExprJudgement::Typed { ty, .. } => Some(ty.legacy_type()),
                     ExprJudgement::Rejected { .. }
                     | ExprJudgement::Failed { .. }
                     | ExprJudgement::ValueDependent { .. }
@@ -4712,7 +4729,7 @@ mod judgement {
             }
             ExprJudgement::Declaration => return Err(assignment_error(&expression, sink).into()),
             ExprJudgement::Typed { ty, kind, .. } => (
-                Some(ty),
+                Some(ty.legacy_type()),
                 Some(kind),
                 kind.knowledge() == Classification::Known,
             ),
@@ -5942,7 +5959,10 @@ mod judgement {
                 .iter()
                 .map(|argument| {
                     (argument.name.clone(), {
-                        let mut parameter = declared(Ok(argument.static_type.clone()), false);
+                        let mut parameter = typed(
+                            Ok(super::exact_sources::declared::argument(argument)),
+                            false,
+                        );
                         parameter.data_mut().authority = Some(authority.clone());
                         JudgedExpr::build(
                             parameter.data,
@@ -6569,7 +6589,7 @@ mod judgement {
                 return judged.clone();
             }
             if self.visiting.contains(&id) {
-                let mut failure = declared(
+                let mut failure = typed(
                     Err(InferenceError::CyclicVirtualBinding {
                         cycle: vec!["cyclic authored binding".into()],
                     }
@@ -6907,7 +6927,7 @@ mod judgement {
             };
             let error = match error {
                 crate::validation::typecheck::FunctionExpressionError::Annotation(error) => {
-                    let mut failed = declared(
+                    let mut failed = typed(
                         Err(InferenceError::UnknownType {
                             reason: error.to_string(),
                         }
@@ -6953,7 +6973,7 @@ mod judgement {
             owned.report_at(FailureOwner::Reported);
             let owner = Arc::new(owner.clone());
             owned.data_mut().boundary_owner = Some(owner.clone());
-            let mut failed = declared(Err(finding.detail().clone().into()), expression.concrete());
+            let mut failed = typed(Err(finding.detail().clone().into()), expression.concrete());
             failed.report_at(FailureOwner::Reported);
             failed.data_mut().boundary_owner = Some(owner);
             Some(failed)
@@ -6993,8 +7013,9 @@ mod judgement {
             ty: &TypeExpr,
             steps: &[PathSegment],
             binding: &str,
-        ) -> Result<TypeExpr, InferenceIssue> {
+        ) -> Result<SchemaTypeProjection, InferenceIssue> {
             let mut current = ty.clone();
+            let mut projections = Vec::new();
             for step in steps {
                 if let TypeExpr::Ref(path) | TypeExpr::DottedUnresolved(path) = &current
                     && self
@@ -7008,7 +7029,7 @@ mod judgement {
                         },
                     ));
                 }
-                current = crate::validation::narrow_type_expr(
+                let projected = crate::validation::narrow_type_expr(
                     &current,
                     std::slice::from_ref(step),
                     Some(self.schemas),
@@ -7017,8 +7038,13 @@ mod judgement {
                     base_type: current.to_string(),
                     step: step.clone(),
                 })?;
+                projections.push(projected.clone());
+                current = projected.into_legacy_value();
             }
-            Ok(current)
+            Ok(SchemaTypeProjection::derived(
+                current,
+                projections.iter().map(Some),
+            ))
         }
 
         // Every reference and postfix form selects from judgement evidence.
@@ -7126,12 +7152,25 @@ mod judgement {
                     | ValueShape::Map
                     | ValueShape::Handle,
                 )
-                | None => base
-                    .static_type()
-                    .cloned()
-                    .and_then(|ty| self.narrow_declared(&ty, std::slice::from_ref(step), binding)),
+                | None => base.schema_type_projection().and_then(|base| {
+                    let narrowed = self.narrow_declared(
+                        base.legacy_type(),
+                        std::slice::from_ref(step),
+                        binding,
+                    )?;
+                    if matches!(
+                        base.legacy_type(),
+                        TypeExpr::Ref(_) | TypeExpr::DottedUnresolved(_)
+                    ) {
+                        // The attribute's schema supplies fresh scalar evidence;
+                        // a resource handle is not itself a scalar projection.
+                        Ok(narrowed)
+                    } else {
+                        Ok(base.and_then(|_| narrowed))
+                    }
+                }),
             };
-            let mut result = declared(ty, base.concrete());
+            let mut result = typed(ty, base.concrete());
             result.report_at(
                 if base.check_owner() == ExpressionCheckOwner::BindingIndex {
                     FailureOwner::BindingIndex
@@ -7297,7 +7336,7 @@ mod judgement {
                 .as_deref()
                 .map(|member| member.type_description())
                 .unwrap_or_else(|| "value-dependent expression".into());
-            let mut failure = declared(Err(rejected.error(&member_type).into()), false);
+            let mut failure = typed(Err(rejected.error(&member_type).into()), false);
             failure.data_mut().selector_failure = Some(LoopSelectorFailure::Access {
                 location: Arc::new(location.clone()),
             });
@@ -7360,7 +7399,7 @@ mod judgement {
             );
             let reference = self.body_loop_scope_reference(&key, self.scope)?;
             let mut failure =
-                declared(
+                typed(
                     Err(InferenceError::FunctionBodyLoopScope(Box::new(
                         FunctionBodyLoopScopeFinding(reference.finding),
                     ))
@@ -7492,9 +7531,11 @@ mod judgement {
             })
             .chain(segments.iter().cloned())
             .collect::<Vec<_>>();
-            if let Some(ty) = self.parameter_type(binding) {
+            if let Some(ty) =
+                super::exact_sources::declared::binding(binding, self.expressions, self.bindings)
+            {
                 return self.access_path(
-                    declared(Ok(ty.clone()), false).owned_by_bindings(),
+                    typed(Ok(ty), false).owned_by_bindings(),
                     &steps,
                     binding.as_str(),
                 );
@@ -7514,10 +7555,10 @@ mod judgement {
                 .upstream
                 .and_then(|exports| exports.get(binding))
                 .and_then(|fields| fields.get(attribute))
-                .and_then(|entry| entry.static_type.declared_known())
+                .and_then(|entry| entry.static_type.reference_projection())
             {
                 return self.access_path(
-                    declared(Ok(ty.clone()), false).owned_by_bindings(),
+                    typed(Ok(ty), false).owned_by_bindings(),
                     segments,
                     binding.as_str(),
                 );
@@ -7542,7 +7583,7 @@ mod judgement {
                 self.bindings.get(binding.as_str())
                 && !attributes.contains(attribute)
             {
-                return declared(
+                return typed(
                     Err(InferenceError::UnknownAttribute {
                         binding: binding.to_string(),
                         attribute: attribute.to_owned(),
@@ -7552,7 +7593,7 @@ mod judgement {
                 );
             }
             if self.bindings.contains_key(binding.as_str()) {
-                declared(
+                typed(
                     inference::infer_declared_reference_type(
                         binding.as_str(),
                         attribute,
@@ -7566,7 +7607,8 @@ mod judgement {
                 let base = self.judge(definition);
                 self.access_path(InferredExpr::from(&base), &steps, binding.as_str())
             } else {
-                declared(Ok(TypeExpr::String), true).with_kind(|_| InferredKind::EnumIdentifier)
+                typed(Ok(SchemaTypeProjection::lossy(TypeExpr::String)), true)
+                    .with_kind(|_| InferredKind::EnumIdentifier)
             }
         }
 
@@ -7576,7 +7618,7 @@ mod judgement {
             children: &[JudgedExpr],
         ) -> InferredExpr {
             let root = &expression.authored;
-            let ordinary = declared;
+            let ordinary = typed;
             if matches!(root.kind, ExprKind::Reference { .. } | ExprKind::Access(_))
                 && let Some(failure) = self.body_loop_scope_failure(expression)
             {
@@ -7590,24 +7632,39 @@ mod judgement {
             };
             match &root.kind {
                 ExprKind::Convert { .. } => authored_child(children.first()),
-                ExprKind::Scalar(ty) => {
-                    ordinary(Ok(ty.clone()), true).with_kind(|_| InferredKind::Literal)
+                ExprKind::Scalar(_ty) => ordinary(
+                    Ok(super::exact_sources::literal::project(expression)
+                        .expect("authored scalar")),
+                    true,
+                )
+                .with_kind(|_| InferredKind::Literal),
+                ExprKind::Parameter(_ty) => ordinary(
+                    Ok(super::exact_sources::declared::parameter(expression)
+                        .expect("declared parameter")),
+                    false,
+                )
+                .owned_by_bindings(),
+                ExprKind::LoopSlot(ty) => {
+                    ordinary(Ok(SchemaTypeProjection::lossy(ty.clone())), false)
+                        .with_kind(|_| InferredKind::LoopSlot)
+                        .owned_by_bindings()
                 }
-                ExprKind::Parameter(ty) => ordinary(Ok(ty.clone()), false).owned_by_bindings(),
-                ExprKind::LoopSlot(ty) => ordinary(Ok(ty.clone()), false)
-                    .with_kind(|_| InferredKind::LoopSlot)
-                    .owned_by_bindings(),
                 ExprKind::UntypedParameter => value_dependent("unannotated function parameter"),
                 ExprKind::Binding {
                     binding: name,
                     authored_binding: _,
                 } => {
-                    if let Some(ty) = self.parameter_type(name) {
-                        ordinary(Ok(ty.clone()), false).owned_by_bindings()
+                    if let Some(ty) = super::exact_sources::declared::binding(
+                        name,
+                        self.expressions,
+                        self.bindings,
+                    ) {
+                        ordinary(Ok(ty), false).owned_by_bindings()
                     } else if let Some(definition) = self.expressions.definitions.get(name) {
                         InferredExpr::from(&self.judge(definition))
                     } else {
-                        ordinary(Ok(TypeExpr::String), true).with_kind(|_| InferredKind::Literal)
+                        ordinary(Ok(SchemaTypeProjection::lossy(TypeExpr::String)), true)
+                            .with_kind(|_| InferredKind::Literal)
                     }
                 }
                 ExprKind::Reference {
@@ -7616,7 +7673,11 @@ mod judgement {
                     segments,
                     ..
                 } => self.reference(expression, binding, attribute, segments),
-                ExprKind::EmptyInterpolation => ordinary(Ok(TypeExpr::String), false),
+                ExprKind::EmptyInterpolation => ordinary(
+                    Ok(super::exact_sources::literal::project(expression)
+                        .expect("authored interpolation")),
+                    false,
+                ),
                 ExprKind::Interpolation {
                     single_reference: true,
                 } if children[0].value_shape() == Some(ValueShape::String)
@@ -7624,10 +7685,18 @@ mod judgement {
                 {
                     // Only a sole String-family reference preserves the child's
                     // kind, type, and diagnostic owner. Other scalars stringify.
-                    InferredExpr::from(&children[0])
+                    let mut result = InferredExpr::from(&children[0]);
+                    if matches!(result.static_type(), Ok(TypeExpr::String))
+                        && let ExprJudgement::Typed { ty, .. } = &mut result.data_mut().judgement
+                    {
+                        *ty = super::exact_sources::literal::project(expression)
+                            .expect("authored interpolation");
+                    }
+                    result
                 }
                 ExprKind::Interpolation { .. } => ordinary(
-                    Ok(TypeExpr::String),
+                    Ok(super::exact_sources::literal::project(expression)
+                        .expect("authored interpolation")),
                     children.iter().all(|expression| expression.concrete()),
                 )
                 .with_kind(InferredKind::StringConstruction),
@@ -7742,12 +7811,12 @@ mod judgement {
                                         )
                                     )) =>
                         {
-                            let mut failed = declared(Err(error), false);
+                            let mut failed = typed(Err(error), false);
                             failed.report_at(FailureOwner::Boundary);
                             failed
                         }
                         ty => collection(
-                            ty,
+                            derived_projection(ty, children),
                             shape,
                             children.iter().all(|expression| expression.concrete()),
                         ),
@@ -7791,9 +7860,7 @@ mod judgement {
                 ExprKind::Sequence => {
                     authored_child(root.result_index().and_then(|index| children.get(index)))
                 }
-                ExprKind::Secret => {
-                    builtin_result(crate::builtins::Builtin::Secret.result_typing(), children)
-                }
+                ExprKind::Secret => builtin_result(crate::builtins::Builtin::Secret, children),
                 ExprKind::Call(name) => {
                     let mut argument_failure = None;
                     let signature = self
@@ -7844,14 +7911,13 @@ mod judgement {
                             }
                         }
                     }
-                    if let Some(ty) = signature
-                        .as_ref()
-                        .and_then(|signature| signature.return_type.as_ref())
-                    {
-                        return ordinary(Ok(ty.clone()), false);
+                    if let Some(ty) = signature.as_ref().and_then(|signature| {
+                        super::exact_sources::declared::function_return(signature)
+                    }) {
+                        return ordinary(Ok(ty), false);
                     }
                     match crate::builtins::Builtin::from_name(name) {
-                        Some(builtin) => builtin_result(builtin.result_typing(), children),
+                        Some(builtin) => builtin_result(builtin, children),
                         None if signature.is_some() => {
                             value_dependent("unannotated function result")
                         }
@@ -7927,7 +7993,8 @@ mod judgement {
                             &operands,
                             self.schemas,
                             self.config,
-                        ),
+                        )
+                        .and_then(|ty| derived_projection(Ok(ty), &operands)),
                         children.iter().all(|child| child.concrete()),
                     )
                 }
@@ -8005,26 +8072,35 @@ mod judgement {
                         .collect::<Vec<_>>();
                     if !members.is_empty() {
                         let mut element = InferredExpr::from(&members[0]);
+                        if let ExprJudgement::Typed { ty, .. } = &mut element.data_mut().judgement {
+                            *ty = derived_projection(Ok(ty.legacy_type().clone()), &members)
+                                .expect("typed element sources");
+                        }
                         element.data_mut().alternatives = Arc::new(members);
                         return loop_element(element);
                     }
-                    match child_type(0) {
-                        Ok(TypeExpr::List(inner) | TypeExpr::Map(inner)) => {
-                            ordinary(Ok(*inner), false).with_kind(|_| InferredKind::LoopSlot)
-                        }
-                        Ok(actual) => {
-                            let mut failure = ordinary(
-                                Err(InferenceError::UnknownType {
-                                    reason: format!(
-                                        "for iterable must be a list or map, got {actual}"
-                                    ),
-                                }
-                                .into()),
-                                false,
-                            );
-                            failure.report_at(FailureOwner::BindingScope);
-                            failure
-                        }
+                    match collection.schema_type_projection() {
+                        Ok(projection) => match projection.try_map(|ty| match ty {
+                            TypeExpr::List(inner) | TypeExpr::Map(inner) => Ok(*inner),
+                            actual => Err(actual),
+                        }) {
+                            Ok(inner) => {
+                                ordinary(Ok(inner), false).with_kind(|_| InferredKind::LoopSlot)
+                            }
+                            Err(actual) => {
+                                let mut failure = ordinary(
+                                    Err(InferenceError::UnknownType {
+                                        reason: format!(
+                                            "for iterable must be a list or map, got {actual}"
+                                        ),
+                                    }
+                                    .into()),
+                                    false,
+                                );
+                                failure.report_at(FailureOwner::BindingScope);
+                                failure
+                            }
+                        },
                         Err(error) => ordinary(Err(error), false),
                     }
                 }
@@ -8043,9 +8119,8 @@ mod judgement {
                         .get(provider, resource_type, kind)
                         .and_then(|schema| self.admit_resource_children(&root.children, schema));
                     let mut result = ordinary(
-                        Ok(TypeExpr::Ref(super::super::ResourceTypePath::new(
-                            provider,
-                            resource_type,
+                        Ok(SchemaTypeProjection::lossy(TypeExpr::Ref(
+                            super::super::ResourceTypePath::new(provider, resource_type),
                         ))),
                         false,
                     );
@@ -8149,9 +8224,8 @@ mod judgement {
                     let mut result = match (binding, *bound) {
                         (super::super::ForBinding::Indexed(_, _), _)
                         | (super::super::ForBinding::Simple(_), false) => collection(
-                            body.static_type()
-                                .cloned()
-                                .map(|ty| TypeExpr::List(Box::new(ty))),
+                            body.schema_type_projection()
+                                .map(|ty| ty.map(|ty| TypeExpr::List(Box::new(ty)))),
                             CollectionKind::List,
                             false,
                         ),
@@ -8172,7 +8246,7 @@ mod judgement {
                 ExprKind::DynamicAccess => self.access(&children[0], None, "dynamic access base"),
                 ExprKind::Boolean => {
                     let mut result = ordinary(
-                        Ok(TypeExpr::Bool),
+                        derived_projection(Ok(TypeExpr::Bool), children),
                         children.iter().all(|child| child.concrete()),
                     );
                     // Conditions retain their dedicated wait/validation checks.
@@ -8348,13 +8422,29 @@ mod judgement {
         expression
     }
 
-    /// Join source evidence independently of a selected projection. Exact
-    /// containers keep evidence for every index/key any branch can produce.
+    fn derived_projection(
+        legacy: Result<TypeExpr, InferenceIssue>,
+        sources: &[JudgedExpr],
+    ) -> Result<SchemaTypeProjection, InferenceIssue> {
+        let ty = legacy?;
+        Ok(SchemaTypeProjection::derived(
+            ty,
+            sources
+                .iter()
+                .map(|source| source.judgement.projected_type().ok()),
+        ))
+    }
+
+    /// Join source evidence independently of a selected projection. Containers
+    /// keep child evidence for every index/key any branch can produce.
     fn alternatives(ty: Result<TypeExpr, InferenceIssue>, branches: &[JudgedExpr]) -> InferredExpr {
         if branches.len() == 1 {
             return InferredExpr::from(&branches[0]);
         }
-        let mut result = declared(ty, branches.iter().all(|branch| branch.concrete()));
+        let mut result = typed(
+            derived_projection(ty, branches),
+            branches.iter().all(|branch| branch.concrete()),
+        );
         result.data_mut().authority = branches.first().and_then(|branch| branch.authority.clone());
         result.data_mut().alternatives = Arc::new(branches.to_vec());
         let member_sources = branches
@@ -8425,30 +8515,43 @@ mod judgement {
     }
 
     /// Interpret the registry declaration once for both calls and intrinsics.
-    fn builtin_result(
-        result_typing: crate::builtins::BuiltinResultTyping,
-        children: &[JudgedExpr],
-    ) -> InferredExpr {
+    fn builtin_result(builtin: crate::builtins::Builtin, children: &[JudgedExpr]) -> InferredExpr {
         use crate::builtins::BuiltinResultTyping as R;
         let concrete = children.iter().all(|expression| expression.concrete());
-        match result_typing {
+        match builtin.result_typing() {
             R::Argument(index) => children
                 .get(index)
                 .map(InferredExpr::from)
                 .unwrap_or_else(|| incomplete("builtin argument")),
-            R::String | R::SecretString => declared(Ok(TypeExpr::String), concrete),
-            R::ConstructedString => declared(Ok(TypeExpr::String), concrete)
-                .with_kind(InferredKind::BuiltinConstruction),
-            R::Int => declared(Ok(TypeExpr::Int), concrete),
-            R::StringList => declared(Ok(TypeExpr::List(Box::new(TypeExpr::String))), concrete),
+            R::String | R::SecretString => typed(
+                Ok(crate::builtins::exact_result::project(builtin).expect("scalar builtin result")),
+                concrete,
+            ),
+            R::ConstructedString => typed(
+                Ok(crate::builtins::exact_result::project(builtin).expect("scalar builtin result")),
+                concrete,
+            )
+            .with_kind(InferredKind::BuiltinConstruction),
+            R::Int => typed(
+                Ok(crate::builtins::exact_result::project(builtin).expect("scalar builtin result")),
+                concrete,
+            ),
+            R::StringList => typed(
+                Ok(SchemaTypeProjection::lossy(TypeExpr::List(Box::new(
+                    TypeExpr::String,
+                )))),
+                concrete,
+            ),
             R::ConstructedStringList => {
                 let mut result = collection(
-                    Ok(TypeExpr::List(Box::new(TypeExpr::String))),
+                    Ok(SchemaTypeProjection::lossy(TypeExpr::List(Box::new(
+                        TypeExpr::String,
+                    )))),
                     CollectionKind::List,
                     concrete,
                 );
                 result.data_mut().member = Some(Arc::new(JudgedExpr::build(
-                    declared(Ok(TypeExpr::String), concrete)
+                    typed(Ok(SchemaTypeProjection::lossy(TypeExpr::String)), concrete)
                         .with_kind(InferredKind::BuiltinConstruction)
                         .data,
                     conversion::flow::JudgementEdges::Follow {
@@ -8470,9 +8573,7 @@ mod judgement {
         children: &[JudgedExpr],
     ) -> InferredExpr {
         let mut result = collection(
-            value_dependent("builtin return type depends on arguments")
-                .static_type()
-                .cloned(),
+            value_dependent("builtin return type depends on arguments").schema_type_projection(),
             shape,
             concrete,
         );
@@ -8487,7 +8588,7 @@ mod judgement {
     }
 
     fn collection(
-        ty: Result<TypeExpr, InferenceIssue>,
+        ty: Result<SchemaTypeProjection, InferenceIssue>,
         shape: CollectionKind,
         concrete: bool,
     ) -> InferredExpr {
@@ -8506,7 +8607,7 @@ mod judgement {
                 };
                 result
             }
-            ty => declared(ty, concrete),
+            ty => typed(ty, concrete),
         };
         result.set_kind(|knowledge| match shape {
             CollectionKind::List => InferredKind::List(knowledge),
@@ -8524,12 +8625,12 @@ mod judgement {
     pub(super) fn synthetic_judgement(source: super::SyntheticSource) -> JudgedExpr {
         match source {
             super::SyntheticSource::ResourcePrefix(_) => JudgedExpr::build(
-                declared(Ok(TypeExpr::String), true).data,
+                typed(Ok(SchemaTypeProjection::lossy(TypeExpr::String)), true).data,
                 conversion::flow::JudgementEdges::Leaf,
             ),
         }
     }
-    fn declared(ty: Result<TypeExpr, InferenceIssue>, concrete: bool) -> InferredExpr {
+    fn typed(ty: Result<SchemaTypeProjection, InferenceIssue>, concrete: bool) -> InferredExpr {
         let judgement = match ty {
             Ok(ty) => ExprJudgement::Typed {
                 ty,
@@ -8592,7 +8693,7 @@ mod judgement {
     }
 
     fn incomplete(request: &str) -> InferredExpr {
-        declared(
+        typed(
             Err(InferenceError::from(MissingEvidence::new(request)).into()),
             false,
         )
@@ -8625,8 +8726,8 @@ mod judgement {
             &proof,
             crate::resource::knowledge::Classification::Pending(_)
         ));
-        let mut expression =
-            declared(Ok(TypeExpr::String), false).with_kind(InferredKind::BuiltinConstruction);
+        let mut expression = typed(Ok(SchemaTypeProjection::lossy(TypeExpr::String)), false)
+            .with_kind(InferredKind::BuiltinConstruction);
         if let Ok(known) = proof.into_known() {
             expression.materialize_output(&known);
         }
@@ -8649,10 +8750,10 @@ mod judgement {
             (false, ExpressionAdmission::DeferredInterpolation),
             (true, ExpressionAdmission::ValueCheck),
         ] {
-            let previous =
-                declared(Ok(TypeExpr::String), known).with_kind(InferredKind::BuiltinConstruction);
-            let mut refreshed =
-                declared(Ok(TypeExpr::String), false).with_kind(InferredKind::BuiltinConstruction);
+            let previous = typed(Ok(SchemaTypeProjection::lossy(TypeExpr::String)), known)
+                .with_kind(InferredKind::BuiltinConstruction);
+            let mut refreshed = typed(Ok(SchemaTypeProjection::lossy(TypeExpr::String)), false)
+                .with_kind(InferredKind::BuiltinConstruction);
             let previous = JudgedExpr::build(previous.data, conversion::flow::JudgementEdges::Leaf);
             refreshed.inherit_output_materialization(&previous);
             let refreshed =
@@ -8685,7 +8786,7 @@ mod judgement {
     }
 
     fn value_dependent(reason: &str) -> InferredExpr {
-        let mut result = declared(Ok(TypeExpr::String), false);
+        let mut result = typed(Ok(SchemaTypeProjection::lossy(TypeExpr::String)), false);
         result.data_mut().judgement = ExprJudgement::ValueDependent {
             reason: NotInferableReason::ValueDependent {
                 reason: reason.into(),

@@ -330,13 +330,11 @@ fn checked_exports(
 }
 
 fn fixture_unchecked_export_static_type() -> carina_core::static_type::ExportStaticType {
-    carina_core::static_type::ExportStaticType::Inferred(
-        carina_core::static_type::StaticType::Unchecked(
-            carina_core::static_type::InferredUncheckedReason::NotInferable(
-                carina_core::static_type::NotInferableReason::SchemaUnavailable {
-                    binding: "test fixture".to_string(),
-                },
-            ),
+    carina_core::static_type::ExportStaticType::inferred_unchecked(
+        carina_core::static_type::InferredUncheckedReason::NotInferable(
+            carina_core::static_type::NotInferableReason::SchemaUnavailable {
+                binding: "test fixture".to_string(),
+            },
         ),
     )
 }
@@ -5721,9 +5719,7 @@ async fn finalize_apply_persists_resource_state_before_reporting_export_error() 
     };
     let export_params = vec![InferredExportParam::for_test(
         "broken".to_string(),
-        carina_core::static_type::ExportStaticType::Inferred(
-            carina_core::static_type::StaticType::Known(TypeExpr::String),
-        ),
+        carina_core::static_type::ExportStaticType::inferred_legacy(TypeExpr::String),
         Some(
             carina_core::resource::AuthoredValue::resource_ref("created", "name", Vec::new())
                 .resolve_root_for_test()

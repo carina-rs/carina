@@ -1,0 +1,2 @@
+exports { t = mock.LossySource.Tenancy.dedicated
+ count = r.count }

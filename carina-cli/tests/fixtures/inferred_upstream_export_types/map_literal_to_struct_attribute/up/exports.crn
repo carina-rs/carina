@@ -1,0 +1,1 @@
+exports { x = { storage_class = "GLACIER" } }

@@ -35,9 +35,9 @@ use crate::resource::{
     RelativeBindingName, SecretDiagnosticError, Subscript, Value,
 };
 use crate::schema::{SECRET_VALUE_MASK, suggest_similar_name};
-use crate::static_type::ConsumerExportStaticType;
-#[cfg(test)]
-use crate::static_type::StaticType;
+use crate::static_type::{
+    CheckableType, ConsumerExportStaticType, ExportTypeCheck, UncheckedExportType,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum UpstreamExportType {
@@ -46,10 +46,19 @@ pub enum UpstreamExportType {
 }
 
 impl UpstreamExportType {
-    pub fn declared_known(&self) -> Option<&TypeExpr> {
+    pub(crate) fn reference_projection(&self) -> Option<crate::static_type::SchemaTypeProjection> {
         match self {
-            Self::Static(static_type) => static_type.declared_known(),
+            Self::Static(static_type) => static_type.reference_projection(),
             Self::InferenceNotRun => None,
+        }
+    }
+
+    pub fn checkable_type(&self) -> ExportTypeCheck<'_> {
+        match self {
+            Self::Static(static_type) => static_type.checkable_type(),
+            Self::InferenceNotRun => {
+                ExportTypeCheck::Unchecked(UncheckedExportType::InferenceNotRun)
+            }
         }
     }
 }
@@ -1105,7 +1114,7 @@ pub fn resolve_upstream_exports_from_parsed(
             .map(|e| {
                 let static_type = match e.static_type {
                     Some(static_type) => {
-                        UpstreamExportType::Static(ConsumerExportStaticType::Declared(
+                        UpstreamExportType::Static(ConsumerExportStaticType::declared(
                             crate::validation::resolve_consumer_static_type(
                                 &static_type,
                                 config.catalog(),
@@ -1260,8 +1269,8 @@ pub struct UpstreamForIterableShapeError {
     pub location: String,
     pub binding: String,
     pub field: String,
-    /// Declared export type — what the upstream's `exports.crn` says.
-    pub export_type: TypeExpr,
+    /// Checkable export type and whether it was declared or inferred.
+    pub export_type: CheckableType,
     /// What kind of binding the downstream `for` introduces.
     pub binding_kind: ForIterableBindingKind,
 }
@@ -1300,7 +1309,7 @@ impl UpstreamForIterableShapeError {
         // Suggestion text depends on what the upstream actually exports,
         // not just on what the binding expected: a `for x in scalar` has
         // no valid binding form to suggest at all.
-        let suggested = match &self.export_type {
+        let suggested = match self.export_type.type_expr() {
             TypeExpr::List(_) => match self.binding_kind {
                 ForIterableBindingKind::List => "",
                 ForIterableBindingKind::Map => "; use `for x in ...` to iterate the list",
@@ -1326,10 +1335,11 @@ impl UpstreamForIterableShapeError {
             | TypeExpr::Union(_) => "",
         };
         format!(
-            "upstream_state `{}.{}` is declared as `{}` but `{}` requires a {} iterable{}",
+            "upstream_state `{}.{}` is {} as `{}` but `{}` requires a {} iterable{}",
             self.binding,
             self.field,
-            self.export_type,
+            self.export_type.diagnostic_verb(),
+            self.export_type.type_expr(),
             self.location,
             self.binding_kind.as_str(),
             suggested,
@@ -1361,7 +1371,7 @@ impl UpstreamRefDiagnostic for UpstreamForIterableShapeError {
 }
 
 /// Walk every `for` expression that iterates an `upstream_state` field
-/// reference and emit an error when the export's declared type
+/// reference and emit an error when the export's checkable type
 /// (`list(...)` vs `map(...)`) doesn't match the binding pattern's
 /// expected shape.
 ///
@@ -1369,14 +1379,13 @@ impl UpstreamRefDiagnostic for UpstreamForIterableShapeError {
 /// - the binding isn't in `exports` (already surfaced by
 ///   `check_upstream_state_field_references` if it should be);
 /// - the field isn't exported (same — duplicate diagnostics hurt);
-/// - the export has no declared type (`accounts` without `: T`) — there's
-///   no upstream type to compare against, and the field-name path
-///   handles existence.
+/// - the export has no checkable type (including when inference has not run);
+///   the field-name path still checks existence.
 ///
 /// This is the type-level sibling of the runtime check in
 /// `parser::ParsedFile::expand_deferred_for_expressions` (`parser/ast.rs`).
 /// Both flag `(ForBinding × shape)` mismatches; this one fires at
-/// validate time off the upstream's *declared* type, the parser-side
+/// validate time off the upstream's *checkable* type, the parser-side
 /// one fires at expansion time off the *resolved* `Value`.
 pub fn check_upstream_state_for_iterable_shapes<D, B, E>(
     parsed: &UpstreamAnalysis<'_, D, B, E>,
@@ -1397,10 +1406,11 @@ where
                 let Some(entry) = fields.get(path.attribute()) else {
                     return;
                 };
-                let Some(export_type) = entry.static_type.declared_known() else {
-                    return;
+                let export_type = match entry.static_type.checkable_type() {
+                    ExportTypeCheck::Checkable(type_expr) => type_expr,
+                    ExportTypeCheck::Unchecked(_reason) => return,
                 };
-                let export_kind = match export_type {
+                let export_kind = match export_type.type_expr() {
                     TypeExpr::List(_) => Some(ForIterableBindingKind::List),
                     TypeExpr::Map(_) => Some(ForIterableBindingKind::Map),
                     TypeExpr::String
@@ -1428,7 +1438,7 @@ where
                         location: format!("for-expression `{}`", deferred.header()),
                         binding: path.binding().to_string(),
                         field: path.attribute().to_string(),
-                        export_type: export_type.clone(),
+                        export_type: export_type.map_type_expr(TypeExpr::clone),
                         binding_kind,
                     }),
                 ));
@@ -1446,16 +1456,16 @@ where
 }
 
 /// A reference walks past the top-level upstream export with a `.field`
-/// chain that doesn't match the export's declared `TypeExpr` — the
-/// downstream wrote `orgs.account.foo` but `account`'s declared
+/// chain that doesn't match the export's checkable `TypeExpr` — the
+/// downstream wrote `orgs.account.foo` but `account`'s checkable
 /// `TypeExpr` is a `list(...)` / `map(...)` / scalar (no fields), or
 /// a `Struct{...}` whose fields don't include `foo`.
 ///
 /// Sibling of [`UpstreamForIterableShapeError`] from #2317 — same family
-/// of "downstream's usage doesn't fit the upstream's declared shape",
+/// of "downstream's usage doesn't fit the upstream's checkable shape",
 /// different consumer (attribute access vs `for` iterable). The two
 /// share the same detection-layer style: walk the parsed project,
-/// look up the declared `TypeExpr` per `(binding, field)`, and emit a
+/// look up the checkable `TypeExpr` per `(binding, field)`, and emit a
 /// structured diagnostic when the usage doesn't fit.
 #[derive(Debug, Clone)]
 pub struct UpstreamAttributeAccessShapeError {
@@ -1466,11 +1476,11 @@ pub struct UpstreamAttributeAccessShapeError {
     /// downstream wrote them. Kept in full for code actions that want
     /// to render the original access path.
     pub field_path: Vec<String>,
-    /// What the upstream declared at the deepest segment that *did*
+    /// The checkable type at the deepest segment that *did*
     /// resolve. For `orgs.account.network.bad_field` that's the
     /// `Struct{...}` for `network`; for `orgs.accounts.foo` against a
     /// `list(...)` it's the `list(...)` itself.
-    pub mismatched_at: TypeExpr,
+    pub mismatched_at: CheckableType,
     /// The first segment in `field_path` that didn't fit
     /// `mismatched_at`. Stored directly rather than as an index because
     /// no consumer currently needs the position back into `field_path`.
@@ -1479,31 +1489,34 @@ pub struct UpstreamAttributeAccessShapeError {
 
 impl UpstreamAttributeAccessShapeError {
     pub fn diagnostic_message(&self) -> String {
-        match &self.mismatched_at {
+        match self.mismatched_at.type_expr() {
             TypeExpr::Struct { fields } => {
                 let known: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
                 format!(
-                    "upstream_state `{}.{}` has no field `{}`; declared fields are: {}",
+                    "upstream_state `{}.{}` has no field `{}`; {} fields are: {}",
                     self.binding,
                     self.field,
                     self.bad_segment,
+                    self.mismatched_at.diagnostic_verb(),
                     known.join(", "),
                 )
             }
             TypeExpr::List(_) => format!(
-                "upstream_state `{}.{}` is declared as `{}` but `.{}` reads it as a struct; iterate the list with `for x in {}.{}` to access elements",
+                "upstream_state `{}.{}` is {} as `{}` but `.{}` reads it as a struct; iterate the list with `for x in {}.{}` to access elements",
                 self.binding,
                 self.field,
-                self.mismatched_at,
+                self.mismatched_at.diagnostic_verb(),
+                self.mismatched_at.type_expr(),
                 self.bad_segment,
                 self.binding,
                 self.field,
             ),
             TypeExpr::Map(_) => format!(
-                "upstream_state `{}.{}` is declared as `{}` but `.{}` reads it as a struct; iterate the map with `for k, v in {}.{}` to access entries",
+                "upstream_state `{}.{}` is {} as `{}` but `.{}` reads it as a struct; iterate the map with `for k, v in {}.{}` to access entries",
                 self.binding,
                 self.field,
-                self.mismatched_at,
+                self.mismatched_at.diagnostic_verb(),
+                self.mismatched_at.type_expr(),
                 self.bad_segment,
                 self.binding,
                 self.field,
@@ -1520,8 +1533,12 @@ impl UpstreamAttributeAccessShapeError {
             | TypeExpr::SchemaType { .. }
             | TypeExpr::StringLiteral(_)
             | TypeExpr::Union(_)) => format!(
-                "upstream_state `{}.{}` is declared as `{}` (a scalar), but `.{}` reads it as a struct; scalars have no fields",
-                self.binding, self.field, other, self.bad_segment,
+                "upstream_state `{}.{}` is {} as `{}` (a scalar), but `.{}` reads it as a struct; scalars have no fields",
+                self.binding,
+                self.field,
+                self.mismatched_at.diagnostic_verb(),
+                other,
+                self.bad_segment,
             ),
         }
     }
@@ -1552,20 +1569,19 @@ impl UpstreamRefDiagnostic for UpstreamAttributeAccessShapeError {
 
 /// Walk every `Value::Deferred(DeferredValue::ResourceRef)` whose root is an `upstream_state`
 /// binding and whose `field_path` is non-empty, and emit an error
-/// whenever a path segment doesn't fit the declared upstream
+/// whenever a path segment doesn't fit the checkable upstream
 /// `TypeExpr`.
 ///
 /// Skipped silently when:
 /// - the binding isn't in `exports` (already surfaced by
 ///   `check_upstream_state_field_references` if it should be);
 /// - the field isn't exported (same — duplicate diagnostics hurt);
-/// - the export has no declared type (`account` without `: T`) — there's
-///   no upstream type to compare the path against;
+/// - the export has no checkable type (including when inference has not run);
 /// - the `field_path` is empty — that's a top-level field access,
 ///   handled by the typed consumer through `BindingIndex::ref_type`.
 ///
 /// Sibling of [`check_upstream_state_for_iterable_shapes`] from #2317;
-/// both surface "downstream usage doesn't fit upstream's declared
+/// both surface "downstream usage doesn't fit upstream's checkable
 /// shape" before apply.
 pub fn check_upstream_state_attribute_access_shapes<
     D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
@@ -1581,7 +1597,7 @@ pub fn check_upstream_state_attribute_access_shapes<
 /// Check only attribute-access shapes that
 /// [`crate::binding_index::BindingIndex::ref_type`] cannot represent.
 ///
-/// The unified resolver reports missing fields on declared structs itself.
+/// The unified resolver reports missing fields on checkable structs itself.
 /// List, map, and scalar values reached through field syntax resolve to
 /// `Unchecked`, so this fallback retains their more specific upstream shape
 /// diagnostics without reporting a struct-field typo twice.
@@ -1660,10 +1676,11 @@ fn visit_attribute_access<B: BindingAddress>(
         let Some(entry) = fields.get(attribute) else {
             return;
         };
-        let Some(export_type) = entry.static_type.declared_known() else {
-            return;
+        let export_type = match entry.static_type.checkable_type() {
+            ExportTypeCheck::Checkable(type_expr) => type_expr,
+            ExportTypeCheck::Unchecked(_reason) => return,
         };
-        let walk_result = walk_type_expr_fields(export_type, &leading);
+        let walk_result = walk_type_expr_fields(export_type.type_expr(), &leading);
         if let Err((mismatched_at, bad_segment)) = walk_result {
             if !include_resolver_struct_errors && matches!(mismatched_at, TypeExpr::Struct { .. }) {
                 return;
@@ -1677,7 +1694,7 @@ fn visit_attribute_access<B: BindingAddress>(
                     binding: binding.to_string(),
                     field: attribute.to_string(),
                     field_path: leading,
-                    mismatched_at,
+                    mismatched_at: export_type.map_type_expr(|_export_type| mismatched_at),
                     bad_segment,
                 }),
             ));
@@ -1686,7 +1703,7 @@ fn visit_attribute_access<B: BindingAddress>(
 }
 
 /// A `[index]` subscript reads an `upstream_state` export at a depth
-/// where the declared `TypeExpr` doesn't permit that subscript shape:
+/// where the checkable `TypeExpr` doesn't permit that subscript shape:
 /// integer subscript against `map(_)` / `Struct{...}` / scalar, or
 /// string subscript against `list(_)` / `Struct{...}` / scalar.
 #[derive(Debug, Clone)]
@@ -1698,10 +1715,10 @@ pub struct UpstreamSubscriptShapeError {
     /// subscript. Empty when the subscript sits directly on the
     /// top-level export (`orgs.accounts[0]`).
     pub field_path: Vec<String>,
-    /// What the upstream declared at the position the bad subscript
+    /// The checkable type at the position the bad subscript
     /// reads. For `orgs.accounts[0]` against `accounts: map(_)` this
     /// is the `map(_)`; for `orgs.region[0]` it's the scalar.
-    pub mismatched_at: TypeExpr,
+    pub mismatched_at: CheckableType,
     /// The literal subscript the user wrote — preserved so the
     /// diagnostic echoes their own syntax (`[0]` / `["alpha"]`)
     /// rather than a placeholder.
@@ -1717,7 +1734,7 @@ impl UpstreamSubscriptShapeError {
         }
         let mut bad = String::new();
         self.bad_subscript.append_to_dot_string(&mut bad);
-        let suggestion = match &self.mismatched_at {
+        let suggestion = match self.mismatched_at.type_expr() {
             TypeExpr::List(_) => match &self.bad_subscript {
                 Subscript::Int { .. } => "",
                 Subscript::Str { .. } => "; integer subscript `[i]` reads list elements",
@@ -1728,7 +1745,7 @@ impl UpstreamSubscriptShapeError {
             },
             // Struct/scalar don't host any subscript form, so the
             // "use the other syntax" hint would be misleading. Stay
-            // silent and let the caller show the declared type.
+            // silent and let the caller show the checkable type.
             TypeExpr::String
             | TypeExpr::Bool
             | TypeExpr::Int
@@ -1744,8 +1761,13 @@ impl UpstreamSubscriptShapeError {
             | TypeExpr::Union(_) => "",
         };
         format!(
-            "upstream_state `{}` is declared as `{}`; `{}{}` does not fit{}",
-            access, self.mismatched_at, access, bad, suggestion,
+            "upstream_state `{}` is {} as `{}`; `{}{}` does not fit{}",
+            access,
+            self.mismatched_at.diagnostic_verb(),
+            self.mismatched_at.type_expr(),
+            access,
+            bad,
+            suggestion,
         )
     }
 }
@@ -1776,14 +1798,13 @@ impl UpstreamRefDiagnostic for UpstreamSubscriptShapeError {
 /// Walk every `Value::Deferred(DeferredValue::ResourceRef)` whose root is an `upstream_state`
 /// binding and whose `subscripts` chain is non-empty, and emit an error
 /// whenever a subscript's kind (integer vs string) doesn't fit the
-/// declared upstream `TypeExpr` at that depth.
+/// checkable upstream `TypeExpr` at that depth.
 ///
 /// Skipped silently when:
 /// - the binding isn't in `exports` (already surfaced by
 ///   `check_upstream_state_field_references` if it should be);
 /// - the field isn't exported (same — duplicate diagnostics hurt);
-/// - the export has no declared type (`accounts` without `: T`) — there's
-///   no upstream type to compare the subscript against;
+/// - the export has no checkable type (including when inference has not run);
 /// - the leading `field_path` already mismatches the declared shape
 ///   (already handled by `check_upstream_state_attribute_access_shapes`)
 ///   — in that case the field-walk diagnostic is enough.
@@ -1826,7 +1847,7 @@ pub fn check_upstream_state_subscript_shapes<
 
 /// Walk a Value tree, find every `ResourceRef` with a non-empty
 /// `subscripts` chain, and check each subscript's kind against the
-/// upstream's declared `TypeExpr` at that depth.
+/// upstream's checkable `TypeExpr` at that depth.
 fn visit_subscript_access<B: BindingAddress>(
     reference: &AnalysisReference<B>,
     exports: &UpstreamExports<B>,
@@ -1854,14 +1875,15 @@ fn visit_subscript_access<B: BindingAddress>(
         let Some(entry) = fields.get(attribute) else {
             return;
         };
-        let Some(export_type) = entry.static_type.declared_known() else {
-            return;
+        let export_type = match entry.static_type.checkable_type() {
+            ExportTypeCheck::Checkable(type_expr) => type_expr,
+            ExportTypeCheck::Unchecked(_reason) => return,
         };
         // If the field path itself doesn't resolve, the
         // attribute-access check will already report it. Skip here so
         // we don't double-fire.
         let field_path: Vec<String> = path.leading_field_path();
-        let Ok(at_field_end) = walk_type_expr_fields(export_type, &field_path) else {
+        let Ok(at_field_end) = walk_type_expr_fields(export_type.type_expr(), &field_path) else {
             return;
         };
         // Step through each subscript, descending into the element
@@ -1899,7 +1921,7 @@ fn visit_subscript_access<B: BindingAddress>(
                         binding: binding.to_string(),
                         field: attribute.to_string(),
                         field_path: field_path.clone(),
-                        mismatched_at: current.clone(),
+                        mismatched_at: export_type.map_type_expr(|_export_type| current.clone()),
                         bad_subscript: sub.clone(),
                     }),
                 ));
@@ -2079,7 +2101,12 @@ mod tests {
                 panic!("source inference must run for {key}");
             };
             assert_eq!(
-                static_type.known().map(ToString::to_string).as_deref(),
+                match static_type.checkable_type() {
+                    ExportTypeCheck::Checkable(type_expr) =>
+                        Some(type_expr.type_expr().to_string()),
+                    ExportTypeCheck::Unchecked(_reason) => None,
+                }
+                .as_deref(),
                 Some("test.types.Identifier"),
                 "{key}: {static_type:?}"
             );
@@ -2136,12 +2163,12 @@ mod tests {
         });
         let (exports, errors) = round4_directory_discovery(source, &context, &schemas);
         assert!(errors.is_empty(), "{errors:?}");
-        let UpstreamExportType::Static(ExportStaticType::Inferred(StaticType::Known(known))) =
-            &exports["ups"]["identifier"].static_type
+        let ExportTypeCheck::Checkable(CheckableType::Inferred(known)) =
+            exports["ups"]["identifier"].static_type.checkable_type()
         else {
             panic!("resource argument member must be inferable: {exports:?}");
         };
-        assert_eq!(known.type_expr().to_string(), "test.types.Identifier");
+        assert_eq!(known.to_string(), "test.types.Identifier");
     }
 
     #[test]
@@ -2175,12 +2202,8 @@ mod tests {
     fn consumer_inferred_type(
         type_expr: TypeExpr,
     ) -> crate::static_type::ConsumerInferredStaticType {
-        match consumer_type(type_expr) {
-            StaticType::Known(resolved) => StaticType::Known(resolved),
-            StaticType::Unchecked(reason) => StaticType::Unchecked(
-                crate::static_type::ConsumerInferredUncheckedReason::UnnameableInConsumer(reason),
-            ),
-        }
+        crate::static_type::declared_projection_for_test(type_expr)
+            .resolve_for_consumer(&ProviderContext::new(crate::EnvironmentSnapshot::empty()))
     }
 
     fn upstream_project(states: &[UpstreamState]) -> ParsedFile {
@@ -2270,7 +2293,7 @@ mod tests {
 
     fn declared_entry(type_expr: TypeExpr) -> UpstreamExportEntry {
         UpstreamExportEntry {
-            static_type: UpstreamExportType::Static(ExportStaticType::Declared(consumer_type(
+            static_type: UpstreamExportType::Static(ExportStaticType::declared(consumer_type(
                 type_expr,
             ))),
             value: None,
@@ -2300,7 +2323,9 @@ mod tests {
                 location: "private_location".into(),
                 binding: binding.into(),
                 field: "private_field".into(),
-                export_type: TypeExpr::StringLiteral("private_type".into()),
+                export_type: CheckableType::Declared(TypeExpr::StringLiteral(
+                    "private_type".into(),
+                )),
                 binding_kind: ForIterableBindingKind::List,
             },
             UpstreamAttributeAccessShapeError {
@@ -2308,7 +2333,9 @@ mod tests {
                 binding: binding.into(),
                 field: "private_field".into(),
                 field_path: vec!["private_path".into()],
-                mismatched_at: TypeExpr::StringLiteral("private_type".into()),
+                mismatched_at: CheckableType::Declared(TypeExpr::StringLiteral(
+                    "private_type".into(),
+                )),
                 bad_segment: "private_segment".into(),
             },
             UpstreamSubscriptShapeError {
@@ -2316,7 +2343,9 @@ mod tests {
                 binding: binding.into(),
                 field: "private_field".into(),
                 field_path: vec!["private_path".into()],
-                mismatched_at: TypeExpr::StringLiteral("private_type".into()),
+                mismatched_at: CheckableType::Declared(TypeExpr::StringLiteral(
+                    "private_type".into(),
+                )),
                 bad_subscript: Subscript::Str {
                     key: "private_key".into(),
                 },
@@ -2408,12 +2437,12 @@ mod tests {
         assert!(errors.is_empty(), "unexpected resolve errors: {errors:?}");
         let entry = &exports["up"]["x"];
         assert!(matches!(
-            &entry.static_type,
-            UpstreamExportType::Static(ExportStaticType::Inferred(StaticType::Unchecked(
-                crate::static_type::ConsumerInferredUncheckedReason::InferenceFailed(
+            entry.static_type.checkable_type(),
+            crate::static_type::ExportTypeCheck::Unchecked(
+                crate::static_type::UncheckedExportType::InferredInferenceFailed(
                     crate::static_type::InferenceError::HeterogeneousCollection { .. }
                 )
-            )))
+            )
         ));
     }
 
@@ -2694,12 +2723,11 @@ mod tests {
         assert!(errs.is_empty(), "unexpected resolve errors: {errs:?}");
         let keys = got.get("orgs").expect("resolved");
         let entry = keys.get("accounts").expect("accounts export");
-        let ty = entry
-            .static_type
-            .declared_known()
-            .expect("type annotation present");
+        let ExportTypeCheck::Checkable(ty) = entry.static_type.checkable_type() else {
+            panic!("type annotation present");
+        };
         assert!(
-            matches!(ty, TypeExpr::Struct { fields } if fields.len() == 2),
+            matches!(ty.type_expr(), TypeExpr::Struct { fields } if fields.len() == 2),
             "expected struct with 2 fields, got {ty:?}"
         );
     }
@@ -2742,7 +2770,10 @@ mod tests {
         let entries = got.get("orgs").expect("resolved");
         let entry = entries.get("accounts").expect("accounts export");
         assert!(
-            entry.static_type.declared_known().is_some(),
+            matches!(
+                entry.static_type.checkable_type(),
+                ExportTypeCheck::Checkable(_)
+            ),
             "type annotation must still be present"
         );
         let value = entry.value.as_ref().expect("export value must be carried");
@@ -4466,7 +4497,7 @@ mod tests {
     }
 
     #[test]
-    fn for_iterable_skipped_when_export_has_no_declared_type()
+    fn for_iterable_skipped_when_inference_has_not_run()
     -> Result<(), crate::parser::AnalysisTreeError> {
         // `accounts` declared without `: T` annotation — nothing to
         // compare against, the field-name check still runs but the
@@ -5023,7 +5054,7 @@ mod tests {
     }
 
     #[test]
-    fn attribute_access_skipped_when_export_has_no_declared_type()
+    fn attribute_access_skipped_when_inference_has_not_run()
     -> Result<(), crate::parser::AnalysisTreeError> {
         let parsed = parse_project_with_provider(
             r#"
@@ -5235,7 +5266,10 @@ mod tests {
         assert_eq!(errs.len(), 1, "list-at-depth must flag, got: {errs:?}");
         assert_eq!(public(&errs[0]).bad_segment, "foo");
         assert!(
-            matches!(public(&errs[0]).mismatched_at, TypeExpr::List(_)),
+            matches!(
+                public(&errs[0]).mismatched_at.type_expr(),
+                TypeExpr::List(_)
+            ),
             "mismatched_at must be the inner list, got: {:?}",
             public(&errs[0]).mismatched_at
         );
@@ -5312,7 +5346,10 @@ mod tests {
         );
         assert_eq!(public(&errs[0]).field, "accounts");
         assert_eq!(public(&errs[0]).bad_segment, "foo");
-        assert!(matches!(public(&errs[0]).mismatched_at, TypeExpr::List(_)));
+        assert!(matches!(
+            public(&errs[0]).mismatched_at.type_expr(),
+            TypeExpr::List(_)
+        ));
         Ok(())
     }
 
@@ -5571,8 +5608,8 @@ mod tests {
     }
 
     #[test]
-    fn subscript_skipped_when_export_has_no_declared_type()
-    -> Result<(), crate::parser::AnalysisTreeError> {
+    fn subscript_skipped_when_inference_has_not_run() -> Result<(), crate::parser::AnalysisTreeError>
+    {
         let parsed = parse_project_with_provider(
             r#"
                 let orgs = upstream_state { source = "../organizations" }
@@ -5713,6 +5750,33 @@ mod tests {
     // ================================================================
 
     #[test]
+    fn struct_field_diagnostic_uses_export_type_origin() {
+        let type_expr = TypeExpr::Struct {
+            fields: vec![("a".into(), TypeExpr::String)],
+        };
+        for (mismatched_at, expected) in [
+            (
+                CheckableType::Declared(type_expr.clone()),
+                "upstream_state `up.x` has no field `foo`; declared fields are: a",
+            ),
+            (
+                CheckableType::Inferred(type_expr),
+                "upstream_state `up.x` has no field `foo`; inferred fields are: a",
+            ),
+        ] {
+            let error = UpstreamAttributeAccessShapeError {
+                location: "consumer".into(),
+                binding: "up".into(),
+                field: "x".into(),
+                field_path: vec!["foo".into()],
+                mismatched_at,
+                bad_segment: "foo".into(),
+            };
+            assert_eq!(error.diagnostic_message(), expected);
+        }
+    }
+
+    #[test]
     fn upstream_ref_diagnostic_trait_covers_all_four_error_types() {
         // Building a `Vec<&dyn UpstreamRefDiagnostic>` proves each type
         // implements the trait and that the LSP/CLI can iterate them
@@ -5727,7 +5791,7 @@ mod tests {
             location: "for-expression `for x in orgs.accounts`".to_string(),
             binding: "orgs".to_string(),
             field: "accounts".to_string(),
-            export_type: TypeExpr::Map(Box::new(TypeExpr::String)),
+            export_type: CheckableType::Declared(TypeExpr::Map(Box::new(TypeExpr::String))),
             binding_kind: ForIterableBindingKind::List,
         };
         let attr_err = UpstreamAttributeAccessShapeError {
@@ -5735,9 +5799,9 @@ mod tests {
             binding: "orgs".to_string(),
             field: "account".to_string(),
             field_path: vec!["bad".to_string()],
-            mismatched_at: TypeExpr::Struct {
+            mismatched_at: CheckableType::Declared(TypeExpr::Struct {
                 fields: vec![("id".to_string(), TypeExpr::String)],
-            },
+            }),
             bad_segment: "bad".to_string(),
         };
         let subscript_err = UpstreamSubscriptShapeError {
@@ -5745,7 +5809,7 @@ mod tests {
             binding: "orgs".to_string(),
             field: "accounts".to_string(),
             field_path: vec![],
-            mismatched_at: TypeExpr::Map(Box::new(TypeExpr::String)),
+            mismatched_at: CheckableType::Declared(TypeExpr::Map(Box::new(TypeExpr::String))),
             bad_subscript: Subscript::Int { index: 0 },
         };
         // Tuples of (dyn-trait reference, expected location, expected
@@ -5829,7 +5893,7 @@ mod tests {
             .expect("region should be inferred");
         assert_eq!(
             region_entry.static_type,
-            UpstreamExportType::Static(ExportStaticType::Inferred(consumer_inferred_type(
+            UpstreamExportType::Static(ExportStaticType::inferred(consumer_inferred_type(
                 TypeExpr::String,
             )))
         );
@@ -5897,7 +5961,7 @@ mod tests {
         for name in ["out", "reversed"] {
             assert_eq!(
                 exports["ups"][name].static_type,
-                UpstreamExportType::Static(ExportStaticType::Inferred(consumer_inferred_type(
+                UpstreamExportType::Static(ExportStaticType::inferred(consumer_inferred_type(
                     TypeExpr::List(Box::new(TypeExpr::SchemaType {
                         owned: owned.clone().unbounded_witness_for_test(),
                     })),

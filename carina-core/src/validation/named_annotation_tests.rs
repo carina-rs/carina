@@ -115,8 +115,10 @@ fn read_value_evidence_cannot_retain_string_or_int_member_constraints() {
         ],
     ] {
         let loaded = snapshot(vec![("p", declarations)]);
-        let left = inference::attribute_type_to_type_expr(declaration(&loaded, "p", 0), "p");
-        let right = inference::attribute_type_to_type_expr(declaration(&loaded, "p", 1), "p");
+        let left = inference::attribute_type_to_type_expr(declaration(&loaded, "p", 0), "p")
+            .into_legacy_value();
+        let right = inference::attribute_type_to_type_expr(declaration(&loaded, "p", 1), "p")
+            .into_legacy_value();
         assert_eq!(
             left, right,
             "a destination member layer is not value type evidence"
@@ -324,8 +326,10 @@ fn identity_annotations_ignore_member_order_and_keep_every_owner() {
         ("p", first.into_iter().rev().collect()),
     ]);
     assert_eq!(annotation(&a), annotation(&b));
-    let first = inference::attribute_type_to_type_expr(declaration(&a, "p", 0), "p");
-    let second = inference::attribute_type_to_type_expr(declaration(&a, "p", 1), "p");
+    let first =
+        inference::attribute_type_to_type_expr(declaration(&a, "p", 0), "p").into_legacy_value();
+    let second =
+        inference::attribute_type_to_type_expr(declaration(&a, "p", 1), "p").into_legacy_value();
     assert_eq!(
         first, second,
         "member differences disappear at the read seam"
@@ -591,7 +595,7 @@ fn empty_intersections_are_explicit_and_reject_values_and_assignments() {
 fn read_projections_keep_identity_constraints_without_slot_members() {
     let snapshot = snapshot(vec![("p", vec![member(1, 128, None), member(8, 64, None)])]);
     let source = declaration(&snapshot, "p", 0);
-    let exact = inference::attribute_type_to_type_expr(source, "p");
+    let exact = inference::attribute_type_to_type_expr(source, "p").into_legacy_value();
     let lifted = lift_type_expr(&exact).unwrap();
     assert!(matches!(
         lifted.raw_shape(),
@@ -666,7 +670,8 @@ fn exact_projection_value_validation_keeps_its_callback_without_sibling_callback
         None,
     );
     let snapshot = snapshot(vec![("p", vec![local(wide), local(narrow)])]);
-    let exact = inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 0), "p");
+    let exact = inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 0), "p")
+        .into_legacy_value();
     let value = text("A".repeat(16));
     typecheck::check_type_expr_value(
         &exact,
@@ -828,7 +833,8 @@ fn review_projection_serde_keeps_reference_semantics_and_rejects_ambiguous_callb
         Some((Some(1), Some(64))),
     );
     let references = snapshot(vec![("p", vec![reference])]);
-    let exact = inference::attribute_type_to_type_expr(declaration(&references, "p", 0), "p");
+    let exact = inference::attribute_type_to_type_expr(declaration(&references, "p", 0), "p")
+        .into_legacy_value();
     let wire = serde_json::to_value(&exact).unwrap();
     let restored: TypeExpr = serde_json::from_value(wire.clone()).unwrap();
     let TypeExpr::SchemaType { owned } = &restored else {
@@ -870,7 +876,8 @@ fn review_projection_serde_keeps_reference_semantics_and_rejects_ambiguous_callb
         )
     };
     let ambiguous = snapshot(vec![("p", vec![callback(false), callback(true)])]);
-    let exact = inference::attribute_type_to_type_expr(declaration(&ambiguous, "p", 0), "p");
+    let exact = inference::attribute_type_to_type_expr(declaration(&ambiguous, "p", 0), "p")
+        .into_legacy_value();
     let restored: TypeExpr = serde_json::from_value(serde_json::to_value(exact).unwrap()).unwrap();
     let error = typecheck::check_type_expr_value(
         &restored,
@@ -1386,7 +1393,8 @@ fn computed_access_keeps_only_identity_constraints() {
         access,
         Value::Deferred(crate::resource::DeferredValue::Access(_))
     ));
-    let expected = inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 1), "p");
+    let expected = inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 1), "p")
+        .into_legacy_value();
     typecheck::check_type_expr_value(
         &TypeExpr::List(Box::new(expected)),
         &list(vec![access]),
@@ -1452,12 +1460,13 @@ fn computed_access_rejects_heterogeneous_collection_in_validation() {
 #[test]
 fn computed_access_rejects_heterogeneous_collection_in_typecheck() {
     let snapshot = snapshot(vec![("p", vec![member(1, 64, None), member(1, 128, None)])]);
-    let expected = inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 0), "p");
+    let expected = inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 0), "p")
+        .into_legacy_value();
     let narrow = typed_function_result(expected.clone());
-    let wide = typed_function_result(inference::attribute_type_to_type_expr(
-        declaration(&snapshot, "p", 1),
-        "p",
-    ));
+    let wide = typed_function_result(
+        inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 1), "p")
+            .into_legacy_value(),
+    );
     for (index, (elements, expected_error)) in [
         (vec![narrow.clone(), wide], None),
         (
@@ -1530,7 +1539,8 @@ fn computed_access_rejects_heterogeneous_collection_in_typecheck() {
 fn coalesce_and_collection_inference_share_the_identity_layer() {
     let snapshot = snapshot(vec![("p", vec![member(1, 64, None), member(1, 128, None)])]);
     let context = snapshot.provider_context().as_provider_context();
-    let canonical = inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 0), "p");
+    let canonical = inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 0), "p")
+        .into_legacy_value();
     for (expression, expected) in [
         ("source.value0 ?? source.value1", canonical.clone()),
         (
@@ -1741,7 +1751,8 @@ fn every_boundary_admits_same_identity_member_restrictions() {
         resolve_file_type_exprs_report(&mut parsed, session, None)
     })
     .unwrap();
-    let narrow = inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 1), "p");
+    let narrow = inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 1), "p")
+        .into_legacy_value();
     parsed.attribute_params[0].static_type = Some(narrow.clone());
     parsed.export_params[0].static_type = Some(narrow.clone());
     parsed.user_functions.get_mut("result").unwrap().return_type = Some(narrow);
@@ -1780,8 +1791,10 @@ fn function_reads_ignore_slot_members_and_coalesce_keeps_destination_checks() {
         resolve_file_type_exprs_report(&mut parsed, session, None)
     })
     .unwrap();
-    let wide = inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 0), "p");
-    let narrow = inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 1), "p");
+    let wide = inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 0), "p")
+        .into_legacy_value();
+    let narrow = inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 1), "p")
+        .into_legacy_value();
     parsed.attribute_params[0].static_type = Some(narrow.clone());
     parsed.attribute_params[0].value = Some(crate::parser::BoundaryExpression::Value(
         crate::resource::PublicValue::admit(typed_function_result(wide.clone())).unwrap(),
@@ -1889,7 +1902,8 @@ fn integer_result_mismatches_share_names_in_value_and_resource_checkers() {
     let report =
         crate::parser::retained::judge_expressions(&evidence, snapshot.schema_registry(), context);
     let error = typecheck::check_type_expr_value(
-        &inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 0), "p"),
+        &inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 0), "p")
+            .into_legacy_value(),
         &parsed.resources[0].attributes["value0"],
         snapshot.provider_context(),
         (report
@@ -1938,10 +1952,10 @@ fn integer_operand_mismatches_do_not_hide_a_named_strings_constraints() {
         panic!("deferred arithmetic")
     };
     let computed = crate::integer_arithmetic::evaluate_integer_values(
-        typed_function_result(inference::attribute_type_to_type_expr(
-            declaration(&snapshot, "p", 0),
-            "p",
-        )),
+        typed_function_result(
+            inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 0), "p")
+                .into_legacy_value(),
+        ),
         crate::integer_arithmetic::IntegerOp::Add,
         integer(1),
         expression.operator_span(),
@@ -2049,7 +2063,8 @@ fn constructed_builtin_at_named_field(expression: &str, sink: DraftType) -> Resu
             .judged()
             .validation_context(&context, &signatures),
     );
-    let expected = inference::attribute_type_to_type_expr(declaration(&loaded, "p", 0), "p");
+    let expected = inference::attribute_type_to_type_expr(declaration(&loaded, "p", 0), "p")
+        .into_legacy_value();
     typecheck::check_type_expr_value(
         &expected,
         parsed.variables["result"].as_value(),
@@ -2209,7 +2224,8 @@ fn issue_4282_review_split_coalesce_checks_literal_alternative() {
         loaded.schema_registry(),
         context.as_provider_context(),
     );
-    let expected = inference::attribute_type_to_type_expr(declaration(&loaded, "p", 1), "p");
+    let expected = inference::attribute_type_to_type_expr(declaration(&loaded, "p", 1), "p")
+        .into_legacy_value();
     let checked = typecheck::check_type_expr_value(
         &expected,
         parsed.variables["r"].as_value(),
@@ -2472,7 +2488,8 @@ fn retained_read_types_do_not_claim_slot_member_bounds() {
         .report()
         .binding(&crate::resource::RelativeBindingName::new("value"))
         .unwrap();
-    let sink = inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 1), "p");
+    let sink = inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 1), "p")
+        .into_legacy_value();
     crate::parser::retained::admit_with_context(
         expression,
         &sink,
@@ -2557,11 +2574,13 @@ fn layered_scalar_evidence_fixture_round_trips_and_rebinds() {
     let fixture = BTreeMap::from([
         (
             "string".to_owned(),
-            inference::attribute_type_to_type_expr(declaration(&declarations, "p", 0), "p"),
+            inference::attribute_type_to_type_expr(declaration(&declarations, "p", 0), "p")
+                .into_legacy_value(),
         ),
         (
             "int".to_owned(),
-            inference::attribute_type_to_type_expr(declaration(&declarations, "p", 1), "p"),
+            inference::attribute_type_to_type_expr(declaration(&declarations, "p", 1), "p")
+                .into_legacy_value(),
         ),
         ("owners".to_owned(), annotation(&owners)),
     ]);
@@ -2646,7 +2665,8 @@ fn value_type_records_reject_member_constraints_in_both_origins() {
 fn annotation_projection_equality_matches_wire_equality() {
     let loaded = snapshot(vec![("p", vec![string(1, 32, None)])]);
     let annotation = annotation(&loaded);
-    let projection = inference::attribute_type_to_type_expr(declaration(&loaded, "p", 0), "p");
+    let projection = inference::attribute_type_to_type_expr(declaration(&loaded, "p", 0), "p")
+        .into_legacy_value();
     assert_eq!(annotation, projection);
     assert_eq!(
         annotation == projection,
@@ -2656,7 +2676,8 @@ fn annotation_projection_equality_matches_wire_equality() {
         "p",
         vec![DraftType::reference(identity(), None, None)],
     )]);
-    let projection = inference::attribute_type_to_type_expr(declaration(&references, "p", 0), "p");
+    let projection = inference::attribute_type_to_type_expr(declaration(&references, "p", 0), "p")
+        .into_legacy_value();
     let mut changed = serde_json::to_value(&projection).unwrap();
     changed["SchemaType"]["owned"]["projection_fingerprint"] = serde_json::json!("0".repeat(64));
     let changed: TypeExpr = serde_json::from_value(changed).unwrap();

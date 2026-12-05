@@ -1,0 +1,1 @@
+Error: ./main.crn:2:10: for-expression `for v in up.x`: upstream_state `up.x` is inferred as `String` but `for-expression `for v in up.x`` requires a list iterable

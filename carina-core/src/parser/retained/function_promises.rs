@@ -8,9 +8,8 @@ use crate::binding_index::{
 };
 use crate::resource::{AccessPath, DeferredValue, ReferencePathRef};
 use crate::static_type::{
-    ConsumerExportStaticType, InferenceError, InferenceIssue, NotInferableReason, StaticType,
+    ExportTypeCheck, InferenceError, InferenceIssue, NotInferableReason, UncheckedExportType,
 };
-use crate::upstream_exports::UpstreamExportType;
 use crate::validation::admission::static_judgement::{
     StaticAssignmentError, StaticAssignmentSource, StaticAssignmentVerdict,
     judge_static_assignment, type_needs_schema,
@@ -626,18 +625,24 @@ impl<'a, 'index, B: BindingAddress> Evidence<'a, 'index, B> {
                 && let BindingTarget::UpstreamState(exports) = entry.target
                 && let Some(export) = exports.get(path.attribute())
             {
-                match &export.static_type {
-                    UpstreamExportType::Static(ConsumerExportStaticType::Inferred(_)) => {
+                match export.static_type.checkable_type() {
+                    ExportTypeCheck::Checkable(_)
+                    | ExportTypeCheck::Unchecked(UncheckedExportType::InferenceNotRun) => {}
+                    ExportTypeCheck::Unchecked(
+                        UncheckedExportType::InferredInferenceFailed(_)
+                        | UncheckedExportType::InferredNotInferable(_)
+                        | UncheckedExportType::InferredUnnameable(_)
+                        | UncheckedExportType::InferredLossySchemaProjection(_),
+                    ) => {
                         return Source::Ready(ReadySource::UntypedExport(format!(
                             "{}.{}",
                             path.binding(),
                             path.attribute()
                         )));
                     }
-                    UpstreamExportType::Static(ConsumerExportStaticType::Declared(
-                        StaticType::Unchecked(_),
-                    )) => return Source::Deferred,
-                    _ => {}
+                    ExportTypeCheck::Unchecked(UncheckedExportType::DeclaredUnchecked(_reason)) => {
+                        return Source::Deferred;
+                    }
                 }
             }
             return match bindings.ref_type(ReferencePathRef::Access(path)) {

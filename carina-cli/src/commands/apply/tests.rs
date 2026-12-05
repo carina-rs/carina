@@ -1653,13 +1653,11 @@ fn checked_exports(
 }
 
 fn fixture_unchecked_export_static_type() -> carina_core::static_type::ExportStaticType {
-    carina_core::static_type::ExportStaticType::Inferred(
-        carina_core::static_type::StaticType::Unchecked(
-            carina_core::static_type::InferredUncheckedReason::NotInferable(
-                carina_core::static_type::NotInferableReason::SchemaUnavailable {
-                    binding: "test fixture".to_string(),
-                },
-            ),
+    carina_core::static_type::ExportStaticType::inferred_unchecked(
+        carina_core::static_type::InferredUncheckedReason::NotInferable(
+            carina_core::static_type::NotInferableReason::SchemaUnavailable {
+                binding: "test fixture".to_string(),
+            },
         ),
     )
 }

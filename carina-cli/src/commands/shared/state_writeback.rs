@@ -8220,13 +8220,11 @@ mod export_writeback_tests {
     ) -> ExpandedInferredExportParam {
         InferredExportParam::<NoPlaceholder, RelativeBindingName>::for_test(
             name.to_string(),
-            carina_core::static_type::ExportStaticType::Inferred(
-                carina_core::static_type::StaticType::Unchecked(
-                    carina_core::static_type::InferredUncheckedReason::NotInferable(
-                        carina_core::static_type::NotInferableReason::SchemaUnavailable {
-                            binding: "test fixture".to_string(),
-                        },
-                    ),
+            carina_core::static_type::ExportStaticType::inferred_unchecked(
+                carina_core::static_type::InferredUncheckedReason::NotInferable(
+                    carina_core::static_type::NotInferableReason::SchemaUnavailable {
+                        binding: "test fixture".to_string(),
+                    },
                 ),
             ),
             Some(value),

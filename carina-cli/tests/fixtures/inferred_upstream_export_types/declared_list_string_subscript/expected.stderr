@@ -1,0 +1,1 @@
+Error: ./main.crn:3:11: mock.example.consumer.consumer attribute `plain`: upstream_state `up.x` is declared as `list(String)`; `up.x['a']` does not fit; integer subscript `[i]` reads list elements

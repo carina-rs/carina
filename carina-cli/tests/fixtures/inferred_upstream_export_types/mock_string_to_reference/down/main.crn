@@ -1,0 +1,5 @@
+let up = upstream_state { source = "../up" }
+let consumer = mock.test.reference {
+  name = "consumer"
+  key = up.x
+}

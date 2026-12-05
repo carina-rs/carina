@@ -882,7 +882,7 @@ mod error_format_tests {
             carina_core::upstream_exports::UpstreamExportEntry {
                 static_type: carina_core::upstream_exports::UpstreamExportType::Static(
                     carina_core::validation::resolve_export_static_type_for_consumer(
-                        carina_core::static_type::ExportStaticType::Declared(
+                        carina_core::static_type::ExportStaticType::declared(
                             carina_core::parser::TypeExpr::Int,
                         ),
                         &context,

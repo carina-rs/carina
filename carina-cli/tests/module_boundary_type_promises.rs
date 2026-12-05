@@ -95,6 +95,18 @@ fn check_case(id: &str) {
     );
     if case["status"] == "new_rejection" {
         assert_eq!(plan.stderr, validate.stderr, "{id} plan stderr");
+    } else if case["status"] == "new_acceptance" {
+        // Inferred String now follows the declared path, including #4594's
+        // existing acceptance of this refined function parameter.
+        for (command, actual) in [("validate", validate), ("plan", plan)] {
+            for (stream, bytes) in [("stdout", &actual.stdout), ("stderr", &actual.stderr)] {
+                assert_stream_eq(
+                    bytes,
+                    expected[format!("{command}_{stream}")].as_str().unwrap(),
+                    &format!("{id} {command} {stream}"),
+                );
+            }
+        }
     } else {
         let goldens: serde_json::Value = serde_json::from_str(include_str!(
             "fixtures/module_boundary_type_promises/unchanged-main.json"
@@ -722,13 +734,13 @@ table_case!(new_rejection_2_13, "2-13");
 table_case!(new_rejection_2_14, "2-14");
 table_case!(new_rejection_2_15, "2-15");
 table_case!(unchanged_3_1, "3-1");
-table_case!(unchanged_3_2, "3-2");
+table_case!(inferred_upstream_3_2_rejected, "3-2");
 table_case!(unchanged_3_3, "3-3");
 table_case!(unchanged_3_4, "3-4");
 table_case!(unchanged_3_9, "3-9");
 table_case!(unchanged_3_5, "3-5");
 table_case!(unchanged_3_6, "3-6");
-table_case!(unchanged_3_8, "3-8");
+table_case!(inferred_upstream_function_3_8_matches_declared, "3-8");
 table_case!(unchanged_4_1, "4-1");
 table_case!(new_rejection_4_2, "4-2");
 table_case!(new_rejection_4_3, "4-3");

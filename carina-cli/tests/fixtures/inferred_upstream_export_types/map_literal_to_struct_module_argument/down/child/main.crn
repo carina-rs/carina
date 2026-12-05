@@ -1,0 +1,2 @@
+arguments { a: struct { storage_class: String } }
+mock.test.resource { name = "a" lifecycle_configuration = { transition = a } }

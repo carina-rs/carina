@@ -222,7 +222,7 @@ async fn r13_measure_scalar_sources_and_plain_twins() {
 }
 
 #[tokio::test]
-async fn r13_unknown_scalar_sources_defer_to_resolved_slot_admission() {
+async fn r13_upstream_scalars_check_known_types_before_slot_admission() {
     for scene in scenes().into_iter().filter(|scene| {
         matches!(
             scene.row,
@@ -230,6 +230,7 @@ async fn r13_unknown_scalar_sources_defer_to_resolved_slot_admission() {
                 | "2 annotated list(Int)"
                 | "3a unannotated string list"
                 | "3b unannotated int list"
+                | "4b annotated Int"
                 | "4c unannotated string"
                 | "4d unannotated int"
                 | "7 empty for"
@@ -237,11 +238,38 @@ async fn r13_unknown_scalar_sources_defer_to_resolved_slot_admission() {
     }) {
         let (fixture, source) = fixture(&scene, true);
         let result = fixture.observe(scene.row, &source).await;
-        assert_eq!(result["validate"]["status"], "ok", "{result}");
-        assert_eq!(lsp_conversion_count(&result["lsp"]), 0, "{result}");
+        let wrong_kind = matches!(scene.row, "4b annotated Int" | "4d unannotated int");
+        assert_eq!(
+            result["validate"]["status"],
+            if wrong_kind { "error" } else { "ok" },
+            "{result}"
+        );
+        assert_eq!(
+            conversion_count(&result["validate"]),
+            usize::from(wrong_kind),
+            "{result}"
+        );
+        assert_eq!(
+            lsp_conversion_count(&result["lsp"]),
+            usize::from(wrong_kind),
+            "{result}"
+        );
+        if wrong_kind {
+            assert_eq!(
+                result["validate"]["errors"][0]["code"], "conversion_scalar_kind",
+                "{result}"
+            );
+            assert_eq!(
+                result["lsp"][0]["code"], "conversion_scalar_kind",
+                "{result}"
+            );
+        }
         let wrong_value = matches!(
             scene.row,
-            "2 annotated list(Int)" | "3b unannotated int list" | "4d unannotated int"
+            "2 annotated list(Int)"
+                | "3b unannotated int list"
+                | "4b annotated Int"
+                | "4d unannotated int"
         );
         assert_eq!(result["plan"]["ok"], !wrong_value, "{result}");
         if wrong_value {
@@ -249,7 +277,11 @@ async fn r13_unknown_scalar_sources_defer_to_resolved_slot_admission() {
                 result["plan"]["error"]
                     .as_str()
                     .unwrap()
-                    .contains("plan failed with 1 error(s)"),
+                    .contains(if wrong_kind {
+                        "conversion operand has an incompatible scalar kind"
+                    } else {
+                        "plan failed with 1 error(s)"
+                    }),
                 "{result}"
             );
         } else if scene.row != "7 empty for" {
@@ -386,7 +418,7 @@ async fn r13b_upstream_source_type_owner_stage_matrix() {
         let twin = plain_fixture.observe(scene.row, &plain_source).await;
         let (as_fixture, as_source) = fixture(&scene, true);
         let checked = as_fixture.observe(scene.row, &as_source).await;
-        let static_wrong_kind = scene.row == "4b annotated Int";
+        let static_wrong_kind = matches!(scene.row, "4b annotated Int" | "4d unannotated int");
         let wrong_value = matches!(
             scene.row,
             "2 annotated list(Int)"

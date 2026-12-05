@@ -478,7 +478,7 @@
   {
    "id": "3-2",
    "title": "引数Ipv4Cidrに、型を書いていないupstream exportをそのまま渡す",
-   "status": "unchanged",
+   "status": "new_rejection",
    "uses_upstream": true,
    "files": {
     "child/main.crn": "arguments { a: Ipv4Cidr }\nmock.test.resource { name = a }\n",
@@ -490,12 +490,10 @@
     "plan_exit": 0
    },
    "expected": {
-    "validate_exit": 0,
-    "validate_stderr": "",
-    "plan_exit": 0,
-    "plan_sink_lines": [
-     "name: 'bad-id'"
-    ]
+    "validate_exit": 1,
+    "validate_stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from up.raw)\n",
+    "plan_exit": 1,
+    "plan_sink_lines": null
    }
   },
   {
@@ -607,8 +605,8 @@
   },
   {
    "id": "3-8",
-   "title": "（比較）関数の引数Ipv4Cidrに、型を書いていないupstream exportをそのまま渡す",
-   "status": "unchanged",
+   "title": "（比較）関数の引数Ipv4Cidrに、推論型Stringのupstream exportをそのまま渡す（宣言型Stringと同じ既存の受理）",
+   "status": "new_acceptance",
    "uses_upstream": true,
    "files": {
     "child/main.crn": "arguments { a: String }\nmock.test.resource { name = a }\n",
@@ -620,10 +618,15 @@
     "plan_exit": 1
    },
    "expected": {
-    "validate_exit": 1,
-    "validate_stderr": "Error: ./main.crn:4:21: function 'f': parameter 'x' is declared as Ipv4Cidr, but its argument comes from upstream export 'up.raw', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type.\n",
-    "plan_exit": 1,
-    "plan_sink_lines": null
+    "validate_exit": 0,
+    "validate_stderr": "",
+    "plan_exit": 0,
+    "plan_sink_lines": [
+     "name: 'bad-id'"
+    ],
+    "validate_stdout": "Validating...\n✓ 2 resources validated successfully.\n  • mock.test.resource.m.mock_test_resource_88c1071e\n  • _virtual.m\n",
+    "plan_stdout": "Using mock provider\nRefreshing state...\n  ✓ mock.test.resource m.mock_test_resource_88c1071e took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource m.mock_test_resource_88c1071e\n      name: 'bad-id'\n      identifier: (known after apply)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n\n",
+    "plan_stderr": ""
    }
   },
   {

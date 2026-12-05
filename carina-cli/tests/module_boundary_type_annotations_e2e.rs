@@ -1147,7 +1147,54 @@ let bad = aws.ec2.SecurityGroup {
 }
 
 #[test]
-fn unannotated_upstream_export_remains_unchecked_at_module_call_boundary() {
+fn inferred_upstream_export_is_checked_at_resource_consumer() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let up = temp.path().join("up");
+    let down = temp.path().join("down");
+    for dir in [&up, &down] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(dir.join("providers.crn"), "provider mock {}\n").unwrap();
+    }
+    std::fs::write(
+        up.join("backend.crn"),
+        "backend local { path = 'carina.state.json' }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        down.join("upstream.crn"),
+        "let up = upstream_state { source = '../up' }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        down.join("main.crn"),
+        "mock.example.consumer { plain = up.x }\n",
+    )
+    .unwrap();
+
+    for exports in ["exports { x: Int = 5 }\n", "exports { x = 5 }\n"] {
+        std::fs::write(up.join("exports.crn"), exports).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_carina"))
+            .current_dir(&down)
+            .env("NO_COLOR", "1")
+            .env_remove("CLICOLOR_FORCE")
+            .args(["validate", "."])
+            .output()
+            .expect("run carina validate");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "{exports}validate unexpectedly succeeded\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        );
+        assert!(
+            stderr.contains("cannot assign Int to 'plain': expected String, got Int (from up.x)"),
+            "{exports}{stderr}",
+        );
+    }
+}
+
+#[test]
+fn unannotated_upstream_export_is_checked_at_module_call_boundary() {
     let fixture = Fixture::module_with_upstream(
         &[(
             "arguments.crn",
@@ -1164,12 +1211,14 @@ let instance = m { vpc_id = up.opaque }
     );
 
     let diagnostics = fixture.validate();
-    assert!(
-        diagnostics
-            .iter()
-            .all(|diagnostic| !diagnostic.contains("argument 'vpc_id'")),
-        "an inferred type must not replace an explicit upstream contract: {diagnostics:#?}",
-    );
+    let mismatches: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.contains("module call 'instance': argument 'vpc_id'"))
+        .collect();
+    assert_eq!(mismatches.len(), 1, "{diagnostics:#?}");
+    assert!(mismatches[0].contains("expected aws.ec2.Vpc.Id"));
+    assert!(mismatches[0].contains("got String"));
+    assert!(mismatches[0].contains("from up.opaque"));
 }
 
 #[test]

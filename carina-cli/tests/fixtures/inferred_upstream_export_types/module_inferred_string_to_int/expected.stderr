@@ -1,0 +1,2 @@
+Error: main.crn at line 3
+Error: module call 'child (anonymous call)': argument 'a': cannot assign String to 'a': expected Int, got String (from up.s)

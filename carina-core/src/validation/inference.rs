@@ -22,8 +22,11 @@ use crate::schema::{
 };
 pub use crate::static_type::InferenceError;
 use crate::static_type::{
-    ExportStaticType, InferenceIssue, InferredUncheckedReason, NotInferableReason, StaticType,
+    ExportSourceType, ExportStaticType, InferenceIssue, InferredUncheckedReason,
+    NotInferableReason, SchemaTypeProjection, StaticType,
 };
+#[cfg(test)]
+use crate::static_type::{ExportTypeCheck, UncheckedExportType};
 
 /// Binding classification for authored expression judgement in
 /// [`crate::parser::retained`]. Resource bindings identify the provider and
@@ -334,7 +337,7 @@ pub(crate) fn infer_declared_reference_type(
     segments: &[crate::resource::PathSegment],
     bindings: &InferenceBindings,
     schemas: &SchemaRegistry,
-) -> Result<TypeExpr, InferenceIssue> {
+) -> Result<SchemaTypeProjection, InferenceIssue> {
     match bindings.get(binding) {
         Some(InferenceBinding::Resource {
             provider,
@@ -366,7 +369,7 @@ fn infer_schema_reference(
     provider: &str,
     resource_type: &str,
     schemas: &SchemaRegistry,
-) -> Result<TypeExpr, InferenceIssue> {
+) -> Result<SchemaTypeProjection, InferenceIssue> {
     let Some(schema) = lookup_schema(schemas, provider, resource_type) else {
         return Err(InferenceIssue::NotInferable(
             NotInferableReason::SchemaUnavailable {
@@ -426,7 +429,9 @@ fn infer_schema_reference(
             ) => value,
             _ => {
                 return Err(InferenceError::InvalidAccess {
-                    base_type: attribute_type_to_type_expr(resolved, provider).to_string(),
+                    base_type: attribute_type_to_type_expr(resolved, provider)
+                        .into_legacy_value()
+                        .to_string(),
                     step: seg.clone(),
                 }
                 .into());
@@ -493,164 +498,14 @@ fn descend_struct_field<'a>(
     }
 }
 
-/// Convert an `AttributeType` (schema side) into a `TypeExpr`
-/// (declaration side). Used both by `ResourceRef` inference and by
-/// recursive descent into `List`/`Map`/`Struct` schema receivers.
-///
-/// Notable mappings:
-/// - `Custom { identity: Some(id), .. }` → `TypeExpr::SchemaType`, including
-///   bare semantic identities. The schema owner must survive inference so a
-///   downstream sink never falls back to identity-only routing.
-/// - `Custom { identity: None, .. }` → falls through to the base
-///   type; an anonymous Custom is structurally a wrapper and carries
-///   no identity to project.
-/// - closed `Enum` (`values: Some`) → `TypeExpr::String`
-/// - dynamic `Enum` (`values: None` with provider transform or host
-///   validator) → `TypeExpr::SchemaType`, preserving the typed
-///   identity old CustomEnum-origin schemas carried before enum
-///   unification.
+pub(crate) mod schema_leaf;
+
+/// Retain main's legacy projection while admitting exact scalar schema leaves.
 pub(super) fn attribute_type_to_type_expr(
     attr_type: &AttributeType,
     schema_owner: &str,
-) -> TypeExpr {
-    if let AttrTypeKind::String {
-        identity_layer:
-            crate::schema::StringIdentityLayer {
-                binding: crate::schema::RefinementBinding::Annotation(witness),
-                ..
-            },
-        ..
-    }
-    | AttrTypeKind::Int {
-        identity_layer:
-            crate::schema::IntIdentityLayer {
-                binding: crate::schema::RefinementBinding::Annotation(witness),
-                ..
-            },
-        ..
-    }
-    | AttrTypeKind::Float {
-        binding: crate::schema::RefinementBinding::Annotation(witness),
-        ..
-    } = attr_type.kind()
-    {
-        return TypeExpr::SchemaType {
-            owned: witness.clone(),
-        };
-    }
-    let scalar_identity = match attr_type.kind() {
-        AttrTypeKind::UnloadedSchemaType(unloaded) => {
-            return TypeExpr::UnloadedSchemaType(unloaded.clone());
-        }
-        AttrTypeKind::Reference { identity, .. } => Some(identity),
-        AttrTypeKind::String {
-            identity_layer: crate::schema::StringIdentityLayer { binding, .. },
-            ..
-        }
-        | AttrTypeKind::Int {
-            identity_layer: crate::schema::IntIdentityLayer { binding, .. },
-            ..
-        }
-        | AttrTypeKind::Float { binding, .. } => binding.identity(),
-        AttrTypeKind::ResourceHandle { .. }
-        | AttrTypeKind::StringLiteralSet { .. }
-        | AttrTypeKind::Bool
-        | AttrTypeKind::Duration
-        | AttrTypeKind::Enum { .. }
-        | AttrTypeKind::List { .. }
-        | AttrTypeKind::Map { .. }
-        | AttrTypeKind::Struct { .. }
-        | AttrTypeKind::Union(_)
-        | AttrTypeKind::Ref(_) => None,
-    };
-    if scalar_identity.is_some() {
-        return TypeExpr::SchemaType {
-            owned: crate::parser::ResolvedSchemaType::from_schema_declaration(
-                schema_owner,
-                attr_type,
-            )
-            .expect("identified scalar declaration"),
-        };
-    }
-
-    match attr_type.kind() {
-        AttrTypeKind::UnloadedSchemaType(unloaded) => {
-            TypeExpr::UnloadedSchemaType(unloaded.clone())
-        }
-        AttrTypeKind::Reference { .. } | AttrTypeKind::String { .. } => TypeExpr::String,
-        AttrTypeKind::ResourceHandle {
-            provider,
-            resource_type,
-            ..
-        } => TypeExpr::Ref(crate::parser::ResourceTypePath::new(
-            provider.clone(),
-            resource_type.clone(),
-        )),
-        AttrTypeKind::StringLiteralSet { values, .. } => match values.as_slice() {
-            [value] => TypeExpr::StringLiteral(value.clone()),
-            values => TypeExpr::Union(
-                values
-                    .iter()
-                    .cloned()
-                    .map(TypeExpr::StringLiteral)
-                    .collect(),
-            ),
-        },
-        AttrTypeKind::Int { .. } => TypeExpr::Int,
-        AttrTypeKind::Float { .. } => TypeExpr::Float,
-        AttrTypeKind::Bool => TypeExpr::Bool,
-        AttrTypeKind::Duration => TypeExpr::Duration,
-        AttrTypeKind::Enum {
-            values,
-            validate,
-            to_dsl,
-            ..
-        } if values.is_none() && (validate.is_some() || to_dsl.is_some()) => TypeExpr::SchemaType {
-            owned: crate::parser::ResolvedSchemaType::from_declaration(
-                schema_owner,
-                crate::parser::IdentifiedCustomTypeDeclaration::new(attr_type)
-                    .expect("identified enum declaration"),
-            ),
-        },
-        AttrTypeKind::Enum { .. } => TypeExpr::String,
-        AttrTypeKind::List {
-            element_type: inner,
-            ..
-        } => TypeExpr::List(Box::new(attribute_type_to_type_expr(inner, schema_owner))),
-        AttrTypeKind::Map { value, .. } => {
-            TypeExpr::Map(Box::new(attribute_type_to_type_expr(value, schema_owner)))
-        }
-        AttrTypeKind::Struct { fields, .. } => TypeExpr::Struct {
-            fields: fields
-                .iter()
-                .map(|f| {
-                    (
-                        f.name.clone(),
-                        attribute_type_to_type_expr(&f.field_type, schema_owner),
-                    )
-                })
-                .collect(),
-        },
-        // A union receiver has no single TypeExpr that captures it —
-        // collapsing to one member would silently let a value satisfy
-        // alternatives it actually doesn't. Returning `String` as a
-        // sentinel matches today's `attribute_type_to_type_expr`
-        // contract (must return a TypeExpr) but consumers that care
-        // about precision should detect the union upstream and emit
-        // a "type annotation required" error instead of trusting this
-        // result.
-        AttrTypeKind::Union(_) => TypeExpr::String,
-        // `Ref` requires the enclosing `Schema` to resolve — this pure
-        // attribute-type-to-type-expr conversion does not have one in
-        // scope. Returning `String` as a sentinel matches the
-        // `Union(_)` arm: callers that need precision must resolve the
-        // `Ref` via `Schema::resolve` upstream and convert the result.
-        // The carina#3340 model emits `Ref` only at cycle points in
-        // generated schemas, so this fallback path is unreachable for
-        // hand-written or codegen-produced attribute types reached
-        // through normal validation flows.
-        AttrTypeKind::Ref(_) => TypeExpr::String,
-    }
+) -> SchemaTypeProjection {
+    schema_leaf::project(attr_type, schema_owner)
 }
 
 /// Phase transition (#2360 stage 2): attach declared/inferred origin and any
@@ -735,14 +590,14 @@ where
                 .map(|expression| expression.type_projection())
             {
                 Ok(crate::parser::retained::TypeProjection::NoProjection(_)) => {
-                    ExportStaticType::Inferred(StaticType::Unchecked(
+                    ExportStaticType::inferred(StaticType::Unchecked(
                         InferredUncheckedReason::NotInferable(NotInferableReason::ValueDependent {
                             reason: "type unavailable for a conversion-carrying metadata query"
                                 .into(),
                         }),
                     ))
                 }
-                Err(missing) => ExportStaticType::Inferred(StaticType::Unchecked(
+                Err(missing) => ExportStaticType::inferred(StaticType::Unchecked(
                     InferredUncheckedReason::InferenceFailed(missing.clone().into()),
                 )),
                 Ok(crate::parser::retained::TypeProjection::Available(_)) => {
@@ -750,15 +605,17 @@ where
                         (
                             Some(type_expr @ (TypeExpr::Ref(_) | TypeExpr::DottedUnresolved(_))),
                             _,
-                        ) => ExportStaticType::Declared(type_expr.clone()),
+                        ) => ExportStaticType::declared(type_expr.clone()),
                         (_, Some(crate::parser::BoundaryExpression::Handle(handle))) => {
-                            ExportStaticType::Inferred(StaticType::Known(TypeExpr::Ref(
-                                handle.resource_type().clone(),
-                            )))
+                            ExportStaticType::inferred(StaticType::Known(
+                                crate::static_type::SchemaTypeProjection::lossy(TypeExpr::Ref(
+                                    handle.resource_type().clone(),
+                                )),
+                            ))
                         }
-                        (Some(type_expr), _) => ExportStaticType::Declared(type_expr.clone()),
+                        (Some(type_expr), _) => ExportStaticType::declared(type_expr.clone()),
                         (None, value) => match value {
-                            None => ExportStaticType::Inferred(StaticType::Unchecked(
+                            None => ExportStaticType::inferred(StaticType::Unchecked(
                                 InferredUncheckedReason::NotInferable(
                                     NotInferableReason::MissingValue,
                                 ),
@@ -773,22 +630,22 @@ where
                                     })
                                     .and_then(|location| report.expression(location))
                                     .map_err(|error| InferenceIssue::Failed(error.into()))
-                                    .and_then(|expression| expression.static_type().cloned());
+                                    .and_then(|expression| expression.schema_type_projection());
                                 match inferred {
                                     Ok(type_expr) => {
-                                        ExportStaticType::Inferred(StaticType::Known(type_expr))
+                                        ExportStaticType::inferred_schema_projection(type_expr)
                                     }
                                     // The expression itself is valid. An unannotated
                                     // export additionally requires a static type, so
                                     // this boundary owns the annotation failure.
                                     Err(InferenceIssue::NotInferable(
                                         NotInferableReason::ValueDependent { reason },
-                                    )) => ExportStaticType::Inferred(StaticType::Unchecked(
+                                    )) => ExportStaticType::inferred(StaticType::Unchecked(
                                         InferredUncheckedReason::InferenceFailed(
                                             InferenceError::UnknownType { reason },
                                         ),
                                     )),
-                                    Err(issue) => ExportStaticType::Inferred(
+                                    Err(issue) => ExportStaticType::inferred(
                                         StaticType::Unchecked(issue.into()),
                                     ),
                                 }
@@ -900,15 +757,9 @@ pub fn attached_inference_failures<'a, B: BindingAddress>(
     checked
         .parameters
         .iter()
-        .filter_map(move |parameter| match &parameter.static_type {
-            ExportStaticType::Declared(_type_expr) => None,
-            ExportStaticType::Inferred(StaticType::Known(_type_expr)) => None,
-            ExportStaticType::Inferred(StaticType::Unchecked(
-                InferredUncheckedReason::NotInferable(_reason),
-            )) => None,
-            ExportStaticType::Inferred(StaticType::Unchecked(
-                InferredUncheckedReason::InferenceFailed(error),
-            )) => {
+        .filter_map(move |parameter| match parameter.static_type.upstream_type() {
+            ExportSourceType::Declared(_) | ExportSourceType::Inferred(_) | ExportSourceType::NotInferable(_) => None,
+            ExportSourceType::InferenceFailed(error) => {
                 // Only the typed loop selector owns this attached duplicate.
                 // Ordinary expressions retain main's independent export error.
                 if parameter.judgement().is_ok_and(|expression| {
@@ -952,24 +803,18 @@ where
     let report = parsed.expression_report().clone();
 
     for parameter in &mut parsed.export_params {
-        let retry = match &parameter.static_type {
-            ExportStaticType::Inferred(StaticType::Unchecked(
-                InferredUncheckedReason::NotInferable(
-                    NotInferableReason::MissingValue | NotInferableReason::ValueDependent { .. },
-                ),
-            )) => false,
-            ExportStaticType::Inferred(StaticType::Unchecked(
-                InferredUncheckedReason::NotInferable(
-                    NotInferableReason::NonInferableBinding { .. }
-                    | NotInferableReason::SchemaUnavailable { .. }
-                    | NotInferableReason::CustomTypeSchemaUnavailable { .. },
-                ),
-            )) => true,
-            ExportStaticType::Declared(_type_expr) => false,
-            ExportStaticType::Inferred(StaticType::Known(_type_expr)) => false,
-            ExportStaticType::Inferred(StaticType::Unchecked(
-                InferredUncheckedReason::InferenceFailed(_error),
-            )) => false,
+        let retry = match parameter.static_type.upstream_type() {
+            ExportSourceType::NotInferable(
+                NotInferableReason::MissingValue | NotInferableReason::ValueDependent { .. },
+            ) => false,
+            ExportSourceType::NotInferable(
+                NotInferableReason::NonInferableBinding { .. }
+                | NotInferableReason::SchemaUnavailable { .. }
+                | NotInferableReason::CustomTypeSchemaUnavailable { .. },
+            ) => true,
+            ExportSourceType::Declared(_)
+            | ExportSourceType::Inferred(_)
+            | ExportSourceType::InferenceFailed(_) => false,
         };
         if !retry {
             continue;
@@ -983,12 +828,12 @@ where
             .ok_or_else(|| crate::parser::retained::MissingEvidence::new("export value location"))
             .and_then(|location| report.expression(location))
             .map_err(|error| InferenceIssue::Failed(error.into()))
-            .and_then(|expression| expression.static_type().cloned());
+            .and_then(|expression| expression.schema_type_projection());
         match expression {
             Ok(_type_expr) => {}
             Err(InferenceIssue::NotInferable(_reason)) => {}
             Err(InferenceIssue::Failed(error)) => {
-                parameter.static_type = ExportStaticType::Inferred(StaticType::Unchecked(
+                parameter.static_type = ExportStaticType::inferred(StaticType::Unchecked(
                     InferredUncheckedReason::InferenceFailed(error),
                 ));
             }
@@ -1018,6 +863,147 @@ mod tests {
     use super::*;
 
     #[test]
+    fn schema_projection_marks_nested_union_and_ref_placeholders_lossy() {
+        for inner in [
+            PatternAttributeType::union(vec![
+                PatternAttributeType::int(),
+                PatternAttributeType::string(),
+            ]),
+            PatternAttributeType::ref_("Nested"),
+        ] {
+            let schema = PatternResourceSchema::new("Source")
+                .attribute(
+                    PatternAttributeSchema::optional(
+                        "wrapper",
+                        PatternAttributeType::struct_(
+                            "Wrapper",
+                            vec![
+                                PatternStructField::required(
+                                    "values",
+                                    PatternAttributeType::list(PatternAttributeType::map(inner)),
+                                )
+                                .build(),
+                            ],
+                        ),
+                    )
+                    .build(),
+                )
+                .with_def("Nested", PatternAttributeType::string())
+                .validate()
+                .unwrap();
+            let projection = attribute_type_to_type_expr(
+                &schema.as_schema().attributes["wrapper"].attr_type,
+                "test",
+            );
+            assert_eq!(
+                projection,
+                SchemaTypeProjection::lossy(TypeExpr::Struct {
+                    fields: vec![(
+                        "values".into(),
+                        TypeExpr::List(Box::new(TypeExpr::Map(Box::new(TypeExpr::String))))
+                    )],
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn lossy_export_projection_preserves_upstream_type_but_is_unchecked_in_consumer() {
+        let schema = PatternResourceSchema::new("Source")
+            .attribute(
+                PatternAttributeSchema::optional(
+                    "wrapper",
+                    PatternAttributeType::struct_(
+                        "Wrapper",
+                        vec![
+                            PatternStructField::required(
+                                "choice",
+                                PatternAttributeType::union(vec![
+                                    PatternAttributeType::int(),
+                                    PatternAttributeType::string(),
+                                ]),
+                            )
+                            .build(),
+                        ],
+                    ),
+                )
+                .build(),
+            )
+            .validate()
+            .unwrap();
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert("test", schema);
+        let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        for value in [
+            "r.wrapper",
+            "alias",
+            "[alias]",
+            "{ nested = alias }",
+            "alias.choice",
+            "alias ?? r.wrapper",
+        ] {
+            let parsed = crate::parser::parse_and_resolve(&format!(
+                "let r = test.Source {{}}\nlet alias = r.wrapper\nexports {{ value = {value} }}"
+            ))
+            .unwrap();
+            let inferred = apply_inference(parsed, &schemas, &context);
+            let source = &inferred.export_params[0].static_type;
+            let legacy_type = source
+                .upstream_type()
+                .type_expr()
+                .expect("legacy source type")
+                .clone();
+            // Own export checks still see exactly the legacy inferred type.
+            let wrapper = TypeExpr::Struct {
+                fields: vec![("choice".into(), TypeExpr::String)],
+            };
+            let expected = match value {
+                "r.wrapper" | "alias" | "alias ?? r.wrapper" => wrapper,
+                "[alias]" => TypeExpr::List(Box::new(wrapper)),
+                "{ nested = alias }" => TypeExpr::Map(Box::new(wrapper)),
+                "alias.choice" => TypeExpr::String,
+                other => panic!("unexpected fixture: {other}"),
+            };
+            assert_eq!(legacy_type, expected, "{value}");
+            let consumer = crate::validation::resolve_export_static_type_for_consumer(
+                source.clone(),
+                &context,
+            );
+            assert!(
+                matches!(consumer.checkable_type(), ExportTypeCheck::Unchecked(
+                UncheckedExportType::InferredLossySchemaProjection(StaticType::Known(resolved))
+            ) if resolved.type_expr() == &legacy_type),
+                "{value}: {consumer:?}"
+            );
+            // Declared types remain authoritative, even if structurally equal
+            // to a projection that could also have come from a lossy schema.
+            let declared = crate::validation::resolve_export_static_type_for_consumer(
+                ExportStaticType::declared(legacy_type.clone()),
+                &context,
+            );
+            assert!(
+                matches!(declared.checkable_type(), ExportTypeCheck::Checkable(type_expr)
+                if type_expr.type_expr() == &legacy_type)
+            );
+        }
+        // A builtin with an independent result type does not inherit its
+        // input's lossy shape.
+        let parsed = crate::parser::parse_and_resolve(
+            "let r = test.Source {}\nexports { value = length([r.wrapper]) }",
+        )
+        .unwrap();
+        let inferred = apply_inference(parsed, &schemas, &context);
+        let consumer = crate::validation::resolve_export_static_type_for_consumer(
+            inferred.export_params[0].static_type.clone(),
+            &context,
+        );
+        assert_eq!(
+            consumer.checkable_type(),
+            ExportTypeCheck::Checkable(crate::static_type::CheckableType::Inferred(&TypeExpr::Int))
+        );
+    }
+
+    #[test]
     fn r16_missing_export_judgement_is_a_typed_error() {
         let mut parsed = crate::parser::parse_and_resolve("let x = 1\n").unwrap();
         parsed
@@ -1043,10 +1029,10 @@ mod tests {
         );
         assert!(
             matches!(
-                inferred.export_params[0].static_type,
-                ExportStaticType::Inferred(StaticType::Unchecked(
-                    InferredUncheckedReason::InferenceFailed(InferenceError::MissingEvidence(_))
-                ))
+                inferred.export_params[0].static_type.upstream_type(),
+                crate::static_type::ExportSourceType::InferenceFailed(
+                    InferenceError::MissingEvidence(_)
+                )
             ),
             "{:?}",
             inferred.export_params[0].static_type
@@ -1067,8 +1053,8 @@ mod tests {
         );
         assert!(
             matches!(
-                inferred.parameters()[0].static_type,
-                ExportStaticType::Inferred(StaticType::Unchecked(_))
+                inferred.parameters()[0].static_type.upstream_type(),
+                crate::static_type::ExportSourceType::NotInferable(_)
             ),
             "{:?}",
             inferred.parameters()[0]
@@ -1089,7 +1075,9 @@ mod tests {
         assert_eq!(inferred.parameters()[0].name, "answer");
         assert_eq!(
             inferred.parameters()[0].static_type,
-            ExportStaticType::Inferred(StaticType::Known(TypeExpr::String))
+            ExportStaticType::inferred(StaticType::Known(
+                crate::static_type::declared_projection_for_test(TypeExpr::String)
+            ))
         );
     }
 
@@ -1571,7 +1559,7 @@ mod tests {
         );
 
         assert_eq!(
-            attribute_type_to_type_expr(&region, "aws"),
+            attribute_type_to_type_expr(&region, "aws").into_legacy_value(),
             TypeExpr::SchemaType {
                 owned: crate::parser::ResolvedSchemaType::from_schema_declaration("aws", &region)
                     .unwrap(),
@@ -1593,7 +1581,7 @@ mod tests {
         );
 
         assert_eq!(
-            attribute_type_to_type_expr(&effect, "aws"),
+            attribute_type_to_type_expr(&effect, "aws").into_legacy_value(),
             TypeExpr::String
         );
     }
@@ -1815,14 +1803,14 @@ mod tests {
         assert_eq!(inferred.export_params.len(), 1);
         assert_eq!(
             inferred.export_params[0].static_type,
-            ExportStaticType::Inferred(StaticType::Known(owned_vpc_id_type()))
+            ExportStaticType::inferred(StaticType::Known(
+                crate::static_type::declared_projection_for_test(owned_vpc_id_type())
+            ))
         );
     }
 
     #[test]
     fn apply_inference_attaches_failure_to_inferred_export() {
-        use crate::static_type::{ExportStaticType, InferredUncheckedReason, StaticType};
-
         let parsed = crate::parser::parse_and_resolve("arguments { entries: String }\nexports { zone_id = lookup(entries, 'key', 'fallback') }").unwrap();
 
         let inferred = apply_inference(
@@ -1832,10 +1820,10 @@ mod tests {
         );
 
         assert!(matches!(
-            &inferred.export_params[0].static_type,
-            ExportStaticType::Inferred(StaticType::Unchecked(
-                InferredUncheckedReason::InferenceFailed(InferenceError::UnknownType { .. })
-            ))
+            inferred.export_params[0].static_type.upstream_type(),
+            crate::static_type::ExportSourceType::InferenceFailed(
+                InferenceError::UnknownType { .. }
+            )
         ));
     }
 
@@ -1856,11 +1844,13 @@ mod tests {
 
         assert_eq!(
             inferred.export_params[0].static_type,
-            ExportStaticType::Declared(TypeExpr::String)
+            ExportStaticType::declared(TypeExpr::String)
         );
         assert_eq!(
             inferred.export_params[1].static_type,
-            ExportStaticType::Inferred(StaticType::Known(TypeExpr::String))
+            ExportStaticType::inferred(StaticType::Known(
+                crate::static_type::declared_projection_for_test(TypeExpr::String)
+            ))
         );
     }
 
@@ -1901,16 +1891,18 @@ exports {
             TypeExpr::Ref(crate::parser::ResourceTypePath::new("mock", "test.Record"));
         assert_eq!(
             inferred.export_params[0].static_type,
-            ExportStaticType::Inferred(StaticType::Known(handle_type.clone())),
+            ExportStaticType::inferred(StaticType::Known(
+                crate::static_type::declared_projection_for_test(handle_type.clone())
+            )),
         );
         assert_eq!(
             inferred.export_params[1].static_type,
-            ExportStaticType::Declared(handle_type),
+            ExportStaticType::declared(handle_type),
         );
         assert!(
             matches!(
-                inferred.export_params[2].static_type,
-                ExportStaticType::Inferred(StaticType::Known(TypeExpr::Ref(_)))
+                inferred.export_params[2].static_type.upstream_type(),
+                crate::static_type::ExportSourceType::Inferred(TypeExpr::Ref(_))
             ),
             "a handle RHS must not disappear behind a value annotation",
         );
@@ -1947,13 +1939,13 @@ export 'annotated_value': inferred resource handle mock.test.Record cannot cross
 
         assert_eq!(
             inferred.export_params[0].static_type,
-            ExportStaticType::Inferred(StaticType::Unchecked(
+            ExportStaticType::inferred(StaticType::Unchecked(
                 InferredUncheckedReason::NotInferable(NotInferableReason::MissingValue)
             ))
         );
         assert_eq!(
             inferred.export_params[1].static_type,
-            ExportStaticType::Inferred(StaticType::Unchecked(
+            ExportStaticType::inferred(StaticType::Unchecked(
                 InferredUncheckedReason::NotInferable(NotInferableReason::NonInferableBinding {
                     binding: "upstream".to_string()
                 })
@@ -1961,7 +1953,7 @@ export 'annotated_value': inferred resource handle mock.test.Record cannot cross
         );
         assert_eq!(
             inferred.export_params[2].static_type,
-            ExportStaticType::Inferred(StaticType::Unchecked(
+            ExportStaticType::inferred(StaticType::Unchecked(
                 InferredUncheckedReason::NotInferable(NotInferableReason::SchemaUnavailable {
                     binding: "main".to_string()
                 })
@@ -1989,7 +1981,7 @@ export 'annotated_value': inferred resource handle mock.test.Record cannot cross
         );
         assert_eq!(
             inferred.export_params[0].static_type,
-            ExportStaticType::Inferred(StaticType::Unchecked(
+            ExportStaticType::inferred(StaticType::Unchecked(
                 InferredUncheckedReason::NotInferable(NotInferableReason::SchemaUnavailable {
                     binding: "main".to_string()
                 })
@@ -2043,7 +2035,7 @@ export 'annotated_value': inferred resource handle mock.test.Record cannot cross
 
         assert_eq!(
             inferred.export_params[0].static_type,
-            ExportStaticType::Inferred(StaticType::Unchecked(
+            ExportStaticType::inferred(StaticType::Unchecked(
                 InferredUncheckedReason::NotInferable(NotInferableReason::SchemaUnavailable {
                     binding: "main".to_string()
                 })
@@ -2064,7 +2056,7 @@ export 'annotated_value': inferred resource handle mock.test.Record cannot cross
         );
         assert_eq!(
             inferred.export_params[0].static_type,
-            ExportStaticType::Declared(crate::parser::bare_type_for_test("vpc_id".to_string()))
+            ExportStaticType::declared(crate::parser::bare_type_for_test("vpc_id".to_string()))
         );
     }
 
@@ -2104,7 +2096,9 @@ export 'annotated_value': inferred resource handle mock.test.Record cannot cross
         assert_eq!(inferred.export_params.len(), 1);
         assert_eq!(
             inferred.export_params[0].static_type,
-            ExportStaticType::Inferred(StaticType::Known(owned_vpc_id_type())),
+            ExportStaticType::inferred(StaticType::Known(
+                crate::static_type::declared_projection_for_test(owned_vpc_id_type())
+            )),
             "expected the inner attribute's type to flow through the composition binding"
         );
     }
@@ -2125,7 +2119,7 @@ export 'annotated_value': inferred resource handle mock.test.Record cannot cross
         );
         assert_eq!(
             inferred.export_params[0].static_type,
-            ExportStaticType::Inferred(StaticType::Unchecked(
+            ExportStaticType::inferred(StaticType::Unchecked(
                 InferredUncheckedReason::NotInferable(NotInferableReason::NonInferableBinding {
                     binding: "github_actions_carina".to_string()
                 })
@@ -2149,7 +2143,7 @@ export 'annotated_value': inferred resource handle mock.test.Record cannot cross
         );
         assert_eq!(
             inferred.export_params[0].static_type,
-            ExportStaticType::Inferred(StaticType::Unchecked(
+            ExportStaticType::inferred(StaticType::Unchecked(
                 InferredUncheckedReason::NotInferable(NotInferableReason::MissingValue)
             ))
         );
@@ -2169,3 +2163,7 @@ export 'annotated_value': inferred resource handle mock.test.Record cannot cross
         );
     }
 }
+
+#[cfg(test)]
+#[path = "inference/projection_tests.rs"]
+mod projection_tests;

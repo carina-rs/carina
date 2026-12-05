@@ -48,8 +48,10 @@ impl<E: ExportParamLike> ExportParamLike for ExportView<'_, E> {
     fn type_expr_opt(&self) -> Option<&super::super::TypeExpr> {
         self.type_expr.as_ref()
     }
-    fn type_expr_opt_mut(&mut self) -> Option<&mut super::super::TypeExpr> {
-        self.type_expr.as_mut()
+    fn rewrite_type_expr(&mut self, rewrite: &mut dyn FnMut(&mut super::super::TypeExpr)) {
+        if let Some(ty) = self.type_expr.as_mut() {
+            rewrite(ty);
+        }
     }
     fn inference_failed(&self) -> bool {
         self.original.inference_failed()

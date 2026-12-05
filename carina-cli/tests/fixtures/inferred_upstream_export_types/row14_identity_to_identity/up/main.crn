@@ -1,0 +1,1 @@
+let r = mock.test.reference { name = "source" key = "k-1" }

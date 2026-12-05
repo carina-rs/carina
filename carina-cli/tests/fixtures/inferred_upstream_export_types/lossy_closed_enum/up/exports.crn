@@ -1,0 +1,1 @@
+exports { t = r.tenancy count = r.count }

@@ -131,18 +131,6 @@
       "stderr": "Error: main.crn at line 3\nError: module call 'm': argument 'a': cannot assign String to 'a': expected Ipv4Cidr, got String (from up.s)\n"
     }
   },
-  "3-2": {
-    "validate": {
-      "exit": 0,
-      "stdout": "Validating...\n✓ 2 resources validated successfully.\n  • mock.test.resource.m.mock_test_resource_88c1071e\n  • _virtual.m\n",
-      "stderr": ""
-    },
-    "plan": {
-      "exit": 0,
-      "stdout": "Using mock provider\nRefreshing state...\n  ✓ mock.test.resource m.mock_test_resource_88c1071e took 0.0s\n\nExecution Plan:\n\n  + mock.test.resource m.mock_test_resource_88c1071e\n      name: 'bad-id'\n      identifier: (known after apply)\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n\n",
-      "stderr": ""
-    }
-  },
   "3-3": {
     "validate": {
       "exit": 0,
@@ -201,18 +189,6 @@
       "exit": 1,
       "stdout": "",
       "stderr": "Error: ./main.crn:4:21: function 'f': parameter 'x' is declared as Ipv4Cidr, but its argument has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the parameter as String and let the resource attribute that receives it check the value.\n"
-    }
-  },
-  "3-8": {
-    "validate": {
-      "exit": 1,
-      "stdout": "Validating...\n",
-      "stderr": "Error: ./main.crn:4:21: function 'f': parameter 'x' is declared as Ipv4Cidr, but its argument comes from upstream export 'up.raw', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type.\n"
-    },
-    "plan": {
-      "exit": 1,
-      "stdout": "",
-      "stderr": "Error: ./main.crn:4:21: function 'f': parameter 'x' is declared as Ipv4Cidr, but its argument comes from upstream export 'up.raw', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type.\n"
     }
   },
   "4-1": {

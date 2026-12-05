@@ -170,7 +170,7 @@ async fn assert_reference_completions(
         .iter()
         .filter_map(|item| item["label"].as_str())
         .collect();
-    // Unannotated upstream exports are not source-typed at validate yet: carina#4377.
+    // Resource and inferred upstream identities filter completion candidates alike.
     for label in ["r.key", "up.key"] {
         assert_eq!(
             labels.contains(&label),

@@ -1913,15 +1913,14 @@ impl DiagnosticRun<'_> {
         // expression already reports that same error. Distinct boundary
         // mismatches still belong to this export.
         for parameter in &mut boundary_export_params {
-            let Some(type_expr) = parameter.type_expr_opt_mut() else {
-                continue;
-            };
-            if let Ok(resolved) = carina_core::validation::resolve_type_expr(
-                type_expr,
-                self.provider_context.catalog(),
-            ) {
-                *type_expr = resolved;
-            }
+            parameter.rewrite_type_expr(&mut |type_expr| {
+                if let Ok(resolved) = carina_core::validation::resolve_type_expr(
+                    type_expr,
+                    self.provider_context.catalog(),
+                ) {
+                    *type_expr = resolved;
+                }
+            });
         }
         if let Err(ref_errors) =
             carina_core::validation::validate_export_param_ref_types_with_bindings(

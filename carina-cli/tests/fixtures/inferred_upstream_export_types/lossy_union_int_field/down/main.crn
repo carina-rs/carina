@@ -1,0 +1,2 @@
+let up = upstream_state { source = "../up" }
+mock.iam.Role { role_name = "consumer" max_session_duration = up.p.some_union_field }

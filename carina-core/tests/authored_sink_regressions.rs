@@ -9,7 +9,7 @@ use carina_core::{
     schema::{
         AttributeSchema, AttributeType, ResourceSchema, SchemaRegistry, StructField, TypeIdentity,
     },
-    static_type::{ExportStaticType, InferenceError, InferredUncheckedReason, StaticType},
+    static_type::{ExportSourceType, ExportStaticType, InferenceError},
     validation::{
         ResourceRefTypeValidationError, check_bare_binding_uses, validate_resource_admissions,
     },
@@ -214,17 +214,13 @@ fn directory_dynamic_lookup_export_requires_annotation_without_losing_declared_t
         if declared {
             assert_eq!(
                 *ty,
-                ExportStaticType::Declared(carina_core::parser::TypeExpr::String)
+                ExportStaticType::declared(carina_core::parser::TypeExpr::String)
             );
         } else {
             assert!(
                 matches!(
-                    ty,
-                    ExportStaticType::Inferred(StaticType::Unchecked(
-                        InferredUncheckedReason::InferenceFailed(
-                            InferenceError::UnknownType { .. }
-                        )
-                    ))
+                    ty.upstream_type(),
+                    ExportSourceType::InferenceFailed(InferenceError::UnknownType { .. })
                 ),
                 "dynamic lookup must require an export annotation: {ty:?}"
             );

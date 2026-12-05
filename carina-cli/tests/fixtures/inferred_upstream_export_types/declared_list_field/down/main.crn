@@ -1,0 +1,4 @@
+let up = upstream_state { source = "../up" }
+let consumer = mock.example.consumer {
+  plain = up.x.foo
+}

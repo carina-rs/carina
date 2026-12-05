@@ -1,0 +1,1 @@
+Error: mock.iam.Role.consumer: cannot assign mock.keys.Key.Reference to 'max_session_duration': expected Int, got mock.keys.Key.Reference (from up.x)

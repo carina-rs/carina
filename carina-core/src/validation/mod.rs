@@ -48,9 +48,8 @@ use crate::schema::{
     FieldAncestry, MismatchTypeNames, SchemaRegistry, Shape, TypeError, TypeIdentity,
 };
 use crate::static_type::{
-    ConsumerExportStaticType, ConsumerInferredUncheckedReason, ConsumerResolvedType,
-    ConsumerStaticType, ExportStaticType, StaticType, StaticTypeResolutionError,
-    UnnameableInConsumer,
+    ConsumerExportStaticType, ConsumerResolvedType, ConsumerStaticType, ExportStaticType,
+    StaticType, StaticTypeResolutionError, UnnameableInConsumer,
 };
 
 /// Lift a module-boundary [`TypeExpr`] into the schema type system.
@@ -642,7 +641,7 @@ fn project_expression_sink_type<'a>(
         // Retain inference's cycle cutoff rather than expanding recursive
         // schema definitions indefinitely.
         visited_refs.truncate(restore_len);
-        return inference::attribute_type_to_type_expr(attr_type, owner);
+        return inference::attribute_type_to_type_expr(attr_type, owner).into_legacy_value();
     };
     let attr_type = resolved.as_attr();
     let projected = match attr_type.raw_shape() {
@@ -672,7 +671,7 @@ fn project_expression_sink_type<'a>(
                 })
                 .collect(),
         },
-        _ => inference::attribute_type_to_type_expr(attr_type, owner),
+        _ => inference::attribute_type_to_type_expr(attr_type, owner).into_legacy_value(),
     };
     visited_refs.truncate(restore_len);
     projected
@@ -7110,44 +7109,28 @@ pub fn validate_export_handle_boundaries<P: PlaceholderKind, B: BindingAddress>(
     let mut errors = Vec::new();
 
     for param in export_params {
-        let (provenance, resource_type) = match &param.static_type {
-            ExportStaticType::Declared(TypeExpr::Ref(resource_type)) => ("", resource_type),
-            ExportStaticType::Inferred(StaticType::Known(TypeExpr::Ref(resource_type))) => {
-                ("inferred ", resource_type)
-            }
-            ExportStaticType::Declared(
-                TypeExpr::String
-                | TypeExpr::Bool
-                | TypeExpr::Int
-                | TypeExpr::Float
-                | TypeExpr::Duration
-                | TypeExpr::Simple(_)
-                | TypeExpr::UnloadedSchemaType(_)
-                | TypeExpr::List(_)
-                | TypeExpr::Map(_)
-                | TypeExpr::DottedUnresolved(_)
-                | TypeExpr::SchemaType { .. }
-                | TypeExpr::Struct { .. }
-                | TypeExpr::StringLiteral(_)
-                | TypeExpr::Union(_),
-            )
-            | ExportStaticType::Inferred(StaticType::Known(
-                TypeExpr::String
-                | TypeExpr::Bool
-                | TypeExpr::Int
-                | TypeExpr::Float
-                | TypeExpr::Duration
-                | TypeExpr::Simple(_)
-                | TypeExpr::UnloadedSchemaType(_)
-                | TypeExpr::List(_)
-                | TypeExpr::Map(_)
-                | TypeExpr::DottedUnresolved(_)
-                | TypeExpr::SchemaType { .. }
-                | TypeExpr::Struct { .. }
-                | TypeExpr::StringLiteral(_)
-                | TypeExpr::Union(_),
-            ))
-            | ExportStaticType::Inferred(StaticType::Unchecked(_)) => continue,
+        let (type_expr, provenance) = match param.static_type.upstream_type() {
+            crate::static_type::ExportSourceType::Declared(ty) => (ty, ""),
+            crate::static_type::ExportSourceType::Inferred(ty) => (ty, "inferred "),
+            crate::static_type::ExportSourceType::InferenceFailed(_)
+            | crate::static_type::ExportSourceType::NotInferable(_) => continue,
+        };
+        let resource_type = match type_expr {
+            TypeExpr::Ref(resource_type) => resource_type,
+            TypeExpr::String
+            | TypeExpr::Bool
+            | TypeExpr::Int
+            | TypeExpr::Float
+            | TypeExpr::Duration
+            | TypeExpr::Simple(_)
+            | TypeExpr::UnloadedSchemaType(_)
+            | TypeExpr::List(_)
+            | TypeExpr::Map(_)
+            | TypeExpr::DottedUnresolved(_)
+            | TypeExpr::SchemaType { .. }
+            | TypeExpr::Struct { .. }
+            | TypeExpr::StringLiteral(_)
+            | TypeExpr::Union(_) => continue,
         };
 
         errors.push(ExportBoundaryError::new(
@@ -8262,7 +8245,7 @@ fn resolve_file_type_exprs_with_annotations<
     }
     for export in &mut parsed.export_params {
         let name = export.name().to_string();
-        if let Some(ty) = export.type_expr_opt_mut() {
+        export.rewrite_type_expr(&mut |ty| {
             let location = annotation(TypeResolutionDeclarationKind::Export, &name);
             let site = ProviderTypeCheckSite::new(location.clone(), format!("export '{name}'"));
             for error in resolve_declaration_type(ty, config, &site) {
@@ -8273,7 +8256,7 @@ fn resolve_file_type_exprs_with_annotations<
                     location.clone(),
                 ));
             }
-        }
+        });
     }
     for function in parsed.user_functions.values_mut() {
         let previous_errors = errors.len();
@@ -8507,23 +8490,13 @@ pub fn resolve_export_static_type_for_consumer(
     static_type: ExportStaticType,
     config: &ProviderContext,
 ) -> ConsumerExportStaticType {
-    match static_type {
-        ExportStaticType::Declared(type_expr) => {
-            ConsumerExportStaticType::Declared(resolve_consumer_static_type(&type_expr, config))
-        }
-        ExportStaticType::Inferred(StaticType::Known(type_expr)) => {
-            let resolved = match resolve_consumer_static_type(&type_expr, config) {
-                StaticType::Known(resolved) => StaticType::Known(resolved),
-                StaticType::Unchecked(reason) => StaticType::Unchecked(
-                    ConsumerInferredUncheckedReason::UnnameableInConsumer(reason),
-                ),
-            };
-            ConsumerExportStaticType::Inferred(resolved)
-        }
-        ExportStaticType::Inferred(StaticType::Unchecked(reason)) => {
-            ConsumerExportStaticType::Inferred(StaticType::Unchecked(reason.into()))
-        }
-    }
+    static_type.map_for_consumer(
+        |type_expr| resolve_consumer_static_type(&type_expr, config),
+        |static_type| match static_type {
+            StaticType::Known(projection) => projection.resolve_for_consumer(config),
+            StaticType::Unchecked(reason) => StaticType::Unchecked(reason.into()),
+        },
+    )
 }
 
 /// Return whether a merged configuration directory is a module definition.
@@ -11600,9 +11573,11 @@ pub(crate) fn narrow_type_expr(
     start: &TypeExpr,
     segments: &[crate::resource::PathSegment],
     schemas: Option<&crate::schema::SchemaRegistry>,
-) -> Option<TypeExpr> {
+) -> Option<crate::static_type::SchemaTypeProjection> {
     use crate::resource::{PathSegment, Subscript};
+    use crate::static_type::SchemaTypeProjection;
     let mut current = start.clone();
+    let mut projections = Vec::new();
     for seg in segments {
         current = match current {
             TypeExpr::Struct { fields } => match seg {
@@ -11627,7 +11602,12 @@ pub(crate) fn narrow_type_expr(
                     let schema = schemas.get_kindless(&path.provider, &path.resource_type)?;
                     let schema = schema.as_schema();
                     let attribute = schema.attributes.get(name)?;
-                    inference::attribute_type_to_type_expr(&attribute.attr_type, &path.provider)
+                    let projected = inference::attribute_type_to_type_expr(
+                        &attribute.attr_type,
+                        &path.provider,
+                    );
+                    projections.push(projected.clone());
+                    projected.into_legacy_value()
                 }
                 PathSegment::Subscript { .. } => return None,
             },
@@ -11652,7 +11632,10 @@ pub(crate) fn narrow_type_expr(
             | TypeExpr::Union(_) => return None,
         };
     }
-    Some(current)
+    Some(SchemaTypeProjection::derived(
+        current,
+        projections.iter().map(Some),
+    ))
 }
 
 pub mod inference;

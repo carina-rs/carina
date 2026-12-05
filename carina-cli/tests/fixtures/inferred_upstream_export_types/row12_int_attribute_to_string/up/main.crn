@@ -1,0 +1,1 @@
+let r = mock.iam.Role { role_name = "source" max_session_duration = 3600 }

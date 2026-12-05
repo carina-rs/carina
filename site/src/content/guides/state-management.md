@@ -520,6 +520,12 @@ entry whose declared or inferred type is a resource handle is rejected. Export
 an ID, ARN, or another resource attribute value instead; no handle is written
 to state.
 
+Declared export types are checked where the consumer uses them. Inferred types
+are checked there only for a single scalar (String, Int, Float or Bool, including
+identified types) whose exact type the consumer can name. Inferred list, map and
+struct exports, re-exports and types the consumer cannot name stay unchecked
+until plan/apply.
+
 `source` is required and resolved relative to the enclosing `.crn` file's directory. The upstream directory must contain a valid Carina configuration (one or more `.crn` files — no filename is privileged) with an `exports` block that publishes the values consumers need.
 
 ## State CLI commands

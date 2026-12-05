@@ -17,10 +17,9 @@ use carina_core::schema::{
     TypeIdentity, TypeInSchema,
 };
 use carina_core::static_type::{
-    ConsumerExportStaticType, ConsumerInferredUncheckedReason, InferenceError, NotInferableReason,
-    StaticType, UnnameableInConsumer,
+    ExportTypeCheck, InferenceError, NotInferableReason, UncheckedExportType, UnnameableInConsumer,
 };
-use carina_core::upstream_exports::{UpstreamExportEntry, UpstreamExportType};
+use carina_core::upstream_exports::UpstreamExportEntry;
 
 use crate::enclosing_block::SchemaSelector;
 
@@ -102,26 +101,35 @@ impl StructuralTypeForCompletion<TypeExpr> {
 /// Preserve an export's authored container shape for completion while keeping
 /// unchecked consumer types distinct from types that are safe to compare.
 fn structural_type_for_completion(entry: &UpstreamExportEntry) -> UpstreamCompletionStaticType<'_> {
-    match &entry.static_type {
-        UpstreamExportType::Static(ConsumerExportStaticType::Declared(StaticType::Known(
-            resolved,
-        )))
-        | UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Known(
-            resolved,
-        ))) => UpstreamCompletionStaticType::Known(resolved.type_expr()),
-        UpstreamExportType::Static(ConsumerExportStaticType::Declared(StaticType::Unchecked(
-            reason,
-        ))) => UpstreamCompletionStaticType::DeclaredUnnameable(reason),
-        UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::UnnameableInConsumer(reason),
-        ))) => UpstreamCompletionStaticType::InferredUnnameable(reason),
-        UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::NotInferable(reason),
-        ))) => UpstreamCompletionStaticType::NotInferable(reason),
-        UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::InferenceFailed(error),
-        ))) => UpstreamCompletionStaticType::InferenceFailed(error),
-        UpstreamExportType::InferenceNotRun => UpstreamCompletionStaticType::InferenceNotRun,
+    match entry.static_type.checkable_type() {
+        ExportTypeCheck::Checkable(type_expr) => {
+            UpstreamCompletionStaticType::Known(type_expr.into_type_expr())
+        }
+        ExportTypeCheck::Unchecked(UncheckedExportType::DeclaredUnchecked(reason)) => {
+            UpstreamCompletionStaticType::DeclaredUnnameable(reason)
+        }
+        ExportTypeCheck::Unchecked(UncheckedExportType::InferredLossySchemaProjection(
+            projection,
+        )) => match projection {
+            carina_core::static_type::StaticType::Known(resolved) => {
+                UpstreamCompletionStaticType::Known(resolved.type_expr())
+            }
+            carina_core::static_type::StaticType::Unchecked(reason) => {
+                UpstreamCompletionStaticType::InferredUnnameable(reason)
+            }
+        },
+        ExportTypeCheck::Unchecked(UncheckedExportType::InferredUnnameable(reason)) => {
+            UpstreamCompletionStaticType::InferredUnnameable(reason)
+        }
+        ExportTypeCheck::Unchecked(UncheckedExportType::InferredNotInferable(reason)) => {
+            UpstreamCompletionStaticType::NotInferable(reason)
+        }
+        ExportTypeCheck::Unchecked(UncheckedExportType::InferredInferenceFailed(error)) => {
+            UpstreamCompletionStaticType::InferenceFailed(error)
+        }
+        ExportTypeCheck::Unchecked(UncheckedExportType::InferenceNotRun) => {
+            UpstreamCompletionStaticType::InferenceNotRun
+        }
     }
 }
 
@@ -2948,19 +2956,55 @@ mod return_type_fits_tests {
 
     fn unnameable_reason() -> UnnameableInConsumer {
         let declared =
-            carina_core::static_type::ExportStaticType::Declared(TypeExpr::DottedUnresolved(
+            carina_core::static_type::ExportStaticType::declared(TypeExpr::DottedUnresolved(
                 carina_core::parser::ResourceTypePath::new("awscc", "ec2.VpcId"),
             ));
-        let carina_core::static_type::ConsumerExportStaticType::Declared(StaticType::Unchecked(
-            reason,
-        )) = carina_core::validation::resolve_export_static_type_for_consumer(
+        let resolved = carina_core::validation::resolve_export_static_type_for_consumer(
             declared,
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-        )
-        else {
-            panic!("unknown consumer type must resolve to an unchecked reason");
+        );
+        match resolved.checkable_type() {
+            ExportTypeCheck::Unchecked(UncheckedExportType::DeclaredUnchecked(reason)) => {
+                reason.clone()
+            }
+            ExportTypeCheck::Checkable(_)
+            | ExportTypeCheck::Unchecked(
+                UncheckedExportType::InferredInferenceFailed(_)
+                | UncheckedExportType::InferredNotInferable(_)
+                | UncheckedExportType::InferredUnnameable(_)
+                | UncheckedExportType::InferredLossySchemaProjection(_)
+                | UncheckedExportType::InferenceNotRun,
+            ) => panic!("unknown consumer type must resolve to an unchecked reason"),
+        }
+    }
+
+    #[test]
+    fn lossy_upstream_projection_preserves_completion_type_and_details() {
+        use carina_core::static_type::{ConsumerExportStaticType, ConsumerInferredUncheckedReason};
+        let context =
+            carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+        let type_expr = TypeExpr::Struct {
+            fields: vec![("choice".into(), TypeExpr::String)],
         };
-        reason
+        let legacy = carina_core::validation::resolve_consumer_static_type_for_signature(
+            &type_expr, &context,
+        );
+        let entry = UpstreamExportEntry {
+            static_type: carina_core::upstream_exports::UpstreamExportType::Static(
+                ConsumerExportStaticType::inferred_unchecked(
+                    ConsumerInferredUncheckedReason::LossySchemaProjection(legacy),
+                ),
+            ),
+            value: None,
+        };
+        let projected = structural_type_for_completion(&entry);
+        let original = UpstreamCompletionStaticType::Known(&type_expr);
+        assert_eq!(projected.structural_type().unwrap().type_expr(), &type_expr);
+        assert_eq!(projected.dot_detail("up"), original.dot_detail("up"));
+        assert_eq!(
+            projected.reference_detail("up", ToString::to_string),
+            original.reference_detail("up", ToString::to_string)
+        );
     }
 
     #[test]

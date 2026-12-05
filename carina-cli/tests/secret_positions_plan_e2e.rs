@@ -44,7 +44,7 @@ fn unknown_collection_stops_before_apply(payload: serde_json::Value) {
         )
         .unwrap();
     }
-    // Unannotated upstream exports have InferenceNotRun at downstream validate.
+    // Validate checks the inferred String type without reading persisted payloads.
     fs::write(
         upstream.join("main.crn"),
         "exports { payload = 'public' }\n",

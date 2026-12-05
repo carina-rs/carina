@@ -124,7 +124,7 @@ mint admission authority, hash protected values, or persist scoped positions.
 | Module arguments | DeclarationRoot::new(&parameter.static_type).root(); consumer parameters use static_type.known() first. |
 | Annotated attributes | DeclarationRoot::new(attribute.static_type.as_ref()?).root(); consumer annotations use their known resolved TypeExpr. |
 | Exports | DeclarationRoot::new(export.static_type.known()?).root(); parsed explicit exports use their optional annotation. Local known inferred exports are supported. |
-| Upstream exports | DeclarationRoot::new(entry.static_type.declared_known()?).root(); upstream inferred types deliberately supply no declaration authority. |
+| Upstream exports | ExportTypeCheck::Checkable(ty) → DeclarationRoot::new(ty.type_expr()).root(); supports declared and consumer-nameable inferred types. |
 | RootlessType | WalkRoot::rootless(&RootlessType), using the approved crate-only effective_type accessor to retain its validated root and named definitions. |
 
 All existing typed WalkRoot constructors select canonical field names.

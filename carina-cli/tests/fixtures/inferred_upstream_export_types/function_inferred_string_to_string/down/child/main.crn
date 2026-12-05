@@ -1,0 +1,2 @@
+arguments { a: String }
+mock.example.consumer { plain = "${a}" }

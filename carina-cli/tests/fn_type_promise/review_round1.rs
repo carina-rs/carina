@@ -164,13 +164,8 @@ fn tp3_unknown_source_has_approved_advice() {
 }
 
 #[test]
-fn tp3_untyped_export_return_exact_text() {
+fn tp3_inferred_export_proves_string_return() {
     let directory = Directory::new(Scope::Root);
     directory.write_source("let orgs = upstream_state { source = '../upstream' }\nfn f(): String { orgs.untyped }\ntest.Sink { name = 'sink' value = f() }\n");
-    assert_eq!(
-        messages(&validate(&directory)),
-        [
-            "function 'f': return value is declared as String, but its value comes from upstream export 'orgs.untyped', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type."
-        ]
-    );
+    assert_accepted(&directory);
 }

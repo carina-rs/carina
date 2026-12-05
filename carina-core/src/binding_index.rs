@@ -1547,11 +1547,14 @@ impl<'a, B: BindingAddress> BindingIndex<'a, B> {
                             known_exports,
                         });
                     };
-                    let Some(type_expr) = export.static_type.declared_known() else {
-                        visiting.remove(&key);
-                        return RefType::Unchecked;
+                    let type_expr = match export.static_type.checkable_type() {
+                        crate::static_type::ExportTypeCheck::Checkable(type_expr) => type_expr,
+                        crate::static_type::ExportTypeCheck::Unchecked(_reason) => {
+                            visiting.remove(&key);
+                            return RefType::Unchecked;
+                        }
                     };
-                    let Some(declared) = self.lift_declared_type(type_expr) else {
+                    let Some(declared) = self.lift_declared_type(type_expr.type_expr()) else {
                         visiting.remove(&key);
                         return RefType::Unchecked;
                     };
@@ -4154,18 +4157,9 @@ mod tests {
     fn consumer_inferred_type(
         type_expr: TypeExpr,
     ) -> crate::static_type::ConsumerInferredStaticType {
-        match consumer_type(type_expr) {
-            crate::static_type::StaticType::Known(resolved) => {
-                crate::static_type::StaticType::Known(resolved)
-            }
-            crate::static_type::StaticType::Unchecked(reason) => {
-                crate::static_type::StaticType::Unchecked(
-                    crate::static_type::ConsumerInferredUncheckedReason::UnnameableInConsumer(
-                        reason,
-                    ),
-                )
-            }
-        }
+        crate::static_type::declared_projection_for_test(type_expr).resolve_for_consumer(
+            &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+        )
     }
 
     fn vpc_schema<R: crate::schema::PatternForm>() -> crate::schema::PatternResourceSchema<R> {
@@ -5133,7 +5127,7 @@ let vpc = aws.ec2.Vpc {
                 "vpc".to_string(),
                 crate::upstream_exports::UpstreamExportEntry {
                     static_type: crate::upstream_exports::UpstreamExportType::Static(
-                        crate::static_type::ConsumerExportStaticType::Declared(consumer_type(
+                        crate::static_type::ConsumerExportStaticType::declared(consumer_type(
                             TypeExpr::SchemaType {
                                 owned: crate::parser::OwnedTypeIdentity::provider(
                                     "aws",
@@ -5174,7 +5168,7 @@ let vpc = aws.ec2.Vpc {
     }
 
     #[test]
-    fn ref_type_leaves_inferred_but_unannotated_upstream_export_unchecked() {
+    fn ref_type_uses_inferred_type_for_unannotated_upstream_export() {
         let mut parsed = parse(
             "",
             &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
@@ -5190,7 +5184,7 @@ let vpc = aws.ec2.Vpc {
                 "opaque".to_string(),
                 crate::upstream_exports::UpstreamExportEntry {
                     static_type: crate::upstream_exports::UpstreamExportType::Static(
-                        crate::static_type::ConsumerExportStaticType::Inferred(
+                        crate::static_type::ConsumerExportStaticType::inferred(
                             consumer_inferred_type(TypeExpr::String),
                         ),
                     ),
@@ -5206,10 +5200,10 @@ let vpc = aws.ec2.Vpc {
             &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
         );
 
-        assert!(matches!(
-            index.ref_type(&AccessPath::new("up", "opaque")),
-            RefType::Unchecked
-        ));
+        let RefType::Typed(ty) = index.ref_type(&AccessPath::new("up", "opaque")) else {
+            panic!("an unannotated upstream export must resolve to its inferred type");
+        };
+        assert_eq!(ty.display_type_name(), "String");
     }
 
     #[test]

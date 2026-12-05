@@ -1,0 +1,2 @@
+let up = upstream_state { source = "../up" }
+let consumer = mock.LossySource { zone = up.t }

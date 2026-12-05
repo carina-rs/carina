@@ -1242,31 +1242,43 @@ fn config_and_all_declaration_sources_get_typed_roots_without_a_syntactic_fallba
     let declared_type = TypeExpr::Struct {
         fields: vec![("field".into(), TypeExpr::Int)],
     };
-    let inferred = crate::static_type::ExportStaticType::Inferred(
-        crate::static_type::StaticType::Known(declared_type.clone()),
-    );
+    let inferred =
+        crate::static_type::ExportStaticType::inferred(crate::static_type::StaticType::Known(
+            crate::static_type::declared_projection_for_test(declared_type.clone()),
+        ));
     let upstream = crate::upstream_exports::UpstreamExportType::Static(
-        crate::static_type::ConsumerExportStaticType::Declared(
+        crate::static_type::ConsumerExportStaticType::declared(
             crate::static_type::StaticType::Known(crate::static_type::ConsumerResolvedType::new(
                 declared_type.clone(),
             )),
         ),
     );
-    let inferred_upstream = crate::upstream_exports::UpstreamExportType::Static(
-        crate::static_type::ConsumerExportStaticType::Inferred(
-            crate::static_type::StaticType::Known(crate::static_type::ConsumerResolvedType::new(
-                declared_type,
-            )),
-        ),
+    let inferred_upstream = crate::validation::resolve_export_static_type_for_consumer(
+        crate::static_type::ExportStaticType::inferred(crate::static_type::StaticType::Known(
+            crate::static_type::declared_projection_for_test(declared_type),
+        )),
+        &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     );
-    assert!(inferred_upstream.declared_known().is_none());
     assert!(DeclarationRoot::new(&TypeExpr::Union(Vec::new())).is_none());
+    let crate::static_type::ExportSourceType::Inferred(inferred) = inferred.upstream_type() else {
+        panic!("inferred must be checkable");
+    };
+    let crate::static_type::ExportTypeCheck::Checkable(upstream) = upstream.checkable_type() else {
+        panic!("upstream must be checkable");
+    };
+    assert!(matches!(
+        inferred_upstream.checkable_type(),
+        crate::static_type::ExportTypeCheck::Unchecked(
+            crate::static_type::UncheckedExportType::InferredLossySchemaProjection(_)
+        )
+    ));
     let sources = [
         &parsed.arguments[0].static_type,
         parsed.attribute_params[0].static_type.as_ref().unwrap(),
         parsed.export_params[0].static_type.as_ref().unwrap(),
-        inferred.known().unwrap(),
-        upstream.declared_known().unwrap(),
+        inferred,
+        upstream.type_expr(),
+        inferred_upstream.state_value_type().unwrap(),
     ];
     for source in sources {
         let declaration = DeclarationRoot::new(source).unwrap();

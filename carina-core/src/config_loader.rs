@@ -2860,10 +2860,8 @@ mod tests {
         .expect("load handle export fixture");
         assert!(
             matches!(
-                loaded.parsed.export_params[0].static_type,
-                crate::static_type::ExportStaticType::Inferred(
-                    crate::static_type::StaticType::Known(crate::parser::TypeExpr::Ref(_))
-                )
+                loaded.parsed.export_params[0].static_type.upstream_type(),
+                crate::static_type::ExportSourceType::Inferred(crate::parser::TypeExpr::Ref(_))
             ),
             "directory inference lost the handle export: {:?}",
             loaded.parsed.export_params[0].static_type,
@@ -3190,17 +3188,11 @@ mod tests {
         .unwrap();
         cleanup(&dir);
         assert_eq!(loaded.parsed.export_params.len(), 1);
+        let export = &loaded.parsed.export_params[0];
+        assert_eq!(export.name, "zone_id");
         assert!(matches!(
-            &loaded.parsed.export_params[0],
-            crate::parser::InferredExportParam {
-                name,
-                static_type: crate::static_type::ExportStaticType::Inferred(
-                    crate::static_type::StaticType::Unchecked(
-                        crate::static_type::InferredUncheckedReason::InferenceFailed(_)
-                    )
-                ),
-                ..
-            } if name == "zone_id"
+            export.static_type.upstream_type(),
+            crate::static_type::ExportSourceType::InferenceFailed(_)
         ));
     }
 
@@ -3220,8 +3212,8 @@ mod tests {
         cleanup(&dir);
         assert_eq!(
             loaded.parsed.export_params[0].static_type,
-            crate::static_type::ExportStaticType::Inferred(crate::static_type::StaticType::Known(
-                crate::parser::TypeExpr::String
+            crate::static_type::ExportStaticType::inferred(crate::static_type::StaticType::Known(
+                crate::static_type::declared_projection_for_test(crate::parser::TypeExpr::String)
             )),
         );
     }

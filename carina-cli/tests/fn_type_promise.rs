@@ -83,6 +83,56 @@ fn assert_accepted(directory: &Directory) {
     );
 }
 
+fn assert_inferred_export_matches_declared(
+    directory: &Directory,
+    scope: Scope,
+    position: Position,
+    declared_type: &str,
+) {
+    let inferred = validate(directory);
+    let mut expected = Vec::new();
+    if let Scope::Module = scope {
+        let expected_type = match declared_type {
+            "Int" => "Int",
+            "list(String)" => "List<String>",
+            other => panic!("unexpected primitive fixture type: {other}"),
+        };
+        expected.push(format!(
+            "module call 'child (anonymous call)': argument 'upstream_value': cannot assign String to 'upstream_value': expected {expected_type}, got String (from upstream.untyped)"
+        ));
+        if let Position::Return = position {
+            expected.push(format!(
+                "Type mismatch: expected {expected_type}, got String (from upstream.untyped)"
+            ));
+        }
+    }
+    if let Position::Return = position {
+        expected.push(untyped_return_message(declared_type));
+    }
+    assert_eq!(messages(&inferred), expected, "{}", inferred.json);
+    if expected.is_empty() {
+        assert!(inferred.errors.is_empty(), "{}", inferred.json);
+        assert_eq!(inferred.json["status"], "ok", "{}", inferred.json);
+    } else {
+        assert_eq!(inferred.json["status"], "error", "{}", inferred.json);
+    }
+    let exports = directory
+        .root()
+        .parent()
+        .unwrap()
+        .join("upstream/exports.crn");
+    let source = std::fs::read_to_string(&exports).unwrap();
+    assert!(source.contains("  untyped ="));
+    std::fs::write(
+        &exports,
+        source.replace("  untyped =", "  untyped: String ="),
+    )
+    .unwrap();
+    let declared = validate(directory);
+    // Keep the consumer and its locations identical while adding the annotation.
+    assert_eq!(inferred.json, declared.json);
+}
+
 fn assert_root_module_promise(directory: &Directory, expected: &str, start: u32, end: u32) {
     use carina_core::{
         EnvironmentSnapshot, parser::ProviderContext, provider::*, schema::SchemaRegistry,
@@ -204,13 +254,14 @@ fn assert_rule3(directory: &Directory, position: Position, declared: &str, actua
     );
 }
 
+fn untyped_return_message(declared: &str) -> String {
+    format!(
+        "function 'promise': return value is declared as {declared}, but it comes from parameter 'value', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the type of parameter 'value'."
+    )
+}
+
 fn assert_untyped_return(directory: &Directory, declared: &str) {
-    assert_message(
-        directory,
-        &format!(
-            "function 'promise': return value is declared as {declared}, but it comes from parameter 'value', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the type of parameter 'value'."
-        ),
-    );
+    assert_message(directory, &untyped_return_message(declared));
 }
 
 fn case_directory(
@@ -273,16 +324,14 @@ macro_rules! rule3_case {
         #[test]
         fn $name() {
             let directory = case_directory($scope, $position, $ty, $setup, $expression);
-            if matches!($position, Position::Return) && $expression == "upstream.untyped" {
+            if $expression == "upstream.untyped" && matches!($ty, "Int" | "list(String)") {
+                // Preserve the declared path, including its primitive-parameter
+                // acceptance and the module fixture's independent boundary errors.
+                assert_inferred_export_matches_declared(&directory, $scope, $position, $ty);
+            } else if matches!($position, Position::Return) && $expression == "upstream.untyped" {
                 assert_untyped_return(&directory, $ty);
             } else {
-                let actual = if matches!($scope, Scope::Module) && $expression == "upstream.untyped"
-                {
-                    "String"
-                } else {
-                    $actual
-                };
-                $check(&directory, $position, $ty, actual);
+                $check(&directory, $position, $ty, $actual);
             }
         }
     };
@@ -309,13 +358,13 @@ macro_rules! rule3_matrix {
             "String"
         );
         rule3_case!(
-            untyped_upstream,
+            inferred_upstream,
             $scope,
             $position,
             ENVIRONMENT,
             "",
             "upstream.untyped",
-            "no declared type"
+            "String"
         );
         $($mismatch!(
             provider_resource,
@@ -413,22 +462,22 @@ macro_rules! rule3_compositions {
             assert_mismatch
         );)?
         rule3_case!(
-            untyped_upstream_int,
+            inferred_upstream_int_matches_declared,
             $scope,
             $position,
             "Int",
             "",
             "upstream.untyped",
-            "no declared type"
+            "String"
         );
         rule3_case!(
-            untyped_upstream_list,
+            inferred_upstream_list_matches_declared,
             $scope,
             $position,
             "list(String)",
             "",
             "upstream.untyped",
-            "no declared type"
+            "String"
         );
         $($mismatch!(
             provider_data_source,
@@ -569,7 +618,7 @@ mod tp1_rule2 {
         rule2_scalar_variations!(module, Scope::Module);
 
         #[test]
-        fn untyped_upstream_int() {
+        fn inferred_upstream_int_rejected_at_module_boundary() {
             let directory = case_directory(
                 Scope::Module,
                 Position::Parameter,
@@ -577,11 +626,16 @@ mod tp1_rule2 {
                 "",
                 "upstream.untyped",
             );
-            assert_accepted(&directory);
+            assert_root_module_promise(
+                &directory,
+                "module call 'child (anonymous call)': argument 'upstream_value': cannot assign String to 'upstream_value': expected Int, got String (from upstream.untyped)",
+                26,
+                42,
+            );
         }
 
         #[test]
-        fn untyped_upstream_list() {
+        fn inferred_upstream_list_rejected_at_module_boundary() {
             let directory = case_directory(
                 Scope::Module,
                 Position::Parameter,
@@ -589,7 +643,12 @@ mod tp1_rule2 {
                 "",
                 "upstream.untyped",
             );
-            assert_accepted(&directory);
+            assert_root_module_promise(
+                &directory,
+                "module call 'child (anonymous call)': argument 'upstream_value': cannot assign String to 'upstream_value': expected List<String>, got String (from upstream.untyped)",
+                26,
+                42,
+            );
         }
     }
 }
@@ -1082,7 +1141,7 @@ fn tp2_approved_return_diagnostic() {
 }
 
 #[test]
-fn tp2_approved_untyped_export_diagnostic() {
+fn tp2_inferred_export_uses_typed_promise_diagnostic() {
     let directory = Directory::new(Scope::Root);
     directory.write_source(&format!(
         "let orgs = upstream_state {{ source = '../upstream' }}\nfn pick(x: {ENVIRONMENT}): String {{ 'accepted' }}\ntest.Sink {{ name = 'sink' value = pick(orgs.untyped) }}\n"
@@ -1090,19 +1149,56 @@ fn tp2_approved_untyped_export_diagnostic() {
     assert_eq!(
         messages(&validate(&directory)),
         [
-            "function 'pick': parameter 'x' is declared as 'dev' | 'prod', but its argument comes from upstream export 'orgs.untyped', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type."
+            "function 'pick': parameter 'x' is declared as 'dev' | 'prod', but its argument has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the parameter as String and let the resource attribute that receives it check the value."
         ]
     );
 }
 
 #[test]
-fn tp2_captured_untyped_export_return() {
+fn tp2_captured_inferred_export_proves_string_return() {
     let directory = Directory::new(Scope::Root);
     directory.write_source(&format!(
         "{}fn promise(): String {{ upstream.untyped }}\ntest.Sink {{ name = 'sink' value = promise() }}\n",
         directory.upstream_binding(),
     ));
-    assert_rule3(&directory, Position::Return, "String", "no declared type");
+    assert_accepted(&directory);
+}
+
+#[test]
+fn tp2_uncheckable_reexport_keeps_untyped_export_diagnostic() {
+    let directory = Directory::new(Scope::Root);
+    let upstream = directory.root().parent().unwrap().join("upstream");
+    let base = upstream.with_file_name("base");
+    std::fs::create_dir(&base).unwrap();
+    std::fs::write(base.join("providers.crn"), "provider test {}\n").unwrap();
+    std::fs::write(base.join("main.crn"), SOURCE).unwrap();
+    std::fs::write(
+        base.join("exports.crn"),
+        "exports { typed: String = src.identifier }\n",
+    )
+    .unwrap();
+    let source = std::fs::read_to_string(upstream.join("main.crn")).unwrap();
+    std::fs::write(
+        upstream.join("main.crn"),
+        format!("{source}let base = upstream_state {{ source = '../base' }}\n"),
+    )
+    .unwrap();
+    let exports = std::fs::read_to_string(upstream.join("exports.crn")).unwrap();
+    std::fs::write(
+        upstream.join("exports.crn"),
+        exports.replace("untyped = src.identifier", "untyped = base.typed"),
+    )
+    .unwrap();
+    directory.write_source(&format!(
+        "{}fn promise(value: {ENVIRONMENT}): String {{ 'accepted' }}\ntest.Sink {{ name = 'sink' value = promise(upstream.untyped) }}\n",
+        directory.upstream_binding(),
+    ));
+    assert_rule3(
+        &directory,
+        Position::Parameter,
+        ENVIRONMENT,
+        "no declared type",
+    );
 }
 
 #[test]

@@ -6441,7 +6441,7 @@ pub fn compute_export_diffs(
         let Some(ref value) = param.value else {
             continue;
         };
-        let type_expr = param.static_type.known().cloned();
+        let type_expr = param.static_type.upstream_type().type_expr().cloned();
         // Plan display tolerates `Value::Deferred(DeferredValue::Unknown)` in the export rhs
         // (the deferred-for body will resolve it later). Map both the
         // skip variants and the Unknown error to `None`; the diff
@@ -10517,13 +10517,11 @@ mod export_diff_tests {
     fn param(name: &str, value: Value) -> InferredExportParam {
         InferredExportParam::for_test(
             name,
-            carina_core::static_type::ExportStaticType::Inferred(
-                carina_core::static_type::StaticType::Unchecked(
-                    carina_core::static_type::InferredUncheckedReason::NotInferable(
-                        carina_core::static_type::NotInferableReason::SchemaUnavailable {
-                            binding: "test fixture".to_string(),
-                        },
-                    ),
+            carina_core::static_type::ExportStaticType::inferred_unchecked(
+                carina_core::static_type::InferredUncheckedReason::NotInferable(
+                    carina_core::static_type::NotInferableReason::SchemaUnavailable {
+                        binding: "test fixture".to_string(),
+                    },
                 ),
             ),
             Some(value),

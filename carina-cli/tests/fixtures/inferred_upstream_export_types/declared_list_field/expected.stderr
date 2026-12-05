@@ -1,0 +1,1 @@
+Error: ./main.crn:3:11: mock.example.consumer.consumer attribute `plain`: upstream_state `up.x` is declared as `list(String)` but `.foo` reads it as a struct; iterate the list with `for x in up.x` to access elements

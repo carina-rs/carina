@@ -1,0 +1,4 @@
+let up = upstream_state { source = "../up" }
+fn f(x: Ipv4Cidr): Ipv4Cidr { x }
+let child = use { source = "./child" }
+child { a = f(up.raw) }

@@ -610,3 +610,78 @@ fn directory_plan_uses_downstream_metadata_for_named_upstream_exports() {
     );
     assert!(!upstream.join(".carina/providers").exists());
 }
+
+// Apply a real upstream snapshot, then change only its source contract. Both
+// operational consumers must check the stored value against main's source type.
+fn assert_inferred_state_drift_rejected(operation: &str, lossy: bool) {
+    fn copy_directory(source: &Path, target: &Path) {
+        fs::create_dir_all(target).unwrap();
+        for entry in fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            let destination = target.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_directory(&entry.path(), &destination);
+            } else {
+                fs::copy(entry.path(), destination).unwrap();
+            }
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    copy_directory(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/upstream_export_admission_e2e/inferred_state_type_drift"),
+        root.path(),
+    );
+    let up = root.path().join("up");
+    let down = root.path().join("down");
+    assert_success(&run_cli(&up, &["init", "."]), "init upstream");
+    assert_success(
+        &run_cli(&up, &["apply", "--auto-approve", "."]),
+        "apply initial Int export",
+    );
+    assert_success(&run_cli(&down, &["init", "."]), "init downstream");
+    if lossy {
+        fs::write(
+            up.join("main.crn"),
+            "let r = mock.test.pattern_modes { full = \"abc\" }\n",
+        )
+        .unwrap();
+        fs::write(up.join("exports.crn"), "exports { x = r.full }\n").unwrap();
+    } else {
+        fs::write(up.join("exports.crn"), "exports { x = \"abc\" }\n").unwrap();
+    }
+    let args = if operation == "plan" {
+        vec!["plan", "."]
+    } else {
+        vec!["apply", "--auto-approve", "."]
+    };
+    let output = run_cli(&down, &args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "{operation} must reject stale inferred export; stdout: {}; stderr: {stderr}",
+        String::from_utf8_lossy(&output.stdout),
+    );
+    assert!(stderr.contains("upstream export 'up.x'"), "{stderr}");
+    assert!(stderr.contains("expected String, got int"), "{stderr}");
+}
+
+#[test]
+fn inferred_lossy_export_state_drift_rejected_by_plan() {
+    assert_inferred_state_drift_rejected("plan", true);
+}
+
+#[test]
+fn inferred_lossy_export_state_drift_rejected_by_apply() {
+    assert_inferred_state_drift_rejected("apply", true);
+}
+
+#[test]
+fn inferred_exact_export_state_drift_rejected_by_plan() {
+    assert_inferred_state_drift_rejected("plan", false);
+}
+
+#[test]
+fn inferred_exact_export_state_drift_rejected_by_apply() {
+    assert_inferred_state_drift_rejected("apply", false);
+}

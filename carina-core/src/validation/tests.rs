@@ -342,13 +342,9 @@ fn export_inference_preserves_authored_failure() {
         let inferred = inference::apply_inference(parsed, &SchemaRegistry::new(), &config);
         assert!(
             matches!(
-                &inferred.export_params[0].static_type,
-                crate::static_type::ExportStaticType::Inferred(
-                    crate::static_type::StaticType::Unchecked(
-                        crate::static_type::InferredUncheckedReason::InferenceFailed(
-                            inference::InferenceError::IncompatibleCoalesceTypes { .. }
-                        )
-                    )
+                inferred.export_params[0].static_type.upstream_type(),
+                crate::static_type::ExportSourceType::InferenceFailed(
+                    inference::InferenceError::IncompatibleCoalesceTypes { .. }
                 )
             ),
             "{rhs}: {:?}",
@@ -1094,13 +1090,15 @@ fn consumer_resolution_is_distinct_from_parser_types_and_preserves_inference_fai
             InferredExportParam::<ParserPlaceholder, RelativeBindingName> {
                 source: Default::default(),
                 name: "inferred_export".to_string(),
-                static_type: ExportStaticType::Inferred(StaticType::Known(unknown.clone())),
+                static_type: ExportStaticType::inferred(StaticType::Known(
+                    crate::static_type::declared_projection_for_test(unknown.clone()),
+                )),
                 value: None,
             },
             InferredExportParam::<ParserPlaceholder, RelativeBindingName> {
                 source: Default::default(),
                 name: "failed_export".to_string(),
-                static_type: ExportStaticType::Inferred(StaticType::Unchecked(
+                static_type: ExportStaticType::inferred(StaticType::Unchecked(
                     InferredUncheckedReason::InferenceFailed(failure.clone()),
                 )),
                 value: None,
@@ -1115,15 +1113,19 @@ fn consumer_resolution_is_distinct_from_parser_types_and_preserves_inference_fai
         )
     });
 
+    // An unresolved name has no scalar proof; its legacy resolution error is
+    // retained inside the unchecked projection rather than a checkable scalar.
     assert!(matches!(
-        resolved.next().expect("resolved inferred export"),
-        ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::UnnameableInConsumer(reason)
-        )) if reason.original() == &unknown
+        resolved.next().expect("resolved inferred export").checkable_type(),
+        crate::static_type::ExportTypeCheck::Unchecked(
+            crate::static_type::UncheckedExportType::InferredLossySchemaProjection(
+                StaticType::Unchecked(reason)
+            )
+        ) if reason.original() == &unknown
     ));
     assert_eq!(
         resolved.next().expect("resolved failed export"),
-        ConsumerExportStaticType::Inferred(StaticType::Unchecked(
+        ConsumerExportStaticType::inferred(StaticType::Unchecked(
             ConsumerInferredUncheckedReason::InferenceFailed(failure)
         ))
     );
@@ -6773,7 +6775,7 @@ fn provider_custom_type_validation_gets_api_spelling_at_every_type_expr_boundary
     let exports = [RuntimeInferredExportParam {
         source: Default::default(),
         name: "mode".to_string(),
-        static_type: crate::static_type::ExportStaticType::Declared(local_type(schema_type)),
+        static_type: crate::static_type::ExportStaticType::declared(local_type(schema_type)),
         value: Some(
             crate::resource::PublicValue::admit(
                 authored()
@@ -8159,7 +8161,7 @@ fn unloaded_export_context_checks_builtins_but_cannot_check_provider_custom_type
     let builtin: RuntimeInferredExportParam = InferredExportParam {
         source: Default::default(),
         name: "flag".to_string(),
-        static_type: crate::static_type::ExportStaticType::Declared(TypeExpr::Bool),
+        static_type: crate::static_type::ExportStaticType::declared(TypeExpr::Bool),
         value: Some(
             crate::resource::PublicValue::admit(RuntimeValue::Concrete(
                 RuntimeConcreteValue::String("not-a-bool".into()),
@@ -8190,7 +8192,7 @@ fn unloaded_export_context_checks_builtins_but_cannot_check_provider_custom_type
     let custom: RuntimeInferredExportParam = InferredExportParam {
         source: Default::default(),
         name: "identifiers".to_string(),
-        static_type: crate::static_type::ExportStaticType::Declared(TypeExpr::List(Box::new(
+        static_type: crate::static_type::ExportStaticType::declared(TypeExpr::List(Box::new(
             TypeExpr::SchemaType {
                 owned: crate::parser::OwnedTypeIdentity::provider(
                     "mock",
@@ -8228,7 +8230,7 @@ fn unloaded_export_context_checks_builtins_but_cannot_check_provider_custom_type
     let builtin_custom: RuntimeInferredExportParam = InferredExportParam {
         source: Default::default(),
         name: "cidr".to_string(),
-        static_type: crate::static_type::ExportStaticType::Declared(
+        static_type: crate::static_type::ExportStaticType::declared(
             crate::parser::bare_type_for_test("ipv4_cidr".to_string()),
         ),
         value: Some(
@@ -8264,7 +8266,7 @@ fn validate_export_params_rejects_invalid_custom_type() {
     let config = context_with_iam_policy_arn_validator();
     let exports = vec![InferredExportParam::for_test(
         "policy",
-        crate::static_type::ExportStaticType::Declared(local_type(iam_policy_arn_type_expr())),
+        crate::static_type::ExportStaticType::declared(local_type(iam_policy_arn_type_expr())),
         Some(Value::Concrete(ConcreteValue::String("not-an-arn".into()))),
     )];
     let result = resolve_and_validate_export_params(&exports, &config);
@@ -8281,7 +8283,7 @@ fn validate_export_params_rejects_invalid_list_element() {
     let config = context_with_iam_policy_arn_validator();
     let exports = vec![InferredExportParam::for_test(
         "policies",
-        crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::List(Box::new(
+        crate::static_type::ExportStaticType::declared(local_type(TypeExpr::List(Box::new(
             iam_policy_arn_type_expr(),
         )))),
         Some(Value::Concrete(ConcreteValue::List(vec![
@@ -8305,7 +8307,7 @@ fn validate_export_params_accepts_valid_values() {
     let config = context_with_iam_policy_arn_validator();
     let exports = vec![InferredExportParam::for_test(
         "policy",
-        crate::static_type::ExportStaticType::Declared(local_type(iam_policy_arn_type_expr())),
+        crate::static_type::ExportStaticType::declared(local_type(iam_policy_arn_type_expr())),
         Some(Value::Concrete(ConcreteValue::String(
             "arn:aws:iam::123456789012:policy/admin".into(),
         ))),
@@ -8325,7 +8327,7 @@ fn validate_export_params_skips_unchecked_inference() {
     let config = loaded_context_for_test(ProviderContext::new(crate::EnvironmentSnapshot::empty()));
     let exports = vec![InferredExportParam::for_test(
         "raw",
-        ExportStaticType::Inferred(StaticType::Unchecked(
+        ExportStaticType::inferred(StaticType::Unchecked(
             InferredUncheckedReason::NotInferable(NotInferableReason::MissingValue),
         )),
         Some(Value::Concrete(ConcreteValue::String("anything".into()))),
@@ -8341,7 +8343,7 @@ fn validate_export_params_rejects_type_mismatch() {
     let config = loaded_context_for_test(ProviderContext::new(crate::EnvironmentSnapshot::empty()));
     let exports = vec![InferredExportParam::for_test(
         "flag",
-        crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::Bool)),
+        crate::static_type::ExportStaticType::declared(local_type(TypeExpr::Bool)),
         Some(Value::Concrete(ConcreteValue::String("not-a-bool".into()))),
     )];
     let result = resolve_and_validate_export_params(&exports, &config);
@@ -8437,7 +8439,7 @@ fn pre_apply_export_check_retains_expression_for_post_apply_resolution() {
     let exports = [RuntimeInferredExportParam {
         source: Default::default(),
         name: "id".into(),
-        static_type: crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::String)),
+        static_type: crate::static_type::ExportStaticType::declared(local_type(TypeExpr::String)),
         value: Some(
             crate::resource::PublicValue::admit(RuntimeValue::root_resource_ref(
                 "r",
@@ -8794,7 +8796,7 @@ fn validate_export_param_ref_types_map_accepts_compatible_types() {
     let exports = vec![InferredExportParam::for_test(
         "accounts",
         // declared as map(string), and values are String-typed — should pass
-        crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::Map(Box::new(
+        crate::static_type::ExportStaticType::declared(local_type(TypeExpr::Map(Box::new(
             TypeExpr::String,
         )))),
         Some(Value::Concrete(ConcreteValue::Map(map_value))),
@@ -8850,7 +8852,7 @@ fn validate_export_param_ref_types_map_rejects_type_mismatch() {
     let exports = vec![InferredExportParam::for_test(
         "accounts",
         // declared as map(bool) — values should be rejected as they are strings
-        crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::Map(Box::new(
+        crate::static_type::ExportStaticType::declared(local_type(TypeExpr::Map(Box::new(
             TypeExpr::Bool,
         )))),
         Some(Value::Concrete(ConcreteValue::Map(map_value))),
@@ -8905,7 +8907,7 @@ fn export_param_ref_type_mismatch_displays_resolved_nested_ref_names() {
         .with_attribute("values", Value::Concrete(ConcreteValue::List(Vec::new())));
     let exports = vec![InferredExportParam::for_test(
         "values",
-        crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::Bool)),
+        crate::static_type::ExportStaticType::declared(local_type(TypeExpr::Bool)),
         Some(Value::resource_ref(
             "source".to_string(),
             "values".to_string(),
@@ -8957,7 +8959,7 @@ fn export_param_ref_types_flags_unknown_attribute() {
 
     let exports = vec![InferredExportParam::for_test(
         "x",
-        crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::String)),
+        crate::static_type::ExportStaticType::declared(local_type(TypeExpr::String)),
         Some(Value::resource_ref(
             "vpc".to_string(),
             "bad_attr".to_string(),
@@ -8991,7 +8993,7 @@ fn export_param_ref_types_check_composition_attribute_membership_only() {
     let exports = vec![
         InferredExportParam::for_test(
             "valid",
-            crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::Bool)),
+            crate::static_type::ExportStaticType::declared(local_type(TypeExpr::Bool)),
             Some(Value::resource_ref(
                 "instance".to_string(),
                 "target_group_arn".to_string(),
@@ -9000,7 +9002,7 @@ fn export_param_ref_types_check_composition_attribute_membership_only() {
         ),
         InferredExportParam::for_test(
             "invalid",
-            crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::Bool)),
+            crate::static_type::ExportStaticType::declared(local_type(TypeExpr::Bool)),
             Some(Value::resource_ref(
                 "instance".to_string(),
                 "target_group_ar".to_string(),
@@ -9059,7 +9061,7 @@ fn unchecked_export_checks_existence_and_attached_failure_skips_duplicate_walk()
     let exports = vec![
         InferredExportParam::for_test(
             "composition_bad",
-            ExportStaticType::Inferred(StaticType::Unchecked(
+            ExportStaticType::inferred(StaticType::Unchecked(
                 InferredUncheckedReason::NotInferable(NotInferableReason::NonInferableBinding {
                     binding: "instance".to_string(),
                 }),
@@ -9072,7 +9074,7 @@ fn unchecked_export_checks_existence_and_attached_failure_skips_duplicate_walk()
         ),
         InferredExportParam::for_test(
             "schema_bad",
-            ExportStaticType::Inferred(StaticType::Unchecked(
+            ExportStaticType::inferred(StaticType::Unchecked(
                 InferredUncheckedReason::NotInferable(NotInferableReason::NonInferableBinding {
                     binding: "tg".to_string(),
                 }),
@@ -9110,7 +9112,7 @@ fn unchecked_export_checks_existence_and_attached_failure_skips_duplicate_walk()
     assert!(all_errors.contains("export 'schema_bad': unknown attribute"));
 
     let mut exports_with_failure = exports;
-    exports_with_failure[1].static_type = ExportStaticType::Inferred(StaticType::Unchecked(
+    exports_with_failure[1].static_type = ExportStaticType::inferred(StaticType::Unchecked(
         InferredUncheckedReason::InferenceFailed(InferenceError::UnknownType {
             reason: "already reported".to_string(),
         }),
@@ -9164,7 +9166,7 @@ fn export_param_ref_types_flags_unknown_attribute_through_wait_binding() {
 
     let exports = vec![InferredExportParam::for_test(
         "x",
-        crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::String)),
+        crate::static_type::ExportStaticType::declared(local_type(TypeExpr::String)),
         Some(Value::resource_ref(
             "cert_issued".to_string(),
             "bad_attr".to_string(),
@@ -9236,7 +9238,7 @@ fn export_param_ref_types_flags_unknown_struct_field_inside_path() {
 
     let exports = vec![InferredExportParam::for_test(
         "x",
-        crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::String)),
+        crate::static_type::ExportStaticType::declared(local_type(TypeExpr::String)),
         Some(Value::resource_ref(
             "vpc".to_string(),
             "config".to_string(),
@@ -9283,7 +9285,7 @@ fn validate_export_param_ref_types_skips_attached_inference_failure() {
     );
     let exports = vec![InferredExportParam::for_test(
         "zone_id",
-        ExportStaticType::Inferred(StaticType::Unchecked(
+        ExportStaticType::inferred(StaticType::Unchecked(
             InferredUncheckedReason::InferenceFailed(InferenceError::UnknownType {
                 reason: "already reported".to_string(),
             }),
@@ -9337,7 +9339,7 @@ fn validate_export_param_ref_types_against_inferred_inputs() {
 
     let exports = vec![InferredExportParam::for_test(
         "id",
-        crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::String)),
+        crate::static_type::ExportStaticType::declared(local_type(TypeExpr::String)),
         Some(Value::resource_ref(
             "registry_prod".to_string(),
             "account_id".to_string(),

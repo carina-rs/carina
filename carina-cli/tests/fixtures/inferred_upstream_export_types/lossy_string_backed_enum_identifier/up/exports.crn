@@ -1,0 +1,2 @@
+exports { t = mock.LossySource.AvailabilityZone.ap_northeast_1a
+ count = r.count }

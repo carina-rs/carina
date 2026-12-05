@@ -1,0 +1,2 @@
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = up.p.principal.service }

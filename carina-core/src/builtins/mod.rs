@@ -48,6 +48,8 @@ pub use length::builtin_length;
 pub use lookup::builtin_lookup;
 pub use map::builtin_map;
 
+pub(crate) mod exact_result;
+
 use crate::eval_value::EvalValue;
 use crate::parser::ParseErrorLeaf;
 use crate::parser::ProviderContext;

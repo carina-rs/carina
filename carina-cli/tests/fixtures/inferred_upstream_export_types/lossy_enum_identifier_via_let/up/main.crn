@@ -1,0 +1,2 @@
+let r = mock.LossySource {}
+let selected = mock.LossySource.Tenancy.dedicated

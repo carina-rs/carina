@@ -176,7 +176,13 @@ impl<'d> StaticSourceMode<'d> for JudgeSourceMode<'d> {
         match outcome {
             Ok(_) if walk_owned => Ok(StaticSourceData::WalkOwned),
             Ok(ty) => {
-                let mut projected = declared(Ok(ty), data.concrete());
+                let mut projected = typed(
+                    Ok(SchemaTypeProjection::derived(
+                        ty,
+                        [data.judgement.projected_type().ok()],
+                    )),
+                    data.concrete(),
+                );
                 projected.data_mut().diagnostic_scope = data.diagnostic_scope;
                 projected.data_mut().authority = data.authority.clone();
                 Ok(StaticSourceData::Converted(projected))
@@ -335,10 +341,10 @@ mod tests {
     #[test]
     fn r16_static_sink_resolution_keeps_the_typed_error_source() {
         let expression = JudgedExpr::build(
-            declared(
-                Ok(TypeExpr::DottedUnresolved(
+            typed(
+                Ok(SchemaTypeProjection::lossy(TypeExpr::DottedUnresolved(
                     crate::parser::ResourceTypePath::new("absent", "Type"),
-                )),
+                ))),
                 true,
             )
             .data,

@@ -16779,7 +16779,7 @@ fn parsed_file_is_file_of_parsed_export_param() {
 fn inferred_file_holds_inferred_export_param() {
     let one = InferredExportParam::for_test(
         "vpc_id",
-        crate::static_type::ExportStaticType::Declared(TypeExpr::String),
+        crate::static_type::ExportStaticType::declared(TypeExpr::String),
         None,
     );
     let f: InferredFile = InferredFile {
@@ -16788,7 +16788,7 @@ fn inferred_file_holds_inferred_export_param() {
     };
     assert_eq!(
         f.export_params[0].static_type,
-        crate::static_type::ExportStaticType::Declared(known(TypeExpr::String))
+        crate::static_type::ExportStaticType::declared(known(TypeExpr::String))
     );
 }
 

@@ -1,0 +1,2 @@
+let up = upstream_state { source = "../up" }
+mock.LossySource { tenancy = up.t }

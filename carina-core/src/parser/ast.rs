@@ -3424,7 +3424,7 @@ pub trait ExportParamLike<P: ValueKind = ParserPlaceholder, B: BindingAddress = 
     fn type_check_location(&self) -> &super::DeclarationLocation;
     fn replace_value(&mut self, value: crate::resource::PublicValue<P, B>);
     fn type_expr_opt(&self) -> Option<&TypeExpr>;
-    fn type_expr_opt_mut(&mut self) -> Option<&mut TypeExpr>;
+    fn rewrite_type_expr(&mut self, rewrite: &mut dyn FnMut(&mut TypeExpr));
     fn inference_failed(&self) -> bool;
     fn value_location(&self) -> Option<&super::DeclarationLocation>;
     fn judgement(&self) -> Result<&super::retained::JudgedExpr, &super::retained::MissingEvidence>;
@@ -3477,8 +3477,10 @@ impl<P: ValueKind + PartialEq, B: BindingAddress> ExportParamLike<P, B>
     fn type_expr_opt(&self) -> Option<&TypeExpr> {
         self.static_type.as_ref()
     }
-    fn type_expr_opt_mut(&mut self) -> Option<&mut TypeExpr> {
-        self.static_type.as_mut()
+    fn rewrite_type_expr(&mut self, rewrite: &mut dyn FnMut(&mut TypeExpr)) {
+        if let Some(ty) = self.static_type.as_mut() {
+            rewrite(ty);
+        }
     }
     fn inference_failed(&self) -> bool {
         false
@@ -6385,24 +6387,19 @@ impl<P: ValueKind + PartialEq, B: BindingAddress> ExportParamLike<P, B>
         self.value = Some(value);
     }
     fn type_expr_opt(&self) -> Option<&TypeExpr> {
-        self.static_type.known()
+        self.static_type.upstream_type().type_expr()
     }
-    fn type_expr_opt_mut(&mut self) -> Option<&mut TypeExpr> {
-        match &mut self.static_type {
-            ExportStaticType::Declared(type_expr) => Some(type_expr),
-            ExportStaticType::Inferred(crate::static_type::StaticType::Known(type_expr)) => {
-                Some(type_expr)
-            }
-            ExportStaticType::Inferred(crate::static_type::StaticType::Unchecked(_reason)) => None,
-        }
+    fn rewrite_type_expr(&mut self, rewrite: &mut dyn FnMut(&mut TypeExpr)) {
+        self.static_type.rewrite_type_expr(rewrite);
     }
     fn inference_failed(&self) -> bool {
-        matches!(
-            self.static_type,
-            ExportStaticType::Inferred(crate::static_type::StaticType::Unchecked(
-                crate::static_type::InferredUncheckedReason::InferenceFailed(_)
-            ))
-        )
+        use crate::static_type::ExportSourceType;
+        match self.static_type.upstream_type() {
+            ExportSourceType::InferenceFailed(_) => true,
+            ExportSourceType::Declared(_)
+            | ExportSourceType::Inferred(_)
+            | ExportSourceType::NotInferable(_) => false,
+        }
     }
 }
 
