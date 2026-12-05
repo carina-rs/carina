@@ -702,7 +702,43 @@ mod tests;
 pub struct ProviderReferenceFinding {
     provider: String,
     attribute: String,
-    error: crate::validation::DeferredAccessTypeError,
+    error: ProviderReferenceError,
+}
+#[derive(Debug, Clone)]
+enum ProviderReferenceError {
+    Assignment(crate::validation::DeferredAccessTypeError),
+    Evidence(crate::parser::retained::MissingEvidence),
+}
+impl std::fmt::Display for ProviderReferenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Assignment(error) => error.fmt(f),
+            Self::Evidence(error) => error.fmt(f),
+        }
+    }
+}
+impl crate::resource::InsideSecret for ProviderReferenceError {
+    fn inside_secret(self) -> Self {
+        match self {
+            Self::Assignment(error) => Self::Assignment(error.inside_secret()),
+            Self::Evidence(error) => Self::Evidence(error),
+        }
+    }
+}
+impl ProviderReferenceFinding {
+    pub fn is_type_mismatch(&self) -> bool {
+        use crate::validation::{
+            DeferredAccessTypeError as E, upstream_assignment::UpstreamFindingKind as K,
+        };
+        match &self.error {
+            ProviderReferenceError::Assignment(E::UpstreamAssignment(finding)) => {
+                finding.kind() == K::Mismatch
+            }
+            ProviderReferenceError::Assignment(E::TypeMismatch { .. }) => true,
+            ProviderReferenceError::Assignment(E::InvalidAccess { .. })
+            | ProviderReferenceError::Evidence(_) => false,
+        }
+    }
 }
 impl std::fmt::Display for ProviderReferenceFinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -729,77 +765,59 @@ pub fn reference_findings<D, B: BindingAddress, E>(
 where
     D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
-    use crate::binding_index::{RefType, RefTypeAssignabilityError};
-    use crate::validation::{DeferredAccessTypeError, RefSink};
+    use crate::validation::DeferredAccessTypeError;
+    use crate::validation::upstream_assignment::{UpstreamAssignmentCheck, UpstreamAssignmentSite};
     let mut findings = Vec::new();
     for (index, config) in tree.providers().iter().enumerate() {
-        let Some(factory) = factories
+        let witness = factories
             .iter()
             .find(|factory| factory.name() == config.name)
-        else {
-            continue;
-        };
-        let witness = factory.schema_witness();
+            .map(|factory| factory.schema_witness());
         let owner = crate::parser::SchemaTypeOwner::Provider(config.name.clone());
-        for (name, value) in &config.attributes {
-            let Some(attr_type) = witness.config().parts().get(name.transport_identity()) else {
-                continue;
-            };
-            let sink = RefSink::EffectiveType {
-                attr_type,
-                defs: crate::schema::empty_defs_for_schema_walks(),
-                ancestry: FieldAncestry::WRITABLE,
-                owner: &owner,
-            };
-            let errors = crate::validation::collect_ref_diagnostics_with_sink(
-                value,
-                Some(sink),
-                &mut |path, sink, _usage, _candidate, errors| {
-                    let Some(RefSink::EffectiveType {
-                        attr_type,
-                        defs,
-                        owner,
-                        ..
-                    }) = sink
-                    else {
-                        return;
+        for name in config.attributes.keys() {
+            let expected = format!("provider '{}' attribute '{}'", config.name, name);
+            let location = tree.provider_attribute_location(index, name);
+            let evidence = bindings.consumer_expression_report().expression(location);
+            let mut errors = Vec::new();
+            match evidence {
+                Err(error) => errors.push(ProviderReferenceFinding {
+                    provider: config.name.clone(),
+                    attribute: name.to_string(),
+                    error: ProviderReferenceError::Evidence(error),
+                }),
+                Ok(node) => {
+                    let source = node.upstream_evidence();
+                    let target = witness.as_ref().and_then(|witness| {
+                        witness.config().parts().get(name.transport_identity())
+                    });
+                    let outcome = match target {
+                        Some(attr_type) => source.check(
+                            attr_type
+                                .in_schema(crate::schema::empty_defs_for_schema_walks())
+                                .with_authority(
+                                    &bindings.provider_context().custom_types,
+                                    crate::schema::SinkAuthority::Owner(&owner),
+                                ),
+                            UpstreamAssignmentSite::Boundary,
+                        ),
+                        None => source.unavailable_sink(expected),
                     };
-                    match bindings.ref_type(path) {
-                        RefType::Typed(source) => {
-                            let sink = attr_type.in_schema(defs).with_authority(
-                                &bindings.provider_context().custom_types,
-                                crate::schema::SinkAuthority::Owner(owner),
-                            );
-                            if let Err(error) = source.is_assignable_to_sink(sink, bindings) {
-                                let error = match error {
-                                    RefTypeAssignabilityError::Mismatch(mismatch) => {
-                                        DeferredAccessTypeError::reference_mismatch(mismatch, path)
-                                    }
-                                    RefTypeAssignabilityError::UpstreamAssignment(finding) => {
-                                        DeferredAccessTypeError::UpstreamAssignment(finding)
-                                    }
-                                    RefTypeAssignabilityError::Unchecked(reason) => {
-                                        DeferredAccessTypeError::InvalidAccess {
-                                            error:
-                                                crate::static_type::InferenceError::UnknownType {
-                                                    reason: reason.to_string(),
-                                                },
-                                        }
-                                    }
-                                };
-                                errors.push(ProviderReferenceFinding {
-                                    provider: config.name.clone(),
-                                    attribute: name.to_string(),
-                                    error,
-                                });
-                            }
+                    match outcome {
+                        UpstreamAssignmentCheck::ReferenceInvalid(_)
+                        | UpstreamAssignmentCheck::TypeChecked
+                        | UpstreamAssignmentCheck::Deferred => {}
+                        UpstreamAssignmentCheck::Rejected(finding) => {
+                            errors.push(ProviderReferenceFinding {
+                                provider: config.name.clone(),
+                                attribute: name.to_string(),
+                                error: ProviderReferenceError::Assignment(
+                                    DeferredAccessTypeError::UpstreamAssignment(Box::new(finding)),
+                                ),
+                            })
                         }
-                        RefType::Unchecked
-                        | RefType::UnknownBinding { .. }
-                        | RefType::UnknownAttribute(_) => {}
                     }
-                },
-            );
+                }
+            }
             findings.extend(errors.into_iter().map(|error| {
                 crate::parser::Located::new(
                     tree.provider_attribute_location(index, name).clone(),

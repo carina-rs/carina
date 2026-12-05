@@ -1330,9 +1330,9 @@ impl DiagnosticRun<'_> {
                                 error,
                             )) => (
                                 match error {
-                                    DeferredAccessTypeError::UpstreamAssignment(finding) => match finding.as_ref() {
-                                        carina_core::validation::upstream_assignment::UpstreamAssignmentFinding::Mismatch { .. } => DiagnosticSeverity::WARNING,
-                                        carina_core::validation::upstream_assignment::UpstreamAssignmentFinding::AnnotationRequired { .. } => DiagnosticSeverity::ERROR,
+                                    DeferredAccessTypeError::UpstreamAssignment(finding) => match finding.kind() {
+                                        carina_core::validation::upstream_assignment::UpstreamFindingKind::Mismatch => DiagnosticSeverity::WARNING,
+                                        carina_core::validation::upstream_assignment::UpstreamFindingKind::AnnotationRequired => DiagnosticSeverity::ERROR,
                                     },
                                     DeferredAccessTypeError::InvalidAccess { .. } => {
                                         DiagnosticSeverity::ERROR
@@ -1346,7 +1346,7 @@ impl DiagnosticRun<'_> {
                             // The reference existence pass owns these same findings.
                             SecretDiagnosticError::Public(
                                 AdmissionReferenceError::UnknownBinding { .. }
-                                | AdmissionReferenceError::Path(_)
+                                | AdmissionReferenceError::Path(_) | AdmissionReferenceError::UpstreamShape(_)
                                 | AdmissionReferenceError::ProtectedBinding
                                 | AdmissionReferenceError::ProtectedAttribute,
                             ) => continue,
@@ -1359,9 +1359,9 @@ impl DiagnosticRun<'_> {
                                 DiagnosticSeverity::WARNING,
                                 format!("Type mismatch: {types} (from {reference})"),
                             ),
+                            SecretDiagnosticError::Public(AdmissionReferenceError::Authored(finding))=> (if finding.annotation_required() {DiagnosticSeverity::ERROR} else {DiagnosticSeverity::WARNING},error.to_string()),
                             SecretDiagnosticError::Public(
-                                AdmissionReferenceError::Resolution(_)
-                                | AdmissionReferenceError::Authored(_),
+                                AdmissionReferenceError::Resolution(_),
                             )
                             | SecretDiagnosticError::InsideSecret => {
                                 (DiagnosticSeverity::ERROR, error.to_string())
@@ -1527,7 +1527,7 @@ impl DiagnosticRun<'_> {
                     && let carina_core::resource::SecretDiagnosticError::Public(error) = error.as_ref()
                     && match error {
                         carina_core::validation::admission::AdmissionReferenceError::UnknownBinding { .. }
-                        | carina_core::validation::admission::AdmissionReferenceError::Path(_)
+                        | carina_core::validation::admission::AdmissionReferenceError::Path(_) | carina_core::validation::admission::AdmissionReferenceError::UpstreamShape(_)
                         | carina_core::validation::admission::AdmissionReferenceError::ProtectedBinding
                         | carina_core::validation::admission::AdmissionReferenceError::ProtectedAttribute => true,
                         carina_core::validation::admission::AdmissionReferenceError::Authored(finding) => finding.is_lookup_error(),
@@ -2130,18 +2130,6 @@ impl DiagnosticRun<'_> {
             }
         }
 
-        if let (Some(merged), Some((exports, resolve_errors))) =
-            (merged_analysis.as_ref(), upstream_resolution.as_ref())
-        {
-            diagnostics.extend(self.check_upstream_state_field_references(
-                doc,
-                merged,
-                exports,
-                resolve_errors,
-            ));
-            diagnostics.extend(self.check_for_iterable_bindings(doc, merged, exports));
-        }
-
         // carina#2191 Phase 5: surface `check_provider_instance_routing`
         // errors as editor diagnostics. CLI commands run the same pass in
         // their shared validation pipeline; LSP runs it against the merged
@@ -2407,38 +2395,20 @@ impl DiagnosticRun<'_> {
             let pre_expansion_configuration =
                 canonical_pre_expansion.judge(self.provider_context.catalog());
             let expression_report = pre_expansion_configuration.judged().report();
-            for finding in expression_report.diagnostic_findings() {
-                if let Some(diagnostic) = render_merged(
+            let mut reference_errors_present = false;
+            if let (Some(merged), Some((exports, resolve_errors))) =
+                (merged_analysis.as_ref(), upstream_resolution.as_ref())
+            {
+                let reference_errors = self.check_upstream_state_field_references(
                     doc,
-                    finding,
-                    DiagnosticSeverity::ERROR,
-                    finding.detail().to_string(),
-                ) && !diagnostics.contains(&diagnostic)
-                {
-                    let owner = expression_report
-                        .expression(finding.location())
-                        .ok()
-                        .and_then(|expression| expression.boundary_owner());
-                    let owned_range = owner.and_then(|owner| {
-                        render_merged(
-                            doc,
-                            &carina_core::parser::Located::new(owner.clone(), ()),
-                            DiagnosticSeverity::ERROR,
-                            String::new(),
-                        )
-                        .map(|diagnostic| diagnostic.range)
-                    });
-                    if owned_range.is_some_and(|range| {
-                        diagnostics.iter().any(|existing| {
-                            existing.range == range
-                                && existing.severity == Some(DiagnosticSeverity::ERROR)
-                        })
-                    }) {
-                        continue;
-                    }
-                    diagnostics.push(diagnostic);
-                }
+                    merged,
+                    exports,
+                    resolve_errors,
+                );
+                reference_errors_present |= !reference_errors.is_empty();
+                diagnostics.extend(reference_errors);
             }
+
             let semantic_view = checks::SemanticView::for_analysis(merged, base_path.is_some());
             let empty_upstream_exports = Default::default();
             let upstream_exports = upstream_resolution
@@ -2570,6 +2540,68 @@ impl DiagnosticRun<'_> {
                 binding_use_report,
                 export_value_bindings,
             } = validation_inputs;
+            let (source_findings, source_references_failed) =
+                expanded_validation_inputs.as_ref().map_or_else(
+                    || {
+                        let report = binding_index.consumer_expression_report();
+                        (
+                            report.diagnostic_findings().collect::<Vec<_>>(),
+                            !report.reference_findings().is_empty(),
+                        )
+                    },
+                    |inputs| {
+                        let report = inputs.binding_index.consumer_expression_report();
+                        (
+                            report.diagnostic_findings().collect::<Vec<_>>(),
+                            !report.reference_findings().is_empty(),
+                        )
+                    },
+                );
+            reference_errors_present |= source_references_failed;
+            for finding in source_findings {
+                let severity = match finding.detail() {
+                    carina_core::static_type::InferenceError::UpstreamAssignment(finding) => match finding.kind() {
+                        carina_core::validation::upstream_assignment::UpstreamFindingKind::Mismatch => DiagnosticSeverity::WARNING,
+                        carina_core::validation::upstream_assignment::UpstreamFindingKind::AnnotationRequired => DiagnosticSeverity::ERROR,
+                    },
+                    _ => DiagnosticSeverity::ERROR,
+                };
+                if let Some(diagnostic) =
+                    render_merged(doc, finding, severity, finding.detail().to_string())
+                    && !diagnostics.contains(&diagnostic)
+                {
+                    diagnostics.push(diagnostic);
+                }
+            }
+            let promise_findings = expanded_validation_inputs.as_ref().map_or_else(
+                || {
+                    pre_expansion_configuration
+                        .judged()
+                        .function_type_promise_findings(&binding_index)
+                },
+                |inputs| {
+                    inputs
+                        .configuration
+                        .judged()
+                        .function_type_promise_findings(&inputs.binding_index)
+                },
+            );
+            conversion_validation.include_function_promises(promise_findings);
+            if reference_errors_present {
+                return diagnostics;
+            }
+            let consumer_findings = expanded_validation_inputs.as_ref().map_or_else(
+                || binding_index.upstream_assignment_findings(),
+                |inputs| inputs.binding_index.upstream_assignment_findings(),
+            );
+            if !consumer_findings.is_empty() {
+                return diagnostics;
+            }
+            if let (Some(merged), Some((exports, _))) =
+                (merged_analysis.as_ref(), upstream_resolution.as_ref())
+            {
+                diagnostics.extend(self.check_reference_shapes(doc, merged, exports));
+            }
             let configuration_factories = self
                 .factories
                 .iter()
@@ -2586,24 +2618,14 @@ impl DiagnosticRun<'_> {
                 diagnostics.extend(render_merged(
                     doc,
                     &finding,
-                    DiagnosticSeverity::ERROR,
+                    if finding.detail().is_type_mismatch() {
+                        DiagnosticSeverity::WARNING
+                    } else {
+                        DiagnosticSeverity::ERROR
+                    },
                     finding.detail().to_string(),
                 ));
             }
-            let promise_findings = expanded_validation_inputs.as_ref().map_or_else(
-                || {
-                    pre_expansion_configuration
-                        .judged()
-                        .function_type_promise_findings(&binding_index)
-                },
-                |inputs| {
-                    inputs
-                        .configuration
-                        .judged()
-                        .function_type_promise_findings(&inputs.binding_index)
-                },
-            );
-            conversion_validation.include_function_promises(promise_findings);
             // Validate non-resource declarations authored in the open file,
             // even when no typed resource sink consumes them. Binding and
             // schema authority remains directory-wide, while source anchoring

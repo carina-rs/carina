@@ -355,7 +355,6 @@ fn loop_dot_review_round2_parenthesized_non_loop_module_keeps_generic_access() {
     for name in ["selected", "missing"] {
         let selected = report.binding(&RelativeBindingName::new(name)).unwrap();
         assert_eq!(selected.static_type(), base.static_type(), "{name}");
-        assert_eq!(selected.check_owner(), base.check_owner(), "{name}");
     }
 }
 
@@ -379,7 +378,6 @@ fn loop_dot_retained_heads_match_subscript_diagnostics() {
                         .unwrap();
                     observations.push((
                         selected.static_type().cloned(),
-                        selected.check_owner(),
                         report
                             .findings()
                             .iter()
@@ -438,7 +436,6 @@ fn single_reference_interpolation_preserves_child_judgement_and_literal_folding(
                 .binding(&RelativeBindingName::new("wrapped"))
                 .unwrap();
             assert_eq!(wrapped.static_type(), direct.static_type(), "{definition}");
-            assert_eq!(wrapped.check_owner(), direct.check_owner(), "{definition}");
             assert_eq!(
                 wrapped
                     .for_sink(&TypeExpr::String, &config())
@@ -903,10 +900,8 @@ fn failure_ownership_survives_wrappers_and_delegates_reference_errors() {
     let intrinsic = report
         .binding(&RelativeBindingName::new("intrinsic"))
         .unwrap();
-    assert_eq!(intrinsic.check_owner(), ExpressionCheckOwner::Reported);
     assert!(admit_expression(intrinsic, &TypeExpr::Int).is_err());
     let reference = report.binding(&RelativeBindingName::new("bad")).unwrap();
-    assert_eq!(reference.check_owner(), ExpressionCheckOwner::BindingIndex);
     assert!(admit_expression(reference, &TypeExpr::Int).is_err());
 }
 
@@ -946,7 +941,6 @@ fn declared_containers_fail_closed_at_scalar_sinks() {
         let (_, report) =
             source_schema_report(&format!("arguments {{ input: {ty} }}\nlet result = input"));
         let result = report.binding(&RelativeBindingName::new("result")).unwrap();
-        assert_eq!(result.check_owner(), ExpressionCheckOwner::BindingIndex);
         assert!(admit_expression(result, &TypeExpr::Int).is_err(), "{ty}");
         if ty != "Ipv4Address" {
             assert!(admit_expression(result, &TypeExpr::String).is_err(), "{ty}");
@@ -1013,7 +1007,6 @@ fn resolved_nominal_declarations_fail_closed_at_unrelated_scalars() {
     let result = report.binding(&RelativeBindingName::new("result")).unwrap();
     let direct = report.binding(&RelativeBindingName::new("direct")).unwrap();
     assert_eq!(result.static_type(), Ok(&named));
-    assert_eq!(result.check_owner(), direct.check_owner());
     assert_eq!(
         result
             .for_sink(&TypeExpr::String, &config())
@@ -1039,7 +1032,6 @@ fn boundary_value_check_enforces_binding_owned_admission() {
     let (parsed, report) =
         source_schema_report("arguments { input: list(String) }\nlet result = input");
     let result = report.binding(&RelativeBindingName::new("result")).unwrap();
-    assert_eq!(result.check_owner(), ExpressionCheckOwner::BindingIndex);
     let context = config();
     let location = parsed
         .parser_binding_metadata
@@ -1239,4 +1231,25 @@ fn structural_secrecy_is_lazy_and_owned_by_the_immutable_judged_graph() {
         "a new graph must derive its own evidence"
     );
     assert_eq!(rejudged.secrecy().findings(), findings.as_slice());
+}
+
+#[test]
+fn issue_4377_review3_coalesced_loop_selector_in_function_default() {
+    let config = config();
+    let parsed = crate::parser::parse_file(
+        "let items = { a = 'a' }\nlet children = for k, v in items { mock.test.Source { name = v } }\nfn selected(value: String = children.a.name ?? 'p'): String { value }\nlet other = mock.test.Source { name = selected() }",
+        Path::new("default.crn"),
+        &config,
+    ).unwrap();
+    let schemas = SchemaRegistry::new();
+    let report = judge_expressions(&parsed, &schemas, &config);
+    assert!(
+        report
+            .reference_findings()
+            .iter()
+            .any(|finding| finding.detail().to_string()
+                == "cannot apply access .a to keyed loop group"),
+        "{:?}",
+        report.reference_findings()
+    );
 }

@@ -148,9 +148,23 @@ checks the value. Otherwise its type must prove that it fits the declaration;
 a broad `String` cannot prove a literal union or a provider's refined string
 type. A `String` reference argument into a provider's refined string parameter
 currently passes `validate`; this gap is tracked in [carina#4594](https://github.com/carina-rs/carina/issues/4594).
-An upstream export without a declared type cannot prove a promise either.
-Unknown results of built-ins typed as `Any`, such as `lookup`, also need value evidence.
-Unavailable provider schemas or failed upstream loads leave the promise check pending.
+An upstream export can prove a promise through its declared or inferred type.
+The consumer must be able to resolve that type using its own declared providers;
+a declared export whose provider type is unavailable in the consumer cannot
+prove the promise. Annotate the export with a suitable core type or declare
+the provider in the consumer. Built-in results over upstream values are checked
+when their result type can be computed from the arguments. Results whose type
+cannot yet be computed, including empty collection exports, currently leave the
+check pending. An annotated upstream export can supply the missing type.
+
+Without a return annotation, a user function's result is inferred from its body
+using the argument types at that call. This also applies to upstream arguments:
+`fn label(a) { "x-${a}" }` returns String, and `fn repeat(a) { [a, a] }` returns
+a list whose elements have the argument's type.
+Unavailable schemas for local values can leave their promise check pending.
+An unresolved upstream reference remains a lookup or load error.
+Passing an upstream export to an untyped parameter also requires a type the
+consumer can check.
 Definite type mismatches and invalid annotations remain declaration errors,
 including in unused functions.
 

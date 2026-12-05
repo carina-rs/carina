@@ -229,9 +229,10 @@ impl<'a, 'index, B: BindingAddress> Evidence<'a, 'index, B> {
         let Some(value) = self.projection(expression) else {
             let node = &expression.authored;
             let child = match node.kind {
-                ExprKind::Alias | ExprKind::Parens | ExprKind::Definition | ExprKind::Iterable => {
-                    node.children.first()
-                }
+                ExprKind::Alias
+                | ExprKind::Parens
+                | ExprKind::Definition
+                | ExprKind::Iterable(_) => node.children.first(),
                 ExprKind::Sink { .. } => node.sink_value(),
                 ExprKind::Sequence => node
                     .result_index()
@@ -322,10 +323,10 @@ impl<'a, 'index, B: BindingAddress> Evidence<'a, 'index, B> {
                 ),
             }),
             Err(StaticAssignmentError::UpstreamAssignment(finding)) => Some(FunctionTypePromise {
-                reason: match finding.as_ref() {
-                    crate::validation::upstream_assignment::UpstreamAssignmentFinding::Mismatch { types, source: _ } => format!("function '{name}': {position}: {types}"),
-                    crate::validation::upstream_assignment::UpstreamAssignmentFinding::AnnotationRequired { .. } => format!("function '{name}': {position}: {finding}"),
-                },
+                reason: (*finding)
+                    .clone()
+                    .at_function(format!("function '{name}': {position}"))
+                    .to_string(),
             }),
             // Existing judgement owns definite mismatches and annotation errors.
             Ok(StaticAssignmentVerdict::Proven | StaticAssignmentVerdict::NeedsSchema)
@@ -507,7 +508,7 @@ impl<'a, 'index, B: BindingAddress> Evidence<'a, 'index, B> {
             ExprKind::Sequence => node
                 .result_index()
                 .and_then(|index| node.children.get(index)),
-            ExprKind::Alias | ExprKind::Parens | ExprKind::Definition | ExprKind::Iterable => {
+            ExprKind::Alias | ExprKind::Parens | ExprKind::Definition | ExprKind::Iterable(_) => {
                 node.children.first()
             }
             _ => None,
@@ -526,7 +527,7 @@ impl<'a, 'index, B: BindingAddress> Evidence<'a, 'index, B> {
         {
             return Source::Deferred;
         }
-        if matches!(node.kind, ExprKind::Element)
+        if matches!(node.kind, ExprKind::Element { .. })
             && ty.is_none()
             && let Some(collection) = node.children.first()
         {

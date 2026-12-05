@@ -191,6 +191,7 @@ pub enum InferenceError {
 impl crate::resource::InsideSecret for InferenceError {
     fn inside_secret(self) -> Self {
         match self {
+            Self::UpstreamAssignment(finding) => Self::UpstreamAssignment(finding.inside_secret()),
             error @ (Self::InsideSecret {}
             | Self::SecretAssignmentMismatch { .. }
             | Self::HeterogeneousCollection { .. }
@@ -289,6 +290,34 @@ impl crate::resource::InsideSecret for InferenceIssue {
     }
 }
 
+/// Source-only facts retained without reading an upstream provider installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamExportDescription {
+    pub(crate) shape: UpstreamExportShape,
+    pub(crate) attribute_provider: Option<String>,
+    pub(crate) unavailable_provider: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UpstreamExportShape {
+    Unavailable,
+    String,
+    Int,
+    Float,
+    Bool,
+    Duration,
+    List(Vec<Self>),
+    Map(Vec<(String, Self)>),
+}
+impl UpstreamExportDescription {
+    pub(crate) fn unavailable() -> Self {
+        Self {
+            shape: UpstreamExportShape::Unavailable,
+            attribute_provider: None,
+            unavailable_provider: None,
+        }
+    }
+}
+
 /// The complete consumer read contract for an upstream export.
 #[derive(Debug, Clone, Copy)]
 pub enum UpstreamExportRead<'a> {
@@ -301,9 +330,11 @@ pub enum UpstreamExportRead<'a> {
     },
     ValueDependent {
         reason: &'a str,
+        description: &'a UpstreamExportDescription,
     },
     Unchecked {
         reason: UpstreamUncheckedReason<'a>,
+        description: &'a UpstreamExportDescription,
     },
 }
 
@@ -593,11 +624,17 @@ mod upstream_read_tests {
                     assert_eq!(ty.type_expr(), &TypeExpr::Int);
                     "inferred"
                 }
-                UpstreamExportRead::ValueDependent { reason } => {
+                UpstreamExportRead::ValueDependent {
+                    reason,
+                    description: _,
+                } => {
                     assert_eq!(reason, "value needed");
                     "value"
                 }
-                UpstreamExportRead::Unchecked { reason } => match reason {
+                UpstreamExportRead::Unchecked {
+                    reason,
+                    description: _,
+                } => match reason {
                     UpstreamUncheckedReason::NonInferableBinding { binding } => {
                         assert_eq!(binding, "base");
                         "binding"

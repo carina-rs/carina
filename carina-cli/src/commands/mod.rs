@@ -1044,10 +1044,33 @@ fn validate_and_resolve_configuration<'s>(
         extend_binding_use_errors(errors, &report);
     }
 
+    let authored_upstream_exports = if mode.checks_resources()
+        && !parsed.parsed().module_calls.is_empty()
+    {
+        let tree =
+            carina_core::parser::AnalysisTree::try_from_file(parsed.parsed()).map_err(|error| {
+                errors.push(AppError::AnalysisInvariant(error));
+                ValidationStopped::existing(errors)
+            })?;
+        carina_core::upstream_exports::resolve_upstream_exports_report(
+            base_dir,
+            &tree,
+            enriched_context,
+            Some(ctx.schemas()),
+        )
+        .map_err(|error| {
+            errors.push(AppError::AnalysisInvariant(error));
+            ValidationStopped::existing(errors)
+        })?
+        .0
+    } else {
+        Default::default()
+    };
+
     let authored_module_call_findings = {
         let module_call_bindings =
             carina_core::binding_index::BindingIndex::from_parsed_with_upstream_exports_and_module_signatures_in_session(
-                parsed.parsed(), ctx.schemas(), None, &imported_module_signatures, enriched_context,
+                parsed.parsed(), ctx.schemas(), Some(&authored_upstream_exports), &imported_module_signatures, enriched_context,
             );
         let reference_checks = if !mode.checks_resources() {
             carina_core::validation::ModuleCallReferenceChecks::Skipped
@@ -1395,6 +1418,9 @@ fn validate_and_resolve_configuration<'s>(
         (Default::default(), Vec::new())
     };
 
+    if errors.ordinary_failure().is_some() {
+        return Err(ValidationStopped::existing(errors));
+    }
     let bindings = parsed.binding_index_in_session(
         Some(&upstream_exports),
         &imported_module_signatures,
@@ -1408,7 +1434,7 @@ fn validate_and_resolve_configuration<'s>(
                 &bindings,
             )
             .into_iter()
-            .map(|finding| AppError::Validation(finding.detail().to_string())),
+            .map(|finding| AppError::Validation(finding.to_string())),
         );
     }
     if let Err(ref_errors) = carina_core::validation::validate_export_param_ref_types_with_bindings(
@@ -1541,12 +1567,8 @@ fn validate_and_resolve_configuration<'s>(
         return Err(ValidationStopped::existing(errors));
     }
 
-    // Reject references to `upstream_state` fields that the upstream's
-    // `exports { }` block does not declare. Gated like the other
-    // validations above so `destroy` / `state` in recovery mode can still run
-    // when an upstream has drifted — those commands are the recovery path for
-    // exactly that situation. No state I/O: we parse the upstream's `.crn` files
-    // directly.
+    // Check upstream reference paths after the identity gate, using parsed
+    // export metadata without reading state.
     if mode.checks_resources() {
         // Identity assignment mutates the parsed resources. Seal their final
         // view only after the identity and move-target gate has succeeded.
@@ -1562,9 +1584,6 @@ fn validate_and_resolve_configuration<'s>(
                 &analysis,
                 &upstream_exports,
             );
-        // #1894 (option 2): cross-directory `for`-iterable shape check.
-        // Surfaces pending `list ↔ map` migrations in the upstream's
-        // `exports.crn` before they hit apply.
         let shape_errors = carina_core::upstream_exports::check_upstream_state_for_iterable_shapes(
             &analysis,
             &upstream_exports,

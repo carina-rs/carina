@@ -54,12 +54,14 @@ impl PlacementRole {
             ExprKind::Sequence => Self::Transport(T::SequenceResult),
             ExprKind::Function { .. }
             | ExprKind::ModuleCall
+            | ExprKind::TypeBoundary(_)
+            | ExprKind::Export
             | ExprKind::Declaration
             | ExprKind::ProviderDeclaration => Self::Boundary,
             ExprKind::Secret => Self::SecretArgument,
             ExprKind::Resource { .. } => Self::Resource,
             ExprKind::Scalar(_) | ExprKind::Parameter(_) | ExprKind::UntypedParameter => Self::Leaf,
-            ExprKind::Element
+            ExprKind::Element { .. }
             | ExprKind::LoopSlot(_)
             | ExprKind::Reference { .. }
             | ExprKind::Interpolation { .. }
@@ -67,7 +69,7 @@ impl PlacementRole {
             | ExprKind::Call(_)
             | ExprKind::Access(_)
             | ExprKind::Integer { .. }
-            | ExprKind::Iterable
+            | ExprKind::Iterable(_)
             | ExprKind::For { .. }
             | ExprKind::Wait
             | ExprKind::Compose

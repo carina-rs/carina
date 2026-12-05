@@ -155,6 +155,28 @@ impl<B: BindingAddress> StoredInput<B> {
 }
 
 impl<B: BindingAddress> ResourceAttributeInputs<B> {
+    pub(super) fn with_consumer_judgements(
+        mut self,
+        report: &crate::parser::retained::ExpressionReport<B>,
+    ) -> Result<Self, MissingEvidence> {
+        let report = Arc::new(report.for_resource(&self.owner)?.clone());
+        for input in self.inputs.values_mut() {
+            match input {
+                PreparedAttribute::WithValue(StoredInput::Authored { slot, .. })
+                | PreparedAttribute::WithoutValue { slot, .. } => {
+                    Arc::make_mut(slot).attach_snapshot(report.clone())?;
+                }
+                PreparedAttribute::WithValue(
+                    StoredInput::Projected { .. }
+                    | StoredInput::Reported { .. }
+                    | StoredInput::Unavailable { .. },
+                ) => {}
+            }
+        }
+        self.report = Some(report);
+        Ok(self)
+    }
+
     pub(super) fn awaiting_prefixes(&self) -> &crate::identifier::PrefixObligations {
         &self.awaiting
     }

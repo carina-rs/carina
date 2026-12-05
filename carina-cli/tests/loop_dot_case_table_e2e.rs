@@ -109,6 +109,11 @@ fn loop_dot_case_table() {
 }
 
 #[test]
+fn issue_4377_review3_loop_handles_and_module_exports() {
+    run_case_table(|row| matches!(row.id, "2-4" | "2-9"));
+}
+
+#[test]
 fn loop_dot_reported_selector_stops_expression_errors() {
     for module in [false, true] {
         assert_reported_selector_errors(reported_selector_cases::cases(), module);
@@ -134,7 +139,7 @@ fn loop_dot_reported_selector_stops_type_mismatch_in_same_attribute() {
             id: "fixed-selector-reveals-type-mismatch",
             declaration: "let children = for (_, item) in ['a'] { mock.test.resource { name = item } }\n",
             attributes: "name = 'y' tags = { a = children[0].name, d = 1 }",
-            errors: &["expected String, got Int"],
+            errors: &["expected String, got Int", "expected String, got Int"],
         },
     ] {
         for module in [false, true] {

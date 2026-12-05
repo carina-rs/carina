@@ -9,6 +9,7 @@ pub mod deferred_populate;
 pub mod deferred_types;
 pub mod depends_on;
 mod directive_keys;
+pub(crate) mod reference_sources;
 pub mod upstream_assignment;
 pub use directive_keys::{ResourceDirectiveFinding, resource_directive_findings};
 mod parameter_findings;
@@ -178,15 +179,16 @@ fn lift_attribute_type(type_expr: &TypeExpr) -> Option<AttributeType> {
 // Interpolation renders scalar operands to text; collections and handles
 // cannot satisfy this boundary. Keep the operand contract separate from the
 // String type of the completed interpolation.
-static INTERPOLATION_REF_SINK: std::sync::LazyLock<TypeExpr> = std::sync::LazyLock::new(|| {
-    TypeExpr::Union(vec![
-        TypeExpr::String,
-        TypeExpr::Int,
-        TypeExpr::Float,
-        TypeExpr::Bool,
-        TypeExpr::Duration,
-    ])
-});
+pub(crate) static INTERPOLATION_REF_SINK: std::sync::LazyLock<TypeExpr> =
+    std::sync::LazyLock::new(|| {
+        TypeExpr::Union(vec![
+            TypeExpr::String,
+            TypeExpr::Int,
+            TypeExpr::Float,
+            TypeExpr::Bool,
+            TypeExpr::Duration,
+        ])
+    });
 static INT_REF_SINK: TypeExpr = TypeExpr::Int;
 
 /// The declared type at one position in a [`Value`] tree.
@@ -503,6 +505,7 @@ pub struct BindingReferenceTypeError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ModuleCallDiagnosticPath {
+    Expression,
     Protected,
     Authored(ReferencePath<RelativeBindingName>),
     Expanded(ReferencePath<AbsoluteBindingAddress>),
@@ -511,6 +514,7 @@ enum ModuleCallDiagnosticPath {
 impl ModuleCallDiagnosticPath {
     fn to_dot_string(&self) -> String {
         match self {
+            Self::Expression => "computed argument".into(),
             Self::Protected => crate::schema::SECRET_VALUE_MASK.into(),
             Self::Authored(path) => path.to_dot_string(),
             Self::Expanded(path) => path.to_dot_string(),
@@ -525,6 +529,13 @@ impl ModuleCallDiagnosticPath {
         kind: &ModuleCallRefErrorKind,
     ) -> std::fmt::Result {
         match self {
+            Self::Expression => format_module_call_ref_error_with_path(
+                formatter,
+                call_label,
+                argument,
+                "computed argument",
+                kind,
+            ),
             Self::Protected => format_module_call_ref_error_with_path(
                 formatter,
                 call_label,
@@ -1251,7 +1262,6 @@ fn declared_value_assignable_to_sink<B: BindingAddress>(
         },
     )))
 }
-
 struct ValueSource<'a, B: BindingAddress> {
     value: &'a GenericValue<ParserPlaceholder, B>,
     declared_type: Option<&'a TypeExpr>,
@@ -1580,7 +1590,6 @@ fn precheck_value_source<B: BindingAddress>(
         Ok(_) => diagnostic,
     }
 }
-
 fn resolve_value_source_against_sink<B: BindingAddress>(
     use_site: &crate::parser::BareBindingUse,
     value: &GenericValue<ParserPlaceholder, B>,
@@ -1650,7 +1659,6 @@ fn resolve_value_source_against_sink<B: BindingAddress>(
         None => result,
     }
 }
-
 fn binding_value_constraints<B: BindingAddress>(
     use_site: &crate::parser::BareBindingUse,
     value: &GenericValue<ParserPlaceholder, B>,
@@ -1723,7 +1731,6 @@ fn binding_value_constraints<B: BindingAddress>(
         }
     }
 }
-
 fn resource_sink<
     'a,
     E,
@@ -2514,8 +2521,8 @@ fn unique_union_map_member<'a>(
     }))
 }
 
-/// Visit every resource reference exactly once while carrying the declared
-/// sink type for its structural position.
+/// Visit references governed by the enclosing value assignment, carrying the
+/// declared sink type for each structural position.
 ///
 /// Lists, maps, and structs descend in lockstep with their declared type.
 /// When a value shape has no corresponding declared position, descendants are
@@ -2524,8 +2531,8 @@ fn unique_union_map_member<'a>(
 /// List or Map value shape. Function arguments likewise have no locally
 /// available signature and deliberately receive `None`: the function's result
 /// sink says nothing sound about its input positions. Secrets preserve their
-/// enclosing sink. Interpolation operands must be scalars that can be
-/// rendered to text, independently of the completed string's sink.
+/// enclosing sink. Interpolation constructors own their scalar operands;
+/// this walk checks only the completed value's enclosing assignment.
 fn visit_refs_with_sink_inner<'a, P: PlaceholderKind, B: BindingAddress>(
     value: &GenericValue<P, B>,
     sink: Option<RefSink<'a>>,
@@ -2668,7 +2675,6 @@ fn visit_refs_with_sink_inner<'a, P: PlaceholderKind, B: BindingAddress>(
         }
     }
 }
-
 /// Visit values whose postfix path needs inference in addition to the normal
 /// reference walk. Computed Access values need their result checked; a
 /// canonical ResourceRef with path segments also needs inference so a known
@@ -2866,11 +2872,9 @@ impl ReferenceFinding {
     pub fn annotation_required(&self) -> bool {
         match &self.kind {
             ReferenceFindingKind::UpstreamAssignment(SecretDiagnosticError::Public(finding)) => {
-                match finding.as_ref() {
-                    upstream_assignment::UpstreamAssignmentFinding::AnnotationRequired {
-                        ..
-                    } => true,
-                    upstream_assignment::UpstreamAssignmentFinding::Mismatch { .. } => false,
+                match finding.kind() {
+                    upstream_assignment::UpstreamFindingKind::AnnotationRequired => true,
+                    upstream_assignment::UpstreamFindingKind::Mismatch => false,
                 }
             }
             ReferenceFindingKind::UpstreamAssignment(SecretDiagnosticError::InsideSecret) => true,
@@ -2883,6 +2887,24 @@ impl ReferenceFinding {
     }
 
     fn new(location: &ReferenceFindingLocation, kind: ReferenceFindingKind) -> Self {
+        let kind = match (location, kind) {
+            (
+                ReferenceFindingLocation::Attribute(_) | ReferenceFindingLocation::Export(_),
+                ReferenceFindingKind::UpstreamAssignment(SecretDiagnosticError::Public(finding)),
+            ) => match *finding {
+                upstream_assignment::UpstreamAssignmentFinding::Mismatch { source, types } => {
+                    ReferenceFindingKind::TypeMismatch {
+                        types,
+                        path: SecretDiagnosticError::Public(source.clone()),
+                        origin: Some(SecretDiagnosticError::Public(format!("from {source}"))),
+                    }
+                }
+                other => ReferenceFindingKind::UpstreamAssignment(SecretDiagnosticError::Public(
+                    Box::new(other),
+                )),
+            },
+            (_, kind) => kind,
+        };
         Self {
             location: location.clone(),
             kind,
@@ -2894,7 +2916,12 @@ impl InsideSecret for ReferenceFinding {
     fn inside_secret(self) -> Self {
         let kind = match self.kind {
             ReferenceFindingKind::UpstreamAssignment(finding) => {
-                ReferenceFindingKind::UpstreamAssignment(finding.inside_secret())
+                ReferenceFindingKind::UpstreamAssignment(match finding {
+                    SecretDiagnosticError::Public(finding) => {
+                        SecretDiagnosticError::Public(finding.inside_secret())
+                    }
+                    SecretDiagnosticError::InsideSecret => SecretDiagnosticError::InsideSecret,
+                })
             }
             ReferenceFindingKind::UnknownAttribute(message) => {
                 ReferenceFindingKind::UnknownAttribute(message.inside_secret())
@@ -2919,6 +2946,29 @@ impl InsideSecret for ReferenceFinding {
             },
         };
         Self { kind, ..self }
+    }
+}
+
+pub(crate) struct AdmissionReferenceDisplay<'a>(&'a ReferenceFinding);
+impl ReferenceFinding {
+    pub(crate) fn admission_detail(&self) -> AdmissionReferenceDisplay<'_> {
+        AdmissionReferenceDisplay(self)
+    }
+}
+impl std::fmt::Display for AdmissionReferenceDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0.kind {
+            ReferenceFindingKind::UpstreamAssignment(finding) => finding.fmt(f),
+            ReferenceFindingKind::UnknownAttribute(SecretDiagnosticError::Public(
+                error @ (RefTypeError::UnknownUpstreamExport { .. }
+                | RefTypeError::UpstreamLookup { .. }),
+            )) => error.fmt(f),
+            ReferenceFindingKind::UnknownAttribute(_)
+            | ReferenceFindingKind::UnknownBinding(_)
+            | ReferenceFindingKind::InvalidValue(_)
+            | ReferenceFindingKind::SchemaUnavailable(_)
+            | ReferenceFindingKind::TypeMismatch { .. } => self.0.fmt(f),
+        }
     }
 }
 
@@ -2989,7 +3039,7 @@ fn visit_computed_accesses_with_sink<'a, B: BindingAddress, E: InsideSecret>(
     sink: Option<RefSink<'a>>,
     f: &mut impl FnMut(&GenericValue<ParserPlaceholder, B>, Option<RefSink<'a>>) -> Vec<E>,
 ) -> Vec<E> {
-    use crate::resource::{ConcreteValue, DeferredValue, InterpolationPart};
+    use crate::resource::{ConcreteValue, DeferredValue};
     let mut findings = Vec::new();
     match value {
         GenericValue::Deferred(DeferredValue::ModuleIf(deferred)) => {
@@ -3025,17 +3075,7 @@ fn visit_computed_accesses_with_sink<'a, B: BindingAddress, E: InsideSecret>(
                 ));
             }
         }
-        GenericValue::Deferred(DeferredValue::Interpolation(parts)) => {
-            for part in parts {
-                if let InterpolationPart::Expr(value) = part {
-                    findings.extend(visit_computed_accesses_with_sink(
-                        value,
-                        Some(RefSink::Interpolation),
-                        f,
-                    ));
-                }
-            }
-        }
+        GenericValue::Deferred(DeferredValue::Interpolation(_)) => {}
         GenericValue::Deferred(
             DeferredValue::FunctionCall { args, .. }
             | DeferredValue::Unavailable { args, .. }
@@ -3065,11 +3105,7 @@ fn visit_computed_accesses_with_sink<'a, B: BindingAddress, E: InsideSecret>(
             findings.extend(visit_computed_accesses_with_sink(default, sink, f));
         }
         GenericValue::Deferred(DeferredValue::IntegerArithmetic(expression)) => {
-            let result_sink = match sink {
-                Some(RefSink::Interpolation) => Some(RefSink::TypeExpr(&INT_REF_SINK)),
-                other => other,
-            };
-            findings.extend(f(value, result_sink));
+            findings.extend(f(value, sink));
             let operand_sink = Some(RefSink::TypeExpr(&INT_REF_SINK));
             findings.extend(visit_computed_accesses_with_sink(
                 expression.lhs(),
@@ -3215,6 +3251,21 @@ pub fn check_deferred_access_type<B: BindingAddress>(
     expression: &crate::parser::retained::JudgedExprData,
     binding_index: &BindingIndex<'_, B>,
 ) -> Result<(), DeferredAccessTypeError> {
+    check_deferred_access_type_at(
+        value,
+        expected,
+        expression,
+        binding_index,
+        upstream_assignment::UpstreamAssignmentSite::Boundary,
+    )
+}
+fn check_deferred_access_type_at<B: BindingAddress>(
+    value: &GenericValue<ParserPlaceholder, B>,
+    expected: crate::schema::AssignmentSink<'_, crate::schema::Compiled>,
+    expression: &crate::parser::retained::JudgedExprData,
+    binding_index: &BindingIndex<'_, B>,
+    site: upstream_assignment::UpstreamAssignmentSite<'_>,
+) -> Result<(), DeferredAccessTypeError> {
     let value = expression.assignment_value(value);
     // Canonical reference-rooted postfix expressions are ResourceRefs. Route
     // those through BindingIndex so managed resources and wait aliases share
@@ -3223,18 +3274,20 @@ pub fn check_deferred_access_type<B: BindingAddress>(
     // silently skipped by a copied `InferenceBinding` predicate.
     if let GenericValue::Deferred(crate::resource::DeferredValue::ResourceRef { path }) = value {
         return match binding_index.postfix_ref_type(path) {
-            RefType::Typed(source) => match source.is_assignable_to_sink(expected, binding_index) {
-                Ok(()) => Ok(()),
-                Err(RefTypeAssignabilityError::UpstreamAssignment(finding)) => {
-                    Err(DeferredAccessTypeError::UpstreamAssignment(finding))
+            RefType::Typed(source) => {
+                match source.is_assignable_to_sink_at(expected, binding_index, site) {
+                    Ok(()) => Ok(()),
+                    Err(RefTypeAssignabilityError::UpstreamAssignment(finding)) => {
+                        Err(DeferredAccessTypeError::UpstreamAssignment(finding))
+                    }
+                    Err(RefTypeAssignabilityError::Unchecked(reason)) => {
+                        Err(unchecked_assignment_error(reason))
+                    }
+                    Err(RefTypeAssignabilityError::Mismatch(mismatch)) => Err(
+                        DeferredAccessTypeError::reference_mismatch(mismatch, path.into()),
+                    ),
                 }
-                Err(RefTypeAssignabilityError::Unchecked(reason)) => {
-                    Err(unchecked_assignment_error(reason))
-                }
-                Err(RefTypeAssignabilityError::Mismatch(mismatch)) => Err(
-                    DeferredAccessTypeError::reference_mismatch(mismatch, path.into()),
-                ),
-            },
+            }
             RefType::UnknownAttribute(RefTypeError::InvalidAccess { step, actual, .. }) => {
                 Err(DeferredAccessTypeError::InvalidAccess {
                     error: inference::InferenceError::InvalidAccess {
@@ -3251,7 +3304,8 @@ pub fn check_deferred_access_type<B: BindingAddress>(
             | RefType::UnknownAttribute(
                 RefTypeError::UnknownAttribute { .. }
                 | RefTypeError::UnknownStructField { .. }
-                | RefTypeError::UnknownUpstreamExport { .. },
+                | RefTypeError::UnknownUpstreamExport { .. }
+                | RefTypeError::UpstreamLookup { .. },
             ) => Ok(()),
         };
     }
@@ -3579,9 +3633,8 @@ fn check_integer_result_sink<B: BindingAddress>(
                 origin: format!("from {}", crate::value::format_value(value)),
             });
         }
-        // Interpolation is the sole textual boundary. The arithmetic node
-        // itself still has an Int result, and no external sink means its own
-        // intrinsic Int contract is sufficient.
+        // With no external sink, the arithmetic node's intrinsic Int
+        // contract is sufficient.
         Some(RefSink::Interpolation) | None => return Ok(()),
     };
     if binding_index
@@ -3854,7 +3907,6 @@ struct ResourceReferenceContext<'a, 'schema, B: BindingAddress> {
     location: ReferenceFindingLocation,
     bindings: &'a BindingIndex<'schema, B>,
     declared_source: Option<&'a crate::binding_index::DeclaredValueSource>,
-    interpolation_sink: &'a LiftedType,
 }
 
 fn check_resource_reference<B: BindingAddress>(
@@ -3864,7 +3916,22 @@ fn check_resource_reference<B: BindingAddress>(
     usage: crate::resource::ResourceRefUsage,
 ) -> Option<ReferenceFinding> {
     let finding = |kind| ReferenceFinding::new(&context.location, kind);
-    let source = match context.bindings.ref_type(reference) {
+    let source_type = match (reference, sink) {
+        (ReferencePathRef::Access(path), Some(RefSink::Interpolation)) => {
+            context.bindings.postfix_ref_type(path)
+        }
+        (
+            ReferencePathRef::Access(_)
+            | ReferencePathRef::Binding(_)
+            | ReferencePathRef::BindingAccess { .. },
+            Some(RefSink::EffectiveType { .. } | RefSink::TypeExpr(_)) | None,
+        )
+        | (
+            ReferencePathRef::Binding(_) | ReferencePathRef::BindingAccess { .. },
+            Some(RefSink::Interpolation),
+        ) => context.bindings.ref_type(reference),
+    };
+    let source = match source_type {
         RefType::Typed(source) => source,
         RefType::Unchecked => return None,
         RefType::UnknownBinding { .. } => {
@@ -3878,6 +3945,17 @@ fn check_resource_reference<B: BindingAddress>(
         }
         RefType::UnknownAttribute(error) if suppress_coalesce_existence_error(&error, usage) => {
             return None;
+        }
+        RefType::UnknownAttribute(RefTypeError::InvalidAccess { step, actual, .. }) => {
+            return Some(finding(ReferenceFindingKind::InvalidValue(
+                SecretDiagnosticError::Public(
+                    inference::InferenceError::InvalidAccess {
+                        base_type: actual,
+                        step,
+                    }
+                    .to_string(),
+                ),
+            )));
         }
         RefType::UnknownAttribute(error) => {
             return Some(finding(ReferenceFindingKind::UnknownAttribute(
@@ -3906,15 +3984,13 @@ fn check_resource_reference<B: BindingAddress>(
             &context.bindings.provider_context().custom_types,
             crate::schema::SinkAuthority::Owner(owner),
         ),
-        Some(RefSink::Interpolation) => context
-            .interpolation_sink
-            .assignment_sink(&context.bindings.provider_context().custom_types),
-        Some(RefSink::TypeExpr(_)) | None => return None,
+        Some(RefSink::Interpolation | RefSink::TypeExpr(_)) | None => return None,
     };
+    let site = upstream_assignment::UpstreamAssignmentSite::Boundary;
     let checked = match context.declared_source {
         Some(declared) => declared.assignment_to_sink(sink_type, context.bindings),
         None => crate::binding_index::DeclaredValueAssignment::from_result(
-            source.is_assignable_to_sink(sink_type, context.bindings),
+            source.is_assignable_to_sink_at(sink_type, context.bindings, site),
         ),
     };
     match checked {
@@ -4209,6 +4285,58 @@ fn validate_module_call_argument_ref_types_inner(
                 continue;
             }
 
+            // Use the authored argument judgement before a provisional value can fold ?? or a call.
+            let upstream = declared_sink.and_then(|sink| {
+                let location = call.id().argument_value_location(argument_name)?;
+                let expression = bindings
+                    .consumer_expression_report()
+                    .expression(location)
+                    .ok()?;
+                let lifted = lift_type_expr(sink)?;
+                Some(expression.upstream_evidence().check(
+                    lifted.assignment_sink(&bindings.provider_context().custom_types),
+                    upstream_assignment::UpstreamAssignmentSite::Boundary,
+                ))
+            });
+            let reference_sink = match upstream {
+                Some(upstream_assignment::UpstreamAssignmentCheck::Rejected(finding)) => {
+                    errors.push(ModuleCallRefError {
+                        call_label: call_name.to_string(),
+                        identity: ModuleCallReferenceIdentity {
+                            call: call.id().clone(),
+                            argument: argument_name.to_string(),
+                            path: match value.walker_value() {
+                                Value::Deferred(crate::resource::DeferredValue::ResourceRef {
+                                    path,
+                                }) => ModuleCallDiagnosticPath::Authored(ReferencePath::Access(
+                                    path.clone(),
+                                )),
+                                Value::Concrete(_) | Value::Deferred(_) => {
+                                    ModuleCallDiagnosticPath::Expression
+                                }
+                                Value::Reference(never) | Value::Conversion(never) => {
+                                    match *never {}
+                                }
+                            },
+                            reference_position: matches!(
+                                value.walker_value(),
+                                Value::Deferred(crate::resource::DeferredValue::ResourceRef { .. })
+                            )
+                            .then_some(0),
+                            binding_use: None,
+                            kind: ModuleCallRefErrorKind::UpstreamAssignment(Box::new(finding)),
+                        },
+                        argument_span,
+                    });
+                    None
+                }
+                Some(
+                    upstream_assignment::UpstreamAssignmentCheck::ReferenceInvalid(_)
+                    | upstream_assignment::UpstreamAssignmentCheck::TypeChecked
+                    | upstream_assignment::UpstreamAssignmentCheck::Deferred,
+                )
+                | None => declared_sink.map(RefSink::TypeExpr),
+            };
             let mut reference_position = 0;
             let value = report
                 .and_then(|report| {
@@ -4221,7 +4349,7 @@ fn validate_module_call_argument_ref_types_inner(
                 });
             let reference_diagnostics = collect_ref_diagnostics_with_sink(
                 value,
-                declared_sink.map(RefSink::TypeExpr),
+                reference_sink,
                 &mut |path, sink, usage, _candidate, reference_findings| {
                     let current_position = reference_position;
                     reference_position += 1;
@@ -4385,6 +4513,7 @@ impl std::error::Error for CompositionRefError {}
 /// while expanded bindings differ for every module instance.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum CompositionRefErrorKindKey {
+    UpstreamLookup(crate::binding_index::UpstreamLookupFailure),
     UpstreamAssignment(Box<upstream_assignment::UpstreamAssignmentFinding>),
     InsideSecret,
     DeclarationResolution(StaticTypeResolutionError),
@@ -4418,6 +4547,10 @@ enum CompositionRefErrorKindKey {
 impl From<&ModuleCallRefErrorKind> for CompositionRefErrorKindKey {
     fn from(kind: &ModuleCallRefErrorKind) -> Self {
         match kind {
+            ModuleCallRefErrorKind::UnknownAttribute(RefTypeError::UpstreamLookup {
+                reason,
+                ..
+            }) => Self::UpstreamLookup(reason.clone()),
             ModuleCallRefErrorKind::UpstreamAssignment(finding) => {
                 Self::UpstreamAssignment(finding.clone())
             }
@@ -5476,6 +5609,7 @@ enum ResourceAdmissionDetail {
         mismatch: Option<Box<ReferenceMismatch>>,
     },
     Arithmetic(Box<crate::parser::Located<IntegerArithmeticTypeFinding>>),
+    Upstream(Box<crate::parser::Located<upstream_assignment::UpstreamAssignmentFinding>>),
     Iterable(Box<crate::parser::Located<DeferredForIterableTypeDiagnostic>>),
     UnavailableSchema(AnonymousResourceSchemaError),
     AnalysisInvariant(Box<crate::parser::AnalysisTreeError>),
@@ -5539,6 +5673,7 @@ impl ResourceAdmissionFinding {
         match &self.detail {
             ResourceAdmissionDetail::Schema { diagnostic, .. } => Some(diagnostic.error()),
             ResourceAdmissionDetail::Arithmetic(_)
+            | ResourceAdmissionDetail::Upstream(_)
             | ResourceAdmissionDetail::Iterable(_)
             | ResourceAdmissionDetail::UnavailableSchema(_)
             | ResourceAdmissionDetail::AnalysisInvariant(_)
@@ -5549,6 +5684,7 @@ impl ResourceAdmissionFinding {
         match &self.detail {
             ResourceAdmissionDetail::Schema { resource, .. } => Some(resource),
             ResourceAdmissionDetail::Arithmetic(_)
+            | ResourceAdmissionDetail::Upstream(_)
             | ResourceAdmissionDetail::Iterable(_)
             | ResourceAdmissionDetail::UnavailableSchema(_)
             | ResourceAdmissionDetail::AnalysisInvariant(_)
@@ -5559,6 +5695,7 @@ impl ResourceAdmissionFinding {
         match &self.detail {
             ResourceAdmissionDetail::Schema { .. }
             | ResourceAdmissionDetail::Arithmetic(_)
+            | ResourceAdmissionDetail::Upstream(_)
             | ResourceAdmissionDetail::Iterable(_)
             | ResourceAdmissionDetail::UnavailableSchema(_)
             | ResourceAdmissionDetail::AnalysisInvariant(_)
@@ -5584,6 +5721,7 @@ impl ResourceAdmissionFinding {
                 error => error.to_string(),
             },
             ResourceAdmissionDetail::Arithmetic(finding) => finding.detail().to_string(),
+            ResourceAdmissionDetail::Upstream(finding) => finding.detail().to_string(),
             ResourceAdmissionDetail::Iterable(finding) => finding.detail().to_string(),
             ResourceAdmissionDetail::UnavailableSchema(error) => error.to_string(),
             ResourceAdmissionDetail::AnalysisInvariant(error) => error.to_string(),
@@ -5597,6 +5735,19 @@ impl From<String> for ResourceAdmissionFinding {
             human,
             detail: ResourceAdmissionDetail::Message,
             location: None,
+        }
+    }
+}
+impl From<crate::parser::Located<upstream_assignment::UpstreamAssignmentFinding>>
+    for ResourceAdmissionFinding
+{
+    fn from(
+        finding: crate::parser::Located<upstream_assignment::UpstreamAssignmentFinding>,
+    ) -> Self {
+        Self {
+            human: finding.to_string(),
+            location: Some(finding.location().clone()),
+            detail: ResourceAdmissionDetail::Upstream(Box::new(finding)),
         }
     }
 }
@@ -5633,6 +5784,7 @@ impl std::fmt::Display for ResourceAdmissionFinding {
         match &self.detail {
             ResourceAdmissionDetail::Schema { .. }
             | ResourceAdmissionDetail::Arithmetic(_)
+            | ResourceAdmissionDetail::Upstream(_)
             | ResourceAdmissionDetail::Iterable(_)
             | ResourceAdmissionDetail::UnavailableSchema(_)
             | ResourceAdmissionDetail::AnalysisInvariant(_)
@@ -6330,7 +6482,35 @@ fn resource_admission_report<
     let parsed = judged.parsed();
     let analysis = parsed.analysis_tree()?;
     let mut all_errors = ResourceAdmissionFindings::default();
+    for finding in bindings.upstream_assignment_findings() {
+        let mut presented = ResourceAdmissionFinding::from(finding.clone());
+        if matches!(
+            finding.detail(),
+            upstream_assignment::UpstreamAssignmentFinding::AtResourceAttribute { .. }
+        ) {
+            let mut owners = analysis.resources().filter(|resource| {
+                resource.location().file() == finding.location().file()
+                    && resource
+                        .location()
+                        .span()
+                        .contains(finding.location().span())
+            });
+            if let Some(resource) = owners.next()
+                && owners.next().is_none()
+            {
+                presented.human = crate::parser::Located::new(
+                    finding.location().clone(),
+                    format!("{}: {}", resource.id(), finding.detail()),
+                )
+                .to_string();
+            }
+        }
+        all_errors.push(presented);
+    }
     let mut attributes = HashMap::new();
+    if !all_errors.0.is_empty() {
+        return Ok(ResourceAdmissionReport::new(judged, attributes, all_errors));
+    }
 
     // Validate declarations directly instead of relying on a later resource
     // attribute to happen to expose an expression. Keep the authored
@@ -6422,8 +6602,14 @@ fn resource_admission_report<
                                     all_errors.push(format!("{location}: {error}"));
                                 }
                                 SecretDiagnosticError::Public(
+                                    admission::AdmissionReferenceError::Authored(finding),
+                                ) => {
+                                    all_errors.push(finding.to_string());
+                                }
+                                SecretDiagnosticError::Public(
                                     admission::AdmissionReferenceError::UnknownBinding { .. }
-                                    | admission::AdmissionReferenceError::Path(_),
+                                    | admission::AdmissionReferenceError::Path(_)
+                                    | admission::AdmissionReferenceError::UpstreamShape(_),
                                 ) => all_errors.push(format!("{location}: {error}")),
                                 SecretDiagnosticError::Public(_)
                                 | SecretDiagnosticError::InsideSecret => {
@@ -7014,6 +7200,43 @@ fn validate_attribute_param_ref_types_inner<P: PlaceholderKind, B: BindingAddres
     }
 }
 
+fn declaration_upstream_assignment<B: BindingAddress>(
+    expression: Option<&crate::parser::retained::JudgedExpr>,
+    expected: Option<&TypeExpr>,
+    bindings: &BindingIndex<'_, B>,
+) -> Option<upstream_assignment::UpstreamAssignmentFinding> {
+    let expression = expression?;
+    let expression = expression
+        .origin()
+        .and_then(|origin| {
+            bindings
+                .consumer_expression_report()
+                .expression_in(origin.instance(), origin.declaration())
+                .ok()
+        })
+        .unwrap_or(expression);
+    let expected = expected?;
+    let outcome = match bindings
+        .resolve_declared_type(expected)
+        .ok()
+        .and_then(|ty| lift_type_expr(&ty))
+    {
+        Some(sink) => expression.upstream_evidence().check(
+            sink.assignment_sink(&bindings.provider_context().custom_types),
+            upstream_assignment::UpstreamAssignmentSite::Boundary,
+        ),
+        None => expression
+            .upstream_evidence()
+            .unavailable_sink(expected.to_string()),
+    };
+    match outcome {
+        upstream_assignment::UpstreamAssignmentCheck::ReferenceInvalid(_)
+        | upstream_assignment::UpstreamAssignmentCheck::TypeChecked
+        | upstream_assignment::UpstreamAssignmentCheck::Deferred => None,
+        upstream_assignment::UpstreamAssignmentCheck::Rejected(finding) => Some(finding),
+    }
+}
+
 fn check_attribute_param_refs<P: PlaceholderKind, B: BindingAddress>(
     param_name: &str,
     value: Option<&GenericValue<P, B>>,
@@ -7026,10 +7249,24 @@ fn check_attribute_param_refs<P: PlaceholderKind, B: BindingAddress>(
     let Some(value) = value else {
         return;
     };
+    let upstream = declaration_upstream_assignment(expression, expected_type, bindings);
+    let reference_sink = if upstream.is_some() {
+        None
+    } else {
+        expected_type
+    };
+    if let Some(finding) = upstream {
+        errors.push(ReferenceFinding::new(
+            &ReferenceFindingLocation::Attribute(param_name.into()),
+            ReferenceFindingKind::UpstreamAssignment(SecretDiagnosticError::Public(Box::new(
+                finding,
+            ))),
+        ));
+    }
     let value = expression.map_or(value, |expression| expression.assignment_value(value));
     let reference_diagnostics = collect_ref_diagnostics_with_sink(
         value,
-        expected_type.map(RefSink::TypeExpr),
+        reference_sink.map(RefSink::TypeExpr),
         &mut |path, sink, usage, _candidate, reference_findings| {
             check_attribute_param_ref(
                 param_name,
@@ -7329,10 +7566,27 @@ fn collect_export_param_ref_type_errors<
     let Some(value) = param.value() else {
         return errors;
     };
-    if param.inference_failed() {
-        return errors;
+    let upstream =
+        declaration_upstream_assignment(param.judgement().ok(), param.type_expr_opt(), bindings);
+    let assignment_rejected = upstream.is_some();
+    if let Some(finding) = upstream {
+        errors.push(
+            ReferenceFinding::new(
+                &ReferenceFindingLocation::Export(param.name().into()),
+                ReferenceFindingKind::UpstreamAssignment(SecretDiagnosticError::Public(Box::new(
+                    finding,
+                ))),
+            )
+            .to_string(),
+        );
     }
-    let sink = param.type_expr_opt().map(RefSink::TypeExpr);
+    let sink = if assignment_rejected {
+        None
+    } else if param.inference_failed() {
+        Some(RefSink::Interpolation)
+    } else {
+        param.type_expr_opt().map(RefSink::TypeExpr)
+    };
     let value = param
         .judgement()
         .ok()
@@ -8803,6 +9057,13 @@ pub struct ModuleCallReferenceDiagnostic {
     identity: ModuleCallReferenceIdentity,
     display_path: ModuleCallDiagnosticPath,
     declared_constraint: bool,
+}
+
+impl ModuleCallReferenceDiagnostic {
+    /// The lookup or assignment failure at this argument boundary.
+    pub fn error_kind(&self) -> &ModuleCallRefErrorKind {
+        &self.identity.kind
+    }
 }
 
 impl std::fmt::Display for ModuleCallReferenceDiagnostic {
@@ -11705,12 +11966,10 @@ mod review15_error_tests {
                 .unwrap(),
         );
         let bindings = BindingIndex::from_parsed(&parsed, &schemas, &config);
-        let interpolation = lift_type_expr(&INTERPOLATION_REF_SINK).unwrap();
         let context = ResourceReferenceContext {
             location: ReferenceFindingLocation::Attribute("name".into()),
             bindings: &bindings,
             declared_source: None,
-            interpolation_sink: &interpolation,
         };
         let sink = AttributeType::refined_string(
             Some(TypeIdentity::from_dotted("test.TargetName")),

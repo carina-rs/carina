@@ -4,14 +4,14 @@ use crate::schema::CompiledAttributeType;
 
 pub(super) enum StaticSourceData<'a> {
     Borrowed(&'a JudgedExprData),
-    Converted(InferredExpr),
+    Converted(JudgedExprData),
     WalkOwned,
 }
 impl StaticSourceData<'_> {
     pub(super) fn data(&self) -> Option<&JudgedExprData> {
         match self {
             Self::Borrowed(data) => Some(data),
-            Self::Converted(data) => Some(&data.data),
+            Self::Converted(data) => Some(data),
             Self::WalkOwned => None,
         }
     }
@@ -22,6 +22,28 @@ pub(super) enum StaticChild<'a> {
     List,
     Map,
     Field(&'a str),
+}
+#[derive(Clone, Copy)]
+pub(super) enum SourceDestination<'d> {
+    Annotation,
+    Resource(crate::schema::OwnerBoundResourceSchema<'d>),
+}
+impl SourceDestination<'_> {
+    fn bind<'a>(
+        &'a self,
+        lifted: &'a crate::validation::LiftedType,
+        declaration: Option<&'a CompiledAttributeType>,
+        config: &'a super::super::super::ProviderContext,
+    ) -> Result<crate::schema::AssignmentSink<'a, crate::schema::Compiled>, MissingEvidence> {
+        match self {
+            Self::Annotation => Ok(lifted.assignment_sink(&config.custom_types)),
+            Self::Resource(schema) => {
+                let declaration =
+                    declaration.ok_or_else(|| MissingEvidence::new("schema source destination"))?;
+                Ok(schema.assignment_sink(declaration, &config.custom_types))
+            }
+        }
+    }
 }
 pub(super) trait StaticSourceMode<'d>: Sized {
     type Error: From<InferenceError> + From<MissingEvidence>;
@@ -38,6 +60,12 @@ pub(super) trait StaticSourceMode<'d>: Sized {
         declaration: Option<&'d CompiledAttributeType>,
         child: StaticChild<'_>,
     ) -> Result<Option<&'d CompiledAttributeType>, Self::Error>;
+    fn upstream_sink<'a>(
+        &'a self,
+        lifted: &'a crate::validation::LiftedType,
+        declaration: Option<&'a CompiledAttributeType>,
+        config: &'a super::super::super::ProviderContext,
+    ) -> Result<crate::schema::AssignmentSink<'a, crate::schema::Compiled>, MissingEvidence>;
     fn value_check(&self) -> ExpressionAdmission;
     fn probe(&self) -> Self;
     fn commit(&mut self, probe: Self);
@@ -47,8 +75,11 @@ pub(super) trait StaticSourceMode<'d>: Sized {
         fallback: InferenceError,
     ) -> Self::Error;
 }
-pub(super) struct OrdinarySourceMode(pub(super) NoConversion);
-impl<'d> StaticSourceMode<'d> for OrdinarySourceMode {
+pub(super) struct OrdinarySourceMode<'d> {
+    pub(super) proof: NoConversion,
+    pub(super) destination: SourceDestination<'d>,
+}
+impl<'d> StaticSourceMode<'d> for OrdinarySourceMode<'d> {
     type Error = InferenceError;
     fn enter<'a>(
         &mut self,
@@ -62,16 +93,32 @@ impl<'d> StaticSourceMode<'d> for OrdinarySourceMode {
     }
     fn child(
         &self,
-        _declaration: Option<&'d CompiledAttributeType>,
-        _child: StaticChild<'_>,
+        declaration: Option<&'d CompiledAttributeType>,
+        child: StaticChild<'_>,
     ) -> Result<Option<&'d CompiledAttributeType>, Self::Error> {
-        Ok(None)
+        match self.destination {
+            SourceDestination::Annotation => Ok(None),
+            SourceDestination::Resource(schema) => {
+                source_child_declaration(declaration, child, schema.schema().as_schema().defs())
+            }
+        }
+    }
+    fn upstream_sink<'a>(
+        &'a self,
+        lifted: &'a crate::validation::LiftedType,
+        declaration: Option<&'a CompiledAttributeType>,
+        config: &'a super::super::super::ProviderContext,
+    ) -> Result<crate::schema::AssignmentSink<'a, crate::schema::Compiled>, MissingEvidence> {
+        self.destination.bind(lifted, declaration, config)
     }
     fn value_check(&self) -> ExpressionAdmission {
-        ordinary_value_check(self.0)
+        ordinary_value_check(self.proof)
     }
     fn probe(&self) -> Self {
-        Self(self.0)
+        Self {
+            proof: self.proof,
+            destination: self.destination,
+        }
     }
     fn commit(&mut self, _probe: Self) {}
     fn failed_union(
@@ -100,6 +147,7 @@ impl From<MissingEvidence> for JudgeSourceError {
 }
 struct JudgeSourceMode<'d> {
     defs: &'d std::collections::BTreeMap<String, CompiledAttributeType>,
+    destination: SourceDestination<'d>,
     records: Vec<(
         Arc<conversion::ConversionTypeJudgement>,
         conversion::StaticVerdict,
@@ -147,8 +195,7 @@ impl<'d> StaticSourceMode<'d> for JudgeSourceMode<'d> {
         if awaiting_source
             || converted.source().structural_source
             || (context == AdmissionContext::Resource
-                && matches!(twin.kind(), Some(InferredKind::Reference(_)))
-                && twin.expression.check_owner() == ExpressionCheckOwner::BindingIndex)
+                && matches!(twin.kind(), Some(InferredKind::Reference(_))))
             || (context == AdmissionContext::StructValue
                 && twin.concrete()
                 && !twin.requires_declared_assignment())
@@ -179,7 +226,12 @@ impl<'d> StaticSourceMode<'d> for JudgeSourceMode<'d> {
                 let mut projected = declared(Ok(ty), data.concrete());
                 projected.data_mut().diagnostic_scope = data.diagnostic_scope;
                 projected.data_mut().authority = data.authority.clone();
-                Ok(StaticSourceData::Converted(projected))
+                Ok(StaticSourceData::Converted(JudgedExprData {
+                    facts: projected.data,
+                    upstream: crate::validation::upstream_assignment::UpstreamProvenance::converted(
+                        &data.upstream,
+                    ),
+                }))
             }
             Err(_error) => Err(JudgeSourceError::Conversion),
         }
@@ -189,52 +241,15 @@ impl<'d> StaticSourceMode<'d> for JudgeSourceMode<'d> {
         declaration: Option<&'d CompiledAttributeType>,
         child: StaticChild<'_>,
     ) -> Result<Option<&'d CompiledAttributeType>, Self::Error> {
-        use crate::schema::AttrTypeKind;
-        let declaration =
-            declaration.ok_or_else(|| MissingEvidence::new("static source child destination"))?;
-        let declaration =
-            crate::schema::value_validation::resolve_assignment_declaration(declaration, self.defs)
-                .map_err(|error| InferenceError::SchemaResolution {
-                    error: Box::new(error),
-                })?;
-        let selected = match child {
-            StaticChild::Union(index) => {
-                crate::schema::union_members_with_defs(declaration, self.defs).and_then(|members| {
-                    members
-                        .iter()
-                        .nth(index)
-                        .flatten()
-                        .map(|member| member.as_attr())
-                })
-            }
-            StaticChild::List => {
-                if let AttrTypeKind::List { element_type, .. } = declaration.kind() {
-                    Some(element_type.as_ref())
-                } else {
-                    None
-                }
-            }
-            StaticChild::Map => {
-                if let AttrTypeKind::Map { value, .. } = declaration.kind() {
-                    Some(value.as_ref())
-                } else {
-                    None
-                }
-            }
-            StaticChild::Field(name) => {
-                if let AttrTypeKind::Struct { fields, .. } = declaration.kind() {
-                    fields
-                        .iter()
-                        .find(|field| field.name == name)
-                        .map(|field| &field.field_type)
-                } else {
-                    None
-                }
-            }
-        };
-        selected
-            .map(Some)
-            .ok_or_else(|| MissingEvidence::new("static source destination child").into())
+        source_child_declaration(declaration, child, self.defs).map_err(Into::into)
+    }
+    fn upstream_sink<'a>(
+        &'a self,
+        lifted: &'a crate::validation::LiftedType,
+        declaration: Option<&'a CompiledAttributeType>,
+        config: &'a super::super::super::ProviderContext,
+    ) -> Result<crate::schema::AssignmentSink<'a, crate::schema::Compiled>, MissingEvidence> {
+        self.destination.bind(lifted, declaration, config)
     }
     // This is a static source-type check, not permission for an ordinary value
     // callback: the authored value still carries its conversion at the cursor.
@@ -244,6 +259,7 @@ impl<'d> StaticSourceMode<'d> for JudgeSourceMode<'d> {
     fn probe(&self) -> Self {
         Self {
             defs: self.defs,
+            destination: self.destination,
             records: Vec::new(),
         }
     }
@@ -268,33 +284,88 @@ impl<'d> StaticSourceMode<'d> for JudgeSourceMode<'d> {
     }
 }
 
+fn source_child_declaration<'d>(
+    declaration: Option<&'d CompiledAttributeType>,
+    child: StaticChild<'_>,
+    defs: &'d std::collections::BTreeMap<String, CompiledAttributeType>,
+) -> Result<Option<&'d CompiledAttributeType>, InferenceError> {
+    use crate::schema::AttrTypeKind;
+    let declaration =
+        declaration.ok_or_else(|| MissingEvidence::new("static source child destination"))?;
+    let declaration =
+        crate::schema::value_validation::resolve_assignment_declaration(declaration, defs)
+            .map_err(|error| InferenceError::SchemaResolution {
+                error: Box::new(error),
+            })?;
+    let selected = match child {
+        StaticChild::Union(index) => crate::schema::union_members_with_defs(declaration, defs)
+            .and_then(|members| {
+                members
+                    .iter()
+                    .nth(index)
+                    .flatten()
+                    .map(|member| member.as_attr())
+            }),
+        StaticChild::List => {
+            if let AttrTypeKind::List { element_type, .. } = declaration.kind() {
+                Some(element_type.as_ref())
+            } else {
+                None
+            }
+        }
+        StaticChild::Map => {
+            if let AttrTypeKind::Map { value, .. } = declaration.kind() {
+                Some(value.as_ref())
+            } else {
+                None
+            }
+        }
+        StaticChild::Field(name) => {
+            if let AttrTypeKind::Struct { fields, .. } = declaration.kind() {
+                crate::schema::struct_field_for_key(
+                    fields,
+                    name,
+                    crate::schema::FieldAncestry::WRITABLE,
+                )
+                .map(|field| &field.field_type)
+            } else {
+                None
+            }
+        }
+    };
+    selected
+        .map(Some)
+        .ok_or_else(|| MissingEvidence::new("static source destination child").into())
+}
+
 pub(super) enum ResourceSourceAdmission {
     Ordinary(Result<ExpressionAdmission, InferenceError>),
     WalkOwned(Result<ExpressionAdmission, InferenceError>),
     JudgedStatically(Result<ExpressionAdmission, JudgeSourceError>),
 }
-pub(super) fn admit_judged_resource_source(
+pub(super) fn admit_judged_resource_source<'d>(
     expression: &JudgedExpr,
     sink: &TypeExpr,
-    declaration: &CompiledAttributeType,
-    defs: &std::collections::BTreeMap<String, CompiledAttributeType>,
+    declaration: &'d CompiledAttributeType,
+    schema: crate::schema::OwnerBoundResourceSchema<'d>,
     config: &super::super::super::ProviderContext,
     findings: &mut conversion::flow::PlacementFindings,
     bare: bool,
 ) -> ResourceSourceAdmission {
+    let destination = SourceDestination::Resource(schema);
     if let Some(proof) = expression.no_conversion() {
-        return ResourceSourceAdmission::Ordinary(admit_ordinary_with_context(
-            OrdinaryJudgedExpr {
-                data: &expression.data,
-                proof,
-            },
+        return ResourceSourceAdmission::Ordinary(admit_source_data(
+            &expression.data,
             sink,
             AdmissionContext::Resource,
             config,
+            &mut OrdinarySourceMode { proof, destination },
+            Some(declaration),
         ));
     }
     let mut mode = JudgeSourceMode {
-        defs,
+        defs: schema.schema().as_schema().defs(),
+        destination,
         records: Vec::new(),
     };
     let result = admit_source_data(
@@ -343,6 +414,7 @@ mod tests {
             )
             .data,
             conversion::flow::JudgementEdges::Leaf,
+            NodeSource::Leaf,
         );
         let mut config = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
         config.custom_types =
@@ -371,6 +443,7 @@ mod tests {
         let defs = Default::default();
         let mode = JudgeSourceMode {
             defs: &defs,
+            destination: SourceDestination::Annotation,
             records: Vec::new(),
         };
         let declaration = crate::schema::CompiledAttributeType::ref_("absent");

@@ -464,10 +464,7 @@ fn loop_dot_review_round1_export_preserves_distinct_boundary_failure() {
     );
     let inferred = configuration.inferred_export_params();
     let expression = inferred.parameters()[0].judgement().unwrap();
-    assert_eq!(
-        expression.check_owner(),
-        carina_core::parser::retained::ExpressionCheckOwner::Reported,
-    );
+
     let expression_error = expression.static_type().unwrap_err().to_string();
     let bindings = BindingIndex::from_parsed(&parsed, &engine.schemas, &engine.provider_context);
     let mut cli_errors = carina_core::validation::validate_export_param_ref_types_with_bindings(

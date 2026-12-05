@@ -898,7 +898,9 @@ pub fn attached_inference_failures<'a, B: BindingAddress>(
         .parameters
         .iter()
         .filter_map(move |parameter| match &parameter.static_type {
-            ExportStaticType::Inferred(StaticType::Unchecked(InferredUncheckedReason::NoProjection | InferredUncheckedReason::ProhibitedSecret)) => None,
+            ExportStaticType::Inferred(StaticType::Unchecked(
+                InferredUncheckedReason::NoProjection | InferredUncheckedReason::ProhibitedSecret,
+            )) => None,
             ExportStaticType::Declared(_type_expr) => None,
             ExportStaticType::Inferred(StaticType::Known(_type_expr)) => None,
             ExportStaticType::Inferred(StaticType::Unchecked(
@@ -906,21 +908,13 @@ pub fn attached_inference_failures<'a, B: BindingAddress>(
             )) => None,
             ExportStaticType::Inferred(StaticType::Unchecked(
                 InferredUncheckedReason::InferenceFailed(error),
-            )) => {
-                // Only the typed loop selector owns this attached duplicate.
-                // Ordinary expressions retain main's independent export error.
-                if parameter.judgement().is_ok_and(|expression| {
-                    expression.loop_selector_owns_failure()
-                        && expression.check_owner() == crate::parser::retained::ExpressionCheckOwner::Reported
-                        && matches!(expression.static_type(), Err(InferenceIssue::Failed(reported)) if &reported == error)
-                }) {
-                    return None;
-                }
-                Some(crate::parser::Located::new(
-                    parameter.name_location().clone(),
-                    AttachedInferenceFailure { name: &parameter.name, error },
-                ))
-            }
+            )) => Some(crate::parser::Located::new(
+                parameter.name_location().clone(),
+                AttachedInferenceFailure {
+                    name: &parameter.name,
+                    error,
+                },
+            )),
         })
 }
 

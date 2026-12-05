@@ -446,6 +446,7 @@ pub(crate) fn admit_validation_attributes<
 
 /// Programmatic values enter a NoAuthored walk, with no callback or conversion
 /// channel. Parsed inputs must use the source-bearing factory above.
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn admit_value_only_attributes<
     K: RechecksResolved,
     P: PlaceholderKind,
@@ -614,9 +615,6 @@ fn admit_validation_attributes_with_input<
             let Some(bindings) = bindings else {
                 return Vec::new();
             };
-            let interpolation_sink =
-                crate::validation::lift_type_expr(&crate::validation::INTERPOLATION_REF_SINK)
-                    .expect("built-in interpolation sink");
             let context = crate::validation::ResourceReferenceContext {
                 location: crate::validation::ReferenceFindingLocation::Resource {
                     location: id.to_string(),
@@ -624,7 +622,6 @@ fn admit_validation_attributes_with_input<
                 },
                 bindings,
                 declared_source: None,
-                interpolation_sink: &interpolation_sink,
             };
             crate::validation::collect_ref_diagnostics_with_sink(
                 crate::resource::knowledge::ClassifiedRef::from(proof).diagnostic_value(),
@@ -770,6 +767,7 @@ where
                 "canonical resource schema/value pairing",
             ));
         }
+        let inputs = inputs.with_consumer_judgements(bindings.consumer_expression_report())?;
         Ok(Self {
             resource: owner,
             parsed: owner.parsed(),
@@ -1015,6 +1013,13 @@ fn typed_resource_attribute_admissions<
             let value = expression.assignment_value(
                 crate::resource::knowledge::ClassifiedRef::from(proof).diagnostic_value(),
             );
+            if let Some(declaration) = expression.value_declaration()
+                && let Value::Deferred(DeferredValue::ResourceRef { path }) = value
+                && let crate::binding_index::RefType::Typed(source) = bindings.ref_type(path)
+                && let Some(source) = source.with_upstream_declaration(declaration, bindings)
+            {
+                return Ok(Some((name.clone(), (name.clone(), source))));
+            }
             Ok(parsed
                 .module_resource_ref_declaration(resource.id(), name, value, bindings)
                 .map(|(source_name, source)| (name.clone(), (source_name.to_owned(), source))))
@@ -1124,7 +1129,6 @@ fn typed_resource_attribute_admissions<
                 },
                 bindings,
                 declared_source: None,
-                interpolation_sink: &interpolation_sink,
             };
             let errors = crate::validation::collect_ref_diagnostics_with_sink(
                 value,

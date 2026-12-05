@@ -683,7 +683,10 @@ type each bullet names; read that type's rustdoc for the details.
   stop/parse error. Unknown returns reuse the body typed with declared parameter
   types; nested-call verdicts are reused for relevant unknown outer arguments.
   Calls inside modules use the child's declared argument types. Unavailable
-  schemas or upstream loads defer. Destroy/state refresh skip this pass through
+  schemas for local values can defer. Upstream exports require a type the
+  consumer can check through its own providers, whether declared or inferred;
+  declared-but-unnameable exports cannot prove a promise. Unresolved upstream
+  references remain lookup/load errors. Destroy/state refresh skip this pass through
   `ValidationMode` (the `FullValidation` capability). Some String references into
   narrower named or Int parameters still defer (carina#4594). Definite mismatches
   remain declaration errors, including unused functions. Member String failures

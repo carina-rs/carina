@@ -11456,10 +11456,7 @@ fn resource_sink_does_not_repeat_child_findings() {
     let report = loaded.judged().report();
     assert!(report.findings().is_empty(), "{:?}", report.findings());
     let sink = report.binding(&RelativeBindingName::new("sink")).unwrap();
-    assert_eq!(
-        sink.check_owner(),
-        crate::parser::retained::ExpressionCheckOwner::BindingIndex
-    );
+
     assert!(matches!(
         sink.static_type(),
         Err(crate::static_type::InferenceIssue::Failed(

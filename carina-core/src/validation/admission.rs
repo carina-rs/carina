@@ -999,7 +999,7 @@ pub enum Admission<
 /// Reference lookup failures retain their original structured information.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum AdmissionReferenceError {
-    #[error("{0}")]
+    #[error("{}", .0.admission_detail())]
     Authored(Box<crate::validation::ReferenceFinding>),
     #[error("unknown attribute inside secret(...)")]
     ProtectedAttribute,
@@ -1015,6 +1015,9 @@ pub enum AdmissionReferenceError {
     UnknownBinding { binding: String, attribute: String },
     #[error("{0}")]
     Path(crate::binding_index::RefTypeError),
+    /// Admission remains rejected; the located upstream shape finding owns presentation.
+    #[error("{0}")]
+    UpstreamShape(crate::binding_index::RefTypeError),
     #[error("'{reference}' is a resource handle, not a value")]
     ResourceHandle {
         reference: String,

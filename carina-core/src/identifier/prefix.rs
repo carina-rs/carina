@@ -895,7 +895,7 @@ where
         if existing.has_authored_judgement() {
             existing.clone()
         } else {
-            crate::parser::retained::judge_expressions(&self.file, self.schemas, context)
+            crate::parser::retained::infer_expressions(&self.file, self.schemas, context)
         }
     }
 }

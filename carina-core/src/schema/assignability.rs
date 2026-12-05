@@ -351,6 +351,97 @@ impl<'a, R: PatternForm> AssignmentSink<'a, R> {
 }
 
 impl<'a> AssignmentSink<'a, super::Compiled> {
+    pub(crate) fn list_input(self) -> Option<Self> {
+        let resolved = resolve_refs_on_path(self.ty.attr, self.ty.defs, &mut Vec::new()).ok()?;
+        if matches!(resolved.attr.kind(), AttrTypeKind::List { .. }) {
+            return Some(self.rebind(resolved.attr));
+        }
+        let members = super::union_members_with_defs(resolved.attr, self.ty.defs)?;
+        let mut lists = members.iter().flatten().filter(|member| {
+            matches!(
+                member.as_attr().shape_with_defs(self.ty.defs),
+                super::Shape::List { .. }
+            )
+        });
+        let list = lists.next()?;
+        if lists.next().is_some() {
+            return None;
+        }
+        Some(self.rebind(list.as_attr()))
+    }
+
+    pub(crate) fn authored_map_field(self, key: &str, written: &[String]) -> Option<Self> {
+        let resolved = resolve_refs_on_path(self.ty.attr, self.ty.defs, &mut Vec::new()).ok()?;
+        match resolved.attr.shape_with_defs(self.ty.defs) {
+            super::Shape::Map { value, .. } => Some(self.rebind(value)),
+            super::Shape::Struct { .. } => {
+                super::struct_fields_with_defs(resolved.attr, self.ty.defs)
+                    .and_then(|fields| {
+                        super::struct_field_for_key(fields, key, super::FieldAncestry::WRITABLE)
+                    })
+                    .map(|field| self.rebind(&field.field_type))
+            }
+            super::Shape::Union => {
+                let members = super::union_members_with_defs(resolved.attr, self.ty.defs)?;
+                let mut candidates = members.iter().flatten().filter(|member| {
+                    match member.as_attr().shape_with_defs(self.ty.defs) {
+                        super::Shape::Map { .. } => true,
+                        super::Shape::Struct { .. } => {
+                            super::struct_fields_with_defs(member.as_attr(), self.ty.defs)
+                                .is_some_and(|fields| {
+                                    written.iter().all(|key| {
+                                        super::struct_field_for_key(
+                                            fields,
+                                            key,
+                                            super::FieldAncestry::WRITABLE,
+                                        )
+                                        .is_some()
+                                    })
+                                })
+                        }
+                        super::Shape::UnloadedSchemaType(_)
+                        | super::Shape::Reference { .. }
+                        | super::Shape::String { .. }
+                        | super::Shape::Int { .. }
+                        | super::Shape::Float { .. }
+                        | super::Shape::Bool
+                        | super::Shape::Duration
+                        | super::Shape::Enum { .. }
+                        | super::Shape::List { .. }
+                        | super::Shape::Union => false,
+                    }
+                });
+                let candidate = self
+                    .rebind(candidates.next()?.as_attr())
+                    .authored_map_field(key, written)?;
+                for member in candidates {
+                    let other = self
+                        .rebind(member.as_attr())
+                        .authored_map_field(key, written)?;
+                    if !matches!(
+                        candidate.ty.assignment_to(other),
+                        TypeAssignability::Assignable
+                    ) || !matches!(
+                        other.ty.assignment_to(candidate),
+                        TypeAssignability::Assignable
+                    ) {
+                        return None;
+                    }
+                }
+                Some(candidate)
+            }
+            super::Shape::UnloadedSchemaType(_)
+            | super::Shape::Reference { .. }
+            | super::Shape::String { .. }
+            | super::Shape::Int { .. }
+            | super::Shape::Float { .. }
+            | super::Shape::Bool
+            | super::Shape::Duration
+            | super::Shape::Enum { .. }
+            | super::Shape::List { .. } => None,
+        }
+    }
+
     pub(crate) fn custom_type_catalog(self) -> &'a crate::parser::ProviderCustomTypes {
         self.catalog
     }

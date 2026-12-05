@@ -1251,15 +1251,27 @@ fn issue_4377_config_and_inferred_upstream_sources_get_typed_roots() {
     let inferred_read = match inferred_upstream.read_type() {
         crate::static_type::UpstreamExportRead::Inferred { ty, origin: _ } => Some(ty),
         crate::static_type::UpstreamExportRead::Declared { ty: _ }
-        | crate::static_type::UpstreamExportRead::ValueDependent { reason: _ }
-        | crate::static_type::UpstreamExportRead::Unchecked { reason: _ } => None,
+        | crate::static_type::UpstreamExportRead::ValueDependent {
+            reason: _,
+            description: _,
+        }
+        | crate::static_type::UpstreamExportRead::Unchecked {
+            reason: _,
+            description: _,
+        } => None,
     }
     .unwrap();
     let declared_read = match upstream.read_type() {
         crate::static_type::UpstreamExportRead::Declared { ty } => Some(ty),
         crate::static_type::UpstreamExportRead::Inferred { ty: _, origin: _ }
-        | crate::static_type::UpstreamExportRead::ValueDependent { reason: _ }
-        | crate::static_type::UpstreamExportRead::Unchecked { reason: _ } => None,
+        | crate::static_type::UpstreamExportRead::ValueDependent {
+            reason: _,
+            description: _,
+        }
+        | crate::static_type::UpstreamExportRead::Unchecked {
+            reason: _,
+            description: _,
+        } => None,
     }
     .unwrap();
     assert!(DeclarationRoot::new(&TypeExpr::Union(Vec::new())).is_none());

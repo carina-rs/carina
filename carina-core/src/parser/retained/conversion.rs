@@ -532,8 +532,8 @@ fn rejection<B: BindingAddress>(
             | ExprKind::Alias
             | ExprKind::Parens
             | ExprKind::Definition
-            | ExprKind::Element
-            | ExprKind::Iterable
+            | ExprKind::Element { .. }
+            | ExprKind::Iterable(_)
             | ExprKind::Resource { .. }
             | ExprKind::Sink { .. }
             | ExprKind::For { .. }
@@ -542,6 +542,8 @@ fn rejection<B: BindingAddress>(
             | ExprKind::DynamicAccess
             | ExprKind::ModuleCall
             | ExprKind::Boolean
+            | ExprKind::TypeBoundary(_)
+            | ExprKind::Export
             | ExprKind::Declaration
             | ExprKind::RequireCondition
             | ExprKind::ProviderDeclaration
@@ -928,8 +930,8 @@ pub(crate) fn check<K: AssignmentKind, P: crate::resource::PlaceholderKind, B: B
         | ExprKind::Alias
         | ExprKind::Parens
         | ExprKind::Definition
-        | ExprKind::Element
-        | ExprKind::Iterable
+        | ExprKind::Element { .. }
+        | ExprKind::Iterable(_)
         | ExprKind::Resource { .. }
         | ExprKind::Sink { .. }
         | ExprKind::For { .. }
@@ -938,6 +940,8 @@ pub(crate) fn check<K: AssignmentKind, P: crate::resource::PlaceholderKind, B: B
         | ExprKind::DynamicAccess
         | ExprKind::ModuleCall
         | ExprKind::Boolean
+        | ExprKind::TypeBoundary(_)
+        | ExprKind::Export
         | ExprKind::Declaration
         | ExprKind::RequireCondition
         | ExprKind::ProviderDeclaration

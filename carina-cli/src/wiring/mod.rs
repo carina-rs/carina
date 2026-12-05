@@ -1051,11 +1051,7 @@ impl TryFrom<Vec<AppError>> for NonEmptyValidationErrors {
     type Error = EmptyValidationErrors;
 
     fn try_from(errors: Vec<AppError>) -> Result<Self, Self::Error> {
-        if errors.is_empty() {
-            Err(EmptyValidationErrors)
-        } else {
-            Ok(Self(errors.into_iter().map(Into::into).collect()))
-        }
+        Self::from_presented(errors.into_iter().map(Into::into).collect())
     }
 }
 

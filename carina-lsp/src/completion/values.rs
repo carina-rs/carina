@@ -109,10 +109,14 @@ fn structural_type_for_completion(entry: &UpstreamExportEntry) -> UpstreamComple
         UpstreamExportRead::Declared { ty } | UpstreamExportRead::Inferred { ty, origin: _ } => {
             UpstreamCompletionStaticType::Known(ty.type_expr())
         }
-        UpstreamExportRead::ValueDependent { reason } => {
-            UpstreamCompletionStaticType::ValueDependent(reason)
-        }
-        UpstreamExportRead::Unchecked { reason } => match reason {
+        UpstreamExportRead::ValueDependent {
+            reason,
+            description: _,
+        } => UpstreamCompletionStaticType::ValueDependent(reason),
+        UpstreamExportRead::Unchecked {
+            reason,
+            description: _,
+        } => match reason {
             UpstreamUncheckedReason::UnnameableInConsumer {
                 origin: ExportTypeOrigin::Declared,
                 reason,

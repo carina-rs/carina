@@ -522,6 +522,37 @@ to state.
 
 `source` is required and resolved relative to the enclosing `.crn` file's directory. The upstream directory must contain a valid Carina configuration (one or more `.crn` files — no filename is privileged) with an `exports` block that publishes the values consumers need.
 
+### Consumer type checking
+
+`carina validate` and the language server check unannotated upstream exports
+using their inferred types, just as they check annotated exports. This does
+not require the upstream state to have been applied.
+
+The consumer uses the providers declared in its own configuration. If it
+cannot check an export's type—for example, because the export re-exports
+another `upstream_state`, uses an undeclared provider, or depends on inputs—
+using it is a validation error, including in a plain String attribute or a
+String interpolation such as `"a-${network.name}"`. Interpolation operands are
+checked inside exports and lets as well as attributes. Declared module and
+function boundaries check their arguments before the body uses the declared
+type. Bare forwarding remains a re-export; annotate the intermediate export
+before a consumer can check its type.
+
+Empty collection exports and built-in results whose type cannot yet be computed
+currently leave the type check pending.
+
+Annotate the upstream export with the type the consumer needs. For a re-export,
+put the annotation on the intermediate project's export, for example
+`exports { count: Int = base.count }` or
+`exports { name: String = base.name }`. Check the annotated upstream project
+with `carina validate` as well.
+
+At a resource attribute, an explicit conversion can express a named scalar
+target, for example `vpc_id = network.vpc_id as aws.ec2.Vpc.Id`. The target type
+must be loaded in the consumer. The resolved value is checked against that
+type's constraints when it becomes available; core types such as `Int` are not
+accepted as conversion targets.
+
 ## State CLI commands
 
 Carina provides several CLI commands for inspecting and managing state:

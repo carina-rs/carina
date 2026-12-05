@@ -216,6 +216,13 @@ impl DeclarationLocation {
         }
     }
 
+    pub(crate) fn normalized_source(&self) -> Self {
+        Self {
+            file: SourceFileId::new(crate::utils::normalize_source_path(self.file.path())),
+            span: self.span,
+        }
+    }
+
     pub fn file(&self) -> &SourceFileId {
         &self.file
     }

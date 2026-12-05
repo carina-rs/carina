@@ -47,6 +47,7 @@ pub use crate::static_type::{UpstreamExportRead, UpstreamUncheckedReason};
 pub struct UpstreamExportType {
     state: UpstreamExportState,
     origin: UpstreamValueOrigin,
+    description: crate::static_type::UpstreamExportDescription,
 }
 #[derive(Debug, Clone, PartialEq)]
 enum UpstreamExportState {
@@ -59,12 +60,14 @@ impl UpstreamExportType {
         Self {
             state: UpstreamExportState::Static(state),
             origin: UpstreamValueOrigin::Constructed,
+            description: crate::static_type::UpstreamExportDescription::unavailable(),
         }
     }
     pub(crate) fn inference_not_run() -> Self {
         Self {
             state: UpstreamExportState::InferenceNotRun,
             origin: UpstreamValueOrigin::Unavailable,
+            description: crate::static_type::UpstreamExportDescription::unavailable(),
         }
     }
     #[cfg(any(test, feature = "test-utils"))]
@@ -91,6 +94,7 @@ impl UpstreamExportType {
             UpstreamExportState::Static(ConsumerExportStaticType::Declared(
                 ReadStaticType::Unchecked(reason),
             )) => UpstreamExportRead::Unchecked {
+                description: &self.description,
                 reason: Reason::UnnameableInConsumer {
                     origin: ExportTypeOrigin::Declared,
                     reason,
@@ -100,20 +104,24 @@ impl UpstreamExportType {
                 ReadStaticType::Unchecked(reason),
             )) => match reason {
                 ConsumerInferredUncheckedReason::NoProjection => UpstreamExportRead::Unchecked {
+                    description: &self.description,
                     reason: Reason::NoProjection,
                 },
                 ConsumerInferredUncheckedReason::ProhibitedSecret => {
                     UpstreamExportRead::Unchecked {
+                        description: &self.description,
                         reason: Reason::ProhibitedSecret,
                     }
                 }
                 ConsumerInferredUncheckedReason::InferenceFailed(error) => {
                     UpstreamExportRead::Unchecked {
+                        description: &self.description,
                         reason: Reason::InferenceFailed(error),
                     }
                 }
                 ConsumerInferredUncheckedReason::UnnameableInConsumer(reason) => {
                     UpstreamExportRead::Unchecked {
+                        description: &self.description,
                         reason: Reason::UnnameableInConsumer {
                             origin: ExportTypeOrigin::Inferred,
                             reason,
@@ -122,29 +130,37 @@ impl UpstreamExportType {
                 }
                 ConsumerInferredUncheckedReason::NotInferable(reason) => match reason {
                     NotInferableReason::ValueDependent { reason } => {
-                        UpstreamExportRead::ValueDependent { reason }
+                        UpstreamExportRead::ValueDependent {
+                            reason,
+                            description: &self.description,
+                        }
                     }
                     NotInferableReason::MissingValue => UpstreamExportRead::Unchecked {
+                        description: &self.description,
                         reason: Reason::MissingValue,
                     },
                     NotInferableReason::NonInferableBinding { binding } => {
                         UpstreamExportRead::Unchecked {
+                            description: &self.description,
                             reason: Reason::NonInferableBinding { binding },
                         }
                     }
                     NotInferableReason::SchemaUnavailable { binding } => {
                         UpstreamExportRead::Unchecked {
+                            description: &self.description,
                             reason: Reason::SchemaUnavailable { binding },
                         }
                     }
                     NotInferableReason::CustomTypeSchemaUnavailable { identity } => {
                         UpstreamExportRead::Unchecked {
+                            description: &self.description,
                             reason: Reason::CustomTypeSchemaUnavailable { identity },
                         }
                     }
                 },
             },
             UpstreamExportState::InferenceNotRun => UpstreamExportRead::Unchecked {
+                description: &self.description,
                 reason: Reason::InferenceNotRun,
             },
         }
@@ -1136,6 +1152,22 @@ pub fn resolve_upstream_exports_from_parsed(
             {
                 return Err(UpstreamExportSourceError::Boundaries(boundary_errors));
             }
+            let resource_providers = inferred
+                .resources
+                .iter()
+                .map(|resource| (&resource.binding, &resource.id))
+                .chain(
+                    inferred
+                        .data_sources
+                        .iter()
+                        .map(|resource| (&resource.binding, &resource.id)),
+                )
+                .filter_map(|(binding, id)| {
+                    binding
+                        .as_ref()
+                        .map(|binding| (binding.as_str().to_owned(), id.provider.clone()))
+                })
+                .collect::<HashMap<_, _>>();
             inferred
                 .export_params
                 .into_iter()
@@ -1189,14 +1221,22 @@ pub fn resolve_upstream_exports_from_parsed(
                             config.catalog(),
                         ),
                     );
+                    static_type.description = describe_export_value(
+                        e.value.as_ref(),
+                        &static_type,
+                        &resource_providers,
+                        config.catalog(),
+                    );
                     static_type.origin = match static_type.read_type() {
                         UpstreamExportRead::Unchecked {
+                            description: _,
                             reason: UpstreamUncheckedReason::ProhibitedSecret,
                         } => UpstreamValueOrigin::Unavailable,
                         UpstreamExportRead::Declared { .. }
                         | UpstreamExportRead::Inferred { .. }
                         | UpstreamExportRead::ValueDependent { .. }
                         | UpstreamExportRead::Unchecked {
+                            description: _,
                             reason:
                                 UpstreamUncheckedReason::NonInferableBinding { .. }
                                 | UpstreamUncheckedReason::SchemaUnavailable { .. }
@@ -1487,7 +1527,7 @@ impl UpstreamRefDiagnostic for UpstreamForIterableShapeError {
 }
 
 /// Walk every `for` expression that iterates an `upstream_state` field
-/// reference and emit an error when the export's declared type
+/// reference and emit an error when the export's declared or inferred type
 /// (`list(...)` vs `map(...)`) doesn't match the binding pattern's
 /// expected shape.
 ///
@@ -1495,14 +1535,13 @@ impl UpstreamRefDiagnostic for UpstreamForIterableShapeError {
 /// - the binding isn't in `exports` (already surfaced by
 ///   `check_upstream_state_field_references` if it should be);
 /// - the field isn't exported (same — duplicate diagnostics hurt);
-/// - the export has no declared type (`accounts` without `: T`) — there's
-///   no upstream type to compare against, and the field-name path
-///   handles existence.
+/// - the export's type is unavailable. The consumer expression judge owns
+///   the assignment error for that iterable.
 ///
 /// This is the type-level sibling of the runtime check in
 /// `parser::ParsedFile::expand_deferred_for_expressions` (`parser/ast.rs`).
 /// Both flag `(ForBinding × shape)` mismatches; this one fires at
-/// validate time off the upstream's *declared* type, the parser-side
+/// validate time off the upstream's declared or inferred type, the parser-side
 /// one fires at expansion time off the *resolved* `Value`.
 pub fn check_upstream_state_for_iterable_shapes<D, B, E>(
     parsed: &UpstreamAnalysis<'_, D, B, E>,
@@ -1527,33 +1566,30 @@ where
                     UpstreamExportRead::Declared { ty } => {
                         (ty.type_expr(), ExportTypeOrigin::Declared)
                     }
-                    UpstreamExportRead::Inferred { ty, origin: _ } => {
+                    UpstreamExportRead::Inferred { ty, .. } => {
                         (ty.type_expr(), ExportTypeOrigin::Inferred)
                     }
-                    UpstreamExportRead::ValueDependent { reason: _ }
-                    | UpstreamExportRead::Unchecked { reason: _ } => return,
+                    UpstreamExportRead::ValueDependent { .. }
+                    | UpstreamExportRead::Unchecked { .. } => return,
                 };
-                let export_kind = match export_type {
-                    TypeExpr::List(_) => Some(ForIterableBindingKind::List),
-                    TypeExpr::Map(_) => Some(ForIterableBindingKind::Map),
-                    TypeExpr::String
-                    | TypeExpr::Bool
-                    | TypeExpr::Int
-                    | TypeExpr::Float
-                    | TypeExpr::Duration
-                    | TypeExpr::Simple(_)
-                    | TypeExpr::UnloadedSchemaType(_)
-                    | TypeExpr::Ref(_)
-                    | TypeExpr::DottedUnresolved(_)
-                    | TypeExpr::SchemaType { .. }
-                    | TypeExpr::Struct { .. }
-                    | TypeExpr::StringLiteral(_)
-                    | TypeExpr::Union(_) => None,
+                use crate::validation::upstream_assignment::{
+                    UpstreamAssignmentCheck, UpstreamAssignmentSource, UpstreamShapeRequirement,
                 };
-                // Scalars feeding a `for` are a different kind of bug; the
-                // shape-check fires on them too because no kind matches.
-                if export_kind == Some(binding_kind) {
-                    return;
+                let source = UpstreamAssignmentSource::new(
+                    &entry.static_type,
+                    path.binding().to_string(),
+                    path.attribute().to_string(),
+                    path.segments().to_vec(),
+                );
+                let required = match binding_kind {
+                    ForIterableBindingKind::List => UpstreamShapeRequirement::List,
+                    ForIterableBindingKind::Map => UpstreamShapeRequirement::Map,
+                };
+                match source.check_shape(required) {
+                    UpstreamAssignmentCheck::ReferenceInvalid(_)
+                    | UpstreamAssignmentCheck::TypeChecked
+                    | UpstreamAssignmentCheck::Deferred => return,
+                    UpstreamAssignmentCheck::Rejected(_) => {}
                 }
                 errors.push(Located::new(
                     reference.prefix_location().clone(),
@@ -1690,20 +1726,20 @@ impl UpstreamRefDiagnostic for UpstreamAttributeAccessShapeError {
 
 /// Walk every `Value::Deferred(DeferredValue::ResourceRef)` whose root is an `upstream_state`
 /// binding and whose `field_path` is non-empty, and emit an error
-/// whenever a path segment doesn't fit the declared upstream
+/// whenever a path segment doesn't fit the declared or inferred upstream
 /// `TypeExpr`.
 ///
 /// Skipped silently when:
 /// - the binding isn't in `exports` (already surfaced by
 ///   `check_upstream_state_field_references` if it should be);
 /// - the field isn't exported (same — duplicate diagnostics hurt);
-/// - the export has no declared type (`account` without `: T`) — there's
-///   no upstream type to compare the path against;
+/// - the export's type is unavailable. The consumer assignment policy owns
+///   the resulting assignment error;
 /// - the `field_path` is empty — that's a top-level field access,
 ///   handled by the typed consumer through `BindingIndex::ref_type`.
 ///
 /// Sibling of [`check_upstream_state_for_iterable_shapes`] from #2317;
-/// both surface "downstream usage doesn't fit upstream's declared
+/// both surface "downstream usage doesn't fit upstream's known
 /// shape" before apply.
 pub fn check_upstream_state_attribute_access_shapes<
     D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
@@ -1803,8 +1839,14 @@ fn visit_attribute_access<B: BindingAddress>(
             UpstreamExportRead::Inferred { ty, origin: _ } => {
                 (ty.type_expr(), ExportTypeOrigin::Inferred)
             }
-            UpstreamExportRead::ValueDependent { reason: _ }
-            | UpstreamExportRead::Unchecked { reason: _ } => return,
+            UpstreamExportRead::ValueDependent {
+                reason: _,
+                description: _,
+            }
+            | UpstreamExportRead::Unchecked {
+                reason: _,
+                description: _,
+            } => return,
         };
         let walk_result = walk_type_expr_fields(export_type, &leading);
         if let Err((mismatched_at, bad_segment)) = walk_result {
@@ -1921,14 +1963,14 @@ impl UpstreamRefDiagnostic for UpstreamSubscriptShapeError {
 /// Walk every `Value::Deferred(DeferredValue::ResourceRef)` whose root is an `upstream_state`
 /// binding and whose `subscripts` chain is non-empty, and emit an error
 /// whenever a subscript's kind (integer vs string) doesn't fit the
-/// declared upstream `TypeExpr` at that depth.
+/// declared or inferred upstream `TypeExpr` at that depth.
 ///
 /// Skipped silently when:
 /// - the binding isn't in `exports` (already surfaced by
 ///   `check_upstream_state_field_references` if it should be);
 /// - the field isn't exported (same — duplicate diagnostics hurt);
-/// - the export has no declared type (`accounts` without `: T`) — there's
-///   no upstream type to compare the subscript against;
+/// - the export's type is unavailable. The consumer assignment policy owns
+///   the resulting assignment error;
 /// - the leading `field_path` already mismatches the declared shape
 ///   (already handled by `check_upstream_state_attribute_access_shapes`)
 ///   — in that case the field-walk diagnostic is enough.
@@ -2004,8 +2046,14 @@ fn visit_subscript_access<B: BindingAddress>(
             UpstreamExportRead::Inferred { ty, origin: _ } => {
                 (ty.type_expr(), ExportTypeOrigin::Inferred)
             }
-            UpstreamExportRead::ValueDependent { reason: _ }
-            | UpstreamExportRead::Unchecked { reason: _ } => return,
+            UpstreamExportRead::ValueDependent {
+                reason: _,
+                description: _,
+            }
+            | UpstreamExportRead::Unchecked {
+                reason: _,
+                description: _,
+            } => return,
         };
         // If the field path itself doesn't resolve, the
         // attribute-access check will already report it. Skip here so
@@ -2059,6 +2107,113 @@ fn visit_subscript_access<B: BindingAddress>(
             current = next;
         }
     }));
+}
+
+fn describe_export_value<P: crate::resource::ValueKind, B: BindingAddress>(
+    value: Option<&crate::resource::Value<P, B>>,
+    export: &UpstreamExportType,
+    providers: &HashMap<String, String>,
+    consumer: &crate::parser::ProviderContext,
+) -> crate::static_type::UpstreamExportDescription {
+    use crate::static_type::UpstreamExportDescription;
+    let mut description = UpstreamExportDescription::unavailable();
+    description.shape = describe_export_shape(value, 64);
+    if let Some(Value::Deferred(crate::resource::DeferredValue::ResourceRef { path })) = value {
+        description.attribute_provider = providers.get(path.binding()).cloned();
+    }
+    description.unavailable_provider = match export.read_type() {
+        UpstreamExportRead::Unchecked {
+            reason: UpstreamUncheckedReason::SchemaUnavailable { binding },
+            ..
+        } => providers.get(binding).cloned(),
+        UpstreamExportRead::Unchecked {
+            reason: UpstreamUncheckedReason::CustomTypeSchemaUnavailable { identity },
+            ..
+        } => identity.provider.clone(),
+        UpstreamExportRead::Unchecked {
+            reason: UpstreamUncheckedReason::UnnameableInConsumer { reason, .. },
+            ..
+        } => type_provider(reason.original()),
+        UpstreamExportRead::Declared { .. }
+        | UpstreamExportRead::Inferred { .. }
+        | UpstreamExportRead::ValueDependent { .. }
+        | UpstreamExportRead::Unchecked {
+            reason:
+                UpstreamUncheckedReason::NonInferableBinding { .. }
+                | UpstreamUncheckedReason::InferenceFailed(_)
+                | UpstreamUncheckedReason::MissingValue
+                | UpstreamUncheckedReason::InferenceNotRun
+                | UpstreamUncheckedReason::NoProjection
+                | UpstreamUncheckedReason::ProhibitedSecret,
+            ..
+        } => None,
+    };
+    if description
+        .unavailable_provider
+        .as_ref()
+        .is_some_and(|provider| {
+            consumer
+                .resource_types
+                .iter()
+                .any(|(name, _)| name == provider)
+                || consumer.known_custom_types().iter().any(|owned| {
+                    owned.provider_names().any(|name| name == provider)
+                        || owned.identity().provider.as_ref() == Some(provider)
+                })
+                || consumer.custom_types.may_defer(Some(provider))
+        })
+    {
+        description.unavailable_provider = None;
+    }
+    description
+}
+fn describe_export_shape<P: crate::resource::ValueKind, B: BindingAddress>(
+    value: Option<&Value<P, B>>,
+    depth: usize,
+) -> crate::static_type::UpstreamExportShape {
+    use crate::resource::ConcreteValue;
+    use crate::static_type::UpstreamExportShape as Shape;
+    let Some(depth) = depth.checked_sub(1) else {
+        return Shape::Unavailable;
+    };
+    match value {
+        Some(Value::Concrete(ConcreteValue::String(_))) => Shape::String,
+        Some(Value::Concrete(ConcreteValue::Int(_))) => Shape::Int,
+        Some(Value::Concrete(ConcreteValue::Float(_))) => Shape::Float,
+        Some(Value::Concrete(ConcreteValue::Bool(_))) => Shape::Bool,
+        Some(Value::Concrete(ConcreteValue::Duration(_))) => Shape::Duration,
+        Some(Value::Concrete(ConcreteValue::List(values))) => Shape::List(
+            values
+                .iter()
+                .map(|value| describe_export_shape(Some(value), depth))
+                .collect(),
+        ),
+        Some(Value::Concrete(ConcreteValue::Map(values))) => Shape::Map(
+            values
+                .iter()
+                .map(|(key, value)| (key.clone(), describe_export_shape(Some(value), depth)))
+                .collect(),
+        ),
+        Some(_) | None => Shape::Unavailable,
+    }
+}
+
+fn type_provider(ty: &TypeExpr) -> Option<String> {
+    match ty {
+        TypeExpr::Ref(path) | TypeExpr::DottedUnresolved(path) => Some(path.provider.clone()),
+        TypeExpr::SchemaType { owned } => owned.identity().provider.clone(),
+        TypeExpr::UnloadedSchemaType(ty) => ty.identity().provider.clone(),
+        TypeExpr::List(inner) | TypeExpr::Map(inner) => type_provider(inner),
+        TypeExpr::Struct { fields } => fields.iter().find_map(|(_, ty)| type_provider(ty)),
+        TypeExpr::Union(members) => members.iter().find_map(type_provider),
+        TypeExpr::String
+        | TypeExpr::Int
+        | TypeExpr::Float
+        | TypeExpr::Bool
+        | TypeExpr::Duration
+        | TypeExpr::Simple(_)
+        | TypeExpr::StringLiteral(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -2229,10 +2384,16 @@ mod tests {
                 | UpstreamExportRead::Inferred { ty, origin: _ } => {
                     assert_eq!(ty.type_expr().to_string(), "test.types.Identifier")
                 }
-                UpstreamExportRead::ValueDependent { reason } => {
+                UpstreamExportRead::ValueDependent {
+                    reason,
+                    description: _,
+                } => {
                     panic!("unexpected value dependency: {reason}")
                 }
-                UpstreamExportRead::Unchecked { reason } => {
+                UpstreamExportRead::Unchecked {
+                    reason,
+                    description: _,
+                } => {
                     panic!("unexpected unchecked export: {reason}")
                 }
             }
@@ -2557,6 +2718,7 @@ mod tests {
         assert!(matches!(
             entry.static_type.read_type(),
             UpstreamExportRead::Unchecked {
+                description: _,
                 reason: UpstreamUncheckedReason::InferenceFailed(
                     crate::static_type::InferenceError::HeterogeneousCollection { .. }
                 ),
@@ -3076,8 +3238,8 @@ mod tests {
         let errs =
             check_upstream_state_field_references(&AnalysisTree::try_from_file(&parsed)?, &exports);
         assert_eq!(errs.len(), 1, "got: {errs:?}");
-        assert_eq!(public(&errs[0]).binding, "orgs");
-        assert_eq!(public(&errs[0]).field, "account");
+        assert_eq!(public(&errs[0]).binding(), "orgs");
+        assert_eq!(public(&errs[0]).field(), "account");
         assert_eq!(public(&errs[0]).suggestion.as_deref(), Some("accounts"));
         assert!(errs[0].detail().to_string().contains("exports.bad"));
         assert!(
@@ -3123,7 +3285,7 @@ mod tests {
         let errs =
             check_upstream_state_field_references(&AnalysisTree::try_from_file(&parsed)?, &exports);
         assert_eq!(errs.len(), 1, "got: {errs:?}");
-        assert_eq!(public(&errs[0]).field, "required");
+        assert_eq!(public(&errs[0]).field(), "required");
         Ok(())
     }
 
@@ -3201,7 +3363,7 @@ mod tests {
             &exports,
         );
         assert_eq!(errs.len(), 1, "got: {errs:?}");
-        assert_eq!(public(&errs[0]).field, "fallback");
+        assert_eq!(public(&errs[0]).field(), "fallback");
         Ok(())
     }
 
@@ -3254,7 +3416,7 @@ mod tests {
         let errs =
             check_upstream_state_field_references(&AnalysisTree::try_from_file(&parsed)?, &exports);
         assert_eq!(errs.len(), 1);
-        assert_eq!(public(&errs[0]).field, "anything");
+        assert_eq!(public(&errs[0]).field(), "anything");
         assert!(public(&errs[0]).suggestion.is_none());
         Ok(())
     }
@@ -3297,7 +3459,7 @@ mod tests {
         let errs =
             check_upstream_state_field_references(&AnalysisTree::try_from_file(&parsed)?, &exports);
         assert_eq!(errs.len(), 1, "got: {errs:?}");
-        assert_eq!(public(&errs[0]).field, "acc");
+        assert_eq!(public(&errs[0]).field(), "acc");
         assert!(public(&errs[0]).location.contains("let"));
         Ok(())
     }
@@ -3431,8 +3593,8 @@ mod tests {
         let errs =
             check_upstream_state_field_references(&AnalysisTree::try_from_file(&parsed)?, &exports);
         assert_eq!(errs.len(), 1);
-        assert_eq!(public(&errs[0]).binding, "orgs");
-        assert_eq!(public(&errs[0]).field, "account");
+        assert_eq!(public(&errs[0]).binding(), "orgs");
+        assert_eq!(public(&errs[0]).field(), "account");
         assert_eq!(public(&errs[0]).suggestion.as_deref(), Some("accounts"));
         assert!(public(&errs[0]).location.contains("for"));
         Ok(())
@@ -3537,6 +3699,17 @@ mod tests {
         registry
     }
 
+    fn known_string_export_type(name: &str) -> TypeExpr {
+        TypeExpr::SchemaType {
+            owned: crate::parser::OwnedTypeIdentity::provider(
+                "test",
+                crate::schema::TypeIdentity::from_schema_type("test", "types", name),
+                crate::schema::RefinedScalarKind::String,
+            )
+            .unbounded_witness_for_test(),
+        }
+    }
+
     fn parse_project_with_provider(source: &str, provider_name: &str) -> ParsedFile {
         let tmp = tempfile::tempdir().unwrap();
         let full = format!(
@@ -3621,9 +3794,7 @@ mod tests {
     }
 
     #[test]
-    fn type_check_skips_exports_without_type_annotation() {
-        // Phase 2 requires an annotation on the export to compare against.
-        // Without one (export parsed with no `: T`), skip — don't false-flag.
+    fn issue_4377_inference_not_run_export_is_rejected_at_string_sink() {
         let parsed = parse_project_with_provider(
             r#"
                 let orgs = upstream_state { source = "../organizations" }
@@ -3639,7 +3810,9 @@ mod tests {
         exports.insert(RelativeBindingName::new("orgs"), fields);
         let schemas = schema_with_attr("name", PatternAttributeType::string());
         let errs = check_upstream_ref_types_via_binding_index(&parsed, &exports, &schemas);
-        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("cannot be checked"), "{errs:?}");
+        assert!(errs[0].contains("inference has not run"), "{errs:?}");
     }
 
     #[test]
@@ -3887,7 +4060,7 @@ mod tests {
         let parsed = parse_project_with_provider(
             r#"
                 let orgs = upstream_state { source = "../organizations" }
-                for _, account_id in orgs.counts {
+                for (_, account_id) in orgs.counts {
                     test.r.res {
                         name = orgs.count
                     }
@@ -3909,7 +4082,10 @@ mod tests {
             1,
             "expected one error inside for body, got {errs:?}"
         );
-        assert!(errs[0].contains("for-body"), "unexpected: {errs:?}");
+        assert!(
+            errs[0].contains("orgs.count") && errs[0].contains("Int") && errs[0].contains("String"),
+            "unexpected: {errs:?}"
+        );
     }
 
     // Issue #2663: a semantic-ARN refinement (e.g. `IamOidcProviderArn`)
@@ -3933,13 +4109,13 @@ mod tests {
             "bootstrap",
             &[(
                 "oidc_provider_arn",
-                crate::parser::bare_type_for_test("iam_oidc_provider_arn".to_string()),
+                known_string_export_type("IamOidcProviderArn"),
             )],
         )]);
         // Mirrors the canonical IAM `principal` slot shape:
         // `Union<Struct(IamPolicyPrincipal), String>`. The map walker
         // hits the Union catch-all and walks each value against the
-        // whole union, so the leaf `Simple(iam_oidc_provider_arn)`
+        // whole union, so the loaded `test.types.IamOidcProviderArn` leaf
         // must be assignable to the union receiver directly.
         let principal_union = PatternAttributeType::union(vec![
             PatternAttributeType::struct_(
@@ -4107,9 +4283,7 @@ mod tests {
             "orgs",
             &[(
                 "accounts",
-                TypeExpr::Map(Box::new(crate::parser::bare_type_for_test(
-                    "aws_account_id".to_string(),
-                ))),
+                TypeExpr::Map(Box::new(known_string_export_type("AwsAccountId"))),
             )],
         )]);
         let policy_struct = PatternAttributeType::struct_(
@@ -4143,7 +4317,7 @@ mod tests {
         let account_struct = TypeExpr::Struct {
             fields: vec![(
                 "account_id".to_string(),
-                crate::parser::bare_type_for_test("aws_account_id".to_string()),
+                known_string_export_type("AwsAccountId"),
             )],
         };
         let exports = mk_typed_exports(&[(
@@ -4325,9 +4499,7 @@ mod tests {
             "orgs",
             &[(
                 "accounts",
-                TypeExpr::Map(Box::new(crate::parser::bare_type_for_test(
-                    "aws_account_id".to_string(),
-                ))),
+                TypeExpr::Map(Box::new(known_string_export_type("AwsAccountId"))),
             )],
         )]);
         let policy_struct = PatternAttributeType::struct_(
@@ -4548,8 +4720,8 @@ mod tests {
             1,
             "map export + simple binding must fail, got: {errs:?}"
         );
-        assert_eq!(public(&errs[0]).binding, "orgs");
-        assert_eq!(public(&errs[0]).field, "accounts");
+        assert_eq!(public(&errs[0]).binding(), "orgs");
+        assert_eq!(public(&errs[0]).field(), "accounts");
         assert_eq!(public(&errs[0]).binding_kind, ForIterableBindingKind::List);
         let msg = errs[0].diagnostic_message();
         assert!(
@@ -4598,7 +4770,7 @@ mod tests {
             1,
             "list export + map binding must fail, got: {errs:?}"
         );
-        assert_eq!(public(&errs[0]).field, "accounts");
+        assert_eq!(public(&errs[0]).field(), "accounts");
         assert_eq!(public(&errs[0]).binding_kind, ForIterableBindingKind::Map);
         let msg = errs[0].diagnostic_message();
         assert!(
@@ -4737,7 +4909,7 @@ mod tests {
             1,
             "expected one shape mismatch from list↔map upstream change, got: {errs:?}"
         );
-        assert_eq!(public(&errs[0]).field, "accounts");
+        assert_eq!(public(&errs[0]).field(), "accounts");
         assert_eq!(public(&errs[0]).binding_kind, ForIterableBindingKind::List);
         Ok(())
     }
@@ -4891,8 +5063,8 @@ mod tests {
             &exports,
         );
         assert_eq!(errs.len(), 2, "expected two errors, got: {errs:?}");
-        assert_eq!(public(&errs[0]).field, "alpha_accounts");
-        assert_eq!(public(&errs[1]).field, "beta_accounts");
+        assert_eq!(public(&errs[0]).field(), "alpha_accounts");
+        assert_eq!(public(&errs[1]).field(), "beta_accounts");
         Ok(())
     }
 
@@ -4975,7 +5147,7 @@ mod tests {
     }
 
     #[test]
-    fn list_field_access_keeps_the_dedicated_upstream_shape_diagnostic()
+    fn issue_4377_projection_rejection_and_shape_diagnostic_retain_authored_location()
     -> Result<(), crate::parser::AnalysisTreeError> {
         let source = concat!(
             "provider test {\n  source = 'x/y'\n  version = '0.1'\n  region = 'ap-northeast-1'\n}\n",
@@ -4998,7 +5170,7 @@ mod tests {
             check_upstream_ref_types_via_binding_index(&parsed, &exports, &schemas);
         assert!(
             generic_errors.is_empty(),
-            "generic reference validation must leave this case to the dedicated upstream diagnostic: {generic_errors:?}"
+            "reference shape failures belong to the canonical shape check: {generic_errors:?}"
         );
 
         let errors = check_upstream_state_attribute_access_shape_fallbacks(
@@ -5049,8 +5221,8 @@ mod tests {
             1,
             "unknown struct field must fail, got: {errs:?}"
         );
-        assert_eq!(public(&errs[0]).binding, "orgs");
-        assert_eq!(public(&errs[0]).field, "account");
+        assert_eq!(public(&errs[0]).binding(), "orgs");
+        assert_eq!(public(&errs[0]).field(), "account");
         assert_eq!(public(&errs[0]).field_path, vec!["region".to_string()]);
         let msg = errs[0].diagnostic_message();
         assert!(
@@ -5457,7 +5629,7 @@ mod tests {
             1,
             "expected one shape mismatch from list export + .field access, got: {errs:?}"
         );
-        assert_eq!(public(&errs[0]).field, "accounts");
+        assert_eq!(public(&errs[0]).field(), "accounts");
         assert_eq!(public(&errs[0]).bad_segment, "foo");
         assert!(matches!(public(&errs[0]).mismatched_at, TypeExpr::List(_)));
         Ok(())
@@ -5538,8 +5710,8 @@ mod tests {
         let errs =
             check_upstream_state_subscript_shapes(&AnalysisTree::try_from_file(&parsed)?, &exports);
         assert_eq!(errs.len(), 1, "[int] on map must fail, got: {errs:?}");
-        assert_eq!(public(&errs[0]).binding, "orgs");
-        assert_eq!(public(&errs[0]).field, "accounts");
+        assert_eq!(public(&errs[0]).binding(), "orgs");
+        assert_eq!(public(&errs[0]).field(), "accounts");
         assert!(matches!(
             public(&errs[0]).bad_subscript,
             Subscript::Int { index: 0 }
@@ -5617,8 +5789,8 @@ mod tests {
             public(&errs[0]).bad_subscript,
             Subscript::Str { .. }
         ));
-        assert_eq!(public(&errs[0]).binding, "orgs");
-        assert_eq!(public(&errs[0]).field, "accounts");
+        assert_eq!(public(&errs[0]).binding(), "orgs");
+        assert_eq!(public(&errs[0]).field(), "accounts");
         Ok(())
     }
 
@@ -5980,8 +6152,14 @@ mod tests {
         let inferred = match region_entry.static_type.read_type() {
             UpstreamExportRead::Inferred { ty, origin: _ } => Some(ty.type_expr()),
             UpstreamExportRead::Declared { ty: _ }
-            | UpstreamExportRead::ValueDependent { reason: _ }
-            | UpstreamExportRead::Unchecked { reason: _ } => None,
+            | UpstreamExportRead::ValueDependent {
+                reason: _,
+                description: _,
+            }
+            | UpstreamExportRead::Unchecked {
+                reason: _,
+                description: _,
+            } => None,
         };
         assert_eq!(inferred, Some(&TypeExpr::String));
     }

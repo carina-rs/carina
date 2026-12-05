@@ -1,0 +1,589 @@
+{
+  "empty_coalesce": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_8b941d208aa38229\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nmock.example.consumer { list = (up.e ?? []) }\n"
+    }
+  },
+  "empty_concat": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_42f903c77512d7f6\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nmock.example.consumer { list = concat(up.e, [\"a\"]) }\n"
+    }
+  },
+  "empty_for": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.test.resource.<pending> (deferred for at x.crn:5)\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nfor v in up.e { mock.test.resource { name = v } }\n"
+    }
+  },
+  "empty_join": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_552a2902043cea3b\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nmock.example.consumer { plain = join(\"-\", up.e) }\n"
+    }
+  },
+  "empty_list": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_df08ec0236097854\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nmock.example.consumer { list = up.e }\n"
+    }
+  },
+  "empty_map": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_d8d9ebea8fce58d1\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nmock.example.consumer { nested = up.em }\n"
+    }
+  },
+  "fixture_anonymous_loop_deferred_map": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: anonymous awscc.sso.Assignment resource needs provider 'awscc', which is not declared or could not be loaded; declare provider 'awscc' so its schema is available\nError: Provider 'awscc' has no source configured. Add `source = 'carina-rs/aws'` for a registry provider, or `source = 'github.com/owner/repo'` for a direct GitHub source.\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "main.crn": "provider awscc {\n  region = awscc.Region.ap_northeast_1\n}\n\nlet orgs = upstream_state {\n  source = './orgs'\n}\n\nfor key, account_id in orgs.accounts {\n  awscc.sso.Assignment {\n    instance_arn       = 'arn:aws:sso:::instance/ssoins-example'\n    permission_set_arn = 'arn:aws:sso:::permissionSet/ssoins-example/ps-example'\n    principal_id       = \"group-${key}\"\n    principal_type     = 'GROUP'\n    target_id          = account_id\n    target_type        = 'AWS_ACCOUNT'\n  }\n}\n",
+      "orgs/main.crn": "backend local { path = 'carina.state.json' }\n\nexports {\n  accounts: map(String) = {\n    alpha = '111111111111'\n  }\n}\n"
+    }
+  },
+  "fixture_upstream_state_map_dot_notation": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: anonymous awscc.s3.Bucket resource needs provider 'awscc', which is not declared or could not be loaded; declare provider 'awscc' so its schema is available\nError: Provider 'awscc' has no source configured. Add `source = 'carina-rs/aws'` for a registry provider, or `source = 'github.com/owner/repo'` for a direct GitHub source.\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "main.crn": "# Test upstream_state map dot-notation across sibling .crn files (#2447).\n#\n# Symmetric with `upstream_state_map_subscript`: `let X = upstream_state {...}`\n# lives in `state.crn`; the consuming `${X.field.key}` lives in this\n# `main.crn`. The fix in #2447 makes the dot-notation form lower to a\n# `Value::ResourceRef` so the resolver substitutes the upstream's\n# concrete map value instead of leaving the literal `orgs.accounts.k`\n# substring in the rendered plan.\n\nprovider awscc {\n  region = awscc.Region.ap_northeast_1\n}\n\nawscc.s3.Bucket {\n  bucket_name = \"shared-${orgs.accounts.registry_dev}-bucket\"\n\n  tags = {\n    DevAccount  = orgs.accounts.registry_dev\n    ProdAccount = orgs.accounts.registry_prod\n  }\n}\n",
+      "orgs/main.crn": "backend local { path = \"carina.state.json\" }\n\nexports {\n  accounts: map(String) = {\n    registry_prod = \"111111111111\"\n    registry_dev  = \"222222222222\"\n  }\n}\n",
+      "state.crn": "let orgs = upstream_state {\n  source = \"./orgs\"\n}\n"
+    }
+  },
+  "fixture_upstream_state_map_subscript": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: anonymous awscc.s3.Bucket resource needs provider 'awscc', which is not declared or could not be loaded; declare provider 'awscc' so its schema is available\nError: Provider 'awscc' has no source configured. Add `source = 'carina-rs/aws'` for a registry provider, or `source = 'github.com/owner/repo'` for a direct GitHub source.\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "main.crn": "# Test upstream_state map subscript across sibling .crn files (#2435).\n#\n# `let X = upstream_state {...}` lives in `state.crn`; the consuming\n# `${X.field['key']}` lives in this `main.crn`. The fix in #2435 makes\n# this directory shape parse and resolve.\n\nprovider awscc {\n  region = awscc.Region.ap_northeast_1\n}\n\nawscc.s3.Bucket {\n  bucket_name = \"shared-${orgs.accounts['registry_dev']}-bucket\"\n\n  tags = {\n    DevAccount  = orgs.accounts['registry_dev']\n    ProdAccount = orgs.accounts['registry_prod']\n  }\n}\n",
+      "orgs/main.crn": "backend local { path = \"carina.state.json\" }\n\nexports {\n  accounts: map(String) = {\n    registry_prod = \"111111111111\"\n    registry_dev  = \"222222222222\"\n  }\n}\n",
+      "state.crn": "let orgs = upstream_state {\n  source = \"./orgs\"\n}\n"
+    }
+  },
+  "function_identity_declared": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_690e0f659c11e152\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nfn f(a) { a }\nmock.example.consumer { plain = f(up.d) }\n"
+    }
+  },
+  "function_identity_inferred": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_dc656d1bc60f1d6b\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nfn f(a) { a }\nmock.example.consumer { plain = f(up.s) }\n"
+    }
+  },
+  "function_interpolation": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_ae37fe0b16b77143\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nfn f(a) { \"x-${a}\" }\nmock.example.consumer { plain = f(up.s) }\n"
+    }
+  },
+  "function_join": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_d4f249b597fe1bf6\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nfn f(a) { join('-', a) }\nmock.example.consumer { plain = f(up.l) }\n"
+    }
+  },
+  "function_list": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_0233164082c30408\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nfn f(a) { [a, a] }\nmock.example.consumer { list = f(up.s) }\n"
+    }
+  },
+  "function_map": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_19f83b19e2874148\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nfn f(a) { { k = a } }\nmock.example.consumer { nested = f(up.s) }\n"
+    }
+  },
+  "function_pipeline": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_dc656d1bc60f1d6b\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nfn f(a) { a }\nmock.example.consumer { plain = up.s |> f() }\n"
+    }
+  },
+  "function_tags": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.test.resource.mock_test_resource_e0690df0\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nfn tag(a) { { Name = a, Env = 'x' } }\nmock.test.resource { name = 'sink' tags = tag(up.s) }\n"
+    }
+  },
+  "function_typed_argument": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_5a56d3ab962e7835\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nfn f(a: String) { \"x-${a}\" }\nmock.example.consumer { plain = f(up.d) }\n"
+    }
+  },
+  "function_upper": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_f3dba3380e9192fd\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nfn f(a) { upper(a) }\nmock.example.consumer { plain = f(up.s) }\n"
+    }
+  },
+  "indeterminate_map": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_e88a328db65320b3\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nmock.example.consumer { list = map(up.selector, up.ll) }\n"
+    }
+  },
+  "local_export_unknown": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./x.crn at line 4\nError: unknown attribute `nope` on `r`\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nexports { a = \"x-${r.nope}\" }\n"
+    }
+  },
+  "local_field": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./x.crn at line 4\nError: cannot apply access .foo to String\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nmock.example.consumer { plain = \"x-${r.name.foo}\" }\n"
+    }
+  },
+  "local_five_unknown": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./x.crn at line 4\nError: unknown attribute `nope` on `r`\nError: ./x.crn at line 4\nError: unknown attribute `bad` on `r`\nError: ./x.crn at line 4\nError: unknown attribute `absent` on `r`\nError: ./x.crn at line 4\nError: unknown attribute `missing` on `r`\nError: ./x.crn at line 4\nError: unknown attribute `invalid` on `r`\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nmock.example.consumer { plain = \"a-${r.nope}\" ref_only = \"b-${r.bad}\" prefix = \"c-${r.absent}\" list = [\"d-${r.missing}\"] nested = { k = \"e-${r.invalid}\" } }\n"
+    }
+  },
+  "local_for": {
+    "expected": {
+      "exit": 1,
+      "stderr": "  \u26a0 ./x.crn:4: for-loop binding 'item' is unused. Rename to '_' to suppress this warning.\nError: ./x.crn at line 4\nError: cannot apply access .foo to String\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nfor item in [\"one\"] { mock.example.consumer { plain = \"x-${r.name.foo}\" } }\n"
+    }
+  },
+  "local_index": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./x.crn at line 4\nError: cannot apply access [0] to String\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nmock.example.consumer { plain = \"x-${r.name[0]}\" }\n"
+    }
+  },
+  "local_int_field": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./x.crn at line 4\nError: cannot apply access .foo to Int\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nmock.example.consumer { plain = \"x-${role.max_session_duration.foo}\" }\n"
+    }
+  },
+  "local_let": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./x.crn at line 4\nError: cannot apply access .foo to String\nError: x.crn at line 5\nError: cannot apply access .foo to String\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet v = \"x-${r.name.foo}\"\nmock.example.consumer { plain = v }\n"
+    }
+  },
+  "local_list": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./x.crn at line 4\nError: cannot apply access .foo to String\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nmock.example.consumer { list = [\"x-${r.name.foo}\"] }\n"
+    }
+  },
+  "local_map": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./x.crn at line 4\nError: cannot apply access .foo to String\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nmock.example.consumer { nested = { k = \"x-${r.name.foo}\" } }\n"
+    }
+  },
+  "local_module_argument": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./x.crn at line 5\nError: cannot apply access .foo to String\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "mod/main.crn": "arguments { a: String }\nmock.example.consumer { plain = a }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet mod = use { source = './mod' }\nlet inst = mod { a = \"x-${r.name.foo}\" }\n"
+    }
+  },
+  "local_module_attribute": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./mod/main.crn at line 3\nError: cannot apply access .bar to String\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "mod/main.crn": "arguments { a: String }\nlet t = mock.test.resource { name = 't' tags = { k = 'v' } }\nattributes { o = \"z-${t.name.bar}\" }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet mod = use { source = './mod' }\nlet inst = mod { a = 'ok' }\n"
+    }
+  },
+  "local_module_body": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./mod/main.crn at line 3\nError: cannot apply access .foo to String\nError: mod: mock.example.consumer.<pending>: cannot apply access .foo to String\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "mod/main.crn": "arguments { a: String }\nlet t = mock.test.resource { name = 't' tags = { k = 'v' } }\nmock.example.consumer { plain = \"x-${t.name.foo}\" }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet mod = use { source = './mod' }\nlet inst = mod { a = 'ok' }\n"
+    }
+  },
+  "local_module_literal_argument_access": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./mod/main.crn at line 2\nError: cannot apply access .foo to String\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "mod/main.crn": "arguments { a: String }\nmock.example.consumer { plain = \"x-${a.foo}\" }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet mod = use { source = './mod' }\nlet inst = mod { a = 'ok' }\n"
+    }
+  },
+  "local_module_map": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./mod/main.crn at line 3\nError: cannot apply access .zz to String\nError: mod: mock.example.consumer.<pending>: cannot apply access .zz to String\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "mod/main.crn": "arguments { a: String }\nlet t = mock.test.resource { name = 't' tags = { k = 'v' } }\nmock.example.consumer { plain = \"x-${t.tags.k.zz}\" }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet mod = use { source = './mod' }\nlet inst = mod { a = 'ok' }\n"
+    }
+  },
+  "local_module_upstream_argument_access": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./mod/main.crn at line 2\nError: cannot apply access .foo to String\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "mod/main.crn": "arguments { a: String }\nmock.example.consumer { plain = \"x-${a.foo}\" }\n",
+      "up/exports.crn": "exports { s = 'ok' }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nlet mod = use { source = './mod' }\nlet inst = mod { a = up.s }\n"
+    }
+  },
+  "local_read_field": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./x.crn at line 4\nError: cannot apply access .foo to String\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet ds = read mock.iam.Roles { name_regex = \"x-${r.name.foo}\" }\n"
+    }
+  },
+  "local_read_unknown": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./x.crn at line 4\nError: unknown attribute `nope` on `r`\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet ds = read mock.iam.Roles { name_regex = \"a-${r.nope}\" }\n"
+    }
+  },
+  "local_secret": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./x.crn at line 4\nError: invalid value inside secret(...)\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nmock.example.consumer { plain = secret(\"x-${r.nope}\") }\n"
+    }
+  },
+  "local_two_anonymous_unknown_export": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: mock.example.consumer.<pending>: upstream_state `up` does not export `nope`.\nError: mock.example.consumer.<pending>: upstream_state `up` does not export `nope`.\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'ok' }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nmock.example.consumer { plain = up.nope }\nmock.example.consumer { plain = up.nope }\n"
+    }
+  },
+  "local_two_unknown": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: Undefined identifier `zzz`. In-scope names: r, role (let / upstream_state / read / module / function / for / fn / arguments)\nError: ./x.crn at line 4\nError: unknown attribute `nope` on `r`\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nmock.example.consumer { plain = \"a-${r.nope}-${zzz.q}\" }\n"
+    }
+  },
+  "local_unknown": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./x.crn at line 4\nError: unknown attribute `nope` on `r`\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nmock.example.consumer { plain = \"a-${r.nope}\" }\n"
+    }
+  },
+  "local_unused_let": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./x.crn at line 4\nError: cannot apply access .foo to String\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet v = \"x-${r.name.foo}\"\n"
+    }
+  },
+  "local_upper": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: ./x.crn at line 4\nError: cannot apply access .foo to String\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nmock.example.consumer { plain = upper(\"x-${r.name.foo}\") }\n"
+    }
+  },
+  "map_pipeline": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_6ceb020935d510c8\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nmock.example.consumer { list = up.ll |> map(\".name\") }\n"
+    }
+  },
+  "map_selector": {
+    "expected": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Validating...\n\u2713 3 resources validated successfully.\n  \u2022 mock.test.resource.r\n  \u2022 mock.iam.Role.role\n  \u2022 mock.example.consumer.mock_example_consumer_6ceb020935d510c8\n\u26a0 Unused let binding 'r'. Consider using an anonymous resource instead.\n\u26a0 Unused let binding 'role'. Consider using an anonymous resource instead.\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'text' d: String = 'text' l = ['a', 'b'] ll = [{ name = 'a' n = 'x' }, { name = 'b' n = 'y' }] selector = '.name' e = [] em = {} }\n",
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { k = 'v' } }\nlet role = mock.iam.Role { role_name = 'role' max_session_duration = 5 }\nlet up = upstream_state { source = './up' }\nmock.example.consumer { list = map(\".name\", up.ll) }\n"
+    }
+  },
+  "provider_secret_export": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: Provider 'aws' has no source configured. Add `source = 'carina-rs/aws'` for a registry provider, or `source = 'github.com/owner/repo'` for a direct GitHub source.\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'ok' }\n",
+      "x.crn": "provider aws { label = secret(up.nope) }\nlet up = upstream_state { source = './up' }\n"
+    }
+  },
+  "provider_secret_subscript": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: Provider 'aws' has no source configured. Add `source = 'carina-rs/aws'` for a registry provider, or `source = 'github.com/owner/repo'` for a direct GitHub source.\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'ok' }\n",
+      "x.crn": "provider aws { label = secret(up['k']) }\nlet up = upstream_state { source = './up' }\n"
+    }
+  },
+  "provider_unknown": {
+    "expected": {
+      "exit": 1,
+      "stderr": "Error: Undefined identifier `zzz`. In-scope names: up (let / upstream_state / read / module / function / for / fn / arguments)\nError: Provider 'aws' has no source configured. Add `source = 'carina-rs/aws'` for a registry provider, or `source = 'github.com/owner/repo'` for a direct GitHub source.\n",
+      "stdout": "Validating...\n"
+    },
+    "files": {
+      "up/exports.crn": "exports { s = 'ok' }\n",
+      "x.crn": "provider aws { label = zzz.q }\nlet up = upstream_state { source = './up' }\n"
+    }
+  },
+  "local_multiple_nested": {
+    "files": {
+      "x.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' }\nmock.example.consumer { plain = \"x ${r.lifecycle_configuration.zzz} ${r.rules[0].q}\" }\n"
+    },
+    "expected": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: ./x.crn at line 3\nError: unknown attribute `lifecycle_configuration.zzz` on `r`\n"
+    }
+  },
+  "local_known_selector_mixed_map": {
+    "files": {
+      "main.crn": "provider mock {}\nlet children = for (_, item) in ['a'] { mock.test.resource { name = item } }\nlet o = mock.test.resource { name = 'y' tags = { a = children[0].name, d = 1 } }\n"
+    },
+    "expected": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: ./main.crn at line 3\nError: expected String, got Int\nError: ./main.crn at line 3\nError: expected String, got Int\n"
+    }
+  },
+  "local_known_selector_mixed_map_module": {
+    "files": {
+      "main.crn": "provider mock {}\nlet m = use { source = './internal' }\nlet instance = m { value = 'q' }\n",
+      "internal/arguments.crn": "arguments { value: String }\n",
+      "internal/main.crn": "let children = for (_, item) in ['a'] { mock.test.resource { name = item } }\nlet o = mock.test.resource { name = 'y' tags = { a = children[0].name, d = 1 } }\n"
+    },
+    "expected": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: ./internal/main.crn at line 2\nError: expected String, got Int\nError: ./internal/main.crn at line 2\nError: expected String, got Int\n"
+    }
+  },
+  "local_values_type_error": {
+    "files": {
+      "main.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { a = 'x' } }\nmock.example.consumer { plain = values(r.tags) }\n"
+    },
+    "expected": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: ./main.crn at line 3\nError: expected String, got collection\n"
+    }
+  },
+  "local_length_type_error": {
+    "files": {
+      "main.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { a = 'x' } }\nmock.example.consumer { plain = length(r.tags) }\n"
+    },
+    "expected": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: ./main.crn at line 3\nError: expected String, got Int\n"
+    }
+  },
+  "local_list_type_error": {
+    "files": {
+      "main.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { a = 'x' } }\nmock.example.consumer { plain = [r.name, 'x'] }\n"
+    },
+    "expected": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: ./main.crn at line 3\nError: expected String, got list(String)\n"
+    }
+  },
+  "local_map_type_error": {
+    "files": {
+      "main.crn": "provider mock {}\nlet r = mock.test.resource { name = 'r' tags = { a = 'x' } }\nmock.example.consumer { plain = { a = r.name, b = 'x' } }\n"
+    },
+    "expected": {
+      "exit": 1,
+      "stdout": "Validating...\n",
+      "stderr": "Error: ./main.crn at line 3\nError: expected String, got map(String)\n"
+    }
+  }
+}

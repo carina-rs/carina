@@ -279,6 +279,10 @@ pub struct ExpressionLocation {
 }
 
 impl ExpressionLocation {
+    pub(crate) fn instance(&self) -> &ExpressionInstance {
+        &self.instance
+    }
+
     pub fn declaration(&self) -> &DeclarationLocation {
         &self.authored
     }
@@ -542,8 +546,8 @@ impl<P: ValueKind, B: BindingAddress> AuthoredExpr<P, B> {
             | ExprKind::Integer { .. }
             | ExprKind::Convert { .. }
             | ExprKind::Coalesce
-            | ExprKind::Element
-            | ExprKind::Iterable
+            | ExprKind::Element { .. }
+            | ExprKind::Iterable(_)
             | ExprKind::Resource { .. }
             | ExprKind::Sink { .. }
             | ExprKind::If
@@ -553,6 +557,53 @@ impl<P: ValueKind, B: BindingAddress> AuthoredExpr<P, B> {
             | ExprKind::DynamicAccess
             | ExprKind::ModuleCall
             | ExprKind::Boolean
+            | ExprKind::TypeBoundary(_)
+            | ExprKind::Export
+            | ExprKind::Declaration
+            | ExprKind::RequireCondition
+            | ExprKind::ProviderDeclaration
+            | ExprKind::Unsupported(_) => false,
+        }
+    }
+    fn is_reference_path(&self) -> bool {
+        match &self.kind {
+            ExprKind::Binding { .. } | ExprKind::Reference { .. } => true,
+            ExprKind::Alias
+            | ExprKind::Parens
+            | ExprKind::Definition
+            | ExprKind::Access(_)
+            | ExprKind::DynamicAccess => self
+                .children
+                .first()
+                .is_some_and(|child| child.authored.is_reference_path()),
+            ExprKind::Scalar(_)
+            | ExprKind::Parameter(_)
+            | ExprKind::LoopSlot(_)
+            | ExprKind::UntypedParameter
+            | ExprKind::List
+            | ExprKind::Map(_)
+            | ExprKind::NestedBlock { .. }
+            | ExprKind::Interpolation { .. }
+            | ExprKind::EmptyInterpolation
+            | ExprKind::Secret
+            | ExprKind::Call(_)
+            | ExprKind::Function { .. }
+            | ExprKind::Sequence
+            | ExprKind::Integer { .. }
+            | ExprKind::Convert { .. }
+            | ExprKind::Coalesce
+            | ExprKind::Element { .. }
+            | ExprKind::Iterable(_)
+            | ExprKind::Resource { .. }
+            | ExprKind::Sink { .. }
+            | ExprKind::If
+            | ExprKind::For { .. }
+            | ExprKind::Wait
+            | ExprKind::Compose
+            | ExprKind::ModuleCall
+            | ExprKind::Boolean
+            | ExprKind::TypeBoundary(_)
+            | ExprKind::Export
             | ExprKind::Declaration
             | ExprKind::RequireCondition
             | ExprKind::ProviderDeclaration
@@ -657,8 +708,11 @@ pub(crate) enum ExprKind<B: BindingAddress> {
     Alias,
     Parens,
     Definition,
-    Element,
-    Iterable,
+    Element {
+        binding: String,
+        collection: crate::upstream_exports::ForIterableBindingKind,
+    },
+    Iterable(crate::validation::upstream_assignment::UpstreamShapeRequirement),
     Resource {
         provider: String,
         resource_type: String,
@@ -678,6 +732,8 @@ pub(crate) enum ExprKind<B: BindingAddress> {
     DynamicAccess,
     ModuleCall,
     Boolean,
+    TypeBoundary(TypeExpr),
+    Export,
     Declaration,
     ProviderDeclaration,
     Unsupported(String),
@@ -750,8 +806,8 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
             | ExprKind::Access(_)
             | ExprKind::Integer { .. }
             | ExprKind::Coalesce
-            | ExprKind::Element
-            | ExprKind::Iterable
+            | ExprKind::Element { .. }
+            | ExprKind::Iterable(_)
             | ExprKind::Resource { .. }
             | ExprKind::Sink { .. }
             | ExprKind::If
@@ -761,6 +817,8 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
             | ExprKind::DynamicAccess
             | ExprKind::ModuleCall
             | ExprKind::Boolean
+            | ExprKind::TypeBoundary(_)
+            | ExprKind::Export
             | ExprKind::Declaration
             | ExprKind::ProviderDeclaration
             | ExprKind::Unsupported(_)
@@ -836,8 +894,14 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
             ExprKind::Alias => ExprKind::Alias,
             ExprKind::Parens => ExprKind::Parens,
             ExprKind::Definition => ExprKind::Definition,
-            ExprKind::Element => ExprKind::Element,
-            ExprKind::Iterable => ExprKind::Iterable,
+            ExprKind::Element {
+                binding,
+                collection,
+            } => ExprKind::Element {
+                binding: binding.clone(),
+                collection,
+            },
+            ExprKind::Iterable(shape) => ExprKind::Iterable(shape),
             ExprKind::Resource {
                 provider,
                 resource_type,
@@ -863,6 +927,8 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
             ExprKind::DynamicAccess => ExprKind::DynamicAccess,
             ExprKind::ModuleCall => ExprKind::ModuleCall,
             ExprKind::Boolean => ExprKind::Boolean,
+            ExprKind::TypeBoundary(ty) => ExprKind::TypeBoundary(ty),
+            ExprKind::Export => ExprKind::Export,
             ExprKind::Declaration => ExprKind::Declaration,
             ExprKind::ProviderDeclaration => ExprKind::ProviderDeclaration,
             ExprKind::Unsupported(rule) => ExprKind::Unsupported(rule),
@@ -1211,6 +1277,9 @@ impl<B: BindingAddress> Expressions<B> {
 
     pub fn roots(&self) -> &[ExprValue<ParserPlaceholder, B>] {
         &self.roots
+    }
+    pub(crate) fn reference_roots(&self) -> impl Iterator<Item = &ExprValue<ParserPlaceholder, B>> {
+        self.definitions.values().chain(&self.roots)
     }
 
     pub(crate) fn authored_binding_name(&self, binding: &B) -> Option<&RelativeBindingName> {
@@ -1605,7 +1674,7 @@ impl<'a, E, D, B: BindingAddress> JudgedFile<'a, E, D, B> {
         );
         function_promises::check(
             self.file.parser_binding_metadata.syntax().expressions(),
-            self.report(),
+            bindings.consumer_expression_report(),
             bindings,
             &values,
         )
@@ -1670,19 +1739,7 @@ pub(crate) fn judge_configuration<
     D: super::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
     prepare_slots(file, schemas);
-    let inferred_exports = file
-        .export_params
-        .iter()
-        .filter(|parameter| parameter.type_expr_opt().is_none())
-        .filter_map(|parameter| parameter.value_location().cloned())
-        .collect::<Vec<_>>();
-    let mut report = judgement::judge_expressions_with_export_owners(
-        file,
-        schemas,
-        config,
-        None,
-        &inferred_exports,
-    );
+    let mut report = judgement::judge_expressions_with_upstream(file, schemas, config, None);
     for parameter in &file.export_params {
         if let (Some(sink), Some(location)) =
             (parameter.type_expr_opt(), parameter.value_location())
@@ -2024,8 +2081,8 @@ fn node_at_with_roles(
         | ExprKind::EmptyInterpolation
         | ExprKind::Coalesce
         | ExprKind::Function { .. }
-        | ExprKind::Element
-        | ExprKind::Iterable
+        | ExprKind::Element { .. }
+        | ExprKind::Iterable(_)
         | ExprKind::Resource { .. }
         | ExprKind::If
         | ExprKind::For { .. }
@@ -2033,6 +2090,8 @@ fn node_at_with_roles(
         | ExprKind::Compose
         | ExprKind::ModuleCall
         | ExprKind::Boolean
+        | ExprKind::TypeBoundary(_)
+        | ExprKind::Export
         | ExprKind::Declaration
         | ExprKind::RequireCondition
         | ExprKind::ProviderDeclaration
@@ -2743,7 +2802,9 @@ fn compile_remaining_form(
                 value = node(&pair, kind, operands, file, source);
             }
             let kind = if pair.as_rule() == Rule::for_iterable {
-                ExprKind::Iterable
+                ExprKind::Iterable(
+                    crate::validation::upstream_assignment::UpstreamShapeRequirement::Collection,
+                )
             } else {
                 ExprKind::Alias
             };
@@ -3021,7 +3082,23 @@ fn compile_remaining_form(
             let iterable_pair = parts.next().expect("loop iterable");
             let iterable_text =
                 super::AuthoredExpressionText::redact(iterable_pair.clone(), Some(file));
-            let iterable = compile(iterable_pair, file, source, scope, captures);
+            let compiled = compile(iterable_pair.clone(), file, source, scope, captures);
+            let shape = match &binding_form {
+                super::ForBinding::Map(_, _) => {
+                    crate::validation::upstream_assignment::UpstreamShapeRequirement::Map
+                }
+                super::ForBinding::Simple(_) | super::ForBinding::Indexed(_, _) => {
+                    crate::validation::upstream_assignment::UpstreamShapeRequirement::Collection
+                }
+            };
+            let iterable = node(
+                &iterable_pair,
+                ExprKind::Iterable(shape),
+                compiled.authored.children.clone(),
+                file,
+                source,
+            );
+            captures.insert(ParseNodeKey::of(&iterable_pair), iterable.clone());
             let mut scope = scope.clone();
             let pattern = binding.into_inner().next().expect("loop pattern");
             let names = pattern.clone().into_inner().collect::<Vec<_>>();
@@ -3029,10 +3106,22 @@ fn compile_remaining_form(
                 if name.as_str() == "_" {
                     continue;
                 }
-                let kind = match (pattern.as_rule(), index) {
-                    (Rule::for_indexed_binding, 0) => ExprKind::LoopSlot(TypeExpr::Int),
-                    (Rule::for_map_binding, 0) => ExprKind::LoopSlot(TypeExpr::String),
-                    _ => ExprKind::Element,
+                let kind = if index == 0 && pattern.as_rule() == Rule::for_indexed_binding {
+                    ExprKind::LoopSlot(TypeExpr::Int)
+                } else if index == 0 && pattern.as_rule() == Rule::for_map_binding {
+                    ExprKind::LoopSlot(TypeExpr::String)
+                } else {
+                    ExprKind::Element {
+                        binding: name.as_str().into(),
+                        collection: match &binding_form {
+                            super::ForBinding::Map(_, _) => {
+                                crate::upstream_exports::ForIterableBindingKind::Map
+                            }
+                            super::ForBinding::Simple(_) | super::ForBinding::Indexed(_, _) => {
+                                crate::upstream_exports::ForIterableBindingKind::List
+                            }
+                        },
+                    }
                 };
                 scope.insert(
                     name.as_str().to_string(),
@@ -3202,7 +3291,26 @@ fn compile_remaining_form(
                 .filter(|part| part.as_rule() == Rule::expression)
                 .map(|part| compile(part, file, source, scope, captures))
                 .collect();
-            node(&pair, ExprKind::Declaration, values, file, source)
+            let boundary = if matches!(pair.as_rule(), Rule::exports_param | Rule::attributes_param)
+            {
+                pair.clone()
+                    .into_inner()
+                    .find(|part| part.as_rule() == Rule::type_expr)
+                    .and_then(|annotation| {
+                        super::parse_type_expr_str(
+                            annotation.as_str(),
+                            &super::ProviderContext::new(crate::EnvironmentSnapshot::new([])),
+                        )
+                    })
+            } else {
+                None
+            };
+            let kind = match boundary {
+                Some(ty) => ExprKind::TypeBoundary(ty),
+                None if pair.as_rule() == Rule::exports_param => ExprKind::Export,
+                None => ExprKind::Declaration,
+            };
+            node(&pair, kind, values, file, source)
         }
         Rule::module_call => node(&pair, ExprKind::ModuleCall, children(), file, source),
         Rule::nested_block => {
@@ -3401,15 +3509,16 @@ fn access_step(pair: Pair<'_, Rule>) -> Option<PathSegment> {
 }
 
 use judgement::ConversionEvidence;
+#[cfg(test)]
+pub(crate) use judgement::judge_expressions;
 pub(in crate::parser) use judgement::unjudged as missing_judgement;
 pub(crate) use judgement::{AdmissionContext, admit_ordinary_with_context, admit_with_context};
 pub use judgement::{
-    CollectionKind, ExpressionAdmission, ExpressionCheckOwner, ExpressionReport,
-    FunctionBodyLoopScopeFinding, JudgedExpr, JudgedExprData, NoConversion, NoTypeProjection,
-    OrdinaryJudgedExpr, ProviderAuthorityUnavailable, SinkJudgedExpr, TypeProjection,
-    admit_expression,
+    CollectionKind, ExpressionAdmission, ExpressionReport, FunctionBodyLoopScopeFinding,
+    JudgedExpr, JudgedExprData, NoConversion, NoTypeProjection, OrdinaryJudgedExpr,
+    ProviderAuthorityUnavailable, SinkJudgedExpr, TypeProjection, admit_expression,
 };
-pub(crate) use judgement::{judge_expressions, judge_expressions_with_upstream};
+pub(crate) use judgement::{infer_expressions, judge_expressions_with_upstream};
 /// One authored loop's iterable evidence, independent of expansion timing.
 pub(crate) struct AuthoredForIterable<'a> {
     pub binding: &'a super::ForBinding,
@@ -3583,37 +3692,24 @@ mod judgement {
         }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum FailureOwner {
-        Expression,
-        Boundary,
-        BindingIndex,
-        BindingScope,
-        Reported,
-    }
-
     #[derive(Debug, Clone, PartialEq)]
     enum ExprJudgement {
         Typed {
             ty: TypeExpr,
             kind: InferredKind,
-            owner: FailureOwner,
         },
         Failed {
             error: InferenceError,
-            owner: FailureOwner,
         },
         // A valid source type rejected at this authored sink. Keeping the source
         // lets the diagnostic owner describe it without re-inferring a value.
         Rejected {
             source: Box<ExprJudgement>,
             error: InferenceError,
-            owner: FailureOwner,
         },
         ValueDependent {
             reason: NotInferableReason,
             shape: Option<(CollectionKind, Classification)>,
-            owner: FailureOwner,
         },
         AuthorityUnavailable(ProviderAuthorityUnavailable),
         Declaration,
@@ -3685,17 +3781,17 @@ mod judgement {
     }
     #[derive(Debug, Clone)]
     struct InferredExpr {
-        data: Arc<JudgedExprData>,
+        data: Arc<ExpressionFacts>,
     }
     impl From<&JudgedExpr> for InferredExpr {
         fn from(expression: &JudgedExpr) -> Self {
             Self {
-                data: expression.data.clone(),
+                data: expression.data.facts.clone(),
             }
         }
     }
     impl std::ops::Deref for InferredExpr {
-        type Target = JudgedExprData;
+        type Target = ExpressionFacts;
         fn deref(&self) -> &Self::Target {
             &self.data
         }
@@ -3853,7 +3949,6 @@ mod judgement {
 
     #[derive(Debug, Clone, PartialEq)]
     enum BodyPublication<B: BindingAddress> {
-        Selector(Located<InferenceError>),
         Reference(Located<DemandedBodyReference<B>>),
     }
 
@@ -3879,12 +3974,11 @@ mod judgement {
         }
     }
 
-    #[doc(hidden)]
+    /// Static facts computed before the node's source evidence is sealed.
     #[derive(Clone)]
-    pub struct JudgedExprData {
+    pub struct ExpressionFacts {
         diagnostic_scope: DiagnosticScope,
         origin: Option<ExpressionLocation>,
-        boundary_owner: Option<Arc<DeclarationLocation>>,
         judgement: ExprJudgement,
         authority: Option<Arc<super::super::ProviderContext>>,
         coalesce: Option<Arc<[JudgedExpr; 2]>>,
@@ -3894,9 +3988,27 @@ mod judgement {
         fields: Arc<crate::parser::ConfigurationAttributes<JudgedExpr>>,
         converted: Option<Arc<conversion::ConversionTypeJudgement>>,
         structural_source: bool,
-        upstream_source: Option<crate::validation::upstream_assignment::UpstreamAssignmentSource>,
+        upstream_site: UpstreamUseSite,
+        value_declaration: Option<TypeExpr>,
         selector_failure: Option<LoopSelectorFailure>,
         static_source: Option<Arc<StaticSourceReceipt>>,
+    }
+
+    #[derive(Clone)]
+    pub struct JudgedExprData {
+        facts: Arc<ExpressionFacts>,
+        upstream: crate::validation::upstream_assignment::UpstreamProvenance,
+    }
+    impl std::ops::Deref for JudgedExprData {
+        type Target = ExpressionFacts;
+        fn deref(&self) -> &Self::Target {
+            &self.facts
+        }
+    }
+    impl std::ops::DerefMut for JudgedExprData {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            Arc::make_mut(&mut self.facts)
+        }
     }
 
     impl std::fmt::Debug for JudgedExprData {
@@ -3907,7 +4019,6 @@ mod judgement {
             formatter
                 .debug_struct("JudgedExprData")
                 .field("origin", &self.origin)
-                .field("boundary_owner", &self.boundary_owner)
                 .field("judgement", &self.judgement)
                 .field("selector_failure", &self.selector_failure)
                 .field("authority", &self.authority)
@@ -3920,13 +4031,13 @@ mod judgement {
         }
     }
 
-    impl PartialEq for JudgedExprData {
+    impl PartialEq for ExpressionFacts {
         fn eq(&self, other: &Self) -> bool {
             self.diagnostic_scope == other.diagnostic_scope
                 && self.origin == other.origin
-                && self.boundary_owner == other.boundary_owner
                 && self.judgement == other.judgement
-                && self.upstream_source == other.upstream_source
+                && self.upstream_site == other.upstream_site
+                && self.value_declaration == other.value_declaration
                 && self.selector_failure == other.selector_failure
                 && match (&self.authority, &other.authority) {
                     (Some(left), Some(right)) => Arc::ptr_eq(left, right),
@@ -3941,6 +4052,22 @@ mod judgement {
         }
     }
 
+    impl PartialEq for JudgedExprData {
+        fn eq(&self, other: &Self) -> bool {
+            self.facts == other.facts && self.upstream == other.upstream
+        }
+    }
+    impl std::fmt::Debug for ExpressionFacts {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            if self.diagnostic_scope.is_secret() {
+                f.write_str(crate::schema::SECRET_VALUE_MASK)
+            } else {
+                f.debug_struct("ExpressionFacts")
+                    .field("judgement", &self.judgement)
+                    .finish_non_exhaustive()
+            }
+        }
+    }
     impl std::ops::Deref for JudgedExpr {
         type Target = JudgedExprData;
         fn deref(&self) -> &Self::Target {
@@ -3948,11 +4075,267 @@ mod judgement {
         }
     }
 
+    #[derive(Debug, Clone, PartialEq)]
+    enum UpstreamUseSite {
+        Boundary,
+        ResourceAttribute(String),
+    }
+    impl UpstreamUseSite {
+        fn site(&self) -> crate::validation::upstream_assignment::UpstreamAssignmentSite<'_> {
+            use crate::validation::upstream_assignment::UpstreamAssignmentSite;
+            match self {
+                Self::Boundary => UpstreamAssignmentSite::Boundary,
+                Self::ResourceAttribute(attribute) => {
+                    UpstreamAssignmentSite::ResourceAttribute(attribute)
+                }
+            }
+        }
+    }
+    enum UpstreamDerivation<'a> {
+        Follow(&'a JudgedExpr),
+        Returned(&'a JudgedExpr),
+        ElementAlternative(&'a crate::validation::upstream_assignment::UpstreamProvenance),
+        Element(
+            &'a JudgedExpr,
+            &'a str,
+            crate::upstream_exports::ForIterableBindingKind,
+        ),
+        DynamicElement(&'a JudgedExpr),
+        Path(&'a JudgedExpr, &'a [PathSegment]),
+        Alternatives(&'a [JudgedExpr]),
+        UsePath(
+            crate::validation::upstream_assignment::UpstreamProvenance,
+            String,
+        ),
+        Computed {
+            children: &'a [JudgedExpr],
+            result: Result<&'a TypeExpr, InferenceIssue>,
+            operation: crate::validation::upstream_assignment::UpstreamComputation,
+        },
+        ConversionBoundary(&'a JudgedExpr),
+        DeclaredBoundary(&'a [JudgedExpr], &'a TypeExpr),
+    }
+    enum NodeSource<'a> {
+        Leaf,
+        Derived(UpstreamDerivation<'a>),
+    }
+    impl NodeSource<'_> {
+        fn apply(
+            self,
+            data: &mut ExpressionFacts,
+        ) -> crate::validation::upstream_assignment::UpstreamProvenance {
+            use crate::validation::upstream_assignment::UpstreamProvenance as P;
+            let derivation = match self {
+                Self::Leaf => return P::Local,
+                Self::Derived(derivation) => derivation,
+            };
+
+            match derivation {
+                UpstreamDerivation::Follow(source) => source.upstream.clone(),
+                UpstreamDerivation::Returned(source) => source.upstream.returned(),
+                UpstreamDerivation::ElementAlternative(source) => source.clone(),
+                UpstreamDerivation::Element(source, binding, collection) => match collection {
+                    crate::upstream_exports::ForIterableBindingKind::List => {
+                        source.element_provenance()
+                    }
+                    crate::upstream_exports::ForIterableBindingKind::Map => {
+                        source.upstream.map_element()
+                    }
+                }
+                .at_use(binding.into()),
+                UpstreamDerivation::DynamicElement(source) => source.element_provenance(),
+                UpstreamDerivation::Path(source, steps) => {
+                    if matches!(
+                        source.judgement,
+                        ExprJudgement::Typed {
+                            kind: InferredKind::Reference(_),
+                            ..
+                        }
+                    ) && let ExprJudgement::Typed { kind, .. } = &mut data.judgement
+                    {
+                        *kind = InferredKind::Reference(kind.knowledge());
+                    }
+                    source.upstream.selected(steps)
+                }
+                UpstreamDerivation::Alternatives(children) => {
+                    P::merged(children.iter().map(|child| &child.upstream))
+                }
+                UpstreamDerivation::UsePath(source, path) => source.at_use(path),
+                UpstreamDerivation::Computed {
+                    children,
+                    result,
+                    operation,
+                } => {
+                    use crate::validation::upstream_assignment::UpstreamComputation as C;
+                    if matches!(operation, C::Builtin(_))
+                        && children
+                            .iter()
+                            .any(|child| child.diagnostic_scope.is_secret())
+                    {
+                        data.diagnostic_scope = DiagnosticScope::Secret;
+                    }
+                    let result = result.ok().cloned().or_else(|| match &operation {
+                        C::Builtin(Some(builtin)) => builtin_result_type(*builtin, children),
+                        C::Builtin(None) | C::BuiltinResult(_) => None,
+                        C::Interpolation => Some(TypeExpr::String),
+                        C::Integer => Some(TypeExpr::Int),
+                        C::List | C::Map(_) | C::Opaque | C::Selected(_) | C::Element => {
+                            structural_result_type(data)
+                        }
+                    });
+                    let mut provenance = match P::computed(
+                        children.iter().map(|child| &child.upstream),
+                        result.clone(),
+                        operation.clone(),
+                    ) {
+                        P::Local => return P::Local,
+                        upstream @ P::Upstream(_) => upstream,
+                    };
+                    let output_parts = match &operation {
+                        C::Builtin(Some(crate::builtins::Builtin::Function(
+                            crate::builtins::BuiltinFunction::concat,
+                        ))) => collection_result_parts(children.iter().rev()),
+                        C::Builtin(Some(crate::builtins::Builtin::Function(
+                            crate::builtins::BuiltinFunction::values,
+                        ))) => children.first().and_then(map_result_parts),
+                        C::Builtin(Some(crate::builtins::Builtin::Function(
+                            crate::builtins::BuiltinFunction::flatten,
+                        ))) => children.first().and_then(flatten_result_parts),
+                        C::Builtin(Some(crate::builtins::Builtin::Secret))
+                        | C::Builtin(Some(crate::builtins::Builtin::Function(_)))
+                        | C::Builtin(None)
+                        | C::BuiltinResult(_)
+                        | C::List
+                        | C::Map(_)
+                        | C::Interpolation
+                        | C::Integer
+                        | C::Opaque
+                        | C::Selected(_)
+                        | C::Element => None,
+                    };
+                    if matches!(
+                        operation,
+                        C::Builtin(Some(crate::builtins::Builtin::Function(
+                            crate::builtins::BuiltinFunction::lookup,
+                        )))
+                    ) && let Some(map) = children.first()
+                        && let Some((mut values, members)) = map_result_parts(map)
+                        && let Some(fallback) = children.get(2)
+                    {
+                        values.extend(members);
+                        values.push(fallback.clone());
+                        let values = values
+                            .iter()
+                            .map(|value| result_value_view(value, children, &operation))
+                            .collect::<Vec<_>>();
+                        provenance = P::merged(values.iter().map(|value| &value.upstream));
+                        data.alternatives = Arc::new(values);
+                    }
+                    let has_output_parts = output_parts.is_some();
+                    if let Some((elements, members)) = output_parts {
+                        let elements = elements
+                            .iter()
+                            .map(|value| result_value_view(value, children, &operation))
+                            .collect::<Vec<_>>();
+                        let members = members
+                            .iter()
+                            .map(|value| result_value_view(value, children, &operation))
+                            .collect::<Vec<_>>();
+                        provenance = P::computed(
+                            elements.iter().chain(&members).map(|value| &value.upstream),
+                            result.clone(),
+                            C::List,
+                        );
+                        data.elements = Arc::new(elements);
+                        data.member = if members.is_empty() {
+                            None
+                        } else {
+                            Some(Arc::new(alternatives_following_sources(
+                                members
+                                    .iter()
+                                    .map(|member| structural_result_type(&member.facts))
+                                    .collect::<Option<Vec<_>>>()
+                                    .and_then(union_result_types)
+                                    .ok_or(InferenceIssue::NotInferable(
+                                        NotInferableReason::MissingValue,
+                                    )),
+                                &members,
+                            )))
+                        };
+                    }
+                    match &provenance {
+                        P::Local => {}
+                        P::Upstream(_) => {
+                            if matches!(operation, C::Builtin(_))
+                                && let (Some(ty), ExprJudgement::ValueDependent { .. }) =
+                                    (&result, &data.judgement)
+                            {
+                                let kind = match ty {
+                                    TypeExpr::List(_) => {
+                                        InferredKind::List(Classification::Deferred)
+                                    }
+                                    TypeExpr::Map(_) => InferredKind::Map(Classification::Deferred),
+                                    _ => InferredKind::Ordinary(Classification::Deferred),
+                                };
+                                data.judgement = ExprJudgement::Typed {
+                                    ty: ty.clone(),
+                                    kind,
+                                };
+                                if !has_output_parts
+                                    && let TypeExpr::List(inner) | TypeExpr::Map(inner) = ty
+                                {
+                                    let member = data
+                                        .member
+                                        .as_deref()
+                                        .map(InferredExpr::from)
+                                        .unwrap_or_else(|| {
+                                            value_dependent("derived collection member")
+                                        });
+                                    data.member = Some(Arc::new(JudgedExpr::build(
+                                        member.data,
+                                        conversion::flow::JudgementEdges::Follow {
+                                            inherited: &conversion::flow::ConversionSources::empty(
+                                            ),
+                                            children,
+                                        },
+                                        NodeSource::Derived(UpstreamDerivation::Computed {
+                                            children,
+                                            result: Ok(inner),
+                                            operation: operation.clone(),
+                                        }),
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    provenance
+                }
+                UpstreamDerivation::ConversionBoundary(operand) => P::converted(&operand.upstream),
+                UpstreamDerivation::DeclaredBoundary(children, ty) => {
+                    data.value_declaration = Some(ty.clone());
+                    P::declared(children.iter().map(|child| &child.upstream))
+                }
+            }
+        }
+    }
     impl JudgedExpr {
+        pub(crate) fn upstream_evidence(&self) -> super::ScopedUpstreamAssignment<'_> {
+            super::ScopedUpstreamAssignment {
+                source: &self.upstream,
+                scope: self.diagnostic_scope,
+                judgement: self.static_type(),
+            }
+        }
+        fn element_provenance(&self) -> crate::validation::upstream_assignment::UpstreamProvenance {
+            self.upstream.element()
+        }
         fn build(
-            mut data: Arc<JudgedExprData>,
+            mut facts: Arc<ExpressionFacts>,
             edges: conversion::flow::JudgementEdges<'_>,
+            source: NodeSource<'_>,
         ) -> Self {
+            let upstream = source.apply(Arc::make_mut(&mut facts));
+            let mut data = Arc::new(JudgedExprData { facts, upstream });
             match &edges {
                 conversion::flow::JudgementEdges::Convert {
                     site,
@@ -4095,36 +4478,6 @@ mod judgement {
             &self.conversions
         }
 
-        fn sink_owner(&self, sink: &TypeExpr) -> FailureOwner {
-            if self
-                .authority
-                .as_ref()
-                .is_some_and(|config| self.for_sink(sink, config).requires_declared_assignment())
-                && self.static_type() == Ok(&TypeExpr::String)
-                && sink.is_string_shaped()
-                && !matches!(sink, TypeExpr::String)
-            {
-                return FailureOwner::Expression;
-            }
-            if let Some((_, owner)) = self.failure() {
-                return owner;
-            }
-            if let Some(branch) = self
-                .alternatives
-                .iter()
-                .find(|branch| admit_expression(branch, sink).is_err())
-            {
-                return branch.sink_owner(sink);
-            }
-            match self.check_owner() {
-                ExpressionCheckOwner::BindingIndex => FailureOwner::BindingIndex,
-                ExpressionCheckOwner::BindingScope => FailureOwner::BindingScope,
-                ExpressionCheckOwner::Reported => FailureOwner::Reported,
-                ExpressionCheckOwner::Expression if self.concrete() => FailureOwner::Boundary,
-                ExpressionCheckOwner::Expression => FailureOwner::Expression,
-            }
-        }
-
         pub(crate) fn contains_any_conversion(&self) -> bool {
             !self.conversions.is_empty()
         }
@@ -4205,17 +4558,10 @@ mod judgement {
         }
     }
 
-    trait InferenceMut: std::ops::Deref<Target = JudgedExprData> + Sized {
-        fn data_mut(&mut self) -> &mut JudgedExprData;
-        fn report_at(&mut self, owner: FailureOwner) {
-            match &mut self.data_mut().judgement {
-                ExprJudgement::Typed { owner: current, .. }
-                | ExprJudgement::Failed { owner: current, .. }
-                | ExprJudgement::Rejected { owner: current, .. }
-                | ExprJudgement::ValueDependent { owner: current, .. } => *current = owner,
-                ExprJudgement::AuthorityUnavailable(_) | ExprJudgement::Declaration => {}
-            }
-        }
+    trait InferenceMut: Sized {
+        fn facts(&self) -> &ExpressionFacts;
+        fn data_mut(&mut self) -> &mut ExpressionFacts;
+
         fn with_kind(mut self, kind: impl FnOnce(Classification) -> InferredKind) -> Self {
             self.set_kind(kind);
             self
@@ -4267,32 +4613,30 @@ mod judgement {
                 };
             }
         }
-        fn reject(&mut self, error: InferenceError, owner: FailureOwner) {
+        fn reject(&mut self, error: InferenceError) {
             self.data_mut().judgement = ExprJudgement::Rejected {
-                source: Box::new(self.judgement.clone()),
+                source: Box::new(self.facts().judgement.clone()),
                 error,
-                owner,
             };
-        }
-        fn mark_failed(&mut self, error: InferenceError, owner: FailureOwner) {
-            self.data_mut().judgement = ExprJudgement::Failed { error, owner };
-        }
-        fn owned_by_bindings(mut self) -> Self {
-            self.report_at(FailureOwner::BindingIndex);
-            self
         }
     }
     impl InferenceMut for JudgedExpr {
-        fn data_mut(&mut self) -> &mut JudgedExprData {
-            Arc::make_mut(&mut self.data)
+        fn facts(&self) -> &ExpressionFacts {
+            &self.data.facts
+        }
+        fn data_mut(&mut self) -> &mut ExpressionFacts {
+            Arc::make_mut(&mut Arc::make_mut(&mut self.data).facts)
         }
     }
     impl InferenceMut for InferredExpr {
-        fn data_mut(&mut self) -> &mut JudgedExprData {
+        fn facts(&self) -> &ExpressionFacts {
+            &self.data
+        }
+        fn data_mut(&mut self) -> &mut ExpressionFacts {
             Arc::make_mut(&mut self.data)
         }
     }
-    impl JudgedExprData {
+    impl ExpressionFacts {
         pub(crate) fn origin(&self) -> Option<&ExpressionLocation> {
             self.origin.as_ref()
         }
@@ -4319,10 +4663,11 @@ mod judgement {
         fn failed(&self) -> bool {
             self.failure().is_some()
         }
-        fn failure(&self) -> Option<(&InferenceError, FailureOwner)> {
+        fn failure(&self) -> Option<&InferenceError> {
             match &self.judgement {
-                ExprJudgement::Failed { error, owner }
-                | ExprJudgement::Rejected { error, owner, .. } => Some((error, *owner)),
+                ExprJudgement::Failed { error } | ExprJudgement::Rejected { error, .. } => {
+                    Some(error)
+                }
                 ExprJudgement::Typed { .. }
                 | ExprJudgement::ValueDependent { .. }
                 | ExprJudgement::AuthorityUnavailable(_)
@@ -4435,40 +4780,14 @@ mod judgement {
                 ExprJudgement::ValueDependent { shape: None, .. }
             )
         }
-        pub(crate) fn loop_selector_owns_failure(&self) -> bool {
-            self.selector_failure.is_some()
+        pub(crate) fn selector_error(&self) -> Option<&InferenceError> {
+            self.selector_failure.as_ref().and_then(|_| self.failure())
         }
-        pub(crate) fn reported_loop_selector_failure(&self) -> bool {
-            self.loop_selector_owns_failure()
-                && self.check_owner() == ExpressionCheckOwner::Reported
+
+        pub(crate) fn value_declaration(&self) -> Option<&TypeExpr> {
+            self.value_declaration.as_ref()
         }
-        /// The unannotated export owns this selector rejection. Other
-        /// boundary checks must not resolve its provisional value again.
-        pub fn export_inference_owns_failure(&self) -> bool {
-            self.loop_selector_owns_failure()
-                && matches!(self.failure(), Some((_, FailureOwner::Boundary)))
-        }
-        pub fn check_owner(&self) -> ExpressionCheckOwner {
-            match &self.judgement {
-                ExprJudgement::Failed { owner, .. }
-                | ExprJudgement::Rejected { owner, .. }
-                | ExprJudgement::Typed { owner, .. }
-                | ExprJudgement::ValueDependent { owner, .. } => match owner {
-                    FailureOwner::Expression | FailureOwner::Boundary => {
-                        ExpressionCheckOwner::Expression
-                    }
-                    FailureOwner::BindingIndex => ExpressionCheckOwner::BindingIndex,
-                    FailureOwner::BindingScope => ExpressionCheckOwner::BindingScope,
-                    FailureOwner::Reported => ExpressionCheckOwner::Reported,
-                },
-                ExprJudgement::AuthorityUnavailable(_) | ExprJudgement::Declaration => {
-                    ExpressionCheckOwner::Expression
-                }
-            }
-        }
-        pub fn boundary_owner(&self) -> Option<&DeclarationLocation> {
-            self.boundary_owner.as_deref()
-        }
+
         pub fn coalesce_operand(&self, index: usize) -> Result<&JudgedExpr, MissingEvidence> {
             self.coalesce
                 .as_ref()
@@ -4704,16 +5023,6 @@ mod judgement {
         KeyedGroup,
     }
 
-    /// The validator responsible for a diagnostic. This does not change
-    /// admission: failed and missing evidence remain errors at every sink.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum ExpressionCheckOwner {
-        Expression,
-        BindingIndex,
-        BindingScope,
-        Reported,
-    }
-
     /// Opaque proof that a provider schema is unavailable. Missing authored
     /// evidence cannot construct this token.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4804,7 +5113,7 @@ mod judgement {
         admit_ordinary_data(source.data, source.proof, sink, context, config)
     }
     mod static_admission;
-    use static_admission::{OrdinarySourceMode, StaticChild, StaticSourceMode};
+    use static_admission::{OrdinarySourceMode, SourceDestination, StaticChild, StaticSourceMode};
     fn admit_ordinary_data(
         expression: &JudgedExprData,
         no_conversion: NoConversion,
@@ -4817,7 +5126,10 @@ mod judgement {
             sink,
             context,
             config,
-            &mut OrdinarySourceMode(no_conversion),
+            &mut OrdinarySourceMode {
+                proof: no_conversion,
+                destination: SourceDestination::Annotation,
+            },
             None,
         )
     }
@@ -4835,6 +5147,49 @@ mod judgement {
             return Ok(mode.value_check());
         };
         let expression = expression.for_sink(sink, config);
+        if let ExprJudgement::Rejected { error, .. } = &expression.judgement {
+            return Err(error.clone().into());
+        }
+        use crate::validation::upstream_assignment::UpstreamAssignmentCheck;
+        let upstream = super::ScopedUpstreamAssignment {
+            source: &expression.upstream,
+            scope: expression.diagnostic_scope,
+            judgement: expression.static_type(),
+        };
+        let outcome = match crate::validation::resolve_type_expr(sink, config)
+            .ok()
+            .and_then(|resolved| crate::validation::lift_type_expr(&resolved))
+        {
+            Some(lifted) => upstream.check(
+                mode.upstream_sink(&lifted, declaration, config)?,
+                expression.upstream_site.site(),
+            ),
+            None => upstream.unavailable_sink(sink.to_string()),
+        };
+        match outcome {
+            UpstreamAssignmentCheck::ReferenceInvalid(_) => return Ok(mode.value_check()),
+            UpstreamAssignmentCheck::TypeChecked | UpstreamAssignmentCheck::Deferred => {}
+            UpstreamAssignmentCheck::Rejected(finding) => {
+                let finding = match &expression.upstream_site {
+                    UpstreamUseSite::Boundary => finding,
+                    UpstreamUseSite::ResourceAttribute(attribute) => {
+                        finding.at_resource_attribute(attribute.clone())
+                    }
+                };
+                return Err(InferenceError::UpstreamAssignment(Box::new(finding)).into());
+            }
+        }
+        if let ExprJudgement::Failed {
+            error:
+                error @ (InferenceError::InvalidAccess { .. }
+                | InferenceError::UnknownAttribute { .. }
+                | InferenceError::UnknownBinding { .. }
+                | InferenceError::FunctionBodyLoopScope(_)),
+        } = &expression.judgement
+        {
+            return Err(error.clone().into());
+        }
+
         let (ty, kind, concrete) = match &expression.judgement {
             ExprJudgement::Failed { error, .. } | ExprJudgement::Rejected { error, .. } => {
                 return Err(error.clone().into());
@@ -4861,21 +5216,6 @@ mod judgement {
                     ))
                 });
         }
-        if let Some(source) = &expression.upstream_source
-            && !(context == AdmissionContext::Resource
-                && expression.check_owner() == ExpressionCheckOwner::BindingIndex)
-        {
-            let resolved_sink = crate::validation::resolve_type_expr(sink, config)
-                .map_err(|error| InferenceError::TypeResolution { error })?;
-            if let Some(lifted) = crate::validation::lift_type_expr(&resolved_sink) {
-                source
-                    .check(
-                        lifted.assignment_sink(&config.custom_types),
-                        crate::validation::upstream_assignment::UpstreamAssignmentSite::Boundary,
-                    )
-                    .map_err(|finding| InferenceError::UpstreamAssignment(Box::new(finding)))?;
-            }
-        }
         if expression.is_value_dependent() {
             return Ok(mode.value_check());
         }
@@ -4887,15 +5227,6 @@ mod judgement {
             .transpose()
             .map_err(|error| InferenceError::TypeResolution { error })?;
         let ty = resolved_actual.as_ref();
-        if context == AdmissionContext::Resource
-            && matches!(kind, Some(InferredKind::Reference(_)))
-            && expression.check_owner() == ExpressionCheckOwner::BindingIndex
-        {
-            // Retain reference evidence for resource attribute admission. This
-            // expression pass has neither the destination descriptor nor the
-            // binding authority to decide that assignment a second time.
-            return Ok(mode.value_check());
-        }
         if context == AdmissionContext::Function
             && (matches!(ty, Some(TypeExpr::Ref(_)))
                 || (matches!(kind, Some(InferredKind::Reference(_)))
@@ -5230,6 +5561,9 @@ mod judgement {
             Arc<IndexMap<(ExpressionInstance, NodeId), Value<ParserPlaceholder, B>>>,
         findings: Arc<Vec<Located<InferenceError>>>,
         source_findings: Arc<Vec<Located<InferenceError>>>,
+        reference_findings: Arc<Vec<Located<InferenceError>>>,
+        upstream_findings:
+            Arc<Vec<Located<crate::validation::upstream_assignment::UpstreamAssignmentFinding>>>,
         demanded_body_references: Arc<Vec<Located<DemandedBodyReference<B>>>>,
         function_errors: Arc<Vec<Located<InferenceError>>>,
         operands: Arc<HashMap<ExpressionLocation, [JudgedExpr; 2]>>,
@@ -5252,6 +5586,7 @@ mod judgement {
                 && self.expressions == other.expressions
                 && self.findings == other.findings
                 && self.source_findings == other.source_findings
+                && self.reference_findings == other.reference_findings
                 && self.demanded_body_references == other.demanded_body_references
                 && self.function_errors == other.function_errors
                 && self.operands == other.operands
@@ -5309,6 +5644,8 @@ mod judgement {
                 projections: Arc::default(),
                 findings: Arc::default(),
                 source_findings: Arc::default(),
+                reference_findings: Arc::default(),
+                upstream_findings: Arc::default(),
                 demanded_body_references: Arc::default(),
                 function_errors: Arc::default(),
                 operands: Arc::default(),
@@ -5344,6 +5681,10 @@ mod judgement {
             Arc::make_mut(&mut self.findings).extend(Arc::unwrap_or_clone(other.findings));
             Arc::make_mut(&mut self.source_findings)
                 .extend(Arc::unwrap_or_clone(other.source_findings));
+            Arc::make_mut(&mut self.reference_findings)
+                .extend(Arc::unwrap_or_clone(other.reference_findings));
+            Arc::make_mut(&mut self.upstream_findings)
+                .extend(Arc::unwrap_or_clone(other.upstream_findings));
             Arc::make_mut(&mut self.demanded_body_references)
                 .extend(Arc::unwrap_or_clone(other.demanded_body_references));
             Arc::make_mut(&mut self.function_errors)
@@ -5435,6 +5776,8 @@ mod judgement {
                 ),
                 findings: self.findings.clone(),
                 source_findings: self.source_findings.clone(),
+                reference_findings: self.reference_findings.clone(),
+                upstream_findings: self.upstream_findings.clone(),
                 demanded_body_references: Arc::new(
                     self.demanded_body_references
                         .iter()
@@ -5785,17 +6128,13 @@ mod judgement {
                         return;
                     }
                 };
-                let owner = expression.sink_owner(sink);
-                let owner = if owner == FailureOwner::Expression {
+                if matches!(error, InferenceError::UpstreamAssignment(_)) {
                     self.record_finding(Located::new(location.clone(), error.clone()));
-                    FailureOwner::Reported
-                } else {
-                    owner
-                };
+                }
                 if let Some(expression) = Arc::make_mut(&mut self.expressions)
                     .get_mut(&ExpressionLocation::new(self.instance.clone(), location))
                 {
-                    expression.reject(error, owner);
+                    expression.reject(error);
                 }
             }
         }
@@ -6061,6 +6400,22 @@ mod judgement {
             &self.demanded_body_references
         }
 
+        pub(crate) fn upstream_assignment_findings(
+            &self,
+        ) -> &[Located<crate::validation::upstream_assignment::UpstreamAssignmentFinding>] {
+            &self.upstream_findings
+        }
+        pub(crate) fn reference_judgement(
+            &self,
+            expression: &ExprValue<ParserPlaceholder, B>,
+        ) -> Result<&JudgedExpr, MissingEvidence> {
+            self.node(expression.secrecy_instance(), expression.node_id())
+                .ok_or_else(|| MissingEvidence::new("reference source judgement"))
+        }
+        /// Reference failures produced by the canonical validation walk.
+        pub fn reference_findings(&self) -> &[Located<InferenceError>] {
+            &self.reference_findings
+        }
         pub fn findings(&self) -> &[Located<InferenceError>] {
             &self.findings
         }
@@ -6087,7 +6442,7 @@ mod judgement {
         })
     }
 
-    pub fn judge_expressions<
+    pub fn infer_expressions<
         E,
         P: crate::resource::PlaceholderKind,
         T: crate::resource::PlaceholderKind,
@@ -6100,29 +6455,49 @@ mod judgement {
     ) -> ExpressionReport<B>
     where
         D: super::super::DeferredForPhaseTraversal<P, T, B>,
+    {
+        infer_expressions_with_upstream(file, schemas, config, None)
+    }
+
+    #[cfg(test)]
+    pub fn judge_expressions<E, D, B: BindingAddress>(
+        file: &super::super::File<E, ParserPlaceholder, ParserPlaceholder, D, B>,
+        schemas: &crate::schema::SchemaRegistry,
+        config: &super::super::ProviderContext,
+    ) -> ExpressionReport<B>
+    where
+        D: super::super::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
     {
         judge_expressions_with_upstream(file, schemas, config, None)
     }
 
-    pub fn judge_expressions_with_upstream<
-        E,
-        P: crate::resource::PlaceholderKind,
-        T: crate::resource::PlaceholderKind,
-        D,
-        B: BindingAddress,
-    >(
-        file: &super::super::File<E, P, T, D, B>,
+    pub fn judge_expressions_with_upstream<E, D, B: BindingAddress>(
+        file: &super::super::File<E, ParserPlaceholder, ParserPlaceholder, D, B>,
         schemas: &crate::schema::SchemaRegistry,
         config: &super::super::ProviderContext,
         upstream: Option<&crate::upstream_exports::UpstreamExports<B>>,
     ) -> ExpressionReport<B>
     where
-        D: super::super::DeferredForPhaseTraversal<P, T, B>,
+        D: super::super::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
     {
-        judge_expressions_with_export_owners(file, schemas, config, upstream, &[])
+        let mut report = infer_expressions_with_upstream(file, schemas, config, upstream);
+        let bindings = crate::binding_index::BindingIndex::from_inference_report(
+            file,
+            schemas,
+            upstream,
+            None,
+            config,
+            report.clone(),
+        );
+        for finding in crate::validation::reference_sources::collect(file, &bindings, &report) {
+            let finding = finding.into_finding();
+            Arc::make_mut(&mut report.reference_findings).push(finding.clone());
+            report.record_finding(finding);
+        }
+        report
     }
 
-    pub(super) fn judge_expressions_with_export_owners<
+    fn infer_expressions_with_upstream<
         E,
         P: crate::resource::PlaceholderKind,
         T: crate::resource::PlaceholderKind,
@@ -6133,7 +6508,6 @@ mod judgement {
         schemas: &crate::schema::SchemaRegistry,
         config: &super::super::ProviderContext,
         upstream: Option<&crate::upstream_exports::UpstreamExports<B>>,
-        inferred_exports: &[DeclarationLocation],
     ) -> ExpressionReport<B>
     where
         D: super::super::DeferredForPhaseTraversal<P, T, B>,
@@ -6171,39 +6545,6 @@ mod judgement {
             .chain(expressions.definitions.values())
         {
             index_authored(expression, &mut authored, &mut visited, &mut pending);
-        }
-        // An unannotated export owns failures of its inline loop selectors,
-        // just as it owns subscript inference failures. Follow authored nodes
-        // only; a referenced definition keeps its own diagnostic producer.
-        let definition_nodes = expressions
-            .definitions
-            .values()
-            .map(|expression| {
-                (
-                    expression.authored.location.instance.clone(),
-                    expression.node_id(),
-                )
-            })
-            .collect::<std::collections::HashSet<_>>();
-        let mut inferred_export_nodes = std::collections::HashSet::new();
-        for location in inferred_exports {
-            if let Some(expression) = authored.get(&ExpressionLocation::new(
-                expressions.instance.clone(),
-                location,
-            )) {
-                pending.push(*expression);
-            }
-            while let Some(expression) = pending.pop() {
-                if inferred_export_nodes.insert((
-                    expression.authored.location.instance.clone(),
-                    expression.node_id(),
-                )) {
-                    pending.extend(expression.authored.children.iter().filter(|child| {
-                        !definition_nodes
-                            .contains(&(child.authored.location.instance.clone(), child.node_id()))
-                    }));
-                }
-            }
         }
         let mut functions = HashMap::new();
         let mut function_nodes = HashMap::new();
@@ -6265,30 +6606,30 @@ mod judgement {
         scope_bindings.extend(file.variables.keys().cloned());
         let mut judge = Judge {
             authority: authority.clone(),
-            authored,
-            authored_by_node,
-            scope_bindings,
+            authored: Arc::new(authored),
+            authored_by_node: Arc::new(authored_by_node),
+            scope_bindings: Arc::new(scope_bindings),
             expressions,
             bindings: &bindings,
             structural_handles: file.parser_binding_metadata.structural_handles(),
-            structural_definitions: file
-                .parser_binding_metadata
-                .structural_handles()
-                .iter()
-                .filter_map(|(name, handle)| {
-                    let definition = expressions.definitions.get(name)?;
-                    Some((
-                        (
-                            definition.authored.location.instance.clone(),
-                            definition.node_id(),
-                        ),
-                        handle,
-                    ))
-                })
-                .collect(),
-            functions,
-            function_nodes,
-            inferred_export_nodes,
+            structural_definitions: Arc::new(
+                file.parser_binding_metadata
+                    .structural_handles()
+                    .iter()
+                    .filter_map(|(name, handle)| {
+                        let definition = expressions.definitions.get(name)?;
+                        Some((
+                            (
+                                definition.authored.location.instance.clone(),
+                                definition.node_id(),
+                            ),
+                            handle,
+                        ))
+                    })
+                    .collect(),
+            ),
+            functions: Arc::new(functions),
+            function_nodes: Arc::new(function_nodes),
             schemas,
             config,
             memo: HashMap::new(),
@@ -6306,12 +6647,14 @@ mod judgement {
             findings: Vec::new(),
             body_selector_findings: Vec::new(),
             source_findings: Vec::new(),
+            upstream_findings: Vec::new(),
             demanded_body_references: Vec::new(),
             placements: conversion::flow::PlacementFindings::new(
                 expressions.template_placements.clone(),
             ),
             function_errors: Vec::new(),
             operands: HashMap::new(),
+            call_results: HashMap::new(),
             module_attributes: Some(&expressions.report.module_attributes),
             upstream,
         };
@@ -6348,6 +6691,8 @@ mod judgement {
             projections: expressions.projections.clone(),
             findings: Arc::new(judge.findings),
             source_findings: Arc::new(judge.source_findings),
+            reference_findings: Arc::default(),
+            upstream_findings: Arc::new(judge.upstream_findings),
             demanded_body_references: Arc::new(judge.demanded_body_references),
             function_errors: Arc::new(judge.function_errors),
             operands: Arc::new(judge.operands),
@@ -6385,6 +6730,7 @@ mod judgement {
                             conversion::flow::JudgementEdges::NonCrossed(
                                 conversion::flow::NonCrossedEdge::ModuleArgument,
                             ),
+                            NodeSource::Leaf,
                         )
                     })
                 })
@@ -6507,22 +6853,25 @@ mod judgement {
         },
     }
 
+    type BorrowedAuthoredNodes<'a, B> =
+        HashMap<(ExpressionInstance, NodeId), &'a ExprValue<ParserPlaceholder, B>>;
+
     struct Judge<'a, B: BindingAddress> {
         authority: Arc<super::super::ProviderContext>,
-        authored: IndexMap<ExpressionLocation, &'a ExprValue<ParserPlaceholder, B>>,
-        authored_by_node:
-            HashMap<(ExpressionInstance, NodeId), &'a ExprValue<ParserPlaceholder, B>>,
-        scope_bindings: BTreeSet<String>,
+        authored: Arc<IndexMap<ExpressionLocation, &'a ExprValue<ParserPlaceholder, B>>>,
+        authored_by_node: Arc<BorrowedAuthoredNodes<'a, B>>,
+        scope_bindings: Arc<BTreeSet<String>>,
         expressions: &'a Expressions<B>,
         bindings: &'a InferenceBindings,
         structural_handles: &'a IndexMap<B, crate::eval_value::UnexpandedStructuralHandle<B>>,
-        structural_definitions: HashMap<
-            (ExpressionInstance, NodeId),
-            &'a crate::eval_value::UnexpandedStructuralHandle<B>,
+        structural_definitions: Arc<
+            HashMap<
+                (ExpressionInstance, NodeId),
+                &'a crate::eval_value::UnexpandedStructuralHandle<B>,
+            >,
         >,
-        functions: HashMap<(ExpressionInstance, String), Arc<FunctionSignature>>,
-        function_nodes: HashMap<(ExpressionInstance, NodeId), FunctionExpressionScope>,
-        inferred_export_nodes: std::collections::HashSet<(ExpressionInstance, NodeId)>,
+        functions: Arc<HashMap<(ExpressionInstance, String), Arc<FunctionSignature>>>,
+        function_nodes: Arc<HashMap<(ExpressionInstance, NodeId), FunctionExpressionScope>>,
         schemas: &'a crate::schema::SchemaRegistry,
         config: &'a super::super::ProviderContext,
         memo: HashMap<(usize, DiagnosticScope, JudgementDemand), JudgedExpr>,
@@ -6540,10 +6889,13 @@ mod judgement {
         findings: Vec<Located<InferenceError>>,
         body_selector_findings: Vec<BodySelectorFinding<B>>,
         source_findings: Vec<Located<InferenceError>>,
+        upstream_findings:
+            Vec<Located<crate::validation::upstream_assignment::UpstreamAssignmentFinding>>,
         demanded_body_references: Vec<Located<DemandedBodyReference<B>>>,
         placements: conversion::flow::PlacementFindings,
         function_errors: Vec<Located<InferenceError>>,
         operands: HashMap<ExpressionLocation, [JudgedExpr; 2]>,
+        call_results: HashMap<(ExpressionInstance, NodeId), JudgedExpr>,
         module_attributes: Option<&'a IndexMap<(B, String), JudgedExpr>>,
         upstream: Option<&'a crate::upstream_exports::UpstreamExports<B>>,
     }
@@ -6639,17 +6991,13 @@ mod judgement {
                 let Some(selector) = &body.selector_failure else {
                     continue;
                 };
-                let Some((error, owner)) = body.failure() else {
-                    continue;
-                };
-                let location = match owner {
-                    FailureOwner::BindingIndex | FailureOwner::BindingScope => selector.location(),
-                    FailureOwner::Boundary | FailureOwner::Expression => syntax
+                let location = match selector {
+                    LoopSelectorFailure::Scope { .. } => selector.location(),
+                    LoopSelectorFailure::Access { .. } => syntax
                         .authored
                         .result_index()
                         .and_then(|index| syntax.authored.children.get(index))
                         .map_or(syntax.location(), ExprValue::location),
-                    FailureOwner::Reported => continue,
                 };
                 let publication = match selector {
                     LoopSelectorFailure::Scope { source, scope, .. } => {
@@ -6658,11 +7006,7 @@ mod judgement {
                             .expect("a body scope failure owns a selected reference projection");
                         BodyPublication::Reference(Located::new(location.clone(), reference))
                     }
-                    LoopSelectorFailure::Access { .. } => {
-                        let diagnostic = Located::new(location.clone(), error.clone());
-                        self.source_findings.push(diagnostic.clone());
-                        BodyPublication::Selector(diagnostic)
-                    }
+                    LoopSelectorFailure::Access { .. } => continue,
                 };
                 self.body_selector_findings.push(BodySelectorFinding {
                     function: (root.location.instance.clone(), name.clone()),
@@ -6715,9 +7059,6 @@ mod judgement {
                         return true;
                     }
                     match &finding.publication {
-                        BodyPublication::Selector(diagnostic) => {
-                            self.findings.push(diagnostic.clone())
-                        }
                         BodyPublication::Reference(reference) => {
                             self.demanded_body_references.push(reference.clone())
                         }
@@ -6781,8 +7122,8 @@ mod judgement {
                 | ExprKind::Access(_)
                 | ExprKind::Integer { .. }
                 | ExprKind::Definition
-                | ExprKind::Element
-                | ExprKind::Iterable
+                | ExprKind::Element { .. }
+                | ExprKind::Iterable(_)
                 | ExprKind::Resource { .. }
                 | ExprKind::Sink { .. }
                 | ExprKind::If
@@ -6792,6 +7133,8 @@ mod judgement {
                 | ExprKind::DynamicAccess
                 | ExprKind::ModuleCall
                 | ExprKind::Boolean
+                | ExprKind::TypeBoundary(_)
+                | ExprKind::Export
                 | ExprKind::Declaration
                 | ExprKind::RequireCondition
                 | ExprKind::ProviderDeclaration
@@ -7005,19 +7348,20 @@ mod judgement {
                 return judged.clone();
             }
             if self.visiting.contains(&id) {
-                let mut failure = declared(
+                let failure = declared(
                     Err(InferenceError::CyclicVirtualBinding {
                         cycle: vec!["cyclic authored binding".into()],
                     }
                     .into()),
                     false,
                 );
-                failure.report_at(FailureOwner::BindingIndex);
+
                 return JudgedExpr::build(
                     failure.data,
                     conversion::flow::JudgementEdges::MissingReference(
                         conversion::flow::MissingReferenceEdge::BindingCycle,
                     ),
+                    NodeSource::Leaf,
                 );
             }
             let outer_placement_owner = self.placement_owner.clone();
@@ -7073,7 +7417,6 @@ mod judgement {
                         reason: "join accepts independently rendered scalar elements".into(),
                     },
                     shape: Some((CollectionKind::List, knowledge)),
-                    owner: FailureOwner::Boundary,
                 };
             }
             let reference = if let ExprKind::Reference {
@@ -7185,8 +7528,8 @@ mod judgement {
                 | ExprKind::Alias
                 | ExprKind::Parens
                 | ExprKind::Definition
-                | ExprKind::Element
-                | ExprKind::Iterable
+                | ExprKind::Element { .. }
+                | ExprKind::Iterable(_)
                 | ExprKind::Sink { .. }
                 | ExprKind::If
                 | ExprKind::For { .. }
@@ -7195,6 +7538,8 @@ mod judgement {
                 | ExprKind::DynamicAccess
                 | ExprKind::ModuleCall
                 | ExprKind::Boolean
+                | ExprKind::TypeBoundary(_)
+                | ExprKind::Export
                 | ExprKind::Declaration
                 | ExprKind::RequireCondition
                 | ExprKind::ProviderDeclaration
@@ -7203,7 +7548,138 @@ mod judgement {
                     children: &children,
                 },
             };
-            let mut result = JudgedExpr::build(result.data, edges);
+            use crate::validation::upstream_assignment::UpstreamComputation as C;
+            let computed = |operation| {
+                NodeSource::Derived(UpstreamDerivation::Computed {
+                    children: &children,
+                    result: result.static_type(),
+                    operation,
+                })
+            };
+            let upstream = match &root.kind {
+                ExprKind::Scalar(_)
+                | ExprKind::Parameter(_)
+                | ExprKind::UntypedParameter
+                | ExprKind::EmptyInterpolation => NodeSource::Leaf,
+                ExprKind::LoopSlot(ty) => {
+                    NodeSource::Derived(UpstreamDerivation::DeclaredBoundary(&children, ty))
+                }
+                ExprKind::TypeBoundary(ty) => {
+                    NodeSource::Derived(UpstreamDerivation::DeclaredBoundary(&children, ty))
+                }
+                ExprKind::Binding {
+                    authored_binding, ..
+                } => match &reference {
+                    Some(source) => NodeSource::Derived(UpstreamDerivation::UsePath(
+                        source.upstream.clone(),
+                        authored_binding.to_string(),
+                    )),
+                    None => NodeSource::Derived(UpstreamDerivation::UsePath(
+                        crate::validation::upstream_assignment::UpstreamProvenance::Local,
+                        authored_binding.to_string(),
+                    )),
+                },
+                ExprKind::Reference {
+                    binding,
+                    authored_binding,
+                    attribute,
+                    segments,
+                } => {
+                    let mut path = format!("{authored_binding}.{attribute}");
+                    for step in segments {
+                        step.append_to_dot_string(&mut path);
+                    }
+                    let provenance =
+                        self.reference_provenance(binding, attribute, segments, reference.as_ref());
+                    NodeSource::Derived(UpstreamDerivation::UsePath(provenance, path))
+                }
+                ExprKind::Element {
+                    binding,
+                    collection,
+                } => NodeSource::Derived(UpstreamDerivation::Element(
+                    &children[0],
+                    binding,
+                    *collection,
+                )),
+                ExprKind::Access(step) => NodeSource::Derived(UpstreamDerivation::Path(
+                    &children[0],
+                    std::slice::from_ref(step),
+                )),
+                ExprKind::DynamicAccess => {
+                    NodeSource::Derived(UpstreamDerivation::DynamicElement(&children[0]))
+                }
+                ExprKind::Convert { .. } => {
+                    NodeSource::Derived(UpstreamDerivation::ConversionBoundary(&children[0]))
+                }
+                ExprKind::Call(name) => match self
+                    .functions
+                    .get(&(root.location.instance.clone(), name.clone()))
+                    .and_then(|signature| signature.return_type.as_ref())
+                {
+                    Some(ty) => {
+                        NodeSource::Derived(UpstreamDerivation::DeclaredBoundary(&children, ty))
+                    }
+                    None => match self
+                        .call_results
+                        .get(&(root.location.instance.clone(), root.id))
+                    {
+                        Some(body) => NodeSource::Derived(UpstreamDerivation::Returned(body)),
+                        None => computed(C::Builtin(crate::builtins::Builtin::from_name(name))),
+                    },
+                },
+                ExprKind::Coalesce | ExprKind::If => {
+                    NodeSource::Derived(UpstreamDerivation::Alternatives(&children))
+                }
+                ExprKind::Secret
+                | ExprKind::Alias
+                | ExprKind::Parens
+                | ExprKind::Definition
+                | ExprKind::Iterable(_)
+                | ExprKind::Wait
+                | ExprKind::RequireCondition
+                | ExprKind::Sink { .. } => match children.first() {
+                    Some(source) => NodeSource::Derived(UpstreamDerivation::Follow(source)),
+                    None => computed(C::Opaque),
+                },
+                ExprKind::Interpolation { single_reference } => {
+                    if *single_reference
+                        && (children[0].value_shape() == Some(ValueShape::String)
+                            || (children[0].failed() && root.children[0].authored.is_bare_source()))
+                    {
+                        NodeSource::Derived(UpstreamDerivation::Follow(&children[0]))
+                    } else {
+                        computed(C::Interpolation)
+                    }
+                }
+                ExprKind::List => computed(C::List),
+                ExprKind::Map(keys) => computed(C::Map(
+                    keys.iter()
+                        .map(|key| key.transport_identity().to_owned())
+                        .collect(),
+                )),
+                ExprKind::Integer { .. } => computed(C::Integer),
+                ExprKind::NestedBlock { .. } => {
+                    NodeSource::Derived(UpstreamDerivation::Follow(&children[0]))
+                }
+                ExprKind::Sequence => {
+                    match root.result_index().and_then(|index| children.get(index)) {
+                        Some(source) => NodeSource::Derived(UpstreamDerivation::Follow(source)),
+                        None => NodeSource::Derived(UpstreamDerivation::Alternatives(&children)),
+                    }
+                }
+                ExprKind::For { .. }
+                | ExprKind::Compose
+                | ExprKind::ModuleCall
+                | ExprKind::Boolean
+                | ExprKind::ProviderDeclaration
+                | ExprKind::Export
+                | ExprKind::Declaration
+                | ExprKind::Unsupported(_)
+                | ExprKind::Resource { .. }
+                | ExprKind::Function { .. } => computed(C::Opaque),
+            };
+            let source_location = result.origin.clone();
+            let mut result = JudgedExpr::build(result.data.clone(), edges, upstream);
             if matches!(
                 root.kind,
                 ExprKind::Resource { .. }
@@ -7215,59 +7691,85 @@ mod judgement {
             }
             result.data_mut().origin = Some(root.location.clone());
             result.data_mut().authority = Some(self.authority.clone());
-            if let Some(failed) = children
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| key != Some(root.children[*index].node_id()))
-                .map(|(_, child)| child)
-                .find(|child| child.failed())
+            if !matches!(result.judgement, ExprJudgement::Rejected { .. })
+                && let Some(failed) = children
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| key != Some(root.children[*index].node_id()))
+                    .map(|(_, child)| child)
+                    .find(|child| {
+                        child.failed()
+                            && (!matches!(root.kind, ExprKind::Interpolation { .. })
+                                || matches!(child.judgement, ExprJudgement::Rejected { .. })
+                                || child.selector_error().is_some())
+                    })
             {
-                let (error, owner) = failed.failure().expect("failed child");
-                let owner = match owner {
-                    FailureOwner::Reported | FailureOwner::BindingScope => owner,
-                    _ => match result.judgement {
-                        ExprJudgement::Failed { owner, .. }
-                        | ExprJudgement::Rejected { owner, .. }
-                        | ExprJudgement::Typed { owner, .. }
-                        | ExprJudgement::ValueDependent { owner, .. } => owner,
-                        ExprJudgement::Declaration => FailureOwner::Boundary,
-                        ExprJudgement::AuthorityUnavailable(_) => FailureOwner::Expression,
-                    },
-                };
-                result.mark_failed(error.clone(), owner);
-                result.data_mut().boundary_owner = failed.boundary_owner.clone();
+                result.data_mut().judgement = failed.judgement.clone();
                 result.data_mut().selector_failure = failed.selector_failure.clone();
             }
-            if result.loop_selector_owns_failure()
-                && self
-                    .inferred_export_nodes
-                    .contains(&(root.location.instance.clone(), root.id))
-                && matches!(
-                    result.judgement,
-                    ExprJudgement::Failed {
-                        owner: FailureOwner::Expression,
-                        ..
+            if matches!(
+                root.kind,
+                ExprKind::Coalesce
+                    | ExprKind::Integer { .. }
+                    | ExprKind::List
+                    | ExprKind::Map(_)
+                    | ExprKind::Boolean
+                    | ExprKind::If
+                    | ExprKind::Resource { .. }
+            ) && !children.iter().any(|child| child.failed())
+                && let Some(error) = result.failure()
+                && (!matches!(root.kind, ExprKind::Resource { .. })
+                    || (!result.concrete()
+                        && source_location
+                            .as_ref()
+                            .and_then(|location| self.authored.get(location))
+                            .is_some_and(|source| {
+                                let source = cursor::authored_chain(&source.authored)
+                                    .last()
+                                    .expect("authored source");
+                                !source.is_reference_path()
+                                    && self
+                                        .by_node
+                                        .get(&(source.location.instance.clone(), source.id))
+                                        .is_some_and(|judged| !judged.concrete())
+                            })))
+            {
+                let type_failure = match error {
+                    InferenceError::UnknownType { .. }
+                    | InferenceError::IncompatibleCoalesceTypes { .. }
+                    | InferenceError::InvalidIntegerArithmeticOperand { .. }
+                    | InferenceError::SchemaResolution { .. }
+                    | InferenceError::TypeResolution { .. }
+                    | InferenceError::MissingEvidence(_)
+                    | InferenceError::CyclicVirtualBinding { .. }
+                    | InferenceError::SecretAssignmentMismatch { .. } => Some(error.clone()),
+                    InferenceError::HeterogeneousCollection { .. }
+                    | InferenceError::UnknownBinding { .. }
+                    | InferenceError::UnknownAttribute { .. }
+                    | InferenceError::InvalidAccess { .. }
+                    | InferenceError::FunctionBodyLoopScope(_)
+                    | InferenceError::InsideSecret {}
+                    | InferenceError::UpstreamAssignment(_) => None,
+                };
+                match &result.upstream {
+                    crate::validation::upstream_assignment::UpstreamProvenance::Local => {
+                        if let Some(error) = type_failure {
+                            self.push_finding(root.location.authored.clone(), error);
+                        }
                     }
+                    crate::validation::upstream_assignment::UpstreamProvenance::Upstream(_) => {}
+                }
+            }
+            if let ExprKind::Call(name) = &root.kind
+                && crate::builtins::Builtin::from_name(name).is_some()
+                && let Some(error @ InferenceError::HeterogeneousCollection { .. }) =
+                    result.failure()
+                && matches!(
+                    result.upstream,
+                    crate::validation::upstream_assignment::UpstreamProvenance::Local
                 )
             {
-                // Keep the failed type for inference, without producing an
-                // expression diagnostic alongside the export-owned failure.
-                result.report_at(FailureOwner::Boundary);
-            } else if let ExprJudgement::Failed {
-                error,
-                owner: FailureOwner::Expression,
-            } = &result.judgement
-            {
-                let location = match error {
-                    InferenceError::InvalidIntegerArithmeticOperand { operator_span, .. } => {
-                        operator_span.location().unwrap_or(&root.location.authored)
-                    }
-                    _ if matches!(root.kind, ExprKind::Coalesce) => root.children[1].location(),
-                    _ => &root.location.authored,
-                }
-                .clone();
-                self.push_finding(location, error.clone());
-                result.report_at(FailureOwner::Reported);
+                self.push_finding(root.location.authored.clone(), error.clone());
             }
             if scope.is_secret() {
                 fn protect(judgement: &mut ExprJudgement) {
@@ -7310,19 +7812,216 @@ mod judgement {
                 None => JudgedExpr::build(
                     incomplete("authored module output origin").data,
                     conversion::flow::JudgementEdges::Selected(evidence),
+                    NodeSource::Derived(UpstreamDerivation::Follow(evidence)),
                 ),
             };
             output.inherit_output_materialization(evidence);
             output
         }
+        fn projected_builtin_result(
+            &self,
+            builtin: crate::builtins::Builtin,
+            children: &[JudgedExpr],
+            root: &AuthoredExpr<ParserPlaceholder, B>,
+        ) -> Option<InferredExpr> {
+            if builtin != crate::builtins::Builtin::Function(crate::builtins::BuiltinFunction::map)
+            {
+                return None;
+            }
+            let mut selector = root.children.first()?;
+            while matches!(selector.authored.kind, ExprKind::Alias | ExprKind::Parens) {
+                selector = selector.authored.children.first()?;
+            }
+            if !matches!(selector.authored.kind, ExprKind::Scalar(TypeExpr::String)) {
+                return None;
+            }
+            let value = self.expressions.projections.get(&(
+                selector.authored.location.instance.clone(),
+                selector.node_id(),
+            ))?;
+            let proof = value
+                .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
+                .ok()?
+                .into_classification()
+                .into_known()
+                .ok()?;
+            let field = proof.visit(
+                |view| match view {
+                    crate::resource::knowledge::KnownView::String(text) => {
+                        text.expose_plaintext().strip_prefix('.').map(str::to_owned)
+                    }
+                    _ => None,
+                },
+                |_| None,
+            )?;
+            let source = children.get(1)?;
+            let shape = match source.value_shape()? {
+                ValueShape::List => CollectionKind::List,
+                ValueShape::Map => CollectionKind::Map,
+                ValueShape::String
+                | ValueShape::Int
+                | ValueShape::Float
+                | ValueShape::Bool
+                | ValueShape::Duration
+                | ValueShape::Handle
+                | ValueShape::KeyedGroup => return None,
+            };
+            let step = PathSegment::Field { name: field };
+            let select = |member: &JudgedExpr| {
+                let facts = self.access(&member.facts, Some(&step), "map");
+                JudgedExpr::build(
+                    facts.data,
+                    conversion::flow::JudgementEdges::Selected(member),
+                    NodeSource::Derived(UpstreamDerivation::Path(
+                        member,
+                        std::slice::from_ref(&step),
+                    )),
+                )
+            };
+            let elements = source.elements.iter().map(select).collect::<Vec<_>>();
+            let fields = source
+                .fields
+                .iter()
+                .map(|(key, value)| (key.clone(), select(value)))
+                .collect::<crate::parser::ConfigurationAttributes<_>>();
+            let member = match source.member.as_deref() {
+                Some(member) => Some(select(member)),
+                None if elements.is_empty()
+                    && fields.is_empty()
+                    && !source.known_empty_collection() =>
+                {
+                    let inner = match source.static_type().ok()? {
+                        TypeExpr::List(inner) | TypeExpr::Map(inner) => inner.as_ref().clone(),
+                        TypeExpr::Struct { fields } => {
+                            union_result_types(fields.iter().map(|(_, ty)| ty.clone()))?
+                        }
+                        TypeExpr::String
+                        | TypeExpr::Int
+                        | TypeExpr::Float
+                        | TypeExpr::Bool
+                        | TypeExpr::Duration
+                        | TypeExpr::Simple(_)
+                        | TypeExpr::SchemaType { .. }
+                        | TypeExpr::StringLiteral(_)
+                        | TypeExpr::Union(_)
+                        | TypeExpr::Ref(_)
+                        | TypeExpr::DottedUnresolved(_)
+                        | TypeExpr::UnloadedSchemaType(_) => return None,
+                    };
+                    Some(select(&projected_collection_member(source, &inner)))
+                }
+                None => None,
+            };
+            let inner = union_result_types(
+                elements
+                    .iter()
+                    .chain(fields.values())
+                    .chain(member.iter())
+                    .map(|value| structural_result_type(&value.facts))
+                    .collect::<Option<Vec<_>>>()?,
+            )?;
+            let ty = match shape {
+                CollectionKind::List => TypeExpr::List(Box::new(inner)),
+                CollectionKind::Map => TypeExpr::Map(Box::new(inner)),
+                CollectionKind::KeyedGroup => unreachable!("map returns value collections"),
+            };
+            let mut result =
+                collection(Ok(ty), shape, children.iter().all(|child| child.concrete()));
+            result.data_mut().elements = Arc::new(elements);
+            result.data_mut().fields = Arc::new(fields);
+            result.data_mut().member = member.map(Arc::new);
+            Some(result)
+        }
+
+        fn check_builtin_arguments(
+            &mut self,
+            builtin: crate::builtins::Builtin,
+            children: &[JudgedExpr],
+            root: &AuthoredExpr<ParserPlaceholder, B>,
+        ) -> Option<InferredExpr> {
+            use crate::builtins::BuiltinParameterType as P;
+            use crate::validation::upstream_assignment::{
+                UpstreamAssignmentSite, UpstreamShapeRequirement as S,
+            };
+            if let Some(failed) = children.iter().find(|child| child.failed()) {
+                return Some(InferredExpr::from(failed));
+            }
+            for ((parameter, child), syntax) in builtin
+                .parameter_types()
+                .iter()
+                .zip(children)
+                .zip(&root.children)
+            {
+                let outcome = match parameter {
+                    P::Any => child.upstream.check_shape(S::Any),
+                    P::List => child.upstream.check_shape(S::List),
+                    P::Map => child.upstream.check_shape(S::Map),
+                    P::Collection => child.upstream.check_shape(S::Collection),
+                    P::Lengthable => child.upstream.check_shape(S::Lengthable),
+                    P::String | P::Int | P::Number => {
+                        let ty = match parameter {
+                            P::String => TypeExpr::String,
+                            P::Int => TypeExpr::Int,
+                            P::Number => TypeExpr::Union(vec![TypeExpr::Int, TypeExpr::Float]),
+                            P::Any | P::List | P::Map | P::Collection | P::Lengthable => {
+                                unreachable!("scalar parameter arm")
+                            }
+                        };
+                        let sink = crate::validation::lift_type_expr(&ty)
+                            .expect("builtin scalar parameter is a core value type");
+                        child.upstream.check(
+                            sink.assignment_sink(&self.config.custom_types),
+                            UpstreamAssignmentSite::Boundary,
+                        )
+                    }
+                };
+                if let Some(failure) = self.admit_upstream_input(outcome, syntax) {
+                    return Some(failure);
+                }
+            }
+            None
+        }
+
+        fn admit_upstream_input(
+            &mut self,
+            outcome: crate::validation::upstream_assignment::UpstreamAssignmentCheck,
+            syntax: &ExprValue<ParserPlaceholder, B>,
+        ) -> Option<InferredExpr> {
+            use crate::validation::upstream_assignment::UpstreamAssignmentCheck;
+            match outcome {
+                UpstreamAssignmentCheck::ReferenceInvalid(_)
+                | UpstreamAssignmentCheck::TypeChecked
+                | UpstreamAssignmentCheck::Deferred => None,
+                UpstreamAssignmentCheck::Rejected(finding) => Some(self.reject_input(
+                    InferenceError::UpstreamAssignment(Box::new(finding)),
+                    syntax,
+                )),
+            }
+        }
+
+        fn reject_input(
+            &mut self,
+            error: InferenceError,
+            syntax: &ExprValue<ParserPlaceholder, B>,
+        ) -> InferredExpr {
+            self.push_finding(syntax.location().clone(), error.clone());
+            let source = self.judge(syntax);
+            let mut failure = InferredExpr::from(&source);
+            failure.reject(error);
+            failure
+        }
+
         fn check_function_sink(
             &mut self,
             expression: &JudgedExpr,
             sink: &TypeExpr,
-            location: &DeclarationLocation,
-            owner: &DeclarationLocation,
+            syntax: &ExprValue<ParserPlaceholder, B>,
             context: &str,
         ) -> Option<InferredExpr> {
+            if expression.failed() {
+                return Some(InferredExpr::from(expression));
+            }
+            let location = syntax.location();
             let error = match crate::validation::typecheck::admit_function_expression(
                 expression,
                 sink,
@@ -7337,7 +8036,7 @@ mod judgement {
             };
             let error = match error {
                 crate::validation::typecheck::FunctionExpressionError::Annotation(error) => {
-                    let mut failed = declared(
+                    let failed = declared(
                         Err(InferenceError::UnknownType {
                             reason: error.to_string(),
                         }
@@ -7346,18 +8045,22 @@ mod judgement {
                     );
                     // Declaration resolution owns this error. It still makes
                     // the function/call judgement invalid.
-                    failed.report_at(FailureOwner::Reported);
+
                     return Some(failed);
                 }
                 crate::validation::typecheck::FunctionExpressionError::Expression(error) => error,
             };
-            if expression.failed() {
-                return Some(InferredExpr::from(expression));
-            }
             let finding = Located::new(
                 location.clone(),
-                InferenceError::UnknownType {
-                    reason: format!("{context}: {error}"),
+                match error {
+                    InferenceError::UpstreamAssignment(finding) => {
+                        InferenceError::UpstreamAssignment(Box::new(
+                            (*finding).at_function(context.into()),
+                        ))
+                    }
+                    other => InferenceError::UnknownType {
+                        reason: format!("{context}: {other}"),
+                    },
                 },
             );
             let finding = if self.scope.is_secret() {
@@ -7374,19 +8077,10 @@ mod judgement {
                 self.function_errors.push(finding.clone());
             }
             self.push_finding(finding.location().clone(), finding.detail().clone());
-            let Some(origin) = expression.origin.as_ref() else {
-                return Some(incomplete("function boundary origin"));
-            };
-            let Some(owned) = self.by_location.get_mut(origin) else {
-                return Some(incomplete("function boundary evidence"));
-            };
-            owned.report_at(FailureOwner::Reported);
-            let owner = Arc::new(owner.clone());
-            owned.data_mut().boundary_owner = Some(owner.clone());
-            let mut failed = declared(Err(finding.detail().clone().into()), expression.concrete());
-            failed.report_at(FailureOwner::Reported);
-            failed.data_mut().boundary_owner = Some(owner);
-            Some(failed)
+            let mut rejected = expression.clone();
+            rejected.reject(finding.detail().clone());
+            self.record_judgement(syntax, &rejected);
+            Some(InferredExpr::from(&rejected))
         }
 
         fn push_finding(&mut self, location: DeclarationLocation, error: InferenceError) {
@@ -7403,10 +8097,99 @@ mod judgement {
                 .iter()
                 .any(|finding| finding.location() == &location && finding.detail() == &error)
             {
+                if let InferenceError::UpstreamAssignment(finding) = &error {
+                    self.upstream_findings
+                        .push(Located::new(location.clone(), (**finding).clone()));
+                }
                 let finding = Located::new(location, error);
                 self.source_findings.push(finding.clone());
                 self.findings.push(finding);
             }
+        }
+
+        fn function_result(
+            &mut self,
+            root: &AuthoredExpr<ParserPlaceholder, B>,
+            signature: &FunctionSignature,
+            arguments: &[JudgedExpr],
+        ) -> JudgedExpr {
+            let body = self.authored_by_node[&(root.location.instance.clone(), signature.body)];
+            let mut call = Judge {
+                authority: self.authority.clone(),
+                authored: self.authored.clone(),
+                authored_by_node: self.authored_by_node.clone(),
+                scope_bindings: self.scope_bindings.clone(),
+                expressions: self.expressions,
+                bindings: self.bindings,
+                structural_handles: self.structural_handles,
+                structural_definitions: self.structural_definitions.clone(),
+                functions: self.functions.clone(),
+                function_nodes: self.function_nodes.clone(),
+                schemas: self.schemas,
+                config: self.config,
+                memo: HashMap::new(),
+                work: Vec::new(),
+                active: Default::default(),
+                cycle_seeds: Default::default(),
+                scheduling: false,
+                demand: self.demand,
+                scope: self.scope,
+                placement_owner: self.placement_owner.clone(),
+                by_location: IndexMap::new(),
+                by_node: HashMap::new(),
+                syntax_nodes: IndexMap::new(),
+                visiting: self.visiting.clone(),
+                findings: Vec::new(),
+                body_selector_findings: Vec::new(),
+                source_findings: Vec::new(),
+                upstream_findings: Vec::new(),
+                demanded_body_references: Vec::new(),
+                placements: conversion::flow::PlacementFindings::new(Default::default()),
+                function_errors: Vec::new(),
+                operands: HashMap::new(),
+                call_results: HashMap::new(),
+                module_attributes: self.module_attributes,
+                upstream: self.upstream,
+            };
+            for (index, parameter) in signature.parameter_nodes.iter().enumerate() {
+                let syntax = self.authored_by_node[&(root.location.instance.clone(), *parameter)];
+                let argument = match arguments.get(index) {
+                    Some(argument) => argument.clone(),
+                    None => match signature.default_nodes.get(index).copied().flatten() {
+                        Some(default) => call.judge(
+                            self.authored_by_node[&(root.location.instance.clone(), default)],
+                        ),
+                        None => continue,
+                    },
+                };
+                let parameter = match &signature.parameters[index].1 {
+                    Some(ty) => JudgedExpr::build(
+                        declared(Ok(ty.clone()), false).data,
+                        conversion::flow::JudgementEdges::Selected(&argument),
+                        NodeSource::Derived(UpstreamDerivation::DeclaredBoundary(
+                            std::slice::from_ref(&argument),
+                            ty,
+                        )),
+                    ),
+                    None => argument,
+                };
+                let scope = if self.scope.is_secret() {
+                    DiagnosticScope::Secret
+                } else {
+                    DiagnosticScope::Public
+                };
+                call.memo.insert(
+                    (Arc::as_ptr(&syntax.authored) as usize, scope, self.demand),
+                    parameter,
+                );
+            }
+            let result = call.judge(body);
+            for finding in call.findings {
+                self.push_finding(finding.location().clone(), finding.detail().clone());
+            }
+            self.placements
+                .append_static(call.placements.into_findings());
+            result
         }
 
         fn parameter_type(&self, binding: &B) -> Option<&TypeExpr> {
@@ -7456,7 +8239,7 @@ mod judgement {
         // the authored children of heterogeneous records.
         fn access(
             &self,
-            base: &JudgedExprData,
+            base: &ExpressionFacts,
             step: Option<&PathSegment>,
             binding: &str,
         ) -> InferredExpr {
@@ -7561,27 +8344,7 @@ mod judgement {
                     .cloned()
                     .and_then(|ty| self.narrow_declared(&ty, std::slice::from_ref(step), binding)),
             };
-            let mut result = declared(ty, base.concrete());
-            result.report_at(
-                if base.check_owner() == ExpressionCheckOwner::BindingIndex {
-                    FailureOwner::BindingIndex
-                } else {
-                    FailureOwner::Boundary
-                },
-            );
-            if matches!(
-                base.judgement,
-                ExprJudgement::Typed {
-                    kind: InferredKind::Reference(_),
-                    ..
-                }
-            ) || matches!(
-                base.static_type(),
-                Ok(TypeExpr::Ref(_) | TypeExpr::DottedUnresolved(_))
-            ) {
-                result.set_kind(InferredKind::Reference);
-            }
-            result
+            declared(ty, base.concrete())
         }
 
         fn head_for_handle(
@@ -7746,17 +8509,9 @@ mod judgement {
             steps: &[PathSegment],
             binding: &str,
         ) -> InferredExpr {
-            let mut upstream = base.upstream_source.clone();
-            if let Some(source) = &mut upstream {
-                source.extend(steps);
-            }
-            let mut result = steps
+            steps
                 .iter()
-                .fold(base, |base, step| self.access(&base, Some(step), binding));
-            if upstream.is_some() {
-                result.data_mut().upstream_source = upstream;
-            }
-            result
+                .fold(base, |base, step| self.access(&base, Some(step), binding))
         }
 
         fn body_loop_scope_reference(
@@ -7816,7 +8571,7 @@ mod judgement {
                 source: key,
                 scope: self.scope,
             });
-            failure.report_at(FailureOwner::BindingScope);
+
             Some(failure)
         }
 
@@ -7853,6 +8608,9 @@ mod judgement {
                 ),
             };
             if matches!(
+                self.bindings.get(binding.as_str()),
+                Some(InferenceBinding::Resource { .. })
+            ) || matches!(
                 result.judgement,
                 ExprJudgement::Typed {
                     kind: InferredKind::Ordinary(_),
@@ -7860,11 +8618,6 @@ mod judgement {
                 }
             ) {
                 result.set_kind(InferredKind::Reference);
-            }
-            // Binding-index ownership belongs to authored ordinary references,
-            // including the references stored in isolated functions.
-            if !result.is_enum_identifier() {
-                result.report_at(FailureOwner::BindingIndex);
             }
             result
         }
@@ -7925,6 +8678,46 @@ mod judgement {
             self.access_path(selected, segments, child.binding().as_str())
         }
 
+        fn reference_provenance(
+            &self,
+            binding: &B,
+            attribute: &str,
+            segments: &[PathSegment],
+            reference: Option<&JudgedExpr>,
+        ) -> crate::validation::upstream_assignment::UpstreamProvenance {
+            use crate::validation::upstream_assignment::{
+                UpstreamAssignmentSource, UpstreamProvenance as P,
+            };
+            if let Some(entry) = self
+                .upstream
+                .and_then(|exports| exports.get(binding))
+                .and_then(|exports| exports.get(attribute))
+            {
+                return P::export(UpstreamAssignmentSource::new(
+                    &entry.static_type,
+                    binding.to_string(),
+                    attribute.to_owned(),
+                    segments.to_vec(),
+                ));
+            }
+            if let Some(output) = self
+                .module_attributes
+                .and_then(|attributes| attributes.get(&(binding.clone(), attribute.to_owned())))
+            {
+                return output.upstream.selected(segments);
+            }
+            match reference {
+                Some(source) => source.upstream.selected(
+                    &std::iter::once(PathSegment::Field {
+                        name: attribute.to_owned(),
+                    })
+                    .chain(segments.iter().cloned())
+                    .collect::<Vec<_>>(),
+                ),
+                None => P::Local,
+            }
+        }
+
         fn unselected_reference(
             &mut self,
             binding: &B,
@@ -7937,11 +8730,7 @@ mod judgement {
             .chain(segments.iter().cloned())
             .collect::<Vec<_>>();
             if let Some(ty) = self.parameter_type(binding) {
-                return self.access_path(
-                    declared(Ok(ty.clone()), false).owned_by_bindings(),
-                    &steps,
-                    binding.as_str(),
-                );
+                return self.access_path(declared(Ok(ty.clone()), false), &steps, binding.as_str());
             }
             if let Some(attribute) = self
                 .module_attributes
@@ -7959,44 +8748,64 @@ mod judgement {
                 .and_then(|exports| exports.get(binding))
                 .and_then(|fields| fields.get(attribute))
             {
-                let source = crate::validation::upstream_assignment::UpstreamAssignmentSource::new(
-                    &entry.static_type,
-                    binding.to_string(),
-                    attribute.to_string(),
-                    segments.to_vec(),
-                );
-                let mut result = match entry.static_type.read_type() {
+                let result = match entry.static_type.read_type() {
                     crate::static_type::UpstreamExportRead::Declared { ty }
                     | crate::static_type::UpstreamExportRead::Inferred { ty, origin: _ } => self
                         .access_path(
-                            declared(Ok(ty.type_expr().clone()), false).owned_by_bindings(),
+                            declared(Ok(ty.type_expr().clone()), false),
                             segments,
                             binding.as_str(),
                         ),
-                    crate::static_type::UpstreamExportRead::ValueDependent { reason: _ }
-                    | crate::static_type::UpstreamExportRead::Unchecked { reason: _ } => {
-                        value_dependent("upstream export has no consumer-resolved type")
-                            .owned_by_bindings()
+                    crate::static_type::UpstreamExportRead::ValueDependent {
+                        reason: _,
+                        description: _,
                     }
+                    | crate::static_type::UpstreamExportRead::Unchecked {
+                        reason: _,
+                        description: _,
+                    } => value_dependent("upstream export has no consumer-resolved type"),
                 };
-                result.data_mut().upstream_source = Some(source);
                 return result;
             }
             if matches!(
                 self.bindings.get(binding.as_str()),
-                Some(InferenceBinding::UpstreamState | InferenceBinding::ModuleCall)
+                Some(InferenceBinding::UpstreamState)
             ) {
-                let mut result = value_dependent(
-                    "external value is checked at its declared or resolved boundary",
-                );
-                result.data_mut().judgement = ExprJudgement::ValueDependent {
-                    reason: NotInferableReason::NonInferableBinding {
+                if self
+                    .upstream
+                    .and_then(|exports| exports.get(binding))
+                    .is_none()
+                {
+                    return declared(
+                        Err(InferenceIssue::NotInferable(
+                            NotInferableReason::NonInferableBinding {
+                                binding: binding.to_string(),
+                            },
+                        )),
+                        false,
+                    );
+                }
+                return declared(
+                    Err(InferenceError::UnknownAttribute {
                         binding: binding.to_string(),
-                    },
-                    shape: None,
-                    owner: FailureOwner::Expression,
-                };
-                return result;
+                        attribute: attribute.to_owned(),
+                    }
+                    .into()),
+                    false,
+                );
+            }
+            if matches!(
+                self.bindings.get(binding.as_str()),
+                Some(InferenceBinding::ModuleCall)
+            ) {
+                return declared(
+                    Err(InferenceIssue::NotInferable(
+                        NotInferableReason::NonInferableBinding {
+                            binding: binding.to_string(),
+                        },
+                    )),
+                    false,
+                );
             }
             if let Some(InferenceBinding::Virtual { attributes }) =
                 self.bindings.get(binding.as_str())
@@ -8053,17 +8862,17 @@ mod judgement {
                 ExprKind::Scalar(ty) => {
                     ordinary(Ok(ty.clone()), true).with_kind(|_| InferredKind::Literal)
                 }
-                ExprKind::Parameter(ty) => ordinary(Ok(ty.clone()), false).owned_by_bindings(),
-                ExprKind::LoopSlot(ty) => ordinary(Ok(ty.clone()), false)
-                    .with_kind(|_| InferredKind::LoopSlot)
-                    .owned_by_bindings(),
+                ExprKind::Parameter(ty) => ordinary(Ok(ty.clone()), false),
+                ExprKind::LoopSlot(ty) => {
+                    ordinary(Ok(ty.clone()), false).with_kind(|_| InferredKind::LoopSlot)
+                }
                 ExprKind::UntypedParameter => value_dependent("unannotated function parameter"),
                 ExprKind::Binding {
                     binding: name,
                     authored_binding: _,
                 } => {
                     if let Some(ty) = self.parameter_type(name) {
-                        ordinary(Ok(ty.clone()), false).owned_by_bindings()
+                        ordinary(Ok(ty.clone()), false)
                     } else if let Some(definition) = self.expressions.definitions.get(name) {
                         InferredExpr::from(&self.judge(definition))
                     } else {
@@ -8077,20 +8886,42 @@ mod judgement {
                     ..
                 } => self.reference(expression, binding, attribute, segments),
                 ExprKind::EmptyInterpolation => ordinary(Ok(TypeExpr::String), false),
-                ExprKind::Interpolation {
-                    single_reference: true,
-                } if children[0].value_shape() == Some(ValueShape::String)
-                    || children[0].failed() =>
-                {
-                    // Only a sole String-family reference preserves the child's
-                    // kind, type, and diagnostic owner. Other scalars stringify.
-                    InferredExpr::from(&children[0])
+                ExprKind::Interpolation { single_reference } => {
+                    use crate::validation::upstream_assignment::UpstreamAssignmentSite;
+                    let sink = crate::validation::lift_type_expr(
+                        &crate::validation::INTERPOLATION_REF_SINK,
+                    )
+                    .expect("interpolation operands have core scalar types");
+                    let mut rejected = None;
+                    for (child, syntax) in children.iter().zip(&root.children) {
+                        if child.failed() {
+                            continue;
+                        }
+                        let outcome = child.upstream.check(
+                            sink.assignment_sink(&self.config.custom_types),
+                            UpstreamAssignmentSite::Interpolation,
+                        );
+                        if let Some(failure) = self.admit_upstream_input(outcome, syntax) {
+                            rejected.get_or_insert(failure);
+                        }
+                    }
+                    if let Some(rejected) = rejected {
+                        return rejected;
+                    }
+                    if *single_reference
+                        && (children[0].value_shape() == Some(ValueShape::String)
+                            || (children[0].failed() && root.children[0].authored.is_bare_source()))
+                    {
+                        InferredExpr::from(&children[0])
+                    } else {
+                        ordinary(
+                            Ok(TypeExpr::String),
+                            children.iter().all(|expression| expression.concrete()),
+                        )
+                        .with_kind(InferredKind::StringConstruction)
+                    }
                 }
-                ExprKind::Interpolation { .. } => ordinary(
-                    Ok(TypeExpr::String),
-                    children.iter().all(|expression| expression.concrete()),
-                )
-                .with_kind(InferredKind::StringConstruction),
+                ExprKind::TypeBoundary(_) => declaration(),
                 ExprKind::Coalesce => {
                     let left = child_type(0);
                     let right = child_type(1);
@@ -8202,9 +9033,7 @@ mod judgement {
                                         )
                                     )) =>
                         {
-                            let mut failed = declared(Err(error), false);
-                            failed.report_at(FailureOwner::Boundary);
-                            failed
+                            declared(Err(error), false)
                         }
                         ty => collection(
                             ty,
@@ -8238,8 +9067,7 @@ mod judgement {
                         && let Some(failure) = self.check_function_sink(
                             &body,
                             sink,
-                            syntax.location(),
-                            syntax.location(),
+                            syntax,
                             &format!("function '{name}': return value"),
                         )
                     {
@@ -8251,9 +9079,7 @@ mod judgement {
                 ExprKind::Sequence => {
                     authored_child(root.result_index().and_then(|index| children.get(index)))
                 }
-                ExprKind::Secret => {
-                    builtin_result(crate::builtins::Builtin::Secret.result_typing(), children)
-                }
+                ExprKind::Secret => builtin_result(crate::builtins::Builtin::Secret, children),
                 ExprKind::Call(name) => {
                     let mut argument_failure = None;
                     let signature = self
@@ -8267,15 +9093,29 @@ mod judgement {
                             .zip(children)
                             .zip(&root.children)
                         {
-                            if let Some(sink) = parameter_type
-                                && let Some(failure) = self.check_function_sink(
+                            let failure = match parameter_type {
+                                Some(sink) => self.check_function_sink(
                                     child,
                                     sink,
-                                    authored.location(),
-                                    &root.location.authored,
+                                    authored,
                                     &format!("function '{name}': parameter '{parameter}'"),
-                                )
-                            {
+                                ),
+                                None => {
+                                    use crate::validation::upstream_assignment::{
+                                        UpstreamAssignmentCheck as C, UpstreamShapeRequirement as S,
+                                    };
+                                    let outcome = match child.upstream.check_shape(S::Any) {
+                                        C::ReferenceInvalid(error) => C::ReferenceInvalid(error),
+                                        C::TypeChecked => C::TypeChecked,
+                                        C::Deferred => C::Deferred,
+                                        C::Rejected(finding) => C::Rejected(finding.at_function(
+                                            format!("function '{name}': parameter '{parameter}'"),
+                                        )),
+                                    };
+                                    self.admit_upstream_input(outcome, authored)
+                                }
+                            };
+                            if let Some(failure) = failure {
                                 argument_failure.get_or_insert(failure);
                             }
                         }
@@ -8295,11 +9135,11 @@ mod judgement {
                         for node in demanded {
                             if let Some(input) =
                                 self.by_node.get(&(root.location.instance.clone(), node))
-                                && input.loop_selector_owns_failure()
+                                && input.selector_error().is_some()
                                 && input.failed()
                             {
-                                let mut failure = InferredExpr::from(input);
-                                failure.report_at(FailureOwner::Reported);
+                                let failure = InferredExpr::from(input);
+
                                 return failure;
                             }
                         }
@@ -8311,9 +9151,25 @@ mod judgement {
                         return ordinary(Ok(ty.clone()), false);
                     }
                     match crate::builtins::Builtin::from_name(name) {
-                        Some(builtin) => builtin_result(builtin.result_typing(), children),
+                        Some(builtin) => {
+                            if let Some(failure) =
+                                self.check_builtin_arguments(builtin, children, root)
+                            {
+                                return failure;
+                            }
+                            self.projected_builtin_result(builtin, children, root)
+                                .unwrap_or_else(|| builtin_result(builtin, children))
+                        }
                         None if signature.is_some() => {
-                            value_dependent("unannotated function result")
+                            let result = self.function_result(
+                                root,
+                                signature.as_ref().expect("function signature"),
+                                children,
+                            );
+                            let inferred = InferredExpr::from(&result);
+                            self.call_results
+                                .insert((root.location.instance.clone(), root.id), result);
+                            inferred
                         }
                         None => incomplete("function declaration or builtin signature"),
                     }
@@ -8391,7 +9247,7 @@ mod judgement {
                         children.iter().all(|child| child.concrete()),
                     )
                 }
-                ExprKind::Iterable => {
+                ExprKind::Iterable(_) => {
                     fn root_binding<B: BindingAddress>(
                         expression: &ExprValue<ParserPlaceholder, B>,
                     ) -> Option<&B> {
@@ -8421,14 +9277,14 @@ mod judgement {
                         && !self.expressions.definitions.contains_key(binding)
                         && !self.expressions.arguments.contains_key(binding)
                     {
-                        let mut failure = ordinary(
+                        let failure = ordinary(
                             Err(InferenceError::UnknownBinding {
                                 binding: binding.to_string(),
                             }
                             .into()),
                             false,
                         );
-                        failure.report_at(FailureOwner::BindingScope);
+
                         return failure;
                     }
                     children
@@ -8447,12 +9303,10 @@ mod judgement {
                             (syntax.node_id() == value.node_id()).then_some(judged)
                         })
                 })),
-                ExprKind::Element => {
+                ExprKind::Element { .. } => {
                     let collection = &children[0];
-                    if collection.is_value_dependent() {
-                        return value_dependent(
-                            "external iterable elements require resolved value checks",
-                        );
+                    if collection.failed() {
+                        return InferredExpr::from(collection);
                     }
                     if let Some(member) = &collection.member {
                         return loop_element(InferredExpr::from(member.as_ref()));
@@ -8468,23 +9322,22 @@ mod judgement {
                         element.data_mut().alternatives = Arc::new(members);
                         return loop_element(element);
                     }
+                    if collection.is_value_dependent() {
+                        return value_dependent(
+                            "external iterable elements require resolved value checks",
+                        );
+                    }
                     match child_type(0) {
                         Ok(TypeExpr::List(inner) | TypeExpr::Map(inner)) => {
                             ordinary(Ok(*inner), false).with_kind(|_| InferredKind::LoopSlot)
                         }
-                        Ok(actual) => {
-                            let mut failure = ordinary(
-                                Err(InferenceError::UnknownType {
-                                    reason: format!(
-                                        "for iterable must be a list or map, got {actual}"
-                                    ),
-                                }
-                                .into()),
-                                false,
-                            );
-                            failure.report_at(FailureOwner::BindingScope);
-                            failure
-                        }
+                        Ok(actual) => ordinary(
+                            Err(InferenceError::UnknownType {
+                                reason: format!("for iterable must be a list or map, got {actual}"),
+                            }
+                            .into()),
+                            false,
+                        ),
                         Err(error) => ordinary(Err(error), false),
                     }
                 }
@@ -8498,10 +9351,31 @@ mod judgement {
                     } else {
                         crate::schema::SchemaKind::Resource
                     };
-                    let rejection = self
-                        .schemas
-                        .get(provider, resource_type, kind)
-                        .and_then(|schema| self.admit_resource_children(&root.children, schema));
+                    let rejection = match self.schemas.get(provider, resource_type, kind) {
+                        Some(schema) => self.admit_resource_children(&root.children, schema),
+                        None => {
+                            let mut failure = None;
+                            for child in &root.children {
+                                if let ExprKind::Sink { name } = &child.authored.kind {
+                                    let value = child.authored.sink_value().expect("sink value");
+                                    let input = self.judge(value);
+                                    let outcome = input.upstream.unavailable_sink(format!(
+                                        "resource '{provider}.{resource_type}' attribute '{name}'"
+                                    ));
+                                    if let Some(rejected) =
+                                        self.admit_upstream_input(outcome, value)
+                                    {
+                                        failure.get_or_insert(JudgedExpr::build(
+                                            rejected.data,
+                                            conversion::flow::JudgementEdges::Selected(&input),
+                                            NodeSource::Derived(UpstreamDerivation::Follow(&input)),
+                                        ));
+                                    }
+                                }
+                            }
+                            failure
+                        }
+                    };
                     let mut result = ordinary(
                         Ok(TypeExpr::Ref(super::super::ResourceTypePath::new(
                             provider,
@@ -8509,10 +9383,11 @@ mod judgement {
                         ))),
                         false,
                     );
-                    result.report_at(FailureOwner::Boundary);
+
                     if let Some(failure) = rejection {
-                        let (error, owner) = failure.failure().expect("rejected resource sink");
-                        result.reject(error.clone(), owner);
+                        let error = failure.failure().expect("rejected resource sink");
+                        result.data_mut().origin = failure.origin.clone();
+                        result.reject(error.clone());
                     }
                     result
                 }
@@ -8567,7 +9442,6 @@ mod judgement {
                                 reason: result.static_type().unwrap_err().to_string(),
                             },
                             shape: None,
-                            owner: FailureOwner::Boundary,
                         };
                     }
                     if let ExprJudgement::Typed {
@@ -8583,12 +9457,34 @@ mod judgement {
                     result
                 }
                 ExprKind::For { binding, bound, .. } => {
+                    if let Some(body) = children.last()
+                        && body.failed()
+                    {
+                        return InferredExpr::from(body);
+                    }
+                    if let Some(collection) = children.first() {
+                        let required = match binding {
+                            super::super::ForBinding::Map(_, _) => crate::validation::upstream_assignment::UpstreamShapeRequirement::Map,
+                            super::super::ForBinding::Simple(_) | super::super::ForBinding::Indexed(_, _) => crate::validation::upstream_assignment::UpstreamShapeRequirement::List,
+                        };
+                        if let Some(failure) = self.admit_upstream_input(
+                            collection.upstream.check_shape(required),
+                            &root.children[0],
+                        ) {
+                            return failure;
+                        }
+                    }
+                    if let Some(collection) = children.first()
+                        && collection.failed()
+                    {
+                        return InferredExpr::from(collection);
+                    }
                     if let Some(collection) = children.first()
                         && collection.value_shape().is_some_and(|shape| {
                             !matches!(shape, ValueShape::List | ValueShape::Map)
                         })
                     {
-                        let mut failure = ordinary(
+                        let failure = ordinary(
                             Err(InferenceError::UnknownType {
                                 reason: format!(
                                     "for iterable must be a list or map, got {}",
@@ -8600,7 +9496,7 @@ mod judgement {
                         );
                         // Keep the operand's own type for the precise iterable
                         // diagnostic; the loop operation is invalid.
-                        failure.report_at(FailureOwner::BindingScope);
+
                         return failure;
                     }
                     let Some(body) = children.last() else {
@@ -8631,26 +9527,42 @@ mod judgement {
                 }
                 ExprKind::DynamicAccess => self.access(&children[0], None, "dynamic access base"),
                 ExprKind::Boolean => {
-                    let mut result = ordinary(
+                    let result = ordinary(
                         Ok(TypeExpr::Bool),
                         children.iter().all(|child| child.concrete()),
                     );
                     // Conditions retain their dedicated wait/validation checks.
-                    result.report_at(FailureOwner::Boundary);
+
                     result
                 }
                 ExprKind::NestedBlock { .. } => InferredExpr::from(&children[0]),
                 ExprKind::ModuleCall => {
-                    let mut result = value_dependent("module call result requires its signature");
-                    result.report_at(FailureOwner::Boundary);
-                    result
+                    value_dependent("module call result requires its signature")
                 }
-                ExprKind::Declaration | ExprKind::ProviderDeclaration | ExprKind::Compose => {
-                    declaration()
-                }
+                ExprKind::Export
+                | ExprKind::Declaration
+                | ExprKind::ProviderDeclaration
+                | ExprKind::Compose => declaration(),
                 ExprKind::Unsupported(rule) => {
                     incomplete(&format!("unsupported authored rule {rule}"))
                 }
+            }
+        }
+
+        fn record_judgement(
+            &mut self,
+            value: &ExprValue<ParserPlaceholder, B>,
+            judged: &JudgedExpr,
+        ) {
+            for node in cursor::authored_chain(&value.authored) {
+                self.by_location
+                    .insert(node.location.clone(), judged.clone());
+                self.by_node
+                    .insert((node.location.instance.clone(), node.id), judged.clone());
+                self.memo.insert(
+                    (std::ptr::from_ref(node) as usize, self.scope, self.demand),
+                    judged.clone(),
+                );
             }
         }
 
@@ -8674,11 +9586,17 @@ mod judgement {
                             );
                             let value = child.authored.sink_value().expect("named sink value");
                             let mut judged = self.judge(value);
+                            if matches!(judged.judgement, ExprJudgement::Rejected { .. }) {
+                                failure.get_or_insert(judged);
+                                continue;
+                            }
+                            judged.data_mut().upstream_site =
+                                UpstreamUseSite::ResourceAttribute(name.to_string());
                             let admission = static_admission::admit_judged_resource_source(
                                 &judged,
                                 &expected,
                                 attribute.field_type(),
-                                schema.schema().as_schema().defs(),
+                                schema,
                                 self.config,
                                 &mut self.placements,
                                 value.authored.is_bare_source(),
@@ -8698,20 +9616,7 @@ mod judgement {
                                             expected: expected.clone(),
                                             result: result.clone(),
                                         }));
-                                    self.by_location
-                                        .insert(value.authored.location.clone(), judged.clone());
-                                    self.by_node.insert(
-                                        (value.authored.location.instance.clone(), value.node_id()),
-                                        judged.clone(),
-                                    );
-                                    self.memo.insert(
-                                        (
-                                            Arc::as_ptr(&value.authored) as usize,
-                                            self.scope,
-                                            self.demand,
-                                        ),
-                                        judged.clone(),
-                                    );
+                                    self.record_judgement(value, &judged);
                                     match result {
                                         Ok(admission) => Ok(admission),
                                         Err(static_admission::JudgeSourceError::Ordinary(
@@ -8724,34 +9629,23 @@ mod judgement {
                                 }
                             };
                             if let Err(error) = admission {
-                                // Direct resource parameters retain the binding
-                                // check's resource, argument, and source context.
-                                // Folded branches and other boundaries still
-                                // need the judge to report their rejection.
-                                let sink_judged = judged.for_sink(&expected, self.config);
-                                let owner = if sink_judged.requires_declared_assignment()
-                                    && matches!(sink_judged.kind(), Some(InferredKind::Ordinary(_)))
-                                    && judged.check_owner() == ExpressionCheckOwner::BindingIndex
+                                if matches!(error, InferenceError::UpstreamAssignment(_))
+                                    || (matches!(error, InferenceError::UnknownType { .. })
+                                        && matches!(
+                                            judged.judgement,
+                                            ExprJudgement::ValueDependent {
+                                                shape: Some((CollectionKind::Map, _)),
+                                                ..
+                                            }
+                                        )
+                                        && !judged.fields.is_empty()
+                                        && !judged.concrete())
                                 {
-                                    FailureOwner::BindingIndex
-                                } else {
-                                    judged.sink_owner(&expected)
-                                };
-                                if owner == FailureOwner::Expression {
                                     self.push_finding(value.location().clone(), error.clone());
                                 }
                                 let mut rejected = judged;
-                                rejected.reject(error, owner);
-                                self.by_location
-                                    .insert(value.authored.location.clone(), rejected.clone());
-                                self.memo.insert(
-                                    (
-                                        Arc::as_ptr(&value.authored) as usize,
-                                        self.scope,
-                                        self.demand,
-                                    ),
-                                    rejected.clone(),
-                                );
+                                rejected.reject(error);
+                                self.record_judgement(value, &rejected);
                                 failure.get_or_insert(rejected);
                             }
                         }
@@ -8788,6 +9682,9 @@ mod judgement {
                     JudgedExpr::build(
                         loop_element(InferredExpr::from(child)).data,
                         conversion::flow::JudgementEdges::Selected(child),
+                        NodeSource::Derived(UpstreamDerivation::ElementAlternative(
+                            &child.upstream,
+                        )),
                     )
                 })
                 .collect(),
@@ -8803,58 +9700,69 @@ mod judgement {
         }
         let mut result = declared(ty, branches.iter().all(|branch| branch.concrete()));
         result.data_mut().authority = branches.first().and_then(|branch| branch.authority.clone());
-        result.data_mut().alternatives = Arc::new(branches.to_vec());
-        let member_sources = branches
-            .iter()
-            .filter_map(|branch| branch.member.as_deref())
-            .cloned()
-            .collect::<Vec<_>>();
-        result.data_mut().member = member_sources.first().map(|first| {
-            Arc::new(alternatives_following_sources(
-                first.static_type().cloned(),
-                &member_sources,
-            ))
-        });
-        let max_len = branches
+        let width = branches
             .iter()
             .map(|branch| branch.elements.len())
             .max()
             .unwrap_or(0);
-        result.data_mut().elements = Arc::new(
-            (0..max_len)
-                .map(|index| {
-                    let sources = branches
-                        .iter()
-                        .filter_map(|branch| {
-                            branch.elements.get(index).or(branch.member.as_deref())
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    alternatives_following_sources(sources[0].static_type().cloned(), &sources)
-                })
-                .collect(),
-        );
-        let mut keys = IndexMap::new();
+        let mut elements = Vec::new();
+        for index in 0..width {
+            let values = branches
+                .iter()
+                .filter_map(|branch| branch.element(index).ok())
+                .cloned()
+                .collect::<Vec<_>>();
+            let ty = values
+                .iter()
+                .map(|value| structural_result_type(&value.facts))
+                .collect::<Option<Vec<_>>>()
+                .and_then(union_result_types)
+                .ok_or(InferenceIssue::NotInferable(
+                    NotInferableReason::MissingValue,
+                ));
+            elements.push(alternatives_following_sources(ty, &values));
+        }
+        result.data_mut().elements = Arc::new(elements);
+        let mut fields = crate::parser::ConfigurationAttributes::default();
         for branch in branches {
             for key in branch.fields.keys() {
-                keys.insert(key.clone(), ());
+                if fields.contains_key(key.transport_identity()) {
+                    continue;
+                }
+                let values = branches
+                    .iter()
+                    .filter_map(|branch| branch.field(key.transport_identity()).ok())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let ty = values
+                    .iter()
+                    .map(|value| structural_result_type(&value.facts))
+                    .collect::<Option<Vec<_>>>()
+                    .and_then(union_result_types)
+                    .ok_or(InferenceIssue::NotInferable(
+                        NotInferableReason::MissingValue,
+                    ));
+                fields.insert(key.clone(), alternatives_following_sources(ty, &values));
             }
         }
-        result.data_mut().fields = Arc::new(
-            keys.into_keys()
-                .map(|key| {
-                    let sources = branches
-                        .iter()
-                        .filter_map(|branch| branch.fields.get(&key).or(branch.member.as_deref()))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    (
-                        key,
-                        alternatives_following_sources(sources[0].static_type().cloned(), &sources),
-                    )
-                })
-                .collect(),
-        );
+        result.data_mut().fields = Arc::new(fields);
+        let members = branches
+            .iter()
+            .filter_map(|branch| branch.member.as_deref())
+            .cloned()
+            .collect::<Vec<_>>();
+        if !members.is_empty() {
+            let ty = members
+                .iter()
+                .map(|value| structural_result_type(&value.facts))
+                .collect::<Option<Vec<_>>>()
+                .and_then(union_result_types)
+                .ok_or(InferenceIssue::NotInferable(
+                    NotInferableReason::MissingValue,
+                ));
+            result.data_mut().member = Some(Arc::new(alternatives_following_sources(ty, &members)));
+        }
+        result.data_mut().alternatives = Arc::new(branches.to_vec());
         result
     }
 
@@ -8868,17 +9776,415 @@ mod judgement {
                 inherited: &conversion::flow::ConversionSources::empty(),
                 children: sources,
             },
+            NodeSource::Derived(UpstreamDerivation::Alternatives(sources)),
         )
     }
 
+    // Literal records need no common value type: their fields keep their own
+    // types. Wrappers retain these fields/elements even when ordinary inference
+    // cannot describe the literal as a homogeneous map or list.
+    fn structural_result_type(data: &ExpressionFacts) -> Option<TypeExpr> {
+        match &data.judgement {
+            ExprJudgement::Typed {
+                kind: InferredKind::Map(_),
+                ..
+            }
+            | ExprJudgement::ValueDependent {
+                shape: Some((CollectionKind::Map, _)),
+                ..
+            } if !data.fields.is_empty() => data
+                .fields
+                .iter()
+                .map(|(key, field)| {
+                    structural_result_type(&field.facts)
+                        .map(|ty| (key.transport_identity().to_owned(), ty))
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|fields| TypeExpr::Struct { fields }),
+            ExprJudgement::Typed {
+                kind: InferredKind::List(_),
+                ..
+            }
+            | ExprJudgement::ValueDependent {
+                shape: Some((CollectionKind::List, _)),
+                ..
+            } if !data.elements.is_empty() => data
+                .elements
+                .iter()
+                .map(|element| structural_result_type(&element.facts))
+                .collect::<Option<Vec<_>>>()
+                .and_then(union_result_types)
+                .map(|inner| TypeExpr::List(Box::new(inner))),
+            ExprJudgement::Typed { ty, .. } => Some(ty.clone()),
+            ExprJudgement::ValueDependent { .. }
+            | ExprJudgement::Failed { .. }
+            | ExprJudgement::Rejected { .. }
+            | ExprJudgement::AuthorityUnavailable(_)
+            | ExprJudgement::Declaration => None,
+        }
+    }
+
+    fn union_result_types(types: impl IntoIterator<Item = TypeExpr>) -> Option<TypeExpr> {
+        fn collect(ty: TypeExpr, unique: &mut Vec<TypeExpr>) {
+            match ty {
+                TypeExpr::Union(members) => {
+                    for member in members {
+                        collect(member, unique);
+                    }
+                }
+                ty => {
+                    if !unique.contains(&ty) {
+                        unique.push(ty);
+                    }
+                }
+            }
+        }
+        let mut unique = Vec::new();
+        for ty in types {
+            collect(ty, &mut unique);
+        }
+        match unique.len() {
+            0 => None,
+            1 => unique.pop(),
+            _ => Some(TypeExpr::Union(unique)),
+        }
+    }
+
+    fn result_value_view(
+        value: &JudgedExpr,
+        inputs: &[JudgedExpr],
+        operation: &crate::validation::upstream_assignment::UpstreamComputation,
+    ) -> JudgedExpr {
+        use crate::validation::upstream_assignment::{
+            UpstreamComputation as C, UpstreamProvenance as P,
+        };
+        let mut inferred = InferredExpr::from(value);
+        {
+            let data = inferred.data_mut();
+            data.static_source = None;
+            if inputs
+                .iter()
+                .any(|input| input.diagnostic_scope.is_secret())
+            {
+                data.diagnostic_scope = DiagnosticScope::Secret;
+            }
+            match &mut data.judgement {
+                ExprJudgement::Typed { ty, kind } => {
+                    *kind = match *kind {
+                        InferredKind::Literal
+                            if matches!(ty, TypeExpr::String | TypeExpr::StringLiteral(_)) =>
+                        {
+                            InferredKind::StringConstruction(Classification::Deferred)
+                        }
+                        InferredKind::Literal
+                        | InferredKind::EnumIdentifier
+                        | InferredKind::Ordinary(_) => {
+                            InferredKind::Ordinary(Classification::Deferred)
+                        }
+                        InferredKind::Reference(_) => {
+                            InferredKind::Reference(Classification::Deferred)
+                        }
+                        InferredKind::StringConstruction(_) => {
+                            InferredKind::StringConstruction(Classification::Deferred)
+                        }
+                        InferredKind::BuiltinConstruction(_) => {
+                            InferredKind::BuiltinConstruction(Classification::Deferred)
+                        }
+                        InferredKind::BuiltinStringList(_) => {
+                            InferredKind::BuiltinStringList(Classification::Deferred)
+                        }
+                        InferredKind::List(_) => InferredKind::List(Classification::Deferred),
+                        InferredKind::Map(_) => InferredKind::Map(Classification::Deferred),
+                        InferredKind::KeyedGroup(_) => {
+                            InferredKind::KeyedGroup(Classification::Deferred)
+                        }
+                        InferredKind::LoopSlot => InferredKind::LoopSlot,
+                    };
+                }
+                ExprJudgement::ValueDependent { shape, .. } => {
+                    if let Some((_, knowledge)) = shape {
+                        *knowledge = Classification::Deferred;
+                    }
+                }
+                ExprJudgement::Failed { .. }
+                | ExprJudgement::Rejected { .. }
+                | ExprJudgement::AuthorityUnavailable(_)
+                | ExprJudgement::Declaration => {}
+            }
+            data.elements = Arc::new(
+                value
+                    .elements
+                    .iter()
+                    .map(|child| result_value_view(child, inputs, operation))
+                    .collect(),
+            );
+            data.fields = Arc::new(
+                value
+                    .fields
+                    .iter()
+                    .map(|(key, child)| (key.clone(), result_value_view(child, inputs, operation)))
+                    .collect(),
+            );
+            data.member = value
+                .member
+                .as_ref()
+                .map(|child| Arc::new(result_value_view(child, inputs, operation)));
+            data.alternatives = Arc::new(
+                value
+                    .alternatives
+                    .iter()
+                    .map(|child| result_value_view(child, inputs, operation))
+                    .collect(),
+            );
+        }
+        let result = structural_result_type(&inferred.data);
+        let (children, structural) = if !inferred.alternatives.is_empty() {
+            (inferred.alternatives.as_ref().clone(), None)
+        } else if !inferred.fields.is_empty() {
+            (
+                inferred
+                    .fields
+                    .values()
+                    .cloned()
+                    .chain(inferred.member.iter().map(|member| member.as_ref().clone()))
+                    .collect(),
+                Some(C::Map(
+                    inferred
+                        .fields
+                        .keys()
+                        .map(|key| key.transport_identity().to_owned())
+                        .collect(),
+                )),
+            )
+        } else if !inferred.elements.is_empty() || inferred.member.is_some() {
+            (
+                inferred
+                    .elements
+                    .iter()
+                    .cloned()
+                    .chain(inferred.member.iter().map(|member| member.as_ref().clone()))
+                    .collect(),
+                Some(C::List),
+            )
+        } else {
+            (Vec::new(), None)
+        };
+        let source = if !inferred.alternatives.is_empty() {
+            NodeSource::Derived(UpstreamDerivation::Alternatives(&children))
+        } else if let Some(operation) = structural {
+            NodeSource::Derived(UpstreamDerivation::Computed {
+                children: &children,
+                result: result.as_ref().ok_or(InferenceIssue::NotInferable(
+                    NotInferableReason::MissingValue,
+                )),
+                operation,
+            })
+        } else {
+            match &value.upstream {
+                P::Upstream(_) => NodeSource::Derived(UpstreamDerivation::Follow(value)),
+                P::Local => {
+                    let fresh_string = matches!(
+                        inferred.static_type(),
+                        Ok(TypeExpr::String | TypeExpr::StringLiteral(_))
+                    ) && matches!(
+                        inferred.judgement,
+                        ExprJudgement::Typed {
+                            kind: InferredKind::StringConstruction(_)
+                                | InferredKind::BuiltinConstruction(_),
+                            ..
+                        }
+                    );
+                    let operation = if fresh_string {
+                        C::Interpolation
+                    } else {
+                        C::BuiltinResult(match operation {
+                            C::Builtin(builtin) | C::BuiltinResult(builtin) => *builtin,
+                            C::List
+                            | C::Map(_)
+                            | C::Interpolation
+                            | C::Opaque
+                            | C::Integer
+                            | C::Selected(_)
+                            | C::Element => None,
+                        })
+                    };
+                    NodeSource::Derived(UpstreamDerivation::Computed {
+                        children: inputs,
+                        result: result.as_ref().ok_or(InferenceIssue::NotInferable(
+                            NotInferableReason::MissingValue,
+                        )),
+                        operation,
+                    })
+                }
+            }
+        };
+        JudgedExpr::build(
+            inferred.data,
+            conversion::flow::JudgementEdges::Selected(value),
+            source,
+        )
+    }
+
+    fn projected_collection_member(child: &JudgedExpr, inner: &TypeExpr) -> JudgedExpr {
+        JudgedExpr::build(
+            declared(Ok(inner.clone()), false).data,
+            conversion::flow::JudgementEdges::Follow {
+                inherited: &conversion::flow::ConversionSources::empty(),
+                children: std::slice::from_ref(child),
+            },
+            NodeSource::Derived(UpstreamDerivation::DynamicElement(child)),
+        )
+    }
+
+    fn collection_result_parts<'a>(
+        children: impl IntoIterator<Item = &'a JudgedExpr>,
+    ) -> Option<(Vec<JudgedExpr>, Vec<JudgedExpr>)> {
+        let mut elements = Vec::new();
+        let mut members = Vec::new();
+        for child in children {
+            if child.value_shape() != Some(ValueShape::List) {
+                return None;
+            }
+            if members.is_empty() {
+                elements.extend(child.elements.iter().cloned());
+            } else {
+                members.extend(child.elements.iter().cloned());
+            }
+            if let Some(member) = &child.member {
+                members.push(member.as_ref().clone());
+            } else if child.elements.is_empty() && !child.known_empty_collection() {
+                let TypeExpr::List(inner) = child.static_type().ok()? else {
+                    return None;
+                };
+                members.push(projected_collection_member(child, inner));
+            }
+        }
+        Some((elements, members))
+    }
+
+    fn map_result_parts(child: &JudgedExpr) -> Option<(Vec<JudgedExpr>, Vec<JudgedExpr>)> {
+        if child.value_shape() != Some(ValueShape::Map) {
+            return None;
+        }
+        let mut fields = child.fields.iter().collect::<Vec<_>>();
+        fields.sort_by_key(|(key, _)| key.transport_identity());
+        let mut elements = fields
+            .into_iter()
+            .map(|(_, value)| value.clone())
+            .collect::<Vec<_>>();
+        let mut members = Vec::new();
+        if let Some(member) = &child.member {
+            members.append(&mut elements);
+            members.push(member.as_ref().clone());
+        } else if elements.is_empty() && !child.known_empty_collection() {
+            match child.static_type().ok()? {
+                TypeExpr::Map(inner) => members.push(projected_collection_member(child, inner)),
+                TypeExpr::Struct { fields } => {
+                    for (name, ty) in fields {
+                        members.push(JudgedExpr::build(
+                            declared(Ok(ty.clone()), false).data,
+                            conversion::flow::JudgementEdges::Follow {
+                                inherited: &conversion::flow::ConversionSources::empty(),
+                                children: std::slice::from_ref(child),
+                            },
+                            NodeSource::Derived(UpstreamDerivation::Path(
+                                child,
+                                &[PathSegment::Field { name: name.clone() }],
+                            )),
+                        ));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some((elements, members))
+    }
+
+    fn flatten_result_parts(child: &JudgedExpr) -> Option<(Vec<JudgedExpr>, Vec<JudgedExpr>)> {
+        let mut inputs = child.elements.as_ref().clone();
+        if let Some(member) = &child.member {
+            inputs.push(member.as_ref().clone());
+        } else if inputs.is_empty() && !child.known_empty_collection() {
+            let TypeExpr::List(inner) = child.static_type().ok()? else {
+                return None;
+            };
+            inputs.push(projected_collection_member(child, inner));
+        }
+        let (mut elements, mut members) = collection_result_parts(&inputs)?;
+        if child.member.is_some() || child.elements.is_empty() && !child.known_empty_collection() {
+            members.append(&mut elements);
+        }
+        Some((elements, members))
+    }
+
     /// Interpret the registry declaration once for both calls and intrinsics.
-    fn builtin_result(
-        result_typing: crate::builtins::BuiltinResultTyping,
+    fn builtin_result_type(
+        builtin: crate::builtins::Builtin,
         children: &[JudgedExpr],
-    ) -> InferredExpr {
+    ) -> Option<TypeExpr> {
+        use crate::builtins::{Builtin, BuiltinFunction as F};
+        let argument = |index: usize| structural_result_type(&children.get(index)?.facts);
+        match builtin {
+            Builtin::Function(F::values) => match argument(0) {
+                Some(TypeExpr::Map(inner)) => Some(TypeExpr::List(inner)),
+                Some(TypeExpr::Struct { fields }) => {
+                    union_result_types(fields.into_iter().map(|(_, ty)| ty))
+                        .map(|inner| TypeExpr::List(Box::new(inner)))
+                }
+                Some(_) | None => None,
+            },
+            Builtin::Function(F::concat) => {
+                let mut members = Vec::new();
+                for child in children {
+                    match structural_result_type(&child.facts) {
+                        Some(TypeExpr::List(inner)) => members.push(*inner),
+                        None if child.known_empty_collection()
+                            && child.value_shape() == Some(ValueShape::List) => {}
+                        Some(_) | None => return None,
+                    }
+                }
+                union_result_types(members).map(|inner| TypeExpr::List(Box::new(inner)))
+            }
+            Builtin::Function(F::lookup) => match argument(0) {
+                Some(TypeExpr::Map(inner)) => {
+                    argument(2).and_then(|fallback| union_result_types([*inner, fallback]))
+                }
+                Some(TypeExpr::Struct { fields }) => {
+                    let fallback = argument(2)?;
+                    union_result_types(fields.into_iter().map(|(_, ty)| ty).chain([fallback]))
+                }
+                Some(_) | None => None,
+            },
+            Builtin::Function(F::min | F::max) => children
+                .iter()
+                .map(|child| structural_result_type(&child.facts))
+                .collect::<Option<Vec<_>>>()
+                .and_then(union_result_types),
+            Builtin::Function(F::flatten) => match argument(0) {
+                Some(TypeExpr::List(inner)) => {
+                    fn element(ty: TypeExpr) -> Option<TypeExpr> {
+                        match ty {
+                            TypeExpr::List(inner) => Some(*inner),
+                            TypeExpr::Union(members) => members
+                                .into_iter()
+                                .map(element)
+                                .collect::<Option<Vec<_>>>()
+                                .and_then(union_result_types),
+                            _ => None,
+                        }
+                    }
+                    element(*inner).map(|inner| TypeExpr::List(Box::new(inner)))
+                }
+                Some(_) | None => None,
+            },
+            Builtin::Secret | Builtin::Function(_) => None,
+        }
+    }
+
+    fn builtin_result(builtin: crate::builtins::Builtin, children: &[JudgedExpr]) -> InferredExpr {
         use crate::builtins::BuiltinResultTyping as R;
         let concrete = children.iter().all(|expression| expression.concrete());
-        match result_typing {
+        match builtin.result_typing() {
             R::Argument(index) => children
                 .get(index)
                 .map(InferredExpr::from)
@@ -8902,6 +10208,14 @@ mod judgement {
                         inherited: &conversion::flow::ConversionSources::empty(),
                         children,
                     },
+                    NodeSource::Derived(UpstreamDerivation::Computed {
+                        children,
+                        result: Ok(&TypeExpr::String),
+                        operation:
+                            crate::validation::upstream_assignment::UpstreamComputation::Builtin(
+                                None,
+                            ),
+                    }),
                 )));
                 result.with_kind(InferredKind::BuiltinStringList)
             }
@@ -8929,6 +10243,15 @@ mod judgement {
                 inherited: &conversion::flow::ConversionSources::empty(),
                 children,
             },
+            NodeSource::Derived(UpstreamDerivation::Computed {
+                children,
+                result: Err(InferenceIssue::NotInferable(
+                    NotInferableReason::MissingValue,
+                )),
+                operation: crate::validation::upstream_assignment::UpstreamComputation::Builtin(
+                    None,
+                ),
+            }),
         )));
         result
     }
@@ -8949,7 +10272,6 @@ mod judgement {
                         },
                     },
                     shape: Some((shape, concrete.into())),
-                    owner: FailureOwner::Boundary,
                 };
                 result
             }
@@ -8960,11 +10282,6 @@ mod judgement {
             CollectionKind::Map => InferredKind::Map(knowledge),
             CollectionKind::KeyedGroup => InferredKind::KeyedGroup(knowledge),
         });
-        result.report_at(match shape {
-            // Binding-scope validation owns structural group value errors.
-            CollectionKind::KeyedGroup => FailureOwner::BindingScope,
-            CollectionKind::List | CollectionKind::Map => FailureOwner::Boundary,
-        });
         result
     }
 
@@ -8973,6 +10290,7 @@ mod judgement {
             super::SyntheticSource::ResourcePrefix(_) => JudgedExpr::build(
                 declared(Ok(TypeExpr::String), true).data,
                 conversion::flow::JudgementEdges::Leaf,
+                NodeSource::Leaf,
             ),
         }
     }
@@ -8981,12 +10299,8 @@ mod judgement {
             Ok(ty) => ExprJudgement::Typed {
                 ty,
                 kind: InferredKind::Ordinary(concrete.into()),
-                owner: FailureOwner::Expression,
             },
-            Err(InferenceIssue::Failed(error)) => ExprJudgement::Failed {
-                error,
-                owner: FailureOwner::Expression,
-            },
+            Err(InferenceIssue::Failed(error)) => ExprJudgement::Failed { error },
             Err(InferenceIssue::NotInferable(NotInferableReason::SchemaUnavailable {
                 binding,
             })) => ExprJudgement::AuthorityUnavailable(ProviderAuthorityUnavailable(
@@ -9003,18 +10317,15 @@ mod judgement {
             )) => ExprJudgement::ValueDependent {
                 reason,
                 shape: None,
-                owner: FailureOwner::Boundary,
             },
             Err(InferenceIssue::NotInferable(_)) => ExprJudgement::Failed {
                 error: MissingEvidence::new("incomplete authored judgement").into(),
-                owner: FailureOwner::Boundary,
             },
         };
         InferredExpr {
-            data: Arc::new(JudgedExprData {
+            data: Arc::new(ExpressionFacts {
                 diagnostic_scope: DiagnosticScope::Public,
                 origin: None,
-                boundary_owner: None,
                 judgement,
                 authority: None,
                 coalesce: None,
@@ -9024,7 +10335,8 @@ mod judgement {
                 fields: Arc::default(),
                 converted: None,
                 structural_source: false,
-                upstream_source: None,
+                upstream_site: UpstreamUseSite::Boundary,
+                value_declaration: None,
                 selector_failure: None,
                 static_source: None,
             }),
@@ -9053,12 +10365,15 @@ mod judgement {
                 binding: "constraint-check fixture".into(),
             },
             shape: None,
-            owner: FailureOwner::Expression,
         };
         result.data_mut().authority = Some(Arc::new(super::super::ProviderContext::new(
             crate::EnvironmentSnapshot::empty(),
         )));
-        JudgedExpr::build(result.data, conversion::flow::JudgementEdges::Leaf)
+        JudgedExpr::build(
+            result.data,
+            conversion::flow::JudgementEdges::Leaf,
+            NodeSource::Leaf,
+        )
     }
     #[test]
     fn pending_secret_output_cannot_gain_materialized_value_evidence() {
@@ -9078,7 +10393,11 @@ mod judgement {
         if let Ok(known) = proof.into_known() {
             expression.materialize_output(&known);
         }
-        let expression = JudgedExpr::build(expression.data, conversion::flow::JudgementEdges::Leaf);
+        let expression = JudgedExpr::build(
+            expression.data,
+            conversion::flow::JudgementEdges::Leaf,
+            NodeSource::Leaf,
+        );
         assert_eq!(
             admit_with_context(
                 &expression,
@@ -9101,10 +10420,17 @@ mod judgement {
                 declared(Ok(TypeExpr::String), known).with_kind(InferredKind::BuiltinConstruction);
             let mut refreshed =
                 declared(Ok(TypeExpr::String), false).with_kind(InferredKind::BuiltinConstruction);
-            let previous = JudgedExpr::build(previous.data, conversion::flow::JudgementEdges::Leaf);
+            let previous = JudgedExpr::build(
+                previous.data,
+                conversion::flow::JudgementEdges::Leaf,
+                NodeSource::Leaf,
+            );
             refreshed.inherit_output_materialization(&previous);
-            let refreshed =
-                JudgedExpr::build(refreshed.data, conversion::flow::JudgementEdges::Leaf);
+            let refreshed = JudgedExpr::build(
+                refreshed.data,
+                conversion::flow::JudgementEdges::Leaf,
+                NodeSource::Leaf,
+            );
             assert_eq!(
                 admit_with_context(
                     &refreshed,
@@ -9139,7 +10465,6 @@ mod judgement {
                 reason: reason.into(),
             },
             shape: None,
-            owner: FailureOwner::Expression,
         };
         result
     }
@@ -9151,3 +10476,63 @@ mod judgement {
 }
 
 pub(crate) use judgement::StaticSourceReceipt;
+
+pub(crate) struct ScopedUpstreamAssignment<'a> {
+    source: &'a crate::validation::upstream_assignment::UpstreamProvenance,
+    scope: crate::resource::DiagnosticScope,
+    judgement: Result<&'a TypeExpr, crate::static_type::InferenceIssue>,
+}
+impl ScopedUpstreamAssignment<'_> {
+    fn reference_failure(
+        &self,
+    ) -> Option<crate::validation::upstream_assignment::UpstreamAssignmentCheck> {
+        use crate::validation::upstream_assignment::{
+            UpstreamAssignmentCheck, UpstreamProjectionError, UpstreamProvenance,
+        };
+        match self.source {
+            UpstreamProvenance::Local => return None,
+            UpstreamProvenance::Upstream(_) => {}
+        }
+        let error = match &self.judgement {
+            Err(crate::static_type::InferenceIssue::Failed(
+                error @ (crate::static_type::InferenceError::InvalidAccess { .. }
+                | crate::static_type::InferenceError::UnknownAttribute { .. }
+                | crate::static_type::InferenceError::UnknownBinding { .. }
+                | crate::static_type::InferenceError::FunctionBodyLoopScope(_)),
+            )) => error.clone(),
+            Ok(_)
+            | Err(crate::static_type::InferenceIssue::NotInferable(_))
+            | Err(crate::static_type::InferenceIssue::Failed(_)) => return None,
+        };
+        Some(UpstreamAssignmentCheck::ReferenceInvalid(
+            UpstreamProjectionError::Expression(error),
+        ))
+    }
+    fn protect(
+        &self,
+        check: crate::validation::upstream_assignment::UpstreamAssignmentCheck,
+    ) -> crate::validation::upstream_assignment::UpstreamAssignmentCheck {
+        use crate::validation::upstream_assignment::UpstreamAssignmentCheck as C;
+        match check {
+            C::ReferenceInvalid(error) => C::ReferenceInvalid(error),
+            C::TypeChecked => C::TypeChecked,
+            C::Deferred => C::Deferred,
+            C::Rejected(finding) => C::Rejected(self.scope.protect_error(finding)),
+        }
+    }
+    pub(crate) fn check(
+        &self,
+        sink: crate::schema::AssignmentSink<'_, crate::schema::Compiled>,
+        site: crate::validation::upstream_assignment::UpstreamAssignmentSite<'_>,
+    ) -> crate::validation::upstream_assignment::UpstreamAssignmentCheck {
+        self.reference_failure()
+            .unwrap_or_else(|| self.protect(self.source.check(sink, site)))
+    }
+    pub(crate) fn unavailable_sink(
+        &self,
+        expected: String,
+    ) -> crate::validation::upstream_assignment::UpstreamAssignmentCheck {
+        self.reference_failure()
+            .unwrap_or_else(|| self.protect(self.source.unavailable_sink(expected)))
+    }
+}

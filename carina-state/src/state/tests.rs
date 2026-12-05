@@ -10415,7 +10415,7 @@ fn assert_published_export_null_rejected(value: serde_json::Value, error_path: &
             (
                 key.clone(),
                 carina_core::upstream_exports::UpstreamExportEntry {
-                    static_type: carina_core::upstream_exports::UpstreamExportType::InferenceNotRun,
+                    static_type: carina_core::upstream_exports::UpstreamExportType::inference_not_run_for_test(),
                     value: None,
                 },
             )

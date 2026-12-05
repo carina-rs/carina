@@ -1459,13 +1459,15 @@ impl<B: BindingAddress> Owner<'_, B> {
                 | ExprKind::Convert { .. }
                 | ExprKind::NestedBlock { .. }
                 | ExprKind::Wait
-                | ExprKind::Iterable
+                | ExprKind::Iterable(_)
                 | ExprKind::Interpolation { .. }
                 | ExprKind::Integer { .. }
                 | ExprKind::Boolean
                 | ExprKind::DynamicAccess
+                | ExprKind::TypeBoundary(_)
+                | ExprKind::Export
                 | ExprKind::Declaration
-                | ExprKind::Element => true,
+                | ExprKind::Element { .. } => true,
             };
             if !independent {
                 known.insert(key(source), false);
@@ -2177,6 +2179,8 @@ impl<'a, B: BindingAddress> Walk<'a, B> {
                             ExprKind::Alias
                                 | ExprKind::Parens
                                 | ExprKind::Definition
+                                | ExprKind::TypeBoundary(_)
+                                | ExprKind::Export
                                 | ExprKind::Declaration
                         ) && expression.secrecy_children().len() == 1
                         {
@@ -2657,7 +2661,7 @@ impl<'a, B: BindingAddress> Walk<'a, B> {
                     ExprKind::LoopSlot(_) => {
                         self.schedule(Operation::Key, children(), path, depth, work)
                     }
-                    ExprKind::Element => self.schedule(
+                    ExprKind::Element { .. } => self.schedule(
                         Operation::Selection { path },
                         children(),
                         Vec::new(),
@@ -2819,7 +2823,7 @@ impl<'a, B: BindingAddress> Walk<'a, B> {
                         parsing: _,
                     }
                     | ExprKind::NestedBlock { name: _, header: _ }
-                    | ExprKind::Iterable => {
+                    | ExprKind::Iterable(_) => {
                         self.schedule(Operation::Last, children(), path, depth, work)
                     }
                     ExprKind::Interpolation {
@@ -2838,7 +2842,7 @@ impl<'a, B: BindingAddress> Walk<'a, B> {
                             work,
                         );
                     }
-                    ExprKind::Declaration => {
+                    ExprKind::TypeBoundary(_) | ExprKind::Export | ExprKind::Declaration => {
                         self.schedule(Operation::Last, children(), path, depth, work)
                     }
                     ExprKind::Function {
@@ -2985,6 +2989,8 @@ impl<'a, B: BindingAddress> Walk<'a, B> {
                             | ExprKind::Parens
                             | ExprKind::Definition
                             | ExprKind::Sequence
+                            | ExprKind::TypeBoundary(_)
+                            | ExprKind::Export
                             | ExprKind::Declaration
                     ) && let Some(child) = expression.secrecy_children().last()
                     {
@@ -3035,6 +3041,8 @@ impl<'a, B: BindingAddress> Walk<'a, B> {
                         ExprKind::Alias
                             | ExprKind::Parens
                             | ExprKind::Definition
+                            | ExprKind::TypeBoundary(_)
+                            | ExprKind::Export
                             | ExprKind::Declaration
                     ) && expression.secrecy_children().len() == 1
                     {
@@ -3125,6 +3133,8 @@ impl<'a, B: BindingAddress> Walk<'a, B> {
                             | ExprKind::Parens
                             | ExprKind::Definition
                             | ExprKind::Sequence
+                            | ExprKind::TypeBoundary(_)
+                            | ExprKind::Export
                             | ExprKind::Declaration
                     ) {
                         thunk.source =
@@ -3181,6 +3191,8 @@ impl<'a, B: BindingAddress> Walk<'a, B> {
                                 ExprKind::Alias
                                     | ExprKind::Parens
                                     | ExprKind::Definition
+                                    | ExprKind::TypeBoundary(_)
+                                    | ExprKind::Export
                                     | ExprKind::Declaration
                             ) && source.secrecy_children().len() == 1
                             {

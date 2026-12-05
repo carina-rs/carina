@@ -111,22 +111,12 @@ fn assert_mismatch(directory: &Directory, position: Position, declared: &str, ac
 
 fn assert_rule3(directory: &Directory, position: Position, declared: &str, actual: &str) {
     let evidence = match (position, actual) {
-        (Position::Parameter, "no declared type") => {
-            "its argument comes from upstream export 'upstream.untyped', which has no declared type"
-                .to_owned()
-        }
-        (Position::Return, "no declared type") => {
-            "its value comes from upstream export 'upstream.untyped', which has no declared type"
-                .to_owned()
-        }
         (Position::Parameter, "unknown") => "its argument has no known type".to_owned(),
         (Position::Return, "unknown") => "the body has no known type".to_owned(),
         (Position::Parameter, _) => format!("its argument has type {actual}"),
         (Position::Return, _) => format!("the body's type is {actual}"),
     };
-    let repair = if actual == "no declared type" {
-        "Pass a value known at validate, or declare the export's type.".to_owned()
-    } else if actual == "unknown" || actual == declared {
+    let repair = if actual == "unknown" || actual == declared {
         match position {
             Position::Parameter => "Pass a value known at validate, or give the argument a type that proves it fits.",
             Position::Return => "Pass a value known at validate, or give the return value a type that proves it fits.",
@@ -167,7 +157,7 @@ fn assert_inferred_module_argument_mismatch(directory: &Directory, ty: &str) {
         ty
     };
     let expected = format!(
-        "module call 'child (anonymous call)': argument 'upstream_value': cannot assign String to 'upstream_value': expected {canonical}, got String (from upstream.untyped)"
+        "module call 'child (anonymous call)': argument 'upstream_value': Type mismatch: expected {canonical}, got String (from upstream.untyped)"
     );
     assert!(inferred.contains(&expected.as_str()), "{inferred:#?}");
     let exports = directory

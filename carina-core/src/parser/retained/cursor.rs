@@ -262,7 +262,7 @@ impl<B: BindingAddress> std::fmt::Debug for JudgedNodeRef<'_, B> {
 
 /// Grammar aliases have no distinct authored position. Live cursors and
 /// unavailable-slot identities use exactly the same normalization.
-fn authored_chain<P: crate::resource::ValueKind, B: BindingAddress>(
+pub(super) fn authored_chain<P: crate::resource::ValueKind, B: BindingAddress>(
     node: &AuthoredExpr<P, B>,
 ) -> impl Iterator<Item = &AuthoredExpr<P, B>> {
     std::iter::successors(Some(node), |node| {
@@ -425,14 +425,14 @@ impl<'s, B: BindingAddress> AuthoredUse<'s, B> {
             | ExprKind::Parameter(_)
             | ExprKind::LoopSlot(_)
             | ExprKind::UntypedParameter
-            | ExprKind::Element => AuthoredForm::Literal,
+            | ExprKind::Element { .. } => AuthoredForm::Literal,
             ExprKind::Interpolation { .. }
             | ExprKind::EmptyInterpolation
             | ExprKind::Call(_)
             | ExprKind::Function { .. }
             | ExprKind::Access(_)
             | ExprKind::Integer { .. }
-            | ExprKind::Iterable
+            | ExprKind::Iterable(_)
             | ExprKind::Resource { .. }
             | ExprKind::For { .. }
             | ExprKind::Wait
@@ -440,6 +440,8 @@ impl<'s, B: BindingAddress> AuthoredUse<'s, B> {
             | ExprKind::DynamicAccess
             | ExprKind::ModuleCall
             | ExprKind::Boolean
+            | ExprKind::TypeBoundary(_)
+            | ExprKind::Export
             | ExprKind::Declaration
             | ExprKind::RequireCondition
             | ExprKind::ProviderDeclaration
@@ -1578,8 +1580,8 @@ impl<B: BindingAddress> ExpressionReport<B> {
                 | ExprKind::EmptyInterpolation
                 | ExprKind::Sequence
                 | ExprKind::Alias
-                | ExprKind::Element
-                | ExprKind::Iterable
+                | ExprKind::Element { .. }
+                | ExprKind::Iterable(_)
                 | ExprKind::Resource { .. }
                 | ExprKind::Sink { .. }
                 | ExprKind::For { .. }
@@ -1587,6 +1589,8 @@ impl<B: BindingAddress> ExpressionReport<B> {
                 | ExprKind::Compose
                 | ExprKind::ModuleCall
                 | ExprKind::Boolean
+                | ExprKind::TypeBoundary(_)
+                | ExprKind::Export
                 | ExprKind::Declaration
                 | ExprKind::ProviderDeclaration
                 | ExprKind::Unsupported(_) => usage.edge,

@@ -740,7 +740,7 @@ fn r5b_loop_elements_and_slots_reject_without_a_parent_rejection() {
         for node in report
             .syntax_nodes
             .values()
-            .filter(|node| matches!(node.kind, ExprKind::Element | ExprKind::LoopSlot(_)))
+            .filter(|node| matches!(node.kind, ExprKind::Element { .. } | ExprKind::LoopSlot(_)))
         {
             let children = node
                 .children

@@ -846,6 +846,31 @@ impl DiagnosticRun<'_> {
                 return;
             }
         };
+        if covered_findings.iter().any(|finding| {
+            use carina_core::validation::{
+                ModuleCallFindingMessage as M, ModuleCallRefErrorKind as R,
+            };
+            match finding.message() {
+                M::ReferenceType(error) => match error.error_kind() {
+                    R::UnknownAttribute(_) | R::InsideSecret {} => true,
+                    R::UpstreamAssignment(_)
+                    | R::TypeMismatch { .. }
+                    | R::DeclarationResolution(_)
+                    | R::ProviderSchemaUnavailable { .. } => false,
+                },
+                M::BindingUse { .. } | M::NestedResourceBindingUse(_) => true,
+                M::UnknownArgument { .. }
+                | M::MissingRequiredArgument { .. }
+                | M::ValueType { .. }
+                | M::HandleSink { .. }
+                | M::TypeResolution(_)
+                | M::AttributeReference(_)
+                | M::Constraint(_) => false,
+            }
+        }) {
+            result.authored_module_findings = covered_findings;
+            return;
+        }
         // The core diagnostic/import/expansion drivers use heap worklists for
         // nested modules; editor loading shares their cycle guard and errors.
         // Module expansion is a no-op for configs without `module_call`.
@@ -1171,13 +1196,10 @@ impl DiagnosticRun<'_> {
             };
         }
         render_references!(check_upstream_state_untyped_field_references);
-        render_references!(check_upstream_state_for_iterable_shapes);
-        render_references!(check_upstream_state_attribute_access_shape_fallbacks);
-        render_references!(check_upstream_state_subscript_shapes);
         diagnostics
     }
 
-    pub(super) fn check_for_iterable_bindings(
+    pub(super) fn check_reference_shapes(
         &self,
         doc: &Document,
         tree: &carina_core::parser::AnalysisTree<'_>,
@@ -1211,6 +1233,25 @@ impl DiagnosticRun<'_> {
                 )
             }),
         );
+        macro_rules! render_shapes {
+            ($check:ident) => {
+                diagnostics.extend(
+                    carina_core::upstream_exports::$check(tree, exports)
+                        .iter()
+                        .filter_map(|finding| {
+                            render_merged(
+                                doc,
+                                finding,
+                                DiagnosticSeverity::ERROR,
+                                finding.detail().diagnostic_message(),
+                            )
+                        }),
+                );
+            };
+        }
+        render_shapes!(check_upstream_state_for_iterable_shapes);
+        render_shapes!(check_upstream_state_attribute_access_shape_fallbacks);
+        render_shapes!(check_upstream_state_subscript_shapes);
         diagnostics
     }
 
@@ -1238,17 +1279,10 @@ impl DiagnosticRun<'_> {
         doc: &Document,
         tree: &carina_core::parser::AnalysisTree<'_>,
         binding_index: &BindingIndex<'_>,
-        report: &carina_core::parser::retained::ExpressionReport,
+        _report: &carina_core::parser::retained::ExpressionReport,
     ) -> Vec<Diagnostic> {
         carina_core::validation::user_function_reference_diagnostics(tree, binding_index)
             .iter()
-            .filter(|finding| match report.expression(finding.location()) {
-                Ok(expression) => {
-                    expression.check_owner()
-                        != carina_core::parser::retained::ExpressionCheckOwner::Reported
-                }
-                Err(_) => true,
-            })
             .filter_map(|finding| {
                 render_merged(
                     doc,
@@ -1481,10 +1515,7 @@ impl DiagnosticRun<'_> {
                         )
                         .err(),
                     };
-                    if let Some(type_error) = type_error
-                        && expression.check_owner()
-                            == carina_core::parser::retained::ExpressionCheckOwner::Expression
-                    {
+                    if let Some(type_error) = type_error {
                         let finding = carina_core::parser::Located::new(
                             record_for(attr_param).location().clone(),
                             type_error,
@@ -1595,7 +1626,7 @@ impl DiagnosticRun<'_> {
 
         for param in &parsed.export_params {
             let judged_param = semantic_view.lookup(param).unwrap_or(param);
-            let expression = match judged_param.judgement() {
+            let _expression = match judged_param.judgement() {
                 Ok(expression) => expression,
                 Err(error) => {
                     let finding = carina_core::parser::Located::new(
@@ -1618,11 +1649,6 @@ impl DiagnosticRun<'_> {
                 continue;
             }
 
-            if expression.export_inference_owns_failure() {
-                // Inference owns the terminal selector error. Resolving its
-                // provisional value here would create another export finding.
-                continue;
-            }
             let message = match expanded_values.as_ref() {
                 Some((graph, bindings)) => graph
                     .export_params
@@ -1652,10 +1678,7 @@ impl DiagnosticRun<'_> {
                     self.export_value_error(semantic_param, value_bindings, conversion_validation)
                 }
             };
-            if let Some(message) = message
-                && expression.check_owner()
-                    != carina_core::parser::retained::ExpressionCheckOwner::Reported
-            {
+            if let Some(message) = message {
                 let finding = carina_core::parser::Located::new(name_location(param), message);
                 diagnostics.extend(render_merged(
                     doc,
@@ -1677,7 +1700,7 @@ impl DiagnosticRun<'_> {
             super::OrdinaryDiagnostic,
         >,
     ) -> Option<String> {
-        let error = carina_core::validation::check_export_values_for_validation(
+        carina_core::validation::check_export_values_for_validation(
             std::slice::from_ref(param),
             value_bindings,
             self.provider_context,
@@ -1693,33 +1716,7 @@ impl DiagnosticRun<'_> {
                 .map(|finding| finding.detail().to_string())
                 .collect::<Vec<_>>()
                 .join("\n")
-        });
-        if param.judgement().is_ok_and(|expression| {
-            expression.check_owner()
-                == carina_core::parser::retained::ExpressionCheckOwner::BindingIndex
-        }) {
-            // BindingIndex owns reference type diagnostics. Secrecy is an
-            // independent export obligation, including removed attributes.
-            let value = param.value()?;
-            let mut removed_secret = false;
-            value.visit_resource_refs(&mut |path, usage| {
-                if usage == carina_core::resource::ResourceRefUsage::Required
-                    && path.removed_attribute_was_sensitive(value_bindings)
-                {
-                    removed_secret = true;
-                }
-            });
-            let secret = match carina_core::resolver::resolve_ref_value_with_config(
-                value,
-                value_bindings,
-                self.provider_context,
-            ) {
-                Ok(resolved) => removed_secret || carina_core::value::contains_secret(&resolved),
-                Err(_) => removed_secret, // Reference validation owns resolution failures.
-            };
-            return secret.then(|| format!("export '{}' cannot hold a secret value", param.name));
-        }
-        error
+        })
     }
 
     pub(super) fn check_inferred_export_types<D, B: BindingAddress>(
@@ -1797,7 +1794,7 @@ impl DiagnosticRun<'_> {
             }
         }
         if let Err(ref_errors) =
-            carina_core::validation::validate_export_param_assignments_with_bindings(
+            carina_core::validation::validate_export_param_ref_types_with_bindings(
                 &boundary_export_params,
                 &export_bindings,
             )

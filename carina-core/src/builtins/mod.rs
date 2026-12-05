@@ -351,6 +351,19 @@ pub enum BuiltinResultTyping {
     Any,
 }
 
+/// The accepted type of a builtin parameter, independent of its result type.
+#[derive(Debug, Clone, Copy)]
+pub enum BuiltinParameterType {
+    Any,
+    String,
+    Int,
+    Number,
+    List,
+    Map,
+    Collection,
+    Lengthable,
+}
+
 /// Metadata for a built-in function, used by the LSP for completion, hover, and validation.
 pub struct BuiltinFunctionInfo {
     pub name: &'static str,
@@ -396,21 +409,23 @@ macro_rules! register_builtins {
     };
     (@collect [$($info:tt)*] [$($functions:tt)*]
         intrinsic $name:ident($variant:ident, arity: $arity:expr) {
-            signature: $sig:expr, description: $desc:expr, result_typing: $ret:expr,
+            signature: $sig:expr, description: $desc:expr, result_typing: $ret:expr, parameters: $parameters:expr,
         }, $($rest:tt)*
     ) => {
-        register_builtins!(@collect [ $($info)* $name { kind: (Builtin::$variant), arity: $arity, signature: $sig, description: $desc, result_typing: $ret, } ] [$($functions)*] $($rest)*);
+        register_builtins!(@collect [ $($info)* $name { kind: (Builtin::$variant), arity: $arity, signature: $sig, description: $desc, result_typing: $ret, parameters: $parameters, } ] [$($functions)*] $($rest)*);
     };
     (@collect [$($info:tt)*] [$($functions:tt)*]
         $name:ident($handler:expr, arity: $arity:expr) {
-            signature: $sig:expr, description: $desc:expr, result_typing: $ret:expr,
+            signature: $sig:expr, description: $desc:expr, result_typing: $ret:expr, parameters: $parameters:expr,
         }, $($rest:tt)*
     ) => {
-        register_builtins!(@collect [ $($info)* $name { kind: (Builtin::Function(BuiltinFunction::$name)), arity: $arity, signature: $sig, description: $desc, result_typing: $ret, } ] [$($functions)* $name($handler, arity: $arity),] $($rest)*);
+        register_builtins!(@collect [ $($info)* $name { kind: (Builtin::Function(BuiltinFunction::$name)), arity: $arity, signature: $sig, description: $desc, result_typing: $ret, parameters: $parameters, } ] [$($functions)* $name($handler, arity: $arity),] $($rest)*);
     };
-    (@generate [$( $info_name:ident { kind: ($($kind:tt)*), arity: $info_arity:expr, signature: $sig:expr, description: $desc:expr, result_typing: $ret:expr, } )*]
+    (@generate [$( $info_name:ident { kind: ($($kind:tt)*), arity: $info_arity:expr, signature: $sig:expr, description: $desc:expr, result_typing: $ret:expr, parameters: $parameters:expr, } )*]
         [$( $name:ident($handler:expr, arity: $arity:expr), )*]
     ) => {
+        const _: () = { $(assert!(($parameters).len() >= $info_arity);)* };
+
         impl Builtin {
             pub fn from_name(name: &str) -> Option<Self> {
                 match name { $( stringify!($info_name) => Some($($kind)*), )* _ => None }
@@ -422,6 +437,9 @@ macro_rules! register_builtins {
 
             pub const fn result_typing(self) -> BuiltinResultTyping {
                 match self { $( $($kind)* => $ret, )* }
+            }
+            pub const fn parameter_types(self) -> &'static [BuiltinParameterType] {
+                match self { $( $($kind)* => $parameters, )* }
             }
         }
         /// Stable, typed identity for a registered built-in function.
@@ -579,96 +597,115 @@ register_builtins! {
         signature: "cidr_subnet(prefix: String, newbits: Int, netnum: Int) -> String",
         description: "Calculates a subnet CIDR block within a given IP network address prefix.",
         result_typing: BuiltinResultTyping::ConstructedString,
+        parameters: &[BuiltinParameterType::String, BuiltinParameterType::Int, BuiltinParameterType::Int],
     },
     concat(concat::builtin_concat, arity: 2) {
         signature: "concat(items: list, base_list: list) -> list",
         description: "Appends items to a list. Data-last: base_list |> concat(items).",
         result_typing: BuiltinResultTyping::List,
+        parameters: &[BuiltinParameterType::List, BuiltinParameterType::List],
     },
     decrypt(decrypt::builtin_decrypt_with_config, arity: 1) {
         signature: "decrypt(ciphertext: String, key?: String) -> Secret",
         description: "Decrypts ciphertext using the configured provider's encryption service (e.g., AWS KMS) and marks the result as secret. Key is optional when embedded in ciphertext.",
         result_typing: BuiltinResultTyping::SecretString,
+        parameters: &[BuiltinParameterType::String, BuiltinParameterType::String],
     },
     env(env::builtin_env, arity: 1) {
         signature: "env(name: String) -> String",
         description: "Reads an environment variable as an ordinary string that can appear in diagnostics and plan output. Use `secret(env('NAME'))` to keep a variable hidden. Errors if the variable is not set.",
         result_typing: BuiltinResultTyping::String,
+        parameters: &[BuiltinParameterType::String],
     },
     flatten(flatten::builtin_flatten, arity: 1) {
         signature: "flatten(list: list) -> list",
         description: "Flattens nested lists by one level.",
         result_typing: BuiltinResultTyping::List,
+        parameters: &[BuiltinParameterType::List],
     },
     join(join::builtin_join, arity: 2) {
         signature: "join(separator: String, list: list) -> String",
         description: "Joins list elements into a string using the separator.",
         result_typing: BuiltinResultTyping::ConstructedString,
+        parameters: &[BuiltinParameterType::String, BuiltinParameterType::List],
     },
     keys(keys_values::builtin_keys, arity: 1) {
         signature: "keys(map: map) -> list",
         description: "Returns the keys of a map as a sorted list.",
         result_typing: BuiltinResultTyping::StringList,
+        parameters: &[BuiltinParameterType::Map],
     },
     length(length::builtin_length, arity: 1) {
         signature: "length(value: list | map | String) -> Int",
         description: "Returns the number of elements in a list or map, or characters in a string.",
         result_typing: BuiltinResultTyping::Int,
+        parameters: &[BuiltinParameterType::Lengthable],
     },
     lookup(lookup::builtin_lookup, arity: 3) {
         signature: "lookup(map: map, key: String, default: Any) -> Any",
         description: "Looks up a key in a map, returning the default value if the key is not found.",
         result_typing: BuiltinResultTyping::Any,
+        parameters: &[BuiltinParameterType::Map, BuiltinParameterType::String, BuiltinParameterType::Any],
     },
     lower(upper_lower::builtin_lower, arity: 1) {
         signature: "lower(string: String) -> String",
         description: "Converts a string to lowercase.",
         result_typing: BuiltinResultTyping::ConstructedString,
+        parameters: &[BuiltinParameterType::String],
     },
     map(map::builtin_map, arity: 2) {
         signature: "map(accessor: String, collection: list | map) -> list | map",
         description: "Extracts a field from each element. Use a dot-prefixed accessor (e.g., \".field_name\"). Pipe form: collection |> map(\".field\").",
         result_typing: BuiltinResultTyping::Any,
+        parameters: &[BuiltinParameterType::String, BuiltinParameterType::Collection],
     },
     max(min_max::builtin_max, arity: 2) {
         signature: "max(a: Number, b: Number) -> Number",
         description: "Returns the maximum of two numbers.",
         result_typing: BuiltinResultTyping::Any,
+        parameters: &[BuiltinParameterType::Number, BuiltinParameterType::Number],
     },
     min(min_max::builtin_min, arity: 2) {
         signature: "min(a: Number, b: Number) -> Number",
         description: "Returns the minimum of two numbers.",
         result_typing: BuiltinResultTyping::Any,
+        parameters: &[BuiltinParameterType::Number, BuiltinParameterType::Number],
     },
     replace(replace::builtin_replace, arity: 3) {
         signature: "replace(search: String, replacement: String, string: String) -> String",
         description: "Replaces all occurrences of a search string. Data-last: String |> replace(search, replacement).",
         result_typing: BuiltinResultTyping::ConstructedString,
+        parameters: &[BuiltinParameterType::String, BuiltinParameterType::String, BuiltinParameterType::String],
     },
     intrinsic secret(Secret, arity: 1) {
         signature: "secret(value: Any) -> Secret",
         description: "Marks a value as secret. The value is sent to the provider but stored only as an Argon2id hash in state.",
         result_typing: BuiltinResultTyping::Argument(0),
+        parameters: &[BuiltinParameterType::Any],
     },
     split(split::builtin_split, arity: 2) {
         signature: "split(separator: String, string: String) -> list",
         description: "Splits a string into a list using the separator.",
         result_typing: BuiltinResultTyping::ConstructedStringList,
+        parameters: &[BuiltinParameterType::String, BuiltinParameterType::String],
     },
     trim(trim::builtin_trim, arity: 1) {
         signature: "trim(string: String) -> String",
         description: "Removes leading and trailing whitespace from a string.",
         result_typing: BuiltinResultTyping::ConstructedString,
+        parameters: &[BuiltinParameterType::String],
     },
     upper(upper_lower::builtin_upper, arity: 1) {
         signature: "upper(string: String) -> String",
         description: "Converts a string to uppercase.",
         result_typing: BuiltinResultTyping::ConstructedString,
+        parameters: &[BuiltinParameterType::String],
     },
     values(keys_values::builtin_values, arity: 1) {
         signature: "values(map: map) -> list",
         description: "Returns the values of a map as a list, sorted by key.",
         result_typing: BuiltinResultTyping::List,
+        parameters: &[BuiltinParameterType::Map],
     },
 }
 

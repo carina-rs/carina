@@ -184,8 +184,14 @@ impl AdmittedUpstreamExports {
             let expected = declaration.and_then(|entry| match entry.static_type.read_type() {
                 super::UpstreamExportRead::Declared { ty }
                 | super::UpstreamExportRead::Inferred { ty, origin: _ } => Some(ty.type_expr()),
-                super::UpstreamExportRead::ValueDependent { reason: _ }
-                | super::UpstreamExportRead::Unchecked { reason: _ } => None,
+                super::UpstreamExportRead::ValueDependent {
+                    reason: _,
+                    description: _,
+                }
+                | super::UpstreamExportRead::Unchecked {
+                    reason: _,
+                    description: _,
+                } => None,
             });
             if let Some(expected) = expected {
                 TypecheckProviderContext::for_session(context)

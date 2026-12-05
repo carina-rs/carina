@@ -4259,6 +4259,10 @@ pub struct MismatchTypeNames {
 }
 
 impl MismatchTypeNames {
+    pub(crate) fn for_names(expected: String, actual: String) -> Self {
+        Self { expected, actual }
+    }
+
     pub(crate) fn for_unresolved_reference(
         expected: TypeInSchema<'_, Compiled>,
         actual: String,
@@ -17096,6 +17100,7 @@ impl crate::resource::InsideSecret for TypeError {
                     ) => SecretDiagnosticError::Public(AdmissionReferenceError::ProtectedBinding),
                     SecretDiagnosticError::Public(
                         AdmissionReferenceError::Path(_)
+                        | AdmissionReferenceError::UpstreamShape(_)
                         | AdmissionReferenceError::ProtectedAttribute,
                     ) => SecretDiagnosticError::Public(AdmissionReferenceError::ProtectedAttribute),
                     SecretDiagnosticError::Public(AdmissionReferenceError::Authored(finding)) => {
@@ -17103,6 +17108,13 @@ impl crate::resource::InsideSecret for TypeError {
                             (*finding).inside_secret(),
                         )))
                     }
+                    SecretDiagnosticError::Public(AdmissionReferenceError::Computed(
+                        crate::validation::DeferredAccessTypeError::UpstreamAssignment(finding),
+                    )) => SecretDiagnosticError::Public(AdmissionReferenceError::Computed(
+                        crate::validation::DeferredAccessTypeError::UpstreamAssignment(
+                            finding.inside_secret(),
+                        ),
+                    )),
                     SecretDiagnosticError::Public(
                         AdmissionReferenceError::Computed(_)
                         | AdmissionReferenceError::Arithmetic(_)
