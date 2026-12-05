@@ -1,7 +1,6 @@
 //! Strict upstream readiness regressions for carina#4567.
 //!
-//! These tests describe the decided behavior. The missing-state/export cases
-//! intentionally fail until plan and apply enforce readiness while loading.
+//! Missing states and required exports fail before provider I/O or state writes.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -485,6 +484,84 @@ let unrelated = read mock.iam.Roles { name_regex = "x" }
     let mut failures = Vec::new();
     scenario.reject_plan_and_apply(Diagnostic::MissingExport("extra"), &mut failures);
     finish(failures);
+}
+
+#[test]
+fn missing_export_in_pending_deferred_for_body_stops_at_load() {
+    let scenario = Scenario::from_fixture("pending_for_missing_export");
+    scenario.add_unpublished_export("extra");
+    scenario.validate_without_state_io();
+    let mut failures = Vec::new();
+    scenario.reject_plan_and_apply(Diagnostic::MissingExport("extra"), &mut failures);
+    finish(failures);
+}
+
+#[test]
+fn published_export_in_pending_deferred_for_body_plans_and_applies() {
+    pending_deferred_for_export_control("pending_for_published_export", "up-name");
+}
+
+#[test]
+fn coalesced_export_in_pending_deferred_for_body_uses_default() {
+    pending_deferred_for_export_control("pending_for_coalesced_export", "d");
+}
+
+fn pending_deferred_for_export_control(case: &str, suffix: &str) {
+    let scenario = Scenario::from_fixture(case);
+    scenario.add_unpublished_export("extra");
+    scenario.validate_without_state_io();
+    let plan = scenario.carina(&scenario.down, &["plan", "."]);
+    assert_success("plan pending loop with upstream export", &plan);
+    assert!(output_text(&plan).contains("known after src applies"));
+    assert!(scenario.operations().is_empty());
+    assert!(!scenario.down.join("carina.state.json").exists());
+    assert_success(
+        "apply pending loop with upstream export",
+        &scenario.carina(
+            &scenario.down,
+            &["apply", "--auto-approve", "--lock=false", "."],
+        ),
+    );
+    let state = scenario.state();
+    let resources = state["resources"].as_array().expect("saved resources");
+    assert_eq!(resources.len(), 4, "{state}");
+    let other = resources
+        .iter()
+        .find(|resource| resource["current"]["attributes"]["name"] == "other")
+        .expect("applied other resource");
+    let identifier = other["current"]["attributes"]["identifier"]
+        .as_str()
+        .expect("computed identifier");
+    let expected = format!("{identifier}-{suffix}");
+    assert!(
+        resources
+            .iter()
+            .any(|resource| resource["current"]["attributes"]["name"] == expected),
+        "loop child must resolve the managed identifier and upstream/default value: {state}",
+    );
+}
+
+#[test]
+fn unused_missing_export_is_a_static_use_and_stops_at_load() {
+    let scenario = Scenario::from_fixture("unused_missing_export");
+    scenario.add_unpublished_export("extra");
+    scenario.validate_without_state_io();
+    let mut failures = Vec::new();
+    scenario.reject_plan_and_apply(Diagnostic::MissingExport("extra"), &mut failures);
+    finish(failures);
+}
+
+#[test]
+fn published_import_interpolation_preserves_the_full_identifier() {
+    let scenario = Scenario::from_fixture("published_import_interpolation");
+    scenario.publish_upstream();
+    let plan = scenario.carina(&scenario.down, &["plan", "."]);
+    assert_success("plan published upstream import", &plan);
+    let rendered = output_text(&plan);
+    assert!(rendered.contains("up-name|literal|literal"), "{rendered}");
+    assert!(!rendered.contains("${up.x}"), "{rendered}");
+    assert!(scenario.operations().is_empty());
+    assert!(!scenario.down.join("carina.state.json").exists());
 }
 
 #[test]

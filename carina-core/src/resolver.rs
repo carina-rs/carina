@@ -53,6 +53,8 @@ pub enum ResolutionError {
     Knowledge(Box<crate::resource::knowledge::KnowledgeDiagnostic>),
     #[error(transparent)]
     AdmissionConstraints(Box<crate::validation::admission::AdmissionFindings>),
+    #[error(transparent)]
+    DeferredForExpansion(#[from] Box<crate::parser::DeferredForExpansionError>),
     #[error("{context}{error}")]
     Context {
         context: String,
@@ -65,6 +67,12 @@ impl ResolutionError {
         match self {
             Self::MissingUpstreamExport { .. } => true,
             Self::Context { error, .. } => error.is_missing_upstream_export(),
+            Self::DeferredForExpansion(error) => match error.as_ref() {
+                crate::parser::DeferredForExpansionError::Evaluation { error, .. } => {
+                    error.is_missing_upstream_export()
+                }
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -178,7 +186,9 @@ impl From<crate::parser::DeferredForExpansionError> for ResolutionError {
             | DeferredForExpansionError::ShapeMismatch(_)
             | DeferredForExpansionError::Directives(_)
             | DeferredForExpansionError::ValueAccess { .. }
-            | DeferredForExpansionError::Resolution { .. }) => Self::Message(error.to_string()),
+            | DeferredForExpansionError::Resolution { .. }) => {
+                Self::DeferredForExpansion(Box::new(error))
+            }
         }
     }
 }
@@ -198,6 +208,7 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     | Self::MissingUpstreamExport { .. }
                     | Self::Knowledge(_)
                     | Self::AdmissionConstraints(_)
+                    | Self::DeferredForExpansion(_)
                     | Self::Context { .. }) => error.with_context(format!("{}: ", path.display())),
                     unavailable @ (Self::UnavailableSecret(_) | Self::InsideSecret { .. }) => {
                         unavailable
@@ -215,6 +226,7 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     | Self::MissingUpstreamExport { .. }
                     | Self::Knowledge(_)
                     | Self::AdmissionConstraints(_)
+                    | Self::DeferredForExpansion(_)
                     | Self::Context { .. }) => {
                         error.with_context(crate::parser::Located::new(location, "").to_string())
                     }
@@ -418,45 +430,152 @@ where
     // empty loops therefore have no required child values to resolve.
     let mut expanded = parsed.clone();
     expanded.expand_deferred_for_expressions(&bindings.project_iterable_bindings(), config)?;
-    for resource in expanded.iter_all_resources() {
-        match resource {
-            crate::parser::ResourceRef::Resource(resource) => {
-                resolve_managed_refs_with_state_and_remote(
-                    std::slice::from_mut(&mut resource.clone()),
-                    &bindings,
-                    config,
-                )?;
-            }
-            crate::parser::ResourceRef::DataSource(resource) => {
-                resolve_data_source_refs(
-                    std::slice::from_mut(&mut resource.clone()),
-                    &bindings,
-                    config,
-                )?;
-            }
-            crate::parser::ResourceRef::LiveComposition(composition) => {
-                for argument in composition.signature.arguments.values() {
-                    resolve_ref_value(argument.value(), &bindings, config)?;
-                }
-                for attribute in composition.signature.attributes.values() {
-                    if let Some(value) = attribute.value() {
-                        resolve_ref_value(&value, &bindings, config)?;
-                    }
-                }
-            }
-            crate::parser::ResourceRef::Deferred { .. } => {
-                // Pending iterables still guard their uninstantiated bodies.
+    let crate::parser::ExpandedFile {
+        providers,
+        resources,
+        data_sources,
+        compositions,
+        variables,
+        uses: _uses, // Module paths and aliases contain no value expressions.
+        module_calls,
+        arguments,
+        attribute_params,
+        export_params,
+        backend,
+        state_blocks,
+        user_functions,
+        upstream_states: _upstream_states, // Source paths and binding addresses are literals.
+        wait_bindings: _wait_bindings, // Predicates contain a local target and a closed scalar RHS.
+        requires,
+        structural_bindings: _structural_bindings, // Binding addresses only.
+        parser_binding_metadata: _parser_binding_metadata, // Type/dependency evidence mirrors the checked roots.
+        parsed_binding_uses: _parsed_binding_uses, // Retained use-site evidence mirrors the checked roots.
+        warnings: _warnings,                       // Diagnostics contain no expressions.
+        deferred_for_phase,
+        template_placeholder: _template_placeholder, // PhantomData has no runtime values.
+        deferred_module_ifs,
+        authored_inputs: _authored_inputs, // Immutable admission evidence mirrors the checked roots.
+        expansion_trace: _expansion_trace, // Expansion provenance, not expression roots.
+    } = &expanded;
+    for provider in providers {
+        provider.try_map_value_stage(&mut |value| resolve_ref_value(value, &bindings, config))?;
+    }
+    for resource in resources {
+        resolve_managed_refs_with_state_and_remote(
+            std::slice::from_mut(&mut resource.clone()),
+            &bindings,
+            config,
+        )?;
+    }
+    for source in data_sources {
+        resolve_data_source_refs(std::slice::from_mut(&mut source.clone()), &bindings, config)?;
+    }
+    for composition in compositions {
+        for argument in composition.signature.arguments.values() {
+            resolve_ref_value(argument.value(), &bindings, config)?;
+        }
+        for attribute in composition.signature.attributes.values() {
+            if let Some(value) = attribute.value() {
+                resolve_ref_value(&value, &bindings, config)?;
             }
         }
     }
-    for export in &parsed.export_params {
+    for value in variables.values() {
+        resolve_ref_value(value, &bindings, config)?;
+    }
+    for call in module_calls {
+        for (_, argument) in call.arguments() {
+            argument.try_visit_values(&mut |value| {
+                resolve_ref_value(value, &bindings, config).map(|_| ())
+            })?;
+        }
+    }
+    for argument in arguments {
+        if let Some(value) = &argument.default {
+            resolve_ref_value(value, &bindings, config)?;
+        }
+        for validation in &argument.validations {
+            for (_, _, value) in validation.condition.bound_arguments() {
+                resolve_ref_value(value, &bindings, config)?;
+            }
+        }
+    }
+    for attribute in attribute_params {
+        if let Some(value) = attribute
+            .value
+            .as_ref()
+            .and_then(crate::parser::BoundaryExpression::value)
+        {
+            resolve_ref_value(value, &bindings, config)?;
+        }
+    }
+    for export in export_params {
         if let Some(value) = export.value() {
             resolve_ref_value(value, &bindings, config)?;
         }
     }
-    for block in &parsed.state_blocks {
+    if let Some(backend) = backend {
+        for value in backend.attributes.values() {
+            resolve_ref_value(value, &bindings, config)?;
+        }
+    }
+    for block in state_blocks {
         if let crate::parser::StateBlock::Import { id, .. } = block {
             resolve_ref_value(id, &bindings, config)?;
+        }
+    }
+    for require in requires {
+        for (_, _, value) in require.condition.bound_arguments() {
+            resolve_ref_value(value, &bindings, config)?;
+        }
+    }
+    let function_bindings = bindings.with_placeholder_type()?;
+    for function in user_functions.values() {
+        for parameter in &function.params {
+            if let Some(value) = &parameter.default {
+                resolve_ref_value(value, &function_bindings, config)?;
+            }
+        }
+        for (_, value, _) in &function.local_lets {
+            resolve_ref_value(value, &function_bindings, config)?;
+        }
+        resolve_ref_value(&function.body.value, &function_bindings, config)?;
+    }
+    let template_bindings = bindings.with_placeholder_type()?;
+    for deferred in deferred_for_phase.expressions.iter() {
+        resolve_ref_value(&deferred.iterable, &bindings, config)?;
+        // Loop slots and local apply-time reads remain pending. Upstream misses
+        // are definitive even when the iterable cannot yet materialize a child.
+        for value in deferred.attributes().values() {
+            resolve_ref_value(value, &template_bindings, config)?;
+        }
+    }
+    for deferred in deferred_module_ifs {
+        resolve_ref_value(deferred.condition().value(), &bindings, config)?;
+        for branch in deferred.branches() {
+            match branch {
+                crate::parser::DeferredIfBody::Resource(resource) => {
+                    resolve_managed_refs_with_state_and_remote(
+                        std::slice::from_mut(&mut *resource.clone()),
+                        &bindings,
+                        config,
+                    )?;
+                }
+                crate::parser::DeferredIfBody::DataSource(source) => {
+                    resolve_data_source_refs(
+                        std::slice::from_mut(&mut *source.clone()),
+                        &bindings,
+                        config,
+                    )?;
+                }
+                crate::parser::DeferredIfBody::ModuleCall(call) => {
+                    for (_, argument) in call.arguments() {
+                        argument.try_visit_values(&mut |value| {
+                            resolve_ref_value(value, &bindings, config).map(|_| ())
+                        })?;
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -616,6 +735,7 @@ pub fn resolve_value_for_plan(
             | ResolutionError::InsideSecret { .. }
             | ResolutionError::Knowledge(_)
             | ResolutionError::AdmissionConstraints(_)
+            | ResolutionError::DeferredForExpansion(_)
             | ResolutionError::Context { .. },
         ) => value.clone(),
     };
@@ -2199,6 +2319,52 @@ mod tests {
             ),
             Ok(ValueResolution::Unknown(expression)),
         );
+    }
+
+    #[test]
+    fn deferred_for_expansion_conversion_preserves_typed_cause() {
+        use std::error::Error;
+
+        let expansion = crate::parser::DeferredForExpansionError::Resolution {
+            line: 7,
+            expression: "items".into(),
+            message: "cannot resolve iterable".into(),
+        };
+        let resolution = ResolutionError::from(expansion.clone());
+        assert_eq!(resolution.to_string(), expansion.to_string());
+        // Terminal diagnostics retain typed causes without repeating their
+        // rendered text through Error::source (the repository error contract).
+        assert!(resolution.source().is_none());
+        assert!(matches!(
+            resolution,
+            ResolutionError::DeferredForExpansion(error) if *error == expansion
+        ));
+    }
+
+    #[test]
+    fn deferred_for_expansion_preserves_missing_export_through_typed_wrapper() {
+        use std::error::Error;
+
+        let missing = ResolutionError::MissingUpstreamExport {
+            binding: "up".into(),
+            export: "extra".into(),
+        };
+        let expansion = crate::parser::DeferredForExpansionError::resolution(
+            7,
+            "up.extra".into(),
+            missing.clone(),
+        );
+        let resolution = ResolutionError::from(Box::new(expansion));
+        assert!(resolution.is_missing_upstream_export());
+        assert!(resolution.to_string().contains(&missing.to_string()));
+        assert!(resolution.source().is_none());
+        assert!(matches!(
+            resolution,
+            ResolutionError::DeferredForExpansion(error)
+                if matches!(error.as_ref(),
+                    crate::parser::DeferredForExpansionError::Evaluation { error, .. }
+                        if error.as_ref() == &missing)
+        ));
     }
 
     #[test]

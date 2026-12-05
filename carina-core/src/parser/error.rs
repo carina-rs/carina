@@ -841,6 +841,7 @@ impl ParseError {
             | ResolutionError::MissingUpstreamExport { .. }
             | ResolutionError::Knowledge(_)
             | ResolutionError::AdmissionConstraints(_)
+            | ResolutionError::DeferredForExpansion(_)
             | ResolutionError::Context { .. }) => Self::Leaf(ParseErrorLeaf::Evaluation {
                 line,
                 error: Box::new(error),

@@ -1,0 +1,3 @@
+exports {
+  x: String = upstream_name
+}

@@ -3860,6 +3860,7 @@ fn resolve_deferred_create_only_value(
             | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
             | crate::resolver::ResolutionError::Knowledge(_)
             | crate::resolver::ResolutionError::AdmissionConstraints(_)
+            | crate::resolver::ResolutionError::DeferredForExpansion(_)
             | crate::resolver::ResolutionError::Context { .. }
             | crate::resolver::ResolutionError::InsideSecret { .. },
         ) => Ok(None),

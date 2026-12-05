@@ -2020,6 +2020,7 @@ impl DeferredForExpansionError {
             error @ (crate::resolver::ResolutionError::SecretInPublicPosition(_)
             | crate::resolver::ResolutionError::CollectionPayload(_)
             | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
+            | crate::resolver::ResolutionError::DeferredForExpansion(_)
             | crate::resolver::ResolutionError::Context { .. }
             | crate::resolver::ResolutionError::AdmissionConstraints(_)) => Self::Evaluation {
                 line,
@@ -6991,9 +6992,6 @@ pub struct File<
     pub requires: Vec<RequireBlock<P, B>>,
     pub structural_bindings: HashSet<B>,
     pub parser_binding_metadata: ParserBindingMetadata<B>,
-    #[cfg(not(test))]
-    parsed_binding_uses: ParsedBindingUses<B>,
-    #[cfg(test)]
     pub(crate) parsed_binding_uses: ParsedBindingUses<B>,
     pub warnings: Vec<ParseWarning>,
     pub(crate) deferred_for_phase: D,

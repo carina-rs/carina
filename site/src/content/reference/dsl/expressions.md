@@ -284,18 +284,19 @@ Which side is used is decided when the reference resolves, not when the file is 
 |-----------|--------|
 | Exists (an upstream export, or a resource attribute that has a value) | The referenced value |
 | Absent (the loaded upstream state does not export it, or the attribute is unset) | `default` |
-| Not known yet (upstream state not available, or a value computed during apply) | Deferred; resolved at apply time |
+| Upstream state file missing | Load error in plan and apply, even under `??` |
+| Not known yet (a local value computed during apply) | Deferred; resolved at apply time |
 
 The operands of `??` must be public. Reading a secret-authored attribute or a
 node containing one is a validation error. To protect the selected scalar,
 write the entire coalescing expression inside `secret(...)` at the consuming
 resource attribute or literal map/struct field.
 
-An unknown value is not absence. An incomplete read, an unavailable upstream state, a wrong collection kind, or a failed computation cannot select the default. The default is evaluated only after a definitive missing selection; an unused failing default stays lazy.
+An unknown value is not absence. An incomplete read, a wrong collection kind, or a failed computation cannot select the default. A missing upstream state file is a load error in plan and apply, even under `??`. An export absent from a present upstream state selects the default. The default is evaluated only after a definitive missing selection; an unused failing default stays lazy.
 
 A list or map can have known membership while some elements remain pending; that membership can drive managed-resource expansion. During parsing, a concrete left value is selected when its presence is already established. A computed collection can retain `??` until its references are resolved. When the left operand still needs selection, such as a reference, `??` retains its alternatives until presence or definitive absence is established; it evaluates the default only when selected.
 
-Without `??`, iterating over an export that the upstream state does not have is an error. `??` chains are right-associative: `a ?? b ?? c` is `a ?? (b ?? c)`.
+Using a missing upstream export outside `??` is a load error in plan and apply, including in loop bodies and unused `let` bindings. `??` chains are right-associative: `a ?? b ?? c` is `a ?? (b ?? c)`.
 
 ## Pipe Operator (`|>`)
 

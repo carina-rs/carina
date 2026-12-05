@@ -2261,6 +2261,52 @@ impl<P: PlaceholderKind, B: BindingAddress> Default for ResolvedBindings<P, B> {
 }
 
 impl ResolvedBindings {
+    /// Reuse the same snapshots when resolving templates with unbound slots.
+    /// Preserve secret hashes and completeness without evaluating any values.
+    pub(crate) fn with_placeholder_type<P: PlaceholderKind>(
+        &self,
+    ) -> Result<ResolvedBindings<P>, crate::resource::SecretInPublicPosition> {
+        let mut by_name = HashMap::new();
+        #[allow(clippy::iter_over_hash_type)]
+        // Keyed rebuild: each independent binding retains its existing metadata.
+        for (name, binding) in &self.by_name {
+            let ResolvedBinding {
+                attributes,
+                source,
+                completeness,
+                definitive_attributes,
+                changed_attributes,
+                refreshable_attributes,
+                removed_sensitive_attributes,
+            } = binding;
+            let attributes = attributes
+                .iter()
+                .map(|(key, value)| {
+                    let value = value.clone().try_map_placeholder(&mut |leaf| match leaf {
+                        crate::resource::SnapshotLeaf::Expression(never) => match never {},
+                        crate::resource::SnapshotLeaf::RedactedSecret { hash } => {
+                            Ok(crate::resource::SnapshotValue::<P>::redacted(hash))
+                        }
+                    })?;
+                    Ok((key.clone(), value))
+                })
+                .collect::<Result<_, crate::resource::SecretInPublicPosition>>()?;
+            by_name.insert(
+                name.clone(),
+                ResolvedBinding {
+                    attributes,
+                    source: source.clone(),
+                    completeness: completeness.clone(),
+                    definitive_attributes: definitive_attributes.clone(),
+                    changed_attributes: changed_attributes.clone(),
+                    refreshable_attributes: refreshable_attributes.clone(),
+                    removed_sensitive_attributes: removed_sensitive_attributes.clone(),
+                },
+            );
+        }
+        Ok(ResolvedBindings { by_name })
+    }
+
     /// Diagnose an authored pending payload before reporting a source-contract
     /// failure. This provisional snapshot never escapes or installs bindings.
     pub(crate) fn check_authored_payloads_for_snapshot(

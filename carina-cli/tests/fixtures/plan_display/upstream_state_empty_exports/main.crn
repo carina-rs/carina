@@ -1,7 +1,6 @@
 # Test upstream_state when the state file is present but the referenced
 # export value is absent (e.g. upstream module declared but not yet
-# applied). Plan must render the dependent attribute as
-# `(known after upstream apply: <ref>)` instead of the raw dot-form.
+# applied). Plan and apply must reject this required export at load (#4567).
 
 provider awscc {
   region = awscc.Region.ap_northeast_1
