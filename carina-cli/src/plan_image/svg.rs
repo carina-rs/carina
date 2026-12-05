@@ -1235,10 +1235,14 @@ mod tests {
     fn residual_deferred_only_summary_is_not_no_changes() {
         let runtime = crate::test_support::TestCommandRuntime::new();
         let color_mode = crate::output_style::ColorMode::Plain;
-        let fixture = crate::fixture_plan::build_plan_from_fixture_name(&runtime, "deferred_for")
-            .expect("fixture mock inputs must be valid");
+        let fixture = crate::fixture_plan::build_plan_from_fixture_name(
+            &runtime,
+            "deferred_for_shape_mismatch",
+        )
+        .expect("fixture mock inputs must be valid");
         assert!(fixture.plan.effects().is_empty());
-        let svg = fixture_svg(color_mode, "deferred_for");
+        assert_eq!(fixture.deferred_for_expressions.len(), 1);
+        let svg = fixture_svg(color_mode, "deferred_for_shape_mismatch");
 
         assert!(svg.contains("1 deferred loop pending"));
         assert!(!svg.contains("No changes"));

@@ -330,7 +330,7 @@ plan-fixtures:
 	@echo "---"
 	@$(MAKE) plan-upstream-state-map-dot-notation
 	@echo "---"
-	@$(MAKE) plan-deferred-for
+	@$(MAKE) plan-deferred-for-shape-mismatch
 	@echo "---"
 	@$(MAKE) plan-deferred-for-create-solo
 	@echo "---"
@@ -381,8 +381,8 @@ plan-upstream-state-map-subscript:
 	$(PLAN_FIXTURE) upstream_state_map_subscript
 plan-upstream-state-map-dot-notation:
 	$(PLAN_FIXTURE) upstream_state_map_dot_notation
-plan-deferred-for:
-	$(PLAN_FIXTURE) deferred_for
+plan-deferred-for-shape-mismatch:
+	$(PLAN_FIXTURE) deferred_for_shape_mismatch
 plan-deferred-for-create-solo:
 	$(PLAN_FIXTURE) deferred_for_create_solo
 plan-deferred-for-anonymous:
@@ -466,7 +466,7 @@ plan-multi-instance-module:
         plan-moved-claims-precede-heuristics \
         plan-upstream-state plan-upstream-state-unresolved plan-upstream-state-empty-exports \
         plan-upstream-state-map-subscript plan-upstream-state-map-dot-notation \
-        plan-deferred-for plan-deferred-for-create-solo plan-deferred-for-anonymous \
+        plan-deferred-for-shape-mismatch plan-deferred-for-create-solo plan-deferred-for-anonymous \
         plan-deferred-for-with-paired-destroy plan-deferred-for-with-unrelated-delete \
         plan-exports plan-exports-multifile \
         plan-exports-multifile-let-literal plan-exports-multifile-let-chain \

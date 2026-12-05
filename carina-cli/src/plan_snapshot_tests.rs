@@ -3046,16 +3046,26 @@ fn snapshot_list_diff_removed_struct() {
 }
 
 #[test]
-fn snapshot_deferred_for() {
+fn snapshot_deferred_for_shape_mismatch() {
     let runtime = crate::test_support::TestCommandRuntime::new();
-    let error = build_plan_from_fixture_name(&runtime, "deferred_for")
-        .err()
-        .expect("a missing upstream state must prevent plan display");
-    let message = crate::error::format_error_with_source_chain(&error);
-    assert!(
-        message.contains("upstream_state 'orgs': no state found at"),
-        "{message}"
-    );
+    let color_mode = crate::output_style::ColorMode::Plain;
+    let fp = build_plan_from_fixture_name(&runtime, "deferred_for_shape_mismatch")
+        .expect("fixture mock inputs must be valid");
+    assert!(fp.plan.effects().is_empty());
+    assert_eq!(fp.deferred_for_expressions.len(), 1);
+    let output = strip_ansi(&format_plan(
+        color_mode,
+        &fp.plan,
+        DetailLevel::Full,
+        &HashMap::new(),
+        Some(&fp.schemas),
+        &fp.moved_origins,
+        &[],
+        &fp.deferred_for_expressions,
+        Some(&fp.prev_explicit),
+        None,
+    ));
+    insta::assert_snapshot!(output);
 }
 
 #[test]
