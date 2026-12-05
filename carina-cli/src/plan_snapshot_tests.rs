@@ -2240,35 +2240,21 @@ fn plan_snapshot_import_deferred_interpolation() {
     );
 }
 
-/// Companion to `plan_snapshot_upstream_state_unresolved`: state file is
-/// present but `exports` is empty (upstream module declared but not yet
-/// applied). The same `(known after upstream apply: <ref>)` rendering
-/// must apply, with no warning since the state file was readable. See
-/// issue #2366.
+/// A readable upstream state with no published export must fail before display.
 #[test]
 fn plan_snapshot_upstream_state_empty_exports() {
-    let color_mode = crate::output_style::ColorMode::Plain;
-    let (plan, schemas, moved_origins) =
-        build_plan_from_fixture(color_mode, "upstream_state_empty_exports");
-    let output = format_plan(
-        color_mode,
-        &plan,
-        DetailLevel::Full,
-        &HashMap::new(),
-        Some(&schemas),
-        &moved_origins,
-        &[],
-        &[],
-        None,
-        None,
-    );
-    let stripped = strip_ansi(&output);
+    let runtime = crate::test_support::TestCommandRuntime::new();
+    let error = build_plan_from_fixture_name(&runtime, "upstream_state_empty_exports")
+        .err()
+        .expect("a missing upstream export must prevent plan display");
+    let message = crate::error::format_error_with_source_chain(&error);
     assert!(
-        stripped.contains("(known after upstream apply: network.vpc.vpc_id)"),
-        "expected empty-exports upstream ref to render as `(known after upstream apply: ...)`, got:\n{}",
-        stripped
+        message.contains("upstream_state 'network'")
+            && message.contains("export 'vpc'")
+            && message.contains("not in the upstream's saved state")
+            && message.contains("apply the upstream first"),
+        "{message}"
     );
-    insta::assert_snapshot!(stripped);
 }
 
 /// Issue #2435: `let X = upstream_state {...}` lives in `state.crn`,

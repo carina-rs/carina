@@ -391,6 +391,207 @@ fn u02_missing_export_does_not_create_sibling() {
     finish(failures);
 }
 
+fn missing_export_in_required_expression(expression: &str) {
+    let scenario = Scenario::from_fixture("u02");
+    scenario.add_unpublished_export("extra");
+    fs::write(
+        scenario.down.join("main.crn"),
+        format!("{expression}\nlet unrelated = read mock.iam.Roles {{ name_regex = 'x' }}\n"),
+    )
+    .unwrap();
+    scenario.validate_without_state_io();
+    let mut failures = Vec::new();
+    scenario.reject_plan_and_apply(Diagnostic::MissingExport("extra"), &mut failures);
+    finish(failures);
+}
+
+#[test]
+fn missing_export_stops_before_refreshing_an_existing_sibling() {
+    let scenario = Scenario::from_fixture("u02");
+    scenario.add_unpublished_export("extra");
+    let main = scenario.down.join("main.crn");
+    let required = fs::read(&main).unwrap();
+    fs::write(
+        &main,
+        "let up = upstream_state { source = '../up' }\nmock.test.resource { name = 'sibling' }\n",
+    )
+    .unwrap();
+    assert_success(
+        "apply existing sibling",
+        &scenario.carina(
+            &scenario.down,
+            &["apply", "--auto-approve", "--lock=false", "."],
+        ),
+    );
+    fs::write(&main, required).unwrap();
+    scenario.validate_without_state_io();
+    let mut failures = Vec::new();
+    scenario.reject_plan_and_apply(Diagnostic::MissingExport("extra"), &mut failures);
+    finish(failures);
+}
+
+#[test]
+fn missing_export_output_modes_stop_before_writing_a_plan() {
+    let scenario = Scenario::from_fixture("u02");
+    scenario.add_unpublished_export("extra");
+    let mut failures = Vec::new();
+    for args in [
+        vec!["plan", "--out", "plan.json", "."],
+        vec!["plan", "--json", "."],
+    ] {
+        scenario.reject(&args, Diagnostic::MissingExport("extra"), &mut failures);
+        assert!(!scenario.down.join("plan.json").exists());
+    }
+    finish(failures);
+}
+
+#[test]
+fn missing_export_in_interpolation_stops_before_execution() {
+    missing_export_in_required_expression(
+        r#"
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+mock.test.resource { name = "${up.extra}-suffix" }
+"#,
+    );
+}
+
+#[test]
+fn missing_export_in_deferred_for_body_stops_before_unrelated_read() {
+    let scenario = Scenario::from_fixture("u02");
+    fs::write(
+        scenario.up.join("exports.crn"),
+        "exports { name: String = upstream_name\nnames: list(String) = ['one', 'two'] }\n",
+    )
+    .unwrap();
+    fs::write(
+        scenario.root.join("up_next/exports.crn"),
+        "exports { name: String = upstream_name\nnames: list(String) = ['one', 'two']\nextra: String = 'e' }\n",
+    )
+    .unwrap();
+    scenario.add_unpublished_export("extra");
+    fs::write(
+        scenario.down.join("main.crn"),
+        r#"
+let up = upstream_state { source = "../up" }
+for n in up.names {
+  mock.test.resource { name = "${n}-${up.extra}" }
+}
+let unrelated = read mock.iam.Roles { name_regex = "x" }
+"#,
+    )
+    .unwrap();
+    scenario.validate_without_state_io();
+    let mut failures = Vec::new();
+    scenario.reject_plan_and_apply(Diagnostic::MissingExport("extra"), &mut failures);
+    finish(failures);
+}
+
+#[test]
+fn missing_export_in_module_argument_stops_before_execution() {
+    for module_body in ["name = n", "name = 'unused-argument'"] {
+        let scenario = Scenario::from_fixture("u02");
+        scenario.add_unpublished_export("extra");
+        let module = scenario.down.join("mod");
+        fs::create_dir(&module).unwrap();
+        fs::write(
+            module.join("main.crn"),
+            format!("arguments {{ n: String }}\nmock.test.resource {{ {module_body} }}\n"),
+        )
+        .unwrap();
+        fs::write(
+            scenario.down.join("main.crn"),
+            r#"
+let up = upstream_state { source = "../up" }
+let m = use { source = "./mod" }
+mock.test.resource { name = "sibling" }
+m { n = up.extra }
+let unrelated = read mock.iam.Roles { name_regex = "x" }
+"#,
+        )
+        .unwrap();
+        scenario.validate_without_state_io();
+        let mut failures = Vec::new();
+        scenario.reject_plan_and_apply(Diagnostic::MissingExport("extra"), &mut failures);
+        finish(failures);
+    }
+}
+
+#[test]
+fn missing_export_in_reexport_stops_before_execution() {
+    missing_export_in_required_expression(
+        r#"
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+exports { again: String = up.extra }
+"#,
+    );
+}
+
+#[test]
+fn missing_export_in_default_tags_stops_before_execution() {
+    let scenario = Scenario::from_fixture("u02");
+    scenario.add_unpublished_export("extra");
+    fs::write(
+        scenario.down.join("main.crn"),
+        "let up = upstream_state { source = '../up' }\nmock.test.resource { name = 'sibling' }\n",
+    )
+    .unwrap();
+    fs::write(
+        scenario.down.join("providers.crn"),
+        "provider mock { default_tags = { Key = up.extra } }\n",
+    )
+    .unwrap();
+    scenario.validate_without_state_io();
+    let mut failures = Vec::new();
+    scenario.reject_plan_and_apply(Diagnostic::MissingExport("extra"), &mut failures);
+    finish(failures);
+}
+
+#[test]
+fn missing_export_in_provider_attribute_stops_before_execution() {
+    let scenario = Scenario::from_fixture("u02");
+    scenario.add_unpublished_export("extra");
+    let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("target/wasm32-wasip2/debug/carina-provider-mock.wasm");
+    assert!(wasm.is_file(), "build the mock WASM fixture first");
+    let source = format!("file://{}", wasm.display());
+    fs::write(
+        scenario.down.join("main.crn"),
+        "let up = upstream_state { source = '../up' }\nlet sibling = mock.test.read_back { present = 'sibling' }\n",
+    )
+    .unwrap();
+    fs::write(
+        scenario.down.join("providers.crn"),
+        format!("provider mock {{ source = '{source}' }}\n"),
+    )
+    .unwrap();
+    assert_success(
+        "initialize WASM provider",
+        &scenario.carina(&scenario.down, &["init", ".", "--accept-egress", &source]),
+    );
+    fs::write(
+        scenario.down.join("providers.crn"),
+        format!("provider mock {{ source = '{source}' reference_table = up.extra }}\n"),
+    )
+    .unwrap();
+    scenario.validate_without_state_io();
+    let mut failures = Vec::new();
+    scenario.reject_plan_and_apply(Diagnostic::MissingExport("extra"), &mut failures);
+    finish(failures);
+}
+
+#[test]
+fn missing_export_in_import_id_stops_before_execution() {
+    for id in ["\"${up.extra}\"", "\"${up.extra}|suffix\""] {
+        missing_export_in_required_expression(&format!(
+            "let up = upstream_state {{ source = '../up' }}\nmock.test.resource {{ name = 'sibling' }}\nimport {{ to = mock.test.resource 'imported'\nid = {id} }}\n"
+        ));
+    }
+}
+
 #[test]
 fn u03a_aliased_bare_upstream_stays_rejected() {
     let scenario = Scenario::from_fixture("u03a");
@@ -535,6 +736,23 @@ fn u12_upstream_inside_module_stays_rejected() {
 fn u13_missing_export_in_for_iterable() {
     let scenario = Scenario::from_fixture("u13");
     scenario.add_unpublished_export("names");
+    scenario.validate_without_state_io();
+    let mut failures = Vec::new();
+    scenario.reject_plan_and_apply(Diagnostic::MissingExport("names"), &mut failures);
+    finish(failures);
+}
+
+#[test]
+fn missing_export_in_for_iterable_stops_before_unrelated_read() {
+    let scenario = Scenario::from_fixture("u13");
+    scenario.add_unpublished_export("names");
+    let main = scenario.down.join("main.crn");
+    let expression = fs::read_to_string(&main).unwrap();
+    fs::write(
+        &main,
+        format!("{expression}\nlet unrelated = read mock.iam.Roles {{ name_regex = 'x' }}\n"),
+    )
+    .unwrap();
     scenario.validate_without_state_io();
     let mut failures = Vec::new();
     scenario.reject_plan_and_apply(Diagnostic::MissingExport("names"), &mut failures);

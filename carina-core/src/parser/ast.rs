@@ -2019,6 +2019,7 @@ impl DeferredForExpansionError {
             },
             error @ (crate::resolver::ResolutionError::SecretInPublicPosition(_)
             | crate::resolver::ResolutionError::CollectionPayload(_)
+            | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
             | crate::resolver::ResolutionError::Context { .. }
             | crate::resolver::ResolutionError::AdmissionConstraints(_)) => Self::Evaluation {
                 line,

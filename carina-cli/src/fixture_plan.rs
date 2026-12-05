@@ -581,6 +581,11 @@ where
         },
     )
     .expect("fixture provider configs must resolve");
+    carina_core::validation::deferred_types::with_session_for_test(
+        wiring.provider_context(),
+        |session| carina_core::resolver::resolve_loaded_inputs(parsed, &remote_bindings, session),
+    )
+    .map_err(AppError::ValueResolution)?;
     let raw_provider_configs = resolved_provider_configs.as_provider_configs();
     // Fixture planning still follows the production comparison path: every
     // resource route has an initialized provider and an explicit scope.
@@ -898,6 +903,7 @@ where
                     compositions: &compositions,
                     managed_current: &managed_current,
                     data_source_values: &data_source_values,
+                    remote_bindings: &remote_bindings,
                     state_file: state_file.as_ref(),
                     plan: &plan,
                     schemas: &schemas,

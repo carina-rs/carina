@@ -6014,6 +6014,7 @@ pub(crate) async fn run_plan_using(
         compositions: &parsed.compositions,
         managed_current: &ctx.managed_current,
         data_source_values: &ctx.data_source_values,
+        remote_bindings: provider_inputs.remote_bindings(),
         state_file: state_file.as_ref(),
         plan: ctx.plan.as_plan(),
         schemas: ctx_wiring.schemas(),
@@ -6300,6 +6301,7 @@ pub(crate) struct CheckExportsPreApplyInput<'a, D = ()> {
     pub compositions: &'a [carina_core::resource::LiveComposition],
     pub managed_current: &'a HashMap<ResourceId, Current>,
     pub data_source_values: &'a carina_core::data_source_value::DataSourceValues,
+    pub remote_bindings: &'a AdmittedRemoteBindings,
     /// Persisted secret shapes that classify provider-returned plaintext before
     /// it enters export resolution.
     pub state_file: Option<&'a StateFile>,
@@ -6335,7 +6337,7 @@ pub(crate) fn check_exports_pre_apply<D>(
                             compositions: input.compositions,
                             managed_current: input.managed_current,
                             data_source_values: input.data_source_values,
-                            remote_bindings: &Default::default(),
+                            remote_bindings: input.remote_bindings,
                             wait_aliases: input.wait_aliases,
                         },
                         input.plan,
@@ -6501,7 +6503,12 @@ fn provider_config_resolution_error(
 }
 
 /// Desired commands load all upstreams and receive configurations carrying tags.
-pub(crate) async fn load_and_resolve_provider_configs<E>(
+pub(crate) async fn load_and_resolve_provider_configs<
+    E: carina_core::parser::ExportParamLike<
+            carina_core::resource::NoPlaceholder,
+            carina_core::resource::AbsoluteBindingAddress,
+        > + Clone,
+>(
     runtime: &crate::runtime::CommandRuntime,
     parsed: &carina_core::parser::ExpandedFile<E>,
     base_dir: &ResolvedPath,
@@ -6536,6 +6543,8 @@ pub(crate) async fn load_and_resolve_provider_configs<E>(
                 let configs =
                     ResolvedProviderConfigs::resolve_with_remote(parsed, &remote_bindings, session)
                         .map_err(provider_config_resolution_error)?;
+                carina_core::resolver::resolve_loaded_inputs(parsed, &remote_bindings, session)
+                    .map_err(AppError::ValueResolution)?;
                 Ok(ResolvedProviderInputs {
                     configs,
                     remote_bindings,

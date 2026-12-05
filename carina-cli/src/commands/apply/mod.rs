@@ -2386,7 +2386,12 @@ fn reload_apply_configuration_after_bootstrap(
     )
 }
 
-async fn load_apply_provider_inputs<E>(
+async fn load_apply_provider_inputs<
+    E: carina_core::parser::ExportParamLike<
+            carina_core::resource::NoPlaceholder,
+            carina_core::resource::AbsoluteBindingAddress,
+        > + Clone,
+>(
     runtime: &crate::runtime::CommandRuntime,
     parsed: &carina_core::parser::ExpandedFile<E>,
     base_dir: &ResolvedPath,
@@ -2821,6 +2826,7 @@ async fn run_apply_locked_owned(
                         compositions: &parsed.compositions,
                         managed_current: &managed_current,
                         data_source_values: &data_source_values,
+                        remote_bindings,
                         state_file: state_file.as_ref(),
                         plan: execution_plan,
                         schemas: ctx.schemas(),
@@ -2937,6 +2943,7 @@ async fn run_apply_locked_owned(
                     compositions: &parsed.compositions,
                     managed_current: &managed_current,
                     data_source_values: &data_source_values,
+                    remote_bindings,
                     state_file: state_file.as_ref(),
                     plan: execution_plan,
                     schemas: ctx.schemas(),

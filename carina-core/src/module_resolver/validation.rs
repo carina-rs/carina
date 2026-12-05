@@ -637,6 +637,7 @@ fn evaluate_pending_constraint_views<'a>(
                     Err(
                         error @ (crate::resolver::ResolutionError::SecretInPublicPosition(_)
                         | crate::resolver::ResolutionError::CollectionPayload(_)
+                        | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
                         | crate::resolver::ResolutionError::InsideSecret { .. }
                         | crate::resolver::ResolutionError::Knowledge(_)
                         | crate::resolver::ResolutionError::AdmissionConstraints(_)
@@ -738,6 +739,7 @@ fn resolve_bound_constraint_values(
             Err(
                 error @ (crate::resolver::ResolutionError::SecretInPublicPosition(_)
                 | crate::resolver::ResolutionError::CollectionPayload(_)
+                | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
                 | crate::resolver::ResolutionError::InsideSecret { .. }
                 | crate::resolver::ResolutionError::Knowledge(_)
                 | crate::resolver::ResolutionError::AdmissionConstraints(_)

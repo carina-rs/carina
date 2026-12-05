@@ -838,6 +838,7 @@ impl ParseError {
             ResolutionError::InsideSecret {} => Self::Leaf(ParseErrorLeaf::InsideSecret { line }),
             error @ (ResolutionError::SecretInPublicPosition(_)
             | ResolutionError::CollectionPayload(_)
+            | ResolutionError::MissingUpstreamExport { .. }
             | ResolutionError::Knowledge(_)
             | ResolutionError::AdmissionConstraints(_)
             | ResolutionError::Context { .. }) => Self::Leaf(ParseErrorLeaf::Evaluation {
