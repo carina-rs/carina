@@ -1,0 +1,22 @@
+let up = upstream_state { source = "../up" }
+// Unannotated scalar and collection types do not become consumer contracts.
+let attributes = mock.example.consumer {
+  name = "attributes"
+  plain = up.i
+  list = up.map
+  nested = up.i
+}
+let integer = mock.iam.Role { role_name = "integer" max_session_duration = up.s }
+let shapes = mock.test.resource {
+  name = "shapes"
+  lifecycle_configuration = { transition = up.transition }
+  rules = up.rules
+}
+let field = mock.example.consumer { name = "field" plain = up.i.foo }
+let subscript = mock.example.consumer { name = "subscript" plain = up.items["a"] }
+let interpolation = mock.example.consumer { name = "interpolation" plain = "v-${up.i}" }
+for v in up.s {
+  mock.example.consumer { plain = v }
+}
+let child = use { source = "./child" }
+child { a = up.s b = up.transition c = up.rules }

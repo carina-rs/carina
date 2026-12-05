@@ -1,0 +1,5 @@
+exports {
+  direct = mock.actions.OidcSubject.ClaimKey.repo
+  via_let = selected
+  interpolated = "${selected}"
+}

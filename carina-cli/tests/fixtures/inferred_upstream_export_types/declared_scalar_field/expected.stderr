@@ -1,0 +1,1 @@
+Error: ./main.crn:3:11: mock.example.consumer.consumer attribute `plain`: upstream_state `up.x` is declared as `String` (a scalar), but `.foo` reads it as a struct; scalars have no fields

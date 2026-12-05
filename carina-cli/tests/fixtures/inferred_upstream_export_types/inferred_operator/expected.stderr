@@ -1,0 +1,1 @@
+Error: ./main.crn:2:87: operator '+': left operand must be Int, got unproven type (binding `up` is not inferable in this context)

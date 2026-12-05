@@ -1,0 +1,8 @@
+exports {
+  i = 5
+  s = "text"
+  map = { a = "b" }
+  transition = { storage_class = "GLACIER" }
+  rules = [{ action = "allow" }]
+  items = ["a"]
+}
