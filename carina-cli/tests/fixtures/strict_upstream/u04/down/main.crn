@@ -1,0 +1,4 @@
+let up = upstream_state { source = "../up" }
+
+let m = use { source = "./mod" }
+m { n = up.name }

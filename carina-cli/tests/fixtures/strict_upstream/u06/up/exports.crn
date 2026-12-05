@@ -1,0 +1,4 @@
+exports {
+  name: String = upstream_name
+  flag: Bool = true
+}

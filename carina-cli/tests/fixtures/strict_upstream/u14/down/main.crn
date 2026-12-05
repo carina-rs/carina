@@ -1,0 +1,3 @@
+let up = upstream_state { source = "../up" }
+
+mock.test.resource { name = up.nope }

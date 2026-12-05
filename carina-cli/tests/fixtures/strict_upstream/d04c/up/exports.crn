@@ -1,0 +1,3 @@
+exports {
+  other: String = upstream_other
+}

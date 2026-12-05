@@ -1,0 +1,12 @@
+{
+  "version": 3,
+  "states": {},
+  "data_sources": {
+    "iam.Roles.q": {
+      "name_regex": "x",
+      "names": [
+        "n1"
+      ]
+    }
+  }
+}

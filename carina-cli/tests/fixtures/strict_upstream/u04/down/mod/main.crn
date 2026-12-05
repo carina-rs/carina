@@ -1,0 +1,3 @@
+arguments { n: String }
+
+mock.test.resource { name = n }

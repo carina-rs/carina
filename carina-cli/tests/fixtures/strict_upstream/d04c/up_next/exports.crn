@@ -1,0 +1,4 @@
+exports {
+  other: String = upstream_other
+  rx: String = "x"
+}

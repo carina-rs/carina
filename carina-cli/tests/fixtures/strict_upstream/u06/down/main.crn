@@ -1,0 +1,5 @@
+let up = upstream_state { source = "../up" }
+
+if up.flag {
+  mock.test.resource { name = "cond" }
+}
