@@ -322,10 +322,6 @@ plan-fixtures:
 	@echo "=== upstream_state ==="
 	@$(MAKE) plan-upstream-state
 	@echo "---"
-	@$(MAKE) plan-upstream-state-unresolved
-	@echo "---"
-	@$(MAKE) plan-upstream-state-empty-exports
-	@echo "---"
 	@$(MAKE) plan-upstream-state-map-subscript
 	@echo "---"
 	@$(MAKE) plan-upstream-state-map-dot-notation
@@ -341,8 +337,6 @@ plan-fixtures:
 	@$(MAKE) plan-deferred-for-with-dependent-wait
 	@echo "---"
 	@$(MAKE) plan-deferred-for-with-unrelated-delete
-	@echo "---"
-	@$(MAKE) plan-import-deferred-interpolation
 	@echo ""
 	@echo "=== policy_pretty ==="
 	@$(MAKE) plan-policy-pretty
@@ -373,10 +367,6 @@ plan-fixtures:
 
 plan-upstream-state:
 	$(PLAN_FIXTURE) upstream_state
-plan-upstream-state-unresolved:
-	$(PLAN_FIXTURE) upstream_state_unresolved
-plan-upstream-state-empty-exports:
-	$(PLAN_FIXTURE) upstream_state_empty_exports
 plan-upstream-state-map-subscript:
 	$(PLAN_FIXTURE) upstream_state_map_subscript
 plan-upstream-state-map-dot-notation:
@@ -393,8 +383,6 @@ plan-deferred-for-with-dependent-wait:
 	$(PLAN_FIXTURE) deferred_for_with_dependent_wait
 plan-deferred-for-with-unrelated-delete:
 	$(PLAN_FIXTURE) deferred_for_with_unrelated_delete
-plan-import-deferred-interpolation:
-	$(PLAN_FIXTURE) import_deferred_interpolation
 plan-exports:
 	$(PLAN_FIXTURE) exports
 plan-exports-multifile:
@@ -441,7 +429,7 @@ plan-multi-instance-create:
 	$(PLAN_FIXTURE) multi_instance_create
 plan-multi-instance-module:
 	$(PLAN_FIXTURE) multi_instance_module
-.PHONY: plan-image plan-all-create plan-no-changes plan-state-only-directive-change plan-empty-explicit-children-no-changes plan-no-changes-enum plan-dynamic-enum-az-no-diff plan-route53-hosted-zone-name-strip-suffix-no-diff plan-mixed plan-image-module-cascade plan-image-reference-layout plan-image-anonymous plan-delete plan-deposed-delete plan-deposed-delete-update-dependency plan-delete-list-of-maps plan-compact plan-import-deferred-interpolation \
+.PHONY: plan-image plan-all-create plan-no-changes plan-state-only-directive-change plan-empty-explicit-children-no-changes plan-no-changes-enum plan-dynamic-enum-az-no-diff plan-route53-hosted-zone-name-strip-suffix-no-diff plan-mixed plan-image-module-cascade plan-image-reference-layout plan-image-anonymous plan-delete plan-deposed-delete plan-deposed-delete-update-dependency plan-delete-list-of-maps plan-compact \
         plan-map-diff plan-replace-create-only plan-anonymous-create-only-rekey \
         plan-anonymous-old-identity-name-override plan-anonymous-old-identity-update \
         plan-anonymous-loop-insert-before plan-anonymous-loop-reorder \
@@ -464,7 +452,7 @@ plan-multi-instance-module:
         plan-moved-hint-let-to-for plan-moved-hint-read-loop plan-moved-hint-read-loop-module \
         plan-moved-hint-ambiguous \
         plan-moved-claims-precede-heuristics \
-        plan-upstream-state plan-upstream-state-unresolved plan-upstream-state-empty-exports \
+        plan-upstream-state \
         plan-upstream-state-map-subscript plan-upstream-state-map-dot-notation \
         plan-deferred-for-shape-mismatch plan-deferred-for-create-solo plan-deferred-for-anonymous \
         plan-deferred-for-with-paired-destroy plan-deferred-for-with-unrelated-delete \

@@ -738,6 +738,37 @@ fn module_argument_constraint_published_export(case: &str) {
         .collect::<Vec<_>>();
     names.sort_unstable();
     assert_eq!(names, ["child", "sibling"]);
+
+    // A present export still runs the constraint and preserves the user's message.
+    let module = scenario.down.join("mod/main.crn");
+    let constraint = fs::read_to_string(&module).unwrap();
+    assert!(constraint.contains("n != \"bad\""));
+    fs::write(
+        &module,
+        constraint.replace("n != \"bad\"", "n != \"up-name\""),
+    )
+    .unwrap();
+    let message = match case {
+        "module_argument_validation" => "argument 'n': bad (got 'up-name')",
+        "module_argument_require" => "arguments 'n': bad (got n = 'up-name')",
+        _ => panic!("unknown constraint fixture: {case}"),
+    };
+    let state_before = file_contents(&scenario.down.join("carina.state.json"));
+    let mock_before = file_contents(&scenario.mock_state);
+    for args in [
+        vec!["plan", "."],
+        vec!["apply", "--auto-approve", "--lock=false", "."],
+    ] {
+        let output = scenario.carina(&scenario.down, &args);
+        let rendered = output_text(&output);
+        assert!(!output.status.success(), "{rendered}");
+        assert!(rendered.contains(message), "{rendered}");
+        assert_eq!(
+            file_contents(&scenario.down.join("carina.state.json")),
+            state_before
+        );
+        assert_eq!(file_contents(&scenario.mock_state), mock_before);
+    }
 }
 
 #[test]

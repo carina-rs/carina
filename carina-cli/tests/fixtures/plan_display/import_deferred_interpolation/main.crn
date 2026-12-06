@@ -1,4 +1,4 @@
-# An import interpolation referencing an unpublished upstream export must fail
+# An import interpolation referencing a missing upstream state file must fail
 # at load (#4567). The published-export regression for #3329 is covered by
 # published_import_interpolation_preserves_the_full_identifier in strict_upstream_e2e.rs.
 
