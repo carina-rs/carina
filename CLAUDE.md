@@ -49,6 +49,34 @@ bandaid presented as scope discipline. **Never** invoke "1 PR = 1 topic"
 to justify a per-site patch; "1 topic" means one *root cause*. Fixing the
 root *is* the topic. **When in doubt, pick the broader fix** — shrinking
 scope and offering a follow-up has been pushed back on every single time.
+"Broader" means more code paths for the same supported input, never more
+input forms.
+
+**What this rule covers.** It covers a broken invariant on an input the
+design already supports: a form listed in the feature's design or issue,
+used in a real configuration (`carina-rs/infra`, `examples/`, the site's
+examples), or broken by a merged change. Sibling sites are other code
+paths that handle that same input (`apply`, `destroy`, `state refresh`,
+`plan`, the LSP). A different input — a new syntactic position, a new kind
+of expression, a new combination with another feature (saved plans,
+`ignore_changes`, modules, user functions) — is not a sibling site.
+Making it work, or adding a judgement for it, is not a root-cause fix even
+when it was found as a bug or a leak. A form found only by trying it with
+the mock provider is not evidence that it is supported. When a fix would
+go past what the design lists, stop and ask whether to reject the form,
+leave it as today, or support it. Say whether rejecting can be decided
+from the syntax at that place or needs values followed through
+references, functions or modules; the latter is a new mechanism, as large
+as supporting the form. Whatever the user picks beyond the original scope
+becomes a new issue.
+
+> Past failure mode (secret, 2026-05 to 2026-11): `secret(...)` was
+> designed for attribute values, but each adjacent form found in review
+> or by probing (a subscript into a secret map, a reference to a secret
+> attribute, a secret passed through a user function) was filed as a bug
+> and fixed "at the root". About 100k lines later the user ruled those
+> forms unsupported (carina#4589), and PR #4634 removed 24k lines. No
+> configuration in `carina-rs/infra` used `secret(` at all.
 
 **Do the typed reshape in-PR. Do not measure radius and do not defer
 it.** Stopping to count call sites is harmful — it primes you to think
