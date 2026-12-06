@@ -12,8 +12,8 @@ pub(super) struct ReplacedByPlan(HashSet<ResourceId>);
 
 impl ReplacedByPlan {
     /// The differ is the only authority for replacement, including cascades.
-    /// Pure creates use the existence classifier. State transitions whose
-    /// replacement status is undecidable are conservative; updates never defer.
+    /// Only create/current-generation delete pairs and `DeferredReplace` deletes
+    /// are replacements. Pure creates use the existence classifier.
     pub(super) fn from_plan(plan: &Plan) -> Self {
         let mut replaced = Self::default();
         let mut creates = HashSet::new();
@@ -25,7 +25,11 @@ impl ReplacedByPlan {
                 | Effect::Wait { .. }
                 | Effect::ReleaseListKeys { .. }
                 | Effect::Update { .. }
-                | Effect::DeferredCreate(_) => {}
+                | Effect::DeferredCreate(_)
+                | Effect::Move { .. }
+                | Effect::Import { .. }
+                | Effect::Remove { .. }
+                | Effect::ResumeCreate { .. } => {}
                 Effect::Create(resource) => {
                     creates.insert(resource.id.clone());
                 }
@@ -38,17 +42,6 @@ impl ReplacedByPlan {
                     replaced
                         .0
                         .extend(payload.deletes.iter().map(|old| old.id.as_inner().clone()));
-                }
-                Effect::ResumeCreate { resource, .. } => {
-                    replaced.0.insert(resource.id.clone());
-                }
-                Effect::Import { id, .. } | Effect::Remove { id } => {
-                    replaced.0.insert(id.as_inner().clone());
-                }
-                Effect::Move { from, to, .. } => {
-                    replaced
-                        .0
-                        .extend([from.as_inner().clone(), to.as_inner().clone()]);
                 }
             }
         }
@@ -164,6 +157,18 @@ pub(super) struct ReplacementReadPlan<M: PostExpansionMode, E> {
     pub(super) passes: usize,
 }
 
+/// Desired resources take precedence over orphans that share their binding.
+fn managed_binding_index<'a>(
+    desired_resources: &'a [Resource],
+    orphan_resources: &'a [Resource],
+) -> HashMap<&'a AbsoluteBindingAddress, &'a Resource> {
+    orphan_resources
+        .iter()
+        .chain(desired_resources.iter())
+        .filter_map(|resource| resource.binding.as_ref().map(|binding| (binding, resource)))
+        .collect()
+}
+
 /// Ascending loop over *actual* differ output. Successful provisional reads
 /// are reused, and deferred ids are pinned: no later pass performs phase-2 I/O.
 /// Each expansion starts from the original canonical pair. Only child current
@@ -185,13 +190,8 @@ where
     Fut: std::future::Future<Output = Result<PostExpansionPlanView<E, S>, AppError>>,
 {
     let orphan_resources = data_source_orphan_resources(&reconciled.0);
-    let managed_by_binding = reconciled
-        .0
-        .sorted_resources
-        .iter()
-        .chain(orphan_resources.iter())
-        .filter_map(|resource| resource.binding.as_ref().map(|binding| (binding, resource)))
-        .collect::<HashMap<_, _>>();
+    let managed_by_binding =
+        managed_binding_index(&reconciled.0.sorted_resources, &orphan_resources);
     let current = ManagedCurrentView::with_orphans(
         &reconciled.0.state.managed_current,
         &reconciled.0.state.orphans,
@@ -278,11 +278,7 @@ where
             }
         }
         let managed = settled.data.sorted_resources.clone();
-        let managed_by_binding = orphan_resources
-            .iter()
-            .chain(managed.iter())
-            .filter_map(|resource| resource.binding.as_ref().map(|binding| (binding, resource)))
-            .collect::<HashMap<_, _>>();
+        let managed_by_binding = managed_binding_index(&managed, &orphan_resources);
         let mut warnings = CandidateWarnings::default();
         #[cfg(test)]
         {
@@ -509,8 +505,9 @@ mod tests {
     }
 
     #[test]
-    fn no_op_update_delete_and_pure_create_are_not_replacements() {
+    fn non_replacement_effects_do_not_defer_reads() {
         let r = managed("r");
+        let other = managed("other");
         let mut query = source(reference("r", "comment"));
         query
             .dependencies
@@ -522,10 +519,52 @@ mod tests {
             plan([old(&r).to_delete_effect()]),
             plan([update(&r, &["comment"])]),
             plan([update(&r, &[])]),
+            plan([Effect::Move {
+                from: ResolvedResourceId::new(r.id.clone()),
+                to: ResolvedResourceId::new(other.id.clone()),
+                origin: None,
+            }]),
+            plan([Effect::Move {
+                from: ResolvedResourceId::new(other.id.clone()),
+                to: ResolvedResourceId::new(r.id.clone()),
+                origin: None,
+            }]),
+            plan([Effect::Import {
+                id: ResolvedResourceId::new(r.id.clone()),
+                identifier: Value::Concrete(ConcreteValue::String("old-id".into())),
+            }]),
+            plan([Effect::Remove {
+                id: ResolvedResourceId::new(r.id.clone()),
+            }]),
+            plan([Effect::ResumeCreate {
+                resource: resolved(&r),
+                started_at: carina_core::provider::Timestamp::try_from("2026-10-30T00:00:00Z")
+                    .unwrap(),
+            }]),
         ] {
             let replaced = ReplacedByPlan::from_plan(&plan);
             assert!(replaced.0.is_empty());
             assert!(!matches(&replaced, &query, &r));
+        }
+    }
+
+    #[test]
+    fn replacement_reads_follow_desired_resource_when_orphan_shares_binding() {
+        let desired = [managed("r")];
+        let mut orphan = managed("r");
+        orphan.id = managed("orphan").id;
+        let orphans = [orphan];
+        let by_binding = managed_binding_index(&desired, &orphans);
+        let query = source(reference("r", "identifier"));
+        for target in [&desired[0], &orphans[0]] {
+            let replaced = ReplacedByPlan::from_plan(&plan([
+                old(target).to_delete_effect(),
+                Effect::Create(resolved(target)),
+            ]));
+            assert_eq!(
+                replaced.inputs_depend_on_replaced_resource(&query, &by_binding),
+                target.id == desired[0].id,
+            );
         }
     }
 

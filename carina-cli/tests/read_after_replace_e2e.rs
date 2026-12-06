@@ -23,6 +23,7 @@ impl Case {
                 ("r.replacement_key", "k1", "comment")
             }
             "update_input_attribute_stays_plan_time" => ("r.comment", "1", "comment"),
+            "moved_upstream_is_not_a_replacement" => ("r2.identifier", "a-id", "comment"),
             "replace_plain"
             | "replace_via_let"
             | "replace_in_module"
@@ -697,6 +698,100 @@ fn replace_cascade() {
 fn inplace_control() {
     // In-place updates are carina#4662.
     changed_input_case("inplace_control");
+}
+
+#[test]
+fn moved_upstream_is_not_a_replacement() {
+    let scenario = Scenario::applied_fixture("moved_upstream_is_not_a_replacement");
+    let before = scenario.resource_attributes();
+    let consumer = before
+        .iter()
+        .find(|(_, attributes)| attributes["name"] == "c-old")
+        .map(|(identity, _)| identity)
+        .expect("initial anonymous consumer");
+    let mut checks = Checks::default();
+
+    let plan = scenario.carina(&["plan", "."]);
+    assert_success("moved upstream plan", &plan);
+    let rendered = output_text(&plan);
+    checks.check(
+        rendered.contains("-> mock.test.resource r2 (moved from: r)"),
+        format!("r must move to r2:\n{rendered}"),
+    );
+    checks.check(
+        rendered.contains("0 to add, 0 to change, 0 to destroy, 1 to move.")
+            && !rendered.contains(&format!("-/+ mock.test.resource {consumer}"))
+            && !rendered.contains(&format!("+/- mock.test.resource {consumer}")),
+        format!("moving r must not replace the consumer:\n{rendered}"),
+    );
+    checks.check(
+        rendered.contains("name_regex: 'a-id'")
+            && !rendered.contains("known after apply")
+            && !rendered.to_lowercase().contains("warning"),
+        format!(
+            "q must stay plan-time with the concrete input and no ordering warning:\n{rendered}"
+        ),
+    );
+    checks.check(
+        scenario
+            .operations()
+            .lines()
+            .any(|line| line == "read iam.Roles.q"),
+        "q must be read during planning".to_owned(),
+    );
+
+    let json = scenario.carina(&["plan", "--json", "."]);
+    assert_success("moved upstream JSON plan", &json);
+    let json = parse_json(&json);
+    let reads = read_effects(&json);
+    checks.check(
+        reads
+            .get("q")
+            .and_then(|read| read.pointer("/resource/attributes/name_regex"))
+            == Some(&json!({"String": "a-id"})),
+        format!("q must retain its concrete input:\n{reads:#?}"),
+    );
+    let values = &json["data_source_values"];
+    checks.check(
+        values.as_array().is_some_and(|values| {
+            values.len() == 1
+                && values[0]["id"]["identity"] == "q"
+                && values[0]["value"]["kind"] == "read"
+        }),
+        format!("q must keep its completed plan-time read:\n{values:#}"),
+    );
+    let effects = &json["plan"]["effects"];
+    checks.check(
+        effects.as_array().is_some_and(|effects| {
+            effects.len() == 2
+                && effects.iter().any(|effect| {
+                    effect["Move"]["from"]["identity"] == "r"
+                        && effect["Move"]["to"]["identity"] == "r2"
+                })
+        }),
+        format!("r's move must be the only managed-resource effect:\n{effects:#}"),
+    );
+
+    scenario.clear_operations();
+    let apply = scenario.carina(&["apply", "--auto-approve", "--lock=false", "."]);
+    assert_success("moved upstream live apply", &apply);
+    let operations = scenario.operations();
+    checks.check(
+        !operations
+            .lines()
+            .any(|line| line.starts_with("delete ") || line.starts_with("create ")),
+        format!("moving r must not delete or create the consumer:\n{operations}"),
+    );
+    let after = scenario.resource_attributes();
+    checks.check(
+        after.get("r2") == before.get("r") && !after.contains_key("r"),
+        format!("r2 must retain r's attributes:\n{after:#?}"),
+    );
+    checks.check(
+        after.get(consumer) == before.get(consumer) && after.len() == before.len(),
+        format!("the anonymous consumer's identity and attributes must be unchanged:\n{after:#?}"),
+    );
+    checks.finish("moved_upstream_is_not_a_replacement");
 }
 
 #[test]

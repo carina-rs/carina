@@ -1,0 +1,14 @@
+let r2 = mock.test.resource {
+  name            = "a"
+  comment         = "1"
+  replacement_key = "k1"
+}
+
+moved {
+  from = mock.test.resource 'r'
+  to   = mock.test.resource 'r2'
+}
+
+let q = read mock.iam.Roles {
+  name_regex = r2.identifier
+}
