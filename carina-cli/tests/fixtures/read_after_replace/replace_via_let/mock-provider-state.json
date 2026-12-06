@@ -1,0 +1,19 @@
+{
+  "version": 3,
+  "states": {},
+  "data_sources": {
+    "iam.Roles.q": {
+      "names": [
+        "unmatched"
+      ],
+      "names_by_name_regex": {
+        "a-id": [
+          "old"
+        ],
+        "a-v2-id": [
+          "new"
+        ]
+      }
+    }
+  }
+}

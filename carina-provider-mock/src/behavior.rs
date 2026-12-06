@@ -126,6 +126,8 @@ pub struct MockBehavior {
     pub generated_strings: Option<String>,
     pub reference_echo_alias: bool,
     pub create_mode: CreateMode,
+    /// Only `test.resource` creates get `{name}-{suffix}-id` as their output.
+    pub identifier_suffix: Option<String>,
     pub resume_mode: ResumeMode,
     pub create_sent: SentAttributes,
     pub create_fail_for: Option<String>,
@@ -202,6 +204,7 @@ pub fn decode_controls(environment: &carina_core::EnvironmentSnapshot) -> Decode
                 Some("malformed_pending") => CreateMode::MalformedPending,
                 Some(_) | None => CreateMode::Success,
             },
+            identifier_suffix: text("IDENTIFIER_SUFFIX"),
             resume_mode: match text("RESUME_MODE").as_deref() {
                 Some("resumed") | None => ResumeMode::Resumed,
                 Some("resend") => ResumeMode::Resend,
@@ -273,6 +276,23 @@ fn split_list(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifier_suffix_control_is_independent_of_create_mode() {
+        for (mode, expected) in [
+            ("success", CreateMode::Success),
+            ("identifier_reported", CreateMode::IdentifierReported),
+            ("pending", CreateMode::Pending),
+        ] {
+            let environment = carina_core::EnvironmentSnapshot::new([
+                ("CARINA_MOCK_CREATE_MODE".to_owned(), mode.into()),
+                ("CARINA_MOCK_IDENTIFIER_SUFFIX".to_owned(), "v2".into()),
+            ]);
+            let behavior = decode_controls(&environment).behavior;
+            assert_eq!(behavior.create_mode, expected);
+            assert_eq!(behavior.identifier_suffix.as_deref(), Some("v2"));
+        }
+    }
 
     #[test]
     fn delete_failure_retryability_requires_explicit_control() {
@@ -364,6 +384,7 @@ mod tests {
                 generated_strings: None,
                 reference_echo_alias: true,
                 create_mode: CreateMode::IdentifierReported,
+                identifier_suffix: None,
                 resume_mode: ResumeMode::Resend,
                 create_sent: SentAttributes::Only(
                     ["name".to_owned(), "password".to_owned()].into()
