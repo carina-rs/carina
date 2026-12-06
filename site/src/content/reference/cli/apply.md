@@ -119,7 +119,7 @@ produce a fresh saved plan.
 
 When `--auto-approve` is not set, Carina follows this flow:
 
-1. Refreshes state from the cloud provider for all managed resources and reads data sources whose inputs are available; reads depending on new or unresolved resources are deferred to apply execution
+1. Refreshes state from the cloud provider for all managed resources and reads data sources whose inputs are available; reads depending on new or unresolved resources, or on resources this plan replaces, are deferred to apply execution
 2. Computes and displays the execution plan
 3. If no changes are needed, prints "No changes needed." and exits
 4. Prompts: "Do you want to perform these actions?"
@@ -128,7 +128,7 @@ When `--auto-approve` is not set, Carina follows this flow:
 7. Saves the final state to the backend
 8. Prints a summary of results
 
-When `carina apply` creates a plan directly from a configuration directory, it reads data sources whose inputs are available and defers reads depending on new or unresolved resources to apply execution. Likewise, `carina plan --refresh=false` skips only managed-resource refresh before writing a saved plan; it preserves this data-source read and deferral behavior.
+When `carina apply` creates a plan directly from a configuration directory, it reads data sources whose inputs are available and defers reads depending on new or unresolved resources, or on resources the plan replaces, to apply execution, where they run after the replacement is created. Likewise, `carina plan --refresh=false` skips only managed-resource refresh before writing a saved plan; it preserves this data-source read and deferral behavior.
 
 ## Progress Output
 
