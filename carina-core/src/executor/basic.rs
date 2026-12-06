@@ -1840,12 +1840,12 @@ mod assert_known_attribute_tests {
     }
 
     #[test]
-    fn secret_origin_4275_provider_input_keeps_typed_upstream_reason() {
-        let path = AccessPath::with_fields("network", "vpc", vec!["vpc_id".into()])
-            .resolve_root_for_test();
+    fn secret_origin_4275_provider_input_keeps_typed_reread_reason() {
         let value: Value = Value::Deferred(DeferredValue::Secret(
             crate::resource::SecretPayload::from_observation(Value::Deferred(
-                DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport { path }),
+                DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                    crate::resource::PendingReRead::not_found(),
+                )),
             )),
         ));
         let error = assert_known_attribute(&value, "password", &empty_bindings()).unwrap_err();
@@ -1855,11 +1855,11 @@ mod assert_known_attribute_tests {
             if let Some(SerializationError::UnknownNotAllowed { reason, .. }) =
                 error.downcast_ref::<SerializationError>()
             {
-                found = matches!(reason.as_ref(), ApplyTimeUnknown::UpstreamExport { path } if path.to_dot_string() == "network.vpc.vpc_id");
+                found = matches!(reason.as_ref(), ApplyTimeUnknown::PendingReRead(pending) if pending == &crate::resource::PendingReRead::not_found());
             }
             cause = error.source();
         }
-        assert!(found, "typed upstream reason was discarded: {error:?}");
+        assert!(found, "typed reread reason was discarded: {error:?}");
     }
 
     #[test]
@@ -1891,11 +1891,9 @@ mod assert_known_attribute_tests {
 
     #[test]
     fn unknown_is_rejected_at_apply_seam() {
-        let v = Value::Deferred(DeferredValue::Unknown(
-            ApplyTimeUnknown::UpstreamAllExports {
-                binding: absolute_binding("upstream"),
-            },
-        ));
+        let v = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            crate::resource::PendingReRead::not_found(),
+        )));
         let err = assert_known_attribute(&v, "name", &empty_bindings())
             .expect_err("Unknown must be rejected at apply seam");
         assert!(

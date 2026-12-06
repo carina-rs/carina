@@ -290,23 +290,17 @@ let validation_records = for (_, rule) in cert.generated_rules {
     let materialize = project.run(&["apply", "--auto-approve", "--lock=false", "."]);
     project.assert_success("materialize deferred-for child", &materialize);
 
-    let upstream = project.add_upstream(
+    project.add_upstream(
         "upstream",
         r#"let seed = mock.test.resource {
   name = "upstream-seed"
 }
 
-exports {}
-"#,
-    );
-    fs::write(
-        upstream.join("main.crn"),
-        r#"exports {
-  child_comment: String = "unused-until-upstream-apply"
+exports {
+  child_comment: String = "published-import-id"
 }
 "#,
-    )
-    .expect("declare an export missing from upstream state");
+    );
     project.write_main(
         r#"let up = upstream_state {
   source = "../upstream"
@@ -342,7 +336,7 @@ let validation_records = for (_, rule) in cert.generated_rules {
             captured_plan.as_path(),
         )],
     );
-    project.assert_success("live apply with unresolved upstream import", &apply);
+    project.assert_success("live apply with published upstream import", &apply);
     let apply_text = output_text(&apply);
     assert!(
         apply_text.contains("mock.test.resource validation_records[0]")
@@ -352,12 +346,8 @@ let validation_records = for (_, rule) in cert.generated_rules {
     let captured = read_json(&captured_plan);
     let encoded_plan = captured.to_string();
     assert!(
-        encoded_plan.contains("ResourceRef") && encoded_plan.contains("child_comment"),
-        "ApplyMode must preserve the strict unresolved import identifier: {captured:#?}",
-    );
-    assert!(
-        !encoded_plan.contains("UpstreamRef") && !encoded_plan.contains("upstream_ref"),
-        "ApplyMode must not stamp PlanMode's upstream marker: {captured:#?}",
+        encoded_plan.contains("published-import-id"),
+        "ApplyMode must resolve the published import identifier: {captured:#?}",
     );
 }
 

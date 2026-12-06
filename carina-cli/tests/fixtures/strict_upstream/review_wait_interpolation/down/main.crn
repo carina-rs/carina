@@ -1,0 +1,8 @@
+# Review cases: review3/c04_let_wait.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let v = up.extra
+let r = mock.test.resource { name = "r" }
+let w = wait r {
+  until = r.name == "${v}"
+}

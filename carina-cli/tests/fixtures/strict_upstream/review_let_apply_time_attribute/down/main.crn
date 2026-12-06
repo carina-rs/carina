@@ -1,0 +1,7 @@
+# Review cases: review3/c14_let_comment_deferred.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let v = up.extra
+let src = mock.test.resource { name = "src" }
+mock.test.resource { name = "x"
+  comment = "${src.identifier}-${v}" }

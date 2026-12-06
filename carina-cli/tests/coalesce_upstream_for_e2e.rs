@@ -323,7 +323,7 @@ fn coalesced_upstream_iterable_uses_present_export_then_defaults_when_absent() {
 }
 
 #[test]
-fn coalesced_upstream_iterable_stays_deferred_when_state_is_unavailable() {
+fn coalesced_upstream_iterable_rejects_missing_state_at_load() {
     let root = tempfile::tempdir().expect("create temporary root");
     let upstream = root.path().join("up");
     let downstream = root.path().join("down");
@@ -336,19 +336,14 @@ fn coalesced_upstream_iterable_stays_deferred_when_state_is_unavailable() {
     // configuration declares `accounts`, but no state snapshot exists yet.
     assert_success(&run_cli(&downstream, &["init", "."]), "init downstream");
 
-    let unknown = plan_json(&downstream);
-    assert!(created_names(&unknown).is_empty());
-    assert_eq!(
-        unknown
-            .plan
-            .effects()
-            .iter()
-            .filter(|effect| matches!(effect, Effect::DeferredCreate(_)))
-            .count(),
-        1,
-        "an unavailable upstream snapshot must not turn the loop into zero resources: {:#?}",
-        unknown.plan.effects(),
+    let output = run_cli(&downstream, &["plan", "--json", "."]);
+    let text = assert_failure(&output, "plan --json with missing upstream state");
+    assert!(
+        text.contains("upstream_state 'up': no state found at "),
+        "{text}"
     );
+    assert!(output.stdout.is_empty(), "no plan may be printed: {text}");
+    assert!(!downstream.join("carina.state.json").exists());
 }
 
 #[test]

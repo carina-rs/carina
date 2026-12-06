@@ -1,0 +1,5 @@
+arguments { n: String }
+let w = mock.test.resource { name = "w" }
+let ww = wait w {
+  until = w.name == n
+}

@@ -1,0 +1,3 @@
+let up = upstream_state { source = "../up" }
+let v = up.extra
+mock.test.resource { name = "sibling" }

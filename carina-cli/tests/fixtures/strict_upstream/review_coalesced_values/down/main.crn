@@ -1,0 +1,16 @@
+# Review cases: review1/c4_coalesce_nested, review1/c5b, review1/c9_deep_coalesce, review2/big_cand, review2/main_big_main, review2/f2_fn_body_coalesce, review3/c09_let_coalesce, review3/main_c09_let_coalesce.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = upper("${up.extra ?? "d"}-x") }
+mock.test.resource { name = up.extra ?? up.name }
+mock.test.resource { name = join(",", up.extras ?? ["l1"]) }
+for n in (up.extras ?? ["d1", "d2"]) {
+  mock.test.resource { name = n }
+}
+mock.test.resource { name = up.extras[0] ?? "deep-default" }
+fn coalesced(x: String): String { "${x}-${up.extra ?? "d"}" }
+mock.test.resource { name = coalesced("fn") }
+let v = up.extra
+mock.test.resource { name = v ?? "let-default" }
+mock.test.resource { name = "r0-${up.name}" comment = "c0" }
+mock.test.resource { name = "r1-${up.name}" comment = "c1" }
+mock.test.resource { name = "r2-${up.name}" comment = "c2" }

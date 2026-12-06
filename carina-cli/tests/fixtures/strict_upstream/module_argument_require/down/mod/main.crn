@@ -1,0 +1,5 @@
+arguments {
+  n: String
+  require n != "bad", "bad"
+}
+mock.test.resource { name = "child" }

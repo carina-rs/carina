@@ -3803,30 +3803,21 @@ mod tests {
     /// pin the contract by asserting the variant + context survives.
     #[test]
     fn unknown_returns_err_in_core_to_wit_value() {
-        use carina_core::resource::{ApplyTimeUnknown, AuthoredAccessPath as AccessPath};
-        let path = AccessPath::with_fields("network", "vpc", vec!["vpc_id".to_string()])
-            .resolve_root_for_test();
-        let v = CoreValue::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-            path: path.clone(),
-        }));
+        use carina_core::resource::ApplyTimeUnknown;
+        let v = CoreValue::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            carina_core::resource::PendingReRead::not_found(),
+        )));
         let err = core_to_wit_value(&v).unwrap_err();
         match err {
             SerializationError::UnknownNotAllowed {
                 reason,
                 context: SerializationContext::WasmBoundary,
-            } => match *reason {
-                ApplyTimeUnknown::UpstreamExport {
-                    path: persisted_path,
-                } => assert_eq!(persisted_path, path),
-                ApplyTimeUnknown::UpstreamAllExports { binding } => {
-                    panic!("expected an upstream export path, got all exports for {binding}")
-                }
-                ApplyTimeUnknown::PendingReRead(pending) => {
-                    panic!("expected an upstream export path, got pending reread: {pending}")
-                }
-            },
+            } => {
+                let ApplyTimeUnknown::PendingReRead(pending) = *reason;
+                assert_eq!(pending, carina_core::resource::PendingReRead::not_found());
+            }
             other => {
-                panic!("expected UnknownNotAllowed/UpstreamExport/WasmBoundary, got: {other:?}")
+                panic!("expected UnknownNotAllowed/PendingReRead/WasmBoundary, got: {other:?}")
             }
         }
     }
@@ -3842,30 +3833,21 @@ mod tests {
 
     #[test]
     fn unknown_returns_err_in_core_value_to_json() {
-        use carina_core::resource::{ApplyTimeUnknown, AuthoredAccessPath as AccessPath};
-        let path = AccessPath::with_fields("network", "vpc", vec!["vpc_id".to_string()])
-            .resolve_root_for_test();
-        let v = CoreValue::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-            path: path.clone(),
-        }));
+        use carina_core::resource::ApplyTimeUnknown;
+        let v = CoreValue::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            carina_core::resource::PendingReRead::not_found(),
+        )));
         let err = core_value_to_json(&v).unwrap_err();
         match err {
             SerializationError::UnknownNotAllowed {
                 reason,
                 context: SerializationContext::WasmBoundary,
-            } => match *reason {
-                ApplyTimeUnknown::UpstreamExport {
-                    path: persisted_path,
-                } => assert_eq!(persisted_path, path),
-                ApplyTimeUnknown::UpstreamAllExports { binding } => {
-                    panic!("expected an upstream export path, got all exports for {binding}")
-                }
-                ApplyTimeUnknown::PendingReRead(pending) => {
-                    panic!("expected an upstream export path, got pending reread: {pending}")
-                }
-            },
+            } => {
+                let ApplyTimeUnknown::PendingReRead(pending) = *reason;
+                assert_eq!(pending, carina_core::resource::PendingReRead::not_found());
+            }
             other => {
-                panic!("expected UnknownNotAllowed/UpstreamExport/WasmBoundary, got: {other:?}")
+                panic!("expected UnknownNotAllowed/PendingReRead/WasmBoundary, got: {other:?}")
             }
         }
     }

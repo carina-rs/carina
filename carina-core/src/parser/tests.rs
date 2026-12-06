@@ -2,7 +2,7 @@ use super::ast::BindingSeedMetadata;
 use super::*;
 use crate::binding_index::{IterableBindings, LivePreDataSourceReadInputs, ResolvedBindings};
 use crate::parser::ParseErrorLeaf;
-use crate::resolver::resolve_refs_for_plan;
+use crate::resolver::resolve_refs_with_state_and_remote;
 use crate::resource::{
     AbsoluteBindingAddress, AuthoredConcreteValue as ConcreteValue,
     AuthoredDeferredValue as DeferredValue, AuthoredInterpolationPart as InterpolationPart,
@@ -8054,8 +8054,7 @@ fn parse_import_block_preserves_interpolation_segments() {
     // carina#3329: a `"${X.attr}|literal"`-shaped `id` in an `import`
     // block must keep the `${...}` segment as a deferred `Expr` part,
     // so the plan-time resolver can either resolve it to a concrete
-    // string (when the referenced binding is in scope) or stamp it
-    // as `(known after upstream apply: ...)` for display. Pre-#3329
+    // string or preserve the deferred expression for display. Pre-#3329
     // the parser collapsed the `id` to a `String` and silently
     // dropped every `${...}` segment, presenting a partially-
     // substituted literal (`"|literal"`) as if it were a real cloud
@@ -15531,10 +15530,9 @@ fn expand_deferred_for_dependency_binding_survives_resolve() {
         remote_bindings: &remote_bindings,
         wait_aliases: &[],
     });
-    let upstream_keys: HashSet<&str> = remote_bindings.keys().map(String::as_str).collect();
     crate::validation::deferred_types::with_session_for_test(
         &crate::parser::LoadedProviderContext::empty_for_test(),
-        |session| resolve_refs_for_plan(&mut parsed.resources, &bindings, &upstream_keys, session),
+        |session| resolve_refs_with_state_and_remote(&mut parsed.resources, &bindings, session),
     )
     .unwrap();
 
@@ -15545,7 +15543,7 @@ fn expand_deferred_for_dependency_binding_survives_resolve() {
             .value_bindings
             .iter()
             .any(|binding| binding.as_str() == "orgs"),
-        "resolve_refs_for_plan must preserve deferred-for iterable dependency binding, got {:?}",
+        "resolve_refs_with_state_and_remote must preserve deferred-for iterable dependency binding, got {:?}",
         child.dependencies.value_bindings
     );
 }
@@ -21787,7 +21785,7 @@ mod loop_var_field_access_matrix {
         ));
         assert_eq!(
             crate::value::format_value(name),
-            "(known after upstream apply: r.missing)",
+            "(known after iterable resolves: r.missing)",
             "a deferred local miss must retain the original loop-variable path in the plan",
         );
     }

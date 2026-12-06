@@ -1,0 +1,6 @@
+let up = upstream_state { source = "../up" }
+let imported = mock.test.resource { name = "imported" }
+import {
+  to = mock.test.resource "imported"
+  id = "${up.x}|literal|literal"
+}

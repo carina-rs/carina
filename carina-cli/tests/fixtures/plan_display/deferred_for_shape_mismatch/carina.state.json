@@ -1,0 +1,38 @@
+{
+  "version": 21,
+  "exports_version": 1,
+  "serial": 1,
+  "lineage": "test-lineage-deferred-for-shape-mismatch",
+  "carina_version": "0.1.0",
+  "resources": [
+    {
+      "resource_type": "test.resource",
+      "identity": "producer",
+      "provider": "mock",
+      "current": {
+        "kind": "applied",
+        "identifier": "mock-producer",
+        "attributes": {
+          "name": "producer",
+          "domain_validation_options": {}
+        },
+        "nested_write_only": {}
+      },
+      "protected": false,
+      "directives": {},
+      "prefixes": {},
+      "name_overrides": {},
+      "binding": "producer",
+      "dependency_bindings": [],
+      "explicit": {
+        "kind": "struct",
+        "children": {
+          "name": {
+            "kind": "leaf"
+          }
+        }
+      }
+    }
+  ],
+  "exports": {}
+}

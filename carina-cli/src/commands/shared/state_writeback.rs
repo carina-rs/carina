@@ -7215,14 +7215,9 @@ mod apply_state_save_tests {
                 ),
                 (
                     "unknown".to_string(),
-                    Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-                        path: carina_core::resource::AccessPath::with_fields(
-                            "bootstrap",
-                            "network",
-                            vec!["unknown".into()],
-                        )
-                        .resolve_root_for_test(),
-                    })),
+                    Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                        carina_core::resource::PendingReRead::not_found(),
+                    ))),
                 ),
             ]),
         )
@@ -7937,7 +7932,6 @@ mod apply_state_save_tests {
         let state_blocks: Vec<carina_core::parser::ExpandedStateBlock> = Vec::new();
         let state_file_for_wiring = Some(StateFile::new());
         let bindings = carina_core::binding_index::ResolvedBindings::default();
-        let unresolved_upstreams: HashSet<&str> = HashSet::new();
 
         let raw_sorted_resources: Vec<_> = sorted_resources
             .iter()
@@ -7961,7 +7955,6 @@ mod apply_state_save_tests {
                             state_file_for_wiring.as_ref(),
                         ),
                         bindings: &bindings,
-                        unresolved_upstream_bindings: &unresolved_upstreams,
                         session,
                     },
                 )
@@ -8589,31 +8582,20 @@ mod stage4_unknown_err_tests {
     /// silent fallback would re-introduce v1 corruption.
     #[test]
     fn unknown_returns_err_from_persisted_export_encode() {
-        let path = AccessPath::with_fields("network", "vpc", vec!["vpc_id".into()])
-            .resolve_root_for_test();
-        let v = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-            path: path.clone(),
-        }));
+        let v = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            carina_core::resource::PendingReRead::not_found(),
+        )));
         let err = PersistedExportValue::encode(&v).unwrap_err();
         match err {
             SerializationError::UnknownNotAllowed {
                 reason,
                 context: SerializationContext::StateWriteback,
-            } => match *reason {
-                ApplyTimeUnknown::UpstreamExport {
-                    path: persisted_path,
-                } => {
-                    assert_eq!(persisted_path, path)
-                }
-                ApplyTimeUnknown::UpstreamAllExports { binding } => {
-                    panic!("expected an upstream export path, got all exports for {binding}")
-                }
-                ApplyTimeUnknown::PendingReRead(pending) => {
-                    panic!("expected an upstream export path, got pending reread: {pending}")
-                }
-            },
+            } => {
+                let ApplyTimeUnknown::PendingReRead(pending) = *reason;
+                assert_eq!(pending, carina_core::resource::PendingReRead::not_found());
+            }
             other => {
-                panic!("expected UnknownNotAllowed/UpstreamExport/StateWriteback, got: {other:?}")
+                panic!("expected UnknownNotAllowed/PendingReRead/StateWriteback, got: {other:?}")
             }
         }
     }

@@ -1,0 +1,3 @@
+let up = upstream_state { source = "../up" }
+fn f(x: String = up.extra): String { x }
+mock.test.resource { name = f("given") }

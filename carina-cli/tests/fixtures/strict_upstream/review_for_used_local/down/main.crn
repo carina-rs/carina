@@ -1,0 +1,11 @@
+# Review cases: review2/l4_for_local_let_used.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let src = mock.test.resource {
+  name = "src"
+  domain_validation_options = ["a"]
+}
+for t in src.domain_validation_options {
+  let x = up.extra
+  mock.test.resource { name = "${t}-${x}" }
+}

@@ -110,14 +110,10 @@ pub(crate) async fn execute_import_effects<S: Clone>(
             }
             let mut iteration = ImportResultIteration::new(result, checkpoint_sink);
 
-            // carina#3329: the identifier is a `Value` so an
-            // interpolation referencing a deferred upstream-state ref
-            // can survive plan-time display as `(known after upstream
-            // apply: …)`. The apply path requires a concrete string;
-            // `resolve_import_identifier` is the single entry point
-            // that performs this check, so any future caller is forced
-            // to handle the deferred case explicitly via its `Result`
-            // contract rather than rolling its own ad-hoc match.
+            // carina#3329: retaining the identifier as a Value preserves every
+            // interpolation segment until resolution. Required upstream exports
+            // are checked at load; resolve_import_identifier requires the final
+            // concrete string before dispatching the import.
             let identifier_proof = match identifier
                 .knowledge(&carina_core::resource::knowledge::KnowledgeContext::validation())
                 .map(|proof| proof.into_classification())
@@ -457,11 +453,7 @@ mod tests {
         let id = ResourceId::with_identity("aws.route53.RecordSet", "r");
         let deferred = Value::Deferred(DeferredValue::Interpolation(vec![
             InterpolationPart::Expr(Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamAllExports {
-                    binding: carina_core::resource::absolute_binding_address_for_test(
-                        "management_route53",
-                    ),
-                },
+                ApplyTimeUnknown::PendingReRead(carina_core::resource::PendingReRead::not_found()),
             ))),
             InterpolationPart::Literal("|registry-dev.carina-rs.dev|NS".into()),
         ]));

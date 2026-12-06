@@ -1,0 +1,8 @@
+# Review cases: review4/r3/head_l_root_arg_default, review4/r3/main_l_root_arg_default.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+arguments {
+  n: String {
+    default = up.extra
+  }
+}

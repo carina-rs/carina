@@ -1617,11 +1617,9 @@ fn contains_pending_reread(value: &Value) -> bool {
             | ConcreteValue::Duration(_)
             | ConcreteValue::StringList(_),
         )
-        | Value::Deferred(
-            DeferredValue::ResourceRef { .. }
-            | DeferredValue::BindingRef { .. }
-            | DeferredValue::Unknown(_),
-        ) => false,
+        | Value::Deferred(DeferredValue::ResourceRef { .. } | DeferredValue::BindingRef { .. }) => {
+            false
+        }
         Value::Deferred(DeferredValue::Placeholder(_)) => false,
         crate::resource::Value::Reference(never) | crate::resource::Value::Conversion(never) => {
             match *never {}

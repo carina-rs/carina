@@ -173,9 +173,7 @@ async fn exercise_partial_read(update: bool) {
         expected
     );
 
-    let unknown = carina_core::resource::ApplyTimeUnknown::<
-        carina_core::resource::AbsoluteBindingAddress,
-    >::PendingReRead(marker.pending().clone());
+    let unknown = carina_core::resource::ApplyTimeUnknown::PendingReRead(marker.pending().clone());
     let displayed = carina_core::value::render_unknown(&unknown);
     assert!(displayed.contains(&expected), "{displayed}");
     assert_redacted(&displayed, SECRET);

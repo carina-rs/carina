@@ -91,7 +91,7 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                     data_sources,
                     context.schemas(),
                 );
-                let upstream_binding_names = expanded_resources.parsed().upstream_binding_names();
+
                 let managed_stability = derive_managed_binding_stability(
                     expanded_resources.parsed(),
                     &sorted_resources,
@@ -128,7 +128,6 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                             wait_aliases: &wait_aliases,
                         },
                         &managed_stability,
-                        M::override_aware_build_mode(&upstream_binding_names),
                         session,
                     )?;
                 M::warning_policy().publish(|| {
@@ -143,7 +142,6 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                 let mut data_sources_for_plan = prepare_data_sources_for_plan(
                     &data_source_values,
                     override_aware_resources.bindings(),
-                    M::data_source_upstream_bindings(&upstream_binding_names),
                     session,
                 )?;
                 let constraint_origin_resources = override_aware_resources
@@ -325,12 +323,7 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                     .map(|wait| expanded_graph.resolve_wait_binding(wait))
                     .collect::<Result<Vec<_>, _>>()?;
                 let parsed = expanded_resources.parsed();
-                let upstream_binding_names = parsed.upstream_binding_names();
-                let no_unresolved_upstream_bindings = HashSet::new();
-                let state_block_upstream_bindings = M::state_block_upstream_bindings(
-                    &upstream_binding_names,
-                    &no_unresolved_upstream_bindings,
-                );
+
                 let plan_input_current = carina_core::resource::into_plan_input_current_map(
                     addressed.managed_current.clone(),
                     context.schemas(),
@@ -388,7 +381,6 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                             StateBlockEvaluationContext {
                                 removed: &resolved_state_block_targets.removed_from,
                                 bindings: override_aware_resources.bindings(),
-                                unresolved_upstream_bindings: state_block_upstream_bindings,
                                 session,
                             },
                         );

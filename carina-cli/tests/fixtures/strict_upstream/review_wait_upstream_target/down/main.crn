@@ -1,0 +1,6 @@
+# Review cases: review2/w1_wait_target_up.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let w = wait up {
+  until = up.extra == "e"
+}

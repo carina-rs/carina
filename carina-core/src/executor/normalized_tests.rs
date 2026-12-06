@@ -15,13 +15,9 @@ use crate::provider::{
 use crate::resource::{
     ApplyTimeUnknown, ExpandedConcreteValue as ConcreteValue,
     ExpandedDeferredValue as DeferredValue, ExpandedInterpolationPart as InterpolationPart,
-    ExpandedResource as Resource, ExpandedValue as Value, RelativeBindingName, RootScope,
+    ExpandedResource as Resource, ExpandedValue as Value,
 };
 use crate::schema::SchemaRegistry;
-
-fn absolute_binding(binding: &str) -> crate::resource::AbsoluteBindingAddress {
-    RootScope::new().resolve(RelativeBindingName::new(binding))
-}
 
 fn provider_config(default_tags: IndexMap<String, Value>) -> ProviderConfig {
     ProviderConfig {
@@ -905,11 +901,9 @@ async fn apply_desired_normalization_passes_deferred_values_to_in_process_normal
     resource.set_attr("role_arn", deferred.clone());
     resource.set_attr(
         "pending",
-        Value::Deferred(DeferredValue::Unknown(
-            ApplyTimeUnknown::UpstreamAllExports {
-                binding: absolute_binding("upstream"),
-            },
-        )),
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            crate::resource::PendingReRead::not_found(),
+        ))),
     );
 
     let normalized = apply_host_desired_normalization(
@@ -929,7 +923,7 @@ async fn apply_desired_normalization_passes_deferred_values_to_in_process_normal
     assert!(matches!(
         normalized.as_resource().get_attr("pending"),
         Some(Value::Deferred(DeferredValue::Unknown(
-            ApplyTimeUnknown::UpstreamAllExports { .. }
+            ApplyTimeUnknown::PendingReRead(_)
         )))
     ));
     assert_eq!(

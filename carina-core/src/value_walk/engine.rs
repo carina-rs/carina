@@ -68,7 +68,7 @@ impl ScalarInput<'_, Transform> {
 pub(super) enum LeafInput<'v, M: WalkMode, P: ValueKind + 'v, B: BindingAddress> {
     ResourceRef(M::Input<'v, crate::resource::AccessPath<B>>),
     BindingRef(M::Input<'v, B>),
-    Unknown(M::Input<'v, crate::resource::ApplyTimeUnknown<B>>),
+    Unknown(M::Input<'v, crate::resource::ApplyTimeUnknown>),
     Placeholder(M::Input<'v, P>),
 }
 impl<M: WalkMode, P: ValueKind, B: BindingAddress> LeafInput<'_, M, P, B> {

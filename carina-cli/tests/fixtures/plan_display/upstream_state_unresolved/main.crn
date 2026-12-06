@@ -1,5 +1,4 @@
-# Test upstream_state when the upstream value cannot be resolved
-# (state file missing, or state present but the export value is empty).
+# A missing upstream state file must fail at load before displaying a plan.
 
 provider awscc {
   region = awscc.Region.ap_northeast_1

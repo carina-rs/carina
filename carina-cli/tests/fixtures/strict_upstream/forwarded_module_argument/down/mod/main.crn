@@ -1,0 +1,2 @@
+let nested = use { source = "./nested" }
+nested { n = n }

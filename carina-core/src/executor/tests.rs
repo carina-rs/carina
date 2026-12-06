@@ -3109,11 +3109,9 @@ async fn unresolved_serialization_failure_keeps_its_typed_error() {
     let mut resource = make_resource("unknown", &[]);
     resource.set_attr(
         "value",
-        Value::Deferred(DeferredValue::Unknown(
-            ApplyTimeUnknown::UpstreamAllExports {
-                binding: absolute_binding("upstream"),
-            },
-        )),
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            crate::resource::PendingReRead::not_found(),
+        ))),
     );
     let mut plan = Plan::new();
     plan.add(create_effect(resource));

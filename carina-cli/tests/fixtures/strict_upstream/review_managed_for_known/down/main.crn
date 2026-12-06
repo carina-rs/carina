@@ -1,0 +1,10 @@
+# Review cases: review1/c1b, review2/r1c1_managed_deferred_for_body, review2/z1.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let src = mock.test.resource {
+  name = "src"
+  domain_validation_options = ["a"]
+}
+for t in src.domain_validation_options {
+  mock.test.resource { name = "${t}-${up.extra}" }
+}

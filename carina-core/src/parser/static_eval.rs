@@ -55,8 +55,6 @@ pub(crate) fn classify_if_condition(
                 PendingReason::ModuleArgument => IfConditionDependency::ModuleDependent,
                 PendingReason::ResourceSelection
                 | PendingReason::BindingSelection
-                | PendingReason::UpstreamExport
-                | PendingReason::UpstreamAllExports
                 | PendingReason::ReadBack
                 | PendingReason::FunctionParameter
                 | PendingReason::FunctionLocal

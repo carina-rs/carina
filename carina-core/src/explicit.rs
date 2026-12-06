@@ -2075,12 +2075,8 @@ fn project_legacy_list_items<R: ReferenceEquality>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resource::{ApplyTimeUnknown, DeferredValue, RelativeBindingName, RootScope};
+    use crate::resource::{ApplyTimeUnknown, DeferredValue};
     use indexmap::IndexMap;
-
-    fn absolute_binding(binding: &str) -> crate::resource::AbsoluteBindingAddress {
-        RootScope::new().resolve(RelativeBindingName::new(binding))
-    }
 
     fn build_carried_from_resource_for_stored_values<S, D>(
         resource: &Resource<
@@ -3059,9 +3055,7 @@ mod tests {
         );
         assert_eq!(
             build_from_value(&Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamAllExports {
-                    binding: absolute_binding("upstream"),
-                },
+                ApplyTimeUnknown::PendingReRead(crate::resource::PendingReRead::not_found()),
             ))),
             ExplicitFields::Leaf
         );
@@ -3322,11 +3316,9 @@ mod tests {
     fn read_builder_deferred_unknown_desired_value_is_leaf() {
         let resource: Resource = Resource::new("example.Listener", "listener").with_attribute(
             "items",
-            Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamAllExports {
-                    binding: absolute_binding("upstream"),
-                },
-            )),
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ))),
         );
         // Unknown desired values cannot produce an accepted write.
         assert!(crate::test_utils::prepared_write::try_create_permit(&resource).is_err());
@@ -3879,11 +3871,9 @@ mod tests {
         ]));
         let desired = Value::Concrete(ConcreteValue::List(vec![
             rule(80, None),
-            Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamAllExports {
-                    binding: absolute_binding("upstream"),
-                },
-            )),
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ))),
         ]));
         let explicit = ExplicitFields::ListElements {
             elements: vec![ExplicitFields::Unrecorded, ExplicitFields::Unrecorded],
@@ -3911,11 +3901,9 @@ mod tests {
         .to_snapshot();
         let desired = Value::Concrete(ConcreteValue::List(vec![
             rule(80, None),
-            Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamAllExports {
-                    binding: absolute_binding("upstream"),
-                },
-            )),
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ))),
         ]))
         .to_snapshot();
         let port = ExplicitFields::Struct {
@@ -4086,11 +4074,9 @@ mod tests {
         ]));
         let desired = Value::Concrete(ConcreteValue::List(vec![
             rule(80, Some("web")),
-            Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamAllExports {
-                    binding: absolute_binding("upstream"),
-                },
-            )),
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ))),
         ]));
         let element = ExplicitFields::Struct {
             children: HashMap::from([("port".into(), ExplicitFields::Leaf)]),
@@ -4140,11 +4126,9 @@ mod tests {
         )])));
         let desired = Value::Concrete(ConcreteValue::Map(IndexMap::from([(
             "new_map".into(),
-            Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamAllExports {
-                    binding: absolute_binding("upstream"),
-                },
-            )),
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ))),
         )])))
         .to_snapshot();
         let explicit = ExplicitFields::Struct {
@@ -4481,9 +4465,9 @@ mod tests {
         let current_item = Value::Concrete(ConcreteValue::String("rtb-1".into()));
         let current = Value::Concrete(ConcreteValue::List(vec![current_item.clone()]));
         let desired = Value::Concrete(ConcreteValue::List(vec![Value::Deferred(
-            DeferredValue::Unknown(ApplyTimeUnknown::UpstreamAllExports {
-                binding: absolute_binding("upstream"),
-            }),
+            DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            )),
         )]));
         let explicit = ExplicitFields::ListElements {
             elements: vec![ExplicitFields::Unrecorded],

@@ -1,0 +1,4 @@
+arguments { n: list(String) }
+for x in n {
+  mock.test.resource { name = x }
+}

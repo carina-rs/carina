@@ -4130,9 +4130,9 @@ mod tests {
         });
         let access = crate::resource::apply_postfix_access(
             Value::Deferred(DeferredValue::Unknown(
-                crate::resource::ApplyTimeUnknown::UpstreamAllExports {
-                    binding: absolute_binding("upstream"),
-                },
+                crate::resource::ApplyTimeUnknown::PendingReRead(
+                    crate::resource::PendingReRead::not_found(),
+                ),
             )),
             crate::resource::PathSegment::Field {
                 name: "field".to_string(),
@@ -4152,9 +4152,9 @@ mod tests {
             }),
             Value::Deferred(DeferredValue::Coalesce {
                 value: Box::new(Value::Deferred(DeferredValue::Unknown(
-                    crate::resource::ApplyTimeUnknown::UpstreamAllExports {
-                        binding: absolute_binding("upstream"),
-                    },
+                    crate::resource::ApplyTimeUnknown::PendingReRead(
+                        crate::resource::PendingReRead::not_found(),
+                    ),
                 ))),
                 default: Box::new(Value::Concrete(ConcreteValue::Int(1))),
             }),
@@ -4185,9 +4185,9 @@ mod tests {
                 )),
             )),
             Value::Deferred(DeferredValue::Unknown(
-                crate::resource::ApplyTimeUnknown::UpstreamAllExports {
-                    binding: absolute_binding("upstream"),
-                },
+                crate::resource::ApplyTimeUnknown::PendingReRead(
+                    crate::resource::PendingReRead::not_found(),
+                ),
             )),
         ];
 

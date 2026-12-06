@@ -1,0 +1,7 @@
+# Review cases: review1/c1.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let src = mock.test.resource { name = "src" }
+for t in src.domain_validation_options {
+  mock.test.resource { name = "${t}-${up.extra}" }
+}

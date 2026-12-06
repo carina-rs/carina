@@ -1,0 +1,4 @@
+let up = upstream_state { source = "../up" }
+
+let q = read mock.iam.Roles { name_regex = up.rx }
+mock.test.resource { name = "c-${q.names[0]}" }

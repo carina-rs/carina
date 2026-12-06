@@ -2800,11 +2800,9 @@ mod tests {
             args: Vec::new(),
             source_line: (0).into(),
         });
-        let unknown = Value::Deferred(DeferredValue::Unknown(
-            ApplyTimeUnknown::UpstreamAllExports {
-                binding: RelativeBindingName::new("upstream"),
-            },
-        ));
+        let unknown = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            crate::resource::PendingReRead::not_found(),
+        )));
         let untyped_binding = Value::Deferred(DeferredValue::BindingRef {
             binding: "outside".into(),
         });

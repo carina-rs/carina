@@ -1,0 +1,13 @@
+# Cached managed state has a map where the iterable expects a list.
+# The unchanged resource needs no effects, but the shape warning leaves
+# a residual loop that must appear in text and image summaries.
+
+let producer = mock.test.resource {
+  name = "producer"
+}
+
+let children = for (_, value) in producer.domain_validation_options {
+  mock.test.resource {
+    name = value
+  }
+}

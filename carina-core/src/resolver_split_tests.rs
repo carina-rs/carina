@@ -6,7 +6,7 @@
 //!   — post-apply path, takes a pre-built bindings view.
 //!
 //! Both are new entry points layered over the existing
-//! `resolve_refs_inner` logic; the legacy
+//! `resolve_refs_with_state_and_remote` logic; the legacy
 //! `crate::validation::deferred_types::with_session_for_test(&crate::parser::LoadedProviderContext::empty_for_test(), |session| resolve_refs_with_state_and_remote(&mut [Resource], …, session))` shim is
 //! unchanged.
 

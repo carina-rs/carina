@@ -98,7 +98,6 @@ async fn issue_4304_3a_review2_read_only_validation_preserves_authored_defaults(
         &project,
         &context,
         validated.context().schemas(),
-        crate::commands::plan::UpstreamMissingStatePolicy::Strict,
     )
     .await
     .unwrap();
@@ -628,7 +627,6 @@ fn state_block_import_propagates_unavailable_historical_secret() {
                 StateBlockEvaluationContext {
                     removed: &removed,
                     bindings: &bindings,
-                    unresolved_upstream_bindings: &HashSet::new(),
                     session,
                 },
             )
@@ -2880,7 +2878,6 @@ fn build_override_aware_pair_for_test(
                 &state,
                 inputs,
                 &HashMap::new(),
-                OverrideAwareBuildMode::Apply,
                 session,
             )
         },
@@ -6274,7 +6271,7 @@ fn removed_block_suppresses_delete_when_state_resource_is_routed_to_named_instan
     }];
 
     let bindings = carina_core::binding_index::ResolvedBindings::default();
-    let no_upstreams: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
@@ -6287,7 +6284,6 @@ fn removed_block_suppresses_delete_when_state_resource_is_routed_to_named_instan
                 crate::wiring::StateBlockEvaluationContext {
                     removed: &ResolvedRemovedClaims::resolve(&state_blocks, Some(&state_file)),
                     bindings: &bindings,
-                    unresolved_upstream_bindings: &no_upstreams,
                     session,
                 },
             )
@@ -6363,7 +6359,7 @@ fn removed_block_does_not_suppress_deposed_generation_delete() {
         from: StateBlockAddress::new("aws", "route53.RecordSet", "r.delegation_ns"),
     }];
     let bindings = carina_core::binding_index::ResolvedBindings::default();
-    let no_upstreams: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
@@ -6376,7 +6372,6 @@ fn removed_block_does_not_suppress_deposed_generation_delete() {
                 crate::wiring::StateBlockEvaluationContext {
                     removed: &ResolvedRemovedClaims::resolve(&state_blocks, Some(&state_file)),
                     bindings: &bindings,
-                    unresolved_upstream_bindings: &no_upstreams,
                     session,
                 },
             )
@@ -6502,7 +6497,6 @@ fn removed_suppresses_in_flight_orphan_error_and_keeps_deposed() {
                         Some(&state_file),
                     ),
                     bindings: &carina_core::binding_index::ResolvedBindings::default(),
-                    unresolved_upstream_bindings: &HashSet::new(),
                     session,
                 },
             )
@@ -6767,7 +6761,7 @@ fn import_suppresses_create_when_target_resource_is_routed_to_named_instance() {
     }];
 
     let bindings = carina_core::binding_index::ResolvedBindings::default();
-    let no_upstreams: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
@@ -6780,7 +6774,6 @@ fn import_suppresses_create_when_target_resource_is_routed_to_named_instance() {
                 crate::wiring::StateBlockEvaluationContext {
                     removed: &ResolvedRemovedClaims::resolve(&[], None),
                     bindings: &bindings,
-                    unresolved_upstream_bindings: &no_upstreams,
                     session,
                 },
             )
@@ -6865,7 +6858,7 @@ fn import_replaces_only_a_create_outcome_unknown_row() {
 
     let mut plan = Plan::new();
     let bindings = carina_core::binding_index::ResolvedBindings::default();
-    let no_upstreams: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
@@ -6878,7 +6871,6 @@ fn import_replaces_only_a_create_outcome_unknown_row() {
                 crate::wiring::StateBlockEvaluationContext {
                     removed: &ResolvedRemovedClaims::resolve(&state_blocks, state_file.as_ref()),
                     bindings: &bindings,
-                    unresolved_upstream_bindings: &no_upstreams,
                     session,
                 },
             )
@@ -6904,7 +6896,6 @@ fn import_replaces_only_a_create_outcome_unknown_row() {
                 crate::wiring::StateBlockEvaluationContext {
                     removed: &ResolvedRemovedClaims::resolve(&removed_blocks, state_file.as_ref()),
                     bindings: &bindings,
-                    unresolved_upstream_bindings: &no_upstreams,
                     session,
                 },
             )
@@ -6993,7 +6984,6 @@ fn import_does_not_suppress_unknown_outcome_from_another_provider_instance() {
                 crate::wiring::StateBlockEvaluationContext {
                     removed: &ResolvedRemovedClaims::resolve(&state_blocks, state_file.as_ref()),
                     bindings: &carina_core::binding_index::ResolvedBindings::default(),
-                    unresolved_upstream_bindings: &std::collections::HashSet::new(),
                     session,
                 },
             )
@@ -10342,13 +10332,10 @@ fn resolve_data_source_refs_for_refresh_defers_bare_binding_ref_to_new_resource(
 
 #[test]
 fn resolve_data_source_refs_for_refresh_defers_unknown_input_instead_of_calling_provider() {
-    use carina_core::resource::{AccessPath, ApplyTimeUnknown, DataSource};
+    use carina_core::resource::{ApplyTimeUnknown, DataSource};
 
     let mut lookup: DataSource = DataSource::with_provider("test", "Lookup", "roles", None);
-    let reason = ApplyTimeUnknown::UpstreamExport {
-        path: AccessPath::with_fields("bootstrap", "network", vec!["vpc_id".into()])
-            .resolve_root_for_test(),
-    };
+    let reason = ApplyTimeUnknown::PendingReRead(carina_core::resource::PendingReRead::not_found());
     lookup.attributes.insert(
         "filter".to_string(),
         Value::Deferred(DeferredValue::Unknown(reason.clone())),
@@ -12732,14 +12719,9 @@ mod expand_same_config_deferred_for_tests {
     }
 
     fn unknown_account_ids() -> Value {
-        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-            path: carina_core::resource::AccessPath::with_fields(
-                "upstream",
-                "cert",
-                vec!["account_ids".into()],
-            )
-            .resolve_root_for_test(),
-        }))
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            carina_core::resource::PendingReRead::not_found(),
+        )))
     }
 
     #[test]
@@ -14707,8 +14689,8 @@ mod resolved_value_constraint_gate {
         ready_noop,
     };
     use carina_core::resource::{
-        AccessPath, ApplyTimeUnknown, DataSource, InterpolationPart, LiveComposition,
-        LiveCompositionSignature, PendingModuleConstraint,
+        ApplyTimeUnknown, DataSource, InterpolationPart, LiveComposition, LiveCompositionSignature,
+        PendingModuleConstraint,
     };
     use carina_core::schema::{TypeIdentity, ValidatorType};
 
@@ -15332,9 +15314,9 @@ mod resolved_value_constraint_gate {
     #[tokio::test]
     async fn still_unknown_reference_is_not_rejected() {
         let normalizer = RewritingNormalizer::default();
-        let unknown = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-            path: AccessPath::new("producer", "value").resolve_root_for_test(),
-        }));
+        let unknown = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            carina_core::resource::PendingReRead::not_found(),
+        )));
 
         prepare_managed("consumer.Pattern", unknown, &normalizer)
             .await
@@ -15563,7 +15545,6 @@ exports { team_prefix: String = "x" }"#,
             &carina_core::paths::ResolvedPath::new(&consumer_dir).unwrap(),
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &mut cycle_guard,
-            crate::commands::plan::UpstreamMissingStatePolicy::Lenient,
         )
         .await
         .expect("upstream state fixture must load");
@@ -15754,9 +15735,9 @@ exports { team_prefix: String = "x" }"#,
             "value must not be bad".to_string(),
         );
         let mut composition = pending_composition(vec![("value", source.clone())], constraint);
-        let unknown = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-            path: AccessPath::new("producer", "value").resolve_root_for_test(),
-        }));
+        let unknown = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            carina_core::resource::PendingReRead::not_found(),
+        )));
 
         prepare_composition(vec![("value", unknown)], &mut composition)
             .await

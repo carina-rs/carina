@@ -1,0 +1,5 @@
+# Review cases: review3/c31_let_map_index.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let v = up.extra
+mock.test.resource { name = {a = v}["a"] }

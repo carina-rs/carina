@@ -829,11 +829,10 @@ mod tests {
             ))
         );
 
-        let unknown: Value<NoPlaceholder, RelativeBindingName> = Value::Deferred(
-            DeferredValue::Unknown(ApplyTimeUnknown::UpstreamAllExports {
-                binding: RelativeBindingName::new("upstream"),
-            }),
-        );
+        let unknown: Value<NoPlaceholder, RelativeBindingName> =
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            )));
         assert!(matches!(
             evaluate_integer_values(
                 unknown,
@@ -864,9 +863,9 @@ mod tests {
 
         let resolved = expression
             .evaluate_with_operands(
-                Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-                    path: AccessPath::root("source", "seconds"),
-                })),
+                Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                    crate::resource::PendingReRead::not_found(),
+                ))),
                 Value::Concrete(ConcreteValue::Int(60)),
             )
             .unwrap();
@@ -877,7 +876,7 @@ mod tests {
         ));
         assert_eq!(
             crate::value::format_value(&resolved),
-            "(known after upstream apply: source.seconds) / 60"
+            "(unknown until next refresh: resource was not found during read after apply) / 60"
         );
     }
 
@@ -891,12 +890,12 @@ mod tests {
             Value::Concrete(ConcreteValue::Int(1)),
             IntegerOperatorSpan::synthetic(),
         )
-        .expect("resource arithmetic is valid before stamping");
+        .expect("resource arithmetic is valid before runtime resolution");
 
         for runtime_operand in [
-            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-                path: AccessPath::root("source", "seconds"),
-            })),
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ))),
             Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
                 crate::resource::PendingReRead::incomplete("test pending reread"),
             ))),

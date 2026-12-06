@@ -26,9 +26,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use carina_cli::wiring::{
-    OverrideAwareBuildMode, OverrideAwareResources, PlanPreprocessor, ProviderLoad,
-};
+use carina_cli::wiring::{OverrideAwareResources, PlanPreprocessor, ProviderLoad};
 use carina_core::binding_index::ResolvedBindings;
 use carina_core::config_loader::{get_base_dir, load_configuration_with_config};
 use carina_core::data_source_value::ExecutableDataSourceValues;
@@ -612,7 +610,6 @@ async fn run_apply_chain(cert_publishes_arn: bool) -> (usize, usize, Vec<String>
                 wait_aliases: &wait_aliases,
             },
             &HashMap::new(),
-            OverrideAwareBuildMode::Apply,
         )
         .expect("override-aware resolve");
 

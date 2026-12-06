@@ -1,0 +1,11 @@
+# Review cases: review3/c05_let_deferred_for_body.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let v = up.extra
+let src = mock.test.resource {
+  name = "src"
+  domain_validation_options = ["a"]
+}
+for t in src.domain_validation_options {
+  mock.test.resource { name = "${t}-${v}" }
+}

@@ -1,0 +1,4 @@
+arguments { n: String }
+let nested = use { source = "./nested" }
+nested { z = n }
+mock.test.resource { name = "aliased-child" }

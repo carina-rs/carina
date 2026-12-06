@@ -601,7 +601,7 @@ mod tests {
             serde_json::json!({"StringList": ["${secret('CANARY_4386')}"]}),
             serde_json::json!({"Secret": {"String": "CANARY_4386"}}),
             serde_json::json!({"BindingRef": {"binding": "r"}}),
-            serde_json::json!({"Unknown": {"UpstreamBareRef": {"binding": "r"}}}),
+            serde_json::json!({"Unknown": {"PendingReRead": {"reason": {"kind": "not_found"}}}}),
             serde_json::json!({"ResourceRef": {"path": {"binding": "r", "segments": []}}}),
             serde_json::json!({"CANARY_4386": null}),
             serde_json::json!({"EnumIdentifier": "${secret('CANARY_4386')}"}),
@@ -661,10 +661,9 @@ mod tests {
                     .resolve(crate::resource::RelativeBindingName::new("r")),
             }),
             Value::Deferred(DeferredValue::Unknown(
-                crate::resource::ApplyTimeUnknown::UpstreamAllExports {
-                    binding: crate::resource::RootScope::new()
-                        .resolve(crate::resource::RelativeBindingName::new("r")),
-                },
+                crate::resource::ApplyTimeUnknown::PendingReRead(
+                    crate::resource::PendingReRead::not_found(),
+                ),
             )),
         ] {
             for result in [

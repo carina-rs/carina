@@ -1,0 +1,4 @@
+# Review cases: review3/c02_let_provider_dummy.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let v = up.extra

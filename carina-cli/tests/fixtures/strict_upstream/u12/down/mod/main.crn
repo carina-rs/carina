@@ -1,0 +1,4 @@
+arguments { x: String }
+
+let up = upstream_state { source = "../../up" }
+mock.test.resource { name = "${x}-${up.name}" }

@@ -1,0 +1,9 @@
+arguments {
+  n: String {
+    validation {
+      condition = n != "bad"
+      error_message = "bad-inner"
+    }
+  }
+}
+mock.test.resource { name = "gchild" }

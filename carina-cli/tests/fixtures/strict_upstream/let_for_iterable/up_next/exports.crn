@@ -1,0 +1,4 @@
+exports {
+  name: String = upstream_name
+  extras: list(String) = ["one", "two"]
+}

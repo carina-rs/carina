@@ -1,0 +1,6 @@
+# Review cases: review3/c29_fn_body_let.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let v = up.extra
+fn f(): String { v }
+mock.test.resource { name = f() }

@@ -1,0 +1,7 @@
+# Review cases: review2/fm1_for_map.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let mm = { a = "1" }
+for k, v in mm {
+  mock.test.resource { name = "${k}-${up.extra}" }
+}

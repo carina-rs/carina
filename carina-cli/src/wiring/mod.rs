@@ -167,8 +167,8 @@ mod override_aware;
 
 pub(crate) use override_aware::ParserCanonicalResourcePair;
 pub use override_aware::{
-    CanonicalResourceIdentityError, CanonicalResourcePair, OverrideAwareBuildMode,
-    OverrideAwareResources, RebuildBindingsInputs, ResolvedResourceOriginIndexError,
+    CanonicalResourceIdentityError, CanonicalResourcePair, OverrideAwareResources,
+    RebuildBindingsInputs, ResolvedResourceOriginIndexError,
 };
 
 #[derive(Debug)]
@@ -7216,10 +7216,9 @@ pub async fn derive_managed_binding_stability<E>(
         wait_aliases,
     });
     let mut resolved = resources.to_vec();
-    carina_core::resolver::resolve_refs_for_plan(
+    carina_core::resolver::resolve_refs_with_state_and_remote(
         &mut resolved,
         &optimistic_bindings,
-        &parsed.upstream_binding_names(),
         session,
     )
     .map_err(AppError::ValueResolution)?;
@@ -7561,19 +7560,6 @@ pub(crate) trait PostExpansionMode: post_expansion_mode::Sealed + Sized {
         DeferredForWarningPolicy::Print
     }
 
-    fn override_aware_build_mode<'a>(
-        upstream_binding_names: &'a HashSet<&'a str>,
-    ) -> OverrideAwareBuildMode<'a>;
-
-    fn data_source_upstream_bindings<'a>(
-        upstream_binding_names: &'a HashSet<&'a str>,
-    ) -> Option<&'a HashSet<&'a str>>;
-
-    fn state_block_upstream_bindings<'a>(
-        upstream_binding_names: &'a HashSet<&'a str>,
-        no_unresolved_upstream_bindings: &'a HashSet<&'a str>,
-    ) -> &'a HashSet<&'a str>;
-
     fn build_resources(inputs: PostExpansionResourceInputs<'_>) -> Self::Resources;
 }
 
@@ -7607,20 +7593,6 @@ impl PostExpansionMode for RefreshDesiredMode {
     type Resources = ReleaseWitness;
     fn warning_policy() -> DeferredForWarningPolicy {
         DeferredForWarningPolicy::Suppress
-    }
-    fn override_aware_build_mode<'a>(upstream: &'a HashSet<&'a str>) -> OverrideAwareBuildMode<'a> {
-        PlanMode::override_aware_build_mode(upstream)
-    }
-    fn data_source_upstream_bindings<'a>(
-        upstream: &'a HashSet<&'a str>,
-    ) -> Option<&'a HashSet<&'a str>> {
-        PlanMode::data_source_upstream_bindings(upstream)
-    }
-    fn state_block_upstream_bindings<'a>(
-        upstream: &'a HashSet<&'a str>,
-        empty: &'a HashSet<&'a str>,
-    ) -> &'a HashSet<&'a str> {
-        PlanMode::state_block_upstream_bindings(upstream, empty)
     }
     fn build_resources(inputs: PostExpansionResourceInputs<'_>) -> Self::Resources {
         inputs.final_desired
@@ -7680,27 +7652,6 @@ pub(crate) struct PostExpansionApplyResources {
 impl PostExpansionMode for PlanMode {
     type Resources = PostExpansionResolvedResources;
 
-    fn override_aware_build_mode<'a>(
-        upstream_binding_names: &'a HashSet<&'a str>,
-    ) -> OverrideAwareBuildMode<'a> {
-        OverrideAwareBuildMode::Plan {
-            unresolved_upstream_bindings: upstream_binding_names,
-        }
-    }
-
-    fn data_source_upstream_bindings<'a>(
-        upstream_binding_names: &'a HashSet<&'a str>,
-    ) -> Option<&'a HashSet<&'a str>> {
-        Some(upstream_binding_names)
-    }
-
-    fn state_block_upstream_bindings<'a>(
-        upstream_binding_names: &'a HashSet<&'a str>,
-        _no_unresolved_upstream_bindings: &'a HashSet<&'a str>,
-    ) -> &'a HashSet<&'a str> {
-        upstream_binding_names
-    }
-
     fn build_resources(inputs: PostExpansionResourceInputs<'_>) -> Self::Resources {
         let unresolved = inputs
             .paired_unresolved
@@ -7716,25 +7667,6 @@ impl PostExpansionMode for PlanMode {
 
 impl PostExpansionMode for ApplyMode {
     type Resources = PostExpansionApplyResources;
-
-    fn override_aware_build_mode<'a>(
-        _upstream_binding_names: &'a HashSet<&'a str>,
-    ) -> OverrideAwareBuildMode<'a> {
-        OverrideAwareBuildMode::Apply
-    }
-
-    fn data_source_upstream_bindings<'a>(
-        _upstream_binding_names: &'a HashSet<&'a str>,
-    ) -> Option<&'a HashSet<&'a str>> {
-        None
-    }
-
-    fn state_block_upstream_bindings<'a>(
-        _upstream_binding_names: &'a HashSet<&'a str>,
-        no_unresolved_upstream_bindings: &'a HashSet<&'a str>,
-    ) -> &'a HashSet<&'a str> {
-        no_unresolved_upstream_bindings
-    }
 
     fn build_resources(inputs: PostExpansionResourceInputs<'_>) -> Self::Resources {
         let unresolved_by_resolved_id = inputs
@@ -9730,7 +9662,7 @@ fn try_state_block_import<E>(
 pub struct StateBlockEvaluationContext<'a> {
     pub removed: &'a ResolvedRemovedClaims,
     pub bindings: &'a carina_core::binding_index::ResolvedBindings,
-    pub unresolved_upstream_bindings: &'a std::collections::HashSet<&'a str>,
+
     pub session: &'a ValidationProviderCatalog<'a>,
 }
 
@@ -9761,12 +9693,10 @@ pub fn add_state_block_effects<D>(
     >],
     context: StateBlockEvaluationContext<'_>,
 ) -> Result<(), carina_core::resolver::ResolutionError> {
-    // Import identifier expressions use the same binding authority and
-    // upstream deferral policy as ordinary resource attributes.
+    // Import identifier expressions use the same bindings as resource attributes.
     let StateBlockEvaluationContext {
         removed,
         bindings,
-        unresolved_upstream_bindings,
         session,
     } = context;
     // Collect resource IDs that are covered by removed blocks
@@ -9789,19 +9719,11 @@ pub fn add_state_block_effects<D>(
             StateBlock::Import { to, to_span: _, id } => {
                 // carina#3329: resolve any `${binding.attr}` segments in `id`
                 // against the same binding view as resource attributes.
-                // Deferred upstream-state refs remain typed placeholders for
-                // display and apply-time resolution.
+                // Managed-resource inputs may still wait for apply.
                 let Some(import) = try_state_block_import(
                     resolve_import_target(to, desired_resources),
                     state_file.as_ref(),
-                    || {
-                        carina_core::resolver::resolve_value_for_plan(
-                            id,
-                            bindings,
-                            unresolved_upstream_bindings,
-                            session,
-                        )
-                    },
+                    || carina_core::resolver::resolve_value_for_plan(id, bindings, session),
                 )?
                 else {
                     continue;
@@ -11016,29 +10938,18 @@ fn propagate_deferred_data_source_chains<S>(
 pub(crate) fn prepare_data_sources_for_plan(
     data_source_values: &DataSourceValues,
     bindings: &ResolvedBindings,
-    unresolved_upstream_bindings: Option<&std::collections::HashSet<&str>>,
     session: &ValidationProviderCatalog<'_>,
 ) -> Result<Vec<DataSource>, AppError> {
     let mut prepared = Vec::new();
     for (resource, value) in data_source_values.iter() {
         let mut resource = resource.clone();
         if matches!(value, DataSourceValue::Read(_)) {
-            if let Some(upstream_bindings) = unresolved_upstream_bindings {
-                carina_core::resolver::resolve_data_source_refs_for_plan(
-                    std::slice::from_mut(&mut resource),
-                    bindings,
-                    upstream_bindings,
-                    session,
-                )
-                .map_err(AppError::ValueResolution)?;
-            } else {
-                carina_core::resolver::resolve_data_source_refs(
-                    std::slice::from_mut(&mut resource),
-                    bindings,
-                    session,
-                )
-                .map_err(AppError::ValueResolution)?;
-            }
+            carina_core::resolver::resolve_data_source_refs(
+                std::slice::from_mut(&mut resource),
+                bindings,
+                session,
+            )
+            .map_err(AppError::ValueResolution)?;
         }
         prepared.push(resource);
     }

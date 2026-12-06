@@ -1,0 +1,5 @@
+# Review cases: review3/c35_mod_for.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let m = use { source = "./mod" }
+m { n = up.extras }

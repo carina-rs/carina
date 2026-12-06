@@ -683,14 +683,9 @@ mod tests {
         add_create(
             &mut plan,
             id("vpcs[0]", None),
-            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-                path: carina_core::resource::AccessPath::with_fields(
-                    "bootstrap",
-                    "network",
-                    vec!["cidr".into()],
-                )
-                .resolve_root_for_test(),
-            })),
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                carina_core::resource::PendingReRead::not_found(),
+            ))),
         );
 
         let hints = detect_moved_block_hints(&plan, &prior, &schemas(true));

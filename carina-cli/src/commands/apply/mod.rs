@@ -52,8 +52,8 @@ use super::{DriftCommand, verify_for_mutation};
 use crate::DetailLevel;
 use crate::commands::plan::{
     CheckExportsPreApplyInput, LivePlanFileValues, PlanFile, PlanFileDecodeError, ReloadedPlanFile,
-    ResolvedProviderInputs, SavedDataSourceValue, UpstreamMissingStatePolicy,
-    collect_historical_display_attributes, load_and_resolve_provider_configs,
+    ResolvedProviderInputs, SavedDataSourceValue, collect_historical_display_attributes,
+    load_and_resolve_provider_configs,
 };
 use crate::commands::shared::effect_execution::{
     execute_import_effects, execute_state_only_effects,
@@ -986,7 +986,6 @@ async fn verify_upstream_snapshot(
             provider_context,
             &mut cycle_guard,
             wiring.schemas(),
-            super::plan::UpstreamMissingStatePolicy::Strict,
             None,
         )
         .await
@@ -2387,22 +2386,19 @@ fn reload_apply_configuration_after_bootstrap(
     )
 }
 
-async fn load_apply_provider_inputs<E>(
+async fn load_apply_provider_inputs<
+    E: carina_core::parser::ExportParamLike<
+            carina_core::resource::NoPlaceholder,
+            carina_core::resource::AbsoluteBindingAddress,
+        > + Clone,
+>(
     runtime: &crate::runtime::CommandRuntime,
     parsed: &carina_core::parser::ExpandedFile<E>,
     base_dir: &ResolvedPath,
     provider_context: &ProviderContext,
     schemas: &carina_core::schema::SchemaRegistry,
 ) -> Result<ResolvedProviderInputs, AppError> {
-    load_and_resolve_provider_configs(
-        runtime,
-        parsed,
-        base_dir,
-        provider_context,
-        schemas,
-        UpstreamMissingStatePolicy::Strict,
-    )
-    .await
+    load_and_resolve_provider_configs(runtime, parsed, base_dir, provider_context, schemas).await
 }
 
 async fn create_state_bucket_bootstrap_provider<R>(
@@ -2521,19 +2517,12 @@ async fn run_apply_locked_owned(
             };
         }
     };
-    if let Err(error) = prune_legacy_data_source_rows_persist_if_changed(
-        backend.as_ref(),
-        lock.as_ref(),
-        &mut state_file,
-        &validated_config.resources().parsed().data_sources,
-    )
-    .await
-    {
-        return LockCommandOutcome::Kept {
-            result: Err(error),
-            lock,
-        };
-    }
+    // Reconcile against normalized state, but defer its cleanup write until
+    // upstream and provider inputs have passed the load-time checks.
+    let removed_legacy_data_source_rows = state_file.as_mut().is_some_and(|state| {
+        state.remove_legacy_data_source_rows(&validated_config.resources().parsed().data_sources)
+            > 0
+    });
     let heartbeat_outcome = with_lock_heartbeat(
         backend.shared_backend(),
         lock,
@@ -2564,6 +2553,9 @@ async fn run_apply_locked_owned(
                 validated_config.context().schemas(),
             )
             .await?;
+            if removed_legacy_data_source_rows && let Some(state) = state_file.as_mut() {
+                mid_run_writer.write_state(state).await?;
+            }
             let provider_configs = provider_inputs.configs();
             let raw_provider_configs = provider_configs.as_provider_configs();
             let remote_bindings = provider_inputs.remote_bindings();
@@ -2830,6 +2822,7 @@ async fn run_apply_locked_owned(
                         compositions: &parsed.compositions,
                         managed_current: &managed_current,
                         data_source_values: &data_source_values,
+                        remote_bindings,
                         state_file: state_file.as_ref(),
                         plan: execution_plan,
                         schemas: ctx.schemas(),
@@ -2946,6 +2939,7 @@ async fn run_apply_locked_owned(
                     compositions: &parsed.compositions,
                     managed_current: &managed_current,
                     data_source_values: &data_source_values,
+                    remote_bindings,
                     state_file: state_file.as_ref(),
                     plan: execution_plan,
                     schemas: ctx.schemas(),
@@ -3455,7 +3449,6 @@ fn import_identifiers_from_current_config<S, V: PlanValueKind>(
 ) -> Result<HashMap<ResourceId, Value>, carina_core::resolver::ResolutionError> {
     let mut identifiers = HashMap::new();
     let bindings = bootstrap_resolved_bindings(parsed);
-    let unresolved_upstream_bindings = HashSet::new();
     for effect in plan.effects() {
         let carina_core::effect::Effect::Import { id, .. } = effect else {
             continue;
@@ -3465,14 +3458,9 @@ fn import_identifiers_from_current_config<S, V: PlanValueKind>(
                 to,
                 to_span: _,
                 id: value,
-            } if crate::wiring::resolve_import_target(to, &parsed.resources) == *id => {
-                Some(carina_core::resolver::resolve_value_for_plan(
-                    value,
-                    &bindings,
-                    &unresolved_upstream_bindings,
-                    session,
-                ))
-            }
+            } if crate::wiring::resolve_import_target(to, &parsed.resources) == *id => Some(
+                carina_core::resolver::resolve_value_for_plan(value, &bindings, session),
+            ),
             _ => None,
         }) {
             identifiers.insert(id.as_inner().clone(), value?);

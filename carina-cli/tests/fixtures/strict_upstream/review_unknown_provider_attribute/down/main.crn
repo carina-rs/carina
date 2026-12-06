@@ -1,0 +1,3 @@
+# Review cases: review2/p1_provider.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }

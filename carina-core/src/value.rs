@@ -112,7 +112,7 @@ pub enum SerializationError {
     /// state writeback or plan-file write is a resolver bug.
     ///
     /// `path` is stored as a pre-formatted `String` rather than the
-    /// structured `AccessPath` (cf. `ApplyTimeUnknown::UpstreamExport`)
+    /// structured `AccessPath`
     /// because `SerializationError` is terminating diagnostic data
     /// consumed only via `Display`; programmatic path inspection has
     /// no callers today. Lift to `AccessPath` if a future caller needs
@@ -324,15 +324,9 @@ impl std::fmt::Display for SecretRehydrationSiteError {
 
 impl std::error::Error for SecretRehydrationSiteError {}
 
-impl<B: BindingAddress> std::fmt::Display for ApplyTimeUnknown<B> {
+impl std::fmt::Display for ApplyTimeUnknown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ApplyTimeUnknown::UpstreamExport { path } => {
-                write!(f, "upstream value {}", path.to_dot_string())
-            }
-            ApplyTimeUnknown::UpstreamAllExports { binding } => {
-                write!(f, "upstream value {}", binding)
-            }
             ApplyTimeUnknown::PendingReRead(pending) => pending.fmt(f),
         }
     }
@@ -355,14 +349,8 @@ impl std::fmt::Display for crate::resource::PendingReRead {
 }
 
 /// Render an `ApplyTimeUnknown` to its plan-display string.
-pub fn render_unknown<B: BindingAddress>(reason: &ApplyTimeUnknown<B>) -> String {
+pub fn render_unknown(reason: &ApplyTimeUnknown) -> String {
     match reason {
-        ApplyTimeUnknown::UpstreamExport { path } => {
-            format!("(known after upstream apply: {})", path.to_dot_string())
-        }
-        ApplyTimeUnknown::UpstreamAllExports { binding } => {
-            format!("(known after upstream apply: {})", binding)
-        }
         ApplyTimeUnknown::PendingReRead(pending) => match pending.reason() {
             crate::resource::ReReadReason::Incomplete { detail } => {
                 format!("(unknown until next refresh: read after apply was incomplete — {detail})")
@@ -1543,14 +1531,14 @@ fn render_persisted_json(value: PersistedView<'_>) -> RenderedValue {
 /// Render a value for a deferred-for template, replacing typed upstream
 /// placeholders while the value tree is still available. No rendered text is
 /// inspected to identify the placeholder.
-pub(crate) fn render_value_with_upstream_deferred_label<P: ValueKind, B: BindingAddress>(
+pub(crate) fn render_value_with_deferred_loop_label<P: ValueKind, B: BindingAddress>(
     value: &Value<P, B>,
-    upstream_binding: &str,
+    iterable_binding: &str,
     verb: &str,
 ) -> RenderedValue {
     let mut sink = SpanSink::default();
     let context = FormatContext {
-        upstream_deferred_label: Some((upstream_binding, verb)),
+        deferred_loop_label: Some((iterable_binding, verb)),
     };
     format_value_into_context(value, &mut sink, context).expect("SpanSink writes are infallible");
     sink.finish()
@@ -1778,7 +1766,7 @@ pub(crate) fn format_value_into<P: ValueKind, B: BindingAddress>(
 
 #[derive(Clone, Copy, Default)]
 struct FormatContext<'a> {
-    upstream_deferred_label: Option<(&'a str, &'a str)>,
+    deferred_loop_label: Option<(&'a str, &'a str)>,
 }
 
 fn format_value_into_context<P: ValueKind, B: BindingAddress>(
@@ -1931,23 +1919,25 @@ fn format_value_into_context<P: ValueKind, B: BindingAddress>(
         }
         Value::Deferred(DeferredValue::Access(access)) => {
             if let Some(path) = deferred_for_access_display_path(access) {
-                if let Some((upstream_binding, verb)) = context.upstream_deferred_label {
-                    write_upstream_deferred_label(sink, upstream_binding, verb)
+                if let Some((iterable_binding, verb)) = context.deferred_loop_label {
+                    write_deferred_loop_label(sink, iterable_binding, verb)
                 } else {
-                    sink.write_token(ValueSpanKind::Other, "(known after upstream apply: ")?;
+                    sink.write_token(ValueSpanKind::Other, "(known after iterable resolves: ")?;
                     sink.write_token(ValueSpanKind::Other, &path)?;
                     sink.write_token(ValueSpanKind::Other, ")")
                 }
             } else {
                 match access_chain_root(access.base()) {
                     Some(AccessChainRoot::LoopSlot(slot)) => {
-                        if let Some((upstream_binding, verb)) = context.upstream_deferred_label {
-                            write_upstream_deferred_label(sink, upstream_binding, verb)
+                        if let Some((iterable_binding, verb)) = context.deferred_loop_label {
+                            write_deferred_loop_label(sink, iterable_binding, verb)
                         } else {
                             sink.write_token(ValueSpanKind::Other, &slot.render())
                         }
                     }
-                    Some(AccessChainRoot::Unknown(reason)) => write_unknown(reason, sink, context),
+                    Some(AccessChainRoot::Unknown(reason)) => {
+                        sink.write_token(ValueSpanKind::Other, &render_unknown(reason))
+                    }
                     None => {
                         format_value_into_context(access.base(), sink, context)?;
                         sink.write_token(ValueSpanKind::Reference, &access.step().to_dot_string())
@@ -1958,12 +1948,14 @@ fn format_value_into_context<P: ValueKind, B: BindingAddress>(
         Value::Deferred(DeferredValue::Secret(_)) => {
             sink.write_token(ValueSpanKind::Other, crate::schema::SECRET_VALUE_MASK)
         }
-        Value::Deferred(DeferredValue::Unknown(reason)) => write_unknown(reason, sink, context),
+        Value::Deferred(DeferredValue::Unknown(reason)) => {
+            sink.write_token(ValueSpanKind::Other, &render_unknown(reason))
+        }
         Value::Deferred(DeferredValue::Placeholder(placeholder)) => {
             if placeholder.loop_slot().is_some()
-                && let Some((upstream_binding, verb)) = context.upstream_deferred_label
+                && let Some((iterable_binding, verb)) = context.deferred_loop_label
             {
-                write_upstream_deferred_label(sink, upstream_binding, verb)
+                write_deferred_loop_label(sink, iterable_binding, verb)
             } else {
                 sink.write_token(ValueSpanKind::Other, &placeholder.render())
             }
@@ -2086,50 +2078,28 @@ fn format_decoded_persisted_json_into(
     }
 }
 
-fn write_unknown<B: BindingAddress>(
-    reason: &ApplyTimeUnknown<B>,
+fn write_deferred_loop_label(
     sink: &mut dyn FormatSink,
-    context: FormatContext<'_>,
-) -> Result<(), Overflow> {
-    if is_upstream_deferred_reason(reason)
-        && let Some((upstream_binding, verb)) = context.upstream_deferred_label
-    {
-        write_upstream_deferred_label(sink, upstream_binding, verb)
-    } else {
-        sink.write_token(ValueSpanKind::Other, &render_unknown(reason))
-    }
-}
-
-fn write_upstream_deferred_label(
-    sink: &mut dyn FormatSink,
-    upstream_binding: &str,
+    iterable_binding: &str,
     verb: &str,
 ) -> Result<(), Overflow> {
     sink.write_token(
         ValueSpanKind::Other,
-        &format!("(known after {upstream_binding} {verb})"),
+        &format!("(known after {iterable_binding} {verb})"),
     )
 }
 
-fn is_upstream_deferred_reason<B: BindingAddress>(reason: &ApplyTimeUnknown<B>) -> bool {
-    matches!(
-        reason,
-        ApplyTimeUnknown::UpstreamExport { .. } | ApplyTimeUnknown::UpstreamAllExports { .. }
-    )
-}
-
-pub(crate) fn is_upstream_deferred_marker_value<P: ValueKind, B: BindingAddress>(
+pub(crate) fn is_deferred_loop_marker_value<P: ValueKind, B: BindingAddress>(
     value: &Value<P, B>,
 ) -> bool {
     match value {
-        Value::Deferred(DeferredValue::Unknown(reason)) => is_upstream_deferred_reason(reason),
         Value::Deferred(DeferredValue::Access(access)) => {
             if access.has_authored_loop_path() {
                 deferred_for_access_display_path(access).is_some()
             } else {
                 match access_chain_root(access.base()) {
                     Some(AccessChainRoot::LoopSlot(_)) => true,
-                    Some(AccessChainRoot::Unknown(reason)) => is_upstream_deferred_reason(reason),
+                    Some(AccessChainRoot::Unknown(_)) => false,
                     None => false,
                 }
             }
@@ -2183,9 +2153,9 @@ fn deferred_for_access_display_path<P: ValueKind, B: BindingAddress>(
     append_steps(access, &mut path).then_some(path)
 }
 
-pub(crate) enum AccessChainRoot<'a, B: BindingAddress = crate::resource::AbsoluteBindingAddress> {
+pub(crate) enum AccessChainRoot<'a> {
     LoopSlot(LoopSlot),
-    Unknown(&'a ApplyTimeUnknown<B>),
+    Unknown(&'a ApplyTimeUnknown),
 }
 
 /// Return the typed root of a direct postfix-access chain.
@@ -2194,7 +2164,7 @@ pub(crate) enum AccessChainRoot<'a, B: BindingAddress = crate::resource::Absolut
 /// remains a useful expression in diagnostics and plans.
 pub(crate) fn access_chain_root<P: ValueKind, B: BindingAddress>(
     value: &Value<P, B>,
-) -> Option<AccessChainRoot<'_, B>> {
+) -> Option<AccessChainRoot<'_>> {
     match value {
         Value::Deferred(DeferredValue::Access(access)) => access_chain_root(access.base()),
         Value::Deferred(DeferredValue::Placeholder(placeholder)) => {
@@ -2593,12 +2563,8 @@ fn secret_value_requires_provider_material(value: &Value) -> bool {
     }
 }
 
-/// Secret-only redactor used inside deferred wrappers (`Interpolation`,
-/// `FunctionCall`) where a `Value::Deferred(Unknown(UpstreamExport))` is a
-/// load-bearing plan-time placeholder, not an error.
-///
-/// Hashes every `Secret(_)` leaf while passing `Unknown` and other deferred
-/// shapes through verbatim.
+/// Hash every secret inside deferred wrappers while preserving the expression
+/// structure and pending readback reasons for saved-plan replay.
 fn redact_snapshot_secrets<P: PlaceholderKind>(
     value: &SnapshotValue<P>,
 ) -> Result<SnapshotValue<P>, SerializationError> {
@@ -8172,49 +8138,6 @@ mod tests {
     }
 
     #[test]
-    fn render_unknown_upstream_export() {
-        use crate::resource::ExpandedAccessPath as AccessPath;
-        let path = AccessPath::root_with_fields("network", "vpc", vec!["vpc_id".to_string()]);
-        let r = ApplyTimeUnknown::UpstreamExport { path };
-        assert_eq!(
-            render_unknown(&r),
-            "(known after upstream apply: network.vpc.vpc_id)"
-        );
-    }
-
-    #[test]
-    fn render_unknown_upstream_export_with_subscript() {
-        use crate::resource::{ExpandedAccessPath as AccessPath, Subscript};
-        let path = AccessPath::root_with_fields_and_subscripts(
-            "network",
-            "accounts",
-            Vec::new(),
-            vec![Subscript::Int { index: 0 }],
-        );
-        let r = ApplyTimeUnknown::UpstreamExport { path };
-        assert_eq!(
-            render_unknown(&r),
-            "(known after upstream apply: network.accounts[0])"
-        );
-    }
-
-    #[test]
-    fn render_unknown_upstream_export_with_string_subscript() {
-        use crate::resource::{ExpandedAccessPath as AccessPath, Subscript};
-        let path = AccessPath::root_with_fields_and_subscripts(
-            "vpc",
-            "tags",
-            Vec::new(),
-            vec![Subscript::Str { key: "Name".into() }],
-        );
-        let r = ApplyTimeUnknown::UpstreamExport { path };
-        assert_eq!(
-            render_unknown(&r),
-            "(known after upstream apply: vpc.tags['Name'])"
-        );
-    }
-
-    #[test]
     fn render_unknown_pending_reread_reasons() {
         use crate::resource::{PendingReRead, ReReadReason};
 
@@ -8238,7 +8161,7 @@ mod tests {
         ];
 
         for (reason, expected) in cases {
-            let unknown: ApplyTimeUnknown<crate::resource::AbsoluteBindingAddress> =
+            let unknown: ApplyTimeUnknown =
                 ApplyTimeUnknown::PendingReRead(PendingReRead::new(reason));
             assert_eq!(render_unknown(&unknown), expected);
         }
@@ -8250,21 +8173,20 @@ mod tests {
     /// the diagnostic.
     #[test]
     fn unknown_reason_display_wording() {
-        use crate::resource::ExpandedAccessPath as AccessPath;
-        let path = AccessPath::root_with_fields("network", "vpc", vec!["vpc_id".into()]);
         assert_eq!(
-            format!("{}", ApplyTimeUnknown::UpstreamExport { path }),
-            "upstream value network.vpc.vpc_id"
+            format!(
+                "{}",
+                ApplyTimeUnknown::PendingReRead(crate::resource::PendingReRead::not_found())
+            ),
+            "resource was not found during read after apply"
         );
         use crate::resource::{PendingReRead, ReReadReason};
         assert_eq!(
             format!(
                 "{}",
-                ApplyTimeUnknown::<crate::resource::AbsoluteBindingAddress>::PendingReRead(
-                    PendingReRead::new(ReReadReason::ReadFailed {
-                        detail: "AccessDenied".into(),
-                    }),
-                )
+                ApplyTimeUnknown::PendingReRead(PendingReRead::new(ReReadReason::ReadFailed {
+                    detail: "AccessDenied".into(),
+                }),)
             ),
             "read after apply failed: AccessDenied"
         );
@@ -8826,11 +8748,9 @@ mod tests {
     fn test_format_value_user_facing_non_string_matches_format_value() {
         for value in [
             Value::Concrete(ConcreteValue::Bool(true)),
-            Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamAllExports {
-                    binding: absolute_binding("upstream"),
-                },
-            )),
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ))),
             Value::root_resource_ref("vpc", "id", vec![]),
         ] {
             assert_eq!(format_value_user_facing(&value), format_value(&value));
@@ -10505,7 +10425,7 @@ mod tests {
         )
         .expect("unknown access remains deferred");
 
-        assert_eq!(format_value(&value), "(known after upstream apply)");
+        assert_eq!(format_value(&value), "(known after iterable resolves)");
     }
 
     #[test]
@@ -10535,21 +10455,20 @@ mod tests {
 
         assert_eq!(
             format_value(&value),
-            "split('/', (known after upstream apply))[1]"
+            "split('/', (known after iterable resolves))[1]"
         );
     }
 
     #[test]
     fn stale_loop_display_root_does_not_hide_the_substituted_access_cause() {
         use crate::resource::{
-            AccessMissPolicy, ApplyTimeUnknown, ExpandedAccessPath as AccessPath, PathSegment,
-            Subscript, apply_postfix_access,
+            AccessMissPolicy, ApplyTimeUnknown, PathSegment, Subscript, apply_postfix_access,
         };
 
-        let upstream = apply_postfix_access(
-            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-                path: AccessPath::root("up", "value"),
-            })),
+        let pending_read = apply_postfix_access(
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ))),
             PathSegment::Field {
                 name: "nested".to_string(),
             },
@@ -10559,11 +10478,11 @@ mod tests {
         .expect("unknown access remains deferred")
         .with_access_display_root("item");
         assert_eq!(
-            format_value(&upstream),
-            "(known after upstream apply: up.value)"
+            format_value(&pending_read),
+            "(unknown until next refresh: resource was not found during read after apply)"
         );
         assert!(
-            !is_upstream_deferred_marker_value(&upstream),
+            !is_deferred_loop_marker_value(&pending_read),
             "a substituted access is an expression, not the original loop marker",
         );
 
@@ -10589,24 +10508,7 @@ mod tests {
         .expect("computed access remains deferred")
         .with_access_display_root("item");
         assert_eq!(format_value(&function), "split('/', 'a/b')[0]");
-        assert!(!is_upstream_deferred_marker_value(&function));
-    }
-
-    /// `Value::Deferred(DeferredValue::Unknown(UpstreamExport))` renders unquoted as
-    /// `(known after upstream apply: <ref>)` via `format_value_with_key`.
-    /// Stage 2 of RFC #2371 — the variant replaced the NUL-prefixed
-    /// `Value::Concrete(ConcreteValue::String)` sentinel from #2367.
-    #[test]
-    fn test_format_value_unresolved_upstream() {
-        use crate::resource::ExpandedAccessPath as AccessPath;
-        let path = AccessPath::root_with_fields("network", "vpc", vec!["vpc_id".to_string()]);
-        let v = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-            path,
-        }));
-        assert_eq!(
-            format_value(&v),
-            "(known after upstream apply: network.vpc.vpc_id)"
-        );
+        assert!(!is_deferred_loop_marker_value(&function));
     }
 
     #[test]
@@ -12449,11 +12351,9 @@ mod tests {
 
     #[test]
     fn render_value_pretty_unknown_renders_like_format_value() {
-        let v = Value::Deferred(DeferredValue::Unknown(
-            ApplyTimeUnknown::UpstreamAllExports {
-                binding: absolute_binding("upstream"),
-            },
-        ));
+        let v = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            crate::resource::PendingReRead::not_found(),
+        )));
         assert_eq!(
             render_value_pretty(&v, layout(0, "k")).plain(),
             format_value(&v)
@@ -12977,9 +12877,9 @@ mod tests {
                     ConcreteValue::String("pw".into()),
                 )),
             )),
-            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-                path: path.clone(),
-            })),
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ))),
             Value::Deferred(DeferredValue::ResourceRef { path: path.clone() }),
             Value::Deferred(DeferredValue::Interpolation(vec![
                 InterpolationPart::Literal("prefix-".into()),
@@ -14526,30 +14426,17 @@ mod tests {
         );
     }
 
-    /// Carina#3329: `plan --out` on the supported scenario
-    /// — `import { id = "${upstream.attr}|tail" }` where `upstream.attr`
-    /// is still deferred at plan time — must succeed and persist the
-    /// deferred `Unknown` placeholder through `redact_secrets_in_plan`.
-    /// A previous iteration of the fix routed through
-    /// `redact_secrets_in_value` directly and tripped its strict
-    /// "Unknown is not serializable" guard (RFC #2371 stage 4),
-    /// causing `plan --out` to fail on the exact scenario the PR
-    /// targets. The dedicated `redact_secrets_only` walker keeps the
-    /// Secret-redaction behavior while passing `Unknown` through.
+    /// Import redaction preserves deferred expression structure, including
+    /// pending managed-resource readback values.
     #[test]
     fn redact_secrets_in_effect_passes_unknown_through_import_identifier() {
         use crate::effect::Effect;
         use crate::resource::{
-            AccessPath, ApplyTimeUnknown, DeferredValue, InterpolationPart, ResourceId, Value,
+            ApplyTimeUnknown, DeferredValue, InterpolationPart, ResourceId, Value,
         };
-        let path = AccessPath::root_with_fields(
-            "management_route53",
-            "apex_zone_id",
-            Vec::<String>::new(),
-        );
         let identifier = Value::Deferred(DeferredValue::Interpolation(vec![
             InterpolationPart::Expr(Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamExport { path },
+                ApplyTimeUnknown::PendingReRead(crate::resource::PendingReRead::not_found()),
             ))),
             InterpolationPart::Literal("|registry-dev.carina-rs.dev|NS".into()),
         ]));
@@ -15344,19 +15231,18 @@ mod unknown_secret_diagnostic_tests {
     }
 
     #[test]
-    fn secret_origin_4275_unknown_secret_keeps_upstream_reason() {
-        let path =
-            crate::resource::AccessPath::with_fields("network", "vpc", vec!["vpc_id".into()])
-                .resolve_root_for_test();
+    fn secret_origin_4275_unknown_secret_keeps_reread_reason() {
         let value: Value = Value::Deferred(DeferredValue::Secret(
             crate::resource::SecretPayload::from_observation(Value::Deferred(
-                DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport { path }),
+                DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                    crate::resource::PendingReRead::not_found(),
+                )),
             )),
         ));
         let error = value_to_json_inner(&value, None, false, JsonEncoding::Ordinary).unwrap_err();
         assert!(
             matches!(error, SerializationError::UnknownNotAllowed { reason, .. }
-            if matches!(reason.as_ref(), ApplyTimeUnknown::UpstreamExport { path } if path.to_dot_string() == "network.vpc.vpc_id"))
+            if matches!(reason.as_ref(), ApplyTimeUnknown::PendingReRead(pending) if pending == &crate::resource::PendingReRead::not_found()))
         );
     }
 }

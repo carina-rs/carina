@@ -1,0 +1,5 @@
+# Review cases: review3/c01_let_ds.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let v = up.extra
+let q = read mock.iam.Roles { name_regex = v }

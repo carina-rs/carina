@@ -1,13 +1,6 @@
-# Regression fixture for carina#3329.
-#
-# An `import { id = "${X.attr}|literal|literal" }` whose `${X.attr}` is
-# a deferred upstream-state reference (the upstream's state file has not
-# published the export yet) must render its interpolation through the
-# plan-display path that emits `(known after upstream apply: …)` for
-# every other deferred ref site. Before #3329 the parser dropped the
-# `${…}` segment entirely and the plan showed `id: |literal|literal` —
-# a partially-substituted string presented as if it were the real cloud
-# identifier.
+# An import interpolation referencing a missing upstream state file must fail
+# at load (#4567). The published-export regression for #3329 is covered by
+# published_import_interpolation_preserves_the_full_identifier in strict_upstream_e2e.rs.
 
 provider aws {
   region = aws.Region.ap_northeast_1

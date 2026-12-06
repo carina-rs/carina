@@ -1,0 +1,3 @@
+arguments { n: String }
+let inner = use { source = "./inner" }
+inner { m = n }

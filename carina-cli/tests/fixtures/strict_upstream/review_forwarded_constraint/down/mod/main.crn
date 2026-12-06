@@ -1,0 +1,4 @@
+arguments { o: String }
+let k = use { source = "./inner" }
+k { n = o }
+mock.test.resource { name = "child" }

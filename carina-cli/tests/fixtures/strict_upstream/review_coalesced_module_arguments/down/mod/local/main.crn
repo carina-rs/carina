@@ -1,0 +1,3 @@
+arguments { n: String }
+let z = n
+mock.test.resource { name = "child-${n}" }

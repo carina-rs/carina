@@ -1,0 +1,5 @@
+let up = upstream_state { source = "../up" }
+
+for n in up.names {
+  mock.test.resource { name = n }
+}

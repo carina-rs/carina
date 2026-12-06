@@ -2755,11 +2755,8 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
 /// 2. **`Value::Deferred(Interpolation)`**: walk the parts and emit
 ///    each one inline — `Literal` segments verbatim, `Expr` segments
 ///    through [`crate::value::format_value_with_key`]. Concrete `Expr`
-///    parts therefore render as bare text and a deferred upstream ref
-///    renders as `(known after upstream apply: …)` *without* the
-///    surrounding `${…}` syntax, so the operator sees the full
-///    composite identifier exactly as it will look after apply with
-///    the deferred slot called out.
+///    parts render as bare text; deferred expressions retain their structured
+///    display without the surrounding `${…}` syntax.
 /// 3. **Other deferred shapes**: fall through to
 ///    [`crate::value::format_value_with_key`].
 ///
@@ -3300,9 +3297,7 @@ mod tests {
         let inner: crate::resource::ExpandedValue =
             Value::Deferred(DeferredValue::Interpolation(vec![
                 InterpolationPart::Expr(Value::Deferred(DeferredValue::Unknown(
-                    ApplyTimeUnknown::UpstreamAllExports {
-                        binding: absolute_binding("u"),
-                    },
+                    ApplyTimeUnknown::PendingReRead(crate::resource::PendingReRead::not_found()),
                 ))),
                 InterpolationPart::Literal("-suffix".into()),
             ]));
@@ -3313,7 +3308,8 @@ mod tests {
         ]));
         let rendered = format_import_identifier(&outer);
         assert_eq!(
-            rendered, "prefix-(known after upstream apply: u)-suffix-tail",
+            rendered,
+            "prefix-(unknown until next refresh: resource was not found during read after apply)-suffix-tail",
             "nested interpolation must render inline with no `${{…}}` wrapping or quoting"
         );
         // Sanity: a bare concrete still renders bare.
@@ -3386,9 +3382,7 @@ mod tests {
         };
         let v = Value::Deferred(DeferredValue::Interpolation(vec![
             InterpolationPart::Expr(Value::Deferred(DeferredValue::Unknown(
-                ApplyTimeUnknown::UpstreamAllExports {
-                    binding: absolute_binding("upstream"),
-                },
+                ApplyTimeUnknown::PendingReRead(crate::resource::PendingReRead::not_found()),
             ))),
             InterpolationPart::Literal("|tail".into()),
         ]));

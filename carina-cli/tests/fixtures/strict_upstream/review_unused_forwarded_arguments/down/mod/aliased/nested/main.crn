@@ -1,0 +1,2 @@
+arguments { z: String }
+mock.test.resource { name = "aliased-grandchild" }

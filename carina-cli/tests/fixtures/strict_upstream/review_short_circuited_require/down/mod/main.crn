@@ -1,0 +1,6 @@
+arguments {
+  n: String
+  k: String
+  require k == "x" || n == "y", "or-msg"
+}
+mock.test.resource { name = "child" }

@@ -1,0 +1,7 @@
+# Review cases: review1/c7_wait, review2/r1c7_wait.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let r = mock.test.resource { name = "r" }
+let w = wait r {
+  until = r.name == up.extra
+}

@@ -1,0 +1,5 @@
+# Review cases: review3/c16_mod_import.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let m = use { source = "./mod" }
+m { n = up.extra }

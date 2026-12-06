@@ -47,8 +47,7 @@ use crate::commands::plan::PlanFileContents;
 use crate::commands::shared::state_writeback::{ApplyStateSave, build_state_after_apply};
 use crate::fixture_read_outcome;
 use crate::wiring::{
-    OverrideAwareBuildMode, OverrideAwareResources, ParserCanonicalResourcePair,
-    resolve_config_block_names_for_test,
+    OverrideAwareResources, ParserCanonicalResourcePair, resolve_config_block_names_for_test,
 };
 
 #[test]
@@ -1881,7 +1880,6 @@ async fn saved_plan_does_not_match_anonymous_legacy_compositions_by_missing_bind
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         &carina_core::schema::SchemaRegistry::new(),
-        UpstreamMissingStatePolicy::Strict,
     )
     .await
     .expect("resolve empty provider config");
@@ -1981,7 +1979,7 @@ async fn saved_configuration_decode_failure_returns_command_error_without_panick
     let runtime = crate::test_support::TestCommandRuntime::new();
     let temp = tempfile::tempdir().unwrap();
     let mut document: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/module_binding_wire_compat/carina.v47.plan.json"
+        "../../../tests/fixtures/module_binding_wire_compat/carina.v48.plan.json"
     ))
     .unwrap();
     document["sorted_resources"] = serde_json::json!("invalid saved configuration");
@@ -4988,7 +4986,7 @@ async fn issue_4304_3a_review3_plan_out_refuses_missing_upstream_default_tags() 
     .unwrap();
     let output = root.path().join("plan.json");
     let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
-    for (out, json) in [(Some(output.as_path()), false), (None, true)] {
+    for (out, json) in [(Some(output.as_path()), false), (None, true), (None, false)] {
         let result = crate::commands::plan::run_plan(
             fixture.runtime(),
             root.path(),
@@ -5007,30 +5005,15 @@ async fn issue_4304_3a_review3_plan_out_refuses_missing_upstream_default_tags() 
         let error =
             result.expect_err("saved-plan output must never persist an omitted default tag");
         let message = crate::error::format_error_with_source_chain(&error);
-        for part in ["mock", "default_tags.Owner", "mgmt"] {
-            assert!(message.contains(part), "{message}");
-        }
+        assert!(
+            message.contains("upstream_state 'mgmt': no state found at"),
+            "{message}"
+        );
     }
     assert!(
         !output.exists(),
         "failed plan must not publish a saved-plan file"
     );
-    crate::commands::plan::run_plan(
-        fixture.runtime(),
-        root.path(),
-        None,
-        None,
-        None,
-        DetailLevel::None,
-        false,
-        false,
-        false,
-        false,
-        false,
-        &context,
-    )
-    .await
-    .expect("plain plan must retain lenient preview behavior");
 }
 
 #[tokio::test]
@@ -5196,7 +5179,6 @@ fn apply_emits_legacy_override_warning_to_stderr() {
                     wait_aliases: &wait_aliases,
                 },
                 &HashMap::new(),
-                OverrideAwareBuildMode::Apply,
                 session,
             )
         },
@@ -10822,7 +10804,7 @@ mod saved_plan_version_tests {
 
     #[test]
     fn replacement_admission_requests_require_current_plan_format() {
-        assert_eq!(crate::commands::plan::PlanFile::CURRENT_VERSION, 47);
+        assert_eq!(crate::commands::plan::PlanFile::CURRENT_VERSION, 48);
     }
 
     #[tokio::test]

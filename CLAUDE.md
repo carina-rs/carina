@@ -638,18 +638,12 @@ type each bullet names; read that type's rustdoc for the details.
   It includes custom validators and merged tag keys, values and entry counts,
   while authored-shape cross-attribute validators retain their authored scope.
   Authored tag overrides win; overridden defaults do not participate in membership.
-  `PlanPreviewProviderConfigs` (plain plan display only) cannot be saved or
-  dispatched (compile_fail doctests in `parser/resolve.rs`).
   `ReadOnlyProviderConfigs` (destroy, state refresh, bucket deletion) has no
   default tags or projection into desired inputs (compile_fail doctests in the
   same file); it is the dispatch input for read/delete. Default tags for desired inputs must be known when
   provider configurations resolve; validate and LSP reject local apply-time
-  references. Plain plan display may omit individual default values authored
-  as map entries that refer only to missing upstream state, with a warning;
-  whole-map expressions such as `default_tags = mgmt.tags` must still resolve
-  to a map during configuration finalization;
-  `plan --out` and `plan --json` require strict configurations and reject
-  those missing defaults. Read-only validation retains authored defaults
+  references. A missing upstream state or a missing export used outside `??`
+  is a load error in plan and apply. Read-only validation retains authored defaults
   without demanding them; only the typed read/delete provider path excludes
   those inputs.
   Anonymous scalar refinements occur only in provider schema slots; `TypeExpr`

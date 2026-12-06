@@ -42,11 +42,9 @@ fn reference() -> Value {
     })
 }
 fn unknown() -> Value {
-    Value::Deferred(DeferredValue::Unknown(
-        ApplyTimeUnknown::UpstreamAllExports {
-            binding: serde_json::from_value(serde_json::json!("peer")).unwrap(),
-        },
-    ))
+    Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+        carina_core::resource::PendingReRead::not_found(),
+    )))
 }
 fn map(values: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
     Value::Concrete(ConcreteValue::Map(

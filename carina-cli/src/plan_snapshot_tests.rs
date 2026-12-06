@@ -2212,113 +2212,49 @@ fn plan_snapshot_upstream_state() {
     insta::assert_snapshot!(strip_ansi(&output));
 }
 
-/// When an upstream_state's state file is missing, the plan must render
-/// the unresolved attribute as `(known after upstream apply: <ref>)`
-/// instead of leaving the raw dot-form (`network.vpc.vpc_id`) which
-/// looks like a string literal. See issue #2366.
+/// Missing upstream state must fail instead of displaying unresolved values.
 #[test]
-fn plan_snapshot_upstream_state_unresolved() {
-    let color_mode = crate::output_style::ColorMode::Plain;
-    let (plan, schemas, moved_origins) =
-        build_plan_from_fixture(color_mode, "upstream_state_unresolved");
-    let output = format_plan(
-        color_mode,
-        &plan,
-        DetailLevel::Full,
-        &HashMap::new(),
-        Some(&schemas),
-        &moved_origins,
-        &[],
-        &[],
-        None,
-        None,
-    );
-    let stripped = strip_ansi(&output);
+fn plan_fixture_upstream_state_unresolved_fails_at_load() {
+    let runtime = crate::test_support::TestCommandRuntime::new();
+    let error = build_plan_from_fixture_name(&runtime, "upstream_state_unresolved")
+        .err()
+        .expect("a missing upstream state must prevent plan display");
+    let message = crate::error::format_error_with_source_chain(&error);
     assert!(
-        stripped.contains("(known after upstream apply: network.vpc.vpc_id)"),
-        "expected unresolved upstream ref to render as `(known after upstream apply: ...)`, got:\n{}",
-        stripped
+        message.contains("upstream_state 'network': no state found at"),
+        "{message}"
     );
-    insta::assert_snapshot!(stripped);
 }
 
-/// carina#3329 regression: an `import { id = "${X.attr}|…" }` whose
-/// `${X.attr}` references a deferred upstream-state value must render
-/// the interpolation through plan display as a `(known after upstream
-/// apply: …)` placeholder around the literal segments rather than
-/// silently substituting the `${…}` to empty.
-///
-/// Pre-#3329 the parser stored `id` as a plain `String` and discarded
-/// every `${…}` segment, so the plan showed `id: |literal|literal` —
-/// a malformed-looking identifier presented as if it were the cloud
-/// API's real value. Operators reviewing the diff had no way to tell
-/// whether apply would re-resolve the reference or ship the partial
-/// string to AWS as-is.
+/// Missing upstream state fails before an import identifier can be displayed.
 #[test]
-fn plan_snapshot_import_deferred_interpolation() {
-    let color_mode = crate::output_style::ColorMode::Plain;
-    let (plan, schemas, moved_origins) =
-        build_plan_from_fixture(color_mode, "import_deferred_interpolation");
-    let output = format_plan(
-        color_mode,
-        &plan,
-        DetailLevel::Full,
-        &HashMap::new(),
-        Some(&schemas),
-        &moved_origins,
-        &[],
-        &[],
-        None,
-        None,
-    );
-    let stripped = strip_ansi(&output);
+fn plan_fixture_import_deferred_interpolation_fails_at_load() {
+    let runtime = crate::test_support::TestCommandRuntime::new();
+    let error = build_plan_from_fixture_name(&runtime, "import_deferred_interpolation")
+        .err()
+        .expect("a missing upstream state must prevent plan display");
+    let message = crate::error::format_error_with_source_chain(&error);
     assert!(
-        stripped.contains("(known after upstream apply: management_route53.apex_zone_id)"),
-        "expected the import id's `${{management_route53.apex_zone_id}}` segment to render \
-         as `(known after upstream apply: management_route53.apex_zone_id)`, got:\n{}",
-        stripped
+        message.contains("upstream_state 'management_route53': no state found at"),
+        "{message}"
     );
-    assert!(
-        !stripped.lines().any(|line| line.contains("id:")
-            && line.contains("|registry-dev")
-            && !line.contains("known after upstream apply")),
-        "expected the leading `|` (caused by a silently-substituted ${{…}}) to be gone — \
-         no `id:` line should show a bare `|registry-dev…` without the deferred marker. \
-         Got:\n{}",
-        stripped
-    );
-    insta::assert_snapshot!(stripped);
 }
 
-/// Companion to `plan_snapshot_upstream_state_unresolved`: state file is
-/// present but `exports` is empty (upstream module declared but not yet
-/// applied). The same `(known after upstream apply: <ref>)` rendering
-/// must apply, with no warning since the state file was readable. See
-/// issue #2366.
+/// A readable upstream state with no published export must fail before display.
 #[test]
-fn plan_snapshot_upstream_state_empty_exports() {
-    let color_mode = crate::output_style::ColorMode::Plain;
-    let (plan, schemas, moved_origins) =
-        build_plan_from_fixture(color_mode, "upstream_state_empty_exports");
-    let output = format_plan(
-        color_mode,
-        &plan,
-        DetailLevel::Full,
-        &HashMap::new(),
-        Some(&schemas),
-        &moved_origins,
-        &[],
-        &[],
-        None,
-        None,
-    );
-    let stripped = strip_ansi(&output);
+fn plan_fixture_upstream_state_empty_exports_fails_at_load() {
+    let runtime = crate::test_support::TestCommandRuntime::new();
+    let error = build_plan_from_fixture_name(&runtime, "upstream_state_empty_exports")
+        .err()
+        .expect("a missing upstream export must prevent plan display");
+    let message = crate::error::format_error_with_source_chain(&error);
     assert!(
-        stripped.contains("(known after upstream apply: network.vpc.vpc_id)"),
-        "expected empty-exports upstream ref to render as `(known after upstream apply: ...)`, got:\n{}",
-        stripped
+        message.contains("upstream_state 'network'")
+            && message.contains("export 'vpc'")
+            && message.contains("not in the upstream's saved state")
+            && message.contains("apply the upstream first"),
+        "{message}"
     );
-    insta::assert_snapshot!(stripped);
 }
 
 /// Issue #2435: `let X = upstream_state {...}` lives in `state.crn`,
@@ -3110,23 +3046,20 @@ fn snapshot_list_diff_removed_struct() {
 }
 
 #[test]
-fn snapshot_deferred_for() {
+fn snapshot_deferred_for_shape_mismatch() {
     let runtime = crate::test_support::TestCommandRuntime::new();
     let color_mode = crate::output_style::ColorMode::Plain;
-    let fp = build_plan_from_fixture_name(&runtime, "deferred_for")
+    let fp = build_plan_from_fixture_name(&runtime, "deferred_for_shape_mismatch")
         .expect("fixture mock inputs must be valid");
-    assert!(
-        !fp.deferred_for_expressions.is_empty(),
-        "expected at least one deferred for-expression"
-    );
-
+    assert!(fp.plan.effects().is_empty());
+    assert_eq!(fp.deferred_for_expressions.len(), 1);
     let output = strip_ansi(&format_plan(
         color_mode,
         &fp.plan,
         DetailLevel::Full,
         &HashMap::new(),
-        None,
-        &HashMap::new(),
+        Some(&fp.schemas),
+        &fp.moved_origins,
         &[],
         &fp.deferred_for_expressions,
         Some(&fp.prev_explicit),

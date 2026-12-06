@@ -1,0 +1,3 @@
+provider mock {
+  validate_delay_millis = length(v)
+}

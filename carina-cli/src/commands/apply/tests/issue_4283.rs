@@ -319,7 +319,6 @@ async fn plan(fixture: &ApplyCancellationFixture, cloud: &Cloud) -> PlanFile {
         &mut state,
         &source,
         fixture.provider_context(),
-        UpstreamMissingStatePolicy::Lenient,
     )
     .await
     .unwrap();
@@ -659,7 +658,6 @@ pub(in crate::commands::apply) async fn saved_plan_conversion_fixture(
         &mut state,
         &source,
         fixture.provider_context(),
-        UpstreamMissingStatePolicy::Lenient,
     )
     .await
     .unwrap();

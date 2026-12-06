@@ -1,0 +1,12 @@
+---
+source: carina-cli/src/plan_snapshot_tests.rs
+expression: output
+---
+Execution Plan:
+
+  + mock.test.resource (N records after producer.domain_validation_options resolves)
+      <- for (_, value) in producer.domain_validation_options
+      name: (known after producer.domain_validation_options resolves)
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+       N to add after producer.domain_validation_options resolves.

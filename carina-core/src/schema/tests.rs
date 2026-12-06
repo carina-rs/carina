@@ -1361,9 +1361,9 @@ fn unique_lists_validate_strings_ints_and_legacy_string_lists() {
 fn unique_lists_skip_unresolved_elements_but_check_known_elements() {
     let list = unique_list_from_protocol(AttributeType::string(), true);
     let unknown = Value::Deferred(DeferredValue::Unknown(
-        crate::resource::ApplyTimeUnknown::UpstreamAllExports {
-            binding: absolute_binding("upstream"),
-        },
+        crate::resource::ApplyTimeUnknown::PendingReRead(
+            crate::resource::PendingReRead::not_found(),
+        ),
     ));
     let reference = Value::Deferred(DeferredValue::BindingRef {
         binding: absolute_binding("upstream"),
@@ -2425,9 +2425,9 @@ fn struct_field_groups_enforce_all_cardinality_kinds() {
 fn group_presence_counts_unknown_and_reference_values() {
     for deferred in [
         Value::Deferred(DeferredValue::Unknown(
-            crate::resource::ApplyTimeUnknown::UpstreamAllExports {
-                binding: absolute_binding("computed_after_apply"),
-            },
+            crate::resource::ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ),
         )),
         Value::Deferred(DeferredValue::BindingRef {
             binding: absolute_binding("computed_after_apply"),
@@ -3968,9 +3968,9 @@ fn schema_admission_rejects_deferred_defaults_recursively() {
         PatternResourceSchema::new("test.Widget").attribute(
             PatternAttributeSchema::optional("name", PatternAttributeType::string())
                 .with_default(Value::Deferred(DeferredValue::Unknown(
-                    crate::resource::ApplyTimeUnknown::UpstreamAllExports {
-                        binding: absolute_binding("upstream"),
-                    },
+                    crate::resource::ApplyTimeUnknown::PendingReRead(
+                        crate::resource::PendingReRead::not_found(),
+                    ),
                 )))
                 .build(),
         ),
@@ -7121,9 +7121,9 @@ fn validate_known_values_defers_constraints_until_values_are_concrete() {
         .expect("secret enum schema must be valid");
     let unknown = || {
         Value::Deferred(DeferredValue::Unknown(
-            crate::resource::ApplyTimeUnknown::UpstreamAllExports {
-                binding: absolute_binding("upstream"),
-            },
+            crate::resource::ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ),
         ))
     };
     let mut attributes = HashMap::from([
@@ -7237,9 +7237,9 @@ fn validate_known_values_checks_concrete_siblings_beside_deferred_leaves() {
         "names".to_string(),
         Value::Concrete(ConcreteValue::List(vec![
             Value::Deferred(DeferredValue::Unknown(
-                crate::resource::ApplyTimeUnknown::UpstreamAllExports {
-                    binding: absolute_binding("upstream"),
-                },
+                crate::resource::ApplyTimeUnknown::PendingReRead(
+                    crate::resource::PendingReRead::not_found(),
+                ),
             )),
             Value::Concrete(ConcreteValue::String("INVALID".into())),
         ])),
@@ -16207,9 +16207,9 @@ fn schema_registry_has_managed_only_does_not_imply_data_source() {
 fn validate_skips_value_unknown_for_primitive_types() {
     // `Value::Deferred(DeferredValue::Unknown)` carries no concrete type at plan time, so it
     // takes the same skip path as `FunctionCall` and `Secret`. Without
-    // this, a `for x in upstream.list { ... attr = x ... }` body fails
+    // this, a `for x in pending_read.list { ... attr = x ... }` body fails
     // parse-time validation with `expected <type>, got unknown`.
-    use crate::resource::{AccessPath, ApplyTimeUnknown};
+    use crate::resource::ApplyTimeUnknown;
     let unknown = LoopValue::Deferred(LoopDeferredValue::Placeholder(
         crate::resource::LoopSlot::Value,
     ));
@@ -16217,11 +16217,11 @@ fn validate_skips_value_unknown_for_primitive_types() {
     assert!(AttributeType::int().validate(&unknown).is_ok());
     assert!(AttributeType::bool().validate(&unknown).is_ok());
 
-    let upstream = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::UpstreamExport {
-        path: AccessPath::root_with_fields("net", "vpc", vec!["vpc_id".into()]),
-    }));
-    assert!(AttributeType::string().validate(&upstream).is_ok());
-    assert!(AttributeType::int().validate(&upstream).is_ok());
+    let pending_read = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+        crate::resource::PendingReRead::not_found(),
+    )));
+    assert!(AttributeType::string().validate(&pending_read).is_ok());
+    assert!(AttributeType::int().validate(&pending_read).is_ok());
 }
 
 #[test]
