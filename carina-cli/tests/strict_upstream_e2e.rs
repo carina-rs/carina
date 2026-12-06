@@ -151,7 +151,12 @@ impl Scenario {
         self.clear_operation_log();
     }
 
-    fn reject(&self, args: &[&str], diagnostic: Diagnostic<'_>, failures: &mut Vec<String>) {
+    fn reject(
+        &self,
+        args: &[&str],
+        diagnostic: Diagnostic<'_>,
+        failures: &mut Vec<String>,
+    ) -> Output {
         let before = file_contents(&self.down.join("carina.state.json"));
         let mock_before = file_contents(&self.mock_state);
         self.clear_operation_log();
@@ -252,6 +257,7 @@ impl Scenario {
                 problems.join("; ")
             ));
         }
+        output
     }
 
     fn reject_plan_and_apply(&self, diagnostic: Diagnostic<'_>, failures: &mut Vec<String>) {
@@ -588,6 +594,115 @@ fn published_import_interpolation_preserves_the_full_identifier() {
 #[test]
 fn missing_export_in_module_argument_stops_before_execution() {
     consumed_missing_export_case("consumed_module_argument", "extra");
+}
+
+#[test]
+fn missing_export_in_module_argument_validation_stops_before_refresh() {
+    module_argument_constraint_missing_export("module_argument_validation");
+}
+
+#[test]
+fn missing_export_in_module_argument_require_stops_before_refresh() {
+    module_argument_constraint_missing_export("module_argument_require");
+}
+
+#[test]
+fn published_export_in_module_argument_validation_plans_and_applies() {
+    module_argument_constraint_published_export("module_argument_validation");
+}
+
+#[test]
+fn published_export_in_module_argument_require_plans_and_applies() {
+    module_argument_constraint_published_export("module_argument_require");
+}
+
+fn module_argument_constraint_scenario(case: &str, export: &str) -> Scenario {
+    let scenario = Scenario::from_fixture(case);
+    scenario.add_unpublished_export("extra");
+    let main = scenario.down.join("main.crn");
+    let constrained = fs::read_to_string(&main).unwrap();
+    fs::write(&main, "mock.test.resource { name = 'sibling' }\n").unwrap();
+    assert_success(
+        "apply existing sibling",
+        &scenario.carina(
+            &scenario.down,
+            &["apply", "--auto-approve", "--lock=false", "."],
+        ),
+    );
+    scenario.assert_resource_name("sibling");
+    fs::write(
+        &main,
+        constrained.replace("up.extra", &format!("up.{export}")),
+    )
+    .unwrap();
+    scenario.validate_without_state_io();
+    scenario
+}
+
+fn module_argument_constraint_missing_export(case: &str) {
+    let scenario = module_argument_constraint_scenario(case, "extra");
+    let mut failures = Vec::new();
+    for args in [
+        vec!["plan", "."],
+        vec!["apply", "--auto-approve", "--lock=false", "."],
+    ] {
+        let output = scenario.reject(&args, Diagnostic::MissingExport("extra"), &mut failures);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.contains("main.crn:4:9: upstream_state 'up': export 'extra'")
+            || [
+                ": bad",
+                "(got ",
+                "could not resolve argument",
+                "argument 'n'",
+            ]
+            .iter()
+            .any(|message| stderr.contains(message))
+        {
+            failures.push(format!(
+                "carina {} must report the missing export at its reference without a constraint failure:\n{stderr}",
+                args.join(" "),
+            ));
+        }
+    }
+    finish(failures);
+}
+
+fn module_argument_constraint_published_export(case: &str) {
+    let scenario = module_argument_constraint_scenario(case, "name");
+    let state_before = file_contents(&scenario.down.join("carina.state.json"));
+    let mock_before = file_contents(&scenario.mock_state);
+    let plan = scenario.carina(&scenario.down, &["plan", "."]);
+    assert_success("plan with published constraint input", &plan);
+    assert!(output_text(&plan).contains("name: 'child'"));
+    assert!(scenario.operations().contains("read test.resource."));
+    assert_eq!(
+        file_contents(&scenario.down.join("carina.state.json")),
+        state_before
+    );
+    assert_eq!(file_contents(&scenario.mock_state), mock_before);
+    scenario.clear_operation_log();
+    assert_success(
+        "apply with published constraint input",
+        &scenario.carina(
+            &scenario.down,
+            &["apply", "--auto-approve", "--lock=false", "."],
+        ),
+    );
+    let operations = scenario.operations();
+    assert!(operations.contains("read test.resource."), "{operations}");
+    assert!(operations.contains("create test.resource."), "{operations}");
+    let state = scenario.state();
+    let mut names = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|resource| {
+            assert_eq!(resource["current"]["kind"], "applied");
+            resource["current"]["attributes"]["name"].as_str().unwrap()
+        })
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(names, ["child", "sibling"]);
 }
 
 #[test]

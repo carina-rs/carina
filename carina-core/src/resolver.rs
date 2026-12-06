@@ -435,9 +435,9 @@ where
         resources,
         data_sources,
         compositions,
-        variables: _variables,       // Checked at the roots that consume them.
-        uses: _uses,                 // Module paths and aliases contain no value expressions.
-        module_calls: _module_calls, // Checked at the roots that consume them.
+        variables: _variables, // Unused bindings are allowed; consumers carry their values.
+        uses: _uses,           // Module paths and aliases contain no value expressions.
+        module_calls: _module_calls, // Expanded compositions retain outputs and bound constraints.
         arguments,
         attribute_params,
         export_params,
@@ -471,7 +471,13 @@ where
         resolve_data_source_refs(std::slice::from_mut(&mut source.clone()), &bindings, config)?;
     }
     for composition in compositions {
-        // Module arguments are checked at the roots that consume them.
+        // Constraints consume their bound operands even when no module body or
+        // output reads the argument. Unused arguments are not expression roots.
+        for constraint in &composition.signature.pending_constraints {
+            for (_, _, value) in constraint.expression().bound_arguments() {
+                resolve_ref_value(value, &bindings, config)?;
+            }
+        }
         for attribute in composition.signature.attributes.values() {
             if let Some(value) = attribute.value() {
                 resolve_ref_value(&value, &bindings, config)?;
