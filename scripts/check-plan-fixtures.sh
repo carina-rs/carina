@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check that every successful fixture under plan_display/ has a corresponding
-# Makefile target. Load-error fixtures are exercised only by snapshot tests.
+# Makefile target. Load-error fixtures have plan_fixture_*_fails_at_load tests.
 set -euo pipefail
 
 FIXTURES_DIR="carina-cli/tests/fixtures/plan_display"
@@ -13,6 +13,7 @@ for dir in "$FIXTURES_DIR"/*/; do
     case "$name" in
         upstream_state_unresolved | upstream_state_empty_exports | import_deferred_interpolation)
             # Strict upstream admission rejects these before displaying a plan.
+            # Covered by plan_fixture_*_fails_at_load in plan_snapshot_tests.rs.
             continue
             ;;
     esac

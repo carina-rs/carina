@@ -2214,7 +2214,7 @@ fn plan_snapshot_upstream_state() {
 
 /// Missing upstream state must fail instead of displaying unresolved values.
 #[test]
-fn plan_snapshot_upstream_state_unresolved() {
+fn plan_fixture_upstream_state_unresolved_fails_at_load() {
     let runtime = crate::test_support::TestCommandRuntime::new();
     let error = build_plan_from_fixture_name(&runtime, "upstream_state_unresolved")
         .err()
@@ -2228,7 +2228,7 @@ fn plan_snapshot_upstream_state_unresolved() {
 
 /// Missing upstream state fails before an import identifier can be displayed.
 #[test]
-fn plan_snapshot_import_deferred_interpolation() {
+fn plan_fixture_import_deferred_interpolation_fails_at_load() {
     let runtime = crate::test_support::TestCommandRuntime::new();
     let error = build_plan_from_fixture_name(&runtime, "import_deferred_interpolation")
         .err()
@@ -2242,7 +2242,7 @@ fn plan_snapshot_import_deferred_interpolation() {
 
 /// A readable upstream state with no published export must fail before display.
 #[test]
-fn plan_snapshot_upstream_state_empty_exports() {
+fn plan_fixture_upstream_state_empty_exports_fails_at_load() {
     let runtime = crate::test_support::TestCommandRuntime::new();
     let error = build_plan_from_fixture_name(&runtime, "upstream_state_empty_exports")
         .err()

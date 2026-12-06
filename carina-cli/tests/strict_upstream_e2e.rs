@@ -40,9 +40,17 @@ impl Scenario {
         for project in ["up", "down"] {
             let destination = scenario.root.join(project);
             fs::create_dir(&destination).expect("create project directory");
-            for file in ["providers.crn", "backend.crn"] {
-                fs::copy(fixture.join(project).join(file), destination.join(file))
-                    .expect("copy initialization configuration");
+            for (file, default) in [
+                ("providers.crn", "provider mock {}\n"),
+                (
+                    "backend.crn",
+                    "backend local { path = \"carina.state.json\" }\n",
+                ),
+            ] {
+                let contents = file_contents(&fixture.join(project).join(file))
+                    .unwrap_or_else(|| default.as_bytes().to_vec());
+                fs::write(destination.join(file), contents)
+                    .expect("write initialization configuration");
             }
             assert_success(
                 "carina init",
@@ -590,6 +598,16 @@ fn function_consumed_local_missing_export_stops_at_load() {
 #[test]
 fn function_in_pending_for_body_missing_export_stops_at_load() {
     consumed_missing_export_case("function_pending_for_body", "extra");
+}
+
+#[test]
+fn function_pass_through_missing_export_coalesce_plans_and_applies() {
+    reviewed_success("function_pass_through_coalesce", &["d"]);
+}
+
+#[test]
+fn function_wrapped_missing_export_coalesce_stops_at_load() {
+    reviewed_consumed_shape("function_wrapped_coalesce", "extra");
 }
 
 fn unconsumed_missing_export_control(case: &str, expected: &str) {

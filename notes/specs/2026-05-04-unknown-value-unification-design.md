@@ -216,9 +216,9 @@ because the type system guarantees the encoding cannot leak from a
 `String`.
 
 Existing tests in `carina-cli/src/plan_snapshot_tests.rs`
-(`plan_snapshot_upstream_state_unresolved`,
-`plan_snapshot_upstream_state_empty_exports`) should continue to pass
-unchanged — same display output, different internal representation.
+(`plan_fixture_upstream_state_unresolved_fails_at_load`,
+`plan_fixture_upstream_state_empty_exports_fails_at_load`) should continue to pass
+unchanged — strict upstream readiness now rejects both at load time (#4567).
 
 #### Stage 2 also includes the WASM provider boundary (lesson from #2375)
 
