@@ -85,9 +85,9 @@ use crate::error::{
 };
 use crate::plan_summary::PlanChangeSummary;
 use crate::wiring::{
-    AddressedDataSourceReadInputs, ProjectedPhase1RefreshInputs, ProviderLoad, ValidatedConfig,
-    get_provider_with_ctx, module_constraint_plan_errors, prepare_default_provider_construction,
-    read_managed_state_with_retry, refresh_loaded_orphan_with_retry,
+    ProjectedPhase1RefreshInputs, ProviderLoad, ValidatedConfig, get_provider_with_ctx,
+    prepare_default_provider_construction, read_managed_state_with_retry,
+    refresh_loaded_orphan_with_retry,
 };
 #[cfg(test)]
 use crate::wiring::{ValidatedWiring, WiringContext, read_with_retry};
@@ -2690,77 +2690,31 @@ async fn run_apply_locked_owned(
                     crate::wiring::DeferredForWarningPolicy::Print,
                 )?;
 
-            // Phase 2 uses the same addressed managed/orphan view as plan and
-            // state refresh and produces one outcome per query.
-            let phase2 = reconciled_expansion
-                .read_data_sources_phase2(AddressedDataSourceReadInputs {
-                    provider_context: ctx.provider_context(),
-                    provider: &provider,
-                    refresh_phase: Some(&refresh_phase),
-                    compositions: &parsed.compositions,
-                    data_sources: &data_sources,
-                    remote_bindings,
-                    schemas: ctx.schemas(),
+            // Share the phase-2 -> expansion -> child settlement -> differ
+            // loop with plan, including held read errors and pinned deferrals.
+            let post_expansion = crate::wiring::plan_validated_with_replacement_reads(
+                validated_config,
+                crate::wiring::LiveReplacementReadInputs {
+                    reconciled: reconciled_expansion,
                     saved_dep_bindings: &saved_dep_bindings,
-                    cancel: Some(&cancel),
-                })
-                .await?;
-            let refresh_module_constraint_errors = phase2
-                .module_constraint_error
-                .map(module_constraint_plan_errors)
-                .transpose()?
-                .flatten();
-            let data_source_values = phase2.values;
-            let prepared_expansion = reconciled_expansion.seal(data_source_values);
-
-            // carina#3132: expand same-config deferred-for loops post-refresh
-            // via the *same* `expand_same_config_deferred_for` the plan path
-            // calls (one resolution timing; plan/apply parity). Then
-            // targeted-refresh the materialized children through the same
-            // `refresh_resource_set` helper phase 1 used, so a re-apply after
-            // they were created sees their live state instead of a phantom
-            // Create. The #1844 sort constraint (expanded resources must be in
-            // the sorted/refreshed/diffed set) is honored by the re-sort
-            // inside `expand_same_config_deferred_for`.
-            //
-            // carina#3278: the expand → child-refresh → hydrate(2nd) → lift
-            // quartet runs through
-            // `expand_validated_canonical_refresh_and_lift_states` so the apply
-            // and refresh paths cannot diverge on these phases. The transition
-            // consumes the prepared addressed state into the post-expansion
-            // plan view, so leaving a phase out becomes a compile error.
-            let validated_expansion =
-                crate::wiring::expand_validated_canonical_refresh_and_lift_states(
-                    validated_config,
-                    crate::wiring::ValidatedCanonicalExpandRefreshAndLiftInputs {
-                        provider: &provider,
-                        comparison_provider: &provider,
-                        expansion: prepared_expansion,
-                        warning_policy: crate::wiring::DeferredForWarningPolicy::Print,
-                        remote_bindings,
-                        state_file: &state_file,
-                        saved_dep_bindings: &HashMap::new(),
-                        refresh_phase: &refresh_phase,
-                    },
-                )
-                .await?;
+                    refresh_phase: &refresh_phase,
+                    cancel: &cancel,
+                },
+                crate::wiring::PostExpansionPlanEnvironment {
+                    data_sources: &data_sources,
+                    provider: &provider,
+                    normalizer: &provider,
+                    provider_configs: raw_provider_configs,
+                    remote_bindings,
+                    state_file: &state_file,
+                    state_block_claims: &state_block_claims,
+                    resolved_state_block_targets: &resolved_state_block_targets,
+                    preparation_errors: None,
+                },
+                crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
+            )
+            .await?;
             drop(refresh_phase);
-            let post_expansion = validated_expansion
-                .finish_post_expansion_plan::<crate::wiring::ApplyMode>(
-                    crate::wiring::PostExpansionPlanEnvironment {
-                        data_sources: &data_sources,
-                        provider: &provider,
-                        normalizer: &provider,
-                        provider_configs: raw_provider_configs,
-                        remote_bindings,
-                        state_file: &state_file,
-                        state_block_claims: &state_block_claims,
-                        resolved_state_block_targets: &resolved_state_block_targets,
-                        preparation_errors: refresh_module_constraint_errors,
-                    },
-                    crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
-                )
-                .await?;
             let crate::wiring::PostExpansionPlan {
                 plan,
                 artifacts,

@@ -949,6 +949,7 @@ async fn post_expansion_seam_carries_non_empty_preparation_diagnostics() {
         .empty_like();
     let expansion = PostExpansionPlanView {
         data: PostExpansionPlanData {
+            type_warnings: Vec::new(),
             reference_preparation: Default::default(),
             expanded_resources,
             sorted_resources: Vec::new(),
@@ -986,10 +987,10 @@ async fn post_expansion_seam_carries_non_empty_preparation_diagnostics() {
         NonEmptyPlanErrors::try_from(vec![expected.clone()]).expect("one error is non-empty");
 
     let outcome = build_post_expansion_plan::<PlanMode, _>(
-        PostExpansionPlanInput {
-            context: &context,
+        PostExpansionPlanInput::for_fixture(
+            &context,
             expansion,
-            environment: PostExpansionPlanEnvironment {
+            PostExpansionPlanEnvironment {
                 data_sources: &[],
                 provider: &provider,
                 normalizer: &provider,
@@ -1000,7 +1001,7 @@ async fn post_expansion_seam_carries_non_empty_preparation_diagnostics() {
                 resolved_state_block_targets: &resolved_state_block_targets,
                 preparation_errors: Some(preparation_errors),
             },
-        },
+        ),
         crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
     )
     .await
@@ -10470,6 +10471,488 @@ fn resolve_data_source_refs_for_refresh_defers_folded_input_with_missing_depende
     );
 }
 
+struct ReplacementReadObservation {
+    context: PlanContext,
+    passes: usize,
+    operations: String,
+}
+
+async fn replacement_read_plan(
+    source: &str,
+    rows: &[(&str, serde_json::Value)],
+    require_existing_match: bool,
+) -> Result<ReplacementReadObservation, AppError> {
+    replacement_read_plan_with_refresh(source, rows, require_existing_match, false).await
+}
+
+async fn replacement_read_plan_with_refresh(
+    source: &str,
+    rows: &[(&str, serde_json::Value)],
+    require_existing_match: bool,
+    refresh: bool,
+) -> Result<ReplacementReadObservation, AppError> {
+    replacement_read_plan_with_provider_omissions(
+        source,
+        rows,
+        require_existing_match,
+        refresh,
+        &[],
+    )
+    .await
+}
+
+async fn replacement_read_plan_with_provider_omissions(
+    source: &str,
+    rows: &[(&str, serde_json::Value)],
+    require_existing_match: bool,
+    refresh: bool,
+    provider_omits: &[(&str, &str)],
+) -> Result<ReplacementReadObservation, AppError> {
+    let directory = tempfile::tempdir().unwrap();
+    let mock_state = directory.path().join("mock.json");
+    let operation_log = directory.path().join("operations.log");
+    let mut state = StateFile::new();
+    let mut mock_rows = serde_json::Map::new();
+    for (binding, attributes) in rows {
+        let identifier = attributes["identifier"].as_str().unwrap();
+        let mut row = carina_state::ResourceState::try_applied(
+            "test.resource",
+            test_identity(*binding),
+            "mock",
+            identifier,
+        )
+        .unwrap();
+        row.binding = Some(absolute_binding(binding));
+        for (key, value) in attributes.as_object().unwrap() {
+            row.set_persisted_attribute(key, value.clone());
+        }
+        state.upsert_resource(row).unwrap();
+        // Mock managed objects are keyed by provider identifier, not address.
+        mock_rows.insert(identifier.to_owned(), attributes.clone());
+    }
+    for (binding, attribute) in provider_omits {
+        let identifier = rows
+            .iter()
+            .find(|(row_binding, _)| row_binding == binding)
+            .unwrap()
+            .1["identifier"]
+            .as_str()
+            .unwrap();
+        mock_rows
+            .get_mut(identifier)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(*attribute);
+    }
+    std::fs::write(&mock_state, serde_json::to_vec(&serde_json::json!({
+        "version": 3,
+        "states": mock_rows,
+        "data_sources": {
+            "iam.Roles.q": {"names": ["same"], "require_existing_match": require_existing_match},
+            "iam.Roles.q3": {"names": ["same"]}
+        }
+    })).unwrap()).unwrap();
+    let runtime = crate::test_support::TestCommandRuntime::with_mock(
+        carina_provider_mock::MockBehavior {
+            observations: carina_provider_mock::MockObservations {
+                operation_log: Some(operation_log.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        carina_provider_mock::MockScope::file(mock_state).unwrap(),
+    );
+    let parsed = parse(
+        source,
+        &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+    )
+    .unwrap();
+    let configs = resolved_provider_configs(&parsed);
+    let wiring = ValidatedWiring::from_factories_for_test_with_provider_phase(
+        &runtime,
+        vec![],
+        configs.as_provider_configs(),
+    );
+    let canonical = canonical_pair(
+        &parsed,
+        parsed.resources.clone(), // allow: direct — plan-time reconciliation
+        wiring.context().schemas(),
+    );
+    let validated = ValidatedConfig::from_wiring_for_test(wiring, canonical);
+    let planned = create_plan_from_parsed_with_upstream_with_ctx(
+        validated,
+        &configs,
+        &carina_state::ObservedStateFile::for_test(Some(state)),
+        refresh,
+        ProgressSink::Human,
+        &Default::default(),
+        &StateBlockClaims::default(),
+        &crate::test_support::empty_state_block_targets(),
+        RowRequest::None,
+    )
+    .await?;
+    let passes = planned.resources().candidate_passes;
+    Ok(ReplacementReadObservation {
+        passes,
+        context: planned.into_context_for_test(),
+        operations: std::fs::read_to_string(operation_log).unwrap_or_default(),
+    })
+}
+
+fn replacement_read_old_r() -> serde_json::Value {
+    serde_json::json!({"name": "a", "replacement_key": "k1", "comment": "1", "identifier": "a-id"})
+}
+
+#[tokio::test]
+async fn data_source_replacement_loop_defers_actual_replacement() {
+    let observed = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource { name = "a" replacement_key = "k2" comment = "1" }
+let q = read mock.iam.Roles { name_regex = r.identifier }
+"#,
+        &[("r", replacement_read_old_r())],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(observed.passes, 2);
+    assert!(
+        !observed.context.plan.has_errors(),
+        "{:?}",
+        observed.context.plan.errors()
+    );
+    assert!(
+        observed
+            .context
+            .data_source_values
+            .read_states()
+            .next()
+            .is_none()
+    );
+    assert_eq!(
+        observed.context.data_source_values.deferred_reads().count(),
+        1
+    );
+    assert_eq!(
+        observed
+            .operations
+            .lines()
+            .filter(|line| *line == "read iam.Roles.q")
+            .count(),
+        1,
+        "a pinned read must never be retried in a later candidate pass"
+    );
+}
+
+#[tokio::test]
+async fn data_source_replacement_loop_unaffected_read_needs_one_candidate() {
+    let observed = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource { name = "a" replacement_key = "k2" comment = "1" }
+let q = read mock.iam.Roles { name_regex = "literal" }
+"#,
+        &[("r", replacement_read_old_r())],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        observed.passes, 1,
+        "unrelated replacements must not add a candidate pass"
+    );
+    assert_eq!(observed.context.data_source_values.read_states().count(), 1);
+    assert_eq!(
+        observed.context.data_source_values.deferred_reads().count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn data_source_replacement_loop_missing_create_only_readback_stays_plan_time() {
+    // The provider omits a create-only readback that the real differ ignores
+    // under this resource's directives. An eager attribute comparison would
+    // invent a replacement; only the actual plan can decide read deferral.
+    let observed = replacement_read_plan_with_provider_omissions(
+        r#"
+provider mock {}
+let r = mock.test.resource {
+  name = "same-name"
+  directives { ignore_changes = [name] }
+}
+let q = read mock.iam.Roles { name_regex = r.identifier }
+"#,
+        &[(
+            "r",
+            serde_json::json!({"name": "same-name", "identifier": "old-id"}),
+        )],
+        false,
+        true,
+        &[("r", "name")],
+    )
+    .await
+    .unwrap();
+    assert!(
+        !observed
+            .context
+            .plan
+            .effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Delete { .. } | Effect::Create(_))),
+        "missing create-only readback must not predict replacement: {:?}",
+        observed.context.plan.effects()
+    );
+    assert!(
+        !observed.context.plan.has_errors(),
+        "{:?}",
+        observed.context.plan.errors()
+    );
+    assert_eq!(observed.passes, 1);
+    assert_eq!(observed.context.data_source_values.read_states().count(), 1);
+    assert_eq!(
+        observed.context.data_source_values.deferred_reads().count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn data_source_replacement_loop_monotone_cascade_needs_three_candidates() {
+    let observed = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource { name = "a" replacement_key = "k2" comment = "1" }
+let q = read mock.iam.Roles { name_regex = r.identifier }
+let s = mock.test.resource { name = "s" replacement_key = q.names[0] }
+let q3 = read mock.iam.Roles { name_regex = s.identifier }
+"#,
+        &[
+            ("r", replacement_read_old_r()),
+            (
+                "s",
+                serde_json::json!({"name": "s", "replacement_key": "same", "identifier": "s-id"}),
+            ),
+        ],
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !observed.context.plan.has_errors(),
+        "{:?}",
+        observed.context.plan.errors()
+    );
+    assert_eq!(
+        observed.passes, 3,
+        "q defers first, then s replaces and q3 defers"
+    );
+    let deferred = observed
+        .context
+        .data_source_values
+        .deferred_reads()
+        .map(|(id, _)| id.identity_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(deferred, BTreeSet::from(["q", "q3"]));
+    for query in ["q", "q3"] {
+        assert_eq!(
+            observed
+                .operations
+                .lines()
+                .filter(|line| *line == format!("read iam.Roles.{query}"))
+                .count(),
+            1,
+            "deferred sets only grow; each provisional read executes once"
+        );
+    }
+}
+
+#[tokio::test]
+async fn data_source_replacement_loop_holds_and_discards_folded_read_error() {
+    let observed = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource { name = "a" replacement_key = "k2" comment = "1" }
+let q = read mock.iam.Roles { name_regex = r.replacement_key }
+"#,
+        &[("r", replacement_read_old_r())],
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(observed.passes, 2);
+    assert!(!observed.context.plan.has_errors());
+    assert_eq!(observed.context.data_source_values.read_states().count(), 0);
+    assert_eq!(
+        observed.context.data_source_values.deferred_reads().count(),
+        1
+    );
+    assert_eq!(
+        observed
+            .operations
+            .lines()
+            .filter(|line| *line == "read iam.Roles.q")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn data_source_replacement_loop_reports_held_update_error_with_original_type() {
+    let error = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource { name = "a" replacement_key = "k1" comment = "2" }
+let q = read mock.iam.Roles { name_regex = r.comment }
+"#,
+        &[("r", replacement_read_old_r())],
+        true,
+    )
+    .await
+    .err()
+    .expect("update read error must fail the plan");
+    let immediate = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource { name = "a" replacement_key = "k1" comment = "2" }
+let q = read mock.iam.Roles { name_regex = "2" }
+"#,
+        &[("r", replacement_read_old_r())],
+        true,
+    )
+    .await
+    .err()
+    .expect("literal read error must also fail the plan");
+    assert!(matches!(error, AppError::Provider(_)), "{error:?}");
+    assert!(matches!(immediate, AppError::Provider(_)), "{immediate:?}");
+    assert_eq!(
+        error.to_string(),
+        immediate.to_string(),
+        "holding must preserve the original error text and type"
+    );
+}
+
+#[tokio::test]
+async fn data_source_replacement_loop_discards_expansion_children_and_retains_apply_time_for() {
+    let observed = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource { name = "a" replacement_key = "k2" comment = "1" }
+let q = read mock.iam.Roles { name_regex = r.identifier }
+let children = for (_, item) in q.names {
+  mock.test.resource { name = "child-${item}" }
+}
+"#,
+        &[("r", replacement_read_old_r())],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(observed.passes, 2);
+    assert!(
+        !observed.context.plan.has_errors(),
+        "{:?}",
+        observed.context.plan.errors()
+    );
+    assert_eq!(
+        observed.context.sorted_resources.len(),
+        1,
+        "discarded children must not enter final desired resources"
+    );
+    let missing_upstream = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource { name = "a" replacement_key = "k2" comment = "1" }
+let q = read mock.iam.Roles { name_regex = r.identifier }
+let children = for (_, item) in q.names {
+  mock.test.resource { name = "child-${item}" }
+}
+"#,
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        observed.context.residual_deferred_for.len(),
+        missing_upstream.context.residual_deferred_for.len(),
+        "newly deferred reads use the same apply-time/residual split as missing upstreams"
+    );
+    assert!(
+        observed
+            .context
+            .plan
+            .effects()
+            .iter()
+            .any(|effect| matches!(
+                effect,
+                Effect::DeferredCreate(_) | Effect::DeferredReplace(_)
+            ))
+    );
+    assert!(
+        !observed.context.managed_current.keys().any(|id| id
+            .identity_str()
+            .is_some_and(|identity| identity.starts_with("children["))),
+        "discarded child observations must not leak into final plan state"
+    );
+}
+
+#[tokio::test]
+async fn data_source_replacement_loop_reuses_refreshed_children_across_candidates() {
+    let observed = replacement_read_plan_with_refresh(
+        r#"
+provider mock {}
+let r = mock.test.resource { name = "a" replacement_key = "k2" comment = "1" }
+let q = read mock.iam.Roles { name_regex = r.identifier }
+let q3 = read mock.iam.Roles { name_regex = "literal" }
+let children = for (_, item) in q3.names {
+  mock.test.resource { name = "child-${item}" }
+}
+"#,
+        &[
+            ("r", replacement_read_old_r()),
+            (
+                "children[0]",
+                serde_json::json!({"name": "child-same", "identifier": "child-same-id"}),
+            ),
+        ],
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(observed.passes, 2);
+    assert!(
+        !observed.context.plan.has_errors(),
+        "{:?}",
+        observed.context.plan.errors()
+    );
+    assert_eq!(
+        observed
+            .operations
+            .lines()
+            .filter(|line| *line == "read test.resource.children[0]")
+            .count(),
+        1,
+        "the same existing expansion child must be live-read only once across passes: {}",
+        observed.operations
+    );
+    assert_eq!(
+        observed
+            .context
+            .sorted_resources
+            .iter()
+            .filter(|resource| resource.id.identity_str() == Some("children[0]"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        observed.context.data_source_values.read_states().count(),
+        1,
+        "unaffected q3 stays plan-time"
+    );
+}
+
 #[test]
 fn resolve_data_source_refs_for_refresh_does_not_treat_missing_create_only_readback_as_replace() {
     use carina_core::resource::{AccessPath, DataSource};
@@ -10655,7 +11138,7 @@ fn resolve_data_source_refs_for_refresh_defers_read_chain_from_new_resource() {
 }
 
 #[test]
-fn resolve_data_source_refs_for_refresh_reads_existing_resource_even_when_replaced() {
+fn provisional_data_source_classifier_reads_existing_resource_before_plan_replacement() {
     use carina_core::resource::{AccessPath, DataSource};
 
     let mut target: Resource = Resource::with_provider("test", "Role", "target", None);
@@ -10729,12 +11212,9 @@ fn resolve_data_source_refs_for_refresh_reads_existing_resource_even_when_replac
     )
     .expect("resolution should classify refs to existing resources");
 
-    // The refresh classifier is intentionally existence-only. Predicting
-    // whether the differ will replace an existing upstream requires duplicating
-    // differ semantics for provider defaults, absent attributes, and removable
-    // fields. Refreshing the pre-replace state is ordinary plan-time staleness;
-    // apply can re-read only for reads deferred because an upstream did not
-    // exist at refresh time.
+    // This provisional classifier checks existence only; the replacement-read
+    // loop later consumes the actual differ output and pins the read to apply.
+    // No replacement prediction belongs at this pre-plan seam (carina#3666).
     assert!(
         matches!(resolved[0], DataSourceRefreshResolution::Resolved(_)),
         "read must refresh when the referenced binding already exists in state: {resolved:?}"

@@ -968,6 +968,7 @@ fn issue_4418_authored_create_first_promotion_keeps_required_by_absent() {
     let dependents = CascadeDependents::new(
         std::slice::from_ref(&child),
         ResolvedDeferredCreateTargets::default(),
+        &crate::data_source_value::DataSourceValues::empty(),
     );
     assert!(
         promote_referenced_replaces_to_cbd(&mut plan, &mut pending, &dependents, &schemas())
@@ -980,6 +981,124 @@ fn issue_4418_authored_create_first_promotion_keeps_required_by_absent() {
     );
     assert_eq!(serde_json::to_value(after).unwrap(), before);
     assert!(plan.errors().is_empty());
+}
+
+fn read_dependent_cbd_promotion(reads_at_apply: &[bool], deferred_consumer: bool) -> bool {
+    use crate::data_source_value::{DataSourceValue, DataSourceValues};
+    use crate::resource::{DataSource, DeferredDependencyTemplate, ResolvedDependencyReads};
+
+    let producer = resource(None);
+    let producer_id = producer.resolved_id();
+    let replacement = resolve_replacement(
+        ReplacementRequest::new(
+            producer.clone(),
+            NonEmptyDeletes::try_new(vec![delete(&producer)]).unwrap(),
+        ),
+        &schemas(),
+    )
+    .unwrap();
+    assert!(!replacement.is_create_first());
+    let mut pending = HashMap::from([(
+        producer_id.clone(),
+        ReplacementGroup {
+            replacement,
+            changed_create_only: ChangedCreateOnly::new(vec!["name".into()]).unwrap(),
+            cascade_ref_hints: Vec::new(),
+            consumer_updates: Default::default(),
+        },
+    )]);
+    let mut plan = Plan::new();
+    let mut sources = Vec::new();
+    let mut dependency = producer_id.clone();
+    for index in 0..reads_at_apply.len() {
+        // Folded literals still carry graph dependencies. Outcome metadata,
+        // rather than unresolved input syntax, decides whether to follow them.
+        let source = DataSource::new(
+            "Lookup",
+            crate::resource::ResourceIdentity::new(format!("q{index}")),
+        )
+        .with_attribute("input", string("folded-input"));
+        let resolved = ResolvedDataSource::from_resolved_parts(
+            source.clone().with_dependency_phase(()),
+            [dependency].into_iter().collect(),
+            Default::default(),
+        );
+        dependency = ResolvedResourceId::new(source.id.clone());
+        plan.add(Effect::Read { resource: resolved });
+        sources.push(source);
+    }
+    let values = DataSourceValues::from_data_sources(&sources, |source| {
+        let index = sources
+            .iter()
+            .position(|query| query.id == source.id)
+            .unwrap();
+        if reads_at_apply[index] {
+            DataSourceValue::deferred_to_apply(Vec::new())
+        } else {
+            DataSourceValue::read(State::existing(source.id.clone(), []))
+        }
+    });
+    let dependencies = [dependency].into_iter().collect::<ResolvedDependencies>();
+    let consumer = ResolvedResource::from_resolved_parts(
+        Resource::with_provider("mock", "Bucket", "consumer", None).with_dependency_phase(()),
+        dependencies.clone(),
+        Default::default(),
+    );
+    let targets = if deferred_consumer {
+        let payload = deferred_payload();
+        ResolvedDeferredCreateTargets(vec![CompiledDeferredCreate {
+            template: *payload.template,
+            dependencies: DeferredDependencyTemplate::from_graph(
+                dependencies.clone(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                ResolvedDependencyReads::unknown_for(&dependencies),
+            ),
+        }])
+    } else {
+        ResolvedDeferredCreateTargets::default()
+    };
+    let managed = if deferred_consumer {
+        &[][..]
+    } else {
+        std::slice::from_ref(&consumer)
+    };
+    let dependents = CascadeDependents::new(managed, targets, &values);
+    // Recording comparison passes must retain the same read phases.
+    let dependents = dependents.for_recording_run();
+    assert!(
+        promote_referenced_replaces_to_cbd(&mut plan, &mut pending, &dependents, &schemas())
+            .is_continue()
+    );
+    assert!(plan.errors().is_empty());
+    pending[&producer_id].replacement.is_create_first()
+}
+
+#[test]
+fn cbd_promotion_through_apply_time_read() {
+    for deferred_consumer in [false, true] {
+        assert!(read_dependent_cbd_promotion(&[true], deferred_consumer));
+    }
+}
+
+#[test]
+fn cbd_promotion_through_apply_time_read_chain() {
+    for deferred_consumer in [false, true] {
+        assert!(read_dependent_cbd_promotion(
+            &[true, true],
+            deferred_consumer
+        ));
+    }
+}
+
+#[test]
+fn cbd_promotion_does_not_follow_plan_time_read() {
+    for deferred_consumer in [false, true] {
+        for phases in [&[false][..], &[false, true][..], &[true, false][..]] {
+            assert!(!read_dependent_cbd_promotion(phases, deferred_consumer));
+        }
+    }
 }
 
 #[test]

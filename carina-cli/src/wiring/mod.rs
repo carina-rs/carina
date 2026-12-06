@@ -69,7 +69,9 @@
 //! }
 //! ```
 
+mod plan_reads;
 mod release_witness;
+use plan_reads::PostExpansionPlanInput;
 pub(crate) use release_witness::{ReleaseWitness, write_resource_state};
 
 use carina_core::effect::{AddressedMoves, ResolvedExplicitMove, ResolvedMovePairs};
@@ -503,6 +505,8 @@ impl PlanContext {
 pub struct ExpandedPlanContext<E> {
     context: PlanContext,
     canonical_resources: PostExpansionConfiguration<E>,
+    #[cfg(test)]
+    candidate_passes: usize,
 }
 
 impl<E> ExpandedPlanContext<E> {
@@ -510,6 +514,8 @@ impl<E> ExpandedPlanContext<E> {
         Self {
             context,
             canonical_resources,
+            #[cfg(test)]
+            candidate_passes: 1,
         }
     }
 
@@ -1110,9 +1116,19 @@ fn settle_type_checks_with_warning_policy<T, E: std::fmt::Display>(
     make_error: impl FnOnce(String) -> E,
     warning_policy: DeferredForWarningPolicy,
 ) -> Result<T, E> {
+    settle_type_checks_buffered(checks, make_error, warning_policy, None)
+}
+
+fn settle_type_checks_buffered<T, E: std::fmt::Display>(
+    checks: carina_core::validation::deferred_types::ProviderTypeCheckResult<Result<T, E>>,
+    make_error: impl FnOnce(String) -> E,
+    warning_policy: DeferredForWarningPolicy,
+    warnings: Option<&mut Vec<carina_core::parser::ParseWarning>>,
+) -> Result<T, E> {
     let mut sink = CliTypeCheckSink {
         errors: Vec::new(),
         warning_policy,
+        warnings,
     };
     let result = checks.publish(&mut sink);
     if sink.errors.is_empty() {
@@ -1134,6 +1150,7 @@ pub(crate) fn settle_upstream_admission<T>(
     let mut sink = CliTypeCheckSink {
         errors: vec![],
         warning_policy: DeferredForWarningPolicy::Print,
+        warnings: None,
     };
     match checks.publish(&mut sink) {
         Err(error) => Err(crate::error::UpstreamLoadFailure::Admission {
@@ -1145,9 +1162,10 @@ pub(crate) fn settle_upstream_admission<T>(
     }
 }
 
-struct CliTypeCheckSink {
+struct CliTypeCheckSink<'a> {
     errors: Vec<String>,
     warning_policy: DeferredForWarningPolicy,
+    warnings: Option<&'a mut Vec<carina_core::parser::ParseWarning>>,
 }
 
 /// A failed directory parse cannot establish a complete provider catalog.
@@ -1263,16 +1281,21 @@ pub(crate) fn failed_validate_configuration(
     (errors, sink.warnings, parser_warnings)
 }
 
-impl carina_core::validation::deferred_types::ProviderTypeCheckSink for CliTypeCheckSink {
+impl carina_core::validation::deferred_types::ProviderTypeCheckSink for CliTypeCheckSink<'_> {
     fn record(
         &mut self,
         diagnostic: carina_core::validation::deferred_types::ProviderTypeCheckDiagnostic,
     ) {
         match diagnostic {
             carina_core::validation::deferred_types::ProviderTypeCheckDiagnostic::Deferred(warning) => {
-                self.warning_policy.publish(|| {
-                    crate::commands::validate::print_provider_type_warning(&warning.into_warning());
-                });
+                let warning = warning.into_warning();
+                if let Some(warnings) = self.warnings.as_mut() {
+                    warnings.push(warning);
+                } else {
+                    self.warning_policy.publish(|| {
+                        crate::commands::validate::print_provider_type_warning(&warning);
+                    });
+                }
             }
             carina_core::validation::deferred_types::ProviderTypeCheckDiagnostic::UnsettledLoadedCheck(error) => self.errors.push(error.into_warning().message),
         }
@@ -3698,6 +3721,7 @@ pub fn validate_resources_with_ctx<
     let mut sink = CliTypeCheckSink {
         errors: Vec::new(),
         warning_policy: DeferredForWarningPolicy::Print,
+        warnings: None,
     };
     let mut errors = lift_validation_result(carina_core::test_utils::legacy_validate_resources(
         parsed,
@@ -3882,6 +3906,7 @@ pub fn validate_resource_ref_types_with_ctx<
     let mut sink = CliTypeCheckSink {
         errors: Vec::new(),
         warning_policy: DeferredForWarningPolicy::Print,
+        warnings: None,
     };
     let mut errors =
         match validation::validate_resource_ref_types(judged, argument_names, &bindings, &mut sink)
@@ -6845,17 +6870,9 @@ pub(crate) struct AddressedDataSourceReadInputs<'a, 'backend> {
     pub cancel: Option<&'a ShutdownToken>,
 }
 
-async fn read_addressed_data_sources_phase2(
-    addressed: &AddressedDeferredForExpansionInputs,
-    inputs: AddressedDataSourceReadInputs<'_, '_>,
-) -> Result<ReadDataSourcesPhase2, AppError> {
-    if inputs.data_sources.is_empty() {
-        return Ok(ReadDataSourcesPhase2 {
-            values: DataSourceValues::empty(),
-            module_constraint_error: None,
-        });
-    }
-
+/// The same managed/orphan binding identities serve provisional reads and
+/// read-error holding. Desired resources take precedence over historical rows.
+fn data_source_orphan_resources(addressed: &AddressedDeferredForExpansionInputs) -> Vec<Resource> {
     let mut managed_ids = addressed
         .sorted_resources
         .iter()
@@ -6882,6 +6899,23 @@ async fn read_addressed_data_sources_phase2(
         resource.binding = orphan.binding_address().cloned();
         orphan_resources.push(resource);
     }
+    orphan_resources
+}
+
+async fn read_addressed_data_sources_phase2(
+    addressed: &AddressedDeferredForExpansionInputs,
+    inputs: AddressedDataSourceReadInputs<'_, '_>,
+    error_policy: Phase2ReadErrors<'_>,
+) -> Result<ReadDataSourcesPhase2, AppError> {
+    if inputs.data_sources.is_empty() {
+        return Ok(ReadDataSourcesPhase2 {
+            values: DataSourceValues::empty(),
+            module_constraint_error: None,
+            held_errors: Vec::new(),
+        });
+    }
+
+    let orphan_resources = data_source_orphan_resources(addressed);
     let managed = addressed
         .sorted_resources
         .iter()
@@ -6907,18 +6941,12 @@ async fn read_addressed_data_sources_phase2(
             cancel: inputs.cancel,
         },
         Phase2DataSourceStart::Unread,
+        error_policy,
     )
     .await
 }
 
 impl ReconciledDeferredForExpansion {
-    pub(crate) async fn read_data_sources_phase2(
-        &self,
-        inputs: AddressedDataSourceReadInputs<'_, '_>,
-    ) -> Result<ReadDataSourcesPhase2, AppError> {
-        read_addressed_data_sources_phase2(&self.0, inputs).await
-    }
-
     /// Seal the reconciled managed/data-source/orphan snapshots into the only
     /// state accepted by deferred `for` expansion.
     pub fn seal(self, data_source_values: DataSourceValues) -> PreparedDeferredForExpansion {
@@ -6952,7 +6980,7 @@ impl AddressPreservingDeferredForExpansion {
         &self,
         inputs: AddressedDataSourceReadInputs<'_, '_>,
     ) -> Result<ReadDataSourcesPhase2, AppError> {
-        read_addressed_data_sources_phase2(&self.0, inputs).await
+        read_addressed_data_sources_phase2(&self.0, inputs, Phase2ReadErrors::Immediate).await
     }
 
     pub fn seal(
@@ -7040,6 +7068,7 @@ impl DeferredForWarningPolicy {
 
 /// Outcome of the carina#3132 post-refresh deferred-for expansion.
 pub struct DeferredForExpansion {
+    type_warnings: Vec<carina_core::parser::ParseWarning>,
     reference_preparation: carina_core::references::ReferencePreparation,
     /// The augmented, re-sorted resource set: every original resource
     /// plus the materialized loop children, topologically ordered.
@@ -7281,6 +7310,7 @@ impl children_settlement::Sealed for ApplyChildrenSettled {}
 /// `C` marker additionally prevents that seam from accepting expanded loop
 /// children before their prior-state transition has completed.
 struct PostExpansionPlanData<E> {
+    type_warnings: Vec<carina_core::parser::ParseWarning>,
     reference_preparation: carina_core::references::ReferencePreparation,
     expanded_resources: ExpandedCanonicalResources<E>,
     sorted_resources: Vec<Resource>,
@@ -7510,23 +7540,20 @@ pub(crate) async fn prepare_refreshed_desired(
             .settle_children_absent(context.schemas(), Some(refresh_phase))
             .into_plan_settled(),
     };
-    let outcome = release_witness::prepare_post_expansion_inputs::<RefreshDesiredMode, _>(
-        PostExpansionPlanInput {
-            context,
-            expansion: settled,
-            environment: PostExpansionPlanEnvironment {
-                data_sources: &data_sources,
-                provider,
-                normalizer: provider,
-                provider_configs: configs.as_provider_configs(),
-                remote_bindings,
-                state_file,
-                state_block_claims: &state_blocks.claims,
-                resolved_state_block_targets: &state_blocks.targets,
-                preparation_errors: None,
-            },
+    let outcome = plan_reads::prepare_refresh_desired(
+        context,
+        settled,
+        PostExpansionPlanEnvironment {
+            data_sources: &data_sources,
+            provider,
+            normalizer: provider,
+            provider_configs: configs.as_provider_configs(),
+            remote_bindings,
+            state_file,
+            state_block_claims: &state_blocks.claims,
+            resolved_state_block_targets: &state_blocks.targets,
+            preparation_errors: None,
         },
-        RowRequest::None,
     )
     .await?;
     match outcome {
@@ -7612,12 +7639,7 @@ impl ChildrenSettledFor<ApplyMode> for ApplyChildrenSettled {
 /// This plan-construction seam is shared by production `plan`, live `apply`,
 /// and the provider-less fixture planner. Provider behavior enters through the
 /// two traits; this seam itself has no fixture-specific branches.
-pub(crate) struct PostExpansionPlanInput<'a, E, S> {
-    pub context: &'a WiringContext,
-    pub expansion: PostExpansionPlanView<E, S>,
-    pub environment: PostExpansionPlanEnvironment<'a>,
-}
-
+#[derive(Clone)]
 pub(crate) struct PostExpansionPlanEnvironment<'a> {
     pub data_sources: &'a [DataSource],
     pub provider: &'a ProviderRouter,
@@ -7798,7 +7820,8 @@ impl<M: PostExpansionMode, R> PostExpansionOutcome<M, R> {
 
 /// Build a plan from the exact resource/state view that crossed deferred-`for`
 /// expansion.
-pub(crate) async fn build_post_expansion_plan<M: PostExpansionMode, E>(
+#[cfg(any(test, feature = "test-utils"))]
+async fn build_post_expansion_plan<M: PostExpansionMode, E>(
     input: PostExpansionPlanInput<'_, E, impl ChildrenSettledFor<M>>,
     row_request: RowRequest,
 ) -> Result<PostExpansionOutcome<M, PostExpansionConfiguration<E>>, AppError> {
@@ -7884,6 +7907,7 @@ impl<E> ValidatedConfig<PostExpansionPlanView<E, ChildrenPending>> {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl<E, S> ValidatedConfig<PostExpansionPlanView<E, S>> {
     /// Run the shared plan seam while retaining the exact wiring that validated
     /// and expanded the canonical resource pair.
@@ -7905,11 +7929,7 @@ impl<E, S> ValidatedConfig<PostExpansionPlanView<E, S>> {
         } = resources;
         let context = wiring.context();
         let outcome = build_post_expansion_plan::<M, E>(
-            PostExpansionPlanInput {
-                context,
-                expansion,
-                environment,
-            },
+            PostExpansionPlanInput::for_fixture(context, expansion, environment),
             row_request,
         )
         .await?;
@@ -7985,6 +8005,7 @@ impl PreparedDeferredForExpansion {
             wait_aliases,
         } = self.into_parts();
         let DeferredForExpansion {
+            type_warnings,
             reference_preparation,
             sorted_resources,
             residual_deferred_for,
@@ -7999,6 +8020,7 @@ impl PreparedDeferredForExpansion {
         } = expansion;
         Ok(PostExpansionPlanView {
             data: PostExpansionPlanData {
+                type_warnings,
                 reference_preparation,
                 expanded_resources,
                 sorted_resources,
@@ -8209,7 +8231,8 @@ async fn expand_same_config_deferred_for_target<E: Clone, T: DeferredExpansionTa
     provider: &ProviderRouter,
     identity_context: &WiringContext,
 ) -> Result<DeferredForExpansion, AppError> {
-    crate::wiring::settle_type_checks_with_warning_policy(
+    let mut type_warnings = Vec::new();
+    let mut expansion = crate::wiring::settle_type_checks_buffered(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
             identity_context.provider_context(),
             async |session| {
@@ -8225,6 +8248,7 @@ async fn expand_same_config_deferred_for_target<E: Clone, T: DeferredExpansionTa
                     let printed_warnings = warning_policy == DeferredForWarningPolicy::Print
                         && parsed.print_warnings();
                     return Ok(DeferredForExpansion {
+                        type_warnings: Vec::new(),
                         reference_preparation,
                         sorted_resources: sorted_resources.to_vec(),
                         residual_deferred_for: parsed.deferred_for_expressions().empty_like(),
@@ -8348,6 +8372,7 @@ async fn expand_same_config_deferred_for_target<E: Clone, T: DeferredExpansionTa
                 );
 
                 Ok(DeferredForExpansion {
+                    type_warnings: Vec::new(),
                     reference_preparation,
                     sorted_resources: resorted,
                     residual_deferred_for,
@@ -8365,7 +8390,15 @@ async fn expand_same_config_deferred_for_target<E: Clone, T: DeferredExpansionTa
         .await,
         AppError::Validation,
         warning_policy,
-    )
+        Some(&mut type_warnings),
+    )?;
+    if warning_policy == DeferredForWarningPolicy::Print {
+        for warning in type_warnings.drain(..) {
+            crate::commands::validate::print_provider_type_warning(&warning);
+        }
+    }
+    expansion.type_warnings = type_warnings;
+    Ok(expansion)
 }
 
 /// Unit-test adapter for focused expansion fixtures that predate the
@@ -8484,24 +8517,6 @@ pub(crate) struct ValidatedExpandRefreshAndLiftInputs<
     pub refresh_phase: &'a RefreshPhase<'backend>,
 }
 
-/// Canonical apply expansion inputs. The prepared expansion is consumed so its
-/// addressed state cannot be paired with a different expanded resource view.
-pub(crate) struct ValidatedCanonicalExpandRefreshAndLiftInputs<
-    'a,
-    'backend,
-    P: HostProvider + HostNormalizer,
-> {
-    pub provider: &'a P,
-    pub comparison_provider: &'a ProviderRouter,
-    pub expansion: PreparedDeferredForExpansion,
-    pub warning_policy: DeferredForWarningPolicy,
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
-    pub state_file: &'a Option<StateFile>,
-    pub saved_dep_bindings:
-        &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
-    pub refresh_phase: &'a RefreshPhase<'backend>,
-}
-
 /// Run the expand → child-refresh → hydrate → lift quartet in
 /// lock-step for address-preserving raw-file state refresh.
 async fn expand_refresh_and_lift_states<E: Clone, P: HostProvider + HostNormalizer>(
@@ -8522,74 +8537,84 @@ async fn expand_refresh_and_lift_states<E: Clone, P: HostProvider + HostNormaliz
     finish_expanded_refresh_state(expansion, inputs).await
 }
 
-/// Run the expand → child-refresh → hydrate → lift quartet in lock-step for a
-/// canonical live-plan or live-apply resource pair.
-///
-/// The returned validated owner contains the complete post-expansion plan
-/// view, so the refreshed state and resource order cannot be recombined by its
-/// caller.
-pub(crate) async fn expand_validated_canonical_refresh_and_lift_states<
-    E: Clone,
-    P: HostProvider + HostNormalizer,
->(
+/// Live apply retains its validated owner through the same replacement-read
+/// loop used by `plan`. Child settlement remains live-or-absent, never cached.
+pub(crate) struct LiveReplacementReadInputs<'a, 'backend> {
+    pub reconciled: ReconciledDeferredForExpansion,
+    pub saved_dep_bindings:
+        &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
+    pub refresh_phase: &'a RefreshPhase<'backend>,
+    pub cancel: &'a ShutdownToken,
+}
+
+pub(crate) async fn plan_validated_with_replacement_reads<E: Clone>(
     validated: ValidatedConfig<CanonicalResourcePair<E>>,
-    inputs: ValidatedCanonicalExpandRefreshAndLiftInputs<'_, '_, P>,
-) -> Result<ValidatedConfig<PostExpansionPlanView<E, ApplyChildrenSettled>>, AppError> {
+    inputs: LiveReplacementReadInputs<'_, '_>,
+    environment: PostExpansionPlanEnvironment<'_>,
+    row_request: RowRequest,
+) -> Result<PostExpansionOutcome<ApplyMode, ValidatedConfig<PostExpansionConfiguration<E>>>, AppError>
+{
     let ValidatedConfig {
-        wiring,
-        resources: canonical_resources,
-        config_state: _,
+        wiring, resources, ..
     } = validated;
-    let ValidatedCanonicalExpandRefreshAndLiftInputs {
-        provider,
-        comparison_provider,
-        expansion,
-        warning_policy,
-        remote_bindings,
-        state_file,
-        saved_dep_bindings,
-        refresh_phase,
-    } = inputs;
-    let resources = {
-        let identity_context = wiring.context();
-        let schemas = identity_context.schemas();
-        canonical_resources
-            .try_map_async_preserving_binding_use_resolution(|canonical_resources| async move {
-                let pending = expansion
-                    .expand_for_plan(
-                        canonical_resources,
-                        identity_context,
-                        remote_bindings,
-                        warning_policy,
-                        comparison_provider,
-                    )
-                    .await?;
-                let settled = if let Some(state_file) = state_file.as_ref() {
-                    pending
-                        .settle_children_live(LiveExpandedChildrenInputs {
-                            provider,
-                            state_file,
-                            saved_dep_bindings,
-                            refresh_phase,
-                            schemas,
-                            normalizer: provider,
-                        })
-                        .await?
-                        .into_apply_settled()
-                } else {
-                    pending
-                        .settle_children_absent(schemas, Some(refresh_phase))
-                        .into_apply_settled()
-                };
-                Ok::<_, AppError>(settled)
-            })
-            .await?
+    let ValidationReady {
+        inner: canonical,
+        origin,
+        provider_plan,
+    } = resources;
+    let context = wiring.context();
+    let child_saved_dep_bindings = HashMap::new();
+    let compositions = canonical.parsed().compositions.clone();
+    let reads = AddressedDataSourceReadInputs {
+        provider_context: context.provider_context(),
+        provider: environment.provider,
+        refresh_phase: Some(inputs.refresh_phase),
+        compositions: &compositions,
+        data_sources: environment.data_sources,
+        remote_bindings: environment.remote_bindings,
+        schemas: context.schemas(),
+        saved_dep_bindings: inputs.saved_dep_bindings,
+        cancel: Some(inputs.cancel),
     };
-    Ok(ValidatedConfig {
-        wiring,
-        resources,
-        config_state: std::marker::PhantomData,
-    })
+    let refresh_phase = inputs.refresh_phase;
+    let loop_plan = plan_reads::plan_with_replacement_reads::<ApplyMode, E, _, _, _>(
+        context,
+        canonical,
+        inputs.reconciled,
+        reads,
+        environment.clone(),
+        row_request,
+        |pending| async {
+            Ok(match environment.state_file.as_ref() {
+                Some(state_file) => pending
+                    .settle_children_live(LiveExpandedChildrenInputs {
+                        provider: environment.provider,
+                        normalizer: environment.normalizer,
+                        state_file,
+                        saved_dep_bindings: &child_saved_dep_bindings,
+                        refresh_phase,
+                        schemas: context.schemas(),
+                    })
+                    .await?
+                    .into_apply_settled(),
+                None => pending
+                    .settle_children_absent(context.schemas(), Some(refresh_phase))
+                    .into_apply_settled(),
+            })
+        },
+    )
+    .await?;
+    Ok(loop_plan
+        .outcome
+        .map_expanded_resources(|inner| ValidatedConfig {
+            wiring,
+            resources: ValidationReady {
+                inner,
+                origin,
+                provider_plan,
+            },
+            config_state: std::marker::PhantomData,
+        }))
 }
 
 async fn settle_expanded_children_live<E>(
@@ -8763,6 +8788,7 @@ async fn finish_expanded_refresh_state<
     inputs: ExpandRefreshAndLiftInputs<'_, '_, P, E>,
 ) -> Result<Vec<Resource>, AppError> {
     let DeferredForExpansion {
+        type_warnings: _,
         reference_preparation: _,
         sorted_resources,
         residual_deferred_for: _,
@@ -9043,10 +9069,14 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
             .reconcile_addresses(color_mode, parsed, DeferredForWarningPolicy::Print)?
     };
 
-    // Phase 2 is unconditional: `--refresh=false` skips only managed-resource
-    // refresh. Data sources are queries and are always read for this plan.
-    let phase2 = reconciled_expansion
-        .read_data_sources_phase2(AddressedDataSourceReadInputs {
+    // Phase 2 is unconditional even for --refresh=false. The shared ascending
+    // loop alone turns actual replacements into pinned apply-time reads.
+    let child_saved_dep_bindings = HashMap::new();
+    let loop_plan = plan_reads::plan_with_replacement_reads::<PlanMode, E, _, _, _>(
+        ctx,
+        canonical_resources.clone(),
+        reconciled_expansion,
+        AddressedDataSourceReadInputs {
             provider_context: ctx.provider_context(),
             provider: &provider,
             refresh_phase: refresh_phase.as_ref(),
@@ -9056,74 +9086,49 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
             schemas: ctx.schemas(),
             saved_dep_bindings: &saved_dep_bindings,
             cancel: None,
-        })
-        .await?;
-    let refresh_module_constraint_errors = phase2
-        .module_constraint_error
-        .map(module_constraint_plan_errors)
-        .transpose()?
-        .flatten();
-    let data_source_values = phase2.values;
-    let prepared_expansion = reconciled_expansion.seal(data_source_values);
-
-    // Expansion yields a pending child-state witness. The plan seam accepts
-    // only the settled witness produced by one of the three exhaustive prior-
-    // state transitions below.
-    let pending_expansion = prepared_expansion
-        .expand_for_plan(
-            canonical_resources,
-            ctx,
+        },
+        PostExpansionPlanEnvironment {
+            data_sources: &data_sources,
+            provider: &provider,
+            normalizer: &provider,
+            provider_configs: raw_provider_configs,
             remote_bindings,
-            DeferredForWarningPolicy::Print,
-            &provider,
-        )
-        .await?;
-    let child_saved_dep_bindings = HashMap::new();
-    let plan_expansion = match (refresh_phase.as_ref(), state_file.as_ref()) {
-        (Some(refresh_phase), Some(state_file)) => pending_expansion
-            .settle_children_live(LiveExpandedChildrenInputs {
-                provider: &provider,
-                normalizer: &provider,
-                state_file,
-                saved_dep_bindings: &child_saved_dep_bindings,
-                refresh_phase,
-                schemas: ctx.schemas(),
-            })
-            .await?
-            .into_plan_settled(),
-        (None, Some(state_file)) => pending_expansion
-            .settle_children_from_cache(CachedExpandedChildrenInputs {
-                normalizer: &provider,
-                state_file,
-                schemas: ctx.schemas(),
-            })
-            .await?
-            .into_plan_settled(),
-        (_, None) => pending_expansion
-            .settle_children_absent(ctx.schemas(), refresh_phase.as_ref())
-            .into_plan_settled(),
-    };
-
-    drop(refresh_phase);
-    let outcome = build_post_expansion_plan::<PlanMode, E>(
-        PostExpansionPlanInput {
-            context: ctx,
-            expansion: plan_expansion,
-            environment: PostExpansionPlanEnvironment {
-                data_sources: &data_sources,
-                provider: &provider,
-                normalizer: &provider,
-                provider_configs: raw_provider_configs,
-                remote_bindings,
-                state_file,
-                state_block_claims,
-                resolved_state_block_targets,
-                preparation_errors: refresh_module_constraint_errors,
-            },
+            state_file,
+            state_block_claims,
+            resolved_state_block_targets,
+            preparation_errors: None,
         },
         row_request,
+        |pending_expansion| async {
+            Ok(match (refresh_phase.as_ref(), state_file.as_ref()) {
+                (Some(refresh_phase), Some(state_file)) => pending_expansion
+                    .settle_children_live(LiveExpandedChildrenInputs {
+                        provider: &provider,
+                        normalizer: &provider,
+                        state_file,
+                        saved_dep_bindings: &child_saved_dep_bindings,
+                        refresh_phase,
+                        schemas: ctx.schemas(),
+                    })
+                    .await?
+                    .into_plan_settled(),
+                (None, Some(state_file)) => pending_expansion
+                    .settle_children_from_cache(CachedExpandedChildrenInputs {
+                        normalizer: &provider,
+                        state_file,
+                        schemas: ctx.schemas(),
+                    })
+                    .await?
+                    .into_plan_settled(),
+                (_, None) => pending_expansion
+                    .settle_children_absent(ctx.schemas(), refresh_phase.as_ref())
+                    .into_plan_settled(),
+            })
+        },
     )
     .await?;
+    drop(refresh_phase);
+    let outcome = loop_plan.outcome;
     let (artifacts, plan, sorted_resources, unresolved_resources) = match outcome {
         PostExpansionOutcome::Planned(PostExpansionPlan {
             plan,
@@ -9161,7 +9166,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
         wait_aliases: _,
     } = artifacts;
     let expansion_trace = expanded_resources.parsed().expansion_trace.clone();
-    Ok(ExpandedPlanContext::new(
+    let result = ExpandedPlanContext::new(
         PlanContext {
             plan,
             provider,
@@ -9186,7 +9191,13 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
             expansion_trace,
         },
         expanded_resources,
-    ))
+    );
+    #[cfg(test)]
+    let result = ExpandedPlanContext {
+        candidate_passes: loop_plan.passes,
+        ..result
+    };
+    Ok(result)
 }
 
 fn resolved_state_row_id(
@@ -10132,6 +10143,33 @@ pub async fn read_data_source_with_retry(
     schemas: &carina_core::schema::SchemaRegistry,
     session: &ValidationProviderCatalog<'_>,
 ) -> Result<State, AppError> {
+    read_data_source_with_retry_observing(
+        provider,
+        resource,
+        bindings,
+        module_gate,
+        schemas,
+        session,
+        |delay| {
+            eprintln!(
+                "  Transient error reading {}, retrying in {}s...",
+                resource.id,
+                delay.as_secs()
+            )
+        },
+    )
+    .await
+}
+
+async fn read_data_source_with_retry_observing(
+    provider: &dyn HostProvider,
+    resource: &carina_core::resource::DataSource,
+    bindings: &ResolvedBindings,
+    module_gate: &carina_core::executor::ModuleConstraintGate,
+    schemas: &carina_core::schema::SchemaRegistry,
+    session: &ValidationProviderCatalog<'_>,
+    on_retry: impl FnMut(Duration),
+) -> Result<State, AppError> {
     let preparation = carina_core::executor::DataSourcePreparationContext::new(
         bindings,
         module_gate,
@@ -10140,7 +10178,7 @@ pub async fn read_data_source_with_retry(
     );
     let ready = carina_core::executor::prepare_data_source_query(resource.clone(), &preparation)
         .map_err(|source| AppError::from_resource_preparation(resource.id.clone(), source))?;
-    carina_core::executor::read_data_source_with_retry(provider, &ready)
+    carina_core::executor::read_data_source_with_retry_observed(provider, &ready, on_retry)
         .await
         .map_err(AppError::Provider)
 }
@@ -10178,6 +10216,45 @@ pub(crate) struct ReadDataSourcesInputs<'a, 'backend> {
 enum Phase2DataSourceBindings<'a> {
     Unread(&'a [DataSource]),
     Outcomes(&'a DataSourceValues),
+}
+
+#[derive(Default)]
+enum Phase2ReadErrors<'a> {
+    #[default]
+    Immediate,
+    HoldForExistingManaged {
+        eligible: &'a HashSet<ResourceId>,
+        retry_notices: &'a std::sync::Mutex<Vec<(ResourceId, Duration)>>,
+    },
+}
+
+impl Phase2ReadErrors<'_> {
+    fn holds(&self, id: &ResourceId) -> bool {
+        match self {
+            Self::Immediate => false,
+            Self::HoldForExistingManaged { eligible, .. } => eligible.contains(id),
+        }
+    }
+
+    fn note_retry(&self, id: &ResourceId, delay: Duration) {
+        match self {
+            Self::HoldForExistingManaged {
+                eligible,
+                retry_notices,
+            } if eligible.contains(id) => {
+                retry_notices
+                    .lock()
+                    .expect("phase-2 retry notice lock")
+                    .push((id.clone(), delay));
+            }
+            Self::Immediate | Self::HoldForExistingManaged { .. } => {
+                eprintln!(
+                    "  Transient error reading {id}, retrying in {}s...",
+                    delay.as_secs()
+                );
+            }
+        }
+    }
 }
 
 enum Phase2DataSourceStart {
@@ -10238,6 +10315,14 @@ impl<'a> ManagedCurrentView<'a> {
 pub(crate) struct ReadDataSourcesPhase2 {
     pub values: DataSourceValues,
     pub module_constraint_error: Option<carina_core::executor::ModuleConstraintGateError>,
+    // Tentative unavailable outcomes are internal to planning, never serialized.
+    held_errors: Vec<(ResourceId, AppError)>,
+}
+
+struct Phase2DataSourceRead {
+    id: ResourceId,
+    value: DataSourceValue,
+    held_error: Option<AppError>,
 }
 
 /// Post-expansion inputs for resuming the shared phase-2 fixpoint. Existing
@@ -10267,6 +10352,7 @@ pub(crate) async fn read_expanded_data_sources_phase2(
         return Ok(ReadDataSourcesPhase2 {
             values,
             module_constraint_error: None,
+            held_errors: Vec::new(),
         });
     }
     let managed = inputs.managed.iter().collect::<Vec<_>>();
@@ -10289,12 +10375,16 @@ pub(crate) async fn read_expanded_data_sources_phase2(
             cancel: inputs.cancel,
         },
         Phase2DataSourceStart::Outcomes(values),
+        Phase2ReadErrors::Immediate,
     )
     .await
 }
 
 impl ReadDataSourcesPhase2 {
     pub fn into_values(self) -> Result<DataSourceValues, AppError> {
+        if let Some((_, error)) = self.held_errors.into_iter().next() {
+            return Err(error);
+        }
         if let Some(error) = self.module_constraint_error {
             return Err(AppError::from(error));
         }
@@ -10415,8 +10505,15 @@ fn relevant_compositions_for_data_source_reads(
 async fn read_data_sources_phase2_to_fixpoint(
     inputs: ReadDataSourcesInputs<'_, '_>,
     start: Phase2DataSourceStart,
+    error_policy: Phase2ReadErrors<'_>,
 ) -> Result<ReadDataSourcesPhase2, AppError> {
-    crate::wiring::settle_type_checks(
+    let warning_policy = match error_policy {
+        Phase2ReadErrors::Immediate => DeferredForWarningPolicy::Print,
+        // Stable plan preparation rechecks these same inputs and publishes its
+        // own warnings. Provisional reads must leave no discarded diagnostics.
+        Phase2ReadErrors::HoldForExistingManaged { .. } => DeferredForWarningPolicy::Suppress,
+    };
+    crate::wiring::settle_type_checks_with_warning_policy(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
             inputs.provider_context,
             async |session| {
@@ -10428,9 +10525,11 @@ async fn read_data_sources_phase2_to_fixpoint(
                     return Ok(ReadDataSourcesPhase2 {
                         values,
                         module_constraint_error: None,
+                        held_errors: Vec::new(),
                     });
                 }
 
+                let mut held_errors = Vec::new();
                 let mut values = match start {
                     Phase2DataSourceStart::Unread => {
                         let initial = read_data_sources_phase2_pass(
@@ -10438,11 +10537,13 @@ async fn read_data_sources_phase2_to_fixpoint(
                             inputs.data_sources,
                             Phase2DataSourceBindings::Unread(inputs.data_sources),
                             session,
+                            &error_policy,
                         )
                         .await?;
                         if initial.module_constraint_error.is_some() {
                             return Ok(initial);
                         }
+                        held_errors.extend(initial.held_errors);
                         initial.values
                     }
                     Phase2DataSourceStart::Outcomes(values) => values,
@@ -10452,14 +10553,16 @@ async fn read_data_sources_phase2_to_fixpoint(
                     let deferred_ids = values
                         .iter()
                         .filter_map(|(data_source, value)| {
-                            matches!(value, DataSourceValue::DeferredToApply(_))
-                                .then_some(data_source.id.clone())
+                            (matches!(value, DataSourceValue::DeferredToApply(_))
+                                && !held_errors.iter().any(|(id, _)| id == &data_source.id))
+                            .then_some(data_source.id.clone())
                         })
                         .collect::<HashSet<_>>();
                     if deferred_ids.is_empty() {
                         return Ok(ReadDataSourcesPhase2 {
                             values,
                             module_constraint_error: None,
+                            held_errors,
                         });
                     }
                     let retry_data_sources = inputs
@@ -10473,12 +10576,15 @@ async fn read_data_sources_phase2_to_fixpoint(
                         &retry_data_sources,
                         Phase2DataSourceBindings::Outcomes(&values),
                         session,
+                        &error_policy,
                     )
                     .await?;
+                    held_errors.extend(retry.held_errors);
                     if let Some(error) = retry.module_constraint_error {
                         return Ok(ReadDataSourcesPhase2 {
                             values,
                             module_constraint_error: Some(error),
+                            held_errors,
                         });
                     }
                     let read_states = retry.values.read_states_map();
@@ -10486,6 +10592,7 @@ async fn read_data_sources_phase2_to_fixpoint(
                         return Ok(ReadDataSourcesPhase2 {
                             values,
                             module_constraint_error: None,
+                            held_errors,
                         });
                     }
                     values
@@ -10496,6 +10603,7 @@ async fn read_data_sources_phase2_to_fixpoint(
         )
         .await,
         AppError::Validation,
+        warning_policy,
     )
 }
 
@@ -10506,11 +10614,13 @@ async fn read_data_sources_phase2_pass(
     data_sources: &[DataSource],
     data_source_bindings: Phase2DataSourceBindings<'_>,
     session: &ValidationProviderCatalog<'_>,
+    error_policy: &Phase2ReadErrors<'_>,
 ) -> Result<ReadDataSourcesPhase2, AppError> {
     if data_sources.is_empty() {
         return Ok(ReadDataSourcesPhase2 {
             values: DataSourceValues::empty(),
             module_constraint_error: None,
+            held_errors: Vec::new(),
         });
     }
     let bindings = data_source_refresh_bindings_from_refs(
@@ -10560,64 +10670,93 @@ async fn read_data_sources_phase2_pass(
         return Ok(ReadDataSourcesPhase2 {
             values: collect_data_source_values(data_sources, values_by_id)?,
             module_constraint_error: Some(error),
+            held_errors: Vec::new(),
         });
     }
 
-    let results: Vec<Result<Option<(ResourceId, DataSourceValue)>, AppError>> =
-        stream::iter(resolutions)
-            .map(|resolution| {
-                let bindings = &bindings;
-                let module_gate = &module_gate;
-                async move {
-                    if inputs
-                        .cancel
-                        .is_some_and(|cancel| !matches!(cancel.phase(), ShutdownPhase::Running))
-                    {
-                        return Ok(None);
-                    }
-                    match resolution {
-                        DataSourceRefreshResolution::DeferredToApply {
-                            resource,
-                            unresolved,
-                        } => Ok(Some((
-                            resource.id,
-                            DataSourceValue::deferred_to_apply(unresolved),
-                        ))),
-                        DataSourceRefreshResolution::Resolved(resource) => {
-                            let progress = inputs
-                                .refresh_phase
-                                .map(|refresh_phase| refresh_phase.begin(&resource.id));
-                            let mut state = read_data_source_with_retry(
-                                inputs.provider,
-                                &resource,
-                                bindings,
-                                module_gate,
-                                inputs.schemas,
-                                session,
-                            )
-                            .await?;
-                            if let Some(dependencies) =
-                                inputs.saved_dep_bindings.get(&resource.id).cloned()
-                            {
-                                state.dependency_bindings = dependencies;
+    let results: Vec<Result<Option<Phase2DataSourceRead>, AppError>> = stream::iter(resolutions)
+        .map(|resolution| {
+            let bindings = &bindings;
+            let module_gate = &module_gate;
+            async move {
+                if inputs
+                    .cancel
+                    .is_some_and(|cancel| !matches!(cancel.phase(), ShutdownPhase::Running))
+                {
+                    return Ok(None);
+                }
+                match resolution {
+                    DataSourceRefreshResolution::DeferredToApply {
+                        resource,
+                        unresolved,
+                    } => Ok(Some(Phase2DataSourceRead {
+                        id: resource.id,
+                        value: DataSourceValue::deferred_to_apply(unresolved),
+                        held_error: None,
+                    })),
+                    DataSourceRefreshResolution::Resolved(resource) => {
+                        let progress = inputs
+                            .refresh_phase
+                            .map(|refresh_phase| refresh_phase.begin(&resource.id));
+                        let state = read_data_source_with_retry_observing(
+                            inputs.provider,
+                            &resource,
+                            bindings,
+                            module_gate,
+                            inputs.schemas,
+                            session,
+                            |delay| error_policy.note_retry(&resource.id, delay),
+                        )
+                        .await;
+                        let mut state = match state {
+                            Ok(state) => state,
+                            Err(error) if error_policy.holds(&resource.id) => {
+                                let source = data_sources
+                                    .iter()
+                                    .find(|source| source.id == resource.id)
+                                    .expect("phase-2 resolution retains configured id");
+                                return Ok(Some(Phase2DataSourceRead {
+                                    id: resource.id,
+                                    value: DataSourceValue::deferred_to_apply(
+                                        unresolved_data_source_inputs(source),
+                                    ),
+                                    held_error: Some(error),
+                                }));
                             }
-                            if let Some(progress) = progress {
-                                progress.finish();
-                            }
-                            Ok(Some((
-                                resource.id,
-                                DataSourceValue::read(state.to_snapshot()),
-                            )))
+                            Err(error) => return Err(error),
+                        };
+                        if let Some(dependencies) =
+                            inputs.saved_dep_bindings.get(&resource.id).cloned()
+                        {
+                            state.dependency_bindings = dependencies;
                         }
+                        if let Some(progress) = progress {
+                            progress.finish();
+                        }
+                        Ok(Some(Phase2DataSourceRead {
+                            id: resource.id,
+                            value: DataSourceValue::read(state.to_snapshot()),
+                            held_error: None,
+                        }))
                     }
                 }
-            })
-            .buffer_unordered(5)
-            .collect()
-            .await;
+            }
+        })
+        .buffer_unordered(5)
+        .collect()
+        .await;
     let mut values_by_id = HashMap::with_capacity(results.len());
+    let mut held_errors = Vec::new();
     for result in results {
-        if let Some((id, value)) = result? {
+        if let Some(Phase2DataSourceRead {
+            id,
+            value,
+            held_error,
+        }) = result?
+        {
+            if let Some(error) = held_error {
+                held_errors.push((id.clone(), error));
+            }
             values_by_id.insert(id, value);
         }
     }
@@ -10631,6 +10770,7 @@ async fn read_data_sources_phase2_pass(
     Ok(ReadDataSourcesPhase2 {
         values: collect_data_source_values(data_sources, values_by_id)?,
         module_constraint_error: None,
+        held_errors,
     })
 }
 
@@ -10862,14 +11002,11 @@ fn deferred_data_source_inputs<S, D>(
     (reference_requires_defer || recorded_dependency_requires_defer).then_some(inputs)
 }
 
-/// Data-source refresh classification is intentionally based on existence,
-/// not predicted plan mutations. If a referenced managed binding already has
-/// an existing state row, refresh may read it even when the current plan later
-/// replaces that resource; that pre-replace staleness is normal plan-time
-/// staleness and apply-time dependency execution can re-read when a read was
-/// deferred for a genuinely missing upstream. Re-deriving replacement decisions
-/// here duplicates differ semantics such as provider defaults and removable
-/// attributes, and has caused false deferrals after successful applies.
+/// The provisional classifier checks existence only. Actual replacements are
+/// handled by the ascending read/plan loop, using the differ's finished plan.
+/// Predicting replacements here duplicated provider/default/removal semantics
+/// and caused false deferrals (carina#3666). State refresh has no plan and uses
+/// only this existence rule; in-place updates keep plan-time reads.
 fn managed_resource_is_missing_from_state(
     resource: &Resource,
     managed_current: ManagedCurrentView<'_>,

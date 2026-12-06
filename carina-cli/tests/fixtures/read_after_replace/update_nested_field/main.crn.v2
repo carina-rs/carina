@@ -1,6 +1,0 @@
-let r = mock.test.resource {
-  name            = "a"
-  comment         = "1"
-  replacement_key = "k1"
-  lifecycle_configuration = { transition = { storage_class = "2" } }
-}

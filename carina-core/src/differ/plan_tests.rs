@@ -687,6 +687,7 @@ fn import_replacement_suppresses_only_the_matching_provider_instance() {
                 )
                 .1,
             ),
+            &crate::data_source_value::DataSourceValues::empty(),
         ),
         &[],
         &ProviderRouter::new(),

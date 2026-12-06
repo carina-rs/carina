@@ -1,2 +1,0 @@
-let m = use { source = "./mod" }
-m { n = r.comment }

@@ -7,10 +7,10 @@
         "unmatched"
       ],
       "names_by_name_regex": {
-        "1": [
+        "a-id": [
           "old"
         ],
-        "2": [
+        "a-v2-id": [
           "new"
         ]
       }

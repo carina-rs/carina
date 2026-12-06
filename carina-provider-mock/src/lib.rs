@@ -1847,6 +1847,12 @@ impl Provider for MockProvider {
 
     /// A seeded `names_by_name_regex` map selects `names` by the actual input.
     /// Unmatched inputs keep the seeded `names`; the control map is not returned.
+    /// With `require_existing_match: true`, `name_regex` must exactly equal a
+    /// currently persisted managed object's `identifier`, `comment`, or
+    /// `replacement_key` string (no regex matching). Otherwise the read returns
+    /// NotFound. This models a lookup that fails for a new value until an
+    /// upstream create/update publishes it. Data-source seeds are not searched,
+    /// and the flag is never returned as an output.
     fn read_data_source(
         &self,
         resource: &carina_core::provider::ProviderReadyDataSource,
@@ -1868,6 +1874,30 @@ impl Provider for MockProvider {
                     .await?
                 {
                     Some(mut attributes) => {
+                        if attributes.remove("require_existing_match")
+                            == Some(Value::Concrete(ConcreteValue::Bool(true)))
+                        {
+                            let state_guard = self.lock_state_file()?;
+                            let states = state_guard.load_states_for_operation()?;
+                            let found = name_regex.as_deref().is_some_and(|input| {
+                                states.states.values().any(|attrs| {
+                                    ["identifier", "comment", "replacement_key"]
+                                        .iter()
+                                        .any(|key| {
+                                            matches!(
+                                                attrs.get(*key).and_then(PersistedValue::decode),
+                                                Some(Value::Concrete(ConcreteValue::String(value)))
+                                                    if value.expose_plaintext() == input
+                                            )
+                                        })
+                                })
+                            });
+                            if !found {
+                                return Err(ProviderError::not_found(
+                                    "mock data-source name_regex has no existing managed value match",
+                                ));
+                            }
+                        }
                         if let Some(Value::Concrete(ConcreteValue::Map(names_by_name_regex))) =
                             attributes.remove("names_by_name_regex")
                             && let Some(names) = name_regex
@@ -2441,6 +2471,122 @@ mod tests {
             );
             assert!(!result.attributes.contains_key("names_by_name_regex"));
         }
+    }
+
+    #[tokio::test]
+    async fn data_source_require_existing_match_tracks_current_managed_values() {
+        fn ready(
+            identity: &'static str,
+            input: &str,
+        ) -> carina_core::provider::ProviderReadyDataSource {
+            let source = carina_core::resource::DataSource::with_provider(
+                "mock",
+                "iam.Roles",
+                identity,
+                None,
+            )
+            .with_attribute("name_regex", string_value(input));
+            let bindings = carina_core::binding_index::ResolvedBindings::default();
+            let gate = carina_core::executor::ModuleConstraintGate::from_live_compositions(&[]);
+            let schemas = fixture_schemas();
+            carina_core::validation::deferred_types::with_session_for_test(
+                &carina_core::parser::LoadedProviderContext::empty_for_test(),
+                |type_checks| {
+                    let context = carina_core::executor::ProviderPreparationContext::for_test(
+                        &bindings,
+                        &gate,
+                        &[],
+                        &carina_core::provider::NoopNormalizer,
+                        &schemas,
+                        type_checks,
+                    );
+                    carina_core::executor::prepare_provider_ready_data_source(source, &context)
+                        .unwrap()
+                },
+            )
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let state_file = temp.path().join("mock-state.json");
+        fs::write(
+            &state_file,
+            serde_json::json!({
+                "version": 3,
+                "states": {},
+                "data_sources": {
+                    "iam.Roles.q": {
+                        "names": ["fallback"],
+                        "require_existing_match": true,
+                        "names_by_name_regex": {"2": ["new"]},
+                        "comment": "2"
+                    },
+                    "iam.Roles.permissive": {"names": ["unchanged"]}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let provider = ConfiguredBuiltinMock::new(
+            MockBehavior::default(),
+            MockScope::file(state_file).unwrap(),
+        )
+        .create_provider();
+        // Neither an absent object nor another data-source output is a match.
+        assert!(
+            provider
+                .read_data_source(&ready("q", "a-id"))
+                .await
+                .is_err()
+        );
+        assert!(provider.read_data_source(&ready("q", "2")).await.is_err());
+        assert!(
+            provider
+                .read_data_source(&ready("permissive", "missing"))
+                .await
+                .is_ok()
+        );
+
+        let resource = Resource::with_provider("mock", "test.resource", "r", None)
+            .with_attribute("name", string_value("a"))
+            .with_attribute("comment", string_value("1"))
+            .with_attribute("replacement_key", string_value("k1"));
+        let identifier = created_identifier(
+            dispatch_mock_create(&provider, resource.clone())
+                .await
+                .unwrap(),
+        );
+        for input in ["a-id", "1", "k1"] {
+            let result = provider.read_data_source(&ready("q", input)).await.unwrap();
+            assert!(!result.attributes.contains_key("require_existing_match"));
+            assert!(!result.attributes.contains_key("names_by_name_regex"));
+        }
+        assert!(provider.read_data_source(&ready("q", "2")).await.is_err());
+        // Exact equality is intentional, despite the input's name.
+        assert!(
+            provider
+                .read_data_source(&ready("q", "^a-id$"))
+                .await
+                .is_err()
+        );
+        let before = provider
+            .read(&resource.id, &identifier, ReadRequest)
+            .await
+            .unwrap()
+            .into_state();
+        dispatch_mock_update(
+            &provider,
+            identifier,
+            before,
+            resource.with_attribute("comment", string_value("2")),
+        )
+        .await
+        .unwrap();
+        let result = provider.read_data_source(&ready("q", "2")).await.unwrap();
+        assert_eq!(
+            result.attributes["names"],
+            Value::Concrete(ConcreteValue::List(vec![string_value("new")]))
+        );
+        assert!(provider.read_data_source(&ready("q", "1")).await.is_err());
     }
 
     async fn dispatch_mock_create(

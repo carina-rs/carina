@@ -1,9 +1,9 @@
 let p = mock.test.resource {
-  name            = "p"
+  name            = "p-v2"
   replacement_key = "k2"
 }
 
 let r = mock.test.resource {
-  name            = "a"
+  name            = "b"
   replacement_key = p.identifier
 }

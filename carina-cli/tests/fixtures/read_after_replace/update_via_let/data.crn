@@ -1,7 +1,0 @@
-let q = read mock.iam.Roles {
-  name_regex = c
-}
-
-mock.test.resource {
-  name = "c-${q.names[0]}"
-}
