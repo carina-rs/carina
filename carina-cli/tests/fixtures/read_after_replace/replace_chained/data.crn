@@ -1,0 +1,11 @@
+let q = read mock.iam.Roles {
+  name_regex = r.identifier
+}
+
+let q2 = read mock.iam.Roles {
+  name_regex = q.names[0]
+}
+
+mock.test.resource {
+  name = "c-${q2.names[0]}"
+}

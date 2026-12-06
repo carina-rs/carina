@@ -1,0 +1,1091 @@
+//! Regressions for reads after replacements in this plan (carina#4656).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+#[derive(Clone, Copy)]
+struct Case {
+    name: &'static str,
+    input: &'static str,
+    old_input: &'static str,
+    changed_attribute: &'static str,
+}
+
+impl Case {
+    fn new(name: &'static str) -> Self {
+        let (input, old_input, changed_attribute) = match name {
+            "replace_user_attribute" | "update_other_attribute_control" => {
+                ("r.replacement_key", "k1", "comment")
+            }
+            "update_input_attribute_stays_plan_time" => ("r.comment", "1", "comment"),
+            "replace_with_new_upstream_read_uses_create_before_destroy" => {
+                (r#""${r.comment}-${n.identifier}""#, "1", "replacement_key")
+            }
+            "moved_upstream_is_not_a_replacement" => ("r2.identifier", "a-id", "comment"),
+            "replace_plain"
+            | "replace_via_let"
+            | "replace_in_module"
+            | "replace_cascade"
+            | "replace_chained"
+            | "replace_read_without_create_only_consumer"
+            | "inplace_control" => ("r.identifier", "a-id", "comment"),
+            _ => panic!("unknown read-after-change case {name}"),
+        };
+        Self {
+            name,
+            input,
+            old_input,
+            changed_attribute,
+        }
+    }
+
+    fn replacement(self) -> bool {
+        self.name.starts_with("replace_")
+    }
+    fn has_consumer(self) -> bool {
+        self.name != "replace_read_without_create_only_consumer"
+    }
+    fn create_before_destroy(self) -> bool {
+        self.replacement() && self.has_consumer()
+    }
+    fn control(self) -> bool {
+        self.name.ends_with("control") || self.name == "update_input_attribute_stays_plan_time"
+    }
+    fn chained(self) -> bool {
+        self.name.ends_with("chained")
+    }
+    fn module(self) -> bool {
+        self.name == "replace_in_module"
+    }
+    fn has_new_upstream(self) -> bool {
+        self.name == "replace_with_new_upstream_read_uses_create_before_destroy"
+    }
+
+    fn expected_read_input(self, identity: &str) -> Value {
+        if self.control() {
+            return json!({"String": if self.name == "update_input_attribute_stays_plan_time" { "2" } else { self.old_input }});
+        }
+        if identity == "q2" {
+            return json!({"ResourceRef": {"path": {
+                "binding": "q", "attribute": "names",
+                "segments": [{"kind": "subscript", "index_kind": "int", "index": 0}]
+            }}});
+        }
+        if self.name == "replace_user_attribute" {
+            return json!({"String": "k2"});
+        }
+        if self.has_new_upstream() {
+            return json!({"Interpolation": [
+                {"Literal": "1-"},
+                {"Expr": {"ResourceRef": {"path": {"binding": "n", "attribute": "identifier"}}}}
+            ]});
+        }
+        json!({"ResourceRef": {"path": {"binding": "r", "attribute": "identifier"}}})
+    }
+}
+
+struct Scenario {
+    case: Case,
+    _temp: TempDir,
+    project: PathBuf,
+    mock_state: PathBuf,
+    operation_log: PathBuf,
+    suffix: bool,
+    fresh_reads: BTreeMap<String, Value>,
+}
+
+impl Scenario {
+    fn applied_fixture(name: &'static str) -> Self {
+        Self::applied_fixture_with_consumer(name, None)
+    }
+
+    fn applied_fixture_with_consumer(name: &'static str, prevent_destroy: Option<bool>) -> Self {
+        Self::applied_fixture_with_config(name, prevent_destroy, false)
+    }
+
+    fn applied_fixture_with_config(
+        name: &'static str,
+        prevent_destroy: Option<bool>,
+        loop_consumer: bool,
+    ) -> Self {
+        let case = Case::new(name);
+        let temp = tempfile::tempdir().expect("create temporary project");
+        let project = temp.path().to_path_buf();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/read_after_replace")
+            .join(case.name);
+        copy_fixture(&fixture, &project);
+        let mut scenario = Self {
+            case,
+            mock_state: project.join("mock-provider-state.json"),
+            operation_log: project.join("mock-operations.log"),
+            project,
+            _temp: temp,
+            suffix: false,
+            fresh_reads: BTreeMap::new(),
+        };
+        if let Some(prevent_destroy) = prevent_destroy {
+            let mut seed = read_json_file(&scenario.mock_state);
+            seed["data_sources"]["iam.Roles.q"]["names_by_name_regex"]["b-v2-id"] = json!(["old"]);
+            fs::write(
+                &scenario.mock_state,
+                serde_json::to_vec_pretty(&seed).unwrap(),
+            )
+            .unwrap();
+            fs::write(
+                scenario.project.join("data.crn"),
+                format!(
+                    r#"
+let q = read mock.iam.Roles {{
+  name_regex = r.identifier
+}}
+let c = mock.test.resource {{
+  name = "c-${{q.names[0]}}"
+  {}
+}}
+"#,
+                    if prevent_destroy {
+                        "directives { prevent_destroy = true }"
+                    } else {
+                        ""
+                    }
+                ),
+            )
+            .unwrap();
+        }
+        if loop_consumer {
+            fs::write(
+                scenario.project.join("data.crn"),
+                format!(
+                    r#"
+let q = read mock.iam.Roles {{ name_regex = {} }}
+let consumers = for (_, item) in q.names {{
+  mock.test.resource {{ name = "c-${{item}}" }}
+}}
+"#,
+                    case.input
+                ),
+            )
+            .unwrap();
+        }
+        assert_success("carina init", &scenario.carina(&["init", "."]));
+
+        // Measure read addresses before any resource exists. Expected inputs
+        // below are authored refs: HEAD folds user attributes even in this plan.
+        let fresh = scenario.carina(&["plan", "--json", "."]);
+        assert_success("fresh-create JSON plan", &fresh);
+        scenario.fresh_reads = read_effects(&parse_json(&fresh));
+        assert_eq!(
+            scenario.fresh_reads.len(),
+            if case.chained() { 2 } else { 1 },
+            "fresh-create plan must retain every deferred read"
+        );
+        if case.name == "replace_plain" {
+            assert_eq!(
+                scenario.fresh_reads["q"]["resource"]["attributes"]["name_regex"],
+                json!({"ResourceRef": {"path": {"binding": "r", "attribute": "identifier"}}}),
+                "fresh-create read input must retain r.identifier"
+            );
+        }
+        if case.module() {
+            // Anonymous module calls have generated instance names (m_<hash>.q).
+            // Use the measured address rather than depending on that hash.
+            let identity = scenario.fresh_reads.keys().next().expect("module read");
+            assert!(
+                identity.starts_with("m_") && identity.ends_with(".q"),
+                "{identity}"
+            );
+            let mut seed = read_json_file(&scenario.mock_state);
+            let sources = seed["data_sources"]
+                .as_object_mut()
+                .expect("seeded sources");
+            let query = sources.remove("iam.Roles.q").expect("query seed");
+            sources.insert(format!("iam.Roles.{identity}"), query);
+            fs::write(
+                &scenario.mock_state,
+                serde_json::to_vec_pretty(&seed).unwrap(),
+            )
+            .expect("seed the measured module read address");
+        }
+
+        scenario.clear_operations();
+        assert_success(
+            "initial v1 apply",
+            &scenario.carina(&["apply", "--auto-approve", "--lock=false", "."]),
+        );
+        assert_eq!(scenario.resource_attributes()["r"]["identifier"], "a-id");
+        assert_eq!(
+            scenario.consumer_names(),
+            if !case.has_consumer() {
+                vec![]
+            } else if case.chained() {
+                vec!["c-old-chain"]
+            } else {
+                vec!["c-old"]
+            },
+            "initial apply must consume the old input through the input-keyed mock"
+        );
+        let operations = scenario.operations();
+        let lines: Vec<_> = operations.lines().collect();
+        let create = lines
+            .iter()
+            .position(|line| *line == "create test.resource.r")
+            .expect("initial create of r");
+        for identity in scenario.fresh_reads.keys() {
+            let read = lines
+                .iter()
+                .position(|line| *line == format!("read iam.Roles.{identity}"))
+                .expect("initial apply-time read");
+            assert!(
+                create < read,
+                "fresh-create read must follow create r:\n{operations}"
+            );
+        }
+
+        // The .v2 suffix keeps the second version out of DSL directory loading.
+        fs::copy(
+            scenario.project.join("main.crn.v2"),
+            scenario.project.join("main.crn"),
+        )
+        .expect("switch main.crn to v2");
+        let data_v2 = scenario.project.join("data.crn.v2");
+        if data_v2.is_file() {
+            fs::copy(data_v2, scenario.project.join("data.crn")).expect("switch data.crn to v2");
+        }
+        scenario.suffix = true;
+        scenario.clear_operations();
+        scenario
+    }
+
+    fn carina(&self, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_carina"));
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("CARINA_MOCK_") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .current_dir(&self.project)
+            .env("NO_COLOR", "1")
+            .env("CARINA_MOCK_STATE_FILE", &self.mock_state)
+            .env("CARINA_MOCK_OP_LOG", &self.operation_log)
+            .env_remove("CLICOLOR_FORCE")
+            .args(args);
+        if self.suffix {
+            command.env("CARINA_MOCK_IDENTIFIER_SUFFIX", "v2");
+        }
+        command.output().expect("run carina")
+    }
+
+    fn clear_operations(&self) {
+        fs::write(&self.operation_log, "").expect("clear mock operation log");
+    }
+
+    fn require_existing_match(&self) {
+        self.require_existing_match_for("q");
+    }
+
+    fn require_existing_match_for(&self, identity: &str) {
+        let mut seed = read_json_file(&self.mock_state);
+        seed["data_sources"][format!("iam.Roles.{identity}")]["require_existing_match"] =
+            json!(true);
+        fs::write(&self.mock_state, serde_json::to_vec_pretty(&seed).unwrap())
+            .expect("require a current managed value for q's input");
+    }
+
+    fn operations(&self) -> String {
+        fs::read_to_string(&self.operation_log).expect("read mock operation log")
+    }
+
+    fn resource_attributes(&self) -> BTreeMap<String, Value> {
+        read_json_file(&self.project.join("carina.state.json"))["resources"]
+            .as_array()
+            .expect("state resources")
+            .iter()
+            .filter(|resource| {
+                resource["resource_type"] == "test.resource"
+                    && resource["current"]["kind"] == "applied"
+            })
+            .map(|resource| {
+                (
+                    resource["identity"]
+                        .as_str()
+                        .expect("resource identity")
+                        .to_owned(),
+                    resource["current"]["attributes"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn consumer_names(&self) -> Vec<String> {
+        self.resource_attributes()
+            .values()
+            .filter_map(|attributes| attributes["name"].as_str())
+            .filter(|name| name.starts_with("c-"))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+fn copy_fixture(source: &Path, destination: &Path) {
+    for entry in fs::read_dir(source).expect("read fixture directory") {
+        let entry = entry.expect("read fixture entry");
+        let target = destination.join(entry.file_name());
+        if entry.file_type().expect("fixture entry type").is_dir() {
+            fs::create_dir(&target).expect("create fixture subdirectory");
+            copy_fixture(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).expect("copy fixture file");
+        }
+    }
+}
+
+fn read_json_file(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).expect("read JSON fixture/state"))
+        .expect("parse JSON fixture/state")
+}
+
+fn parse_json(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("parse plan JSON: {error}\n{}", output_text(output)))
+}
+
+fn read_effects(plan: &Value) -> BTreeMap<String, Value> {
+    plan["plan"]["effects"]
+        .as_array()
+        .expect("plan effects")
+        .iter()
+        .filter_map(|effect| effect.get("Read"))
+        .map(|read| {
+            (
+                read["resource"]["id"]["identity"]
+                    .as_str()
+                    .expect("read identity")
+                    .to_owned(),
+                read.clone(),
+            )
+        })
+        .collect()
+}
+
+fn output_text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn assert_success(label: &str, output: &Output) {
+    assert!(
+        output.status.success(),
+        "{label} failed:\n{}",
+        output_text(output)
+    );
+}
+
+#[derive(Default)]
+struct Checks(Vec<String>);
+
+impl Checks {
+    fn check(&mut self, passed: bool, message: String) {
+        if !passed {
+            self.0.push(message);
+        }
+    }
+
+    fn finish(self, case: &str) {
+        assert!(self.0.is_empty(), "{case}:\n{}", self.0.join("\n\n"));
+    }
+}
+
+fn check_plan(checks: &mut Checks, scenario: &Scenario, label: &str, output: &Output) {
+    assert_success(label, output);
+    let case = scenario.case;
+    let rendered = output_text(output);
+    checks.check(
+        if case.replacement() {
+            if case.create_before_destroy() {
+                rendered.contains("+/- mock.test.resource r")
+                    && rendered.contains("create before destroy")
+            } else {
+                rendered.contains("-/+ mock.test.resource r")
+            }
+        } else {
+            rendered.contains("~ mock.test.resource r")
+                && !rendered.contains("-/+ mock.test.resource r")
+        },
+        format!("{label}: r must have the expected replacement/in-place change:\n{rendered}"),
+    );
+    let expected_input = if case.name == "replace_user_attribute" {
+        "name_regex: 'k2'".to_owned()
+    } else if case.has_new_upstream() {
+        r#"name_regex: "1-${n.identifier}""#.to_owned()
+    } else if case.name == "update_input_attribute_stays_plan_time" {
+        "name_regex: '2'".to_owned()
+    } else if case.control() {
+        format!("name_regex: '{}'", case.old_input)
+    } else {
+        format!("name_regex: {}", case.input)
+    };
+    checks.check(
+        rendered.contains(&expected_input),
+        format!("{label}: q must show {expected_input}:\n{rendered}"),
+    );
+    if case.control() {
+        checks.check(
+            scenario
+                .operations()
+                .lines()
+                .any(|line| line == "read iam.Roles.q"),
+            format!("{label}: unchanged input must keep q's plan-time read"),
+        );
+    } else if case.has_consumer() {
+        let consumer = scenario
+            .resource_attributes()
+            .into_iter()
+            .find(|(_, attributes)| {
+                attributes["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("c-"))
+            })
+            .map(|(identity, _)| identity)
+            .expect("initial consumer identity");
+        checks.check(
+            rendered.contains(&format!("-/+ mock.test.resource {consumer}")),
+            format!("{label}: create-only consumer must be replaced:\n{rendered}"),
+        );
+        let plan_section = rendered
+            .split_once("Execution Plan:")
+            .map_or(rendered.as_str(), |(_, plan)| plan);
+        let consumer_block = plan_section
+            .lines()
+            .skip_while(|line| !line.contains(&format!("mock.test.resource {consumer}")))
+            .skip(1)
+            .find(|line| line.contains("name:"));
+        checks.check(
+            consumer_block.is_some_and(|line| line.contains("c-${") || line.contains("known after apply")),
+            format!("{label}: c's desired name must depend on q and be known after apply; got {consumer_block:?}:\n{rendered}"),
+        );
+    }
+
+    let json = scenario.carina(&["plan", "--json", "."]);
+    assert_success("JSON plan", &json);
+    let plan = parse_json(&json);
+    let reads = read_effects(&plan);
+    for identity in scenario.fresh_reads.keys() {
+        let actual = reads
+            .get(identity)
+            .and_then(|read| read.pointer("/resource/attributes/name_regex"));
+        let expected = case.expected_read_input(identity);
+        checks.check(
+            actual == Some(&expected),
+            format!("{label}: Read {identity} must retain input {expected}; got {actual:?}"),
+        );
+    }
+    if !case.replacement() {
+        let update = plan["plan"]["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|effect| effect.get("Update"))
+            .find(|update| update["to"]["id"]["identity"] == "r");
+        checks.check(
+            update.is_some_and(|update| {
+                update["changed_attributes"] == json!([case.changed_attribute])
+            }),
+            format!(
+                "{label}: r must update only {}; got {update:?}",
+                case.changed_attribute
+            ),
+        );
+    }
+}
+
+fn check_apply(checks: &mut Checks, scenario: &Scenario, label: &str) {
+    let case = scenario.case;
+    let operations = scenario.operations();
+    let lines: Vec<_> = operations.lines().collect();
+    let deleted = lines
+        .iter()
+        .position(|line| *line == "delete test.resource.r");
+    let created = lines
+        .iter()
+        .position(|line| *line == "create test.resource.r");
+    let updated = lines
+        .iter()
+        .position(|line| *line == "update test.resource.r");
+    let changed = if case.replacement() {
+        checks.check(
+            deleted.zip(created).is_some_and(|(delete, create)| {
+                if case.create_before_destroy() {
+                    create < delete
+                } else {
+                    delete < create
+                }
+            }) && updated.is_none(),
+            format!("{label}: r must use the planned replacement order:\n{operations}"),
+        );
+        created
+    } else {
+        checks.check(
+            updated.is_some() && deleted.is_none() && created.is_none(),
+            format!("{label}: r must update in place:\n{operations}"),
+        );
+        updated
+    };
+    for identity in scenario.fresh_reads.keys() {
+        let last_read = lines
+            .iter()
+            .rposition(|line| *line == format!("read iam.Roles.{identity}"));
+        let ordered = if case.control() {
+            changed.is_some_and(|change| last_read.is_none_or(|read| read < change))
+        } else {
+            changed
+                .zip(last_read)
+                .is_some_and(|(change, read)| change < read)
+        };
+        checks.check(
+            ordered && (!case.control() || last_read.is_some()),
+            format!("{label}: LAST read iam.Roles.{identity} must {} r's change; read={last_read:?}, change={changed:?}:\n{operations}", if case.control() { "precede" } else { "follow" }),
+        );
+    }
+    if case.chained() {
+        let q = lines.iter().rposition(|line| *line == "read iam.Roles.q");
+        let q2 = lines.iter().rposition(|line| *line == "read iam.Roles.q2");
+        checks.check(
+            q.zip(q2).is_some_and(|(q, q2)| q < q2),
+            format!("{label}: q2 must read after q publishes its new names:\n{operations}"),
+        );
+    }
+    if case.create_before_destroy() {
+        check_consumer_replacement_order(checks, scenario, label);
+    }
+    let attributes = scenario.resource_attributes();
+    let expected_id = if case.create_before_destroy() {
+        "b-v2-id"
+    } else if case.replacement() {
+        "a-v2-id"
+    } else {
+        "a-id"
+    };
+    checks.check(
+        attributes
+            .get("r")
+            .is_some_and(|attributes| attributes["identifier"] == expected_id),
+        format!(
+            "{label}: r must persist identifier {expected_id}; got {:?}",
+            attributes.get("r")
+        ),
+    );
+    if !case.replacement() {
+        let path = "/comment";
+        checks.check(
+            attributes
+                .get("r")
+                .and_then(|attributes| attributes.pointer(path))
+                == Some(&json!("2")),
+            format!(
+                "{label}: r must persist {path} = 2; got {:?}",
+                attributes.get("r")
+            ),
+        );
+    }
+    let expected_name = if case.name == "update_input_attribute_stays_plan_time" {
+        "c-new"
+    } else if case.control() {
+        "c-old"
+    } else if case.chained() {
+        "c-new-chain"
+    } else {
+        "c-new"
+    };
+    let names = scenario.consumer_names();
+    checks.check(
+        if case.has_consumer() { names == [expected_name] } else { names.is_empty() },
+        format!("{label}: c's final name must be {expected_name} from the input-keyed mock; got {names:?}"),
+    );
+}
+
+fn check_consumer_replacement_order(checks: &mut Checks, scenario: &Scenario, label: &str) {
+    let operations = scenario.operations();
+    let lines: Vec<_> = operations.lines().collect();
+    let create_r = lines
+        .iter()
+        .position(|line| *line == "create test.resource.r");
+    let delete_r = lines
+        .iter()
+        .position(|line| *line == "delete test.resource.r");
+    let delete_c = lines.iter().position(|line| {
+        line.starts_with("delete test.resource.")
+            && *line != "delete test.resource.r"
+            && *line != "delete test.resource.p"
+    });
+    let create_c = lines.iter().position(|line| {
+        line.starts_with("create test.resource.")
+            && *line != "create test.resource.r"
+            && *line != "create test.resource.p"
+            && *line != "create test.resource.n"
+    });
+    for identity in scenario.fresh_reads.keys() {
+        let read = lines
+            .iter()
+            .rposition(|line| *line == format!("read iam.Roles.{identity}"));
+        let mut order = Vec::new();
+        if scenario.case.has_new_upstream() {
+            order.push(
+                lines
+                    .iter()
+                    .position(|line| *line == "create test.resource.n"),
+            );
+        }
+        order.extend([create_r, read, delete_c, create_c, delete_r]);
+        checks.check(
+            order
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .is_some_and(|order| order.windows(2).all(|pair| pair[0] < pair[1])),
+            format!("{label}: expected {}create r, LAST read {identity}, delete c, create c, delete r:\n{operations}", if scenario.case.has_new_upstream() { "create n, " } else { "" }),
+        );
+    }
+}
+
+fn changed_input_case(case: &'static str) {
+    // Accumulate failures so a red row exercises text/JSON plans and both apply
+    // paths even when the first plan assertion exposes the regression.
+    let mut checks = Checks::default();
+    let mut final_states = Vec::new();
+    for saved in [false, true] {
+        let scenario = Scenario::applied_fixture(case);
+        let label = if saved { "saved plan" } else { "live plan" };
+        let plan = if saved {
+            scenario.carina(&["plan", "--out", "change.plan", "."])
+        } else {
+            scenario.carina(&["plan", "."])
+        };
+        check_plan(&mut checks, &scenario, label, &plan);
+        if !saved || !scenario.case.control() {
+            scenario.clear_operations();
+        }
+        let apply = if saved {
+            scenario.carina(&["apply", "--auto-approve", "--lock=false", "change.plan"])
+        } else {
+            scenario.carina(&["apply", "--auto-approve", "--lock=false", "."])
+        };
+        checks.check(
+            apply.status.success(),
+            format!("{label}: apply failed:\n{}", output_text(&apply)),
+        );
+        check_apply(&mut checks, &scenario, label);
+        final_states.push(scenario.resource_attributes());
+    }
+    checks.check(
+        final_states[0] == final_states[1],
+        format!("live and saved-plan apply must persist the same resource attributes; live={:#?}; saved={:#?}", final_states[0], final_states[1]),
+    );
+    checks.finish(case);
+}
+
+#[test]
+fn replace_plain() {
+    changed_input_case("replace_plain");
+}
+
+#[test]
+fn replace_read_without_create_only_consumer() {
+    changed_input_case("replace_read_without_create_only_consumer");
+}
+
+#[test]
+fn replace_chained() {
+    changed_input_case("replace_chained");
+}
+
+#[test]
+fn replace_via_let() {
+    changed_input_case("replace_via_let");
+}
+
+#[test]
+fn replace_in_module() {
+    changed_input_case("replace_in_module");
+}
+
+#[test]
+fn replace_cascade() {
+    changed_input_case("replace_cascade");
+}
+
+#[test]
+fn inplace_control() {
+    // In-place updates are carina#4662.
+    changed_input_case("inplace_control");
+}
+
+#[test]
+fn moved_upstream_is_not_a_replacement() {
+    let scenario = Scenario::applied_fixture("moved_upstream_is_not_a_replacement");
+    let before = scenario.resource_attributes();
+    let consumer = before
+        .iter()
+        .find(|(_, attributes)| attributes["name"] == "c-old")
+        .map(|(identity, _)| identity)
+        .expect("initial anonymous consumer");
+    let mut checks = Checks::default();
+
+    let plan = scenario.carina(&["plan", "."]);
+    assert_success("moved upstream plan", &plan);
+    let rendered = output_text(&plan);
+    checks.check(
+        rendered.contains("-> mock.test.resource r2 (moved from: r)"),
+        format!("r must move to r2:\n{rendered}"),
+    );
+    checks.check(
+        rendered.contains("0 to add, 0 to change, 0 to destroy, 1 to move.")
+            && !rendered.contains(&format!("-/+ mock.test.resource {consumer}"))
+            && !rendered.contains(&format!("+/- mock.test.resource {consumer}")),
+        format!("moving r must not replace the consumer:\n{rendered}"),
+    );
+    checks.check(
+        rendered.contains("name_regex: 'a-id'")
+            && !rendered.contains("known after apply")
+            && !rendered.to_lowercase().contains("warning"),
+        format!(
+            "q must stay plan-time with the concrete input and no ordering warning:\n{rendered}"
+        ),
+    );
+    checks.check(
+        scenario
+            .operations()
+            .lines()
+            .any(|line| line == "read iam.Roles.q"),
+        "q must be read during planning".to_owned(),
+    );
+
+    let json = scenario.carina(&["plan", "--json", "."]);
+    assert_success("moved upstream JSON plan", &json);
+    let json = parse_json(&json);
+    let reads = read_effects(&json);
+    checks.check(
+        reads
+            .get("q")
+            .and_then(|read| read.pointer("/resource/attributes/name_regex"))
+            == Some(&json!({"String": "a-id"})),
+        format!("q must retain its concrete input:\n{reads:#?}"),
+    );
+    let values = &json["data_source_values"];
+    checks.check(
+        values.as_array().is_some_and(|values| {
+            values.len() == 1
+                && values[0]["id"]["identity"] == "q"
+                && values[0]["value"]["kind"] == "read"
+        }),
+        format!("q must keep its completed plan-time read:\n{values:#}"),
+    );
+    let effects = &json["plan"]["effects"];
+    checks.check(
+        effects.as_array().is_some_and(|effects| {
+            effects.len() == 2
+                && effects.iter().any(|effect| {
+                    effect["Move"]["from"]["identity"] == "r"
+                        && effect["Move"]["to"]["identity"] == "r2"
+                })
+        }),
+        format!("r's move must be the only managed-resource effect:\n{effects:#}"),
+    );
+
+    scenario.clear_operations();
+    let apply = scenario.carina(&["apply", "--auto-approve", "--lock=false", "."]);
+    assert_success("moved upstream live apply", &apply);
+    let operations = scenario.operations();
+    checks.check(
+        !operations
+            .lines()
+            .any(|line| line.starts_with("delete ") || line.starts_with("create ")),
+        format!("moving r must not delete or create the consumer:\n{operations}"),
+    );
+    let after = scenario.resource_attributes();
+    checks.check(
+        after.get("r2") == before.get("r") && !after.contains_key("r"),
+        format!("r2 must retain r's attributes:\n{after:#?}"),
+    );
+    checks.check(
+        after.get(consumer) == before.get(consumer) && after.len() == before.len(),
+        format!("the anonymous consumer's identity and attributes must be unchanged:\n{after:#?}"),
+    );
+    checks.finish("moved_upstream_is_not_a_replacement");
+}
+
+#[test]
+fn replace_user_attribute() {
+    changed_input_case("replace_user_attribute");
+}
+
+#[test]
+fn replace_with_new_upstream_read_uses_create_before_destroy() {
+    // On main, apply failed with "read mock.iam.Roles.q: dependency cycle".
+    changed_input_case("replace_with_new_upstream_read_uses_create_before_destroy");
+}
+
+#[test]
+fn update_other_attribute_control() {
+    // In-place updates are carina#4662.
+    changed_input_case("update_other_attribute_control");
+}
+
+#[test]
+fn unaffected_read_error_still_reported() {
+    let scenario = Scenario::applied_fixture("update_input_attribute_stays_plan_time");
+    scenario.require_existing_match();
+    fs::write(
+        scenario.project.join("data.crn"),
+        r#"
+let q = read mock.iam.Roles {
+  name_regex = "missing-literal"
+}
+mock.test.resource {
+  name = "c-${q.names[0]}"
+}
+"#,
+    )
+    .expect("replace q's input with a literal without managed dependencies");
+    let plan = scenario.carina(&["plan", "."]);
+    let rendered = output_text(&plan);
+    assert!(
+        !plan.status.success(),
+        "literal read error must still fail plan:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("mock data-source name_regex has no existing managed value match"),
+        "the provider's read error must still be reported:\n{rendered}"
+    );
+    assert!(
+        scenario
+            .operations()
+            .lines()
+            .any(|line| line == "read iam.Roles.q"),
+        "the unaffected read must still run during planning"
+    );
+}
+
+#[test]
+fn update_input_attribute_stays_plan_time() {
+    // In-place updates are carina#4662.
+    changed_input_case("update_input_attribute_stays_plan_time");
+}
+
+#[test]
+fn replace_read_errors_before_change() {
+    let mut checks = Checks::default();
+    for saved in [false, true] {
+        let scenario = Scenario::applied_fixture("replace_user_attribute");
+        scenario.require_existing_match();
+        let plan = if saved {
+            scenario.carina(&["plan", "--out", "change.plan", "."])
+        } else {
+            scenario.carina(&["plan", "."])
+        };
+        let rendered = output_text(&plan);
+        assert_success("replacement error-holding plan", &plan);
+        checks.check(
+            rendered.contains("+/- mock.test.resource r")
+                && rendered.contains("create before destroy"),
+            format!("r must create before destroy through the folded read:\n{rendered}"),
+        );
+        checks.check(
+            !rendered.to_lowercase().contains("error")
+                && !rendered.to_lowercase().contains("warning"),
+            format!("plan must discard the premature read failure:\n{rendered}"),
+        );
+        checks.check(
+            rendered.contains("<= mock.iam.Roles q") && rendered.contains("name_regex: 'k2'"),
+            format!("q must be read at apply with the concrete folded input:\n{rendered}"),
+        );
+        let json = scenario.carina(&["plan", "--json", "."]);
+        assert_success("JSON replacement error-holding plan", &json);
+        checks.check(
+            read_effects(&parse_json(&json))["q"]["resource"]["attributes"]["name_regex"]
+                == json!({"String": "k2"}),
+            "the failed provisional read must become a deferred Read in JSON".to_owned(),
+        );
+        scenario.clear_operations();
+        let apply = if saved {
+            scenario.carina(&["apply", "--auto-approve", "--lock=false", "change.plan"])
+        } else {
+            scenario.carina(&["apply", "--auto-approve", "--lock=false", "."])
+        };
+        assert_success("replacement error-holding apply", &apply);
+        check_apply(
+            &mut checks,
+            &scenario,
+            if saved { "saved plan" } else { "live apply" },
+        );
+    }
+    checks.finish("replace_read_errors_before_change");
+}
+
+#[test]
+fn replace_consumer_create_only_is_replaced() {
+    for saved in [false, true] {
+        let scenario = Scenario::applied_fixture_with_consumer("replace_plain", Some(false));
+        let plan = if saved {
+            scenario.carina(&["plan", "--out", "change.plan", "."])
+        } else {
+            scenario.carina(&["plan", "."])
+        };
+        assert_success("pinned consumer plan", &plan);
+        let rendered = output_text(&plan);
+        assert!(
+            rendered.contains("+/- mock.test.resource r")
+                && rendered.contains("create before destroy"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("-/+ mock.test.resource c"), "{rendered}");
+        assert!(
+            rendered.contains("name: 'c-old' → \"c-${q.names[0]}\""),
+            "{rendered}"
+        );
+        scenario.clear_operations();
+        let apply = if saved {
+            scenario.carina(&["apply", "--auto-approve", "--lock=false", "change.plan"])
+        } else {
+            scenario.carina(&["apply", "--auto-approve", "--lock=false", "."])
+        };
+        assert_success("pinned consumer apply", &apply);
+        let operations = scenario.operations();
+        let lines: Vec<_> = operations.lines().collect();
+        let delete = lines
+            .iter()
+            .position(|line| *line == "delete test.resource.c")
+            .expect("delete c");
+        let create = lines
+            .iter()
+            .position(|line| *line == "create test.resource.c")
+            .expect("create c");
+        assert!(delete < create, "{operations}");
+        let mut checks = Checks::default();
+        check_consumer_replacement_order(&mut checks, &scenario, "pinned consumer");
+        checks.finish("replace_consumer_create_only_is_replaced");
+        assert_eq!(scenario.resource_attributes()["c"]["name"], "c-old");
+    }
+}
+
+#[test]
+fn replace_consumer_prevent_destroy_fails_plan() {
+    let scenario = Scenario::applied_fixture_with_consumer("replace_plain", Some(true));
+    let plan = scenario.carina(&["plan", "."]);
+    let rendered = output_text(&plan);
+    assert!(!plan.status.success(), "{rendered}");
+    assert!(rendered.contains("prevent_destroy"), "{rendered}");
+    assert!(
+        !scenario
+            .operations()
+            .lines()
+            .any(|line| line.starts_with("delete ") || line.starts_with("create "))
+    );
+}
+
+#[test]
+fn replace_read_iterable_becomes_apply_time() {
+    for saved in [false, true] {
+        let scenario = Scenario::applied_fixture_with_config("replace_user_attribute", None, true);
+        let plan = if saved {
+            scenario.carina(&["plan", "--out", "change.plan", "."])
+        } else {
+            scenario.carina(&["plan", "."])
+        };
+        assert_success("replacement read iterable plan", &plan);
+        let rendered = output_text(&plan);
+        assert!(
+            rendered.contains("+/- mock.test.resource r")
+                && rendered.contains("create before destroy"),
+            "{rendered}"
+        );
+        let json = scenario.carina(&["plan", "--json", "."]);
+        assert_success("replacement read iterable JSON plan", &json);
+        let json = parse_json(&json);
+        assert!(
+            json["plan"]["effects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|effect| effect.get("DeferredReplace").is_some()),
+            "existing loop children must be retained as an apply-time replacement: {json:#}"
+        );
+        scenario.clear_operations();
+        let apply = if saved {
+            scenario.carina(&["apply", "--auto-approve", "--lock=false", "change.plan"])
+        } else {
+            scenario.carina(&["apply", "--auto-approve", "--lock=false", "."])
+        };
+        assert_success("replacement read iterable apply", &apply);
+        let operations = scenario.operations();
+        let lines: Vec<_> = operations.lines().collect();
+        let create = lines
+            .iter()
+            .position(|line| *line == "create test.resource.r")
+            .expect("new r create");
+        let read = lines
+            .iter()
+            .rposition(|line| *line == "read iam.Roles.q")
+            .expect("apply-time q read");
+        assert!(
+            create < read,
+            "deferred iterable must use the new resource: {operations}"
+        );
+        let delete = lines
+            .iter()
+            .position(|line| *line == "delete test.resource.r")
+            .expect("old r delete");
+        assert!(read < delete, "{operations}");
+        assert_eq!(scenario.consumer_names(), ["c-new"]);
+    }
+}
+
+#[test]
+fn replace_chained_read_errors_are_held() {
+    for saved in [false, true] {
+        let scenario = Scenario::applied_fixture("replace_chained");
+        scenario.require_existing_match_for("q2");
+        // q returns "old" provisionally, which matches no existing object.
+        // After replacement it returns "new", matching r's new comment.
+        fs::write(
+            scenario.project.join("main.crn"),
+            r#"
+let r = mock.test.resource { name = "b" replacement_key = "k2" comment = "new" }
+"#,
+        )
+        .unwrap();
+        let plan = if saved {
+            scenario.carina(&["plan", "--out", "change.plan", "."])
+        } else {
+            scenario.carina(&["plan", "."])
+        };
+        assert_success("chained held read-error plan", &plan);
+        let rendered = output_text(&plan).to_lowercase();
+        assert!(
+            !rendered.contains("error") && !rendered.contains("warning"),
+            "{rendered}"
+        );
+        scenario.clear_operations();
+        let apply = if saved {
+            scenario.carina(&["apply", "--auto-approve", "--lock=false", "change.plan"])
+        } else {
+            scenario.carina(&["apply", "--auto-approve", "--lock=false", "."])
+        };
+        assert_success("chained held read-error apply", &apply);
+        let mut checks = Checks::default();
+        check_apply(
+            &mut checks,
+            &scenario,
+            if saved { "saved plan" } else { "live apply" },
+        );
+        checks.finish("replace_chained_read_errors_are_held");
+    }
+}

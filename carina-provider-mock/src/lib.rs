@@ -1451,6 +1451,22 @@ impl MockProvider {
         let identifier = Self::mint_identifier();
 
         let mut persisted_values = resource.resolved_attributes();
+        if let Some(suffix) = &self.behavior.identifier_suffix
+            && id.resource_type == "test.resource"
+        {
+            let name = persisted_values
+                .get("name")
+                .and_then(|value| match value {
+                    Value::Concrete(ConcreteValue::String(name)) => Some(name.expose_plaintext()),
+                    _ => None,
+                })
+                .or_else(|| id.identity_str());
+            if let Some(name) = name {
+                let identifier =
+                    Value::Concrete(ConcreteValue::String(format!("{name}-{suffix}-id").into()));
+                persisted_values.insert("identifier".to_owned(), identifier);
+            }
+        }
         if let Some(strings) = generated_strings {
             persisted_values.insert(
                 "generated_strings".into(),
@@ -1829,18 +1845,67 @@ impl Provider for MockProvider {
         })
     }
 
+    /// A seeded `names_by_name_regex` map selects `names` by the actual input.
+    /// Unmatched inputs keep the seeded `names`; the control map is not returned.
+    /// With `require_existing_match: true`, `name_regex` must exactly equal a
+    /// currently persisted managed object's `identifier`, `comment`, or
+    /// `replacement_key` string (no regex matching). Otherwise the read returns
+    /// NotFound. This models a lookup that fails for a new value until an
+    /// upstream create/update publishes it. Data-source seeds are not searched,
+    /// and the flag is never returned as an output.
     fn read_data_source(
         &self,
         resource: &carina_core::provider::ProviderReadyDataSource,
     ) -> BoxFuture<'_, ProviderResult<State>> {
         let id = resource.id.clone();
+        let name_regex = resource
+            .as_data_source()
+            .get_attr("name_regex")
+            .and_then(|value| match value {
+                Value::Concrete(ConcreteValue::String(value)) => {
+                    Some(value.expose_plaintext().to_owned())
+                }
+                _ => None,
+            });
         Box::pin(async move {
             Ok(
                 match self
                     .read_attributes(&id, MockReadTarget::DataSource)
                     .await?
                 {
-                    Some(attributes) => {
+                    Some(mut attributes) => {
+                        if attributes.remove("require_existing_match")
+                            == Some(Value::Concrete(ConcreteValue::Bool(true)))
+                        {
+                            let state_guard = self.lock_state_file()?;
+                            let states = state_guard.load_states_for_operation()?;
+                            let found = name_regex.as_deref().is_some_and(|input| {
+                                states.states.values().any(|attrs| {
+                                    ["identifier", "comment", "replacement_key"]
+                                        .iter()
+                                        .any(|key| {
+                                            matches!(
+                                                attrs.get(*key).and_then(PersistedValue::decode),
+                                                Some(Value::Concrete(ConcreteValue::String(value)))
+                                                    if value.expose_plaintext() == input
+                                            )
+                                        })
+                                })
+                            });
+                            if !found {
+                                return Err(ProviderError::not_found(
+                                    "mock data-source name_regex has no existing managed value match",
+                                ));
+                            }
+                        }
+                        if let Some(Value::Concrete(ConcreteValue::Map(names_by_name_regex))) =
+                            attributes.remove("names_by_name_regex")
+                            && let Some(names) = name_regex
+                                .as_deref()
+                                .and_then(|input| names_by_name_regex.get(input))
+                        {
+                            attributes.insert("names".to_owned(), names.clone());
+                        }
                         let attributes = attributes
                             .into_iter()
                             .map(|(name, value)| {
@@ -2273,6 +2338,255 @@ mod tests {
     fn assert_minted_identifier(identifier: &AppliedIdentifier) {
         let uuid = uuid::Uuid::parse_str(identifier.as_str()).expect("mock must mint a UUID");
         assert_eq!(uuid.get_version_num(), 4);
+    }
+
+    #[tokio::test]
+    async fn identifier_suffix_changes_only_new_test_resource_outputs() {
+        let scope = MockScope::memory();
+        let original =
+            ConfiguredBuiltinMock::new(MockBehavior::default(), scope.clone()).create_provider();
+        let resource = Resource::with_provider("mock", "test.resource", "r", None)
+            .with_attribute("name", string_value("a"));
+        let old = created_identifier(
+            dispatch_mock_create(&original, resource.clone())
+                .await
+                .unwrap(),
+        );
+        let environment = carina_core::EnvironmentSnapshot::new([(
+            "CARINA_MOCK_IDENTIFIER_SUFFIX".to_owned(),
+            "v2".into(),
+        )]);
+        let behavior = decode_controls(&environment).behavior;
+        assert_eq!(behavior.create_mode, CreateMode::Success);
+        assert_eq!(behavior.identifier_suffix.as_deref(), Some("v2"));
+        let replacement = ConfiguredBuiltinMock::new(behavior, scope).create_provider();
+        let id = &resource.id;
+        let old_state = replacement
+            .read(id, &old, ReadRequest)
+            .await
+            .unwrap()
+            .into_state();
+        assert_eq!(
+            old_state.attributes["identifier"],
+            string_value("a-id").to_snapshot()
+        );
+
+        let new = created_identifier(
+            dispatch_mock_create(&replacement, resource.clone())
+                .await
+                .unwrap(),
+        );
+        let new_state = original
+            .read(id, &new, ReadRequest)
+            .await
+            .unwrap()
+            .into_state();
+        assert_eq!(
+            new_state.attributes["identifier"],
+            string_value("a-v2-id").to_snapshot(),
+            "even a reader without the control must observe the persisted create output"
+        );
+        let zone = Resource::with_provider("mock", "route53.HostedZone", "zone", None)
+            .with_attribute("name", string_value("example.test"));
+        let zone_identifier = created_identifier(
+            dispatch_mock_create(&replacement, zone.clone())
+                .await
+                .unwrap(),
+        );
+        let zone_state = replacement
+            .read(&zone.id, &zone_identifier, ReadRequest)
+            .await
+            .unwrap()
+            .into_state();
+        assert_eq!(
+            zone_state.attributes["id"],
+            string_value("zone-id").to_snapshot()
+        );
+    }
+
+    #[tokio::test]
+    async fn data_source_names_by_name_regex_uses_the_supplied_input() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_file = temp.path().join("mock-state.json");
+        fs::write(
+            &state_file,
+            serde_json::json!({
+                "version": 3,
+                "states": {},
+                "data_sources": {
+                    "iam.Roles.q": {
+                        "names": ["fallback"],
+                        "names_by_name_regex": {
+                            "a-id": ["old"],
+                            "a-v2-id": ["new"]
+                        }
+                    },
+                    "iam.Roles.static": {"names": ["unchanged"]}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let provider = ConfiguredBuiltinMock::new(
+            MockBehavior::default(),
+            MockScope::file(state_file).unwrap(),
+        )
+        .create_provider();
+        for (identity, input, expected) in [
+            ("q", "a-id", "old"),
+            ("q", "a-v2-id", "new"),
+            ("q", "unmatched", "fallback"),
+            ("static", "a-v2-id", "unchanged"),
+        ] {
+            let source = carina_core::resource::DataSource::with_provider(
+                "mock",
+                "iam.Roles",
+                identity,
+                None,
+            )
+            .with_attribute("name_regex", string_value(input));
+            let bindings = carina_core::binding_index::ResolvedBindings::default();
+            let gate = carina_core::executor::ModuleConstraintGate::from_live_compositions(&[]);
+            let schemas = fixture_schemas();
+            let ready = carina_core::validation::deferred_types::with_session_for_test(
+                &carina_core::parser::LoadedProviderContext::empty_for_test(),
+                |type_checks| {
+                    let context = carina_core::executor::ProviderPreparationContext::for_test(
+                        &bindings,
+                        &gate,
+                        &[],
+                        &carina_core::provider::NoopNormalizer,
+                        &schemas,
+                        type_checks,
+                    );
+                    carina_core::executor::prepare_provider_ready_data_source(source, &context)
+                        .expect("prepare mock data source")
+                },
+            );
+            let result = provider.read_data_source(&ready).await.unwrap();
+            assert_eq!(
+                result.attributes["names"],
+                Value::Concrete(ConcreteValue::List(vec![string_value(expected)])),
+                "{identity} with name_regex={input}"
+            );
+            assert!(!result.attributes.contains_key("names_by_name_regex"));
+        }
+    }
+
+    #[tokio::test]
+    async fn data_source_require_existing_match_tracks_current_managed_values() {
+        fn ready(
+            identity: &'static str,
+            input: &str,
+        ) -> carina_core::provider::ProviderReadyDataSource {
+            let source = carina_core::resource::DataSource::with_provider(
+                "mock",
+                "iam.Roles",
+                identity,
+                None,
+            )
+            .with_attribute("name_regex", string_value(input));
+            let bindings = carina_core::binding_index::ResolvedBindings::default();
+            let gate = carina_core::executor::ModuleConstraintGate::from_live_compositions(&[]);
+            let schemas = fixture_schemas();
+            carina_core::validation::deferred_types::with_session_for_test(
+                &carina_core::parser::LoadedProviderContext::empty_for_test(),
+                |type_checks| {
+                    let context = carina_core::executor::ProviderPreparationContext::for_test(
+                        &bindings,
+                        &gate,
+                        &[],
+                        &carina_core::provider::NoopNormalizer,
+                        &schemas,
+                        type_checks,
+                    );
+                    carina_core::executor::prepare_provider_ready_data_source(source, &context)
+                        .unwrap()
+                },
+            )
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let state_file = temp.path().join("mock-state.json");
+        fs::write(
+            &state_file,
+            serde_json::json!({
+                "version": 3,
+                "states": {},
+                "data_sources": {
+                    "iam.Roles.q": {
+                        "names": ["fallback"],
+                        "require_existing_match": true,
+                        "names_by_name_regex": {"2": ["new"]},
+                        "comment": "2"
+                    },
+                    "iam.Roles.permissive": {"names": ["unchanged"]}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let provider = ConfiguredBuiltinMock::new(
+            MockBehavior::default(),
+            MockScope::file(state_file).unwrap(),
+        )
+        .create_provider();
+        // Neither an absent object nor another data-source output is a match.
+        assert!(
+            provider
+                .read_data_source(&ready("q", "a-id"))
+                .await
+                .is_err()
+        );
+        assert!(provider.read_data_source(&ready("q", "2")).await.is_err());
+        assert!(
+            provider
+                .read_data_source(&ready("permissive", "missing"))
+                .await
+                .is_ok()
+        );
+
+        let resource = Resource::with_provider("mock", "test.resource", "r", None)
+            .with_attribute("name", string_value("a"))
+            .with_attribute("comment", string_value("1"))
+            .with_attribute("replacement_key", string_value("k1"));
+        let identifier = created_identifier(
+            dispatch_mock_create(&provider, resource.clone())
+                .await
+                .unwrap(),
+        );
+        for input in ["a-id", "1", "k1"] {
+            let result = provider.read_data_source(&ready("q", input)).await.unwrap();
+            assert!(!result.attributes.contains_key("require_existing_match"));
+            assert!(!result.attributes.contains_key("names_by_name_regex"));
+        }
+        assert!(provider.read_data_source(&ready("q", "2")).await.is_err());
+        // Exact equality is intentional, despite the input's name.
+        assert!(
+            provider
+                .read_data_source(&ready("q", "^a-id$"))
+                .await
+                .is_err()
+        );
+        let before = provider
+            .read(&resource.id, &identifier, ReadRequest)
+            .await
+            .unwrap()
+            .into_state();
+        dispatch_mock_update(
+            &provider,
+            identifier,
+            before,
+            resource.with_attribute("comment", string_value("2")),
+        )
+        .await
+        .unwrap();
+        let result = provider.read_data_source(&ready("q", "2")).await.unwrap();
+        assert_eq!(
+            result.attributes["names"],
+            Value::Concrete(ConcreteValue::List(vec![string_value("new")]))
+        );
+        assert!(provider.read_data_source(&ready("q", "1")).await.is_err());
     }
 
     async fn dispatch_mock_create(

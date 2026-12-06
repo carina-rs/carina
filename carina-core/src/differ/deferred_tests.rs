@@ -607,6 +607,7 @@ fn issue_4418_promote_renders_deferred_effect_identity() {
             template,
             dependencies,
         }]),
+        &crate::data_source_value::DataSourceValues::empty(),
     );
     let mut plan = Plan::new();
     assert!(

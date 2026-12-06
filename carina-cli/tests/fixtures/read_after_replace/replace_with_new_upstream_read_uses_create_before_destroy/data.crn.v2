@@ -1,0 +1,4 @@
+let q = read mock.iam.Roles {
+  name_regex = "${r.comment}-${n.identifier}"
+}
+let c = mock.test.resource { name = "c-${q.names[0]}" }

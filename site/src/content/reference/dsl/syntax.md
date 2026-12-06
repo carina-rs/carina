@@ -419,7 +419,7 @@ Carina has four constructs for pulling data or declarations in from outside the 
 | Construct | When | What | From |
 |---|---|---|---|
 | `let m = use { source = '...' }` | parse time | DSL source (a module) | local directory |
-| `let x = read <type> { }` | plan time when inputs are known; otherwise apply time | current cloud state | Cloud API (data source) |
+| `let x = read <type> { }` | plan time when inputs are known and their resources are not replaced by the plan; otherwise apply time | current cloud state | Cloud API (data source) |
 | `import { to = ..., id = ... }` | apply time | an existing cloud resource, adopted into state | Cloud API + state backend |
 | `let x = upstream_state { source = '...' }` | plan time | another Carina project's `exports` | state backend |
 

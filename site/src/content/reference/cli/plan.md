@@ -123,7 +123,7 @@ This is useful in CI pipelines to detect mutating execution-plan effects without
 
 Refresh managed-resource state from the cloud provider before planning. Defaults to `true`.
 
-When set to `false`, Carina uses cached state for managed resources and prints a warning. Data-source reads are independent of this flag: available inputs are queried, while reads depending on new or unresolved resources are deferred to apply. The plan may not reflect the actual managed infrastructure.
+When set to `false`, Carina uses cached state for managed resources and prints a warning. Data-source reads are independent of this flag: available inputs are queried, while reads depending on new or unresolved resources, or on resources the plan replaces, are deferred to apply. The plan may not reflect the actual managed infrastructure.
 
 ```bash
 carina plan --refresh=false

@@ -916,17 +916,30 @@ pub async fn read_data_source_with_retry(
     provider: &dyn HostProvider,
     resource: &ProviderReadyDataSource,
 ) -> Result<State, HostError> {
+    read_data_source_with_retry_observed(provider, resource, |delay| {
+        eprintln!(
+            "  Transient error reading {}, retrying in {}s...",
+            resource.id,
+            delay.as_secs()
+        );
+    })
+    .await
+}
+
+/// Keep retry policy identical while allowing provisional planners to hold
+/// progress notices until the read's outcome is retained or discarded.
+pub async fn read_data_source_with_retry_observed(
+    provider: &dyn HostProvider,
+    resource: &ProviderReadyDataSource,
+    mut on_retry: impl FnMut(Duration),
+) -> Result<State, HostError> {
     let max_retries = 3;
     for attempt in 0..=max_retries {
         match provider.read_data_source(resource).await {
             Ok(state) => return Ok(state.into()),
             Err(e) if attempt < max_retries && e.is_transient() => {
                 let delay = Duration::from_secs(1 << attempt);
-                eprintln!(
-                    "  Transient error reading {}, retrying in {}s...",
-                    resource.id,
-                    delay.as_secs()
-                );
+                on_retry(delay);
                 tokio::time::sleep(delay).await;
             }
             Err(e) => return Err(e),

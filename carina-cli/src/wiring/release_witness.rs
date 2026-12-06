@@ -52,15 +52,12 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
     input: PostExpansionPlanInput<'_, E, impl ChildrenSettledFor<M>>,
     row_request: RowRequest,
 ) -> Result<PostExpansionOutcome<M, PostExpansionConfiguration<E>>, AppError> {
-    crate::wiring::settle_type_checks_with_warning_policy(
+    let (context, expansion, environment, mut warnings) = input.into_parts();
+    let mut provider_warnings = Vec::new();
+    let outcome = crate::wiring::settle_type_checks_buffered(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
-            input.context.provider_context(),
+            context.provider_context(),
             async |session| {
-                let PostExpansionPlanInput {
-                    context,
-                    expansion,
-                    environment,
-                } = input;
                 let PostExpansionPlanEnvironment {
                     data_sources,
                     provider,
@@ -75,6 +72,7 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                 let PostExpansionPlanView { data, children } = expansion;
                 children.consume();
                 let PostExpansionPlanData {
+                    type_warnings,
                     mut reference_preparation,
                     expanded_resources,
                     sorted_resources,
@@ -84,6 +82,15 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                     residual_deferred_for,
                     deferred_create_targets,
                 } = data;
+                if let Some(warnings) = warnings.as_mut() {
+                    warnings.provider.extend(type_warnings);
+                } else {
+                    M::warning_policy().publish(|| {
+                        for warning in type_warnings {
+                            crate::commands::validate::print_provider_type_warning(&warning);
+                        }
+                    });
+                }
                 // awscc#251 (follow-up to #3055): data sources do not flow through
                 // `into_plan_input_current_map`, so lift them explicitly at this seam.
                 lift_data_source_value_enum_leaves(
@@ -130,12 +137,20 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                         &managed_stability,
                         session,
                     )?;
-                M::warning_policy().publish(|| {
-                    crate::legacy_name_overrides::emit_legacy_override_warnings(
+                if let Some(warnings) = warnings.as_mut() {
+                    let _ = crate::legacy_name_overrides::write_legacy_override_warnings(
                         &override_aware_resources,
                         &projected_state,
+                        &mut warnings.legacy,
                     );
-                });
+                } else {
+                    M::warning_policy().publish(|| {
+                        crate::legacy_name_overrides::emit_legacy_override_warnings(
+                            &override_aware_resources,
+                            &projected_state,
+                        );
+                    });
+                }
 
                 // Refresh-time reads get concrete inputs. Apply-time deferred reads retain
                 // structural refs so saved-plan apply can rebuild their dependency graph.
@@ -342,8 +357,11 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                         override_aware_resources.bindings(),
                         session,
                     )?;
-                let dependents =
-                    CascadeDependents::new(&resolved_unresolved_resources, deferred_create_targets);
+                let dependents = CascadeDependents::new(
+                    &resolved_unresolved_resources,
+                    deferred_create_targets,
+                    &data_source_values,
+                );
                 let prepared = reference_preparation
                     .plan_with_cascades(
                         &final_inputs,
@@ -463,7 +481,12 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
         .await,
         AppError::Validation,
         M::warning_policy(),
-    )
+        warnings.as_ref().map(|_| &mut provider_warnings),
+    );
+    if let Some(warnings) = warnings {
+        warnings.provider.extend(provider_warnings);
+    }
+    outcome
 }
 
 #[cfg(test)]

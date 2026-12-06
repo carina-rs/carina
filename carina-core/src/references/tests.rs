@@ -588,6 +588,7 @@ async fn round5_cascade_unordered_list_with_resource_ref_records_its_own_pairs()
         .1
         .resolve_graph(&graph)
         .unwrap(),
+        &crate::data_source_value::DataSourceValues::empty(),
     );
     let mut preparation = ReferencePreparation::default();
     let prepared = preparation

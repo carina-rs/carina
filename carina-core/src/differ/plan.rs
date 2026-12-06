@@ -65,10 +65,11 @@ mod creation_tests;
 /// The retained owner cannot be reused for another planning call.
 ///
 /// ```compile_fail,E0382
+/// use carina_core::data_source_value::DataSourceValues;
 /// use carina_core::differ::{CascadeDependents, ResolvedDeferredCreateTargets};
 /// fn reuse(targets: ResolvedDeferredCreateTargets) {
-///     let first = CascadeDependents::new(&[], targets);
-///     let second = CascadeDependents::new(&[], targets);
+///     let first = CascadeDependents::new(&[], targets, &DataSourceValues::empty());
+///     let second = CascadeDependents::new(&[], targets, &DataSourceValues::empty());
 /// }
 /// ```
 #[derive(Debug)]
@@ -174,17 +175,29 @@ impl DeferredCreateTargets {
 /// consumed afterward to emit DeferredCreate/DeferredReplace effects.
 ///
 /// ```compile_fail,E0308
+/// use carina_core::data_source_value::DataSourceValues;
 /// use carina_core::differ::CascadeDependents;
-/// let dependents = CascadeDependents::new(&[], std::iter::empty());
+/// let dependents = CascadeDependents::new(&[], std::iter::empty(), &DataSourceValues::empty());
 /// ```
 pub struct CascadeDependents<'a> {
     managed: &'a [ResolvedResource],
     deferred: ResolvedDeferredCreateTargets,
+    apply_time_reads: HashSet<ResourceId>,
 }
 
 impl<'a> CascadeDependents<'a> {
-    pub fn new(managed: &'a [ResolvedResource], deferred: ResolvedDeferredCreateTargets) -> Self {
-        Self { managed, deferred }
+    /// Only deferred outcomes contribute read-through dependencies. Completed
+    /// reads keep their concrete values even when their recorded inputs change.
+    pub fn new(
+        managed: &'a [ResolvedResource],
+        deferred: ResolvedDeferredCreateTargets,
+        values: &crate::data_source_value::DataSourceValues,
+    ) -> Self {
+        Self {
+            managed,
+            deferred,
+            apply_time_reads: values.deferred_reads().map(|(id, _)| id.clone()).collect(),
+        }
     }
 
     pub(crate) fn managed(&self) -> &'a [ResolvedResource] {
@@ -197,6 +210,7 @@ impl<'a> CascadeDependents<'a> {
         Self {
             managed: self.managed,
             deferred: self.deferred.clone(),
+            apply_time_reads: self.apply_time_reads.clone(),
         }
     }
 }
@@ -1799,6 +1813,22 @@ fn promote_referenced_replaces_to_cbd(
 ) -> std::ops::ControlFlow<()> {
     let mut outcome = std::ops::ControlFlow::Continue(());
     let mut promote: BTreeMap<ResolvedResourceId, BTreeSet<Dependent>> = BTreeMap::new();
+    let read_dependencies = plan
+        .effects()
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Read { resource } if dependents.apply_time_reads.contains(&resource.id) => {
+                Some((
+                    ResolvedResourceId::new(resource.id.clone()),
+                    resource
+                        .all_dependencies()
+                        .cloned()
+                        .collect::<ResolvedDependencies>(),
+                ))
+            }
+            _ => None,
+        })
+        .collect::<HashMap<_, _>>();
 
     let managed_dependencies = dependents.managed.iter().map(|resource| {
         (
@@ -1816,8 +1846,19 @@ fn promote_referenced_replaces_to_cbd(
         )
     });
     for (dependent, dependencies) in managed_dependencies.chain(deferred_dependencies) {
-        for dependency in dependencies.iter() {
-            let Some(pending) = pending_replaces.get(dependency) else {
+        // Follow only reads whose outcomes are deferred in this plan. Their
+        // inputs may already be folded literals, so refs alone cannot tell us
+        // whether a read runs at apply. The same closure serves both consumers.
+        let mut remaining = dependencies.into_iter().collect::<Vec<_>>();
+        let mut visited = HashSet::new();
+        while let Some(dependency) = remaining.pop() {
+            if !visited.insert(dependency.clone()) {
+                continue;
+            }
+            if let Some(inputs) = read_dependencies.get(&dependency) {
+                remaining.extend(inputs.iter().cloned());
+            }
+            let Some(pending) = pending_replaces.get(&dependency) else {
                 continue;
             };
             if pending.replacement.is_create_first()
@@ -1826,7 +1867,7 @@ fn promote_referenced_replaces_to_cbd(
                 continue;
             }
             promote
-                .entry(dependency.clone())
+                .entry(dependency)
                 .or_default()
                 .insert(dependent.clone());
         }
