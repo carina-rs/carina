@@ -542,13 +542,34 @@ fn pending_deferred_for_export_control(case: &str, suffix: &str) {
 }
 
 #[test]
-fn unused_missing_export_is_a_static_use_and_stops_at_load() {
-    let scenario = Scenario::from_fixture("unused_missing_export");
+fn unused_top_level_let_missing_export_plans_and_applies() {
+    unconsumed_missing_export_control("unused_missing_export", "sibling");
+}
+
+#[test]
+fn unused_module_argument_missing_export_plans_and_applies() {
+    unconsumed_missing_export_control("unused_module_argument", "unused-argument");
+}
+
+fn unconsumed_missing_export_control(case: &str, expected: &str) {
+    let scenario = Scenario::from_fixture(case);
     scenario.add_unpublished_export("extra");
     scenario.validate_without_state_io();
-    let mut failures = Vec::new();
-    scenario.reject_plan_and_apply(Diagnostic::MissingExport("extra"), &mut failures);
-    finish(failures);
+    let plan = scenario.carina(&scenario.down, &["plan", "."]);
+    assert_success("plan with unconsumed missing export", &plan);
+    assert_eq!(plan.status.code(), Some(0));
+    assert!(output_text(&plan).contains(&format!("name: '{expected}'")));
+    assert!(scenario.operations().is_empty());
+    assert!(!scenario.down.join("carina.state.json").exists());
+    let apply = scenario.carina(
+        &scenario.down,
+        &["apply", "--auto-approve", "--lock=false", "."],
+    );
+    assert_success("apply with unconsumed missing export", &apply);
+    assert_eq!(apply.status.code(), Some(0));
+    assert!(scenario.operations().contains("create test.resource."));
+    assert!(scenario.down.join("carina.state.json").is_file());
+    scenario.assert_resource_name(expected);
 }
 
 #[test]
@@ -566,32 +587,61 @@ fn published_import_interpolation_preserves_the_full_identifier() {
 
 #[test]
 fn missing_export_in_module_argument_stops_before_execution() {
-    for module_body in ["name = n", "name = 'unused-argument'"] {
-        let scenario = Scenario::from_fixture("u02");
-        scenario.add_unpublished_export("extra");
-        let module = scenario.down.join("mod");
-        fs::create_dir(&module).unwrap();
-        fs::write(
-            module.join("main.crn"),
-            format!("arguments {{ n: String }}\nmock.test.resource {{ {module_body} }}\n"),
-        )
-        .unwrap();
-        fs::write(
-            scenario.down.join("main.crn"),
-            r#"
-let up = upstream_state { source = "../up" }
-let m = use { source = "./mod" }
-mock.test.resource { name = "sibling" }
-m { n = up.extra }
-let unrelated = read mock.iam.Roles { name_regex = "x" }
-"#,
-        )
-        .unwrap();
-        scenario.validate_without_state_io();
-        let mut failures = Vec::new();
-        scenario.reject_plan_and_apply(Diagnostic::MissingExport("extra"), &mut failures);
-        finish(failures);
-    }
+    consumed_missing_export_case("consumed_module_argument", "extra");
+}
+
+#[test]
+fn missing_export_in_forwarded_module_argument_stops_before_execution() {
+    consumed_missing_export_case("forwarded_module_argument", "extra");
+}
+
+#[test]
+fn missing_export_in_module_argument_attribute_stops_before_execution() {
+    consumed_missing_export_case("module_argument_attribute", "extra");
+}
+
+#[test]
+fn missing_export_in_module_argument_reexport_stops_before_execution() {
+    consumed_missing_export_case("module_argument_reexport", "extra");
+}
+
+#[test]
+fn missing_export_in_let_resource_attribute_stops_before_execution() {
+    consumed_missing_export_case("let_resource_attribute", "extra");
+}
+
+#[test]
+fn missing_export_in_let_interpolation_stops_before_execution() {
+    consumed_missing_export_case("let_interpolation", "extra");
+}
+
+#[test]
+fn missing_export_in_let_for_iterable_stops_before_execution() {
+    consumed_missing_export_case("let_for_iterable", "extras");
+}
+
+#[test]
+fn missing_export_in_let_reexport_stops_before_execution() {
+    consumed_missing_export_case("let_reexport", "extra");
+}
+
+#[test]
+fn missing_export_in_let_chain_stops_before_execution() {
+    consumed_missing_export_case("let_chain", "extra");
+}
+
+#[test]
+fn missing_export_in_coalesced_function_stops_before_execution() {
+    consumed_missing_export_case("coalesced_function_missing_export", "extra");
+}
+
+fn consumed_missing_export_case(case: &str, export: &str) {
+    let scenario = Scenario::from_fixture(case);
+    scenario.add_unpublished_export(export);
+    scenario.validate_without_state_io();
+    let mut failures = Vec::new();
+    scenario.reject_plan_and_apply(Diagnostic::MissingExport(export), &mut failures);
+    finish(failures);
 }
 
 #[test]

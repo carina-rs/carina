@@ -435,9 +435,9 @@ where
         resources,
         data_sources,
         compositions,
-        variables,
-        uses: _uses, // Module paths and aliases contain no value expressions.
-        module_calls,
+        variables: _variables,       // Checked at the roots that consume them.
+        uses: _uses,                 // Module paths and aliases contain no value expressions.
+        module_calls: _module_calls, // Checked at the roots that consume them.
         arguments,
         attribute_params,
         export_params,
@@ -471,23 +471,11 @@ where
         resolve_data_source_refs(std::slice::from_mut(&mut source.clone()), &bindings, config)?;
     }
     for composition in compositions {
-        for argument in composition.signature.arguments.values() {
-            resolve_ref_value(argument.value(), &bindings, config)?;
-        }
+        // Module arguments are checked at the roots that consume them.
         for attribute in composition.signature.attributes.values() {
             if let Some(value) = attribute.value() {
                 resolve_ref_value(&value, &bindings, config)?;
             }
-        }
-    }
-    for value in variables.values() {
-        resolve_ref_value(value, &bindings, config)?;
-    }
-    for call in module_calls {
-        for (_, argument) in call.arguments() {
-            argument.try_visit_values(&mut |value| {
-                resolve_ref_value(value, &bindings, config).map(|_| ())
-            })?;
         }
     }
     for argument in arguments {

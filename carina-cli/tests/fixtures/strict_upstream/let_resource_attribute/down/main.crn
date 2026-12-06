@@ -1,0 +1,5 @@
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let v = up.extra
+mock.test.resource { name = v }
+let unrelated = read mock.iam.Roles { name_regex = "x" }
