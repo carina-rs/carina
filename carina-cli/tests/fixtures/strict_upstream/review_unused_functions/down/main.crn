@@ -1,0 +1,9 @@
+# Review cases: review2/f1_fn_body, review2/f3_fn_default, review2/f4_fn_unused.
+let up = upstream_state { source = "../up" }
+fn body(x: String): String { "${x}-${up.extra}" }
+fn defaulted(x: String = up.extra): String { x }
+fn local(x: String): String {
+  let unused = up.extra
+  x
+}
+mock.test.resource { name = "unused-functions" }

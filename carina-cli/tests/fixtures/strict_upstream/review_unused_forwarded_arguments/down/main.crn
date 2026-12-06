@@ -1,0 +1,8 @@
+# Review cases: review3/c13_mod_nested_unused, review3/main_c13_mod_nested_unused, review3/c33_let_unused_if_cond_in_mod_arg.
+let up = upstream_state { source = "../up" }
+let direct = use { source = "./mod/direct" }
+let aliased = use { source = "./mod/aliased" }
+let v = up.extra
+mock.test.resource { name = "sibling" }
+direct { n = up.extra }
+aliased { n = v }

@@ -1,0 +1,7 @@
+# Review cases: review1/c12, review2/n1_nested_module_child_let.
+let up = upstream_state { source = "../up" }
+let forwarded = use { source = "./mod/forwarded" }
+let local = use { source = "./mod/local" }
+mock.test.resource { name = "sibling" }
+forwarded { n = up.extra ?? "dflt" }
+local { n = up.extra ?? "dflt" }

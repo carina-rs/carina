@@ -1,0 +1,5 @@
+# Review cases: review2/e3_export_whole_blk.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let all = up
+mock.test.resource { name = all.extra }

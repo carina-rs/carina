@@ -1,0 +1,4 @@
+# Review cases: review1/c8_deep_access.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+mock.test.resource { name = up.extras[0] }

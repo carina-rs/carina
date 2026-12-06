@@ -1,0 +1,6 @@
+arguments {
+  n: String
+  k: String
+  require n != k, "n-eq-k"
+}
+mock.test.resource { name = "child" }

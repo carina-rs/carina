@@ -1,0 +1,10 @@
+arguments {
+  n: String {
+    default = "dflt"
+    validation {
+      condition = n != "bad"
+      error_message = "bad-n"
+    }
+  }
+}
+mock.test.resource { name = "child" }

@@ -1,0 +1,5 @@
+# Review cases: review1/c10_ds_apply_time.
+let up = upstream_state { source = "../up" }
+mock.test.resource { name = "sibling" }
+let src = mock.test.resource { name = "src" }
+let roles = read mock.iam.Roles { name_regex = "${src.identifier}-${up.extra}" }

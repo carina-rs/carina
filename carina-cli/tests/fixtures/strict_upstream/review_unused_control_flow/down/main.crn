@@ -1,0 +1,28 @@
+# Review cases: review2/e1_export_whole, review2/i1_if_not_taken, review2/i2_module_if_not_taken, review2/i5_if_local_let_not_taken, review2/i7_if_true_local_let, review2/l1_for_local_let_unused, review2/main_l1, review2/l2_static_for_local_let_unused.
+let up = upstream_state { source = "../up" }
+let all = up
+mock.test.resource { name = "sibling" }
+mock.test.resource { name = if true { "yes" } else { up.extra } }
+if false {
+  mock.test.resource { name = up.extra }
+}
+if false {
+  let untaken = up.extra
+  mock.test.resource { name = "untaken" }
+}
+if true {
+  let unused = up.extra
+  mock.test.resource { name = "y" }
+}
+let src = mock.test.resource {
+  name = "src"
+  domain_validation_options = ["loop"]
+}
+for t in src.domain_validation_options {
+  let unused = up.extra
+  mock.test.resource { name = t }
+}
+for t in ["static"] {
+  let unused = up.extra
+  mock.test.resource { name = t }
+}

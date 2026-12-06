@@ -1,0 +1,8 @@
+arguments { n: String }
+let src = mock.test.resource {
+  name = "src"
+  domain_validation_options = ["a"]
+}
+for t in src.domain_validation_options {
+  mock.test.resource { name = "${t}-${n}" }
+}

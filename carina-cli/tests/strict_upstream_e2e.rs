@@ -1225,3 +1225,406 @@ fn published_upstream_allows_pending_legacy_data_source_cleanup() {
         assert!(!operations.contains("delete "), "{operations}");
     }
 }
+
+// Review rounds 1-4: each consumed shape also has a saved sibling to refresh.
+fn reviewed_consumed_shape(case: &str, export: &str) {
+    let scenario = Scenario::from_fixture(case);
+    scenario.add_unpublished_export(export);
+    let main = scenario.down.join("main.crn");
+    let required = fs::read(&main).unwrap();
+    fs::write(&main, "mock.test.resource { name = 'sibling' }\n").unwrap();
+    assert_success(
+        &format!("{case}: apply existing sibling"),
+        &scenario.carina(
+            &scenario.down,
+            &["apply", "--auto-approve", "--lock=false", "."],
+        ),
+    );
+    scenario.assert_resource_name("sibling");
+    fs::write(&main, required).unwrap();
+    scenario.validate_without_state_io();
+    let mut failures = Vec::new();
+    scenario.reject_plan_and_apply(Diagnostic::MissingExport(export), &mut failures);
+    assert!(failures.is_empty(), "{case}: {}", failures.join("\n\n"));
+}
+
+fn reviewed_success(case: &str, expected_names: &[&str]) -> Scenario {
+    let scenario = Scenario::from_fixture(case);
+    scenario.add_unpublished_export("extra");
+    scenario.validate_without_state_io();
+    let up_before = file_contents(&scenario.up.join("carina.state.json"));
+    let down_before = file_contents(&scenario.down.join("carina.state.json"));
+    let plan = scenario.carina(&scenario.down, &["plan", "."]);
+    assert_success(&format!("{case}: plan"), &plan);
+    assert_eq!(plan.status.code(), Some(0));
+    let rendered = output_text(&plan);
+    for name in expected_names {
+        assert!(
+            rendered.contains(&format!("name: '{name}'")),
+            "{case}: {rendered}"
+        );
+    }
+    assert!(
+        !rendered.contains("known after upstream apply"),
+        "{case}: {rendered}"
+    );
+    assert!(
+        scenario.operations().is_empty(),
+        "{case}: {}",
+        scenario.operations()
+    );
+    assert_eq!(
+        file_contents(&scenario.down.join("carina.state.json")),
+        down_before
+    );
+    let apply = scenario.carina(
+        &scenario.down,
+        &["apply", "--auto-approve", "--lock=false", "."],
+    );
+    assert_success(&format!("{case}: apply"), &apply);
+    assert_eq!(apply.status.code(), Some(0));
+    assert!(scenario.down.join("carina.state.json").is_file());
+    let state = scenario.state();
+    let mut actual = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|resource| {
+            assert_eq!(
+                resource["resource_type"], "test.resource",
+                "{case}: {state}"
+            );
+            assert_eq!(resource["current"]["kind"], "applied", "{case}: {state}");
+            resource["current"]["attributes"]["name"].as_str().unwrap()
+        })
+        .collect::<Vec<_>>();
+    let mut expected = expected_names.to_vec();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected, "{case}: {state}");
+    assert_eq!(
+        scenario
+            .operations()
+            .lines()
+            .filter(|op| op.starts_with("create test.resource."))
+            .count(),
+        expected.len(),
+        "{case}: {}",
+        scenario.operations()
+    );
+    assert_eq!(
+        file_contents(&scenario.up.join("carina.state.json")),
+        up_before
+    );
+    scenario
+}
+
+fn reviewed_static_rejection(case: &str, message: &str) {
+    let scenario = Scenario::from_fixture(case);
+    scenario.add_unpublished_export("extra");
+    let mut failures = Vec::new();
+    static_rejection(&scenario, message, &mut failures);
+    assert!(failures.is_empty(), "{case}: {}", failures.join("\n\n"));
+}
+
+#[test]
+fn review_managed_for_unknown_stops_before_refresh() {
+    reviewed_consumed_shape("review_managed_for_unknown", "extra");
+}
+
+#[test]
+fn review_apply_time_data_source_stops_before_refresh() {
+    reviewed_consumed_shape("review_apply_time_data_source", "extra");
+}
+
+#[test]
+fn review_managed_for_known_stops_before_refresh() {
+    reviewed_consumed_shape("review_managed_for_known", "extra");
+}
+
+#[test]
+fn review_missing_index_stops_before_refresh() {
+    reviewed_consumed_shape("review_missing_index", "extras");
+}
+
+#[test]
+fn review_bare_alias_member_stops_before_refresh() {
+    reviewed_consumed_shape("review_bare_alias_member", "extra");
+}
+
+#[test]
+fn review_map_for_body_stops_before_refresh() {
+    reviewed_consumed_shape("review_map_for_body", "extra");
+}
+
+#[test]
+fn review_for_used_local_stops_before_refresh() {
+    reviewed_consumed_shape("review_for_used_local", "extra");
+}
+
+#[test]
+fn review_bound_managed_for_stops_before_refresh() {
+    reviewed_consumed_shape("review_bound_managed_for", "extra");
+}
+
+#[test]
+fn review_let_data_source_stops_before_refresh() {
+    reviewed_consumed_shape("review_let_data_source", "extra");
+}
+
+#[test]
+fn review_let_managed_for_body_stops_before_refresh() {
+    reviewed_consumed_shape("review_let_managed_for_body", "extra");
+}
+
+#[test]
+fn review_let_function_argument_stops_before_refresh() {
+    reviewed_consumed_shape("review_let_function_argument", "extra");
+}
+
+#[test]
+fn review_module_data_source_stops_before_refresh() {
+    reviewed_consumed_shape("review_module_data_source", "extra");
+}
+
+#[test]
+fn review_module_managed_for_stops_before_refresh() {
+    reviewed_consumed_shape("review_module_managed_for", "extra");
+}
+
+#[test]
+fn review_let_apply_time_attribute_stops_before_refresh() {
+    reviewed_consumed_shape("review_let_apply_time_attribute", "extra");
+}
+
+#[test]
+fn review_map_index_stops_before_refresh() {
+    reviewed_consumed_shape("review_map_index", "extra");
+}
+
+#[test]
+fn review_module_for_iterable_stops_before_refresh() {
+    reviewed_consumed_shape("review_module_for_iterable", "extras");
+}
+
+#[test]
+fn review_defaulted_constraint_stops_before_refresh() {
+    reviewed_consumed_shape("review_defaulted_constraint", "extra");
+}
+
+#[test]
+fn review_multi_argument_require_stops_before_refresh() {
+    reviewed_consumed_shape("review_multi_argument_require", "extra");
+}
+
+#[test]
+fn review_forwarded_constraint_stops_before_refresh() {
+    reviewed_consumed_shape("review_forwarded_constraint", "extra");
+}
+
+#[test]
+fn review_short_circuited_require_stops_before_refresh() {
+    reviewed_consumed_shape("review_short_circuited_require", "extra");
+}
+
+#[test]
+fn review_wait_upstream_rhs_stays_rejected() {
+    reviewed_static_rejection(
+        "review_wait_upstream_rhs",
+        "cannot resolve `up.extra` as an enum value of `r.name`",
+    );
+}
+
+#[test]
+fn review_unknown_provider_attribute_stays_rejected() {
+    reviewed_static_rejection(
+        "review_unknown_provider_attribute",
+        "Unknown attribute 'validate_delay_millis'",
+    );
+}
+
+#[test]
+fn review_wait_upstream_target_stays_rejected() {
+    reviewed_static_rejection(
+        "review_wait_upstream_target",
+        "target binding `up` is not a known resource",
+    );
+}
+
+#[test]
+fn review_let_unknown_provider_attribute_stays_rejected() {
+    reviewed_static_rejection(
+        "review_let_unknown_provider_attribute",
+        "Unknown attribute 'validate_delay_millis'",
+    );
+}
+
+#[test]
+fn review_wait_interpolation_stays_rejected() {
+    reviewed_static_rejection(
+        "review_wait_interpolation",
+        "interpolation is not supported in a `wait` condition",
+    );
+}
+
+#[test]
+fn review_module_wait_argument_stays_rejected() {
+    reviewed_static_rejection(
+        "review_module_wait_argument",
+        "cannot resolve `n` as an enum value",
+    );
+}
+
+#[test]
+fn review_function_lexical_let_stays_rejected() {
+    reviewed_static_rejection(
+        "review_function_lexical_let",
+        "function 'f': return value: expected String, got enum identifier v",
+    );
+}
+
+#[test]
+fn review_root_argument_default_stays_rejected() {
+    reviewed_static_rejection(
+        "review_root_argument_default",
+        "backend blocks are not allowed inside modules",
+    );
+}
+
+#[test]
+fn review_coalesced_and_published_values_plan_and_apply() {
+    // big.crn repeats one shape 3,000 times; three distinct values pin it here.
+    let scenario = reviewed_success(
+        "review_coalesced_values",
+        &[
+            "D-X",
+            "up-name",
+            "l1",
+            "d1",
+            "d2",
+            "deep-default",
+            "fn-d",
+            "let-default",
+            "r0-up-name",
+            "r1-up-name",
+            "r2-up-name",
+        ],
+    );
+    let state = scenario.state();
+    for index in 0..3 {
+        let name = format!("r{index}-up-name");
+        let resource = state["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["current"]["attributes"]["name"] == name)
+            .unwrap();
+        assert_eq!(
+            resource["current"]["attributes"]["comment"],
+            format!("c{index}")
+        );
+    }
+}
+
+#[test]
+fn review_unused_body_lets_and_untaken_branches_plan_and_apply() {
+    reviewed_success(
+        "review_unused_control_flow",
+        &["sibling", "yes", "y", "src", "loop", "static"],
+    );
+}
+
+#[test]
+fn review_uncalled_parameterized_functions_plan_and_apply() {
+    reviewed_success("review_unused_functions", &["unused-functions"]);
+}
+
+#[test]
+fn review_coalesced_managed_for_values_plan_and_apply() {
+    reviewed_success("review_coalesced_loops", &["src", "a-d", "a-local-d"]);
+}
+
+#[test]
+fn review_coalesced_forwarded_and_local_module_arguments_plan_and_apply() {
+    reviewed_success(
+        "review_coalesced_module_arguments",
+        &["sibling", "dflt", "child-dflt"],
+    );
+}
+
+#[test]
+fn review_unused_forwarded_arguments_plan_and_apply() {
+    reviewed_success(
+        "review_unused_forwarded_arguments",
+        &[
+            "sibling",
+            "direct-child",
+            "direct-grandchild",
+            "aliased-child",
+            "aliased-grandchild",
+        ],
+    );
+}
+
+#[test]
+fn review_defaulted_constraint_coalesce_runs_validation() {
+    let scenario = reviewed_success(
+        "review_defaulted_constraint_coalesce",
+        &["sibling", "child"],
+    );
+    let main = scenario.down.join("main.crn");
+    let accepted = fs::read_to_string(&main).unwrap();
+    assert!(accepted.contains(r#"up.extra ?? "d""#));
+    fs::write(
+        &main,
+        accepted.replace(r#"up.extra ?? "d""#, r#"up.extra ?? "bad""#),
+    )
+    .unwrap();
+    reviewed_constraint_failure(&scenario, "argument 'n': bad-n (got 'bad')");
+}
+
+fn reviewed_constraint_failure(scenario: &Scenario, message: &str) {
+    let state_before = file_contents(&scenario.down.join("carina.state.json"));
+    let mock_before = file_contents(&scenario.mock_state);
+    for args in [
+        vec!["plan", "."],
+        vec!["apply", "--auto-approve", "--lock=false", "."],
+    ] {
+        scenario.clear_operation_log();
+        let output = scenario.carina(&scenario.down, &args);
+        let rendered = output_text(&output);
+        assert!(!output.status.success(), "{rendered}");
+        assert!(rendered.contains(message), "{rendered}");
+        assert!(
+            scenario
+                .operations()
+                .lines()
+                .all(|op| op.starts_with("read ")),
+            "{}",
+            scenario.operations()
+        );
+        assert_eq!(
+            file_contents(&scenario.down.join("carina.state.json")),
+            state_before
+        );
+        assert_eq!(file_contents(&scenario.mock_state), mock_before);
+    }
+}
+
+#[test]
+fn review_defaulted_constraint_published_value_plans_and_applies() {
+    let scenario = reviewed_success(
+        "review_defaulted_constraint_published",
+        &["sibling", "child"],
+    );
+    // The supplied value must win over the parameter's "dflt" default.
+    let module = scenario.down.join("mod/main.crn");
+    let accepted = fs::read_to_string(&module).unwrap();
+    assert!(accepted.contains(r#"n != "bad""#));
+    fs::write(
+        &module,
+        accepted.replace(r#"n != "bad""#, r#"n != "up-name""#),
+    )
+    .unwrap();
+    reviewed_constraint_failure(&scenario, "argument 'n': bad-n (got 'up-name')");
+}
