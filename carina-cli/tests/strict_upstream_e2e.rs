@@ -1092,3 +1092,105 @@ fn d04c_missing_export_stops_before_read() {
     scenario.reject_plan_and_apply(Diagnostic::MissingExport("rx"), &mut failures);
     finish(failures);
 }
+
+fn pending_legacy_data_source_cleanup_scenario() -> Scenario {
+    let scenario = Scenario::from_fixture("d04a");
+    scenario.publish_upstream();
+    assert_success(
+        "apply downstream before seeding legacy data-source state",
+        &scenario.carina(&scenario.down, &["apply", "--auto-approve", "."]),
+    );
+    scenario.assert_resource_name("c-n1");
+
+    let mut state = scenario.state();
+    let resources = state["resources"].as_array_mut().expect("state resources");
+    assert_eq!(resources.len(), 1, "data-source reads must be transient");
+    // Pre-#3181 state could retain identifier-less read results alongside
+    // managed resources. The typed `read` address identifies this cleanup row.
+    resources.push(serde_json::json!({
+        "resource_type": "iam.Roles",
+        "provider": "mock",
+        "binding": "q",
+        "identity": "q",
+        "current": {
+            "kind": "missing_identifier",
+            "attributes": { "name_regex": "x", "names": ["n1"] },
+            "nested_write_only": {}
+        }
+    }));
+    fs::write(
+        scenario.down.join("carina.state.json"),
+        serde_json::to_vec_pretty(&state).expect("encode legacy data-source state"),
+    )
+    .expect("seed pending legacy data-source cleanup");
+    scenario.clear_operation_log();
+    scenario
+}
+
+#[test]
+fn missing_upstream_state_preserves_pending_legacy_data_source_cleanup() {
+    let mut failures = Vec::new();
+    for lock in ["--lock=true", "--lock=false"] {
+        let scenario = pending_legacy_data_source_cleanup_scenario();
+        fs::rename(
+            scenario.up.join("carina.state.json"),
+            scenario.up.join("removed.state.json"),
+        )
+        .expect("remove upstream state before apply with pending cleanup");
+        scenario.reject(
+            &["apply", "--auto-approve", lock, "."],
+            Diagnostic::MissingState,
+            &mut failures,
+        );
+    }
+    finish(failures);
+}
+
+#[test]
+fn missing_upstream_export_preserves_pending_legacy_data_source_cleanup() {
+    let mut failures = Vec::new();
+    for lock in ["--lock=true", "--lock=false"] {
+        let scenario = pending_legacy_data_source_cleanup_scenario();
+        let upstream_path = scenario.up.join("carina.state.json");
+        let mut upstream = read_json(&upstream_path);
+        assert!(
+            upstream["exports"]
+                .as_object_mut()
+                .unwrap()
+                .remove("rx")
+                .is_some()
+        );
+        fs::write(
+            &upstream_path,
+            serde_json::to_vec_pretty(&upstream).expect("encode upstream with missing export"),
+        )
+        .expect("remove consumed upstream export before apply with pending cleanup");
+        scenario.reject(
+            &["apply", "--auto-approve", lock, "."],
+            Diagnostic::MissingExport("rx"),
+            &mut failures,
+        );
+    }
+    finish(failures);
+}
+
+#[test]
+fn published_upstream_allows_pending_legacy_data_source_cleanup() {
+    for lock in ["--lock=true", "--lock=false"] {
+        let scenario = pending_legacy_data_source_cleanup_scenario();
+        let serial_before = scenario.state()["serial"].as_u64().expect("state serial");
+        assert_success(
+            "apply with published upstream and pending legacy data-source cleanup",
+            &scenario.carina(&scenario.down, &["apply", "--auto-approve", lock, "."]),
+        );
+        let state = scenario.state();
+        assert!(state["serial"].as_u64().unwrap() > serial_before);
+        assert_eq!(state["resources"].as_array().unwrap().len(), 1);
+        scenario.assert_resource_name("c-n1");
+        let operations = scenario.operations();
+        assert!(operations.contains("read iam.Roles.q"), "{operations}");
+        assert!(operations.contains("read test.resource."), "{operations}");
+        assert!(!operations.contains("create "), "{operations}");
+        assert!(!operations.contains("delete "), "{operations}");
+    }
+}

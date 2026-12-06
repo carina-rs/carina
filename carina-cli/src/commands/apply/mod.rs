@@ -2517,19 +2517,12 @@ async fn run_apply_locked_owned(
             };
         }
     };
-    if let Err(error) = prune_legacy_data_source_rows_persist_if_changed(
-        backend.as_ref(),
-        lock.as_ref(),
-        &mut state_file,
-        &validated_config.resources().parsed().data_sources,
-    )
-    .await
-    {
-        return LockCommandOutcome::Kept {
-            result: Err(error),
-            lock,
-        };
-    }
+    // Reconcile against normalized state, but defer its cleanup write until
+    // upstream and provider inputs have passed the load-time checks.
+    let removed_legacy_data_source_rows = state_file.as_mut().is_some_and(|state| {
+        state.remove_legacy_data_source_rows(&validated_config.resources().parsed().data_sources)
+            > 0
+    });
     let heartbeat_outcome = with_lock_heartbeat(
         backend.shared_backend(),
         lock,
@@ -2560,6 +2553,9 @@ async fn run_apply_locked_owned(
                 validated_config.context().schemas(),
             )
             .await?;
+            if removed_legacy_data_source_rows && let Some(state) = state_file.as_mut() {
+                mid_run_writer.write_state(state).await?;
+            }
             let provider_configs = provider_inputs.configs();
             let raw_provider_configs = provider_configs.as_provider_configs();
             let remote_bindings = provider_inputs.remote_bindings();
