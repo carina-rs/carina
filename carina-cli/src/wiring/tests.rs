@@ -10605,6 +10605,60 @@ fn replacement_read_old_r() -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn data_source_replacement_loop_publishes_warning_on_expansion_error() {
+    // Capture production stderr in a subprocess without redirecting descriptors
+    // shared by other tests, including the legacy-warning writer.
+    if std::env::var_os("CARINA_REPLACEMENT_READ_WARNING_TEST").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wiring::tests::data_source_replacement_loop_publishes_warning_on_expansion_error",
+                "--nocapture",
+            ])
+            .env("CARINA_REPLACEMENT_READ_WARNING_TEST", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        let warning = "single-quoted string contains '${...}'";
+        assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+        assert!(
+            stderr.find(warning).unwrap() < stderr.find("planning error:").unwrap(),
+            "{stderr}"
+        );
+        return;
+    }
+
+    let error = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource { name = "a" replacement_key = "k1" comment = '${literal}' }
+let q = read mock.iam.Roles { name_regex = r.identifier }
+let children = for (_, item) in q.names {
+  mock.test.resource {
+    name = item
+    directives { force_delete = item }
+  }
+}
+"#,
+        &[("r", replacement_read_old_r())],
+        false,
+    )
+    .await
+    .err()
+    .expect("a string loop element must fail Boolean directive evaluation");
+    assert!(
+        matches!(error, AppError::DeferredForExpansion(_)),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("directives.force_delete"),
+        "{error}"
+    );
+    eprintln!("planning error: {error}");
+}
+
+#[tokio::test]
 async fn data_source_replacement_loop_defers_actual_replacement() {
     let observed = replacement_read_plan(
         r#"

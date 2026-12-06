@@ -2936,6 +2936,7 @@ impl<E: Clone> ValidatedConfig<CanonicalResourcePair<E>> {
                         remote_bindings,
                         warning_policy,
                         provider,
+                        None,
                     )
                     .await
             })
@@ -2971,6 +2972,7 @@ impl<E: Clone> ValidatedConfig<CanonicalResourcePair<E>> {
                     remote_bindings,
                     warning_policy,
                     provider,
+                    None,
                 ))
                 .map(|expanded| (expanded, ()))
             })?;
@@ -7522,6 +7524,7 @@ pub(crate) async fn prepare_refreshed_desired(
             remote_bindings,
             DeferredForWarningPolicy::Suppress,
             provider,
+            None,
         )
         .await?;
     let settled = match state_file.as_ref() {
@@ -7958,6 +7961,7 @@ impl PreparedDeferredForExpansion {
         remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
         warning_policy: DeferredForWarningPolicy,
         provider: &ProviderRouter,
+        warnings: Option<&mut plan_reads::CandidateWarnings>,
     ) -> Result<(ExpandedCanonicalResources<E>, DeferredForExpansion), AppError> {
         resources.reconcile_refreshed_prefixed_names(&|provider, resource_type, identity| {
             self.1
@@ -7980,6 +7984,7 @@ impl PreparedDeferredForExpansion {
             warning_policy,
             provider,
             ctx,
+            warnings,
         )
         .await?;
         Ok((ExpandedCanonicalResources { resources }, expansion))
@@ -7995,9 +8000,17 @@ impl PreparedDeferredForExpansion {
         remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
         warning_policy: DeferredForWarningPolicy,
         provider: &ProviderRouter,
+        warnings: Option<&mut plan_reads::CandidateWarnings>,
     ) -> Result<PostExpansionPlanView<E, ChildrenPending>, AppError> {
         let (expanded_resources, expansion) = self
-            .expand(resources, ctx, remote_bindings, warning_policy, provider)
+            .expand(
+                resources,
+                ctx,
+                remote_bindings,
+                warning_policy,
+                provider,
+                warnings,
+            )
             .await?;
         let PreparedDeferredForExpansionParts {
             addressed,
@@ -8066,6 +8079,7 @@ impl PreparedAddressPreservingDeferredForExpansion {
             warning_policy,
             provider,
             identity_context,
+            None,
         )
         .await
     }
@@ -8230,9 +8244,10 @@ async fn expand_same_config_deferred_for_target<E: Clone, T: DeferredExpansionTa
     warning_policy: DeferredForWarningPolicy,
     provider: &ProviderRouter,
     identity_context: &WiringContext,
+    warnings: Option<&mut plan_reads::CandidateWarnings>,
 ) -> Result<DeferredForExpansion, AppError> {
     let mut type_warnings = Vec::new();
-    let mut expansion = crate::wiring::settle_type_checks_buffered(
+    let expansion = crate::wiring::settle_type_checks_buffered(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
             identity_context.provider_context(),
             async |session| {
@@ -8391,12 +8406,16 @@ async fn expand_same_config_deferred_for_target<E: Clone, T: DeferredExpansionTa
         AppError::Validation,
         warning_policy,
         Some(&mut type_warnings),
-    )?;
-    if warning_policy == DeferredForWarningPolicy::Print {
+    );
+    if let Some(warnings) = warnings {
+        warnings.expansion = target.parsed().warnings.clone();
+        warnings.provider.append(&mut type_warnings);
+    } else if warning_policy == DeferredForWarningPolicy::Print {
         for warning in type_warnings.drain(..) {
             crate::commands::validate::print_provider_type_warning(&warning);
         }
     }
+    let mut expansion = expansion?;
     expansion.type_warnings = type_warnings;
     Ok(expansion)
 }

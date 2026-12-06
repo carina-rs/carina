@@ -39,9 +39,13 @@ impl ReplacedByPlan {
                     }
                 }
                 Effect::DeferredReplace(payload) => {
-                    replaced
-                        .0
-                        .extend(payload.deletes.iter().map(|old| old.id.as_inner().clone()));
+                    replaced.0.extend(
+                        payload
+                            .deletes
+                            .iter()
+                            .filter(|old| old.generation.is_current())
+                            .map(|old| old.id.as_inner().clone()),
+                    );
                 }
             }
         }
@@ -136,18 +140,35 @@ pub(super) async fn prepare_refresh_desired<E>(
 }
 
 #[derive(Default)]
-pub(super) struct CandidateWarnings {
+pub(crate) struct CandidateWarnings {
+    pub(super) expansion: Vec<carina_core::parser::ParseWarning>,
     pub(super) provider: Vec<carina_core::parser::ParseWarning>,
     pub(super) legacy: Vec<u8>,
 }
 
 impl CandidateWarnings {
-    fn publish(self) {
-        for warning in self.provider {
+    fn publish(
+        &mut self,
+        policy: DeferredForWarningPolicy,
+        refresh_phase: Option<&RefreshPhase<'_>>,
+    ) {
+        if policy != DeferredForWarningPolicy::Print {
+            return;
+        }
+        let warnings = std::mem::take(self);
+        let mut parsed = carina_core::parser::ExpandedParsedFile::default();
+        parsed.warnings = warnings.expansion;
+        let printed = parsed.print_warnings();
+        if (printed || !warnings.provider.is_empty() || !warnings.legacy.is_empty())
+            && let Some(refresh_phase) = refresh_phase
+        {
+            refresh_phase.note_external_line();
+        }
+        for warning in warnings.provider {
             crate::commands::validate::print_provider_type_warning(&warning);
         }
         use std::io::Write;
-        let _ = std::io::stderr().lock().write_all(&self.legacy);
+        let _ = std::io::stderr().lock().write_all(&warnings.legacy);
     }
 }
 
@@ -243,6 +264,10 @@ where
     #[cfg(test)]
     let mut passes = 0;
     loop {
+        let mut warnings = CandidateWarnings {
+            expansion: canonical.parsed().warnings.clone(),
+            ..Default::default()
+        };
         let prepared = ReconciledDeferredForExpansion(reconciled.0.clone(), reconciled.1.clone())
             .seal(values.clone());
         let mut pending = prepared
@@ -252,8 +277,10 @@ where
                 environment.remote_bindings,
                 DeferredForWarningPolicy::Suppress,
                 environment.provider,
+                Some(&mut warnings),
             )
-            .await?;
+            .await
+            .inspect_err(|_| warnings.publish(M::warning_policy(), refresh_phase))?;
         let child_ids = pending
             .data
             .sorted_resources
@@ -271,7 +298,9 @@ where
                 pending.children.refreshable_child_ids.0.remove(id);
             }
         }
-        let settled = settle_children(pending).await?;
+        let settled = settle_children(pending)
+            .await
+            .inspect_err(|_| warnings.publish(M::warning_policy(), refresh_phase))?;
         for id in child_ids {
             if let Some(current) = settled.data.addressed.managed_current.get(&id) {
                 child_cache.insert(id, current.clone());
@@ -279,7 +308,6 @@ where
         }
         let managed = settled.data.sorted_resources.clone();
         let managed_by_binding = managed_binding_index(&managed, &orphan_resources);
-        let mut warnings = CandidateWarnings::default();
         #[cfg(test)]
         {
             passes += 1;
@@ -293,7 +321,8 @@ where
             },
             row_request,
         )
-        .await?;
+        .await
+        .inspect_err(|_| warnings.publish(M::warning_policy(), refresh_phase))?;
         let (plan, artifacts): (&Plan, _) = match &outcome {
             PostExpansionOutcome::Planned(planned) => (planned.plan.checked(), &planned.artifacts),
             PostExpansionOutcome::Diagnostics(diagnostics) => {
@@ -322,20 +351,13 @@ where
                     );
                 }
             }
+            warnings.expansion = artifacts.expanded_resources.parsed().warnings.clone();
+            warnings.publish(M::warning_policy(), refresh_phase);
             if let Some((_, error)) = held_errors
                 .into_iter()
                 .find(|(id, _)| !pinned.contains_key(id))
             {
                 return Err(error);
-            }
-            if M::warning_policy() == DeferredForWarningPolicy::Print {
-                let printed = artifacts.expanded_resources.parsed().print_warnings();
-                if (printed || !warnings.provider.is_empty() || !warnings.legacy.is_empty())
-                    && let Some(refresh_phase) = refresh_phase
-                {
-                    refresh_phase.note_external_line();
-                }
-                warnings.publish();
             }
             return Ok(ReplacementReadPlan {
                 outcome,
@@ -579,6 +601,10 @@ mod tests {
             .with_absolute_binding(carina_core::resource::absolute_binding_address_for_test(
                 "children[0]",
             ));
+        let deposed_child = managed("deposed_child");
+        let mut deposed_delete = old(&deposed_child);
+        deposed_delete.generation =
+            EffectGeneration::Deposed(carina_core::resource::DeposedKey::new_unique());
         let template = ExpandedDeferredForExpression::new(
             None,
             1,
@@ -602,18 +628,33 @@ mod tests {
                 .0
                 .is_empty()
         );
-        let replace = DeferredReplacePayload::new(
-            NonEmptyDeletes::try_new(vec![old(&child)]).unwrap(),
-            Box::new(template),
-            dependencies,
-        );
-        let changed =
-            ReplacedByPlan::from_plan(&plan([Effect::DeferredReplace(Box::new(replace))]));
-        assert!(changed.0.contains(&child.id));
-        assert!(matches(
-            &changed,
-            &source(reference("children[0]", "identifier")),
-            &child
-        ));
+        for deletes in [
+            vec![deposed_delete.clone()],
+            vec![old(&child), deposed_delete],
+        ] {
+            let has_current_delete = deletes.iter().any(|old| old.generation.is_current());
+            let replace = DeferredReplacePayload::new(
+                NonEmptyDeletes::try_new(deletes).unwrap(),
+                Box::new(template.clone()),
+                dependencies.clone(),
+            );
+            let changed =
+                ReplacedByPlan::from_plan(&plan([Effect::DeferredReplace(Box::new(replace))]));
+            assert_eq!(changed.0.contains(&child.id), has_current_delete);
+            assert_eq!(
+                matches(
+                    &changed,
+                    &source(reference("children[0]", "identifier")),
+                    &child
+                ),
+                has_current_delete,
+            );
+            assert!(!changed.0.contains(&deposed_child.id));
+            assert!(!matches(
+                &changed,
+                &source(reference("deposed_child", "identifier")),
+                &deposed_child,
+            ));
+        }
     }
 }

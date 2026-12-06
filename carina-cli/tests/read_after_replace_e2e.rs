@@ -23,6 +23,9 @@ impl Case {
                 ("r.replacement_key", "k1", "comment")
             }
             "update_input_attribute_stays_plan_time" => ("r.comment", "1", "comment"),
+            "replace_with_new_upstream_read_uses_create_before_destroy" => {
+                (r#""${r.comment}-${n.identifier}""#, "1", "replacement_key")
+            }
             "moved_upstream_is_not_a_replacement" => ("r2.identifier", "a-id", "comment"),
             "replace_plain"
             | "replace_via_let"
@@ -59,6 +62,9 @@ impl Case {
     fn module(self) -> bool {
         self.name == "replace_in_module"
     }
+    fn has_new_upstream(self) -> bool {
+        self.name == "replace_with_new_upstream_read_uses_create_before_destroy"
+    }
 
     fn expected_read_input(self, identity: &str) -> Value {
         if self.control() {
@@ -72,6 +78,12 @@ impl Case {
         }
         if self.name == "replace_user_attribute" {
             return json!({"String": "k2"});
+        }
+        if self.has_new_upstream() {
+            return json!({"Interpolation": [
+                {"Literal": "1-"},
+                {"Expr": {"ResourceRef": {"path": {"binding": "n", "attribute": "identifier"}}}}
+            ]});
         }
         json!({"ResourceRef": {"path": {"binding": "r", "attribute": "identifier"}}})
     }
@@ -241,6 +253,10 @@ let consumers = for (_, item) in q.names {{
             scenario.project.join("main.crn"),
         )
         .expect("switch main.crn to v2");
+        let data_v2 = scenario.project.join("data.crn.v2");
+        if data_v2.is_file() {
+            fs::copy(data_v2, scenario.project.join("data.crn")).expect("switch data.crn to v2");
+        }
         scenario.suffix = true;
         scenario.clear_operations();
         scenario
@@ -409,6 +425,8 @@ fn check_plan(checks: &mut Checks, scenario: &Scenario, label: &str, output: &Ou
     );
     let expected_input = if case.name == "replace_user_attribute" {
         "name_regex: 'k2'".to_owned()
+    } else if case.has_new_upstream() {
+        r#"name_regex: "1-${n.identifier}""#.to_owned()
     } else if case.name == "update_input_attribute_stays_plan_time" {
         "name_regex: '2'".to_owned()
     } else if case.control() {
@@ -613,17 +631,27 @@ fn check_consumer_replacement_order(checks: &mut Checks, scenario: &Scenario, la
         line.starts_with("create test.resource.")
             && *line != "create test.resource.r"
             && *line != "create test.resource.p"
+            && *line != "create test.resource.n"
     });
     for identity in scenario.fresh_reads.keys() {
         let read = lines
             .iter()
             .rposition(|line| *line == format!("read iam.Roles.{identity}"));
+        let mut order = Vec::new();
+        if scenario.case.has_new_upstream() {
+            order.push(
+                lines
+                    .iter()
+                    .position(|line| *line == "create test.resource.n"),
+            );
+        }
+        order.extend([create_r, read, delete_c, create_c, delete_r]);
         checks.check(
-            [create_r, read, delete_c, create_c, delete_r]
+            order
                 .into_iter()
                 .collect::<Option<Vec<_>>>()
                 .is_some_and(|order| order.windows(2).all(|pair| pair[0] < pair[1])),
-            format!("{label}: expected create r, LAST read {identity}, delete c, create c, delete r:\n{operations}"),
+            format!("{label}: expected {}create r, LAST read {identity}, delete c, create c, delete r:\n{operations}", if scenario.case.has_new_upstream() { "create n, " } else { "" }),
         );
     }
 }
@@ -797,6 +825,12 @@ fn moved_upstream_is_not_a_replacement() {
 #[test]
 fn replace_user_attribute() {
     changed_input_case("replace_user_attribute");
+}
+
+#[test]
+fn replace_with_new_upstream_read_uses_create_before_destroy() {
+    // On main, apply failed with "read mock.iam.Roles.q: dependency cycle".
+    changed_input_case("replace_with_new_upstream_read_uses_create_before_destroy");
 }
 
 #[test]
