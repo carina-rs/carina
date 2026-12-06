@@ -7,6 +7,8 @@ use carina_core::executor::unresolved_data_source_inputs;
 use carina_core::plan::Plan;
 use carina_core::resource::{AbsoluteBindingAddress, DataSource, Resource, ResourceId};
 
+use super::*;
+
 #[derive(Debug, Default)]
 pub(super) struct ReplacedByPlan(HashSet<ResourceId>);
 
@@ -75,8 +77,6 @@ impl ReplacedByPlan {
         })
     }
 }
-
-use super::*;
 
 /// The final-plan entry accepts only this input. Its fields are private here:
 /// plan/live apply can mint it only in `plan_with_replacement_reads`, after

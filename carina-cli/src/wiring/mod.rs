@@ -10237,9 +10237,7 @@ enum Phase2DataSourceBindings<'a> {
     Outcomes(&'a DataSourceValues),
 }
 
-#[derive(Default)]
 enum Phase2ReadErrors<'a> {
-    #[default]
     Immediate,
     HoldForExistingManaged {
         eligible: &'a HashSet<ResourceId>,
