@@ -12,8 +12,9 @@ pub(super) struct ReplacedByPlan(HashSet<ResourceId>);
 
 impl ReplacedByPlan {
     /// The differ is the only authority for replacement, including cascades.
-    /// Only create/current-generation delete pairs and `DeferredReplace` deletes
-    /// are replacements. Pure creates use the existence classifier.
+    /// Only create/current-generation delete pairs and current-generation
+    /// `DeferredReplace` deletes are replacements. Pure creates use the
+    /// existence classifier.
     pub(super) fn from_plan(plan: &Plan) -> Self {
         let mut replaced = Self::default();
         let mut creates = HashSet::new();
@@ -54,8 +55,8 @@ impl ReplacedByPlan {
     }
 
     /// Resolve both surviving input references (including bare bindings) and
-    /// folded inputs' recorded value bindings using the provisional classifier's
-    /// binding index. Every attribute of a replaced resource counts.
+    /// folded inputs' recorded value bindings using the per-pass post-expansion
+    /// managed binding index. Every attribute of a replaced resource counts.
     pub(super) fn inputs_depend_on_replaced_resource<S>(
         &self,
         resource: &DataSource<S>,
@@ -190,6 +191,24 @@ fn managed_binding_index<'a>(
         .collect()
 }
 
+fn publish_retry_notices(
+    retry_notices: &std::sync::Mutex<Vec<(ResourceId, Duration)>>,
+    pinned: &HashMap<ResourceId, Vec<UnresolvedDataSourceInput>>,
+) {
+    for (id, delay) in retry_notices
+        .lock()
+        .expect("phase-2 retry notice lock")
+        .drain(..)
+    {
+        if !pinned.contains_key(&id) {
+            eprintln!(
+                "  Transient error reading {id}, retrying in {}s...",
+                delay.as_secs()
+            );
+        }
+    }
+}
+
 /// Ascending loop over *actual* differ output. Successful provisional reads
 /// are reused, and deferred ids are pinned: no later pass performs phase-2 I/O.
 /// Each expansion starts from the original canonical pair. Only child current
@@ -280,7 +299,10 @@ where
                 Some(&mut warnings),
             )
             .await
-            .inspect_err(|_| warnings.publish(M::warning_policy(), refresh_phase))?;
+            .inspect_err(|_| {
+                publish_retry_notices(&retry_notices, &pinned);
+                warnings.publish(M::warning_policy(), refresh_phase);
+            })?;
         let child_ids = pending
             .data
             .sorted_resources
@@ -298,9 +320,10 @@ where
                 pending.children.refreshable_child_ids.0.remove(id);
             }
         }
-        let settled = settle_children(pending)
-            .await
-            .inspect_err(|_| warnings.publish(M::warning_policy(), refresh_phase))?;
+        let settled = settle_children(pending).await.inspect_err(|_| {
+            publish_retry_notices(&retry_notices, &pinned);
+            warnings.publish(M::warning_policy(), refresh_phase);
+        })?;
         for id in child_ids {
             if let Some(current) = settled.data.addressed.managed_current.get(&id) {
                 child_cache.insert(id, current.clone());
@@ -322,7 +345,10 @@ where
             row_request,
         )
         .await
-        .inspect_err(|_| warnings.publish(M::warning_policy(), refresh_phase))?;
+        .inspect_err(|_| {
+            publish_retry_notices(&retry_notices, &pinned);
+            warnings.publish(M::warning_policy(), refresh_phase);
+        })?;
         let (plan, artifacts): (&Plan, _) = match &outcome {
             PostExpansionOutcome::Planned(planned) => (planned.plan.checked(), &planned.artifacts),
             PostExpansionOutcome::Diagnostics(diagnostics) => {
@@ -340,17 +366,7 @@ where
         }
         propagate_deferred_data_source_chains(values.data_sources(), &mut pinned);
         if pinned.len() == before {
-            for (id, delay) in retry_notices
-                .into_inner()
-                .expect("phase-2 retry notice lock")
-            {
-                if !pinned.contains_key(&id) {
-                    eprintln!(
-                        "  Transient error reading {id}, retrying in {}s...",
-                        delay.as_secs()
-                    );
-                }
-            }
+            publish_retry_notices(&retry_notices, &pinned);
             warnings.expansion = artifacts.expanded_resources.parsed().warnings.clone();
             warnings.publish(M::warning_policy(), refresh_phase);
             if let Some((_, error)) = held_errors
