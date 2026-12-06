@@ -443,7 +443,7 @@ where
         export_params,
         backend,
         state_blocks,
-        user_functions,
+        user_functions: _user_functions, // Bodies and defaults are checked through call sites in consumer roots.
         upstream_states: _upstream_states, // Source paths and binding addresses are literals.
         wait_bindings: _wait_bindings, // Predicates contain a local target and a closed scalar RHS.
         requires,
@@ -522,18 +522,6 @@ where
         for (_, _, value) in require.condition.bound_arguments() {
             resolve_ref_value(value, &bindings, config)?;
         }
-    }
-    let function_bindings = bindings.with_placeholder_type()?;
-    for function in user_functions.values() {
-        for parameter in &function.params {
-            if let Some(value) = &parameter.default {
-                resolve_ref_value(value, &function_bindings, config)?;
-            }
-        }
-        for (_, value, _) in &function.local_lets {
-            resolve_ref_value(value, &function_bindings, config)?;
-        }
-        resolve_ref_value(&function.body.value, &function_bindings, config)?;
     }
     let template_bindings = bindings.with_placeholder_type()?;
     for deferred in deferred_for_phase.expressions.iter() {

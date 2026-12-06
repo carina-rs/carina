@@ -557,6 +557,41 @@ fn unused_module_argument_missing_export_plans_and_applies() {
     unconsumed_missing_export_control("unused_module_argument", "unused-argument");
 }
 
+#[test]
+fn uncalled_function_missing_export_plans_and_applies() {
+    unconsumed_missing_export_control("uncalled_function", "ok");
+}
+
+#[test]
+fn function_unused_local_missing_export_plans_and_applies() {
+    unconsumed_missing_export_control("function_unused_local", "ok");
+}
+
+#[test]
+fn function_overridden_default_missing_export_plans_and_applies() {
+    unconsumed_missing_export_control("function_overridden_default", "given");
+}
+
+#[test]
+fn function_consumed_body_missing_export_stops_at_load() {
+    consumed_missing_export_case("function_consumed_body", "extra");
+}
+
+#[test]
+fn function_consumed_default_missing_export_stops_at_load() {
+    consumed_missing_export_case("function_consumed_default", "extra");
+}
+
+#[test]
+fn function_consumed_local_missing_export_stops_at_load() {
+    consumed_missing_export_case("function_consumed_local", "extra");
+}
+
+#[test]
+fn function_in_pending_for_body_missing_export_stops_at_load() {
+    consumed_missing_export_case("function_pending_for_body", "extra");
+}
+
 fn unconsumed_missing_export_control(case: &str, expected: &str) {
     let scenario = Scenario::from_fixture(case);
     scenario.add_unpublished_export("extra");
