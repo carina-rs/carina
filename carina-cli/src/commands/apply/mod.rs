@@ -972,19 +972,21 @@ async fn verify_upstream_snapshot(
     apply_target: ApplyTarget<'_>,
 ) -> Result<(), AppError> {
     let provider_context = wiring.provider_context().as_provider_context();
-    let mut cycle_guard = super::plan::seed_cycle_guard(project_dir);
-    let mut current = AdmittedRemoteBindings::new();
-    for source in sources {
-        let state = ExpandedUpstreamState {
+    let states = sources
+        .iter()
+        .map(|source| ExpandedUpstreamState {
             binding: source.binding.clone(),
             source: source.source.clone(),
-        };
-        let loaded = super::plan::load_selected_upstream_states(
+        })
+        .collect::<Vec<_>>();
+    let checked = super::plan::check_upstream_sources(&states, project_dir, provider_context)?;
+    let mut current = AdmittedRemoteBindings::new();
+    for source in sources {
+        let loaded = super::plan::load_checked_upstream_states(
             wiring.runtime(),
-            std::slice::from_ref(&state),
-            project_dir,
+            &checked,
+            Some(source.binding.as_str()),
             provider_context,
-            &mut cycle_guard,
             wiring.schemas(),
             None,
         )

@@ -1885,6 +1885,41 @@ fn identical_missing_upstream_sources_keep_distinct_authored_locations() {
 }
 
 #[test]
+fn missing_upstream_with_duplicate_binding_keeps_its_own_source_location() {
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::create_dir(fixture.path().join("existing")).unwrap();
+    std::fs::write(
+        fixture.path().join("existing/main.crn"),
+        "exports { value: Int = 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.path().join("a.crn"),
+        "let shared = upstream_state { source = './existing' }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.path().join("b.crn"),
+        "// missing declaration\nlet shared = upstream_state { source = './missing' }\n",
+    )
+    .unwrap();
+    let json = report(&validate(fixture.path(), true), 2, 0);
+    let finding = json["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| {
+            finding["message"] == "upstream_state 'shared': source './missing' does not exist"
+        })
+        .unwrap_or_else(|| panic!("missing source diagnostic: {json}"));
+    assert_eq!(
+        finding["location"]["file"],
+        fixture.path().join("b.crn").display().to_string()
+    );
+    assert_eq!(finding["location"]["range"]["start"]["line"], 2);
+}
+
+#[test]
 fn independent_resource_admission_failures_are_separate_diagnostics() {
     let fixture = tempfile::tempdir().unwrap();
     std::fs::write(fixture.path().join("providers.crn"), "provider mock {}\n").unwrap();

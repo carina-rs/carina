@@ -17,3 +17,4 @@ pub(crate) mod plan_errors;
 pub(crate) mod progress;
 pub(crate) mod retry;
 pub(crate) mod state_writeback;
+pub(crate) mod upstream_graph;

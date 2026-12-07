@@ -21,7 +21,7 @@ use carina_core::resource::{
     Value as GenericValue,
 };
 use carina_core::schema::suggest_similar_name;
-use carina_core::upstream_exports::UpstreamRefDiagnostic;
+use carina_core::upstream_exports::{UpstreamDirectoryError, UpstreamRefDiagnostic};
 use carina_core::validation::typecheck;
 
 use super::{
@@ -1257,12 +1257,11 @@ impl DiagnosticRun<'_> {
         carina_core::upstream_exports::check_upstream_state_sources(base, tree)
             .iter()
             .filter_map(|finding| {
-                render_merged(
-                    doc,
-                    finding,
-                    DiagnosticSeverity::ERROR,
-                    finding.detail().to_string(),
-                )
+                let message = match finding.detail() {
+                    UpstreamDirectoryError::Missing(error) => error.render_located(),
+                    UpstreamDirectoryError::Resolution(error) => error.to_string(),
+                };
+                render_merged(doc, finding, DiagnosticSeverity::ERROR, message)
             })
             .collect()
     }

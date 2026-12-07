@@ -1167,6 +1167,14 @@ fn validation_finding_display(prefix: Option<&str>, finding: &impl std::fmt::Dis
     }
 }
 
+fn upstream_graph_errors_display(errors: &[AppError]) -> String {
+    errors
+        .iter()
+        .map(|error| format_error_with_source_chain(error))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Typed error enum for carina-cli operations
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -1203,10 +1211,20 @@ pub enum AppError {
         finding: Box<carina_core::parser::Located<carina_core::validation::ParameterValueFinding>>,
     },
 
-    #[error("{}", .0.detail())]
-    UpstreamSource(
-        Box<carina_core::parser::Located<carina_core::upstream_exports::MissingUpstreamDirectory>>,
+    #[error("{}", finding.detail().render_located())]
+    UpstreamSource {
+        finding: Box<
+            carina_core::parser::Located<carina_core::upstream_exports::MissingUpstreamDirectory>,
+        >,
+    },
+
+    #[error(transparent)]
+    UpstreamDirectoryResolution(
+        Box<carina_core::upstream_exports::UpstreamDirectoryResolutionError>,
     ),
+
+    #[error("{}", upstream_graph_errors_display(.0))]
+    UpstreamGraphErrors(Vec<AppError>),
 
     #[error(transparent)]
     ConfigurationLoad(Box<carina_core::config_loader::ConfigurationLoadFailure>),
@@ -2019,7 +2037,9 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::SavedPlanProviderConfiguration(_)
         | AppError::ParameterReference { .. }
         | AppError::ParameterValue { .. }
-        | AppError::UpstreamSource(_)
+        | AppError::UpstreamSource { .. }
+        | AppError::UpstreamDirectoryResolution(_)
+        | AppError::UpstreamGraphErrors(_)
         | AppError::ValidationFileRead { .. }
         | AppError::InputFinding(_)
         | AppError::InputPreparation(_)

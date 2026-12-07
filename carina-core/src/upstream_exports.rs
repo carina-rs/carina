@@ -140,6 +140,36 @@ pub struct UpstreamSourceIdentity {
 }
 
 impl UpstreamSourceIdentity {
+    /// Resolve the shared directory edge, rejecting files and absent paths.
+    pub fn resolve_directory<B: BindingAddress>(
+        upstream: &UpstreamState<B>,
+        base: &ResolvedPath,
+    ) -> Result<Self, UpstreamDirectoryError> {
+        let missing = || {
+            UpstreamDirectoryError::Missing(MissingUpstreamDirectory {
+                directory: base.identity(),
+                binding: upstream.binding.to_string(),
+                source_path: upstream.source.to_string_lossy().into_owned(),
+            })
+        };
+        let resolved = Self::resolve(upstream, base).and_then(|identity| {
+            let is_directory = identity.source.metadata()?.is_dir();
+            Ok((identity, is_directory))
+        });
+        match resolved {
+            Ok((identity, true)) => Ok(identity),
+            Ok((_, false)) => Err(missing()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(missing()),
+            Err(error) => Err(UpstreamDirectoryResolutionError {
+                directory: base.display().clone(),
+                binding: upstream.binding.to_string(),
+                source_path: upstream.source.to_string_lossy().into_owned(),
+                error,
+            }
+            .into()),
+        }
+    }
+
     pub fn resolve<B: BindingAddress>(
         upstream: &UpstreamState<B>,
         base: &ResolvedPath,
@@ -180,7 +210,6 @@ impl UpstreamSourceIdentity {
                 .clone()
                 .map(crate::parser::BackendConfig::into_expanded)
                 .transpose()?,
-            upstream_states: loaded.parsed.upstream_states.clone(),
             surface,
         })
     }
@@ -203,7 +232,6 @@ pub enum UpstreamSourceLoadError {
 pub struct ResolvedUpstreamSource {
     identity: UpstreamSourceIdentity,
     backend: Option<crate::parser::BackendConfig>,
-    upstream_states: Vec<UpstreamState<RelativeBindingName>>,
     surface: SourceSurface,
 }
 
@@ -217,9 +245,6 @@ impl ResolvedUpstreamSource {
     pub fn backend(&self) -> Option<&crate::parser::BackendConfig> {
         self.backend.as_ref()
     }
-    pub fn upstream_states(&self) -> &[UpstreamState<RelativeBindingName>] {
-        &self.upstream_states
-    }
     #[cfg(any(test, feature = "test-utils"))]
     pub fn for_test(binding: impl Into<String>, entries: Option<&UpstreamExportEntries>) -> Self {
         Self {
@@ -228,7 +253,6 @@ impl ResolvedUpstreamSource {
                 source: ResolvedPath::new(".").expect("fixture directory exists"),
             },
             backend: None,
-            upstream_states: vec![],
             surface: SourceSurface {
                 entries: entries.cloned(),
             },
@@ -488,6 +512,7 @@ impl std::error::Error for UpstreamResolveError {}
 pub struct UpstreamResolveFailure {
     legacy: UpstreamResolveError,
     cause: UpstreamResolveCause,
+    parsed_source_directory: Option<crate::paths::CanonicalPath>,
 }
 #[derive(Debug, Clone)]
 enum UpstreamResolveCause {
@@ -508,6 +533,7 @@ impl UpstreamResolveFailure {
                 reason,
             },
             cause: UpstreamResolveCause::Message,
+            parsed_source_directory: None,
         }
     }
     fn boundaries(
@@ -527,11 +553,13 @@ impl UpstreamResolveFailure {
                 reason,
             },
             cause: UpstreamResolveCause::Boundaries(boundaries),
+            parsed_source_directory: None,
         }
     }
     fn parse(
         binding: String,
         source: std::path::PathBuf,
+        directory: crate::paths::CanonicalPath,
         error: crate::config_loader::DirectoryParseFailure,
     ) -> Self {
         Self {
@@ -541,6 +569,7 @@ impl UpstreamResolveFailure {
                 reason: error.to_string(),
             },
             cause: UpstreamResolveCause::Parse(std::sync::Arc::new(error)),
+            parsed_source_directory: Some(directory),
         }
     }
     fn module(
@@ -559,6 +588,7 @@ impl UpstreamResolveFailure {
                 base,
                 error: std::sync::Arc::new(error),
             },
+            parsed_source_directory: None,
         }
     }
     pub fn boundary_errors(&self) -> &[crate::validation::ExportBoundaryError] {
@@ -572,6 +602,10 @@ impl UpstreamResolveFailure {
             UpstreamResolveCause::Parse(error) => Some(error),
             _ => None,
         }
+    }
+    /// Pinned identity of the failed parse, shared with metadata graph diagnostics.
+    pub fn parsed_source_directory(&self) -> Option<&crate::paths::CanonicalPath> {
+        self.parsed_source_directory.as_ref()
     }
     pub fn module_failure(
         &self,
@@ -817,33 +851,74 @@ where
     Ok((exports, findings))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("upstream_state '{binding}': source '{source_path}' does not exist")]
+#[derive(Debug, thiserror::Error)]
+pub enum UpstreamDirectoryError {
+    #[error("{}", .0.render_located())]
+    Missing(MissingUpstreamDirectory),
+    #[error(transparent)]
+    Resolution(#[from] UpstreamDirectoryResolutionError),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("upstream_state '{binding}' in {directory}: cannot resolve source '{source_path}'")]
+pub struct UpstreamDirectoryResolutionError {
+    directory: crate::paths::DisplayPath,
+    binding: String,
+    source_path: String,
+    #[source]
+    error: std::io::Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingUpstreamDirectory {
+    directory: crate::paths::CanonicalPath,
     binding: String,
     source_path: String,
 }
 
 impl MissingUpstreamDirectory {
-    pub fn check<B: BindingAddress>(base: &ResolvedPath, state: &UpstreamState<B>) -> Option<Self> {
-        (!base.join(&state.source).is_ok_and(|source| source.is_dir())).then(|| Self {
-            binding: state.binding.to_string(),
-            source_path: state.source.to_string_lossy().into_owned(),
-        })
+    pub fn directory(&self) -> &crate::paths::CanonicalPath {
+        &self.directory
+    }
+
+    pub fn binding(&self) -> &str {
+        &self.binding
+    }
+
+    pub fn source_path(&self) -> &str {
+        &self.source_path
+    }
+
+    /// Located findings already carry their declaring file and span.
+    pub fn render_located(&self) -> String {
+        format!(
+            "upstream_state '{}': source '{}' does not exist",
+            self.binding, self.source_path,
+        )
+    }
+
+    pub fn render(&self, base: &crate::paths::CanonicalPath) -> String {
+        format!(
+            "upstream_state '{}' in {}: source '{}' does not exist",
+            self.binding,
+            self.directory.render_relative_to(base),
+            self.source_path,
+        )
     }
 }
 
 pub fn check_upstream_state_sources<D, B: BindingAddress, E>(
     base: &ResolvedPath,
     tree: &UpstreamAnalysis<'_, D, B, E>,
-) -> Vec<Located<MissingUpstreamDirectory>>
+) -> Vec<Located<UpstreamDirectoryError>>
 where
     D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
     tree.upstream_states()
         .iter()
         .filter_map(|state| {
-            MissingUpstreamDirectory::check(base, state.detail())
+            UpstreamSourceIdentity::resolve_directory(state.detail(), base)
+                .err()
                 .map(|error| Located::new(state.location().clone(), error))
         })
         .collect()
@@ -939,6 +1014,7 @@ fn resolve_upstream_exports_context_report<B: BindingAddress>(
                 errors.push(UpstreamResolveFailure::parse(
                     us.binding.to_string(),
                     us.source.clone(),
+                    source_abs.identity(),
                     reason,
                 ));
             }
@@ -1912,6 +1988,26 @@ fn visit_subscript_access<B: BindingAddress>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn resolve_directory_symlink_loop_preserves_io_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("loop");
+        std::os::unix::fs::symlink("loop", &source).unwrap();
+        let expected = std::fs::metadata(&source).unwrap_err();
+        let declaration = upstream("prior", "./loop");
+        let error = UpstreamSourceIdentity::resolve_directory(
+            &declaration,
+            &ResolvedPath::new(directory.path()).unwrap(),
+        )
+        .unwrap_err();
+        let cause = std::error::Error::source(&error)
+            .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+            .expect("source resolution must preserve the original io::Error");
+        assert_eq!(cause.kind(), expected.kind());
+        assert_eq!(cause.raw_os_error(), expected.raw_os_error());
+    }
+
     #[cfg(unix)]
     #[test]
     fn non_utf8_upstream_syntax_error_keeps_its_authored_path() {

@@ -47,8 +47,6 @@ fn absolute_binding(name: &str) -> AbsoluteBindingAddress {
 fn root_resource_ref(binding: &str, attribute: &str) -> Value {
     Value::resource_ref(binding, attribute, Vec::new()).resolve_root_for_test()
 }
-#[cfg(test)]
-use carina_core::config_loader::load_configuration_for_bootstrap;
 use carina_core::schema::SchemaKind;
 use carina_core::upstream_exports::AdmittedRemoteBindings;
 #[cfg(test)]
@@ -6450,12 +6448,6 @@ pub fn compute_export_diffs(
     changes
 }
 
-/// Seed a cycle guard with the caller's own base directory so that a chain
-/// ending back at the root is detected as a cycle.
-pub(crate) fn seed_cycle_guard(base_dir: &ResolvedPath) -> HashSet<CanonicalPath> {
-    HashSet::from([base_dir.identity()])
-}
-
 /// Provider configs and upstream values from one admitted snapshot. The config
 /// parameter keeps read/delete results distinct from desired-input results.
 pub(crate) struct ResolvedProviderInputs<C = ResolvedProviderConfigs> {
@@ -6506,31 +6498,43 @@ pub(crate) async fn load_and_resolve_provider_configs<
     provider_context: &ProviderContext,
     schemas: &carina_core::schema::SchemaRegistry,
 ) -> Result<ResolvedProviderInputs, AppError> {
+    let sources = if parsed.upstream_states.is_empty() {
+        None
+    } else {
+        Some(check_upstream_sources(
+            &parsed.upstream_states,
+            base_dir,
+            provider_context,
+        )?)
+    };
     crate::wiring::settle_type_checks(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
             provider_context,
             async |session| {
-                let remote_bindings = load_selected_upstream_states_with_authored_payloads(
-                    runtime,
-                    &parsed.upstream_states,
-                    base_dir,
-                    provider_context,
-                    &mut seed_cycle_guard(base_dir),
-                    schemas,
-                    None,
-                    &parsed
-                        .resources
-                        .iter()
-                        .flat_map(|resource| resource.attributes.values().cloned())
-                        .chain(
-                            parsed
-                                .data_sources
-                                .iter()
-                                .flat_map(|source| source.attributes.values().cloned()),
-                        )
-                        .collect::<Vec<_>>(),
-                )
-                .await?;
+                let remote_bindings = if let Some(sources) = &sources {
+                    load_checked_upstream_states_with_authored_payloads(
+                        runtime,
+                        sources,
+                        None,
+                        provider_context,
+                        schemas,
+                        None,
+                        &parsed
+                            .resources
+                            .iter()
+                            .flat_map(|resource| resource.attributes.values().cloned())
+                            .chain(
+                                parsed
+                                    .data_sources
+                                    .iter()
+                                    .flat_map(|source| source.attributes.values().cloned()),
+                            )
+                            .collect::<Vec<_>>(),
+                    )
+                    .await?
+                } else {
+                    AdmittedRemoteBindings::new()
+                };
                 let configs =
                     ResolvedProviderConfigs::resolve_with_remote(parsed, &remote_bindings, session)
                         .map_err(provider_config_resolution_error)?;
@@ -6565,7 +6569,6 @@ pub(crate) async fn load_and_resolve_read_only_provider_configs<E>(
                     parsed,
                     base_dir,
                     provider_context,
-                    &mut seed_cycle_guard(base_dir),
                     schemas,
                 )
                 .await?;
@@ -6605,7 +6608,6 @@ async fn load_provider_referenced_upstream_states<E>(
     parsed: &carina_core::parser::ExpandedFile<E>,
     base_dir: &ResolvedPath,
     provider_context: &ProviderContext,
-    cycle_guard: &mut HashSet<CanonicalPath>,
     schemas: &carina_core::schema::SchemaRegistry,
 ) -> Result<AdmittedRemoteBindings, AppError> {
     let mut remote_bindings = AdmittedRemoteBindings::new();
@@ -6615,17 +6617,24 @@ async fn load_provider_referenced_upstream_states<E>(
             required_by,
             keys,
         } = referenced;
-        let loaded = load_selected_upstream_states(
-            runtime,
-            std::slice::from_ref(&upstream),
-            base_dir,
-            provider_context,
-            cycle_guard,
-            schemas,
-            keys.as_ref(),
-        )
+        let loaded = async {
+            let sources = check_upstream_sources(
+                std::slice::from_ref(&upstream),
+                base_dir,
+                provider_context,
+            )?;
+            load_checked_upstream_states(
+                runtime,
+                &sources,
+                None,
+                provider_context,
+                schemas,
+                keys.as_ref(),
+            )
+            .await
+            .map_err(AppError::from)
+        }
         .await
-        .map_err(AppError::from)
         .map_err(|error| AppError::ProviderReferencedUpstream {
             provider: required_by.provider,
             attribute: required_by.attribute,
@@ -6824,27 +6833,20 @@ fn provider_referenced_upstream_states<E>(
 /// Resolve and read each upstream's published exports by parsing its source
 /// directory, deriving its backend, and pulling the state through that backend.
 ///
-/// `cycle_guard` holds canonicalized absolute paths of directories currently
-/// being resolved. An upstream whose source canonicalizes to a path already in
-/// the guard is a cycle (A → B → A) and produces an error naming the path.
-///
 /// A missing state file is an error for every command using this loader.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn load_selected_upstream_states<B: carina_core::resource::BindingAddress>(
+pub(crate) async fn load_checked_upstream_states(
     runtime: &crate::runtime::CommandRuntime,
-    upstream_states: &[UpstreamState<B>],
-    base_dir: &ResolvedPath,
+    upstreams: &carina_core::upstream_graph::CheckedUpstreamSources,
+    selected_binding: Option<&str>,
     provider_context: &ProviderContext,
-    cycle_guard: &mut HashSet<CanonicalPath>,
     schemas: &carina_core::schema::SchemaRegistry,
     selected_keys: Option<&HashSet<carina_core::resource::DependencyKey<String>>>,
 ) -> Result<AdmittedRemoteBindings, crate::error::UpstreamLoadFailure> {
-    load_selected_upstream_states_with_authored_payloads(
+    load_checked_upstream_states_with_authored_payloads(
         runtime,
-        upstream_states,
-        base_dir,
+        upstreams,
+        selected_binding,
         provider_context,
-        cycle_guard,
         schemas,
         selected_keys,
         &[],
@@ -6852,57 +6854,28 @@ pub(crate) async fn load_selected_upstream_states<B: carina_core::resource::Bind
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn load_selected_upstream_states_with_authored_payloads<
-    B: carina_core::resource::BindingAddress,
->(
+async fn load_checked_upstream_states_with_authored_payloads(
     runtime: &crate::runtime::CommandRuntime,
-    upstream_states: &[UpstreamState<B>],
-    base_dir: &ResolvedPath,
+    upstreams: &carina_core::upstream_graph::CheckedUpstreamSources,
+    selected_binding: Option<&str>,
     provider_context: &ProviderContext,
-    cycle_guard: &mut HashSet<CanonicalPath>,
     schemas: &carina_core::schema::SchemaRegistry,
     selected_keys: Option<&HashSet<carina_core::resource::DependencyKey<String>>>,
     authored: &[Value],
 ) -> Result<AdmittedRemoteBindings, crate::error::UpstreamLoadFailure> {
     let mut result = AdmittedRemoteBindings::new();
-
-    for us in upstream_states {
-        let identity = carina_core::upstream_exports::UpstreamSourceIdentity::resolve(us, base_dir)
-            .and_then(|identity| {
-                identity.source().metadata()?;
-                Ok(identity)
-            })
-            .map_err(|e| {
-                AppError::Config(format!(
-                    "upstream_state '{}': cannot resolve source '{}': {}",
-                    us.binding,
-                    us.source.display(),
-                    e
-                ))
-            })?;
+    for identity in upstreams
+        .iter()
+        .filter(|source| selected_binding.is_none_or(|binding| source.binding() == binding))
+    {
         let source_abs = identity.source();
-
-        let source_identity = source_abs.identity();
-        if !cycle_guard.insert(source_identity.clone()) {
-            return Err(AppError::Config(format!(
-                "upstream_state '{}': cycle detected at {}",
-                us.binding,
-                source_abs.display()
-            ))
-            .into());
-        }
-
-        let backend_result =
-            build_upstream_backend(runtime, &identity, provider_context, cycle_guard, schemas)
-                .await;
-        cycle_guard.remove(&source_identity);
-        let (backend, metadata) = backend_result?;
+        let (backend, metadata) =
+            build_upstream_backend(runtime, identity, provider_context, schemas).await?;
 
         let published_exports = backend.read_published_exports().await.map_err(|error| {
             AppError::Backend(carina_state::BackendError::UpstreamExportRead(Box::new(
                 carina_state::backend::UpstreamExportReadError {
-                    binding: us.binding.to_string(),
+                    binding: identity.binding().to_owned(),
                     error,
                 },
             )))
@@ -6934,7 +6907,7 @@ async fn load_selected_upstream_states_with_authored_payloads<
             None => {
                 return Err(AppError::Config(format!(
                     "upstream_state '{}': no state found at {}",
-                    us.binding,
+                    identity.binding(),
                     source_abs.display()
                 ))
                 .into());
@@ -7002,14 +6975,12 @@ pub(crate) async fn load_upstream_states<B: carina_core::resource::BindingAddres
     upstream_states: &[UpstreamState<B>],
     base_dir: &ResolvedPath,
     provider_context: &ProviderContext,
-    cycle_guard: &mut HashSet<CanonicalPath>,
 ) -> Result<AdmittedRemoteBindings, AppError> {
     load_selected_upstream_states(
         runtime,
         upstream_states,
         base_dir,
         provider_context,
-        cycle_guard,
         &carina_core::schema::SchemaRegistry::new(),
         None,
     )
@@ -7017,15 +6988,13 @@ pub(crate) async fn load_upstream_states<B: carina_core::resource::BindingAddres
     .map_err(AppError::from)
 }
 
-/// Resolve an upstream's backend: parse its `.crn`, walk its own upstream
-/// chain (cycle detection only — never state I/O — see
-/// carina-rs/carina#2608), then build the backend honoring local-path
-/// anchoring.
+/// Resolve only a direct upstream's backend, honoring local-path anchoring.
+/// The shared graph walk has already checked transitive metadata; transitive
+/// backends must never be opened (carina-rs/carina#2608).
 async fn build_upstream_backend(
     runtime: &crate::runtime::CommandRuntime,
     identity: &carina_core::upstream_exports::UpstreamSourceIdentity,
     provider_context: &ProviderContext,
-    cycle_guard: &mut HashSet<CanonicalPath>,
     schemas: &carina_core::schema::SchemaRegistry,
 ) -> Result<
     (
@@ -7037,21 +7006,6 @@ async fn build_upstream_backend(
     let color_mode = runtime.color_mode();
     let loaded = runtime.upstream_source(identity, provider_context, schemas)?;
     let source_abs = loaded.source();
-
-    // Walk the upstream's own `upstream_state` chain so cycles longer
-    // than one hop still surface — but do NOT fetch their state from
-    // S3 (or any other backend). The downstream only needs this
-    // upstream's own exports; pulling B's transitive upstreams forces
-    // A's runtime credentials to cover state buckets B happens to use
-    // internally, puncturing the encapsulation that `exports.crn` is
-    // supposed to provide (carina-rs/carina#2608).
-    Box::pin(walk_upstream_cycles_only(
-        loaded.upstream_states(),
-        source_abs,
-        &carina_core::upstream_exports::UpstreamBootstrapContext::from_runtime(provider_context),
-        cycle_guard,
-    ))
-    .await?;
 
     // Anchor local-backend state paths and the backend lock at the upstream's
     // source directory. A pending migration in the upstream must read the old
@@ -7072,70 +7026,28 @@ async fn build_upstream_backend(
     Ok((backend, loaded))
 }
 
-/// Walk an upstream's transitive `upstream_state` chain *without*
-/// performing any state I/O. Detects cycles (as `load_upstream_states`
-/// did) but never fetches a state file from a backend — the downstream
-/// only needs this upstream's own `exports`, which arrives through the
-/// upstream's *own* state file fetched directly by
-/// [`load_upstream_states`]. See carina-rs/carina#2608 for the
-/// authorization-leak problem the I/O-free walk fixes.
-///
-/// Returns `Ok(())` on success; the caller does not consume any
-/// bindings — there are none.
-async fn walk_upstream_cycles_only<B: carina_core::resource::BindingAddress>(
+pub(crate) use super::shared::upstream_graph::check_sources as check_upstream_sources;
+
+/// Test fixtures may supply an already parsed root independently of its files.
+#[cfg(test)]
+async fn load_selected_upstream_states<B: carina_core::resource::BindingAddress>(
+    runtime: &crate::runtime::CommandRuntime,
     upstream_states: &[UpstreamState<B>],
     base_dir: &ResolvedPath,
-    bootstrap: &carina_core::upstream_exports::UpstreamBootstrapContext,
-    cycle_guard: &mut HashSet<CanonicalPath>,
-) -> Result<(), AppError> {
-    for us in upstream_states {
-        let source_abs = base_dir
-            .join_display(&base_dir.persisted_path().display().join(&us.source))
-            .and_then(|source| {
-                source.metadata()?;
-                Ok(source)
-            })
-            .map_err(|e| {
-                AppError::Config(format!(
-                    "upstream_state '{}': cannot resolve source '{}': {}",
-                    us.binding,
-                    us.source.display(),
-                    e
-                ))
-            })?;
-
-        let source_identity = source_abs.identity();
-        if !cycle_guard.insert(source_identity.clone()) {
-            return Err(AppError::Config(format!(
-                "upstream_state '{}': cycle detected at {}",
-                us.binding,
-                source_abs.display()
-            )));
-        }
-
-        // Parse the upstream so we can see its own `upstream_state`
-        // blocks. We deliberately do NOT touch its backend.
-        let loaded = bootstrap
-            .load_metadata(&source_abs)
-            .map_err(|e| AppError::Config(format!("upstream_state '{}': {}", us.binding, e)));
-
-        let result = match loaded {
-            Ok(loaded) => {
-                Box::pin(walk_upstream_cycles_only(
-                    &loaded.parsed.upstream_states,
-                    &source_abs,
-                    bootstrap,
-                    cycle_guard,
-                ))
-                .await
-            }
-            Err(e) => Err(e),
-        };
-
-        cycle_guard.remove(&source_identity);
-        result?;
-    }
-    Ok(())
+    provider_context: &ProviderContext,
+    schemas: &carina_core::schema::SchemaRegistry,
+    selected_keys: Option<&HashSet<carina_core::resource::DependencyKey<String>>>,
+) -> Result<AdmittedRemoteBindings, crate::error::UpstreamLoadFailure> {
+    let sources = check_upstream_sources(upstream_states, base_dir, provider_context)?;
+    load_checked_upstream_states(
+        runtime,
+        &sources,
+        None,
+        provider_context,
+        schemas,
+        selected_keys,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -7152,6 +7064,58 @@ mod load_upstream_states_tests {
     use carina_core::parser::{ProviderConfiguration, ProviderConfigurations};
     #[cfg(test)]
     use std::fs;
+
+    #[tokio::test]
+    async fn desired_provider_inputs_use_parsed_upstreams_after_root_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let upstream = root.path().join("upstream");
+        let downstream = root.path().join("downstream");
+        fs::create_dir(&upstream).unwrap();
+        fs::create_dir(&downstream).unwrap();
+        fs::write(
+            upstream.join("main.crn"),
+            "backend local { path = 'carina.state.json' }\nexports { count: Int = 7 }\n",
+        )
+        .unwrap();
+        write_state(&upstream, &[("count", serde_json::json!(73))]);
+        let root_file = downstream.join("main.crn");
+        fs::write(
+            &root_file,
+            "let original = upstream_state { source = '../upstream' }\n",
+        )
+        .unwrap();
+        let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+        let schemas = carina_core::schema::SchemaRegistry::new();
+        let base = ResolvedPath::new(&downstream).unwrap();
+        let parsed = load_configuration_with_config(&base, &context, &schemas)
+            .unwrap()
+            .parsed
+            .into_parsed()
+            .into_expanded(&schemas, &context)
+            .unwrap();
+
+        for edited in [
+            "let replacement = upstream_state { source = '../upstream' }\n",
+            "let = invalid after loading\n",
+        ] {
+            fs::write(&root_file, edited).unwrap();
+            let inputs = load_and_resolve_provider_configs(
+                &crate::test_support::TestCommandRuntime::new(),
+                &parsed,
+                &base,
+                &context,
+                &schemas,
+            )
+            .await
+            .unwrap();
+            assert!(inputs.remote_bindings().contains_key("original"));
+            assert!(!inputs.remote_bindings().contains_key("replacement"));
+            assert_eq!(
+                inputs.remote_bindings()["original"]["count"],
+                Value::Concrete(ConcreteValue::Int(73))
+            );
+        }
+    }
 
     #[tokio::test]
     async fn round4_loader_defers_unknown_types_without_changing_static_discovery() {
@@ -7195,7 +7159,6 @@ mod load_upstream_states_tests {
                 &parsed.upstream_states,
                 &base,
                 &context,
-                &mut seed_cycle_guard(&base),
                 wiring.schemas(),
                 None,
             )
@@ -7271,7 +7234,6 @@ mod load_upstream_states_tests {
                     &parsed.upstream_states,
                     &base,
                     &context,
-                    &mut seed_cycle_guard(&base),
                     wiring.schemas(),
                     None,
                 )
@@ -7359,36 +7321,23 @@ mod load_upstream_states_tests {
             source: dir.path().to_path_buf(),
         }];
         let base = ResolvedPath::new(dir.path().parent().unwrap()).unwrap();
-        let first = load_selected_upstream_states(
-            &runtime,
-            &sources,
-            &base,
-            &context,
-            &mut HashSet::new(),
-            &schemas,
-            None,
-        )
-        .await
-        .map_err(AppError::from)
-        .unwrap();
+        let checked = check_upstream_sources(&sources, &base, &context).unwrap();
+        let first =
+            load_checked_upstream_states(&runtime, &checked, None, &context, &schemas, None)
+                .await
+                .map_err(AppError::from)
+                .unwrap();
         assert_eq!(
             first["orgs"]["count"],
             Value::Concrete(ConcreteValue::Int(42))
         );
         fs::write(dir.path().join("exports.crn"), "not valid source syntax").unwrap();
         write_state(dir.path(), &[("count", serde_json::json!(43))]);
-        let fresh_state = load_selected_upstream_states(
-            &runtime,
-            &sources,
-            &base,
-            &context,
-            &mut HashSet::new(),
-            &schemas,
-            None,
-        )
-        .await
-        .map_err(AppError::from)
-        .expect("one command must reuse its captured source metadata");
+        let fresh_state =
+            load_checked_upstream_states(&runtime, &checked, None, &context, &schemas, None)
+                .await
+                .map_err(AppError::from)
+                .expect("one command must reuse its captured source metadata");
         assert_eq!(
             fresh_state["orgs"]["count"],
             Value::Concrete(ConcreteValue::Int(43))
@@ -7399,7 +7348,6 @@ mod load_upstream_states_tests {
                 &sources,
                 &base,
                 &context,
-                &mut HashSet::new(),
                 &schemas,
                 None,
             )
@@ -7407,6 +7355,48 @@ mod load_upstream_states_tests {
             .map_err(AppError::from)
             .is_err(),
             "a new command must parse source again"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upstream_graph_loader_keeps_checked_source_after_symlink_retarget() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("original");
+        let replacement = root.path().join("replacement");
+        let alias = root.path().join("alias");
+        for (directory, count) in [(&original, 42), (&replacement, 99)] {
+            fs::create_dir(directory).unwrap();
+            write_upstream_admission_source(directory, "count: Int = seed");
+            write_state(directory, &[("count", serde_json::json!(count))]);
+        }
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+        let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+        let sources = check_upstream_sources(
+            &[UpstreamState {
+                binding: absolute_binding("orgs"),
+                source: "alias".into(),
+            }],
+            &ResolvedPath::new(root.path()).unwrap(),
+            &context,
+        )
+        .unwrap();
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+        let loaded = load_checked_upstream_states(
+            &crate::test_support::TestCommandRuntime::new(),
+            &sources,
+            None,
+            &context,
+            &carina_core::schema::SchemaRegistry::new(),
+            None,
+        )
+        .await
+        .map_err(AppError::from)
+        .unwrap();
+        assert_eq!(
+            loaded["orgs"]["count"],
+            Value::Concrete(ConcreteValue::Int(42))
         );
     }
 
@@ -7581,7 +7571,6 @@ mod load_upstream_states_tests {
             &upstreams,
             &ResolvedPath::new(dir.path().parent().unwrap()).unwrap(),
             &context,
-            &mut HashSet::new(),
         )
         .await
         .unwrap();
@@ -7631,7 +7620,6 @@ mod load_upstream_states_tests {
                 &source,
                 &base,
                 warm_context,
-                &mut HashSet::new(),
                 &carina_core::schema::SchemaRegistry::new(),
                 None,
             )
@@ -7643,7 +7631,6 @@ mod load_upstream_states_tests {
                 &source,
                 &base,
                 &context,
-                &mut HashSet::new(),
                 wiring.schemas(),
                 None,
             )
@@ -7720,7 +7707,6 @@ mod load_upstream_states_tests {
             &source,
             &base,
             &context,
-            &mut HashSet::new(),
             wiring.schemas(),
             None,
         )
@@ -7734,7 +7720,6 @@ mod load_upstream_states_tests {
             &source,
             &base,
             &context,
-            &mut HashSet::new(),
             wiring.schemas(),
             None,
         )
@@ -7760,20 +7745,14 @@ mod load_upstream_states_tests {
         fs::write(directory.path().join("upstream/main.crn"), "let token = env('R5_UPSTREAM_TOKEN')\nbackend local { path = env('R5_UNUSED_BACKEND') }\n").unwrap();
         let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
         let base = ResolvedPath::new(directory.path()).unwrap();
-        let root = load_configuration_for_bootstrap(
+        let parsed = load_configuration_with_config(
             &base,
             &context,
             &carina_core::schema::SchemaRegistry::new(),
         )
-        .unwrap();
-        walk_upstream_cycles_only(
-            &root.parsed.upstream_states,
-            &base,
-            &carina_core::upstream_exports::UpstreamBootstrapContext::from_runtime(&context),
-            &mut HashSet::new(),
-        )
-        .await
-        .unwrap();
+        .unwrap()
+        .parsed;
+        check_upstream_sources(&parsed.upstream_states, &base, &context).unwrap();
     }
 
     fn write_state(dir: &Path, exports: &[(&str, serde_json::Value)]) {
@@ -8044,7 +8023,6 @@ mod load_upstream_states_tests {
             &upstream_states,
             &carina_core::paths::ResolvedPath::new(base_dir).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &mut HashSet::new(),
         )
         .await
         .unwrap();
@@ -8053,6 +8031,31 @@ mod load_upstream_states_tests {
             result["orgs"]["account_id"],
             Value::Concrete(ConcreteValue::String("123".into()))
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upstream_source_resolution_preserves_typed_io_cause() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("loop");
+        std::os::unix::fs::symlink("loop", &source).unwrap();
+        let expected = fs::metadata(&source).unwrap_err();
+        let error = load_upstream_states(
+            &crate::test_support::TestCommandRuntime::new(),
+            &[UpstreamState {
+                binding: absolute_binding("prior"),
+                source: "./loop".into(),
+            }],
+            &ResolvedPath::new(directory.path()).unwrap(),
+            &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+        )
+        .await
+        .unwrap_err();
+        let cause = std::error::Error::source(&error)
+            .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+            .expect("plan/apply preflight must preserve the typed source-resolution cause");
+        assert_eq!(cause.kind(), expected.kind());
+        assert_eq!(cause.raw_os_error(), expected.raw_os_error());
     }
 
     #[tokio::test]
@@ -8214,7 +8217,6 @@ mod load_upstream_states_tests {
             }],
             &ResolvedPath::new(dir.parent().unwrap()).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &mut HashSet::new(),
         )
         .await
     }
@@ -8325,7 +8327,6 @@ mod load_upstream_states_tests {
                 &upstream_states,
                 &ResolvedPath::new(dir.path().parent().unwrap()).unwrap(),
                 &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-                &mut HashSet::new(),
             )
             .await
             .unwrap();
@@ -8361,7 +8362,6 @@ mod load_upstream_states_tests {
                 &upstream_states,
                 &ResolvedPath::new(dir.path().parent().unwrap()).unwrap(),
                 &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-                &mut HashSet::new(),
             )
             .await
             .unwrap_err();
@@ -8419,7 +8419,6 @@ mod load_upstream_states_tests {
             &upstream_states,
             &carina_core::paths::ResolvedPath::new(dir.path().parent().unwrap()).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &mut HashSet::new(),
         )
         .await
         .unwrap();
@@ -8473,7 +8472,6 @@ mod load_upstream_states_tests {
             &upstream_states,
             &carina_core::paths::ResolvedPath::new(dir.path().parent().unwrap()).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &mut HashSet::new(),
         )
         .await
         .expect("exports-only upstream read must ignore the future resource schema");
@@ -8507,15 +8505,11 @@ mod load_upstream_states_tests {
             source: PathBuf::from("../b"),
         }];
 
-        let mut guard = HashSet::new();
-        guard.insert(CanonicalPath::new(&dir_a).unwrap());
-
         let err = load_upstream_states(
             &crate::test_support::TestCommandRuntime::new(),
             &upstream_states,
             &carina_core::paths::ResolvedPath::new(&dir_a).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &mut guard,
         )
         .await
         .unwrap_err();
@@ -8524,47 +8518,36 @@ mod load_upstream_states_tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn upstream_cycle_guards_preserve_symlink_diagnostics() {
+    async fn upstream_graph_preserves_symlink_cycle_identity() {
         let temp = tempfile::tempdir().unwrap();
         let real = temp.path().join("real");
         let link = temp.path().join("link");
         fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
+        fs::write(
+            real.join("main.crn"),
+            "let me = upstream_state { source = '../link' }\n",
+        )
+        .unwrap();
         let upstreams = [UpstreamState {
             binding: absolute_binding("self"),
             source: link.clone(),
         }];
-        let mut guard = seed_cycle_guard(&carina_core::paths::ResolvedPath::new(&real).unwrap());
         let error = load_upstream_states(
             &crate::test_support::TestCommandRuntime::new(),
             &upstreams,
             &carina_core::paths::ResolvedPath::new(temp.path()).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &mut guard,
         )
         .await
         .unwrap_err()
         .to_string();
-        assert!(error.contains("cycle detected"), "{error}");
-        assert!(error.contains(&link.display().to_string()), "{error}");
-        assert!(!error.contains(&real.display().to_string()), "{error}");
-        assert_eq!(guard.len(), 1);
-
-        let error = walk_upstream_cycles_only(
-            &upstreams,
-            &carina_core::paths::ResolvedPath::new(temp.path()).unwrap(),
-            &carina_core::upstream_exports::UpstreamBootstrapContext::from_runtime(
-                &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            ),
-            &mut guard,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("cycle detected"), "{error}");
-        assert!(error.contains(&link.display().to_string()), "{error}");
-        assert!(!error.contains(&real.display().to_string()), "{error}");
-        assert_eq!(guard.len(), 1);
+        let base = CanonicalPath::new(".").unwrap();
+        let rendered = CanonicalPath::new(&real).unwrap().render_relative_to(&base);
+        assert_eq!(
+            error,
+            format!("upstream_state cycle: {rendered} → {rendered}")
+        );
     }
 
     #[tokio::test]
@@ -8578,7 +8561,6 @@ mod load_upstream_states_tests {
             &upstream_states,
             &carina_core::paths::ResolvedPath::new(Path::new("/")).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &mut HashSet::new(),
         )
         .await
         .unwrap_err();
@@ -8610,7 +8592,6 @@ mod load_upstream_states_tests {
             &upstream_states,
             &carina_core::paths::ResolvedPath::new(base_dir).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &mut HashSet::new(),
         )
         .await
         .unwrap_err();
@@ -8647,7 +8628,6 @@ mod load_upstream_states_tests {
             &upstream_states,
             &carina_core::paths::ResolvedPath::new(base_dir).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &mut HashSet::new(),
         )
         .await
         .expect_err("missing state must fail before returning bindings");
@@ -8731,7 +8711,6 @@ let internal = upstream_state {{ source = '{}' }}"#,
             &upstream_states,
             &carina_core::paths::ResolvedPath::new(&a_dir).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &mut HashSet::new(),
         )
         .await;
 
@@ -8789,24 +8768,17 @@ let back = upstream_state {{ source = '{}' }}"#,
             source: a_dir.clone(),
         }];
 
-        let mut guard = HashSet::new();
-        // Seed the guard so A → B → A detection still triggers
-        // when the downstream itself is the seed; mirrors how the
-        // CLI seeds with the project root before recursing.
-        guard.insert(CanonicalPath::new(root.path()).unwrap());
-
         let err = load_upstream_states(
             &crate::test_support::TestCommandRuntime::new(),
             &upstream_states,
             &carina_core::paths::ResolvedPath::new(root.path()).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &mut guard,
         )
         .await
         .expect_err("two-hop cycle must error");
         let msg = err.to_string();
         assert!(
-            msg.contains("cycle detected"),
+            msg.contains("upstream_state cycle:"),
             "cycle detection must still fire post-#2608 fix, got: {msg}"
         );
     }
@@ -8894,13 +8866,11 @@ exports { region: String = "ap-northeast-1" }"#,
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         )
         .expect("exports-only fixture has no parser placeholders");
-        let mut guard = seed_cycle_guard(&carina_core::paths::ResolvedPath::new(&dir_b).unwrap());
         let bindings = load_upstream_states(
             &runtime,
             &parsed.upstream_states,
             &carina_core::paths::ResolvedPath::new(&dir_b).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &mut guard,
         )
         .await
         .expect("upstream bindings");

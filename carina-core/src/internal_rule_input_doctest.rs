@@ -92,6 +92,7 @@ pub mod shutdown;
 pub mod state_document;
 pub mod static_type;
 pub mod upstream_exports;
+pub mod upstream_graph;
 pub mod utils;
 pub mod validation;
 pub mod value;

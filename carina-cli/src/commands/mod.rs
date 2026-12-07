@@ -1,4 +1,5 @@
 pub mod apply;
+pub mod deps;
 pub mod destroy;
 pub mod docs;
 pub mod export;

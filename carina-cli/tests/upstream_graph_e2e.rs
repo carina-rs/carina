@@ -1,0 +1,552 @@
+//! All upstream graph consumers use directory metadata without transitive state I/O.
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Fixture(TempDir);
+
+impl Fixture {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn root(&self) -> &Path {
+        self.0.path()
+    }
+
+    fn project(&self, name: &str, edges: &[(&str, &str)]) -> PathBuf {
+        let dir = self.root().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("providers.crn"), "provider mock {}\n").unwrap();
+        fs::write(
+            dir.join("backend.crn"),
+            "backend local { path = 'carina.state.json' }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("main.crn"),
+            "mock.test.resource { name = 'test' }\nexports { n: String = 'x' }\n",
+        )
+        .unwrap();
+        for (binding, source) in edges {
+            fs::write(
+                dir.join(format!("up_{binding}.crn")),
+                format!("let {binding} = upstream_state {{ source = '{source}' }}\n"),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_carina"))
+            .current_dir(self.root())
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env_remove("CLICOLOR_FORCE")
+            .env(
+                "CARINA_MOCK_STATE_FILE",
+                self.root().join("mock-state.json"),
+            )
+            .env(
+                "CARINA_MOCK_OP_LOG",
+                self.root().join("mock-operations.log"),
+            )
+            .output()
+            .unwrap()
+    }
+
+    fn cycle(&self) {
+        self.project("cyc/x", &[("y", "../y")]);
+        self.project("cyc/y", &[("z", "../z")]);
+        self.project("cyc/z", &[("x", "../x")]);
+    }
+
+    fn assert_deps_error(&self, args: &[&str], messages: &[&str]) {
+        let output = self.run(args);
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+        assert!(output.stdout.is_empty(), "{}", text(&output));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for message in messages {
+            assert_eq!(stderr.matches(message).count(), 1, "{stderr}");
+        }
+    }
+}
+
+fn text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn rows(output: &Output) -> Vec<Value> {
+    assert!(output.status.success(), "{}", text(output));
+    assert!(output.stderr.is_empty(), "{}", text(output));
+    String::from_utf8(output.stdout.clone())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn deps_chain_diamond_and_argument_order() {
+    let f = Fixture::new();
+    f.project("chain/a", &[]);
+    f.project("chain/b", &[("a", "../a")]);
+    f.project("chain/c", &[("b", "../b")]);
+    f.project("chain/d", &[("c", "../c"), ("b", "../b")]);
+    assert_eq!(
+        rows(&f.run(&["deps", "chain/c", "chain/d", "chain/a", "--json"])),
+        vec![
+            json!({"directory":"chain/c","upstreams":[{"binding":"b","source":"chain/b"}]}),
+            json!({"directory":"chain/d","upstreams":[{"binding":"b","source":"chain/b"},{"binding":"c","source":"chain/c"}]}),
+            json!({"directory":"chain/a","upstreams":[]}),
+        ]
+    );
+    assert!(!f.root().join("mock-operations.log").exists());
+    assert!(!f.root().join("chain/a/carina.state.json").exists());
+}
+
+#[test]
+fn deps_absolute_sources_and_normalized_paths() {
+    let f = Fixture::new();
+    let a = f.project("chain/a", &[]);
+    f.project("chain/c", &[("a", a.to_str().unwrap())]);
+    assert_eq!(
+        rows(&f.run(&["deps", "chain/./c/../c", "--json"])),
+        vec![json!({"directory":"chain/c","upstreams":[{"binding":"a","source":"chain/a"}]})]
+    );
+}
+
+#[test]
+fn deps_source_outside_cwd_is_absolute() {
+    let f = Fixture::new();
+    let outside = Fixture::new();
+    let a = outside.project("a", &[]);
+    f.project("c", &[("a", a.to_str().unwrap())]);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Use the filesystem as an independent oracle for the absolute JSON path"
+    )]
+    let canonical_a = a.canonicalize().unwrap();
+    assert_eq!(
+        rows(&f.run(&["deps", "c", "--json"])),
+        vec![
+            json!({"directory":"c","upstreams":[{"binding":"a","source":canonical_a.to_str().unwrap()}]})
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn deps_symlink_source_prints_real_directory() {
+    let f = Fixture::new();
+    let a = f.project("real/a", &[]);
+    std::os::unix::fs::symlink(a, f.root().join("alias")).unwrap();
+    f.project("c", &[("a", "../alias")]);
+    assert_eq!(
+        rows(&f.run(&["deps", "c", "--json"])),
+        vec![json!({"directory":"c","upstreams":[{"binding":"a","source":"real/a"}]})]
+    );
+}
+
+#[test]
+fn deps_two_bindings_keep_the_same_source() {
+    let f = Fixture::new();
+    f.project("a", &[]);
+    f.project("c", &[("second", "../a"), ("first", "../a")]);
+    assert_eq!(
+        rows(&f.run(&["deps", "c", "--json"])),
+        vec![
+            json!({"directory":"c","upstreams":[{"binding":"first","source":"a"},{"binding":"second","source":"a"}]})
+        ]
+    );
+}
+
+#[test]
+fn deps_module_directory_has_no_upstreams() {
+    let f = Fixture::new();
+    let module = f.root().join("module");
+    fs::create_dir(&module).unwrap();
+    fs::write(module.join("arguments.crn"), "arguments { name: String }\n").unwrap();
+    fs::write(
+        module.join("main.crn"),
+        "mock.test.resource { name = name }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&f.run(&["deps", "module", "--json"])),
+        vec![json!({"directory":"module","upstreams":[]})]
+    );
+}
+
+#[test]
+fn deps_duplicate_canonical_argument_is_rejected() {
+    let f = Fixture::new();
+    f.project("chain/c", &[]);
+    f.assert_deps_error(
+        &["deps", "chain/c", "chain/./c", "--json"],
+        &["directory 'chain/c' given more than once"],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn deps_duplicate_symlink_argument_is_rejected() {
+    let f = Fixture::new();
+    let c = f.project("chain/c", &[]);
+    std::os::unix::fs::symlink(c, f.root().join("alias")).unwrap();
+    f.assert_deps_error(
+        &["deps", "chain/c", "alias", "--json"],
+        &["directory 'chain/c' given more than once"],
+    );
+}
+
+#[test]
+fn deps_non_carina_directory_keeps_loader_message() {
+    let f = Fixture::new();
+    fs::create_dir(f.root().join("empty")).unwrap();
+    f.assert_deps_error(
+        &["deps", "empty", "--json"],
+        &["No .crn files found in empty"],
+    );
+}
+
+#[test]
+fn deps_missing_direct_and_transitive_sources() {
+    let f = Fixture::new();
+    f.project("miss/m", &[("nope", "../nope")]);
+    f.project("down", &[("m", "../miss/m")]);
+    for directory in ["miss/m", "down"] {
+        f.assert_deps_error(
+            &["deps", directory, "--json"],
+            &["upstream_state 'nope' in miss/m: source '../nope' does not exist"],
+        );
+    }
+}
+
+#[test]
+fn deps_non_directory_and_url_sources_are_missing() {
+    let f = Fixture::new();
+    fs::write(f.root().join("file"), "not a directory").unwrap();
+    for (source, message) in [
+        (
+            "../file",
+            "upstream_state 'nope' in m: source '../file' does not exist",
+        ),
+        (
+            "s3://bucket/key",
+            "upstream_state 'nope' in m: source 's3://bucket/key' does not exist",
+        ),
+    ] {
+        f.project("m", &[("nope", source)]);
+        f.assert_deps_error(&["deps", "m", "--json"], &[message]);
+    }
+}
+
+#[test]
+fn deps_cycle_excludes_lead_in() {
+    let f = Fixture::new();
+    f.cycle();
+    f.project("tcyc/d", &[("x", "../../cyc/x")]);
+    f.assert_deps_error(
+        &["deps", "tcyc/d", "--json"],
+        &["upstream_state cycle: cyc/x → cyc/y → cyc/z → cyc/x"],
+    );
+}
+
+#[test]
+fn deps_self_edge() {
+    let f = Fixture::new();
+    f.project("self/s", &[("me", ".")]);
+    f.assert_deps_error(
+        &["deps", "self/s", "--json"],
+        &["upstream_state cycle: self/s → self/s"],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn deps_symlink_cycle_uses_canonical_identity() {
+    let f = Fixture::new();
+    let s = f.project("self/s", &[("me", "../../alias")]);
+    std::os::unix::fs::symlink(s, f.root().join("alias")).unwrap();
+    f.assert_deps_error(
+        &["deps", "self/s", "--json"],
+        &["upstream_state cycle: self/s → self/s"],
+    );
+}
+
+#[test]
+fn deps_all_arguments_and_errors_are_collected_before_output() {
+    let f = Fixture::new();
+    f.project("ok", &[]);
+    f.project("miss/m", &[("nope", "../nope")]);
+    f.project("self/s", &[("me", ".")]);
+    f.assert_deps_error(
+        &["deps", "ok", "miss/m", "self/s", "--json"],
+        &[
+            "upstream_state 'nope' in miss/m: source '../nope' does not exist",
+            "upstream_state cycle: self/s → self/s",
+        ],
+    );
+}
+
+#[test]
+fn deps_metadata_needs_no_provider_or_backend_values() {
+    let f = Fixture::new();
+    let a = f.project("a", &[]);
+    fs::write(
+        a.join("providers.crn"),
+        "provider unavailable { source = 'file:///missing/provider.wasm' }\n",
+    )
+    .unwrap();
+    fs::write(
+        a.join("backend.crn"),
+        "backend local { path = env('DEPS_UNUSED_BACKEND') }\n",
+    )
+    .unwrap();
+    fs::write(
+        a.join("main.crn"),
+        "let unused = env('DEPS_UNUSED_VALUE')\n",
+    )
+    .unwrap();
+    f.project("c", &[("a", "../a")]);
+    assert_eq!(
+        rows(&f.run(&["deps", "c", "a", "--json"])),
+        vec![
+            json!({"directory":"c","upstreams":[{"binding":"a","source":"a"}]}),
+            json!({"directory":"a","upstreams":[]}),
+        ]
+    );
+}
+
+#[test]
+fn deps_parse_failure_prevents_all_output() {
+    let f = Fixture::new();
+    f.project("ok", &[]);
+    let broken = f.project("broken", &[]);
+    fs::write(broken.join("main.crn"), "let =\n").unwrap();
+    f.assert_deps_error(&["deps", "ok", "broken", "--json"], &["broken/main.crn"]);
+}
+
+#[test]
+fn deps_requires_json_and_at_least_one_directory() {
+    let f = Fixture::new();
+    f.project("a", &[]);
+    for args in [&["deps", "a"][..], &["deps", "--json"][..]] {
+        let output = f.run(args);
+        assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Usage:"));
+    }
+}
+
+#[test]
+fn validate_upstream_graph_cycle_text_and_json() {
+    let f = Fixture::new();
+    f.cycle();
+    for json in [false, true] {
+        let mut args = vec!["validate", "cyc/x"];
+        if json {
+            args.push("--json");
+        }
+        let output = f.run(&args);
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+        let message = "upstream_state cycle: cyc/x → cyc/y → cyc/z → cyc/x";
+        if json {
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                report["errors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e["message"] == message)
+                    .count(),
+                1,
+                "{report}"
+            );
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.matches(message).count(), 1, "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn validate_upstream_graph_transitive_missing_source() {
+    let f = Fixture::new();
+    f.project("miss/m", &[("nope", "../nope")]);
+    f.project("down", &[("m", "../miss/m")]);
+    for json in [false, true] {
+        let mut args = vec!["validate", "down"];
+        if json {
+            args.push("--json");
+        }
+        let output = f.run(&args);
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+        assert!(
+            text(&output)
+                .contains("upstream_state 'nope' in miss/m: source '../nope' does not exist"),
+            "{}",
+            text(&output)
+        );
+    }
+}
+
+#[test]
+fn validate_upstream_graph_direct_missing_keeps_location_once() {
+    let f = Fixture::new();
+    f.project("miss/m", &[("nope", "../nope")]);
+    let output = f.run(&["validate", "miss/m", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let errors = report["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{report}");
+    assert_eq!(
+        errors[0]["message"],
+        "upstream_state 'nope': source '../nope' does not exist"
+    );
+    assert!(
+        errors[0]["location"]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("up_nope.crn"),
+        "{report}"
+    );
+    assert_eq!(
+        errors[0]["location"]["range"]["start"]["line"], 1,
+        "{report}"
+    );
+}
+
+#[test]
+fn plan_upstream_graph_cycle_after_init() {
+    let f = Fixture::new();
+    f.cycle();
+    let init = f.run(&["init", "cyc/x"]);
+    assert!(init.status.success(), "{}", text(&init));
+    let output = f.run(&["plan", "cyc/x"]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .matches("upstream_state cycle: cyc/x → cyc/y → cyc/z → cyc/x")
+            .count(),
+        1,
+        "{stderr}"
+    );
+}
+
+#[test]
+fn duplicate_self_cycles_are_reported_once_on_every_surface() {
+    let f = Fixture::new();
+    f.project("self/s", &[("a", "."), ("b", ".")]);
+    f.assert_deps_error(
+        &["deps", "self/s", "--json"],
+        &["upstream_state cycle: self/s → self/s"],
+    );
+    let init = f.run(&["init", "self/s"]);
+    assert!(init.status.success(), "{}", text(&init));
+    for command in ["validate", "plan"] {
+        let output = f.run(&[command, "self/s"]);
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr
+                .matches("upstream_state cycle: self/s → self/s")
+                .count(),
+            1,
+            "{stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn source_resolution_errors_keep_the_io_cause_on_every_surface() {
+    let f = Fixture::new();
+    f.project("chain/c", &[("b", "../b")]);
+    let source = f.root().join("chain/b");
+    std::os::unix::fs::symlink("b", &source).unwrap();
+    let cause = fs::metadata(&source).unwrap_err().to_string();
+    let message = "upstream_state 'b' in chain/c: cannot resolve source '../b'";
+    let init = f.run(&["init", "chain/c"]);
+    assert!(init.status.success(), "{}", text(&init));
+    for args in [
+        vec!["deps", "chain/c", "--json"],
+        vec!["validate", "chain/c"],
+        vec!["validate", "chain/c", "--json"],
+        vec!["plan", "chain/c"],
+    ] {
+        let output = f.run(&args);
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+        if args[0] == "deps" {
+            assert!(output.stdout.is_empty(), "{}", text(&output));
+        }
+        if args == ["validate", "chain/c", "--json"] {
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(
+                report["errors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|error| error["message"] == format!("{message}\n{cause}")),
+                "{report}"
+            );
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if args[0] == "plan" {
+                // Plan's static export discovery reports this before admission.
+                assert!(
+                    stderr.contains("upstream_state `b`: failed to parse source `../b`:"),
+                    "{stderr}"
+                );
+                assert!(!stderr.contains("does not exist"), "{stderr}");
+            } else {
+                assert_eq!(stderr.matches(message).count(), 1, "{stderr}");
+            }
+            assert!(stderr.contains(&cause), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn plan_upstream_graph_missing_source_after_init() {
+    let f = Fixture::new();
+    f.project("miss/m", &[("nope", "../nope")]);
+    let init = f.run(&["init", "miss/m"]);
+    assert!(init.status.success(), "{}", text(&init));
+    let output = f.run(&["plan", "miss/m"]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(
+        text(&output).contains("upstream_state 'nope' in miss/m: source '../nope' does not exist"),
+        "{}",
+        text(&output)
+    );
+}
+
+#[test]
+fn apply_upstream_graph_cycle_before_state_writes() {
+    let f = Fixture::new();
+    f.cycle();
+    let init = f.run(&["init", "cyc/x"]);
+    assert!(init.status.success(), "{}", text(&init));
+    let output = f.run(&["apply", "cyc/x", "--auto-approve"]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .matches("upstream_state cycle: cyc/x → cyc/y → cyc/z → cyc/x")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(!f.root().join("cyc/x/carina.state.json").exists());
+}
