@@ -270,15 +270,15 @@ fn main() -> ExitCode {
         if let Err(e) = carina_tui::run(
             prepared_display
                 .as_ref()
-                .map(|display| display.view())
+                .map(|display| display.view(summary.other_changes()))
                 .unwrap_or_else(|| {
                     carina_core::detail_rows::PlanDisplay::unprepared(
                         classified,
                         &historical_display,
                         fp.references.for_display(),
+                        summary.other_changes(),
                     )
-                })
-                .with_additional_changes(summary.has_changes()),
+                }),
             &fp.schemas,
             Some(&fp.prev_explicit),
             &provider,

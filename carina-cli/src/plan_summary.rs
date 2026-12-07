@@ -1,4 +1,5 @@
 use carina_core::classified_plan::ClassifiedPlan;
+use carina_core::detail_rows::OtherChanges;
 use carina_core::parser::{ExpandedDeferredForExpression, ResolvedDeferredForExpressions};
 use carina_core::plan::{DeferredSummaryAction, DeferredSummaryEntry, PlanSummaryPart};
 
@@ -36,7 +37,7 @@ pub(crate) struct PlanEffectSummaryPart {
     pub count: usize,
 }
 
-/// The shared display summary used by text and image plan output.
+/// The shared display summary used by text, image, and TUI plan output.
 ///
 /// ```compile_fail,E0308
 /// use carina_cli::plan_summary::PlanChangeSummary;
@@ -143,6 +144,19 @@ impl PlanChangeSummary {
             persisted_directive_changes,
             residual_deferred_for,
             has_plan_effects: plan.has_action_changes(),
+        }
+    }
+
+    pub(crate) fn for_destroy(plan: &ClassifiedPlan) -> Self {
+        Self::from_parts(plan, &[], Vec::new(), Vec::new())
+    }
+
+    /// The shared decision for displaying completed plan-time reads.
+    pub fn other_changes(&self) -> OtherChanges {
+        if self.has_changes() {
+            OtherChanges::Present
+        } else {
+            OtherChanges::Absent
         }
     }
 

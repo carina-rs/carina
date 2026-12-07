@@ -824,10 +824,10 @@ pub type SnapshotPlan<S = ModuleSource> = Plan<S, SnapshotLeaf>;
 /// A draft cannot enter the display boundary:
 ///
 /// ```compile_fail,E0308
-/// use carina_core::{detail_rows::{PlanDisplay, HistoricalDisplayAttributes, DetailComparisons}, plan::Plan};
+/// use carina_core::{detail_rows::{PlanDisplay, HistoricalDisplayAttributes, DetailComparisons, OtherChanges}, plan::Plan};
 /// let draft: Plan = Plan::new();
 /// let historical = HistoricalDisplayAttributes::empty();
-/// PlanDisplay::unprepared(&draft, &historical, DetailComparisons::RecordedEffects);
+/// PlanDisplay::unprepared(&draft, &historical, DetailComparisons::RecordedEffects, OtherChanges::Absent);
 /// ```
 ///
 /// A draft cannot enter the executor either:

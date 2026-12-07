@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use carina_core::classified_plan::{ClassifiedPlan, PlanAction};
-use carina_core::detail_rows::{DetailLevel, DetailRow, HistoricalDisplayAttributes, PlanDisplay};
+use carina_core::detail_rows::{
+    DetailLevel, DetailRow, HistoricalDisplayAttributes, OtherChanges, PlanDisplay,
+};
 use carina_core::explicit::ExplicitFields;
 #[cfg(test)]
 use carina_core::plan::Plan;
@@ -117,6 +119,7 @@ impl App {
             carina_core::detail_rows::DetailComparisons::Planning(
                 &carina_core::references::prepare_empty_for_tests(),
             ),
+            OtherChanges::Present,
         )
         .expect("test plan display must resolve every comparison")
     }
@@ -128,9 +131,10 @@ impl App {
         prev_explicit: Option<&HashMap<ResourceId, ExplicitFields>>,
         provider: &ProviderRouter,
         comparisons: carina_core::detail_rows::DetailComparisons<'_>,
+        other_changes: OtherChanges,
     ) -> HostResult<Self> {
         Self::from_display(
-            PlanDisplay::unprepared(plan, historical_display, comparisons),
+            PlanDisplay::unprepared(plan, historical_display, comparisons, other_changes),
             schemas,
             prev_explicit,
             provider,

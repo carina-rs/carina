@@ -3667,8 +3667,13 @@ mod historical_display_tests {
             assert!(output.contains("key/display"), "{output}");
             assert!(!output.contains("key/planning"), "{output}");
             if detail == crate::DetailLevel::Full {
-                carina_tui::App::from_display(display.value.view(), &schemas, None, &no_provider)
-                    .expect("TUI must also reuse the final clean-pass rows");
+                carina_tui::App::from_display(
+                    display.value.view(summary.other_changes()),
+                    &schemas,
+                    None,
+                    &no_provider,
+                )
+                .expect("TUI must also reuse the final clean-pass rows");
             }
         }
     }
@@ -3733,6 +3738,7 @@ mod historical_display_tests {
             carina_core::detail_rows::DetailComparisons::Planning(
                 &carina_core::references::prepare_empty_for_tests(),
             ),
+            carina_core::detail_rows::OtherChanges::Present,
         )
         .expect("detail-row fixture must have an initialized provider route");
         let rendered = format!("{:?}", app.nodes[0].detail_rows);
@@ -6098,9 +6104,7 @@ pub(crate) async fn run_plan_using(
         match planned {
             crate::wiring::PlannedPlan::Rendered { display, .. } if tui => {
                 carina_tui::run(
-                    display
-                        .view()
-                        .with_additional_changes(summary.has_changes()),
+                    display.view(summary.other_changes()),
                     ctx_wiring.schemas(),
                     Some(&ctx.prev_explicit),
                     &ctx.provider,

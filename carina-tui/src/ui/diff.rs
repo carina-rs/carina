@@ -385,6 +385,7 @@ mod tests {
             carina_core::detail_rows::DetailComparisons::Planning(
                 &carina_core::references::prepare_empty_for_tests(),
             ),
+            carina_core::detail_rows::OtherChanges::Present,
         )
         .detail_rows(0, DetailLevel::Explicit, Some(&schemas), None, &provider)
         .expect("diff display test must use the production comparison path")

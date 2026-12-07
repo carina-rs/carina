@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use carina_core::classified_plan::{ClassifiedSchedule, PlanAction};
+use carina_core::detail_rows::OtherChanges;
 use carina_core::executor::{PlanSchedulerPhase, UnresolvedResource};
 use carina_core::identifier::anonymous_identity_discriminator;
 use carina_core::plan::ReplaceDisplayInfo;
@@ -550,7 +551,7 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
         .map(|(index, node)| (node.id.clone(), index))
         .collect();
 
-    let completed_reads = if input.summary.has_changes() {
+    let completed_reads = if input.summary.other_changes() == OtherChanges::Present {
         plan.completed_reads()
             .iter()
             .map(|read| CompletedReadInfo {

@@ -839,12 +839,12 @@ impl PreparedPlanDisplay {
         self.detail
     }
 
-    pub fn view(&self) -> PlanDisplay<'_> {
+    pub fn view(&self, other_changes: OtherChanges) -> PlanDisplay<'_> {
         PlanDisplay {
             plan: &self.plan,
             protected_plan: DisplayPlan::Borrowed(&self.plan),
             historical: &self.historical,
-            additional_changes: false,
+            other_changes,
             rows: DisplayRows::Prepared {
                 detail: self.detail,
                 rows: &self.rows,
@@ -861,12 +861,19 @@ pub enum DetailComparisons<'a> {
     RecordedEffects,
 }
 
+/// Whether the command summary contains changes besides completed plan-time reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtherChanges {
+    Present,
+    Absent,
+}
+
 /// Raw admitted plans cannot bypass read classification:
 ///
 /// ```compile_fail,E0308
-/// use carina_core::{detail_rows::{PlanDisplay, HistoricalDisplayAttributes, DetailComparisons}, plan::AdmittedPlan};
+/// use carina_core::{detail_rows::{PlanDisplay, HistoricalDisplayAttributes, DetailComparisons, OtherChanges}, plan::AdmittedPlan};
 /// fn raw(plan: &AdmittedPlan, history: &HistoricalDisplayAttributes) {
-///     PlanDisplay::unprepared(plan, history, DetailComparisons::RecordedEffects);
+///     PlanDisplay::unprepared(plan, history, DetailComparisons::RecordedEffects, OtherChanges::Absent);
 /// }
 /// ```
 ///
@@ -890,7 +897,7 @@ pub struct PlanDisplay<
     plan: &'a crate::classified_plan::ClassifiedPlan<S, V>,
     protected_plan: DisplayPlan<'a, S, V>,
     historical: &'a HistoricalDisplayAttributes,
-    additional_changes: bool,
+    other_changes: OtherChanges,
     rows: DisplayRows<'a>,
 }
 
@@ -1007,6 +1014,7 @@ impl<'a, S, V: crate::resource::PlanValueKind> PlanDisplay<'a, S, V> {
         plan: &'a crate::classified_plan::ClassifiedPlan<S, V>,
         historical: &'a HistoricalDisplayAttributes,
         comparisons: DetailComparisons<'a>,
+        other_changes: OtherChanges,
     ) -> Self
     where
         S: Clone,
@@ -1015,19 +1023,13 @@ impl<'a, S, V: crate::resource::PlanValueKind> PlanDisplay<'a, S, V> {
             plan,
             protected_plan: DisplayPlan::Owned(Box::new(plan.with_history(historical))),
             historical,
-            additional_changes: false,
+            other_changes,
             rows: DisplayRows::Build(comparisons),
         }
     }
 
-    /// Exports and persisted directives belong to command-level summaries.
-    pub fn with_additional_changes(mut self, changed: bool) -> Self {
-        self.additional_changes = changed;
-        self
-    }
-
     pub fn has_changes(&self) -> bool {
-        self.plan().has_action_changes() || self.additional_changes
+        self.other_changes == OtherChanges::Present
     }
 
     pub fn plan(&self) -> &crate::classified_plan::ClassifiedPlan<S, V> {

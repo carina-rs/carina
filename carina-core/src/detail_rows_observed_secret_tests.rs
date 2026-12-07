@@ -112,9 +112,9 @@ fn classified_update_rows_match_execution_plan(prepared: bool) {
             &references,
         )
         .unwrap();
-        prepared_display.view()
+        prepared_display.view(OtherChanges::Present)
     } else {
-        PlanDisplay::unprepared(&classified, &historical, comparisons)
+        PlanDisplay::unprepared(&classified, &historical, comparisons, OtherChanges::Present)
     };
     let PlanAction::Update { from, .. } = &display.plan().actions()[0] else {
         panic!("expected Update")
@@ -172,8 +172,12 @@ fn observed_secret_public_display_rejects_kind_divergence() {
     let plan = plan.admit(&SchemaRegistry::new()).unwrap();
     let historical = HistoricalDisplayAttributes::empty();
     let classified = crate::classified_plan::ClassifiedPlan::for_test_admitted(&plan);
-    let display =
-        PlanDisplay::unprepared(&classified, &historical, DetailComparisons::RecordedEffects);
+    let display = PlanDisplay::unprepared(
+        &classified,
+        &historical,
+        DetailComparisons::RecordedEffects,
+        OtherChanges::Present,
+    );
     let PlanAction::Update {
         from,
         identifier: _,
@@ -213,8 +217,12 @@ fn observed_secret_public_display_rejects_kind_divergence() {
         .unwrap();
     let historical = HistoricalDisplayAttributes::from_observations(&plan, &observations).unwrap();
     let classified = crate::classified_plan::ClassifiedPlan::for_test_admitted(&plan);
-    let display =
-        PlanDisplay::unprepared(&classified, &historical, DetailComparisons::RecordedEffects);
+    let display = PlanDisplay::unprepared(
+        &classified,
+        &historical,
+        DetailComparisons::RecordedEffects,
+        OtherChanges::Present,
+    );
     let rows = display
         .detail_rows(0, DetailLevel::Full, Some(&schemas), None, &provider)
         .unwrap();
@@ -263,8 +271,12 @@ fn observed_secret_display_plan_getter_protects_update_history() {
     let plan = plan.admit(&SchemaRegistry::new()).unwrap();
     let historical = HistoricalDisplayAttributes::for_test_plan(&plan);
     let classified = crate::classified_plan::ClassifiedPlan::for_test_admitted(&plan);
-    let display =
-        PlanDisplay::unprepared(&classified, &historical, DetailComparisons::RecordedEffects);
+    let display = PlanDisplay::unprepared(
+        &classified,
+        &historical,
+        DetailComparisons::RecordedEffects,
+        OtherChanges::Present,
+    );
     let PlanAction::Update {
         from,
         identifier: _,

@@ -267,6 +267,7 @@ fn app_for_run(
         prev_explicit,
         provider,
         comparisons,
+        carina_core::detail_rows::OtherChanges::Present,
     )
     .map_err(TuiError::PlanDisplay)
 }

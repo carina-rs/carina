@@ -552,7 +552,7 @@ pub fn format_prepared_plan(
     };
     format_plan_display(
         color_mode,
-        display.view(),
+        display.view(summary.other_changes()),
         summary,
         detail,
         schemas,
@@ -589,7 +589,7 @@ pub fn format_plan_with_delete_instances<S: Clone, D: HistoricalDisplaySource<S>
     let historical = historical_display.historical_display(plan);
     format_plan_display(
         color_mode,
-        PlanDisplay::unprepared(plan, &historical, comparisons),
+        PlanDisplay::unprepared(plan, &historical, comparisons, summary.other_changes()),
         summary,
         detail,
         schemas,
@@ -615,7 +615,7 @@ fn format_plan_display<S>(
     let plan = display.plan();
     let mut out = String::new();
 
-    if !summary.has_changes() {
+    if !display.has_changes() {
         writeln!(
             out,
             "{}",
@@ -870,12 +870,14 @@ pub fn format_destroy_plan_with_delete_instances<D: HistoricalDisplaySource + ?S
     writeln!(out).unwrap();
 
     let historical_display = historical_display.historical_display(plan);
+    let summary = PlanChangeSummary::for_destroy(plan);
     out.push_str(&format_plan_tree(
         color_mode,
         &PlanDisplay::unprepared(
             plan,
             &historical_display,
             carina_core::detail_rows::DetailComparisons::RecordedEffects,
+            summary.other_changes(),
         ),
         detail,
         None,

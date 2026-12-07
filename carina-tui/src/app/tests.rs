@@ -290,6 +290,7 @@ fn whole_value_list_uses_whole_value_detail_row() {
         carina_core::detail_rows::DetailComparisons::Planning(
             &carina_core::references::prepare_empty_for_tests(),
         ),
+        carina_core::detail_rows::OtherChanges::Present,
     )
     .expect("whole-value display must use the production app constructor");
     assert!(matches!(
