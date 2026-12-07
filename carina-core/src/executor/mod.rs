@@ -1338,7 +1338,7 @@ impl EffectFailureKind {
             Self::UnresolvedInputRule { .. } => "input rule unresolved",
             Self::Provider { .. } => "provider error",
             Self::Execution { .. } => "execution error",
-            Self::DeferredMaterialization { .. } => "deferred materialization failure",
+            Self::DeferredMaterialization { .. } => "loop expansion failed",
             Self::MissingDependency { .. } => "missing dependency",
             Self::DependencyCycle { .. } => "dependency cycle",
             Self::BlockedByDependencyCycle { .. } => "blocked by dependency cycle",

@@ -156,11 +156,11 @@ fn assert_absent_iterable_failure(output: &Output) {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("deferred-for iterable `src.tags` is absent"),
+        stderr.contains("cannot create the resources of `rs`: `src` has no value for `tags`. If it can be missing, write `(src.tags ?? {})` to create no resources in that case."),
         "stderr must retain the iterable-absent reason:\n{stderr}",
     );
     assert!(
-        stderr.contains("binding `rs`") && stderr.contains("src.tags"),
+        stderr.contains("resources of `rs`") && stderr.contains("src.tags"),
         "stderr must identify the deferred target and source binding:\n{stderr}",
     );
     assert!(
@@ -172,13 +172,12 @@ fn assert_absent_iterable_failure(output: &Output) {
         .expect("final apply failure summary")
         .1;
     assert!(
-        final_report.contains("deferred create")
-            && final_report.contains("deferred materialization failure"),
+        final_report.contains("deferred create") && final_report.contains("loop expansion failed"),
         "final error must name the failed endpoint and kind: {final_report}"
     );
     assert_eq!(
         stderr
-            .matches("deferred-for iterable `src.tags` is absent")
+            .matches("cannot create the resources of `rs`: `src` has no value for `tags`")
             .count(),
         1,
         "{stderr}"
