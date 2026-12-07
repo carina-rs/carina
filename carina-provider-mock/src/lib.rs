@@ -49,6 +49,23 @@ const SERVER_ADDED_LIST_DEFAULTS: &[(&str, &str)] = &[
 
 const MOCK_STATE_VERSION: u32 = 3;
 
+/// The output fixture models a provider returning one protected scalar beside
+/// an ordinary provider-populated result. Keep this policy in the mock read
+/// boundary so the provider-less fixture harness uses the same observation.
+pub fn protect_data_source_outputs(
+    id: &ResourceId,
+    mut attributes: BTreeMap<String, Value>,
+) -> BTreeMap<String, Value> {
+    if id.resource_type == "test.PlanOutputs"
+        && let Some(token) = attributes.get_mut("token")
+    {
+        *token = Value::Deferred(carina_core::resource::DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(token.clone()),
+        ));
+    }
+    attributes
+}
+
 type MockAttributes = HashMap<String, PersistedValue>;
 type RawMockAttributes = HashMap<String, serde_json::Value>;
 
@@ -426,6 +443,16 @@ pub fn builtin_schemas() -> Vec<ValidatedResourceSchema> {
             .attribute(
                 AttributeSchema::optional("names", AttributeType::list(AttributeType::string()))
                     .build(),
+            )
+            .as_data_source(),
+        ResourceSchema::new("test.PlanOutputs")
+            .attribute(AttributeSchema::optional("name_regex", AttributeType::string()).build())
+            .attribute(
+                AttributeSchema::provider_populated("public_result", AttributeType::string())
+                    .build(),
+            )
+            .attribute(
+                AttributeSchema::provider_populated("token", AttributeType::string()).build(),
             )
             .as_data_source(),
         ResourceSchema::new("test.Thing")
@@ -1920,7 +1947,7 @@ impl Provider for MockProvider {
                                     source,
                                 )
                             })?;
-                        State::existing(id, attributes)
+                        State::existing(id.clone(), protect_data_source_outputs(&id, attributes))
                     }
                     None => State::not_found(id),
                 },
@@ -2402,6 +2429,31 @@ mod tests {
             zone_state.attributes["id"],
             string_value("zone-id").to_snapshot()
         );
+    }
+
+    #[test]
+    fn completed_read_output_fixture_protects_only_its_declared_scalar() {
+        let source: carina_core::resource::DataSource =
+            carina_core::resource::DataSource::with_provider("mock", "test.PlanOutputs", "q", None);
+        let attributes = protect_data_source_outputs(
+            &source.id,
+            BTreeMap::from([
+                ("public_result".to_string(), string_value("visible-output")),
+                (
+                    "token".to_string(),
+                    string_value("read-output-4667-plaintext"),
+                ),
+            ]),
+        );
+        assert_eq!(attributes["public_result"], string_value("visible-output"));
+        assert!(matches!(
+            attributes["token"],
+            Value::Deferred(carina_core::resource::DeferredValue::Secret(_))
+        ));
+        assert!(!format!("{attributes:?}").contains("read-output-4667-plaintext"));
+        let error = serde_json::to_string(&attributes)
+            .expect_err("unclassified secrets fail closed at serde boundaries");
+        assert!(!error.to_string().contains("read-output-4667-plaintext"));
     }
 
     #[tokio::test]

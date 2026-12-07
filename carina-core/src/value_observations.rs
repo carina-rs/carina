@@ -1,7 +1,7 @@
 //! Plan-owned observation protection. Callers supply complete inputs, never a
 //! selected per-row secret authority.
 use super::*;
-use crate::data_source_value::{DataSourceValue, DataSourceValues};
+use crate::data_source_value::ObservedDataSourceReads;
 use crate::plan::Plan;
 use crate::resource::{Current, ResourceId, SnapshotState};
 
@@ -164,7 +164,7 @@ pub enum ObservationInputs<
         plan: &'a Plan<S, V>,
         current: &'a HashMap<ResourceId, Current>,
         deleted: &'a HashMap<crate::effect::DeletedInstanceKey, SnapshotState>,
-        reads: &'a DataSourceValues<S>,
+        reads: ObservedDataSourceReads<'a>,
     },
     SavedApply {
         plan: &'a Plan<S, V>,
@@ -229,7 +229,7 @@ impl ProtectedObservations {
                         plan,
                         current,
                         deleted,
-                        reads: &DataSourceValues::empty(),
+                        reads: crate::data_source_value::ObservedDataSourceReads::empty(),
                     },
                     persisted,
                 );
@@ -361,13 +361,11 @@ impl ProtectedObservations {
                         }
                     }
                 }
-                for (source, value) in reads.iter() {
-                    if let DataSourceValue::Read(state) = value {
-                        output.reads.insert(
-                            source.id.clone(),
-                            ProtectedObservation::for_data_source(state, source)?,
-                        );
-                    }
+                for read in reads.into_observations() {
+                    let id = read.id.clone();
+                    output
+                        .reads
+                        .insert(id, ProtectedObservation::for_data_source(read)?);
                 }
             }
             ObservationInputs::SavedApply {
@@ -642,8 +640,8 @@ fn observation_origin_for_plan<'a, S, V: crate::resource::PlanValueKind>(
 /// use carina_core::{value::ObservationInputs, plan::Plan, data_source_value::DataSourceValues};
 /// fn choose(plan: &Plan) {
 ///     let current = Default::default();
-///     let reads = DataSourceValues::empty();
-///     let _ = ObservationInputs::Plan { deleted: &std::collections::HashMap::new(),  plan, desired: &[], current: &current, reads: &reads };
+///     let reads: DataSourceValues = DataSourceValues::empty();
+///     let _ = ObservationInputs::Plan { deleted: &std::collections::HashMap::new(),  plan, desired: &[], current: &current, reads: reads.observed_reads()};
 /// }
 /// ```
 ///

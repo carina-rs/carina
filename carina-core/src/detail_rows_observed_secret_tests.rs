@@ -1,5 +1,146 @@
 //! Previously: a display plan's public getter exposed raw observation history.
 use super::*;
+use crate::classified_plan::PlanAction;
+
+fn classified_update_rows_match_execution_plan(prepared: bool) {
+    use crate::classified_plan::ClassifiedPlan;
+    use crate::resource::{ExpandedResource, ExpandedValue, ResolvedResource, SnapshotState};
+
+    let entry = |key: &str| {
+        ExpandedValue::Concrete(ConcreteValue::Map(IndexMap::from([(
+            "key".into(),
+            ExpandedValue::Concrete(ConcreteValue::String(key.into())),
+        )])))
+    };
+    let kept = entry("kept");
+    let released = entry("released");
+    let desired: ExpandedResource = ExpandedResource::new("test.Item", "item")
+        .with_attribute(
+            "payload",
+            ExpandedValue::Concrete(ConcreteValue::String("unchanged-private".into())),
+        )
+        .with_attribute(
+            "name",
+            ExpandedValue::Concrete(ConcreteValue::String("new".into())),
+        )
+        .with_attribute(
+            "rules",
+            ExpandedValue::Concrete(ConcreteValue::List(vec![kept.clone()])),
+        );
+    let observed = SnapshotState::existing(
+        desired.id.clone(),
+        BTreeMap::from([
+            (
+                "payload".into(),
+                Value::Concrete(ConcreteValue::String("unchanged-private".into())),
+            ),
+            (
+                "name".into(),
+                Value::Concrete(ConcreteValue::String("old".into())),
+            ),
+            (
+                "rules".into(),
+                Value::Concrete(ConcreteValue::List(vec![
+                    released.to_snapshot(),
+                    kept.to_snapshot(),
+                ])),
+            ),
+        ]),
+    );
+    let secret_authority = IndexMap::from([(
+        "payload".into(),
+        ExpandedValue::Concrete(ConcreteValue::String("unchanged-private".into())).into_secret(),
+    )]);
+    let observation = crate::value::ProtectedObservation::from_authority(
+        &observed,
+        Some(&crate::value::SecretProtection::attributes(
+            &secret_authority,
+        )),
+        None,
+    );
+    let mut plan: Plan = Plan::new();
+    plan.add(Effect::Update {
+        identifier: crate::effect::fixture_applied_identifier("item"),
+        from: Box::new(observed),
+        to: ResolvedResource::new(desired.with_dependency_phase(())),
+        changed_attributes: vec!["name".into()],
+    });
+    plan.add(Effect::ReleaseListKeys {
+        id: crate::resource::ResolvedResourceId::new(plan.effects()[0].resource_id().clone()),
+        attribute: "rules".into(),
+        key_field: crate::schema::FieldName::declared("key"),
+        keys: crate::effect::ReleasedListKeys::try_new(vec![crate::effect::ReleasedListKey::new(
+            "released",
+            released.to_snapshot(),
+        )])
+        .unwrap(),
+    });
+    let plan = plan.admit(&SchemaRegistry::new()).unwrap();
+    let mut historical = HistoricalDisplayAttributes::for_plan(&plan);
+    historical.set_update_from_observation(&observation);
+    let classified = ClassifiedPlan::new(
+        &plan,
+        &crate::data_source_value::ExecutableDataSourceValues::empty(),
+        &historical,
+    )
+    .unwrap();
+    let (schemas, provider) = crate::provider::comparison_fixture_for_test(
+        &SchemaRegistry::new(),
+        std::iter::once(plan.effects()[0].resource_id()),
+    );
+    let references = crate::references::prepare_empty_for_tests();
+    let comparisons = DetailComparisons::Planning(&references);
+    let expected = build_detail_rows_by_instance(
+        &plan.effects()[0],
+        Some(&schemas),
+        DetailLevel::Full,
+        &historical,
+        None,
+        &provider,
+        comparisons,
+    )
+    .unwrap();
+    let prepared_display;
+    let display = if prepared {
+        prepared_display = PreparedPlanDisplay::build(
+            std::sync::Arc::new(classified),
+            historical.clone(),
+            DetailLevel::Full,
+            &schemas,
+            &HashMap::new(),
+            &provider,
+            &references,
+        )
+        .unwrap();
+        prepared_display.view(OtherChanges::Present)
+    } else {
+        PlanDisplay::unprepared(&classified, &historical, comparisons, OtherChanges::Present)
+    };
+    let PlanAction::Update { from, .. } = &display.plan().actions()[0] else {
+        panic!("expected Update")
+    };
+    assert_eq!(
+        render_value(&from.attributes["payload"]).plain(),
+        "(secret)"
+    );
+    assert!(
+        matches!(&from.attributes["rules"], Value::Concrete(ConcreteValue::List(entries)) if entries.len() == 1)
+    );
+    let actual = display
+        .detail_rows(0, DetailLevel::Full, Some(&schemas), None, &provider)
+        .unwrap();
+    assert_eq!(actual.as_ref(), expected);
+}
+
+#[test]
+fn classified_unprepared_update_detail_rows_use_execution_history() {
+    classified_update_rows_match_execution_plan(false);
+}
+
+#[test]
+fn classified_prepared_update_detail_rows_use_execution_history() {
+    classified_update_rows_match_execution_plan(true);
+}
 
 // Fix 5 RED/PIN: the public display path must not expose divergent history.
 #[test]
@@ -30,8 +171,20 @@ fn observed_secret_public_display_rejects_kind_divergence() {
     });
     let plan = plan.admit(&SchemaRegistry::new()).unwrap();
     let historical = HistoricalDisplayAttributes::empty();
-    let display = PlanDisplay::unprepared(&plan, &historical, DetailComparisons::RecordedEffects);
-    let Effect::Update { from, .. } = &display.plan().effects()[0] else {
+    let classified = crate::classified_plan::ClassifiedPlan::for_test_admitted(&plan);
+    let display = PlanDisplay::unprepared(
+        &classified,
+        &historical,
+        DetailComparisons::RecordedEffects,
+        OtherChanges::Present,
+    );
+    let PlanAction::Update {
+        from,
+        identifier: _,
+        to: _,
+        changed_attributes: _,
+    } = &display.plan().actions()[0]
+    else {
         panic!("expected update")
     };
     assert!(
@@ -63,7 +216,13 @@ fn observed_secret_public_display_rejects_kind_divergence() {
         })
         .unwrap();
     let historical = HistoricalDisplayAttributes::from_observations(&plan, &observations).unwrap();
-    let display = PlanDisplay::unprepared(&plan, &historical, DetailComparisons::RecordedEffects);
+    let classified = crate::classified_plan::ClassifiedPlan::for_test_admitted(&plan);
+    let display = PlanDisplay::unprepared(
+        &classified,
+        &historical,
+        DetailComparisons::RecordedEffects,
+        OtherChanges::Present,
+    );
     let rows = display
         .detail_rows(0, DetailLevel::Full, Some(&schemas), None, &provider)
         .unwrap();
@@ -111,8 +270,20 @@ fn observed_secret_display_plan_getter_protects_update_history() {
     });
     let plan = plan.admit(&SchemaRegistry::new()).unwrap();
     let historical = HistoricalDisplayAttributes::for_test_plan(&plan);
-    let display = PlanDisplay::unprepared(&plan, &historical, DetailComparisons::RecordedEffects);
-    let Effect::Update { from, .. } = &display.plan().effects()[0] else {
+    let classified = crate::classified_plan::ClassifiedPlan::for_test_admitted(&plan);
+    let display = PlanDisplay::unprepared(
+        &classified,
+        &historical,
+        DetailComparisons::RecordedEffects,
+        OtherChanges::Present,
+    );
+    let PlanAction::Update {
+        from,
+        identifier: _,
+        to: _,
+        changed_attributes: _,
+    } = &display.plan().actions()[0]
+    else {
         panic!("expected update")
     };
     assert_eq!(

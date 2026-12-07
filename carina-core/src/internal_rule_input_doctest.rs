@@ -34,6 +34,7 @@ pub mod config_loader;
 mod conversion;
 pub(crate) use conversion::{ConversionChannel, ConversionFindings};
 pub use conversion::{ConversionError, ConversionErrorKind};
+pub mod classified_plan;
 pub mod data_source_value;
 pub mod deps;
 pub mod desired;

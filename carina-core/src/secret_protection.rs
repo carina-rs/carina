@@ -352,17 +352,16 @@ impl ProtectedObservation {
     }
     /// Data-source read attributes remain ordinary. Inputs authorize the
     /// identity, without propagating input secrecy onto provider outputs.
-    pub(crate) fn for_data_source<S>(
-        state: &crate::resource::SnapshotState,
-        desired: &crate::resource::DataSource<S>,
+    pub(crate) fn for_data_source(
+        read: crate::data_source_value::ObservedDataSourceRead<'_>,
     ) -> Result<Self, SerializationError> {
-        if state.id != desired.id {
+        if read.state.id != *read.id {
             return Err(SerializationError::ObservationIdentityMismatch {
-                expected: Box::new(desired.id.clone()),
-                actual: Box::new(state.id.clone()),
+                expected: Box::new(read.id.clone()),
+                actual: Box::new(read.state.id.clone()),
             });
         }
-        Ok(Self::classified(state))
+        Ok(Self::classified(read.state))
     }
     fn protect<P: ValueKind>(
         state: &crate::resource::SnapshotState,

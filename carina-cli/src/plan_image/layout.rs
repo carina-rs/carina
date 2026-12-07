@@ -205,6 +205,7 @@ struct PortEndpoint {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Layout {
+    pub completed_reads_top: Option<f32>,
     pub width: u32,
     pub height: u32,
     pub nodes: Vec<NodeRect>,
@@ -317,7 +318,23 @@ pub(crate) fn layout_graph(model: &GraphModel) -> Layout {
     #[allow(clippy::cast_precision_loss)]
     let graph_width =
         column_widths.iter().sum::<f32>() + COLUMN_GAP * column_count.saturating_sub(1) as f32;
-    let width = MIN_CANVAS_WIDTH.max(graph_width + CANVAS_SIDE_MARGIN * 2.0);
+    let read_width = model
+        .completed_reads
+        .iter()
+        .flat_map(|read| {
+            std::iter::once(read.label.chars().count() + 6).chain(
+                read.attributes
+                    .iter()
+                    .map(|(key, value)| key.chars().count() + value.chars().count() + 10),
+            )
+        })
+        .max()
+        .unwrap_or(0);
+    #[allow(clippy::cast_precision_loss)]
+    let read_width = read_width as f32 * 7.0 + CANVAS_SIDE_MARGIN * 2.0;
+    let width = MIN_CANVAS_WIDTH
+        .max(graph_width + CANVAS_SIDE_MARGIN * 2.0)
+        .max(read_width);
     let graph_left = CANVAS_SIDE_MARGIN;
     let mut column_x = Vec::with_capacity(column_count);
     let mut x = graph_left;
@@ -502,11 +519,24 @@ pub(crate) fn layout_graph(model: &GraphModel) -> Layout {
             ((edge.from.clone(), edge.to.clone()), index)
         })
         .collect();
+    let completed_reads_top = (!model.completed_reads.is_empty()).then_some(graph_bottom + 24.0);
+    let read_lines = if model.completed_reads.is_empty() {
+        0
+    } else {
+        3 + model
+            .completed_reads
+            .iter()
+            .map(|read| 2 + read.attributes.len())
+            .sum::<usize>()
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let read_height = read_lines as f32 * 16.0;
     Layout {
+        completed_reads_top,
         // Internal layout width (never a DSL value) is rounded up to whole canvas pixels before casting.
         width: width.ceil() as u32,
         // Internal layout height (never a DSL value) is rounded up to whole canvas pixels before casting.
-        height: (graph_bottom + LEGEND_HEIGHT).ceil() as u32,
+        height: (graph_bottom + read_height + LEGEND_HEIGHT).ceil() as u32,
         nodes: positioned_nodes,
         modules: module_rects,
         edges: edge_routes,
@@ -2299,13 +2329,13 @@ mod tests {
             .map(|resource| UnresolvedResource::from_pre_resolve(resource.as_inner().clone()))
             .collect();
         let summary = crate::plan_summary::PlanChangeSummary::new(
-            plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
         );
         build_model(PlanImageInput {
-            scheduled: &crate::test_support::admit_fixture_plan(plan, None)
+            scheduled: &crate::test_support::classify_fixture_plan(plan, None)
                 .schedule(&Default::default()),
             desired_resources: &desired,
             unresolved_resources: &unresolved,
@@ -2322,7 +2352,7 @@ mod tests {
             .expect("fixture mock inputs must be valid");
         let summary = crate::fixture_plan::build_fixture_plan_change_summary(&fixture);
         build_model(PlanImageInput {
-            scheduled: &crate::test_support::admit_fixture_plan(
+            scheduled: &crate::test_support::classify_fixture_plan(
                 &fixture.plan,
                 Some(&fixture.schemas),
             )
@@ -2435,7 +2465,7 @@ mod tests {
     }
 
     fn aggregated_effect_node(
-        scheduled: &carina_core::replacement::ScheduledPlan<'_>,
+        scheduled: &carina_core::classified_plan::ClassifiedSchedule<'_>,
         effect_idx: usize,
     ) -> GraphNodeId {
         let replacement_deletes: HashMap<_, _> = scheduled
@@ -2469,7 +2499,8 @@ mod tests {
             );
         }
         let summary = crate::fixture_plan::build_fixture_plan_change_summary(&fixture);
-        let plan = crate::test_support::admit_fixture_plan(&fixture.plan, Some(&fixture.schemas));
+        let plan =
+            crate::test_support::classify_fixture_plan(&fixture.plan, Some(&fixture.schemas));
         let scheduled = plan.schedule(&fixture.managed_current);
         let model = build_model(PlanImageInput {
             scheduled: &scheduled,
@@ -2491,8 +2522,7 @@ mod tests {
             .replace_display_info()
             .map(|replacement| replacement.delete_idx)
             .collect();
-        let scheduler_edges =
-            carina_core::executor::build_plan_scheduler_dependency_edges(&scheduled, &unresolved);
+        let scheduler_edges = scheduled.dependency_edges(&unresolved);
         if fixture_name == "deferred_for_with_paired_destroy" {
             assert!(scheduler_edges.iter().any(|(from, to)| {
                 from.phase == PlanSchedulerPhase::DeferredReplaceTeardown
@@ -3532,7 +3562,7 @@ mod tests {
         .expect("fixture mock inputs must be valid");
         let summary = crate::fixture_plan::build_fixture_plan_change_summary(&fixture);
         let model = build_model(PlanImageInput {
-            scheduled: &crate::test_support::admit_fixture_plan(
+            scheduled: &crate::test_support::classify_fixture_plan(
                 &fixture.plan,
                 Some(&fixture.schemas),
             )

@@ -1269,6 +1269,9 @@ pub enum AppError {
     Serialization(#[from] carina_core::value::SerializationError),
 
     #[error(transparent)]
+    BlockedDataSources(#[from] carina_core::data_source_value::BlockedDataSourceValuesError),
+
+    #[error(transparent)]
     DeferredForExpansion(#[from] carina_core::parser::DeferredForExpansionError),
 
     /// Provider installation, egress consent, or initialization failed.
@@ -2034,6 +2037,7 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::ExportBoundary(_)
         | AppError::ValueResolution(_)
         | AppError::Serialization(_)
+        | AppError::BlockedDataSources(_)
         | AppError::DeferredForExpansion(_)
         | AppError::Init(_)
         | AppError::UserDirs(_)

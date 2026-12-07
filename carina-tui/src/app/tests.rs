@@ -1,4 +1,5 @@
 use super::*;
+use carina_core::effect::Effect;
 use carina_core::parser::{DeferredForExpression, ForBinding};
 use carina_core::resource::{
     AbsoluteBindingAddress, ConcreteValue, Directives, NoPlaceholder, ResolvedResource, Resource,
@@ -281,7 +282,7 @@ fn whole_value_list_uses_whole_value_detail_row() {
         carina_core::provider::comparison_fixture_for_test(&schemas, std::iter::once(&id));
     let historical_display = HistoricalDisplayAttributes::for_test_plan(&plan);
     let app = App::new(
-        &plan.clone().admit(&schemas).unwrap(),
+        &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
         &schemas,
         &historical_display,
         Some(&prev_explicit),
@@ -289,6 +290,7 @@ fn whole_value_list_uses_whole_value_detail_row() {
         carina_core::detail_rows::DetailComparisons::Planning(
             &carina_core::references::prepare_empty_for_tests(),
         ),
+        carina_core::detail_rows::OtherChanges::Present,
     )
     .expect("whole-value display must use the production app constructor");
     assert!(matches!(
