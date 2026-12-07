@@ -1815,6 +1815,9 @@ pub(crate) async fn run_state_refresh_locked(
     let empty_remote_bindings = std::collections::BTreeMap::new();
     let data_source_values = addressed_expansion
         .read_data_sources_phase2(AddressedDataSourceReadInputs {
+            graph_metadata: carina_core::resolved_graph::DataSourceReadGraphMetadata::from_expanded(
+                parsed,
+            ),
             provider_context: ctx.provider_context(),
             provider: &provider,
             refresh_phase: Some(&refresh_phase),
@@ -1862,6 +1865,9 @@ pub(crate) async fn run_state_refresh_locked(
     data_source_values = crate::wiring::read_expanded_data_sources_phase2(
         data_source_values,
         crate::wiring::ExpandedDataSourceReadInputs {
+            graph_metadata: carina_core::resolved_graph::DataSourceReadGraphMetadata::from_expanded(
+                parsed,
+            ),
             provider_context: ctx.provider_context(),
             provider: &provider,
             refresh_phase: Some(&refresh_phase),

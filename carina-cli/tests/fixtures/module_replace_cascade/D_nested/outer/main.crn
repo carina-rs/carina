@@ -1,0 +1,8 @@
+arguments {
+  rk: String
+}
+let inner_mod = use { source = "./mod" }
+let i = inner_mod { rk = rk }
+attributes {
+  rid = i.rid
+}

@@ -236,7 +236,7 @@ where
     PersistedDestroyDependencies::decode_persisted(dependencies).map_err(serde::de::Error::custom)
 }
 
-/// Attribute-level provenance for value-reference dependency edges.
+/// Producer attributes read by a value-reference dependency edge.
 ///
 /// This is scheduler metadata, never a provider/state value. `Unknown` is
 /// conservative and prevents update/update edge relaxation; `Known` records
@@ -248,18 +248,40 @@ pub(crate) enum ResolvedDependencyRead {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ResolvedDependencyReads(BTreeMap<ResolvedResourceId, ResolvedDependencyRead>);
+pub(crate) struct ResolvedDependencyReads(
+    BTreeMap<ResolvedResourceId, ResolvedDependencyProvenance>,
+);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedDependencyProvenance {
+    read: ResolvedDependencyRead,
+    // Consumer attributes and their first scoped reference to this resolved id.
+    references: IndexMap<String, String>,
+}
+
+impl ResolvedDependencyProvenance {
+    fn new(read: ResolvedDependencyRead) -> Self {
+        Self {
+            read,
+            references: IndexMap::new(),
+        }
+    }
+}
 
 #[derive(Serialize)]
 struct ResolvedDependencyReadWireRef<'a> {
     id: &'a ResolvedResourceId,
     read: &'a ResolvedDependencyRead,
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    references: &'a IndexMap<String, String>,
 }
 
 #[derive(Deserialize)]
 struct ResolvedDependencyReadWire {
     id: ResolvedResourceId,
     read: ResolvedDependencyRead,
+    #[serde(default)]
+    references: IndexMap<String, String>,
 }
 
 impl Serialize for ResolvedDependencyReads {
@@ -270,8 +292,12 @@ impl Serialize for ResolvedDependencyReads {
         use serde::ser::SerializeSeq;
 
         let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
-        for (id, read) in &self.0 {
-            sequence.serialize_element(&ResolvedDependencyReadWireRef { id, read })?;
+        for (id, provenance) in &self.0 {
+            sequence.serialize_element(&ResolvedDependencyReadWireRef {
+                id,
+                read: &provenance.read,
+                references: &provenance.references,
+            })?;
         }
         sequence.end()
     }
@@ -287,7 +313,11 @@ impl<'de> Deserialize<'de> for ResolvedDependencyReads {
         let entries = Vec::<ResolvedDependencyReadWire>::deserialize(deserializer)?;
         let mut reads = BTreeMap::new();
         for entry in entries {
-            if reads.insert(entry.id.clone(), entry.read).is_some() {
+            let provenance = ResolvedDependencyProvenance {
+                read: entry.read,
+                references: entry.references,
+            };
+            if reads.insert(entry.id.clone(), provenance).is_some() {
                 return Err(D::Error::custom(format!(
                     "duplicate resolved dependency-read address {}",
                     entry.id,
@@ -308,7 +338,12 @@ impl ResolvedDependencyReads {
             dependencies
                 .iter()
                 .cloned()
-                .map(|id| (id, ResolvedDependencyRead::Unknown))
+                .map(|id| {
+                    (
+                        id,
+                        ResolvedDependencyProvenance::new(ResolvedDependencyRead::Unknown),
+                    )
+                })
                 .collect(),
         )
     }
@@ -317,24 +352,54 @@ impl ResolvedDependencyReads {
         let attribute = attribute.into();
         self.0
             .entry(id)
-            .and_modify(|read| {
-                if let ResolvedDependencyRead::Known(attributes) = read {
+            .and_modify(|provenance| {
+                if let ResolvedDependencyRead::Known(attributes) = &mut provenance.read {
                     attributes.insert(attribute.clone());
                 }
             })
-            .or_insert_with(|| ResolvedDependencyRead::Known(BTreeSet::from([attribute])));
+            .or_insert_with(|| {
+                ResolvedDependencyProvenance::new(ResolvedDependencyRead::Known(BTreeSet::from([
+                    attribute,
+                ])))
+            });
     }
 
     pub(crate) fn insert_unknown(&mut self, id: ResolvedResourceId) {
-        self.0.insert(id, ResolvedDependencyRead::Unknown);
+        self.0
+            .entry(id)
+            .or_insert_with(|| ResolvedDependencyProvenance::new(ResolvedDependencyRead::Unknown))
+            .read = ResolvedDependencyRead::Unknown;
     }
 
     pub(crate) fn ensure_unknown(&mut self, id: ResolvedResourceId) {
-        self.0.entry(id).or_insert(ResolvedDependencyRead::Unknown);
+        self.0
+            .entry(id)
+            .or_insert_with(|| ResolvedDependencyProvenance::new(ResolvedDependencyRead::Unknown));
+    }
+
+    pub(crate) fn record_reference(&mut self, id: ResolvedResourceId, attribute: &str, hint: &str) {
+        self.0
+            .entry(id)
+            .or_insert_with(|| ResolvedDependencyProvenance::new(ResolvedDependencyRead::Unknown))
+            .references
+            .entry(attribute.to_owned())
+            .or_insert_with(|| hint.to_owned());
+    }
+
+    pub(crate) fn referencing_attributes(
+        &self,
+        id: &ResolvedResourceId,
+    ) -> impl Iterator<Item = (&str, &str)> {
+        self.0.get(id).into_iter().flat_map(|provenance| {
+            provenance
+                .references
+                .iter()
+                .map(|(attribute, hint)| (attribute.as_str(), hint.as_str()))
+        })
     }
 
     pub(crate) fn known_attributes(&self, id: &ResolvedResourceId) -> Option<&BTreeSet<String>> {
-        match self.0.get(id) {
+        match self.0.get(id).map(|provenance| &provenance.read) {
             Some(ResolvedDependencyRead::Known(attributes)) => Some(attributes),
             Some(ResolvedDependencyRead::Unknown) | None => None,
         }

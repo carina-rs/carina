@@ -1,0 +1,7 @@
+let r = mock.test.resource {
+  name            = "a"
+  replacement_key = "k1"
+}
+let c = mock.test.resource {
+  name = "c-${r.identifier}"
+}

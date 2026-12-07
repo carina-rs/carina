@@ -1501,6 +1501,14 @@ impl<S, P: ValueKind> ResolvedResource<S, P> {
         self.value_dependency_reads.known_attributes(dependency)
     }
 
+    pub(crate) fn referencing_attributes(
+        &self,
+        dependency: &ResolvedResourceId,
+    ) -> impl Iterator<Item = (&str, &str)> {
+        self.value_dependency_reads
+            .referencing_attributes(dependency)
+    }
+
     pub fn all_dependencies(&self) -> impl Iterator<Item = &ResolvedResourceId> {
         self.value_dependencies
             .iter()

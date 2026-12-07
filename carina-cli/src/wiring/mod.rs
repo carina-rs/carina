@@ -137,6 +137,7 @@ use carina_core::provider::{
     ProviderLoadedSchemaRegistry, ProviderRouter,
 };
 use carina_core::provider_source::ProviderSource;
+use carina_core::resolved_graph::DataSourceReadGraphMetadata;
 #[cfg(test)]
 use carina_core::resource::DeferredValue;
 use carina_core::resource::{
@@ -6860,6 +6861,7 @@ pub struct ReconciledDeferredForExpansion(
 /// Inputs shared by plan, live apply, and state refresh after each path has
 /// completed its address transition and before deferred-`for` expansion.
 pub(crate) struct AddressedDataSourceReadInputs<'a, 'backend> {
+    pub graph_metadata: DataSourceReadGraphMetadata,
     pub provider_context: &'a carina_core::parser::LoadedProviderContext,
     pub provider: &'a dyn HostProvider,
     pub refresh_phase: Option<&'a RefreshPhase<'backend>>,
@@ -6926,6 +6928,7 @@ async fn read_addressed_data_sources_phase2(
 
     read_data_sources_phase2_to_fixpoint(
         ReadDataSourcesInputs {
+            graph_metadata: inputs.graph_metadata,
             provider_context: inputs.provider_context,
             provider: inputs.provider,
             refresh_phase: inputs.refresh_phase,
@@ -7180,12 +7183,12 @@ impl<E> ExpandedCanonicalResources<E> {
     fn into_plan_configuration(
         self,
         configured: &OverrideAwareResources,
-        data_sources: &[DataSource],
+        data_source_values: &DataSourceValues,
     ) -> ExpandedFile<E> {
         let Self { resources } = self;
         let mut parsed = resources.into_parts().0;
         parsed.resources = configured.resources().to_vec();
-        parsed.data_sources = data_sources.to_vec();
+        parsed.data_sources = data_source_values.data_sources().to_vec();
         parsed
     }
 
@@ -8585,6 +8588,7 @@ pub(crate) async fn plan_validated_with_replacement_reads<E: Clone>(
     let child_saved_dep_bindings = HashMap::new();
     let compositions = canonical.parsed().compositions.clone();
     let reads = AddressedDataSourceReadInputs {
+        graph_metadata: DataSourceReadGraphMetadata::from_expanded(canonical.parsed()),
         provider_context: context.provider_context(),
         provider: environment.provider,
         refresh_phase: Some(inputs.refresh_phase),
@@ -9096,6 +9100,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
         canonical_resources.clone(),
         reconciled_expansion,
         AddressedDataSourceReadInputs {
+            graph_metadata: DataSourceReadGraphMetadata::from_expanded(parsed),
             provider_context: ctx.provider_context(),
             provider: &provider,
             refresh_phase: refresh_phase.as_ref(),
@@ -10214,6 +10219,7 @@ pub(crate) enum DataSourceRefreshResolution {
 /// Complete inputs for the phase-2 data-source fixpoint shared by plan, apply,
 /// and state refresh.
 pub(crate) struct ReadDataSourcesInputs<'a, 'backend> {
+    pub graph_metadata: DataSourceReadGraphMetadata,
     pub provider_context: &'a carina_core::parser::LoadedProviderContext,
     pub provider: &'a dyn HostProvider,
     pub refresh_phase: Option<&'a RefreshPhase<'backend>>,
@@ -10345,6 +10351,7 @@ struct Phase2DataSourceRead {
 /// Post-expansion inputs for resuming the shared phase-2 fixpoint. Existing
 /// `Read` outcomes are retained; only `DeferredToApply` outcomes are retried.
 pub(crate) struct ExpandedDataSourceReadInputs<'a, 'backend> {
+    pub graph_metadata: DataSourceReadGraphMetadata,
     pub provider_context: &'a carina_core::parser::LoadedProviderContext,
     pub provider: &'a dyn HostProvider,
     pub refresh_phase: Option<&'a RefreshPhase<'backend>>,
@@ -10375,6 +10382,7 @@ pub(crate) async fn read_expanded_data_sources_phase2(
     let managed = inputs.managed.iter().collect::<Vec<_>>();
     read_data_sources_phase2_to_fixpoint(
         ReadDataSourcesInputs {
+            graph_metadata: inputs.graph_metadata,
             provider_context: inputs.provider_context,
             provider: inputs.provider,
             refresh_phase: inputs.refresh_phase,
@@ -10430,6 +10438,10 @@ fn collect_data_source_values(
 /// and retain only the compositions it reaches. A data source declared inside
 /// a module is also governed by that module call even when argument
 /// substitution has already made its provider inputs literal.
+///
+/// These gates belong to composition calls, including calls with constant
+/// outputs. Authored bindings and call paths retain that ownership; resolved
+/// managed-resource IDs alone cannot identify the module gate.
 fn relevant_compositions_for_data_source_reads(
     managed: &[&Resource],
     compositions: &[LiveComposition],
@@ -10662,6 +10674,7 @@ async fn read_data_sources_phase2_pass(
         data_sources,
         data_source_bindings,
         DataSourceRefreshContext {
+            graph_metadata: &inputs.graph_metadata,
             compositions: inputs.compositions,
             managed_current: inputs.managed_current,
             remote_bindings: inputs.remote_bindings,
@@ -10814,6 +10827,7 @@ pub(crate) fn resolve_data_source_refs_for_refresh(
 }
 
 pub(crate) struct DataSourceRefreshContext<'a> {
+    graph_metadata: &'a DataSourceReadGraphMetadata,
     compositions: &'a [carina_core::resource::LiveComposition],
     managed_current: ManagedCurrentView<'a>,
     remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
@@ -10829,6 +10843,7 @@ fn resolve_data_source_refs_for_refresh_from_refs(
     context: DataSourceRefreshContext<'_>,
 ) -> Result<Vec<DataSourceRefreshResolution>, AppError> {
     let DataSourceRefreshContext {
+        graph_metadata,
         compositions,
         managed_current,
         remote_bindings,
@@ -10848,11 +10863,16 @@ fn resolve_data_source_refs_for_refresh_from_refs(
         schemas,
         wait_aliases,
     );
-    let deferred = classify_apply_time_data_source_read_inputs_from_refs(
-        data_sources,
+    let resolved_sources = resolve_provisional_data_source_reads(
         managed,
-        managed_current,
-    );
+        compositions,
+        data_source_bindings.data_sources(),
+        remote_bindings,
+        wait_aliases,
+        graph_metadata,
+    )?;
+    let deferred =
+        classify_apply_time_data_source_reads(&resolved_sources, managed, managed_current);
 
     let mut resolutions = Vec::with_capacity(data_sources.len());
     for resource in data_sources {
@@ -10925,98 +10945,95 @@ fn data_source_refresh_bindings_from_refs(
     }
 }
 
-/// Classify data-source reads that must run after apply-time publication.
-///
-/// Test-facing adapter for the production phase-2 classifier. The returned map
-/// is keyed by data-source id; an empty input-details vector is valid when
-/// parsing folded the value but retained `dependency_bindings`.
+/// Resolve provisional read edges through the same graph resolver as final
+/// planning, including individual module outputs and folded-input provenance.
+fn resolve_provisional_data_source_reads<S: Clone>(
+    managed: &[&Resource],
+    compositions: &[LiveComposition],
+    data_sources: &[DataSource<S>],
+    remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+    wait_aliases: &[WaitAliasSpec],
+    graph_metadata: &DataSourceReadGraphMetadata,
+) -> Result<Vec<carina_core::resource::ResolvedDataSource<S>>, AppError> {
+    Ok(
+        carina_core::resolved_graph::resolve_data_source_read_dependencies(
+            managed,
+            compositions,
+            data_sources,
+            remote_bindings,
+            wait_aliases,
+            graph_metadata,
+        )?,
+    )
+}
+
+/// Classify reads by resolved managed IDs, then close over downstream reads.
+fn data_source_read_dependency_closure<S>(
+    data_sources: &[carina_core::resource::ResolvedDataSource<S>],
+    managed_ids: &HashSet<carina_core::resource::ResolvedResourceId>,
+    include_unknowns: bool,
+) -> HashMap<ResourceId, Vec<UnresolvedDataSourceInput>> {
+    let mut selected = HashMap::new();
+    loop {
+        let previous = selected.len();
+        for source in data_sources {
+            if selected.contains_key(&source.id) {
+                continue;
+            }
+            let inputs = unresolved_data_source_inputs(source.as_inner());
+            if source
+                .value_dependencies()
+                .iter()
+                .any(|id| managed_ids.contains(id) || selected.contains_key(id.as_inner()))
+                || (include_unknowns && inputs.iter().any(UnresolvedDataSourceInput::has_unknowns))
+            {
+                selected.insert(source.id.clone(), inputs);
+            }
+        }
+        if selected.len() == previous {
+            return selected;
+        }
+    }
+}
+
+fn classify_apply_time_data_source_reads<S>(
+    data_sources: &[carina_core::resource::ResolvedDataSource<S>],
+    managed: &[&Resource],
+    managed_current: ManagedCurrentView<'_>,
+) -> HashMap<ResourceId, Vec<UnresolvedDataSourceInput>> {
+    let missing = managed
+        .iter()
+        .filter(|resource| {
+            resource.id.identity_str().is_some()
+                && managed_resource_is_missing_from_state(resource, managed_current)
+        })
+        .map(|resource| carina_core::resource::ResolvedResourceId::new(resource.id.clone()))
+        .collect();
+    data_source_read_dependency_closure(data_sources, &missing, true)
+}
+
+/// Fixture adapter for the production graph-based existence classifier.
 #[cfg(test)]
-pub(crate) fn classify_apply_time_data_source_read_inputs<S>(
+pub(crate) fn classify_apply_time_data_source_read_inputs<S: Clone>(
     data_sources: &[DataSource<S>],
     managed: &[Resource],
     managed_current: &HashMap<ResourceId, Current>,
 ) -> HashMap<ResourceId, Vec<UnresolvedDataSourceInput>> {
     let managed = managed.iter().collect::<Vec<_>>();
-    classify_apply_time_data_source_read_inputs_from_refs(
+    let resolved = resolve_provisional_data_source_reads(
+        &managed,
+        &[],
         data_sources,
+        &Default::default(),
+        &[],
+        &Default::default(),
+    )
+    .expect("data-source dependency fixture must resolve");
+    classify_apply_time_data_source_reads(
+        &resolved,
         &managed,
         ManagedCurrentView::base(managed_current),
     )
-}
-
-fn classify_apply_time_data_source_read_inputs_from_refs<S>(
-    data_sources: &[DataSource<S>],
-    managed: &[&Resource],
-    managed_current: ManagedCurrentView<'_>,
-) -> HashMap<ResourceId, Vec<UnresolvedDataSourceInput>> {
-    let mut deferred =
-        classify_apply_time_data_source_reads(data_sources, managed, managed_current);
-    propagate_deferred_data_source_chains(data_sources, &mut deferred);
-    deferred
-}
-
-fn classify_apply_time_data_source_reads<S>(
-    data_sources: &[DataSource<S>],
-    managed: &[&Resource],
-    managed_current: ManagedCurrentView<'_>,
-) -> HashMap<ResourceId, Vec<UnresolvedDataSourceInput>> {
-    let managed_by_binding: HashMap<&AbsoluteBindingAddress, &Resource> = managed
-        .iter()
-        .filter_map(|resource| {
-            resource
-                .binding
-                .as_ref()
-                .map(|binding| (binding, *resource))
-        })
-        .collect();
-
-    data_sources
-        .iter()
-        .filter_map(|resource| {
-            // Directory reference resolution can fold an input such as
-            // `"^${target.name}$"` to a concrete string. The structural
-            // dependency is deliberately retained in `dependency_bindings`;
-            // consult it so using the expanded parse does not turn an
-            // apply-time read into a premature refresh-time read.
-            let recorded_dependency_requires_defer =
-                resource.dependencies.value_bindings.iter().any(|binding| {
-                    managed_by_binding.get(binding).is_some_and(|target| {
-                        managed_resource_is_missing_from_state(target, managed_current)
-                    })
-                });
-            deferred_data_source_inputs(
-                resource,
-                &managed_by_binding,
-                managed_current,
-                recorded_dependency_requires_defer,
-            )
-            .map(|inputs| (resource.id.clone(), inputs))
-        })
-        .collect()
-}
-
-fn deferred_data_source_inputs<S, D>(
-    resource: &carina_core::resource::DataSource<
-        S,
-        carina_core::resource::NoPlaceholder,
-        AbsoluteBindingAddress,
-        D,
-    >,
-    managed_by_binding: &HashMap<&AbsoluteBindingAddress, &Resource>,
-    managed_current: ManagedCurrentView<'_>,
-    recorded_dependency_requires_defer: bool,
-) -> Option<Vec<UnresolvedDataSourceInput>> {
-    let inputs = unresolved_data_source_inputs(resource);
-    let reference_requires_defer = inputs.iter().any(|input| {
-        input.any_binding_matches(|binding| {
-            binding
-                .lookup_borrowed(managed_by_binding)
-                .is_some_and(|target| {
-                    managed_resource_is_missing_from_state(target, managed_current)
-                })
-        }) || input.has_unknowns()
-    });
-    (reference_requires_defer || recorded_dependency_requires_defer).then_some(inputs)
 }
 
 /// The provisional classifier checks existence only. Actual replacements are
@@ -11037,55 +11054,6 @@ fn managed_resource_is_missing_from_state(
         Current::CreateInFlight(_pending) => false,
         Current::CreateOutcomeUnknown(_unknown) => false,
         Current::MissingIdentifier(_state) => false,
-    }
-}
-
-fn propagate_deferred_data_source_chains<S>(
-    data_sources: &[DataSource<S>],
-    deferred: &mut HashMap<ResourceId, Vec<UnresolvedDataSourceInput>>,
-) {
-    let data_source_id_by_binding: HashMap<&AbsoluteBindingAddress, &ResourceId> = data_sources
-        .iter()
-        .filter_map(|resource| {
-            resource
-                .binding
-                .as_ref()
-                .map(|binding| (binding, &resource.id))
-        })
-        .collect();
-    let refs_by_id: HashMap<ResourceId, Vec<UnresolvedDataSourceInput>> = data_sources
-        .iter()
-        .map(|resource| (resource.id.clone(), unresolved_data_source_inputs(resource)))
-        .collect();
-
-    loop {
-        let mut changed = false;
-        for resource in data_sources {
-            if deferred.contains_key(&resource.id) {
-                continue;
-            }
-            let refs = refs_by_id.get(&resource.id).cloned().unwrap_or_default();
-            let reference_depends_on_deferred_read = refs.iter().any(|input| {
-                input.any_binding_matches(|binding| {
-                    binding
-                        .lookup_borrowed(&data_source_id_by_binding)
-                        .is_some_and(|id| deferred.contains_key(*id))
-                })
-            });
-            let recorded_dependency_depends_on_deferred_read =
-                resource.dependencies.value_bindings.iter().any(|binding| {
-                    data_source_id_by_binding
-                        .get(binding)
-                        .is_some_and(|id| deferred.contains_key(*id))
-                });
-            if reference_depends_on_deferred_read || recorded_dependency_depends_on_deferred_read {
-                deferred.insert(resource.id.clone(), refs);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
     }
 }
 
@@ -11431,65 +11399,11 @@ pub(crate) fn classify_apply_time_resolved_data_source_read_inputs<S>(
     managed: &[Resource],
     managed_current: &HashMap<ResourceId, Current>,
 ) -> HashMap<ResourceId, Vec<UnresolvedDataSourceInput>> {
-    let managed_refs = managed.iter().collect::<Vec<_>>();
-    let managed_by_binding = managed_refs
-        .iter()
-        .filter_map(|resource| {
-            resource
-                .binding
-                .as_ref()
-                .map(|binding| (binding, *resource))
-        })
-        .collect::<HashMap<_, _>>();
-    let managed_by_id = managed
-        .iter()
-        .map(|resource| (&resource.id, resource))
-        .collect::<HashMap<_, _>>();
-    let managed_current = ManagedCurrentView::base(managed_current);
-    let mut deferred = data_sources
-        .iter()
-        .filter_map(|resource| {
-            let recorded_dependency_requires_defer =
-                resource.value_dependencies().iter().any(|dependency| {
-                    managed_by_id
-                        .get(dependency.as_inner())
-                        .is_some_and(|target| {
-                            managed_resource_is_missing_from_state(target, managed_current)
-                        })
-                });
-            deferred_data_source_inputs(
-                resource.as_inner(),
-                &managed_by_binding,
-                managed_current,
-                recorded_dependency_requires_defer,
-            )
-            .map(|inputs| (resource.id.clone(), inputs))
-        })
-        .collect::<HashMap<_, _>>();
-
-    loop {
-        let mut changed = false;
-        for resource in data_sources {
-            if deferred.contains_key(&resource.id) {
-                continue;
-            }
-            if resource
-                .value_dependencies()
-                .iter()
-                .any(|dependency| deferred.contains_key(dependency.as_inner()))
-            {
-                deferred.insert(
-                    resource.id.clone(),
-                    unresolved_data_source_inputs(resource.as_inner()),
-                );
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    deferred
+    classify_apply_time_data_source_reads(
+        data_sources,
+        &managed.iter().collect::<Vec<_>>(),
+        ManagedCurrentView::base(managed_current),
+    )
 }
 
 #[cfg(test)]

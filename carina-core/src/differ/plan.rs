@@ -695,45 +695,14 @@ pub(super) fn find_changed_create_only_for_resource<S, D>(
         .collect()
 }
 
-fn cascade_ref_attrs(
-    attrs: &indexmap::IndexMap<String, Value>,
-    target_binding: &str,
-) -> Vec<RefAttr> {
-    attrs
-        .iter()
-        .filter_map(|(attribute, value)| {
-            cascade_ref_hint(value, target_binding).map(|hint| RefAttr {
-                attribute: attribute.clone(),
-                hint,
-            })
+fn cascade_ref_attrs(resource: &ResolvedResource, dependency: &ResolvedResourceId) -> Vec<RefAttr> {
+    resource
+        .referencing_attributes(dependency)
+        .map(|(attribute, hint)| RefAttr {
+            attribute: attribute.to_owned(),
+            hint: hint.to_owned(),
         })
         .collect()
-}
-
-fn cascade_ref_hint(value: &Value, target_binding: &str) -> Option<String> {
-    let mut hit: Option<String> = None;
-
-    // Multi-ref attributes report the first target-binding ref in list/IndexMap/source order.
-    value.visit_resource_refs_for_diagnostics(&mut |reference, _| {
-        if hit.is_none()
-            && reference
-                .identity()
-                .binding_key()
-                .matches_name(target_binding)
-        {
-            hit = Some(reference.head_path().to_dot_string());
-        }
-    });
-    if hit.is_some() {
-        return hit;
-    }
-    value.visit_binding_refs_for_diagnostics(&mut |reference| {
-        if hit.is_none() && reference.identity().matches_name(target_binding) {
-            hit = Some(reference.diagnostic_path().to_dot_string());
-        }
-    });
-
-    hit
 }
 
 /// Filter out non-removable attribute removals from the changed list.
@@ -1927,22 +1896,15 @@ fn promote_pending_replaces_for_dependents(
     for resource in unresolved_managed {
         let consumer_identity = resource.resolved_id();
         for dependency in resource.value_dependencies().iter() {
-            let Some(pending) = pending_replaces.get(dependency) else {
+            if !pending_replaces.contains_key(dependency) {
                 continue;
-            };
+            }
             let replaced_identity = dependency.clone();
             if consumer_identity == replaced_identity {
                 continue;
             }
 
-            let dependency_binding = pending
-                .replacement
-                .target()
-                .binding
-                .as_ref()
-                .map(AbsoluteBindingAddress::as_str)
-                .unwrap_or_else(|| dependency.identity_str());
-            let ref_attrs = cascade_ref_attrs(&resource.attributes, dependency_binding);
+            let ref_attrs = cascade_ref_attrs(resource, dependency);
             if ref_attrs.is_empty() {
                 continue;
             }
@@ -2291,16 +2253,24 @@ mod review3_tests {
     #[test]
     fn review3_cascade_reference_hints_render_scope() {
         let reference = Value::root_resource_ref("private_source", "token", vec!["field".into()]);
-        assert_eq!(
-            cascade_ref_hint(&reference, "private_source").as_deref(),
-            Some("private_source.token")
-        );
         let secret = Value::Deferred(crate::resource::DeferredValue::Secret(
-            crate::resource::SecretPayload::from_observation(reference),
+            crate::resource::SecretPayload::from_observation(reference.clone()),
         ));
-        assert_eq!(
-            cascade_ref_hint(&secret, "private_source").as_deref(),
-            Some("(secret)")
+        let source = Resource::new("test", "source").with_absolute_binding(
+            crate::resource::absolute_binding_address_for_test("private_source"),
         );
+        let dependency = ResolvedResourceId::new(source.id.clone());
+        let graph =
+            crate::resolved_graph::ExpandedBindingIndex::for_test_resources(&[source]).unwrap();
+        for (value, expected) in [(reference, "private_source.token"), (secret, "(secret)")] {
+            let consumer = Resource::new("test", "consumer").with_attribute("input", value);
+            let resource = graph
+                .resolve_resource(consumer, &SchemaRegistry::new())
+                .unwrap();
+            let attrs = cascade_ref_attrs(&resource, &dependency);
+            assert_eq!(attrs.len(), 1);
+            assert_eq!(attrs[0].attribute, "input");
+            assert_eq!(attrs[0].hint, expected);
+        }
     }
 }

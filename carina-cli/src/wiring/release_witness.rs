@@ -255,7 +255,7 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                 )?;
 
                 let configuration = expanded_resources
-                    .into_plan_configuration(&override_aware_resources, &data_sources_for_plan);
+                    .into_plan_configuration(&override_aware_resources, &data_source_values);
                 let graph = resolve_post_expansion_graph(configuration, state_file.as_ref())?;
                 let (expanded_resources, expanded_graph) = graph.into_parts();
                 compositions = expanded_resources.parsed().compositions.clone();
@@ -328,11 +328,25 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                     .cloned()
                     .map(|resource| expanded_graph.resolve_resource(resource, context.schemas()))
                     .collect::<Result<Vec<_>, _>>()?;
+                let authored_data_sources = data_source_values
+                    .data_sources()
+                    .iter()
+                    .map(|source| (&source.id, source))
+                    .collect::<HashMap<_, _>>();
                 let resolved_data_sources_for_plan = data_sources_for_plan
                     .iter()
                     .cloned()
-                    .map(|data_source| expanded_graph.resolve_data_source(data_source))
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .map(|data_source| {
+                        let authored = plan_reads::configured_source_for_read(
+                            &authored_data_sources,
+                            &data_source.id,
+                        )?;
+                        Ok(expanded_graph.resolve_data_source_with_dependency_source(
+                            data_source,
+                            authored.clone(),
+                        )?)
+                    })
+                    .collect::<Result<Vec<_>, AppError>>()?;
                 let resolved_wait_bindings = wait_bindings
                     .iter()
                     .map(|wait| expanded_graph.resolve_wait_binding(wait))

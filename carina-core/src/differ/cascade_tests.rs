@@ -1633,35 +1633,31 @@ fn chained_cbd_anonymous_middle_node_auto_promoted() {
         ),
     ]);
 
-    // Anonymous rows have no authored binding. The host's already resolved
-    // dependency metadata carries their row IDs through cascade planning.
-    let dependencies = [
-        ResolvedDependencies::default(),
-        std::iter::once(resolved_id(&producer_id)).collect(),
-        std::iter::once(resolved_id(&middle_id)).collect(),
-    ];
+    // This test's downstream reference uses the synthetic row-id spelling
+    // `anon-b`; authored DSL cannot reference an anonymous row by that spelling.
+    // The graph resolves authored bindings, so only its test catalog supplies
+    // this alias. Planner payloads stay anonymous and receive dependency IDs
+    // and consumer attribute provenance from that graph.
+    let unresolved = [unresolved_producer, unresolved_middle, unresolved_consumer];
+    let mut catalog = unresolved.clone();
+    catalog[1].binding = Some(absolute_binding("anon-b"));
+    let graph = crate::resolved_graph::ExpandedBindingIndex::for_test_resources(&catalog)
+        .expect("anonymous cascade fixture graph must resolve");
     let managed = [producer, managed_middle, managed_consumer]
         .into_iter()
-        .zip(dependencies.iter())
-        .map(|(resource, dependencies)| {
-            ResolvedResource::from_resolved_parts(
-                resource.into_value_snapshot(),
-                dependencies.clone(),
-                Default::default(),
-            )
+        .zip(unresolved.iter().cloned())
+        .map(|(resource, authored)| {
+            graph.resolve_resource_with_dependency_source(resource, authored, &schemas)
         })
-        .collect();
-    let unresolved = [unresolved_producer, unresolved_middle, unresolved_consumer]
+        .collect::<Result<Vec<_>, _>>()
+        .expect("anonymous cascade payloads must retain authored dependencies");
+    let unresolved = unresolved
         .into_iter()
-        .zip(dependencies)
-        .map(|(resource, dependencies)| {
-            ResolvedResource::from_resolved_parts(
-                resource.into_value_snapshot(),
-                dependencies,
-                Default::default(),
-            )
-        })
-        .collect();
+        .map(|resource| graph.resolve_resource(resource, &schemas))
+        .collect::<Result<Vec<_>, _>>()
+        .expect("anonymous cascade operands must retain attribute provenance");
+    assert!(managed[1].binding.is_none());
+    assert!(unresolved[1].binding.is_none());
     let plan = plan_from_resolved_fixture(managed, unresolved, states, &schemas);
 
     assert_eq!(plan.replace_display.len(), 2);

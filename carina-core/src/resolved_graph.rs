@@ -1,7 +1,7 @@
 //! The single fallible transition from authored dependency operands to
 //! complete scheduler addresses.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 
 use indexmap::IndexMap;
@@ -269,6 +269,37 @@ impl ExpandedTargets {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ValueDependencyTarget {
+    Binding(AbsoluteBindingAddress),
+    Attribute {
+        binding: AbsoluteBindingAddress,
+        attribute: String,
+    },
+}
+
+impl ValueDependencyTarget {
+    fn from_path(path: &AccessPath) -> Self {
+        Self::Attribute {
+            binding: path.binding_address().clone(),
+            attribute: path.attribute().to_owned(),
+        }
+    }
+
+    fn binding(&self) -> &AbsoluteBindingAddress {
+        match self {
+            Self::Binding(binding) | Self::Attribute { binding, .. } => binding,
+        }
+    }
+
+    fn diagnostic_name(&self) -> String {
+        match self {
+            Self::Binding(binding) => binding.to_string(),
+            Self::Attribute { binding, attribute } => binding.with_attribute(attribute).to_string(),
+        }
+    }
+}
+
 /// Complete address index built only after module prefixing, provider routing,
 /// and anonymous identity assignment have finished.
 #[derive(Debug, Clone)]
@@ -279,7 +310,7 @@ pub struct ExpandedBindingIndex {
     /// when an explicit dependency names the collection binding itself.
     managed_groups: HashMap<AbsoluteBindingAddress, ResolvedDependencies>,
     handle_outputs: HashMap<AbsoluteBindingAddress, ResolvedHandleTarget>,
-    composition_dependencies: HashMap<AbsoluteBindingAddress, ResolvedDependencies>,
+    composition_dependencies: HashMap<ValueDependencyTarget, ResolvedDependencies>,
     /// Managed-row closure for every plan-scoped data-source and wait ID.
     destroy_closures: HashMap<ResolvedResourceId, PersistedDestroyDependencies>,
     managed_ids: HashSet<ResolvedResourceId>,
@@ -742,18 +773,19 @@ impl ExpandedBindingIndex {
         Ok(dependencies)
     }
 
-    fn resolve_implicit_binding(
+    fn resolve_implicit_target(
         &self,
-        binding: &AbsoluteBindingAddress,
+        reference: &ValueDependencyTarget,
         owner: &str,
     ) -> Result<ResolvedDependencies, ExpandedGraphResolutionError> {
+        let binding = reference.binding();
         if let Some(target) = self.handle_outputs.get(binding) {
             return Ok(std::iter::once(target.id.clone()).collect());
         }
         if let Some(target) = self.targets.get(binding)? {
             return Ok(std::iter::once(target.id().clone()).collect());
         }
-        if let Some(dependencies) = self.composition_dependencies.get(binding) {
+        if let Some(dependencies) = self.composition_dependencies.get(reference) {
             return Ok(dependencies.clone());
         }
         if self.upstream_bindings.contains(binding) {
@@ -791,30 +823,77 @@ impl ExpandedBindingIndex {
 
     fn resolve_value_dependencies<'a, P: PlaceholderKind + 'a>(
         &self,
-        values: impl Iterator<Item = &'a Value<P>>,
+        values: impl Iterator<Item = (&'a str, &'a Value<P>)>,
         snapshots: impl Iterator<Item = &'a AbsoluteBindingAddress>,
         owner: &str,
     ) -> Result<(ResolvedDependencies, ResolvedDependencyReads), ExpandedGraphResolutionError> {
+        self.resolve_value_dependencies_with(values, snapshots, |target| {
+            self.resolve_implicit_target(target, owner)
+        })
+    }
+
+    fn resolve_module_argument_dependencies(
+        &self,
+        value: &Value,
+        owner: &str,
+    ) -> Result<ResolvedDependencies, ExpandedGraphResolutionError> {
+        let value = rewrite_handle_output_refs(value, &self.handle_outputs, owner)?;
+        let (dependencies, _) = self.resolve_value_dependencies_with(
+            std::iter::once(("argument", &value)),
+            std::iter::empty(),
+            |target| {
+                match self.resolve_implicit_target(target, owner) {
+                    Err(ExpandedGraphResolutionError::MissingDependency { .. })
+                        if !self.targets.contains_key(target.binding())
+                            && !self.composition_dependencies.contains_key(
+                                &ValueDependencyTarget::Binding(target.binding().clone()),
+                            ) =>
+                    {
+                        // Unused, undeclared argument roots retain their terminal
+                        // constraint diagnostic. Continue walking the other references:
+                        // a missing output on a declared module is always an error.
+                        Ok(ResolvedDependencies::default())
+                    }
+                    result => result,
+                }
+            },
+        )?;
+        Ok(dependencies)
+    }
+
+    fn resolve_value_dependencies_with<'a, P: PlaceholderKind + 'a>(
+        &self,
+        values: impl Iterator<Item = (&'a str, &'a Value<P>)>,
+        snapshots: impl Iterator<Item = &'a AbsoluteBindingAddress>,
+        mut resolve_target: impl FnMut(
+            &ValueDependencyTarget,
+        )
+            -> Result<ResolvedDependencies, ExpandedGraphResolutionError>,
+    ) -> Result<(ResolvedDependencies, ResolvedDependencyReads), ExpandedGraphResolutionError> {
         let mut dependencies = ResolvedDependencies::default();
         let mut reads = ResolvedDependencyReads::default();
+        let mut referenced_bindings = HashSet::new();
 
-        for value in values {
+        for (attribute, value) in values {
             let mut result: Result<(), ExpandedGraphResolutionError> = Ok(());
             value.visit_resource_refs_for_diagnostics(&mut |reference, _| {
                 if result.is_err() {
                     return;
                 }
+                let hint = reference.head_path().to_dot_string();
                 result = reference.check(|path| {
                     let binding = path.binding_address();
+                    referenced_bindings.insert(binding.clone());
                     let direct = self.targets.contains_key(binding)
                         || self.handle_outputs.contains_key(binding);
-                    for id in self.resolve_implicit_binding(binding, owner)? {
+                    for id in resolve_target(&ValueDependencyTarget::from_path(path))? {
                         dependencies.insert(id.clone());
                         if direct {
-                            reads.insert_known(id, path.attribute());
+                            reads.insert_known(id.clone(), path.attribute());
                         } else {
-                            reads.insert_unknown(id);
+                            reads.insert_unknown(id.clone());
                         }
+                        reads.record_reference(id, attribute, &hint);
                     }
                     Ok(())
                 });
@@ -825,10 +904,13 @@ impl ExpandedBindingIndex {
                 if result.is_err() {
                     return;
                 }
+                let hint = reference.diagnostic_path().to_dot_string();
                 result = reference.check(|binding| {
-                    for id in self.resolve_implicit_binding(binding, owner)? {
+                    referenced_bindings.insert(binding.clone());
+                    for id in resolve_target(&ValueDependencyTarget::Binding(binding.clone()))? {
                         dependencies.insert(id.clone());
-                        reads.insert_unknown(id);
+                        reads.insert_unknown(id.clone());
+                        reads.record_reference(id, attribute, &hint);
                     }
                     Ok(())
                 });
@@ -836,11 +918,11 @@ impl ExpandedBindingIndex {
             result?;
         }
 
-        // A snapshot may retain an edge after evaluation rewrites its source
-        // value. Keep it conservatively without erasing a surviving precise
-        // ResourceRef access path for the same address.
-        for binding in snapshots {
-            for id in self.resolve_implicit_binding(binding, owner)? {
+        // Snapshots retain references lost during evaluation. A surviving
+        // reference already resolves this binding precisely; widening it to
+        // the whole composition would add unrelated outputs' dependencies.
+        for binding in snapshots.filter(|binding| !referenced_bindings.contains(*binding)) {
+            for id in resolve_target(&ValueDependencyTarget::Binding(binding.clone()))? {
                 dependencies.insert(id.clone());
                 reads.ensure_unknown(id);
             }
@@ -864,7 +946,10 @@ impl ExpandedBindingIndex {
         }
         resolve_resource_ignore_changes(&mut resource, schemas)?;
         let (value_dependencies, value_dependency_reads) = self.resolve_value_dependencies(
-            resource.attributes.values(),
+            resource
+                .attributes
+                .iter()
+                .map(|(name, value)| (name.as_str(), value)),
             resource.dependencies.value_bindings.iter(),
             &owner,
         )?;
@@ -944,7 +1029,10 @@ impl ExpandedBindingIndex {
             *value = rewrite_handle_output_refs(value, &self.handle_outputs, &owner)?;
         }
         let (value_dependencies, value_dependency_reads) = self.resolve_value_dependencies(
-            data_source.attributes.values(),
+            data_source
+                .attributes
+                .iter()
+                .map(|(name, value)| (name.as_str(), value)),
             data_source.dependencies.value_bindings.iter(),
             &owner,
         )?;
@@ -956,6 +1044,30 @@ impl ExpandedBindingIndex {
             value_dependencies,
             explicit_dependencies,
             value_dependency_reads,
+        ))
+    }
+
+    /// Keep evaluated read inputs paired with the expressions that supplied
+    /// their dependency provenance, including module attribute selections.
+    pub fn resolve_data_source_with_dependency_source<S>(
+        &self,
+        evaluated: DataSource<S>,
+        authored: DataSource<S>,
+    ) -> Result<ResolvedDataSource<S>, ExpandedGraphResolutionError> {
+        if evaluated.id != authored.id {
+            return Err(ExpandedGraphResolutionError::MismatchedResourcePair {
+                evaluated: Box::new(evaluated.id),
+                authored: Box::new(authored.id),
+            });
+        }
+        let evaluated = self.resolve_data_source(evaluated)?.into_inner();
+        let (_, value_dependencies, explicit_dependencies, reads) =
+            self.resolve_data_source(authored)?.into_parts();
+        Ok(ResolvedDataSource::from_resolved_parts_with_reads(
+            evaluated,
+            value_dependencies,
+            explicit_dependencies,
+            reads,
         ))
     }
 
@@ -994,20 +1106,7 @@ impl ExpandedBindingIndex {
         for value in template.template_attributes_mut().values_mut() {
             *value = rewrite_handle_output_refs(value, &self.handle_outputs, &owner)?;
         }
-        let mut snapshots = template.root_bindings();
-        snapshots.extend(
-            template
-                .template_resource()
-                .dependencies()
-                .value_bindings
-                .iter()
-                .cloned(),
-        );
-        let (value, reads) = self.resolve_value_dependencies(
-            template.attributes().values(),
-            snapshots.iter(),
-            &owner,
-        )?;
+        let (value, reads) = self.resolve_deferred_for_values(&template, &owner)?;
         let explicit = self.resolve_explicit_operands(
             &template.template_resource().dependencies().depends_on,
             &owner,
@@ -1026,41 +1125,228 @@ impl ExpandedBindingIndex {
         ))
     }
 
-    /// Compile a retained deferred-for template's dependency provenance into
-    /// concrete graph addresses. Upstream-state roots are value inputs rather
-    /// than scheduler nodes; the graph's parsed upstream declaration set is
-    /// the proof that an absent scheduler target is intentional.
-    pub fn resolve_deferred_for_dependencies<S>(
+    fn resolve_deferred_for_values<S>(
         &self,
         template: &crate::parser::DeferredForExpression<S>,
-    ) -> Result<ResolvedDependencies, ExpandedGraphResolutionError> {
-        let owner = format!("deferred for '{}'", template.target().scheduler_key());
-        let mut dependencies = ResolvedDependencies::default();
-        let mut bindings = template.root_bindings();
-        bindings.extend(
+        owner: &str,
+    ) -> Result<(ResolvedDependencies, ResolvedDependencyReads), ExpandedGraphResolutionError> {
+        let (mut dependencies, mut reads) = self.resolve_value_dependencies(
+            template
+                .attributes()
+                .iter()
+                .map(|(name, value)| (name.as_str(), value)),
             template
                 .template_resource()
-                .as_resource()
+                .dependencies()
+                .value_bindings
+                .iter(),
+            owner,
+        )?;
+        let (iterable, _) = self.resolve_value_dependencies(
+            std::iter::once(("iterable", &template.iterable)),
+            std::iter::empty(),
+            owner,
+        )?;
+        for id in iterable {
+            dependencies.insert(id.clone());
+            reads.ensure_unknown(id);
+        }
+        Ok((dependencies, reads))
+    }
+}
+
+/// Declaration evidence needed before deferred-for expansion and final graph
+/// validation. Keeping it opaque preserves handle-output and upstream roots
+/// when provisional reads are classified from resource/data-source slices.
+#[derive(Debug, Clone, Default)]
+pub struct DataSourceReadGraphMetadata {
+    handle_outputs: Vec<UnexpandedCompositionAttribute<AbsoluteBindingAddress>>,
+    upstream_bindings: HashSet<AbsoluteBindingAddress>,
+}
+
+impl DataSourceReadGraphMetadata {
+    pub fn from_expanded<E, D>(
+        file: &File<E, NoPlaceholder, LoopSlot, D, AbsoluteBindingAddress>,
+    ) -> Self
+    where
+        D: crate::parser::DeferredForPhaseTraversal<
+                NoPlaceholder,
+                LoopSlot,
+                AbsoluteBindingAddress,
+            >,
+    {
+        Self {
+            handle_outputs: file
+                .parser_binding_metadata
+                .unexpanded_composition_attributes
+                .clone(),
+            upstream_bindings: file
+                .upstream_states
+                .iter()
+                .map(|upstream| upstream.binding.clone())
+                .collect(),
+        }
+    }
+}
+
+/// Resolve value edges for provisional data-source reads. This phase has not
+/// expanded deferred resources or checked every module constraint, so it indexes
+/// the available managed rows and read bindings without validating resource bodies.
+/// Final planning still crosses the complete expanded-graph boundary.
+pub fn resolve_data_source_read_dependencies<S: Clone>(
+    managed: &[&Resource],
+    compositions: &[crate::resource::LiveComposition],
+    data_sources: &[DataSource<S>],
+    remote_bindings: &crate::upstream_exports::AdmittedRemoteBindings,
+    wait_aliases: &[crate::binding_index::WaitAliasSpec],
+    metadata: &DataSourceReadGraphMetadata,
+) -> Result<Vec<ResolvedDataSource<S>>, ExpandedGraphResolutionError> {
+    if data_sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut targets = ExpandedTargets::default();
+    let mut managed_ids = HashSet::new();
+    for resource in managed {
+        // Anonymous rows whose names consume a read receive their identities
+        // after phase 2. They cannot be referenced before that reconciliation.
+        if resource.binding.is_none() && resource.id.identity_str().is_none() {
+            continue;
+        }
+        let id = require_resolved_id(&resource.id)?;
+        managed_ids.insert(id.clone());
+        let target = ExpandedTarget::Managed {
+            value_binding: resource
+                .binding
+                .clone()
+                .unwrap_or_else(|| id.binding_address()),
+            id: id.clone(),
+        };
+        if let Some(binding) = &resource.binding {
+            targets.insert_binding(binding.clone(), target.clone())?;
+        }
+        targets.insert_identity(id.binding_address(), target)?;
+    }
+    for source in data_sources {
+        let id = require_resolved_id(&source.id)?;
+        let target = ExpandedTarget::DataSource { id: id.clone() };
+        if let Some(binding) = &source.binding {
+            targets.insert_binding(binding.clone(), target.clone())?;
+        }
+        targets.insert_identity(id.binding_address(), target)?;
+    }
+    for wait in wait_aliases {
+        targets.insert_binding(
+            wait.binding.clone(),
+            ExpandedTarget::Wait {
+                id: wait_scheduler_id(&wait.binding),
+            },
+        )?;
+    }
+    let managed_by_id = managed
+        .iter()
+        .map(|resource| (&resource.id, *resource))
+        .collect::<HashMap<_, _>>();
+    let mut upstream_bindings = metadata.upstream_bindings.clone();
+    upstream_bindings.extend(
+        remote_bindings
+            .keys()
+            .map(|binding| crate::resource::RootScope::new().resolve(binding.as_str().into())),
+    );
+    let pending = metadata
+        .handle_outputs
+        .iter()
+        .cloned()
+        .map(|output| {
+            (
+                output.composition_binding.with_attribute(&output.name),
+                output,
+            )
+        })
+        .collect::<IndexMap<_, _>>();
+    let mut handle_outputs = HashMap::new();
+    for key in pending.keys() {
+        resolve_pending_output(
+            key,
+            &pending,
+            &targets,
+            &mut handle_outputs,
+            &mut Vec::new(),
+        )?;
+    }
+    for composition in compositions {
+        for (name, attribute) in &composition.signature.attributes {
+            if let Some(id) = attribute.handle() {
+                let reference = composition.binding_address().with_attribute(name);
+                let target = managed_by_id.get(id.as_inner()).ok_or_else(|| {
+                    ExpandedGraphResolutionError::MissingDependency {
+                        owner: format!("module handle output '{reference}'"),
+                        reference: id.to_string(),
+                    }
+                })?;
+                handle_outputs.insert(
+                    reference,
+                    ResolvedHandleTarget {
+                        id: id.clone(),
+                        value_binding: target
+                            .binding
+                            .clone()
+                            .unwrap_or_else(|| id.binding_address()),
+                    },
+                );
+            }
+        }
+    }
+    let mut roots = Vec::new();
+    for source in data_sources {
+        let mut referenced_bindings = HashSet::new();
+        for value in source.attributes.values() {
+            let value = rewrite_handle_output_refs(value, &handle_outputs, &source.id.to_string())?;
+            value.visit_resource_refs_for_diagnostics(&mut |reference, _| {
+                let _: Result<(), std::convert::Infallible> = reference.check(|path| {
+                    referenced_bindings.insert(path.binding_address().clone());
+                    roots.push(ValueDependencyTarget::from_path(path));
+                    Ok(())
+                });
+            });
+            value.visit_binding_refs_for_diagnostics(&mut |reference| {
+                let _: Result<(), std::convert::Infallible> = reference.check(|binding| {
+                    referenced_bindings.insert(binding.clone());
+                    roots.push(ValueDependencyTarget::Binding(binding.clone()));
+                    Ok(())
+                });
+            });
+        }
+        roots.extend(
+            source
                 .dependencies
                 .value_bindings
                 .iter()
-                .cloned(),
+                .filter(|binding| !referenced_bindings.contains(*binding))
+                .cloned()
+                .map(ValueDependencyTarget::Binding),
         );
-        for binding in bindings {
-            dependencies.extend(self.resolve_implicit_binding(&binding, &owner)?);
-        }
-        dependencies.extend(
-            self.resolve_explicit_operands(
-                &template
-                    .template_resource()
-                    .as_resource()
-                    .dependencies
-                    .depends_on,
-                &owner,
-            )?,
-        );
-        Ok(dependencies)
     }
+    let composition_dependencies = composition_value_dependencies(
+        compositions,
+        &targets,
+        &handle_outputs,
+        &upstream_bindings,
+        Some(&roots),
+    )?;
+    let graph = ExpandedBindingIndex {
+        targets,
+        managed_ids,
+        handle_outputs,
+        composition_dependencies,
+        upstream_bindings,
+        managed_groups: HashMap::new(),
+        destroy_closures: HashMap::new(),
+    };
+    data_sources
+        .iter()
+        .cloned()
+        .map(|source| graph.resolve_data_source(source))
+        .collect()
 }
 
 pub fn wait_scheduler_id(binding: &AbsoluteBindingAddress) -> ResolvedResourceId {
@@ -1190,33 +1476,33 @@ fn resolve_pending_output(
 }
 
 fn resolve_composition_dependencies(
-    binding: &AbsoluteBindingAddress,
-    raw: &IndexMap<AbsoluteBindingAddress, BTreeSet<AbsoluteBindingAddress>>,
+    reference: &ValueDependencyTarget,
+    raw: &IndexMap<ValueDependencyTarget, Vec<ValueDependencyTarget>>,
     targets: &ExpandedTargets,
     outputs: &HashMap<AbsoluteBindingAddress, ResolvedHandleTarget>,
     upstream_bindings: &HashSet<AbsoluteBindingAddress>,
-    resolved: &mut HashMap<AbsoluteBindingAddress, ResolvedDependencies>,
-    visiting: &mut Vec<AbsoluteBindingAddress>,
+    resolved: &mut HashMap<ValueDependencyTarget, ResolvedDependencies>,
+    visiting: &mut Vec<ValueDependencyTarget>,
 ) -> Result<ResolvedDependencies, ExpandedGraphResolutionError> {
-    if let Some(dependencies) = resolved.get(binding) {
+    if let Some(dependencies) = resolved.get(reference) {
         return Ok(dependencies.clone());
     }
-    if visiting.iter().any(|entry| entry == binding) {
-        visiting.push(binding.clone());
+    if visiting.iter().any(|entry| entry == reference) {
+        visiting.push(reference.clone());
         return Err(ExpandedGraphResolutionError::CompositionCycle {
             cycle: visiting
                 .iter()
-                .map(ToString::to_string)
+                .map(ValueDependencyTarget::diagnostic_name)
                 .collect::<Vec<_>>()
                 .join(" -> "),
         });
     }
-    visiting.push(binding.clone());
+    visiting.push(reference.clone());
     let mut dependencies = ResolvedDependencies::default();
-    for dependency in raw.get(binding).into_iter().flatten() {
-        if let Some(target) = outputs.get(dependency) {
+    for dependency in raw.get(reference).into_iter().flatten() {
+        if let Some(target) = outputs.get(dependency.binding()) {
             dependencies.insert(target.id.clone());
-        } else if let Some(target) = targets.get(dependency)? {
+        } else if let Some(target) = targets.get(dependency.binding())? {
             dependencies.insert(target.id().clone());
         } else if raw.contains_key(dependency) {
             dependencies.extend(resolve_composition_dependencies(
@@ -1228,20 +1514,96 @@ fn resolve_composition_dependencies(
                 resolved,
                 visiting,
             )?);
-        } else if upstream_bindings.contains(dependency) {
+        } else if upstream_bindings.contains(dependency.binding()) {
             // Upstream state is an external value source, not an effect in
             // this plan. Its declaration is the typed proof that the absent
             // scheduler target is intentional rather than a dropped edge.
         } else {
             return Err(ExpandedGraphResolutionError::MissingDependency {
-                owner: format!("composition '{binding}'"),
-                reference: dependency.to_string(),
+                owner: format!("composition '{}'", reference.diagnostic_name()),
+                reference: dependency.diagnostic_name(),
             });
         }
     }
     visiting.pop();
-    resolved.insert(binding.clone(), dependencies.clone());
+    resolved.insert(reference.clone(), dependencies.clone());
     Ok(dependencies)
+}
+
+fn composition_value_dependencies(
+    compositions: &[crate::resource::LiveComposition],
+    targets: &ExpandedTargets,
+    handle_outputs: &HashMap<AbsoluteBindingAddress, ResolvedHandleTarget>,
+    upstream_bindings: &HashSet<AbsoluteBindingAddress>,
+    roots: Option<&[ValueDependencyTarget]>,
+) -> Result<HashMap<ValueDependencyTarget, ResolvedDependencies>, ExpandedGraphResolutionError> {
+    let mut raw_composition_dependencies = IndexMap::new();
+    for composition in compositions {
+        let Some(binding) = &composition.binding else {
+            continue;
+        };
+        let mut whole = Vec::new();
+        for (attribute, output) in &composition.signature.attributes {
+            let Some(value) = output.value() else {
+                continue;
+            };
+            let value = rewrite_handle_output_refs(
+                &value,
+                handle_outputs,
+                &format!("composition '{binding}'"),
+            )?;
+            let key = ValueDependencyTarget::Attribute {
+                binding: binding.clone(),
+                attribute: attribute.clone(),
+            };
+            let mut dependencies = Vec::new();
+            value.visit_resource_refs_for_diagnostics(&mut |reference, _| {
+                let _: Result<(), std::convert::Infallible> = reference.check(|path| {
+                    dependencies.push(ValueDependencyTarget::from_path(path));
+                    Ok(())
+                });
+            });
+            value.visit_binding_refs_for_diagnostics(&mut |reference| {
+                let _: Result<(), std::convert::Infallible> = reference.check(|binding| {
+                    dependencies.push(ValueDependencyTarget::Binding(binding.clone()));
+                    Ok(())
+                });
+            });
+            whole.push(key.clone());
+            raw_composition_dependencies.insert(key, dependencies);
+        }
+        // Module calls initialize this set empty. Retained composition-wide
+        // snapshots have no attribute provenance, so only bare references
+        // consume them; assigning them to every output would widen constants.
+        whole.extend(
+            composition
+                .dependency_bindings
+                .iter()
+                .cloned()
+                .map(ValueDependencyTarget::Binding),
+        );
+        raw_composition_dependencies.insert(ValueDependencyTarget::Binding(binding.clone()), whole);
+    }
+    let mut composition_dependencies = HashMap::new();
+    let roots = roots
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| raw_composition_dependencies.keys().cloned().collect());
+    for binding in &roots {
+        if !raw_composition_dependencies.contains_key(binding) {
+            continue;
+        }
+        resolve_composition_dependencies(
+            binding,
+            &raw_composition_dependencies,
+            targets,
+            handle_outputs,
+            upstream_bindings,
+            &mut composition_dependencies,
+            &mut Vec::new(),
+        )?;
+    }
+
+    Ok(composition_dependencies)
 }
 
 fn project_destroy_closure(
@@ -1553,33 +1915,13 @@ where
         .unexpanded_composition_attributes
         .clear();
 
-    let raw_composition_dependencies = parsed
-        .compositions
-        .iter()
-        .filter_map(|composition| {
-            composition.binding.as_ref().map(|binding| {
-                (
-                    binding.clone(),
-                    crate::deps::get_composition_dependencies(composition)
-                        .into_iter()
-                        .collect::<BTreeSet<_>>(),
-                )
-            })
-        })
-        .collect::<IndexMap<_, _>>();
-    let mut composition_dependencies = HashMap::new();
-    for binding in raw_composition_dependencies.keys() {
-        resolve_composition_dependencies(
-            binding,
-            &raw_composition_dependencies,
-            &targets,
-            &handle_outputs,
-            &upstream_bindings,
-            &mut composition_dependencies,
-            &mut Vec::new(),
-        )?;
-    }
-
+    let composition_dependencies = composition_value_dependencies(
+        &parsed.compositions,
+        &targets,
+        &handle_outputs,
+        &upstream_bindings,
+        None,
+    )?;
     let mut index = ExpandedBindingIndex {
         targets,
         managed_groups,
@@ -1601,8 +1943,18 @@ where
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_else(|| data_source.id.to_string());
+        let attributes = data_source
+            .attributes
+            .iter()
+            .map(|(name, value)| {
+                rewrite_handle_output_refs(value, &index.handle_outputs, &owner)
+                    .map(|value| (name, value))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let (mut dependencies, _reads) = index.resolve_value_dependencies(
-            data_source.attributes.values(),
+            attributes
+                .iter()
+                .map(|(name, value)| (name.as_str(), value)),
             data_source.dependencies.value_bindings.iter(),
             &owner,
         )?;
@@ -1671,16 +2023,8 @@ where
                 .unwrap_or_else(|| composition.id.binding_address())
                 .with_attribute(argument_name);
             let owner = format!("module argument '{reference}'");
-            let (dependencies, _reads) = match index.resolve_value_dependencies(
-                std::iter::once(argument.value()),
-                std::iter::empty(),
-                &owner,
-            ) {
-                Ok(resolved) => resolved,
-                // Unused unresolved arguments retain their terminal constraint error.
-                Err(ExpandedGraphResolutionError::MissingDependency { .. }) => continue,
-                Err(error) => return Err(error),
-            };
+            let dependencies =
+                index.resolve_module_argument_dependencies(argument.value(), &owner)?;
             if dependencies
                 .iter()
                 .any(|dependency| invalid_ephemeral_ids.contains(dependency))
@@ -1703,11 +2047,16 @@ where
             .unwrap_or_else(|| resource.id.to_string());
         let attributes = resource
             .attributes
-            .values()
-            .map(|value| rewrite_handle_output_refs(value, &index.handle_outputs, &owner))
+            .iter()
+            .map(|(name, value)| {
+                rewrite_handle_output_refs(value, &index.handle_outputs, &owner)
+                    .map(|value| (name, value))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         index.resolve_value_dependencies(
-            attributes.iter(),
+            attributes
+                .iter()
+                .map(|(name, value)| (name.as_str(), value)),
             resource.dependencies.value_bindings.iter(),
             &owner,
         )?;
@@ -1757,6 +2106,7 @@ impl crate::resource::InsideSecret for ExpandedGraphResolutionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     fn absolute(name: &str) -> AbsoluteBindingAddress {
         crate::resource::RootScope::new().resolve(name.into())
@@ -1766,6 +2116,274 @@ mod tests {
         Value::Deferred(DeferredValue::BindingRef {
             binding: absolute(name),
         })
+    }
+
+    fn composition_with_outputs(
+        binding: &str,
+        outputs: impl IntoIterator<Item = (&'static str, Value)>,
+        snapshots: &[&str],
+    ) -> crate::resource::LiveComposition {
+        crate::resource::LiveComposition {
+            id: ResolvedResourceId::with_identity("_virtual", ResourceIdentity::new(binding)),
+            signature: crate::resource::LiveCompositionSignature {
+                arguments: IndexMap::new(),
+                attributes: outputs
+                    .into_iter()
+                    .map(|(name, value)| {
+                        (
+                            name.to_owned(),
+                            LiveCompositionAttribute::from_value(
+                                crate::resource::PublicValue::admit(value).unwrap(),
+                                None,
+                            ),
+                        )
+                    })
+                    .collect(),
+                pending_constraints: Vec::new(),
+            },
+            binding: Some(absolute(binding)),
+            dependency_bindings: snapshots.iter().map(|binding| absolute(binding)).collect(),
+            module_name: "module".into(),
+            instance: binding.into(),
+            call_path: Default::default(),
+            quoted_string_attrs: HashSet::new(),
+            declaration: Default::default(),
+        }
+    }
+
+    #[test]
+    fn composition_attributes_are_precise_and_bare_references_keep_snapshots() {
+        let resources = ["r", "other", "snapshot"].map(|binding| {
+            Resource::with_provider(
+                "mock",
+                "test.Managed",
+                ResourceIdentity::new(format!("address-{binding}")),
+                None,
+            )
+            .with_absolute_binding(absolute(binding))
+        });
+        let ids = resources
+            .each_ref()
+            .map(|resource| ResolvedResourceId::new(resource.id.clone()));
+        let mut parsed = crate::parser::ExpandedInferredFile::default()
+            .with_resources_for_test(resources.to_vec());
+        parsed.compositions = vec![
+            composition_with_outputs(
+                "inner",
+                [("rid", Value::root_resource_ref("r", "identifier", vec![]))],
+                &[],
+            ),
+            composition_with_outputs(
+                "m",
+                [
+                    ("rid", Value::root_resource_ref("inner", "rid", vec![])),
+                    (
+                        "lit",
+                        Value::Concrete(ConcreteValue::String("fixed".into())),
+                    ),
+                    (
+                        "other",
+                        Value::root_resource_ref("other", "identifier", vec![]),
+                    ),
+                ],
+                &["snapshot"],
+            ),
+        ];
+        let graph = resolve_expanded_graph(parsed.into()).unwrap();
+        let mut consumer = Resource::new("test.Consumer", "consumer")
+            .with_attribute("name", Value::root_resource_ref("m", "rid", vec![]))
+            .with_attribute("comment", Value::root_resource_ref("m", "lit", vec![]))
+            .with_attribute("extra", Value::root_resource_ref("m", "other", vec![]));
+        consumer.dependencies.value_bindings.insert(absolute("m"));
+        let consumer = graph
+            .resolve_resource(consumer, &SchemaRegistry::new())
+            .unwrap();
+        assert_eq!(
+            consumer.value_dependencies(),
+            &ids[..2].iter().cloned().collect()
+        );
+        assert_eq!(
+            consumer.referencing_attributes(&ids[0]).collect::<Vec<_>>(),
+            [("name", "m.rid")]
+        );
+        assert_eq!(
+            consumer.referencing_attributes(&ids[1]).collect::<Vec<_>>(),
+            [("extra", "m.other")]
+        );
+
+        let mut constant = Resource::new("test.Consumer", "constant")
+            .with_attribute("name", Value::root_resource_ref("m", "lit", vec![]));
+        constant.dependencies.value_bindings.insert(absolute("m"));
+        let constant = graph
+            .resolve_resource(constant, &SchemaRegistry::new())
+            .unwrap();
+        assert!(
+            constant.value_dependencies().is_empty(),
+            "constant outputs must not add scheduling or replacement edges"
+        );
+
+        let whole =
+            Resource::new("test.Consumer", "whole").with_attribute("input", binding_value("m"));
+        let whole = graph
+            .resolve_resource(whole, &SchemaRegistry::new())
+            .unwrap();
+        assert_eq!(whole.value_dependencies(), &ids.iter().cloned().collect());
+
+        let template = crate::parser::ExpandedDeferredForExpression::new(
+            None,
+            1,
+            "for item in m.rid".into(),
+            crate::parser::DeferredForTarget::bound(absolute("children")).unwrap(),
+            Value::root_resource_ref("m", "rid", vec![]),
+            crate::parser::ForBinding::Simple("item".into()),
+            Resource::new("test.Consumer", "children").with_attribute(
+                "name",
+                Value::root_resource_ref("m", "lit", vec![]).into_placeholder_type(),
+            ),
+        );
+        let expected = std::iter::once(ids[0].clone()).collect();
+        let (_, dependencies) = graph.compile_deferred_for(template).unwrap();
+        assert_eq!(
+            dependencies.dependencies(),
+            expected,
+            "the iterable's output selection must survive a different selection in the body"
+        );
+    }
+
+    #[test]
+    fn folded_data_source_inputs_keep_authored_attribute_provenance() {
+        let r = Resource::with_provider("mock", "test.Managed", "address-r", None)
+            .with_absolute_binding(absolute("r"));
+        let other = Resource::with_provider("mock", "test.Managed", "address-other", None)
+            .with_absolute_binding(absolute("other"));
+        let id = ResolvedResourceId::new(r.id.clone());
+        let mut parsed =
+            crate::parser::ExpandedInferredFile::default().with_resources_for_test(vec![r, other]);
+        parsed.compositions.push(composition_with_outputs(
+            "m",
+            [
+                ("rid", Value::root_resource_ref("r", "identifier", vec![])),
+                (
+                    "lit",
+                    Value::Concrete(ConcreteValue::String("fixed".into())),
+                ),
+                (
+                    "other",
+                    Value::root_resource_ref("other", "identifier", vec![]),
+                ),
+            ],
+            &[],
+        ));
+        let mut authored = DataSource::with_provider("mock", "test.Lookup", "q", None)
+            .with_attribute("input", Value::root_resource_ref("m", "rid", vec![]))
+            .with_attribute("filter", Value::root_resource_ref("m", "lit", vec![]));
+        authored.binding = Some(absolute("q"));
+        let mut authored_constant =
+            DataSource::with_provider("mock", "test.Lookup", "constant", None)
+                .with_attribute("input", Value::root_resource_ref("m", "lit", vec![]));
+        authored_constant.binding = Some(absolute("constant"));
+        parsed.data_sources = vec![authored.clone(), authored_constant.clone()];
+        let graph = resolve_expanded_graph(parsed.into()).unwrap();
+        let mut evaluated = authored.clone();
+        evaluated
+            .attributes
+            .values_mut()
+            .for_each(|value| *value = Value::Concrete(ConcreteValue::String("old".into())));
+        evaluated.dependencies.value_bindings.insert(absolute("m"));
+        let source = graph
+            .resolve_data_source_with_dependency_source(evaluated, authored)
+            .unwrap();
+        assert_eq!(
+            source.value_dependencies(),
+            &std::iter::once(id.clone()).collect()
+        );
+        let saved = crate::resource::SavedResolvedDataSource::from(source);
+        let wire = serde_json::to_value(&saved).unwrap();
+        assert_eq!(
+            wire["value_dependency_reads"][0]["references"],
+            serde_json::json!({"input": "m.rid"})
+        );
+        let restored: crate::resource::SavedResolvedDataSource =
+            serde_json::from_value(wire).unwrap();
+        assert_eq!(restored, saved);
+        assert_eq!(
+            restored.value_dependencies(),
+            &std::iter::once(id.clone()).collect()
+        );
+
+        let mut evaluated = authored_constant.clone();
+        evaluated.attributes.insert(
+            "input".into(),
+            Value::Concrete(ConcreteValue::String("fixed".into())),
+        );
+        evaluated.dependencies.value_bindings.insert(absolute("m"));
+        let constant = graph
+            .resolve_data_source_with_dependency_source(evaluated, authored_constant)
+            .unwrap();
+        assert!(
+            constant.value_dependencies().is_empty(),
+            "folding a literal output must not add replacement-sensitive read dependencies"
+        );
+
+        for (binding, expected) in [("q", vec![id]), ("constant", vec![])] {
+            let consumer = Resource::with_provider("mock", "test.Consumer", "consumer", None)
+                .with_attribute("input", Value::root_resource_ref(binding, "names", vec![]));
+            let consumer = graph
+                .resolve_resource(consumer, &SchemaRegistry::new())
+                .unwrap();
+            assert_eq!(consumer.value_dependencies().len(), 1);
+            assert_eq!(
+                consumer
+                    .persisted_value_destroy_dependencies()
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                expected,
+                "destroy projection must use the same authored read dependencies for {binding}"
+            );
+        }
+    }
+
+    #[test]
+    fn composition_cycles_follow_attribute_selections() {
+        let mut parsed = crate::parser::ExpandedInferredFile {
+            compositions: vec![
+                composition_with_outputs(
+                    "m",
+                    [
+                        ("first", Value::root_resource_ref("n", "first", vec![])),
+                        (
+                            "lit",
+                            Value::Concrete(ConcreteValue::String("fixed".into())),
+                        ),
+                    ],
+                    &[],
+                ),
+                composition_with_outputs(
+                    "n",
+                    [("first", Value::root_resource_ref("m", "lit", vec![]))],
+                    &[],
+                ),
+            ],
+            ..Default::default()
+        };
+        assert!(resolve_expanded_graph(parsed.clone().into()).is_ok());
+        parsed.compositions[0].signature.attributes.insert(
+            "lit".into(),
+            LiveCompositionAttribute::from_value(
+                crate::resource::PublicValue::admit(Value::root_resource_ref("n", "first", vec![]))
+                    .unwrap(),
+                None,
+            ),
+        );
+        let error = resolve_expanded_graph(parsed.into()).unwrap_err();
+        let ExpandedGraphResolutionError::CompositionCycle { cycle } = error else {
+            panic!("{error:?}")
+        };
+        assert!(
+            cycle.contains("m.lit") && cycle.contains("n.first"),
+            "{cycle}"
+        );
     }
 
     fn configuration_with_argument(value: Value) -> crate::parser::ExpandedInferredFile {
@@ -1818,6 +2436,232 @@ mod tests {
             line: 1,
             declaration: Default::default(),
         }
+    }
+
+    fn configuration_with_handle_argument(value: Value) -> crate::parser::ExpandedInferredFile {
+        let mut parsed = configuration_with_argument(value);
+        parsed.resources.push(
+            Resource::with_provider("mock", "test.Managed", "row", None)
+                .with_absolute_binding(absolute("r")),
+        );
+        parsed
+            .compositions
+            .push(composition_with_outputs("other", [], &[]));
+        parsed
+            .parser_binding_metadata
+            .unexpanded_composition_attributes
+            .push(UnexpandedCompositionAttribute {
+                composition_binding: absolute("other"),
+                name: "h".into(),
+                handle: UnexpandedResourceHandle::new(
+                    "r",
+                    ResourceTypePath::new("mock", "test.Managed"),
+                )
+                .resolve_bindings(&mut |binding| {
+                    crate::resource::RootScope::new().resolve(binding)
+                }),
+                declared_type: None,
+                source_argument: None,
+                source_file: "main.crn".into(),
+                source_span: crate::parser::SourceSpan::dummy(),
+            });
+        parsed
+    }
+
+    #[test]
+    fn module_argument_handle_output_access_is_validated_before_destroy_projection() {
+        let parsed = configuration_with_handle_argument(Value::root_resource_ref(
+            "other",
+            "h",
+            vec!["field".into()],
+        ));
+        let graph =
+            resolve_expanded_graph(parsed.into()).expect("a handle field argument must resolve");
+        let value = Value::Concrete(ConcreteValue::List(vec![
+            binding_value("undeclared"),
+            Value::root_resource_ref("other", "h", vec!["field".into()]),
+        ]));
+        let dependencies = graph
+            .resolve_module_argument_dependencies(&value, "module argument 'example.input'")
+            .unwrap();
+        assert_eq!(
+            dependencies,
+            std::iter::once(ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.Managed",
+                "row",
+                None
+            ))
+            .collect()
+        );
+        assert_eq!(
+            graph
+                .project_resolved_dependencies(&dependencies, "module argument 'example.input'")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let parsed =
+            configuration_with_handle_argument(Value::root_resource_ref("other", "h", vec![]));
+        let error = resolve_expanded_graph(parsed.into()).unwrap_err();
+        assert_eq!(
+            error,
+            ExpandedGraphResolutionError::BareHandleValue {
+                owner: "module argument 'example.input'".into(),
+                reference: "other.h".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn module_argument_missing_output_of_declared_composition_is_not_dropped() {
+        let missing_output = Value::root_resource_ref("other", "missing", vec![]);
+        for value in [
+            missing_output.clone(),
+            Value::Concrete(ConcreteValue::List(vec![
+                binding_value("undeclared"),
+                missing_output,
+            ])),
+        ] {
+            let mut parsed = configuration_with_argument(value);
+            parsed.compositions.push(composition_with_outputs(
+                "other",
+                [(
+                    "literal",
+                    Value::Concrete(ConcreteValue::String("value".into())),
+                )],
+                &[],
+            ));
+            assert_eq!(
+                resolve_expanded_graph(parsed.into()).unwrap_err(),
+                ExpandedGraphResolutionError::MissingDependency {
+                    owner: "module argument 'example.input'".into(),
+                    reference: "other".into(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn provisional_read_graph_resolves_explicit_loop_group_dependencies() {
+        let member = Resource::with_provider("mock", "test.Managed", "member", None)
+            .with_absolute_binding(absolute("rs.x"));
+        let expected = std::iter::once(ResolvedResourceId::new(member.id.clone())).collect();
+        let mut parsed = crate::parser::ExpandedInferredFile::default()
+            .with_resources_for_test(vec![member]);
+        let template = crate::parser::ExpandedDeferredForExpression::new(
+            None, 1, "for k in names".into(),
+            crate::parser::DeferredForTarget::bound(absolute("rs")).unwrap(),
+            Value::Concrete(ConcreteValue::List(vec![Value::Concrete(ConcreteValue::String("x".into()))])),
+            crate::parser::ForBinding::Simple("k".into()),
+            Resource::with_provider("mock", "test.Managed", "template", None),
+        );
+        parsed.replace_deferred_for_expressions(
+            crate::parser::ResolvedDeferredForExpressions::from_expressions_for_test([template]),
+        );
+        let mut source = DataSource::with_provider("mock", "test.Lookup", "query", None)
+            .with_attribute("input", Value::Concrete(ConcreteValue::String("literal".into())));
+        source.dependencies.depends_on = UnexpandedDependencies::new_for_test(vec![
+            UnexpandedDependencyOperand::BareBinding(absolute("rs")),
+        ]);
+        parsed.data_sources.push(source.clone());
+        let graph = resolve_expanded_graph(parsed.clone().into()).unwrap();
+        assert_eq!(graph.resolve_data_source(source.clone()).unwrap().explicit_dependencies(), &expected);
+        let metadata = DataSourceReadGraphMetadata::from_expanded(&parsed);
+        let resolved = resolve_data_source_read_dependencies(
+            &parsed.resources.iter().collect::<Vec<_>>(), &[], &[source],
+            &Default::default(), &[], &metadata,
+        ).unwrap();
+        assert_eq!(resolved[0].explicit_dependencies(), &expected);
+    }
+
+    #[test]
+    fn provisional_read_graph_retains_handle_and_upstream_declarations() {
+        let mut parsed = configuration_with_handle_argument(Value::root_resource_ref(
+            "other",
+            "h",
+            vec!["field".into()],
+        ));
+        parsed.upstream_states.push(crate::parser::UpstreamState {
+            binding: absolute("orgs"),
+            source: "../organizations".into(),
+        });
+        // A provisional read only needs the outputs reachable from its inputs.
+        // Final graph validation owns this unrelated output's diagnostic.
+        parsed.compositions.push(composition_with_outputs(
+            "unrelated",
+            [("output", binding_value("missing"))],
+            &[],
+        ));
+        parsed
+            .resources
+            .push(Resource::from_id(ResourceId::pending_with_provider(
+                "mock",
+                "test.Managed",
+                None,
+            )));
+        let metadata = DataSourceReadGraphMetadata::from_expanded(&parsed);
+        let source = DataSource::with_provider("mock", "test.Lookup", "query", None)
+            .with_attribute(
+                "input",
+                Value::root_resource_ref("other", "h", vec!["field".into()]),
+            )
+            .with_attribute(
+                "remote",
+                Value::root_resource_ref("orgs", "accounts", vec!["name".into()]),
+            );
+        let resolved = resolve_data_source_read_dependencies(
+            &parsed.resources.iter().collect::<Vec<_>>(),
+            &parsed.compositions,
+            &[source],
+            &Default::default(),
+            &[],
+            &metadata,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved[0].value_dependencies(),
+            &std::iter::once(ResolvedResourceId::new(parsed.resources[0].id.clone())).collect()
+        );
+        assert_eq!(
+            resolved[0].attributes["input"],
+            Value::root_resource_ref("r", "field", vec![])
+        );
+    }
+
+    #[test]
+    fn compile_deferred_for_rewrites_handle_outputs_in_iterable_and_body() {
+        let parsed = configuration_with_handle_argument(Value::root_resource_ref(
+            "other",
+            "h",
+            vec!["field".into()],
+        ));
+        let graph = resolve_expanded_graph(parsed.into()).unwrap();
+        let template = crate::parser::ExpandedDeferredForExpression::new(
+            None,
+            1,
+            "for item in other.h.items".into(),
+            crate::parser::DeferredForTarget::bound(absolute("children")).unwrap(),
+            Value::root_resource_ref("other", "h", vec!["items".into()]),
+            crate::parser::ForBinding::Simple("item".into()),
+            Resource::new("test.Consumer", "children").with_attribute(
+                "name",
+                Value::root_resource_ref("other", "h", vec!["field".into()])
+                    .into_placeholder_type(),
+            ),
+        );
+        let (_, dependencies) = graph.compile_deferred_for(template).unwrap();
+        assert_eq!(
+            dependencies.dependencies(),
+            std::iter::once(ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.Managed",
+                "row",
+                None
+            ))
+            .collect()
+        );
     }
 
     #[test]
@@ -1913,7 +2757,11 @@ mod tests {
         let (_, index) = resolve_expanded_graph(parsed.into()).unwrap().into_parts();
         let reference = binding_value("shared");
         let (dependencies, _) = index
-            .resolve_value_dependencies(std::iter::once(&reference), std::iter::empty(), "consumer")
+            .resolve_value_dependencies(
+                std::iter::once(("input", &reference)),
+                std::iter::empty(),
+                "consumer",
+            )
             .unwrap();
         assert_eq!(
             dependencies.iter().cloned().collect::<HashSet<_>>(),
@@ -1993,7 +2841,11 @@ mod tests {
             binding: crate::resource::RootScope::new().resolve("private_producer".into()),
         });
         let error = index
-            .resolve_value_dependencies(std::iter::once(&reference), std::iter::empty(), "consumer")
+            .resolve_value_dependencies(
+                std::iter::once(("input", &reference)),
+                std::iter::empty(),
+                "consumer",
+            )
             .unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -2003,7 +2855,11 @@ mod tests {
             crate::resource::SecretPayload::from_observation(reference),
         ));
         let error = index
-            .resolve_value_dependencies(std::iter::once(&secret), std::iter::empty(), "consumer")
+            .resolve_value_dependencies(
+                std::iter::once(("input", &secret)),
+                std::iter::empty(),
+                "consumer",
+            )
             .unwrap_err();
         assert!(!format!("{error} {error:?}").contains("private_producer"));
     }
@@ -2067,10 +2923,6 @@ mod tests {
             Resource::with_provider("mock", "test.resource", "child", None)
                 .with_absolute_binding(absolute("children")),
         );
-        let dependencies = graph
-            .resolve_deferred_for_dependencies(&template)
-            .expect("upstream declaration proves the source");
-        assert!(dependencies.is_empty());
         let (_, template) = graph
             .compile_deferred_for(template)
             .expect("upstream loop compiles");
