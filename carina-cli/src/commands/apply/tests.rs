@@ -1874,9 +1874,10 @@ async fn saved_plan_does_not_match_anonymous_legacy_compositions_by_missing_bind
     current.call_path = crate::test_composition_call_path_in(&current_source);
     let mut parsed = carina_core::parser::ExpandedInferredFile::default();
     parsed.compositions = vec![current];
+    let input_configuration = crate::wiring::ValidationReady::for_fixture(parsed.clone());
     let provider_inputs = load_and_resolve_provider_configs(
         &crate::test_support::TestCommandRuntime::new(),
-        &parsed,
+        &input_configuration,
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         &carina_core::schema::SchemaRegistry::new(),
@@ -2446,6 +2447,7 @@ async fn state_bucket_bootstrap_prepares_resolved_upstream_provider_config() {
     let (_temp, downstream, parsed) =
         crate::provider_upstream_test_support::provider_upstream_fixture();
     let expanded = resolve_file_for_test(parsed);
+    let expanded = crate::wiring::ValidationReady::for_fixture(expanded);
     let inputs = load_apply_provider_inputs(
         &crate::test_support::TestCommandRuntime::new(),
         &expanded,
@@ -2494,6 +2496,7 @@ async fn apply_provider_loading_remains_all_strict_for_tag_only_upstreams() {
         )
         .expect("provider default-tags fixture has no parser placeholders");
 
+    let parsed = crate::wiring::ValidationReady::for_fixture(parsed);
     let error = match load_apply_provider_inputs(
         &crate::test_support::TestCommandRuntime::new(),
         &parsed,
@@ -2623,6 +2626,7 @@ async fn bootstrap_reloaded_snapshot_feeds_fresh_provider_resolution() {
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         )
         .expect("provider upstream fixture has no parser placeholders");
+    let expanded = crate::wiring::ValidationReady::for_fixture(expanded);
     let stale_inputs = load_apply_provider_inputs(
         &user_dirs,
         &expanded,

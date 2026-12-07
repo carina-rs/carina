@@ -35,6 +35,11 @@ Cycles show only the cycle, excluding any path leading into it:
 
 ```text
 upstream_state cycle: cyc/x → cyc/y → cyc/z → cyc/x
+```
+
+Missing sources identify the binding and its configuration directory:
+
+```text
 upstream_state 'nope' in miss/m: source '../nope' does not exist
 ```
 

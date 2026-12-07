@@ -2488,6 +2488,7 @@ mod tests {
                     );
                 }
                 let base = carina_core::paths::ResolvedPath::new(".").unwrap();
+                let parsed = crate::wiring::ValidationReady::for_fixture(parsed);
                 let inputs = crate::commands::plan::load_and_resolve_provider_configs(
                     context.context().runtime(),
                     &parsed,

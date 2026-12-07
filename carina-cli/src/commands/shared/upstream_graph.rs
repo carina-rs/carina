@@ -40,14 +40,25 @@ fn graph_error(errors: Vec<UpstreamGraphError>, base: Option<&CanonicalPath>) ->
 }
 
 pub(crate) fn into_app_error(error: UpstreamGraphError, base: Option<&CanonicalPath>) -> AppError {
+    into_app_error_at(error, None, base)
+}
+
+pub(crate) fn into_app_error_at(
+    error: UpstreamGraphError,
+    location: Option<carina_core::parser::DeclarationLocation>,
+    base: Option<&CanonicalPath>,
+) -> AppError {
     match error {
-        UpstreamGraphError::SourceResolution(error) => {
-            AppError::UpstreamDirectoryResolution(Box::new(error))
-        }
+        UpstreamGraphError::SourceResolution(error) => match location {
+            Some(location) => AppError::UpstreamDirectoryResolutionAtDeclaration(Box::new(
+                carina_core::parser::Located::new(location, error),
+            )),
+            None => AppError::UpstreamDirectoryResolution(Box::new(error)),
+        },
         UpstreamGraphError::Load {
             declaration, error, ..
         } => AppError::UpstreamGraphLoad(Box::new(crate::error::UpstreamGraphLoadFailure {
-            location: None,
+            location,
             declaration,
             error,
         })),
@@ -61,4 +72,72 @@ pub(crate) fn collect_errors(mut errors: Vec<AppError>) -> AppError {
     } else {
         AppError::UpstreamGraphErrors(errors)
     }
+}
+
+/// Attach authored locations once, matching both binding and source so even
+/// duplicate declarations retain their own source spans. Presentation remains
+/// specific to the command or structured validation report.
+pub(crate) fn at_declarations(
+    parsed: &carina_core::config_loader::InferredRootDirectory,
+    project: &ResolvedPath,
+    findings: Vec<UpstreamGraphError>,
+    mut present: impl FnMut(
+        UpstreamGraphError,
+        Option<carina_core::parser::DeclarationLocation>,
+    ) -> AppError,
+) -> Vec<AppError> {
+    let mut errors = Vec::new();
+    if findings.is_empty() {
+        return errors;
+    }
+    let mut declarations = match carina_core::parser::AnalysisTree::try_from_file(parsed.parsed()) {
+        Ok(tree) => tree.upstream_states().to_vec(),
+        Err(error) => {
+            errors.push(AppError::AnalysisInvariant(error));
+            Vec::new()
+        }
+    };
+    let project_identity = project.identity();
+    for finding in findings {
+        use carina_core::upstream_graph::UpstreamGraphError;
+        let declaration_key = match &finding {
+            UpstreamGraphError::MissingSource(error) => Some((
+                error.directory(),
+                error.binding(),
+                std::borrow::Cow::Borrowed(error.source_path()),
+            )),
+            UpstreamGraphError::SourceResolution(error) => Some((
+                error.directory(),
+                error.binding(),
+                std::borrow::Cow::Borrowed(error.source_path()),
+            )),
+            UpstreamGraphError::Load {
+                declaration: Some(declaration),
+                ..
+            } => Some((
+                declaration.directory(),
+                declaration.binding(),
+                declaration.source().to_string_lossy(),
+            )),
+            UpstreamGraphError::Cycle(_)
+            | UpstreamGraphError::Load {
+                declaration: None, ..
+            } => None,
+        };
+        // Consume each authored declaration once, matching both binding and
+        // source so duplicate bindings keep their own file and span.
+        let location = declaration_key
+            .filter(|(directory, _, _)| *directory == &project_identity)
+            .and_then(|(_, binding, source)| {
+                declarations
+                    .iter()
+                    .position(|declaration| {
+                        declaration.detail().binding.as_str() == binding
+                            && declaration.detail().source.to_string_lossy() == source
+                    })
+                    .map(|index| declarations.remove(index).location().clone())
+            });
+        errors.push(present(finding, location));
+    }
+    errors
 }

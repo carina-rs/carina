@@ -144,7 +144,35 @@ impl UpstreamDiscoveryContext<'_> {
 }
 
 /// A binding and its pinned source directory, resolved together from one
-/// upstream declaration. Loading cannot substitute an unrelated directory.
+/// upstream declaration. This identity grants metadata access only; loading
+/// backend configuration requires a graph-checked source.
+///
+/// Unchecked identities cannot load backend configuration:
+///
+/// ```compile_fail,E0599
+/// use carina_core::upstream_exports::{UpstreamBootstrapContext, UpstreamSourceIdentity};
+/// use carina_core::validation::deferred_types::ProviderTypeCheckContext;
+/// use carina_core::schema::SchemaRegistry;
+/// fn load_unchecked(
+///     source: &UpstreamSourceIdentity,
+///     bootstrap: &UpstreamBootstrapContext,
+///     context: &dyn ProviderTypeCheckContext,
+///     schemas: &SchemaRegistry,
+/// ) {
+///     source.load(bootstrap, context, schemas);
+/// }
+/// ```
+///
+/// Raw path resolution is private; metadata callers use `resolve_directory`:
+///
+/// ```compile_fail,E0624
+/// use carina_core::upstream_exports::UpstreamSourceIdentity;
+/// use carina_core::parser::ExpandedUpstreamState;
+/// use carina_core::paths::ResolvedPath;
+/// fn resolve_unchecked(declaration: &ExpandedUpstreamState, base: &ResolvedPath) {
+///     UpstreamSourceIdentity::resolve(declaration, base);
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct UpstreamSourceIdentity {
     binding: String,
@@ -178,13 +206,13 @@ impl UpstreamSourceIdentity {
                 directory_identity: base.identity(),
                 binding: upstream.binding.to_string(),
                 source_path: upstream.source.to_string_lossy().into_owned(),
-                error,
+                error: std::sync::Arc::new(error),
             }
             .into()),
         }
     }
 
-    pub fn resolve<B: BindingAddress>(
+    fn resolve<B: BindingAddress>(
         upstream: &UpstreamState<B>,
         base: &ResolvedPath,
     ) -> std::io::Result<Self> {
@@ -208,7 +236,9 @@ impl UpstreamSourceIdentity {
     pub fn source(&self) -> &ResolvedPath {
         &self.source
     }
+}
 
+impl crate::upstream_graph::CheckedUpstreamSource {
     /// Backend parsing requires bootstrap authority; source admission receives
     /// the downstream type authority separately.
     pub fn load(
@@ -217,15 +247,17 @@ impl UpstreamSourceIdentity {
         context: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
         schemas: &crate::schema::SchemaRegistry,
     ) -> Result<ResolvedUpstreamSource, UpstreamSourceLoadError> {
-        let loaded = bootstrap.load_source(&self.source).map_err(|message| {
-            UpstreamSourceLoadError::Configuration {
-                binding: self.binding.clone(),
+        let identity = self.identity();
+        let loaded = bootstrap
+            .load_source(identity.source())
+            .map_err(|message| UpstreamSourceLoadError::Configuration {
+                binding: identity.binding.clone(),
                 message,
-            }
-        })?;
-        let surface = resolve_upstream_source_surface(&loaded, &self.source, context, schemas)?;
+            })?;
+        let surface =
+            resolve_upstream_source_surface(&loaded, identity.source(), context, schemas)?;
         Ok(ResolvedUpstreamSource {
-            identity: self.clone(),
+            identity: identity.clone(),
             backend: loaded
                 .parsed
                 .backend
@@ -923,7 +955,7 @@ pub enum UpstreamDirectoryError {
     Resolution(#[from] UpstreamDirectoryResolutionError),
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[error(
     "upstream_state '{binding}' in {directory}: cannot resolve source '{source_path}': {error}"
 )]
@@ -932,7 +964,7 @@ pub struct UpstreamDirectoryResolutionError {
     directory_identity: crate::paths::CanonicalPath,
     binding: String,
     source_path: String,
-    error: std::io::Error,
+    error: std::sync::Arc<std::io::Error>,
 }
 
 impl UpstreamDirectoryResolutionError {
@@ -1084,7 +1116,10 @@ fn resolve_upstream_exports_context_report<B: BindingAddress>(
         if !source_abs.is_dir() {
             continue;
         }
-        if matches!(crate::config_loader::DirectoryFiles::discover(&source_abs, overrides), Ok(files) if files.is_empty())
+        // Unchecked editor discovery tolerates a directory still being set up.
+        // Accepted sources have already passed the graph's metadata loader.
+        if matches!(sources, UpstreamDiscoverySources::Unchecked(_))
+            && matches!(crate::config_loader::DirectoryFiles::discover(&source_abs, overrides), Ok(files) if files.is_empty())
         {
             out.insert(us.binding.clone(), HashMap::new());
             continue;

@@ -1177,12 +1177,6 @@ pub struct UpstreamGraphLoadFailure {
 impl UpstreamGraphLoadFailure {
     pub fn message(&self) -> String {
         match &self.declaration {
-            Some(declaration) if self.location.is_some() => format!(
-                "upstream_state `{}`: failed to parse source `{}`: {}",
-                declaration.binding(),
-                declaration.source().display(),
-                self.error,
-            ),
             Some(declaration) => {
                 format!("upstream_state '{}': {}", declaration.binding(), self.error)
             }
@@ -1299,13 +1293,6 @@ pub enum AppError {
 
     #[error(transparent)]
     UpstreamSnapshotChanged(Box<UpstreamSnapshotChangedError>),
-
-    #[error("upstream_state '{binding}': cannot resolve source '{}'\n{error}", source_path.display())]
-    UpstreamSourceResolution {
-        binding: String,
-        source_path: std::path::PathBuf,
-        error: std::io::Error,
-    },
 
     #[error(transparent)]
     TypeCheckDiagnostics(Box<TypeCheckDiagnostics>),
@@ -1969,6 +1956,13 @@ impl AppError {
 /// boundary. Keeping traversal here also lets collected validation errors
 /// retain the same source detail as directly returned command errors.
 pub fn format_error_with_source_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    if let Some(AppError::UpstreamGraphErrors(errors)) = error.downcast_ref::<AppError>() {
+        return errors
+            .iter()
+            .map(|error| format_error_with_source_chain(error))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
     if let Some(error) = error.downcast_ref::<AppError>()
         && let Some(failures) = parse_failures_for_display(error)
         && carina_core::parser::ParseError::omit_display_context(failures.iter().copied().map(Some))
@@ -2048,6 +2042,11 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
     }
     match error {
         AppError::Parse(error) => Some(vec![error]),
+        AppError::UpstreamGraphErrors(errors) => errors
+            .iter()
+            .map(parse_failures_for_display)
+            .collect::<Option<Vec<_>>>()
+            .map(|failures| failures.into_iter().flatten().collect()),
         AppError::AnalysisResolution(error) => match error.as_ref() {
             carina_core::parser::AnalysisResolutionError::Diagnostic(finding) => {
                 Some(vec![finding.detail()])
@@ -2095,14 +2094,12 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::UpstreamSource { .. }
         | AppError::UpstreamDirectoryResolution(_)
         | AppError::UpstreamDirectoryResolutionAtDeclaration(_)
-        | AppError::UpstreamGraphErrors(_)
         | AppError::ValidationFileRead { .. }
         | AppError::InputFinding(_)
         | AppError::InputPreparation(_)
         | AppError::ResourceAdmission(_)
         | AppError::FinalProviderInput(_)
         | AppError::UpstreamSnapshotChanged(_)
-        | AppError::UpstreamSourceResolution { .. }
         | AppError::TypeCheckDiagnostics(_)
         | AppError::UpstreamExportAdmission(_)
         | AppError::PlanPreparation(_)
@@ -2293,6 +2290,23 @@ mod tests {
     use super::*;
     use crate::provider_text_fixtures::BindProviderText;
     use carina_core::provider::HostError as ProviderError;
+
+    #[test]
+    fn upstream_graph_parse_failures_for_display_visits_every_collected_error() {
+        let context =
+            carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+        let failures = ["first.crn", "second.crn"].map(|file| {
+            AppError::Parse(Box::new(
+                carina_core::parser::parse_file("let =", Path::new(file), &context).unwrap_err(),
+            ))
+        });
+        let errors = AppError::UpstreamGraphErrors(Vec::from(failures));
+        assert_eq!(
+            parse_failures_for_display(&errors).map(|failures| failures.len()),
+            Some(2),
+            "collected upstream errors must retain each original parse failure",
+        );
+    }
 
     #[test]
     fn resource_analysis_invariant_cli_text_is_rendered_once() {
