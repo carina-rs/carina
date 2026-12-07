@@ -10774,15 +10774,22 @@ pub fn merge_module_call_findings(
 /// with that value would make post-apply export writeback persist stale data.
 /// Keeping the two representations behind a distinct type prevents the
 /// display snapshot from being passed to the post-apply writeback boundary.
+/// The checked upstream snapshot travels with the proof, so post-apply
+/// resolution cannot omit it or substitute a separately loaded snapshot.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ExportsCheckedPreApply<P> {
-    original_params: Vec<P>,
-    display_params: Vec<P>,
+pub struct ExportsCheckedPreApply<
+    E,
+    P: PlaceholderKind = crate::resource::NoPlaceholder,
+    B: BindingAddress = AbsoluteBindingAddress,
+> {
+    original_params: Vec<E>,
+    display_params: Vec<E>,
+    upstream_bindings: crate::binding_index::UpstreamBindingSnapshot<P, B>,
 }
 
-impl<P> ExportsCheckedPreApply<P> {
+impl<E, P: PlaceholderKind, B: BindingAddress> ExportsCheckedPreApply<E, P, B> {
     /// Values resolved against the pre-apply binding view for plan display.
-    pub fn display_values(&self) -> &[P] {
+    pub fn display_values(&self) -> &[E] {
         &self.display_params
     }
 
@@ -10829,7 +10836,8 @@ impl<P> CheckedExportValues<P> {
     }
 }
 
-type ExportValueResult<E> = Result<Vec<E>, Vec<crate::parser::Located<ParameterValueFinding>>>;
+type ExportValueFindings = Vec<crate::parser::Located<ParameterValueFinding>>;
+type ExportValueResult<E> = Result<Vec<E>, ExportValueFindings>;
 type SourceCheck<T, R> = (T, Vec<R>);
 trait ExportSource {
     type Rejection;
@@ -11013,7 +11021,7 @@ pub fn check_export_values_pre_apply<E, P: PlaceholderKind, B: BindingAddress>(
     bindings: &crate::binding_index::ResolvedBindings<P, B>,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     phase: crate::parser::retained::ProjectedPhase,
-) -> Result<ExportsCheckedPreApply<E>, String>
+) -> Result<ExportsCheckedPreApply<E, P, B>, String>
 where
     E: crate::parser::ExportParamLike<P, B> + Clone,
 {
@@ -11022,6 +11030,7 @@ where
     Ok(ExportsCheckedPreApply {
         original_params: export_params.to_vec(),
         display_params,
+        upstream_bindings: bindings.upstream_snapshot(),
     })
 }
 
@@ -11030,9 +11039,7 @@ pub fn check_export_values_for_validation<E, P: PlaceholderKind, B: BindingAddre
     export_params: &[E],
     bindings: &crate::binding_index::ResolvedBindings<P, B>,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
-) -> SinkFindings<
-    Result<ExportsCheckedPreApply<E>, Vec<crate::parser::Located<ParameterValueFinding>>>,
->
+) -> SinkFindings<Result<ExportsCheckedPreApply<E, P, B>, ExportValueFindings>>
 where
     E: crate::parser::ExportParamLike<P, B> + Clone,
 {
@@ -11050,6 +11057,7 @@ where
         result.map(|display_params| ExportsCheckedPreApply {
             original_params: export_params.to_vec(),
             display_params,
+            upstream_bindings: bindings.upstream_snapshot(),
         }),
         conversions,
         Vec::new(),
@@ -11059,18 +11067,21 @@ where
 /// Resolve the original export expressions against the post-apply binding
 /// view. This is the only constructor for [`CheckedExportValues`], so a
 /// pre-apply display snapshot cannot be serialized into state by mistake.
+/// Always restore the upstream snapshot retained by the pre-apply proof.
+/// Consume the fresh binding view so installing it does not clone local state.
 pub fn resolve_export_values_post_apply<E, P: PlaceholderKind, B: BindingAddress>(
-    export_params: &ExportsCheckedPreApply<E>,
-    bindings: &crate::binding_index::ResolvedBindings<P, B>,
+    export_params: &ExportsCheckedPreApply<E, P, B>,
+    mut bindings: crate::binding_index::ResolvedBindings<P, B>,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     phase: crate::parser::retained::ProjectedPhase,
 ) -> Result<CheckedExportValues<E>, String>
 where
     E: crate::parser::ExportParamLike<P, B> + Clone,
 {
+    bindings.install_upstream_snapshot(&export_params.upstream_bindings);
     let params = resolve_and_validate_export_values(
         &export_params.original_params,
-        bindings,
+        &bindings,
         config,
         phase,
     )?;

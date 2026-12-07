@@ -2138,7 +2138,7 @@ pub enum ManagedBindingStability {
     Unavailable,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedBinding<
     P: PlaceholderKind = crate::resource::NoPlaceholder,
     B: BindingAddress = AbsoluteBindingAddress,
@@ -2252,6 +2252,16 @@ pub struct ResolvedBindings<
     by_name: HashMap<String, ResolvedBinding<P, B>>,
 }
 
+/// Upstream evidence retained by the pre-apply export check. Local and wait
+/// bindings must instead be rebuilt from post-apply observations.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct UpstreamBindingSnapshot<
+    P: PlaceholderKind = crate::resource::NoPlaceholder,
+    B: BindingAddress = AbsoluteBindingAddress,
+> {
+    by_name: HashMap<String, ResolvedBinding<P, B>>,
+}
+
 impl<P: PlaceholderKind, B: BindingAddress> Default for ResolvedBindings<P, B> {
     fn default() -> Self {
         Self {
@@ -2344,6 +2354,23 @@ impl ResolvedBindings {
 }
 
 impl<P: PlaceholderKind, B: BindingAddress> ResolvedBindings<P, B> {
+    pub(crate) fn upstream_snapshot(&self) -> UpstreamBindingSnapshot<P, B> {
+        #[allow(clippy::iter_over_hash_type)]
+        // Keyed projection: snapshot membership does not depend on traversal order.
+        UpstreamBindingSnapshot {
+            by_name: self
+                .by_name
+                .iter()
+                .filter(|(_, binding)| matches!(binding.source, BindingValueSource::Upstream))
+                .map(|(name, binding)| (name.clone(), binding.clone()))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn install_upstream_snapshot(&mut self, snapshot: &UpstreamBindingSnapshot<P, B>) {
+        self.by_name.extend(snapshot.by_name.clone());
+    }
+
     pub fn get(
         &self,
         name: &str,
