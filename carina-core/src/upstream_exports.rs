@@ -102,6 +102,18 @@ impl UpstreamBootstrapContext {
             &crate::schema::SchemaRegistry::new(),
         )
     }
+
+    pub fn load_metadata_report(
+        &self,
+        source: &ResolvedPath,
+    ) -> Result<crate::config_loader::LoadedConfig, crate::config_loader::ConfigurationLoadFailure>
+    {
+        crate::config_loader::load_configuration_for_metadata_report(
+            source,
+            &self.0,
+            &crate::schema::SchemaRegistry::new(),
+        )
+    }
 }
 
 /// Static export discovery preserves the typecheck/validate/LSP caller's
@@ -136,22 +148,62 @@ impl UpstreamDiscoveryContext<'_> {
 #[derive(Debug, Clone)]
 pub struct UpstreamSourceIdentity {
     binding: String,
+    authored_source: std::path::PathBuf,
     source: ResolvedPath,
 }
 
 impl UpstreamSourceIdentity {
+    /// Resolve the shared directory edge, rejecting files and absent paths.
+    pub fn resolve_directory<B: BindingAddress>(
+        upstream: &UpstreamState<B>,
+        base: &ResolvedPath,
+    ) -> Result<Self, UpstreamDirectoryError> {
+        let missing = || {
+            UpstreamDirectoryError::Missing(MissingUpstreamDirectory {
+                directory: base.identity(),
+                binding: upstream.binding.to_string(),
+                source_path: upstream.source.to_string_lossy().into_owned(),
+            })
+        };
+        let resolved = Self::resolve(upstream, base).and_then(|identity| {
+            let is_directory = identity.source.metadata()?.is_dir();
+            Ok((identity, is_directory))
+        });
+        match resolved {
+            Ok((identity, true)) => Ok(identity),
+            Ok((_, false)) => Err(missing()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(missing()),
+            Err(error) => Err(UpstreamDirectoryResolutionError {
+                directory: base.display().clone(),
+                directory_identity: base.identity(),
+                binding: upstream.binding.to_string(),
+                source_path: upstream.source.to_string_lossy().into_owned(),
+                error,
+            }
+            .into()),
+        }
+    }
+
     pub fn resolve<B: BindingAddress>(
         upstream: &UpstreamState<B>,
         base: &ResolvedPath,
     ) -> std::io::Result<Self> {
         Ok(Self {
             binding: upstream.binding.to_string(),
+            authored_source: upstream.source.clone(),
             source: base.join_display(&base.persisted_path().display().join(&upstream.source))?,
         })
     }
 
     pub fn binding(&self) -> &str {
         &self.binding
+    }
+    pub(crate) fn matches_declaration<B: BindingAddress>(
+        &self,
+        declaration: &UpstreamState<B>,
+    ) -> bool {
+        self.binding == declaration.binding.to_string()
+            && self.authored_source == declaration.source
     }
     pub fn source(&self) -> &ResolvedPath {
         &self.source
@@ -180,7 +232,6 @@ impl UpstreamSourceIdentity {
                 .clone()
                 .map(crate::parser::BackendConfig::into_expanded)
                 .transpose()?,
-            upstream_states: loaded.parsed.upstream_states.clone(),
             surface,
         })
     }
@@ -203,7 +254,6 @@ pub enum UpstreamSourceLoadError {
 pub struct ResolvedUpstreamSource {
     identity: UpstreamSourceIdentity,
     backend: Option<crate::parser::BackendConfig>,
-    upstream_states: Vec<UpstreamState<RelativeBindingName>>,
     surface: SourceSurface,
 }
 
@@ -217,18 +267,15 @@ impl ResolvedUpstreamSource {
     pub fn backend(&self) -> Option<&crate::parser::BackendConfig> {
         self.backend.as_ref()
     }
-    pub fn upstream_states(&self) -> &[UpstreamState<RelativeBindingName>] {
-        &self.upstream_states
-    }
     #[cfg(any(test, feature = "test-utils"))]
     pub fn for_test(binding: impl Into<String>, entries: Option<&UpstreamExportEntries>) -> Self {
         Self {
             identity: UpstreamSourceIdentity {
                 binding: binding.into(),
+                authored_source: ".".into(),
                 source: ResolvedPath::new(".").expect("fixture directory exists"),
             },
             backend: None,
-            upstream_states: vec![],
             surface: SourceSurface {
                 entries: entries.cloned(),
             },
@@ -797,11 +844,62 @@ pub fn resolve_upstream_exports_report_with_overrides<D, B: BindingAddress, E>(
 where
     D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
+    resolve_upstream_exports_report_from_sources(
+        UpstreamDiscoverySources::Unchecked(base_dir),
+        tree,
+        config,
+        schemas,
+        overrides,
+    )
+}
+
+/// Discover only directories whose metadata the shared graph walk accepted.
+/// Rejected declarations have no discovery authority and cannot be loaded again.
+pub fn resolve_accepted_upstream_exports_report<D, B: BindingAddress, E>(
+    sources: &crate::upstream_graph::AcceptedUpstreamSources,
+    tree: &UpstreamAnalysis<'_, D, B, E>,
+    config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+    schemas: Option<&crate::schema::SchemaRegistry>,
+) -> Result<
+    (UpstreamExports<B>, Vec<Located<UpstreamResolveFailure>>),
+    crate::parser::AnalysisTreeError,
+>
+where
+    D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
+{
+    resolve_upstream_exports_report_from_sources(
+        UpstreamDiscoverySources::Accepted(sources),
+        tree,
+        config,
+        schemas,
+        &Default::default(),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum UpstreamDiscoverySources<'a> {
+    Unchecked(&'a ResolvedPath),
+    Accepted(&'a crate::upstream_graph::AcceptedUpstreamSources),
+}
+
+fn resolve_upstream_exports_report_from_sources<D, B: BindingAddress, E>(
+    sources: UpstreamDiscoverySources<'_>,
+    tree: &UpstreamAnalysis<'_, D, B, E>,
+    config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+    schemas: Option<&crate::schema::SchemaRegistry>,
+    overrides: &crate::config_loader::SourceOverrides,
+) -> Result<
+    (UpstreamExports<B>, Vec<Located<UpstreamResolveFailure>>),
+    crate::parser::AnalysisTreeError,
+>
+where
+    D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
+{
     let mut exports = HashMap::new();
     let mut findings = Vec::new();
     for state in tree.upstream_states() {
         let (resolved, errors) = resolve_upstream_exports_context_report(
-            base_dir,
+            sources,
             std::slice::from_ref(*state.detail()),
             config,
             schemas,
@@ -817,33 +915,91 @@ where
     Ok((exports, findings))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("upstream_state '{binding}': source '{source_path}' does not exist")]
+#[derive(Debug, thiserror::Error)]
+pub enum UpstreamDirectoryError {
+    #[error("{}", .0.render_located())]
+    Missing(MissingUpstreamDirectory),
+    #[error(transparent)]
+    Resolution(#[from] UpstreamDirectoryResolutionError),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "upstream_state '{binding}' in {directory}: cannot resolve source '{source_path}': {error}"
+)]
+pub struct UpstreamDirectoryResolutionError {
+    directory: crate::paths::DisplayPath,
+    directory_identity: crate::paths::CanonicalPath,
+    binding: String,
+    source_path: String,
+    error: std::io::Error,
+}
+
+impl UpstreamDirectoryResolutionError {
+    pub fn directory(&self) -> &crate::paths::CanonicalPath {
+        &self.directory_identity
+    }
+    pub fn binding(&self) -> &str {
+        &self.binding
+    }
+    pub fn source_path(&self) -> &str {
+        &self.source_path
+    }
+    pub fn io_error(&self) -> &std::io::Error {
+        &self.error
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingUpstreamDirectory {
+    directory: crate::paths::CanonicalPath,
     binding: String,
     source_path: String,
 }
 
 impl MissingUpstreamDirectory {
-    pub fn check<B: BindingAddress>(base: &ResolvedPath, state: &UpstreamState<B>) -> Option<Self> {
-        (!base.join(&state.source).is_ok_and(|source| source.is_dir())).then(|| Self {
-            binding: state.binding.to_string(),
-            source_path: state.source.to_string_lossy().into_owned(),
-        })
+    pub fn directory(&self) -> &crate::paths::CanonicalPath {
+        &self.directory
+    }
+
+    pub fn binding(&self) -> &str {
+        &self.binding
+    }
+
+    pub fn source_path(&self) -> &str {
+        &self.source_path
+    }
+
+    /// Located findings already carry their declaring file and span.
+    pub fn render_located(&self) -> String {
+        format!(
+            "upstream_state '{}': source '{}' does not exist",
+            self.binding, self.source_path,
+        )
+    }
+
+    pub fn render(&self, base: Option<&crate::paths::CanonicalPath>) -> String {
+        format!(
+            "upstream_state '{}' in {}: source '{}' does not exist",
+            self.binding,
+            self.directory.render_relative_to(base),
+            self.source_path,
+        )
     }
 }
 
 pub fn check_upstream_state_sources<D, B: BindingAddress, E>(
     base: &ResolvedPath,
     tree: &UpstreamAnalysis<'_, D, B, E>,
-) -> Vec<Located<MissingUpstreamDirectory>>
+) -> Vec<Located<UpstreamDirectoryError>>
 where
     D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
     tree.upstream_states()
         .iter()
         .filter_map(|state| {
-            MissingUpstreamDirectory::check(base, state.detail())
+            UpstreamSourceIdentity::resolve_directory(state.detail(), base)
+                .err()
                 .map(|error| Located::new(state.location().clone(), error))
         })
         .collect()
@@ -875,20 +1031,26 @@ fn resolve_upstream_exports_with_context<B: BindingAddress>(
     schemas: Option<&crate::schema::SchemaRegistry>,
     overrides: &crate::config_loader::SourceOverrides,
 ) -> Result<(UpstreamExports<B>, Vec<UpstreamResolveError>), crate::parser::AnalysisTreeError> {
-    resolve_upstream_exports_context_report(base_dir, upstream_states, config, schemas, overrides)
-        .map(|(exports, errors)| {
-            (
-                exports,
-                errors
-                    .into_iter()
-                    .map(UpstreamResolveFailure::into_legacy)
-                    .collect(),
-            )
-        })
+    resolve_upstream_exports_context_report(
+        UpstreamDiscoverySources::Unchecked(base_dir),
+        upstream_states,
+        config,
+        schemas,
+        overrides,
+    )
+    .map(|(exports, errors)| {
+        (
+            exports,
+            errors
+                .into_iter()
+                .map(UpstreamResolveFailure::into_legacy)
+                .collect(),
+        )
+    })
 }
 
 fn resolve_upstream_exports_context_report<B: BindingAddress>(
-    base_dir: &ResolvedPath,
+    sources: UpstreamDiscoverySources<'_>,
     upstream_states: &[UpstreamState<B>],
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: Option<&crate::schema::SchemaRegistry>,
@@ -901,7 +1063,14 @@ fn resolve_upstream_exports_context_report<B: BindingAddress>(
         schemas,
     };
     for us in upstream_states {
-        let source_abs = match base_dir.join(&us.source) {
+        let resolved_source = match sources {
+            UpstreamDiscoverySources::Unchecked(base_dir) => base_dir.join(&us.source),
+            UpstreamDiscoverySources::Accepted(sources) => match sources.source_for(us) {
+                Some(source) => Ok(source.clone()),
+                None => continue,
+            },
+        };
+        let source_abs = match resolved_source {
             Ok(source) => source,
             Err(error) => {
                 errors.push(UpstreamResolveFailure::message(
@@ -1912,6 +2081,101 @@ fn visit_subscript_access<B: BindingAddress>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn upstream_directory_resolution_display_includes_io_reason_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("loop");
+        std::os::unix::fs::symlink("loop", &source).unwrap();
+        let reason = std::fs::metadata(&source).unwrap_err().to_string();
+        let error = UpstreamSourceIdentity::resolve_directory(
+            &upstream("prior", "./loop"),
+            &ResolvedPath::new(directory.path()).unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string().matches(&reason).count(), 1, "{error}");
+        assert!(std::error::Error::source(&error).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upstream_exports_discovery_uses_only_graph_accepted_sources() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["down", "good", "broken"] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+        }
+        std::fs::write(
+            root.path().join("good/exports.crn"),
+            "exports { value: String = 'fixture' }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("good/upstreams.crn"),
+            "let missing = upstream_state { source = '../missing' }\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("broken/main.crn"), "let =").unwrap();
+        std::os::unix::fs::symlink("loop", root.path().join("loop")).unwrap();
+        let declarations = [
+            upstream("good", "../good"),
+            upstream("broken", "../broken"),
+            upstream("loop", "../loop"),
+        ];
+        let project = upstream_project(&declarations);
+        let directory = ResolvedPath::new(root.path().join("down")).unwrap();
+        let base = crate::paths::CanonicalPath::new(root.path()).unwrap();
+        let bootstrap = UpstreamBootstrapContext::from_runtime(&ProviderContext::new(
+            crate::EnvironmentSnapshot::empty(),
+        ));
+        let (accepted, findings) = crate::upstream_graph::walk_upstream_sources_report(
+            &directory,
+            &declarations,
+            &bootstrap,
+            Some(&base),
+        )
+        .into_parts();
+        assert_eq!(findings.len(), 3, "{findings:?}");
+        crate::validation::deferred_types::with_session_for_test(&ctx(), |session| {
+            let (exports, errors) = resolve_accepted_upstream_exports_report(
+                &accepted,
+                &AnalysisTree::try_from_file(&project).unwrap(),
+                session,
+                None,
+            )
+            .unwrap();
+            assert!(
+                errors.is_empty(),
+                "the graph owns rejected-directory failures: {errors:?}"
+            );
+            assert_eq!(exports.len(), 1);
+            assert!(
+                exports[&crate::resource::RelativeBindingName::new("good")].contains_key("value")
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_directory_symlink_loop_preserves_io_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("loop");
+        std::os::unix::fs::symlink("loop", &source).unwrap();
+        let expected = std::fs::metadata(&source).unwrap_err();
+        let declaration = upstream("prior", "./loop");
+        let error = UpstreamSourceIdentity::resolve_directory(
+            &declaration,
+            &ResolvedPath::new(directory.path()).unwrap(),
+        )
+        .unwrap_err();
+        let UpstreamDirectoryError::Resolution(resolution) = &error else {
+            panic!("source resolution must preserve the original io::Error: {error}");
+        };
+        let cause = resolution.io_error();
+        assert_eq!(cause.kind(), expected.kind());
+        assert_eq!(cause.raw_os_error(), expected.raw_os_error());
+        assert!(std::error::Error::source(&error).is_none());
+    }
+
     #[cfg(unix)]
     #[test]
     fn non_utf8_upstream_syntax_error_keeps_its_authored_path() {

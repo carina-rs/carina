@@ -292,8 +292,32 @@ fn error_diagnostics(error: &AppError) -> Vec<Diagnostic> {
         AppError::ParameterValue { finding, .. } => {
             Diagnostic::located(finding.detail().to_string(), finding.location())
         }
-        AppError::UpstreamSource(finding) => {
+        AppError::UpstreamSource { finding } => {
+            Diagnostic::located(finding.detail().render_located(), finding.location())
+        }
+        AppError::UpstreamDirectoryResolutionAtDeclaration(finding) => {
             Diagnostic::located(finding.detail().to_string(), finding.location())
+        }
+        AppError::UpstreamGraphLoad(failure) => {
+            return failure
+                .error
+                .diagnostics()
+                .iter()
+                .flat_map(|diagnostic| match diagnostic {
+                    ConfigurationLoadDiagnostic::Parse { file, error } => {
+                        parse_diagnostics(error, file.as_deref())
+                    }
+                    ConfigurationLoadDiagnostic::Message { file, .. } => {
+                        vec![match &failure.location {
+                            Some(location) => Diagnostic::located(failure.message(), location),
+                            None => Diagnostic {
+                                location: file.as_deref().map(Location::file),
+                                ..Diagnostic::new(failure.message(), "error")
+                            },
+                        }]
+                    }
+                })
+                .collect();
         }
         AppError::InputFinding(finding) => Diagnostic::input(finding, "error"),
         AppError::InputPreparation(error) => Diagnostic {
@@ -849,13 +873,92 @@ fn collect_configuration(
     };
     let parsed = &loaded.parsed;
     let mut errors = Vec::new();
-    match super::upstream_source_findings(project, parsed) {
-        Ok(findings) => errors.extend(
-            findings
-                .into_iter()
-                .map(|finding| AppError::UpstreamSource(Box::new(finding)).into()),
-        ),
-        Err(error) => errors.push(AppError::AnalysisInvariant(error).into()),
+    let base = crate::commands::shared::upstream_graph::canonical_cwd();
+    let (upstream_sources, findings) = carina_core::upstream_graph::walk_upstream_sources_report(
+        project,
+        &parsed.upstream_states,
+        &carina_core::upstream_exports::UpstreamBootstrapContext::from_runtime(provider_context),
+        base.as_ref(),
+    )
+    .into_parts();
+    if !findings.is_empty() {
+        let mut declarations =
+            match carina_core::parser::AnalysisTree::try_from_file(parsed.parsed()) {
+                Ok(tree) => tree.upstream_states().to_vec(),
+                Err(error) => {
+                    errors.push(AppError::AnalysisInvariant(error).into());
+                    Vec::new()
+                }
+            };
+        let project_identity = project.identity();
+        for finding in findings {
+            use carina_core::upstream_graph::UpstreamGraphError;
+            let declaration_key = match &finding {
+                UpstreamGraphError::MissingSource(error) => Some((
+                    error.directory(),
+                    error.binding(),
+                    std::borrow::Cow::Borrowed(error.source_path()),
+                )),
+                UpstreamGraphError::SourceResolution(error) => Some((
+                    error.directory(),
+                    error.binding(),
+                    std::borrow::Cow::Borrowed(error.source_path()),
+                )),
+                UpstreamGraphError::Load {
+                    declaration: Some(declaration),
+                    ..
+                } => Some((
+                    declaration.directory(),
+                    declaration.binding(),
+                    declaration.source().to_string_lossy(),
+                )),
+                UpstreamGraphError::Cycle(_)
+                | UpstreamGraphError::Load {
+                    declaration: None, ..
+                } => None,
+            };
+            // Consume each authored declaration once, matching both binding and
+            // source so duplicate bindings keep their own file and span.
+            let location = declaration_key
+                .filter(|(directory, _, _)| *directory == &project_identity)
+                .and_then(|(_, binding, source)| {
+                    declarations
+                        .iter()
+                        .position(|declaration| {
+                            declaration.detail().binding.as_str() == binding
+                                && declaration.detail().source.to_string_lossy() == source
+                        })
+                        .map(|index| declarations.remove(index).location().clone())
+                });
+            let error = match (finding, location) {
+                (UpstreamGraphError::MissingSource(error), Some(location)) => {
+                    AppError::UpstreamSource {
+                        finding: Box::new(carina_core::parser::Located::new(location, error)),
+                    }
+                }
+                (UpstreamGraphError::SourceResolution(error), Some(location)) => {
+                    AppError::UpstreamDirectoryResolutionAtDeclaration(Box::new(
+                        carina_core::parser::Located::new(location, error),
+                    ))
+                }
+                (
+                    UpstreamGraphError::Load {
+                        declaration, error, ..
+                    },
+                    location,
+                ) => {
+                    AppError::UpstreamGraphLoad(Box::new(crate::error::UpstreamGraphLoadFailure {
+                        location,
+                        declaration,
+                        error,
+                    }))
+                }
+                (finding, _) => {
+                    crate::commands::shared::upstream_graph::into_app_error(finding, base.as_ref())
+                }
+            };
+            errors.push(error.into());
+        }
     }
     let mut warnings = Vec::new();
     let mut events = Vec::new();
@@ -891,7 +994,12 @@ fn collect_configuration(
     };
     errors.extend(load_error.map(Into::into));
     let parts = providers
-        .validation_report(parsed, project, false, &loaded.duplicate_declarations)
+        .validation_report_with_upstreams(
+            parsed,
+            project,
+            &loaded.duplicate_declarations,
+            &upstream_sources,
+        )
         .check_authored_inputs()
         .into_diagnostic_parts();
     events.extend(

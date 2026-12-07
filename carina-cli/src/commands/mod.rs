@@ -1,4 +1,5 @@
 pub mod apply;
+pub mod deps;
 pub mod destroy;
 pub mod docs;
 pub mod export;
@@ -693,6 +694,7 @@ pub(crate) fn validate_and_resolve_errors_inner<'s>(
         mode,
         duplicate_declarations,
         name_resolution,
+        None,
     );
     access.publish_warnings(|| {
         for warning in report.warnings {
@@ -719,6 +721,7 @@ pub(crate) fn validate_and_resolve_report_inner<'s>(
     mode: ValidationMode,
     duplicate_declarations: &[DuplicateDeclaration],
     name_resolution: ConfigNameResolution,
+    upstream_sources: Option<&carina_core::upstream_graph::AcceptedUpstreamSources>,
 ) -> ConfigurationValidation<ResolvedConfig<'s>> {
     let mut warnings = Vec::new();
     let mut directive_errors = Vec::new();
@@ -738,6 +741,7 @@ pub(crate) fn validate_and_resolve_report_inner<'s>(
         duplicate_declarations,
         mode,
         name_resolution,
+        upstream_sources,
         &mut authored_inputs,
         &mut warnings,
         &mut validation,
@@ -797,6 +801,7 @@ fn complete_function_promises<E, D, B: BindingAddress>(
     ctx: &WiringContext,
     context: &ValidationProviderCatalog,
     signatures: &module_resolver::ResolvedModuleSignatures,
+    upstream_sources: Option<&carina_core::upstream_graph::AcceptedUpstreamSources>,
 ) -> Result<
     Vec<carina_core::parser::Located<carina_core::parser::retained::FunctionTypePromise>>,
     carina_core::parser::AnalysisTreeError,
@@ -819,12 +824,20 @@ where
         return Ok(Vec::new());
     }
     let tree = carina_core::parser::AnalysisTree::try_from_file(file)?;
-    let (upstream, _) = carina_core::upstream_exports::resolve_upstream_exports_report(
-        base_dir,
-        &tree,
-        context,
-        Some(ctx.schemas()),
-    )?;
+    let (upstream, _) = match upstream_sources {
+        Some(sources) => carina_core::upstream_exports::resolve_accepted_upstream_exports_report(
+            sources,
+            &tree,
+            context,
+            Some(ctx.schemas()),
+        ),
+        None => carina_core::upstream_exports::resolve_upstream_exports_report(
+            base_dir,
+            &tree,
+            context,
+            Some(ctx.schemas()),
+        ),
+    }?;
     let bindings = carina_core::binding_index::BindingIndex::from_parsed_with_upstream_exports_and_module_signatures_in_session(
         file, ctx.schemas(), Some(&upstream), signatures, context,
     );
@@ -844,6 +857,7 @@ fn validate_and_resolve_configuration<'s>(
     duplicate_declarations: &[DuplicateDeclaration],
     mode: ValidationMode,
     name_resolution: ConfigNameResolution,
+    upstream_sources: Option<&carina_core::upstream_graph::AcceptedUpstreamSources>,
     authored_inputs: &mut carina_core::input_rules::AuthoredInputs,
     warnings: &mut Vec<ConfigurationWarning>,
     validation: &mut carina_core::validation::ConversionValidation<AppError>,
@@ -1173,6 +1187,7 @@ fn validate_and_resolve_configuration<'s>(
                     ctx,
                     enriched_context,
                     &imported_module_signatures,
+                    upstream_sources,
                 )
             }
             _ => complete_function_promises(
@@ -1182,6 +1197,7 @@ fn validate_and_resolve_configuration<'s>(
                 ctx,
                 enriched_context,
                 &imported_module_signatures,
+                upstream_sources,
             ),
         };
         match promises {
@@ -1396,12 +1412,23 @@ fn validate_and_resolve_configuration<'s>(
         None
     };
     let (upstream_exports, upstream_resolve_errors) = if let Some(analysis) = &expanded_analysis {
-        match carina_core::upstream_exports::resolve_upstream_exports_report(
-            base_dir,
-            analysis,
-            enriched_context,
-            Some(ctx.schemas()),
-        ) {
+        let resolved = match upstream_sources {
+            Some(sources) => {
+                carina_core::upstream_exports::resolve_accepted_upstream_exports_report(
+                    sources,
+                    analysis,
+                    enriched_context,
+                    Some(ctx.schemas()),
+                )
+            }
+            None => carina_core::upstream_exports::resolve_upstream_exports_report(
+                base_dir,
+                analysis,
+                enriched_context,
+                Some(ctx.schemas()),
+            ),
+        };
+        match resolved {
             Ok(resolved) => resolved,
             Err(error) => {
                 errors.push(AppError::AnalysisInvariant(error));

@@ -10055,6 +10055,40 @@ fn upstream_state_existing_source_directory_is_ok() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn upstream_state_source_symlink_loop_is_a_resolution_error() {
+    let directory = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("loop", directory.path().join("loop")).unwrap();
+    let reason = std::fs::metadata(directory.path().join("loop"))
+        .unwrap_err()
+        .to_string();
+    let path = directory.path().join("main.crn");
+    let doc = create_document_at(
+        "let orgs = upstream_state {\n  source = './loop'\n}\n",
+        path.clone(),
+    );
+    let diagnostics = test_engine().analyze(&doc, Some(&path));
+    let finding = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.message.contains("upstream_state 'orgs'"))
+        .expect("source resolution errors must be reported at their declaration");
+    assert!(
+        finding.message.contains("cannot resolve source './loop'"),
+        "{diagnostics:?}"
+    );
+    assert!(
+        !finding.message.contains("does not exist"),
+        "{diagnostics:?}"
+    );
+    assert_eq!(finding.range.start.line, 1);
+    assert_eq!(
+        finding.message.matches(&reason).count(),
+        1,
+        "{diagnostics:?}"
+    );
+}
+
 // =====================================================================
 // upstream_state field-reference diagnostics (#1990)
 // =====================================================================

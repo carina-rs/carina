@@ -1536,6 +1536,7 @@ fn validation_report_from<'a>(
     base_dir: &ResolvedPath,
     skip_resource_validation: bool,
     duplicate_declarations: &[carina_core::config_loader::DuplicateDeclaration],
+    upstream_sources: Option<&carina_core::upstream_graph::AcceptedUpstreamSources>,
 ) -> ValidationReport<'a> {
     validation_report_with(
         context,
@@ -1545,6 +1546,7 @@ fn validation_report_from<'a>(
         ValidationMode::from_skip_resource_validation(skip_resource_validation),
         duplicate_declarations,
         crate::commands::ConfigNameResolution::EvaluatedOnly,
+        upstream_sources,
         |parsed, _catalog| Ok(parsed),
     )
 }
@@ -1558,6 +1560,7 @@ fn validation_report_with<'a, T>(
     mode: ValidationMode,
     duplicate_declarations: &[carina_core::config_loader::DuplicateDeclaration],
     name_resolution: crate::commands::ConfigNameResolution,
+    upstream_sources: Option<&carina_core::upstream_graph::AcceptedUpstreamSources>,
     finish: impl FnOnce(
         carina_core::identifier::PrefixCanonicalized<
             'a,
@@ -1584,6 +1587,7 @@ fn validation_report_with<'a, T>(
                 mode,
                 duplicate_declarations,
                 name_resolution,
+                upstream_sources,
             );
             let result = match result {
                 Ok(crate::commands::ResolvedConfig::Evaluated { parsed }) => {
@@ -2005,6 +2009,7 @@ impl ProviderLoad {
             base_dir,
             skip_resource_validation,
             duplicate_declarations,
+            None,
         )
     }
 
@@ -2059,6 +2064,7 @@ impl ProviderLoad {
             mode,
             duplicate_declarations,
             name_resolution,
+            None,
             |parsed, catalog| {
                 require_expanded_config(parsed.parsed(), base_dir)?;
                 resolve_file_binding_uses(parsed, base_dir, &self.context, catalog)
@@ -2308,6 +2314,25 @@ impl CheckedSavedPlanInputs {
 }
 
 impl ReportingProviderLoad {
+    pub(crate) fn validation_report_with_upstreams<'a>(
+        &'a self,
+        parsed: &carina_core::config_loader::InferredRootDirectory,
+        base_dir: &ResolvedPath,
+        duplicate_declarations: &[carina_core::config_loader::DuplicateDeclaration],
+        upstream_sources: &carina_core::upstream_graph::AcceptedUpstreamSources,
+    ) -> ValidationReport<'a> {
+        validation_report_from(
+            &self.context,
+            &self.load_errors,
+            parsed,
+            base_dir,
+            false,
+            duplicate_declarations,
+            Some(upstream_sources),
+        )
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn validation_report<'a>(
         &'a self,
         parsed: &carina_core::config_loader::InferredRootDirectory,
@@ -2322,6 +2347,7 @@ impl ReportingProviderLoad {
             base_dir,
             skip_resource_validation,
             duplicate_declarations,
+            None,
         )
     }
 

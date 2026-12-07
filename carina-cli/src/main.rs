@@ -63,6 +63,16 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// List upstream directory dependencies as JSON
+    Deps {
+        /// Directories containing .crn files
+        #[arg(required = true, num_args = 1.., value_name = "DIR")]
+        directories: Vec<PathBuf>,
+
+        /// Output one JSON line per directory (required)
+        #[arg(long, required = true)]
+        json: bool,
+    },
     /// Show execution plan without applying changes
     Plan {
         /// Path to directory containing .crn files
@@ -415,6 +425,7 @@ async fn main() {
     let json = matches!(
         &cli.command,
         Commands::Validate { json: true, .. }
+            | Commands::Deps { json: true, .. }
             | Commands::Plan { json: true, .. }
             | Commands::Export { json: true, .. }
     );
@@ -489,6 +500,12 @@ async fn main() {
 
         let result: Result<(), error::AppError> = async {
             match cli.command {
+                Commands::Deps { directories, .. } => {
+                    let output =
+                        commands::deps::run_deps(&directories, inputs.environment().clone())?;
+                    print!("{output}");
+                    Ok(())
+                }
                 Commands::Validate { .. } => unreachable!(),
                 Commands::Plan { .. } => unreachable!(),
                 Commands::Apply {

@@ -2111,6 +2111,7 @@ fn settlement_includes_checks_from_binding_readiness() {
         ValidationMode::Recovery,
         &[],
         crate::commands::ConfigNameResolution::EvaluatedOnly,
+        None,
         |_parsed, catalog| {
             catalog.record(
                 &expected,
@@ -16070,15 +16071,11 @@ exports { team_prefix: String = "x" }"#,
                 source: std::path::PathBuf::from("../network"),
             });
 
-        let mut cycle_guard = crate::commands::plan::seed_cycle_guard(
-            &carina_core::paths::ResolvedPath::new(&consumer_dir).unwrap(),
-        );
         let remote_bindings = crate::commands::plan::load_upstream_states(
             &crate::test_support::TestCommandRuntime::new(),
             &parsed.upstream_states,
             &carina_core::paths::ResolvedPath::new(&consumer_dir).unwrap(),
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &mut cycle_guard,
         )
         .await
         .expect("upstream state fixture must load");

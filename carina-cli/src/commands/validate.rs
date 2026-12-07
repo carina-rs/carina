@@ -285,24 +285,6 @@ pub fn run_validate(
     report.into_result(exit_code)
 }
 
-/// Verify that every `upstream_state.source` resolves to an existing directory.
-///
-/// Cheaper than plan-time `load_upstream_states` (no canonicalize, no backend
-/// I/O) — this is a lightweight early signal run during `validate`. All
-/// failures are accumulated so the user sees every bad path at once.
-fn upstream_source_findings(
-    base_dir: &carina_core::paths::ResolvedPath,
-    parsed: &carina_core::config_loader::InferredRootDirectory,
-) -> Result<
-    Vec<carina_core::parser::Located<carina_core::upstream_exports::MissingUpstreamDirectory>>,
-    carina_core::parser::AnalysisTreeError,
-> {
-    let tree = carina_core::parser::AnalysisTree::try_from_file(parsed.parsed())?;
-    Ok(carina_core::upstream_exports::check_upstream_state_sources(
-        base_dir, &tree,
-    ))
-}
-
 /// Compatibility projection for the original source-preflight unit tests.
 #[cfg(test)]
 fn check_upstream_state_sources(
@@ -312,7 +294,10 @@ fn check_upstream_state_sources(
     let errors: Vec<_> = upstream_states
         .iter()
         .filter_map(|upstream| {
-            carina_core::upstream_exports::MissingUpstreamDirectory::check(base_dir, upstream)
+            carina_core::upstream_exports::UpstreamSourceIdentity::resolve_directory(
+                upstream, base_dir,
+            )
+            .err()
         })
         .map(|error| error.to_string())
         .collect();

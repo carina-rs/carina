@@ -1167,6 +1167,46 @@ fn validation_finding_display(prefix: Option<&str>, finding: &impl std::fmt::Dis
     }
 }
 
+#[derive(Debug)]
+pub struct UpstreamGraphLoadFailure {
+    pub location: Option<carina_core::parser::DeclarationLocation>,
+    pub declaration: Option<carina_core::upstream_graph::UpstreamLoadDeclaration>,
+    pub error: std::sync::Arc<carina_core::config_loader::ConfigurationLoadFailure>,
+}
+
+impl UpstreamGraphLoadFailure {
+    pub fn message(&self) -> String {
+        match &self.declaration {
+            Some(declaration) if self.location.is_some() => format!(
+                "upstream_state `{}`: failed to parse source `{}`: {}",
+                declaration.binding(),
+                declaration.source().display(),
+                self.error,
+            ),
+            Some(declaration) => {
+                format!("upstream_state '{}': {}", declaration.binding(), self.error)
+            }
+            None => self.error.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for UpstreamGraphLoadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = self.message();
+        match &self.location {
+            Some(location) => write!(
+                f,
+                "{}",
+                carina_core::parser::Located::new(location.clone(), message)
+            ),
+            None => f.write_str(&message),
+        }
+    }
+}
+
+impl std::error::Error for UpstreamGraphLoadFailure {}
+
 /// Typed error enum for carina-cli operations
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -1203,10 +1243,32 @@ pub enum AppError {
         finding: Box<carina_core::parser::Located<carina_core::validation::ParameterValueFinding>>,
     },
 
-    #[error("{}", .0.detail())]
-    UpstreamSource(
-        Box<carina_core::parser::Located<carina_core::upstream_exports::MissingUpstreamDirectory>>,
+    #[error("{}", finding.detail().render_located())]
+    UpstreamSource {
+        finding: Box<
+            carina_core::parser::Located<carina_core::upstream_exports::MissingUpstreamDirectory>,
+        >,
+    },
+
+    #[error(transparent)]
+    UpstreamDirectoryResolution(
+        Box<carina_core::upstream_exports::UpstreamDirectoryResolutionError>,
     ),
+
+    #[error("{0}")]
+    UpstreamDirectoryResolutionAtDeclaration(
+        Box<
+            carina_core::parser::Located<
+                carina_core::upstream_exports::UpstreamDirectoryResolutionError,
+            >,
+        >,
+    ),
+
+    #[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))]
+    UpstreamGraphErrors(Vec<AppError>),
+
+    #[error("{0}")]
+    UpstreamGraphLoad(Box<UpstreamGraphLoadFailure>),
 
     #[error(transparent)]
     ConfigurationLoad(Box<carina_core::config_loader::ConfigurationLoadFailure>),
@@ -2002,6 +2064,17 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
                 carina_core::config_loader::ConfigurationLoadDiagnostic::Message { .. } => None,
             })
             .collect(),
+        AppError::UpstreamGraphLoad(failure) => failure
+            .error
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| match diagnostic {
+                carina_core::config_loader::ConfigurationLoadDiagnostic::Parse {
+                    error, ..
+                } => Some(error.as_ref()),
+                carina_core::config_loader::ConfigurationLoadDiagnostic::Message { .. } => None,
+            })
+            .collect(),
         AppError::ModuleResolution(failure) => module_errors(failure.individual_errors()),
         AppError::UpstreamResolution(finding) => {
             if let Some(failure) = finding.detail().parse_failure() {
@@ -2019,7 +2092,10 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::SavedPlanProviderConfiguration(_)
         | AppError::ParameterReference { .. }
         | AppError::ParameterValue { .. }
-        | AppError::UpstreamSource(_)
+        | AppError::UpstreamSource { .. }
+        | AppError::UpstreamDirectoryResolution(_)
+        | AppError::UpstreamDirectoryResolutionAtDeclaration(_)
+        | AppError::UpstreamGraphErrors(_)
         | AppError::ValidationFileRead { .. }
         | AppError::InputFinding(_)
         | AppError::InputPreparation(_)

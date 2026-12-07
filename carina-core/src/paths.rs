@@ -172,6 +172,14 @@ impl ResolvedPath {
         CanonicalPath(self.resolved.clone())
     }
 
+    /// Rebase diagnostic labels without resolving or changing the pinned IO address.
+    pub fn with_diagnostic_base(&self, base: Option<&CanonicalPath>) -> Self {
+        Self {
+            display: DisplayPath(PathBuf::from(self.identity().render_relative_to(base))),
+            ..self.clone()
+        }
+    }
+
     /// Resolve a child from this pinned address. Absolute paths produced from
     /// the carried display spelling are mapped back into the same pinned tree.
     pub fn join(&self, child: impl AsRef<Path>) -> io::Result<Self> {
@@ -670,6 +678,21 @@ fn pin_io_path(path: &Path, links: usize) -> io::Result<PathBuf> {
 pub struct CanonicalPath(PathBuf);
 
 impl CanonicalPath {
+    /// Render a canonical identity relative to a canonical base when contained
+    /// in it, or as an absolute path otherwise. Without a base, every identity
+    /// is absolute. No filesystem access is needed.
+    pub fn render_relative_to(&self, base: Option<&Self>) -> String {
+        let path = base
+            .and_then(|base| self.0.strip_prefix(&base.0).ok())
+            .unwrap_or(&self.0);
+        if path.as_os_str().is_empty() {
+            ".".into()
+        } else {
+            path.to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/")
+        }
+    }
+
     pub fn ancestors(&self) -> impl Iterator<Item = Self> + '_ {
         self.0.ancestors().map(|path| Self(path.to_path_buf()))
     }
@@ -1988,5 +2011,52 @@ mod tests {
         for path in [PathBuf::from("relative"), root.path().join("a/../b")] {
             assert!(serde_json::from_value::<CanonicalPath>(serde_json::json!(path)).is_err());
         }
+    }
+
+    #[test]
+    fn upstream_graph_path_rendering_inside_cwd_is_normalized() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("chain/c")).unwrap();
+        let base = CanonicalPath::new(root.path()).unwrap();
+        let node = CanonicalPath::new(root.path().join("chain/./c/../c")).unwrap();
+        assert_eq!(node.render_relative_to(Some(&base)), "chain/c");
+    }
+
+    #[test]
+    fn upstream_graph_path_rendering_outside_cwd_is_absolute() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("cwd")).unwrap();
+        let node = CanonicalPath::new(root.path()).unwrap();
+        let base = CanonicalPath::new(root.path().join("cwd")).unwrap();
+        assert_eq!(
+            node.render_relative_to(Some(&base)),
+            root.path()
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        );
+    }
+
+    #[test]
+    fn upstream_graph_path_rendering_cwd_is_dot() {
+        let root = tempfile::tempdir().unwrap();
+        let base = CanonicalPath::new(root.path()).unwrap();
+        assert_eq!(base.render_relative_to(Some(&base)), ".");
+    }
+
+    #[test]
+    fn upstream_graph_path_rendering_without_cwd_is_absolute() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("child")).unwrap();
+        let child = ResolvedPath::new(root.path().join("child")).unwrap();
+        let expected = child
+            .resolved
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        assert_eq!(child.identity().render_relative_to(None), expected);
+        let rebased = child.with_diagnostic_base(None);
+        assert_eq!(rebased.display().to_string(), expected);
+        assert_eq!(rebased.identity(), child.identity());
     }
 }

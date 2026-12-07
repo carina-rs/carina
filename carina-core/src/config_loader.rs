@@ -1156,13 +1156,21 @@ pub fn load_configuration_for_metadata(
     config: &ProviderContext,
     schemas: &SchemaRegistry,
 ) -> Result<LoadedConfig, String> {
+    load_configuration_for_metadata_report(path, config, schemas).map_err(|error| error.to_string())
+}
+
+/// Metadata loading with the original parser and file diagnostics retained.
+pub fn load_configuration_for_metadata_report(
+    path: &ResolvedPath,
+    config: &ProviderContext,
+    schemas: &SchemaRegistry,
+) -> Result<LoadedConfig, ConfigurationLoadFailure> {
     load_configuration_in_context(
         path,
         config,
         schemas,
         ResolutionContext::issue(ResolutionPhase::Bootstrap).metadata_only(),
     )
-    .map_err(|error| error.to_string())
 }
 
 impl LoadedConfig {
