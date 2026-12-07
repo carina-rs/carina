@@ -1,0 +1,27 @@
+---
+source: carina-cli/tests/completed_read_display_e2e.rs
+expression: text
+---
+Execution Plan:
+
+  + mock.test.resource each[0]
+      name: 'f-n1'
+      identifier: (known after apply)
+  + mock.test.resource each[1]
+      name: 'f-n2'
+      identifier: (known after apply)
+  + mock.test.resource mock_test_resource_89ed3450
+      name: 'c-n1'
+      identifier: (known after apply)
+
+Exports:
+
+  + seen: list(String) = ['n1', 'n2']
+
+Data sources read during plan:
+
+  <= mock.iam.Roles q
+      name_regex: 'a'
+      names: ['n1', 'n2']
+
+Plan: 3 to add, 0 to change, 0 to destroy, 1 export change(s).

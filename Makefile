@@ -12,6 +12,20 @@ plan-image-inline:
 
 plan-all-create:
 	$(PLAN_FIXTURE) all_create
+plan-reads:
+	$(PLAN_FIXTURE) reads_literal
+plan-reads-consumers:
+	$(PLAN_FIXTURE) reads_consumers
+plan-reads-deferred:
+	$(PLAN_FIXTURE) reads_deferred
+plan-reads-chained:
+	$(PLAN_FIXTURE) reads_chained
+plan-reads-module:
+	$(PLAN_FIXTURE) reads_module
+plan-reads-mixed:
+	$(PLAN_FIXTURE) reads_mixed
+plan-reads-outputs:
+	$(PLAN_FIXTURE) reads_outputs
 plan-pending-inputs:
 	$(PLAN_FIXTURE) pending_inputs
 plan-no-changes:

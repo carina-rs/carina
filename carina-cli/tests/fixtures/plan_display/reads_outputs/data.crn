@@ -1,0 +1,1 @@
+let q = read mock.test.PlanOutputs { name_regex = "a" }

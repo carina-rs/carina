@@ -1,0 +1,4 @@
+mock.test.resource { name = "c-${q.names[0]}" }
+let each = for (_, item) in q.names {
+  mock.test.resource { name = "f-${item}" }
+}

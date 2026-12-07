@@ -1,0 +1,413 @@
+{
+  "version": 48,
+  "carina_version": "0.17.0",
+  "timestamp": "<TIMESTAMP>",
+  "source_path": "<SOURCE>",
+  "source_identity": "<SOURCE>",
+  "state_lineage": "issue-4667-mixed-read-golden",
+  "state_serial": 7,
+  "provider_configs": [
+    {
+      "name": "mock",
+      "attributes": {}
+    }
+  ],
+  "backend_config": {
+    "backend_type": "local",
+    "attributes": {
+      "path": {
+        "String": "carina.state.json"
+      }
+    }
+  },
+  "plan": {
+    "effects": [
+      {
+        "Read": {
+          "resource": {
+            "id": {
+              "provider": "mock",
+              "resource_type": "iam.Roles",
+              "identity": "q"
+            },
+            "attributes": {
+              "name_regex": {
+                "String": "a"
+              }
+            },
+            "directives": {
+              "force_delete": false,
+              "create_before_destroy": false,
+              "prevent_destroy": {
+                "kind": "unspecified"
+              }
+            },
+            "binding": "q",
+            "dependencies": null,
+            "module_source": null
+          }
+        }
+      },
+      {
+        "Read": {
+          "resource": {
+            "id": {
+              "provider": "mock",
+              "resource_type": "iam.Roles",
+              "identity": "later"
+            },
+            "attributes": {
+              "name_regex": {
+                "ResourceRef": {
+                  "path": {
+                    "binding": "r",
+                    "attribute": "identifier"
+                  }
+                }
+              }
+            },
+            "directives": {
+              "force_delete": false,
+              "create_before_destroy": false,
+              "prevent_destroy": {
+                "kind": "unspecified"
+              }
+            },
+            "binding": "later",
+            "dependencies": null,
+            "module_source": null,
+            "value_dependencies": [
+              {
+                "provider": "mock",
+                "resource_type": "test.resource",
+                "identity": "r"
+              }
+            ],
+            "value_dependency_reads": [
+              {
+                "id": {
+                  "provider": "mock",
+                  "resource_type": "test.resource",
+                  "identity": "r"
+                },
+                "read": {
+                  "Known": [
+                    "identifier"
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "Create": {
+          "id": {
+            "provider": "mock",
+            "resource_type": "test.resource",
+            "identity": "r"
+          },
+          "attributes": {
+            "name": {
+              "String": "a"
+            }
+          },
+          "directives": {
+            "force_delete": false,
+            "create_before_destroy": false,
+            "prevent_destroy": {
+              "kind": "unspecified"
+            }
+          },
+          "prefixes": {},
+          "binding": "r",
+          "dependencies": null,
+          "module_source": null
+        }
+      }
+    ]
+  },
+  "sorted_resources": [
+    {
+      "id": {
+        "provider": "mock",
+        "resource_type": "test.resource",
+        "identity": "r"
+      },
+      "attributes": {
+        "name": {
+          "String": "a"
+        }
+      },
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "prefixes": {},
+      "binding": "r",
+      "dependencies": null,
+      "module_source": null
+    }
+  ],
+  "sorted_value_destroy_dependencies": [
+    []
+  ],
+  "sorted_explicit_destroy_dependencies": [
+    []
+  ],
+  "unresolved_resources": [
+    {
+      "id": {
+        "provider": "mock",
+        "resource_type": "test.resource",
+        "identity": "r"
+      },
+      "attributes": {
+        "name": {
+          "String": "a"
+        }
+      },
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "prefixes": {},
+      "binding": "r",
+      "dependencies": null,
+      "module_source": null
+    }
+  ],
+  "compositions": [],
+  "data_sources": [
+    {
+      "id": {
+        "provider": "mock",
+        "resource_type": "iam.Roles",
+        "identity": "q"
+      },
+      "attributes": {
+        "name_regex": {
+          "String": "a"
+        }
+      },
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "binding": "q",
+      "dependencies": null,
+      "module_source": null
+    },
+    {
+      "id": {
+        "provider": "mock",
+        "resource_type": "iam.Roles",
+        "identity": "later"
+      },
+      "attributes": {
+        "name_regex": {
+          "ResourceRef": {
+            "path": {
+              "binding": "r",
+              "attribute": "identifier"
+            }
+          }
+        }
+      },
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "binding": "later",
+      "dependencies": null,
+      "module_source": null
+    }
+  ],
+  "data_source_origins": [
+    {
+      "id": {
+        "provider": "mock",
+        "resource_type": "iam.Roles",
+        "identity": "q"
+      },
+      "attributes": {
+        "name_regex": {
+          "String": "a"
+        }
+      },
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "binding": "q",
+      "dependencies": null,
+      "module_source": null
+    },
+    {
+      "id": {
+        "provider": "mock",
+        "resource_type": "iam.Roles",
+        "identity": "later"
+      },
+      "attributes": {
+        "name_regex": {
+          "ResourceRef": {
+            "path": {
+              "binding": "r",
+              "attribute": "identifier"
+            }
+          }
+        }
+      },
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "binding": "later",
+      "dependencies": null,
+      "module_source": null
+    }
+  ],
+  "data_source_values": [
+    {
+      "id": {
+        "provider": "mock",
+        "resource_type": "iam.Roles",
+        "identity": "q"
+      },
+      "value": {
+        "kind": "read",
+        "value": {
+          "id": {
+            "provider": "mock",
+            "resource_type": "iam.Roles",
+            "identity": "q"
+          },
+          "identifier": null,
+          "attributes": {
+            "names": {
+              "List": [
+                {
+                  "String": "n1"
+                },
+                {
+                  "String": "n2"
+                }
+              ]
+            }
+          },
+          "exists": true,
+          "dependency_bindings": []
+        }
+      }
+    },
+    {
+      "id": {
+        "provider": "mock",
+        "resource_type": "iam.Roles",
+        "identity": "later"
+      },
+      "value": {
+        "kind": "deferred_to_apply",
+        "value": [
+          {
+            "attribute": "name_regex",
+            "paths": [
+              {
+                "binding": "r",
+                "attribute": "identifier"
+              }
+            ],
+            "bindings": [],
+            "unknowns": [],
+            "diagnostic_scope": "Public"
+          }
+        ]
+      }
+    }
+  ],
+  "current_states": [
+    {
+      "kind": "managed",
+      "id": {
+        "provider": "mock",
+        "resource_type": "test.resource",
+        "identity": "r"
+      },
+      "current": {
+        "status": "absent",
+        "state": {
+          "id": {
+            "provider": "mock",
+            "resource_type": "test.resource",
+            "identity": "r"
+          },
+          "identifier": null,
+          "attributes": {},
+          "exists": false,
+          "dependency_bindings": []
+        }
+      }
+    }
+  ],
+  "upstream_snapshot": {},
+  "upstream_sources": [],
+  "wait_bindings": [],
+  "persisted_directive_changes": [],
+  "schema_fingerprints": {
+    "providers": {
+      "mock": {
+        "schemas": [
+          {
+            "kind": "resource",
+            "resource_type": "test.resource",
+            "fingerprint": {
+              "present": "d307859469bcbb06fdb09027a481c71507aef2fa609389875f04b914e1e27a77"
+            }
+          },
+          {
+            "kind": "data_source",
+            "resource_type": "iam.Roles",
+            "fingerprint": {
+              "present": "79dd8e4813413f1ffcc7abe53b2508e20bbddf8952daa60d3d95f2b246bf0f08"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "provider_artifacts": {
+    "mock": {
+      "kind": "built_in"
+    }
+  },
+  "provider_scopes": [
+    {
+      "instance": {
+        "provider": "mock",
+        "provider_instance": null
+      },
+      "scope": {
+        "kind": "unavailable"
+      }
+    }
+  ]
+}
