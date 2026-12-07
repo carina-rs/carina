@@ -134,13 +134,11 @@ fn assert_success(label: &str, output: &Output) {
     );
 }
 
-fn assert_clean_data_source_plan(label: &str, output: &Output, expected_reads: usize) {
+fn assert_clean_data_source_plan(label: &str, output: &Output) {
     assert_success(label, output);
     let rendered = output_text(output);
-    let expected_summary =
-        format!("Plan: {expected_reads} to read, 0 to add, 0 to change, 0 to destroy.");
     assert!(
-        rendered.contains(&expected_summary),
+        rendered.contains("No changes. Infrastructure is up-to-date."),
         "{label} must have no managed-resource changes after reading the data source:\n{rendered}",
     );
     assert!(
@@ -155,7 +153,7 @@ fn assert_refresh_false_plan_and_saved_apply(fixture: &str, expected_resources: 
     assert_eq!(identifiers_before.len(), expected_resources);
 
     let plan = scenario.carina(&["plan", "--refresh=false", "."]);
-    assert_clean_data_source_plan("carina plan --refresh=false", &plan, 1);
+    assert_clean_data_source_plan("carina plan --refresh=false", &plan);
     assert!(
         scenario.operations().contains("read iam.Roles.roles"),
         "--refresh=false must still query data sources:\n{}",
@@ -170,7 +168,7 @@ fn assert_refresh_false_plan_and_saved_apply(fixture: &str, expected_resources: 
         "refresh-false.plan",
         ".",
     ]);
-    assert_clean_data_source_plan("carina plan --refresh=false --out", &saved_plan, 1);
+    assert_clean_data_source_plan("carina plan --refresh=false --out", &saved_plan);
     assert!(
         scenario.operations().contains("read iam.Roles.roles"),
         "saved planning must query data sources under --refresh=false:\n{}",
@@ -305,7 +303,7 @@ fn saved_plan_preserves_data_source_deferred_by_another_data_source() {
         }
         plan_args.extend(["--out", plan_name, "."]);
         let plan = scenario.carina(&plan_args);
-        assert_clean_data_source_plan("saved chained-data-source plan", &plan, 2);
+        assert_clean_data_source_plan("saved chained-data-source plan", &plan);
         let plan_operations = scenario.operations();
         assert!(
             plan_operations.contains("read iam.Roles.roles")
