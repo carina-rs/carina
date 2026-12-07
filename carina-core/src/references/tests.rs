@@ -613,7 +613,7 @@ async fn round5_cascade_unordered_list_with_resource_ref_records_its_own_pairs()
         .unwrap();
     preparation
         .display(
-            &plan,
+            &crate::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &prepared.references,
             crate::detail_rows::HistoricalDisplayAttributes::for_planning(&plan, &fixture.saved),
             crate::detail_rows::DetailLevel::Full,
@@ -952,9 +952,11 @@ async fn round9_scalar_to_list_union_enumerates_planning_and_display_operands() 
     fixture.calls.lock().unwrap().clear();
     ReferencePreparation::default()
         .display(
-            &crate::input_rules::FinalizedPlan::new(plan.clone())
-                .check_inputs(&fixture.registry, &HashMap::new())
-                .unwrap(),
+            &crate::classified_plan::ClassifiedPlan::for_test_plan(
+                &crate::input_rules::FinalizedPlan::new(plan.clone())
+                    .check_inputs(&fixture.registry, &HashMap::new())
+                    .unwrap(),
+            ),
             &prepare_empty_for_tests(),
             crate::detail_rows::HistoricalDisplayAttributes::for_planning(&plan, &fixture.saved),
             crate::detail_rows::DetailLevel::Full,

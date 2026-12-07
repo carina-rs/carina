@@ -21,6 +21,12 @@
     "test.PlanOutputs.q": {
       "public_result": "visible-output",
       "token": "placeholder"
+    },
+    "iam.Roles.m_1810043440900010.q": {
+      "names": [
+        "n1",
+        "n2"
+      ]
     }
   }
 }

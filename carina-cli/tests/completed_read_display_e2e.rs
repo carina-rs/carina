@@ -198,6 +198,7 @@ fn completed_reads_case2_update_live_and_saved_preview() {
             applied.contains("Apply complete! 1 changes applied."),
             "{applied}"
         );
+        assert!(applied.contains("Data sources read during plan:\n\n  <= mock.iam.Roles q\n      name_regex: 'a'\n      names: ['n1', 'n2']"), "{applied}");
         assert!(
             !action_tree(&plan_body(&applied)).contains("mock.iam.Roles"),
             "{applied}"
@@ -257,6 +258,36 @@ fn completed_reads_case4_new_upstream_stays_deferred() {
             .contains("Apply complete! 3 changes applied.")
     );
     assert_eq!(scenario.plan(), "No changes. Infrastructure is up-to-date.");
+}
+
+#[test]
+fn completed_reads_deferred_only_plan_preserves_base_detailed_exitcode() {
+    let scenario = Scenario::new("reads_deferred");
+    scenario.apply();
+    let mut seed = scenario.seed();
+    for attributes in seed["states"].as_object_mut().unwrap().values_mut() {
+        attributes.as_object_mut().unwrap().remove("identifier");
+    }
+    scenario.write_seed(&seed);
+    scenario.edit(
+        "main.crn",
+        "mock.test.resource { name = \"c-${q.names[0]}\" }",
+        "mock.test.resource { name = \"c-n1\" }",
+    );
+    let json = scenario.json();
+    let effects = json["plan"]["effects"].as_array().unwrap();
+    assert_eq!(effects.len(), 1, "{json}");
+    assert!(effects[0].get("Read").is_some(), "{json}");
+    let output = scenario.command(&["plan", "--detailed-exitcode", "."]);
+    // Base 94d8d54d0 defines detailed exit codes by mutation_count(), which
+    // excludes deferred reads as well as completed reads.
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let body = plan_body(&String::from_utf8(output.stdout).unwrap());
+    assert!(
+        body.contains("1 to read, 0 to add, 0 to change, 0 to destroy"),
+        "{body}"
+    );
+    assert!(!body.contains("Data sources read during plan:"), "{body}");
 }
 
 #[test]
@@ -427,6 +458,11 @@ fn completed_reads_provider_outputs_are_real_values_and_protected_everywhere() {
         "completed read values must be in the informational image section"
     );
     assert!(svg.contains("(secret)"));
+    scenario.ok(&["plan", "--image", "plan.png", "."]);
+    assert_eq!(
+        &fs::read(scenario.project.join("plan.png")).unwrap()[..8],
+        b"\x89PNG\r\n\x1a\n"
+    );
     snapshot("reads_outputs", &body);
     let tui = render_pty(&scenario, &["plan", "--tui", "."]);
     assert!(!tui.contains("read-output-4667-plaintext"), "{tui}");
@@ -435,6 +471,20 @@ fn completed_reads_provider_outputs_are_real_values_and_protected_everywhere() {
     assert!(tui.contains("(secret)"), "{tui}");
     assert!(tui.contains("visible-output"), "{tui}");
     snapshot("reads_outputs_tui", &tui);
+    scenario.ok(&["plan", "--out", "protected.plan.json", "."]);
+    let wire = fs::read_to_string(scenario.project.join("protected.plan.json")).unwrap();
+    assert!(!wire.contains("read-output-4667-plaintext"));
+    let applied = scenario.apply();
+    let reads = applied
+        .split("Data sources read during plan:")
+        .nth(1)
+        .expect("live apply must preview completed reads");
+    assert!(reads.contains("token: (secret)"), "{applied}");
+    assert!(
+        reads.contains("public_result: 'visible-output'"),
+        "{applied}"
+    );
+    assert!(!applied.contains("read-output-4667-plaintext"), "{applied}");
 }
 
 #[test]

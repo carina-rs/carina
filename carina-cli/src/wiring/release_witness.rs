@@ -437,6 +437,7 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                     &mut reference_preparation,
                     row_request,
                     &managed_current,
+                    &data_source_values,
                     state_file,
                     context.schemas(),
                     &input_types,

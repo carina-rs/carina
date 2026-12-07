@@ -1,6 +1,6 @@
-use carina_core::effect::Effect;
+use carina_core::classified_plan::ClassifiedPlan;
 use carina_core::parser::{ExpandedDeferredForExpression, ResolvedDeferredForExpressions};
-use carina_core::plan::{DeferredSummaryAction, DeferredSummaryEntry, Plan, PlanSummaryPart};
+use carina_core::plan::{DeferredSummaryAction, DeferredSummaryEntry, PlanSummaryPart};
 
 use crate::commands::plan::{ExportChange, ReloadedPlanFile};
 use crate::commands::shared::state_writeback::PersistedDirectiveChange;
@@ -38,6 +38,14 @@ pub(crate) struct PlanEffectSummaryPart {
 
 /// The shared display summary used by text and image plan output.
 ///
+/// ```compile_fail,E0308
+/// use carina_cli::plan_summary::PlanChangeSummary;
+/// use carina_core::{plan::Plan, parser::ResolvedDeferredForExpressions};
+/// fn raw(plan: &Plan, residual: &ResolvedDeferredForExpressions) {
+///     PlanChangeSummary::new(plan, &[], residual, &[]);
+/// }
+/// ```
+///
 /// This deliberately does not define `--detailed-exitcode` semantics. That
 /// contract is mutation-only, while display output also reports reads, waits,
 /// export changes, and residual deferred loops.
@@ -54,7 +62,7 @@ pub struct PlanChangeSummary {
 
 impl PlanChangeSummary {
     pub fn new<S>(
-        plan: &Plan<S>,
+        plan: &ClassifiedPlan<S>,
         export_changes: &[ExportChange],
         residual_deferred_for: &ResolvedDeferredForExpressions,
         persisted_directive_changes: &[PersistedDirectiveChange],
@@ -67,14 +75,15 @@ impl PlanChangeSummary {
         )
     }
 
-    pub(crate) fn from_reloaded_plan(
+    pub(crate) fn from_reloaded_plan<S>(
+        classified: &ClassifiedPlan<S>,
         plan_file: &ReloadedPlanFile<
             carina_core::resource::NoPlaceholder,
             carina_core::saved_replay::AdmittedSavedPlanReplay,
         >,
     ) -> Self {
         Self::from_parts(
-            plan_file.plan(),
+            classified,
             &[],
             Vec::new(),
             plan_file.persisted_directive_changes().to_vec(),
@@ -82,17 +91,13 @@ impl PlanChangeSummary {
     }
 
     fn from_parts<S>(
-        plan: &Plan<S>,
+        plan: &ClassifiedPlan<S>,
         export_changes: &[ExportChange],
         residual_deferred_for: Vec<ExpandedDeferredForExpression>,
         persisted_directive_changes: Vec<PersistedDirectiveChange>,
     ) -> Self {
         let plan_summary = plan.summary();
-        let resume_create = plan
-            .effects()
-            .iter()
-            .filter(|effect| matches!(effect, Effect::ResumeCreate { .. }))
-            .count();
+        let resume_create = plan.resume_create_count();
         let deferred_create = plan_summary
             .deferred
             .iter()
@@ -137,12 +142,11 @@ impl PlanChangeSummary {
             export_changes: export_changes.to_vec(),
             persisted_directive_changes,
             residual_deferred_for,
-            has_plan_effects: !plan.effects().is_empty()
-                || !plan.ignored_change_summaries().is_empty(),
+            has_plan_effects: plan.has_action_changes(),
         }
     }
 
-    pub(crate) fn has_changes(&self) -> bool {
+    pub fn has_changes(&self) -> bool {
         self.has_non_directive_changes() || !self.persisted_directive_changes.is_empty()
     }
 
@@ -229,17 +233,33 @@ mod tests {
         let no_deferred = resolved_deferred_for_for_test([]);
         let deferred = resolved_deferred_for_for_test([residual_deferred_for()]);
 
-        assert!(!PlanChangeSummary::new(&plan, &[], &no_deferred, &[]).has_changes());
+        assert!(
+            !PlanChangeSummary::new(
+                &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
+                &[],
+                &no_deferred,
+                &[]
+            )
+            .has_changes()
+        );
         assert!(
             PlanChangeSummary::new(
-                &plan,
+                &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
                 std::slice::from_ref(&export_change),
                 &no_deferred,
                 &[],
             )
             .has_changes()
         );
-        assert!(PlanChangeSummary::new(&plan, &[], &deferred, &[]).has_changes());
+        assert!(
+            PlanChangeSummary::new(
+                &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
+                &[],
+                &deferred,
+                &[]
+            )
+            .has_changes()
+        );
     }
 
     #[test]
@@ -255,6 +275,14 @@ mod tests {
         });
 
         let no_deferred = resolved_deferred_for_for_test([]);
-        assert!(PlanChangeSummary::new(&plan, &[], &no_deferred, &[]).has_changes());
+        assert!(
+            PlanChangeSummary::new(
+                &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
+                &[],
+                &no_deferred,
+                &[]
+            )
+            .has_changes()
+        );
     }
 }

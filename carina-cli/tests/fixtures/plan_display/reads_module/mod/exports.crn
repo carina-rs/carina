@@ -1,1 +1,1 @@
-exports { seen: list(String) = q.names }
+attributes { seen: list(String) = q.names }

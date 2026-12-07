@@ -219,7 +219,36 @@ pub struct DataSourceValues<S = ModuleSource, D = crate::resource::UnexpandedDep
     values: Vec<DataSourceValue>,
 }
 
+/// Completed observations for output protection. Declaration and execution
+/// dependency phases are deliberately absent: protection needs only the
+/// data source's full identity and the observation that belongs to it.
+pub struct ObservedDataSourceReads<'a> {
+    reads: Vec<ObservedDataSourceRead<'a>>,
+}
+
+pub(crate) struct ObservedDataSourceRead<'a> {
+    pub(crate) id: &'a ResourceId,
+    pub(crate) state: &'a State,
+}
+
+impl<'a> ObservedDataSourceReads<'a> {
+    pub fn empty() -> Self {
+        Self { reads: Vec::new() }
+    }
+    pub(crate) fn into_observations(self) -> impl Iterator<Item = ObservedDataSourceRead<'a>> {
+        self.reads.into_iter()
+    }
+}
+
 impl<S: Clone, D: Clone> DataSourceValues<S, D> {
+    pub fn observed_reads(&self) -> ObservedDataSourceReads<'_> {
+        ObservedDataSourceReads {
+            reads: self
+                .read_states()
+                .map(|(id, state)| ObservedDataSourceRead { id, state })
+                .collect(),
+        }
+    }
     /// Build a total collection by classifying every configured data source.
     pub fn from_data_sources(
         data_sources: &[crate::resource::DataSource<
@@ -406,7 +435,7 @@ impl<S: Clone, D: Clone> DataSourceValues<S, D> {
 
 /// Executor-safe outcome for one configured data source.
 #[derive(Clone, Debug, PartialEq)]
-enum ExecutableDataSourceValue {
+pub(crate) enum ExecutableDataSourceValue {
     Read(Box<State>),
     DeferredToApply(Vec<UnresolvedDataSourceInput>),
 }
@@ -423,6 +452,16 @@ pub struct ExecutableDataSourceValues<S = ModuleSource> {
 }
 
 impl<S: Clone> ExecutableDataSourceValues<S> {
+    pub(crate) fn entries(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &DataSource<S, crate::resource::NoPlaceholder, AbsoluteBindingAddress, ()>,
+            &ExecutableDataSourceValue,
+        ),
+    > {
+        self.data_sources.iter().zip(&self.values)
+    }
     pub fn empty() -> Self {
         DataSourceValues::<S>::empty()
             .into_executable()

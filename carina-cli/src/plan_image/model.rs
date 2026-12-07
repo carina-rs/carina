@@ -1,12 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use carina_core::effect::Effect;
-use carina_core::executor::{
-    PlanSchedulerPhase, UnresolvedResource, build_plan_scheduler_dependency_edges,
-};
+use carina_core::classified_plan::{ClassifiedSchedule, PlanAction};
+use carina_core::executor::{PlanSchedulerPhase, UnresolvedResource};
 use carina_core::identifier::anonymous_identity_discriminator;
 use carina_core::plan::ReplaceDisplayInfo;
-use carina_core::plan_tree::build_dependency_graph_from_effects;
+use carina_core::plan_tree::build_dependency_graph_from_actions;
 use carina_core::resource::{
     EphemeralId, ExpansionTrace, LiveComposition, ModuleSource, PersistentId, ResolvedResource,
     ResolvedResourceId, ResourceId, ResourceIdentity,
@@ -20,9 +18,26 @@ pub struct StateMetadata<'a> {
     pub serial: u64,
 }
 
+/// Images require a classified schedule, which cannot expose raw read effects.
+///
+/// ```compile_fail,E0308
+/// use carina_cli::{plan_image::PlanImageInput, plan_summary::PlanChangeSummary};
+/// use carina_core::replacement::ScheduledPlan;
+/// fn raw<'a>(scheduled: &'a ScheduledPlan<'a>, summary: &'a PlanChangeSummary) {
+///     let _ = PlanImageInput {
+///         scheduled,
+///         desired_resources: &[],
+///         unresolved_resources: &[],
+///         compositions: &[],
+///         expansion_trace: None,
+///         state: None,
+///         summary,
+///     };
+/// }
+/// ```
 #[derive(Clone, Copy)]
 pub struct PlanImageInput<'a> {
-    pub scheduled: &'a carina_core::replacement::ScheduledPlan<'a>,
+    pub scheduled: &'a ClassifiedSchedule<'a>,
     pub desired_resources: &'a [ResolvedResource],
     /// Identity-resolved snapshots from before value/reference resolution.
     /// The executor scheduler uses these to reconstruct apply-order edges.
@@ -160,7 +175,14 @@ impl GraphChangeSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompletedReadInfo {
+    pub label: String,
+    pub attributes: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GraphModel {
+    pub completed_reads: Vec<CompletedReadInfo>,
     pub nodes: Vec<GraphNode>,
     pub ordering_edges: Vec<GraphEdge>,
     pub reference_edges: Vec<GraphEdge>,
@@ -197,7 +219,7 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
         .collect();
 
     let changed_resource_ids: HashSet<ResourceId> = plan
-        .effects()
+        .actions()
         .iter()
         .filter_map(effect_owned_resource_id)
         .cloned()
@@ -207,7 +229,7 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
     // dependency analysis. Real effects stay borrowed from the plan, while
     // the shells retain just identity, binding, dependency metadata, and
     // directives. Attribute values are never cloned into this analysis view.
-    let original_effect_count = plan.effects().len();
+    let original_effect_count = plan.effect_index_bound();
     let mut synthetic_effects = Vec::new();
     let mut synthetic_nodes = BTreeMap::new();
     for (resource_idx, resource) in input.desired_resources.iter().enumerate() {
@@ -219,25 +241,25 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
         synthetic_effects.push(dependency_only_create(resource));
         synthetic_nodes.insert(effect_idx, (GraphNodeId::Unchanged(id), resource_idx));
     }
-    let analysis_effects: Vec<&Effect> = plan
-        .effects()
-        .iter()
-        .chain(synthetic_effects.iter())
-        .collect();
-
-    let mut effect_nodes = vec![None; analysis_effects.len()];
-    for (idx, node) in effect_nodes
-        .iter_mut()
-        .enumerate()
-        .take(original_effect_count)
-    {
-        *node = Some(if let Some(create_idx) = replacement_deletes.get(&idx) {
+    let analysis_effects = plan
+        .actions()
+        .indexed()
+        .chain(
+            synthetic_effects
+                .iter()
+                .enumerate()
+                .map(|(index, action)| (original_effect_count + index, action)),
+        )
+        .collect::<Vec<_>>();
+    let mut effect_nodes = vec![None; original_effect_count + synthetic_effects.len()];
+    for idx in plan.actions().indices() {
+        effect_nodes[idx] = Some(if let Some(create_idx) = replacement_deletes.get(&idx) {
             GraphNodeId::Effect(*create_idx)
         } else {
             GraphNodeId::Effect(idx)
         });
     }
-    for (idx, (id, _)) in &synthetic_nodes {
+    for (idx, (id, _resource_index)) in &synthetic_nodes {
         effect_nodes[*idx] = Some(id.clone());
     }
     let mut module_catalog = build_module_catalog(input.compositions, input.expansion_trace);
@@ -247,7 +269,7 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
         }
     }
     let mut nodes = Vec::new();
-    for (idx, effect) in plan.effects().iter().enumerate() {
+    for (idx, effect) in plan.actions().indexed() {
         if replacement_deletes.contains_key(&idx) {
             continue;
         }
@@ -301,8 +323,10 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
         });
     }
 
-    let dependency_graph =
-        build_dependency_graph_from_effects(&analysis_effects, plan.replace_display_info());
+    let dependency_graph = build_dependency_graph_from_actions(
+        analysis_effects.iter().copied(),
+        plan.replace_display_info(),
+    );
     let mut logical_edge_set = HashSet::new();
     for (dependency_idx, dependent_idx) in dependency_graph.dependency_edges() {
         let (Some(dependency), Some(dependent)) = (
@@ -330,8 +354,7 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
         .zip(input.unresolved_resources)
         .map(|(resolved, unresolved)| (resolved.resolved_id(), unresolved))
         .collect();
-    let executor_edges =
-        build_plan_scheduler_dependency_edges(input.scheduled, &unresolved_resources);
+    let executor_edges = input.scheduled.dependency_edges(&unresolved_resources);
     let mut ordering_edge_set = HashSet::new();
     for (parent, child) in executor_edges {
         if parent.phase == PlanSchedulerPhase::DeferredReplaceTeardown
@@ -527,7 +550,27 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
         .map(|(index, node)| (node.id.clone(), index))
         .collect();
 
+    let completed_reads = if input.summary.has_changes() {
+        plan.completed_reads()
+            .iter()
+            .map(|read| CompletedReadInfo {
+                label: format!(
+                    "{} {}",
+                    read.id().display_type(),
+                    read.id().identity_display()
+                ),
+                attributes: read
+                    .rendered_attributes()
+                    .into_iter()
+                    .map(|(key, value)| (key, value.plain().to_string()))
+                    .collect(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     GraphModel {
+        completed_reads,
         nodes,
         ordering_edges,
         reference_edges,
@@ -542,24 +585,58 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
     }
 }
 
-fn effect_owned_resource_id(effect: &Effect) -> Option<&ResourceId> {
+fn effect_owned_resource_id(effect: &PlanAction) -> Option<&ResourceId> {
     match effect {
-        Effect::Read { resource } => Some(&resource.id),
-        Effect::Create(resource) => Some(&resource.id),
-        Effect::ResumeCreate { resource, .. } => Some(&resource.id),
-        Effect::Update { to, .. } => Some(&to.id),
-        Effect::Delete { id, .. } => Some(id.as_inner()),
-        Effect::Import { id, .. } => Some(id.as_inner()),
-        Effect::Remove { id } => Some(id.as_inner()),
-        Effect::Move { to, .. } => Some(to.as_inner()),
-        Effect::ReleaseListKeys { id, .. } => Some(id.as_inner()),
-        Effect::Wait { .. } => None,
-        Effect::DeferredCreate(_) => None,
-        Effect::DeferredReplace(_) => None,
+        PlanAction::DeferredRead { resource } => Some(&resource.id),
+        PlanAction::Create(resource) => Some(&resource.id),
+        PlanAction::ResumeCreate {
+            resource,
+            started_at: _,
+        } => Some(&resource.id),
+        PlanAction::Update {
+            to,
+            from: _,
+            identifier: _,
+            changed_attributes: _,
+        } => Some(&to.id),
+        PlanAction::Delete {
+            id,
+            identifier: _,
+            generation: _,
+            directives: _,
+            binding: _,
+            dependencies: _,
+            explicit_dependencies: _,
+            blocked_by_updates: _,
+        } => Some(id.as_inner()),
+        PlanAction::Import { id, identifier: _ } => Some(id.as_inner()),
+        PlanAction::Remove { id } => Some(id.as_inner()),
+        PlanAction::Move {
+            to,
+            from: _,
+            origin: _,
+        } => Some(to.as_inner()),
+        PlanAction::ReleaseListKeys {
+            id,
+            attribute: _,
+            key_field: _,
+            keys: _,
+        } => Some(id.as_inner()),
+        PlanAction::Wait {
+            id: _,
+            target_id: _,
+            until: _,
+            until_surface: _,
+            timeout: _,
+            interval: _,
+            explicit_dependencies: _,
+        } => None,
+        PlanAction::DeferredCreate(_) => None,
+        PlanAction::DeferredReplace(_) => None,
     }
 }
 
-fn dependency_only_create(resource: &ResolvedResource) -> Effect {
+fn dependency_only_create(resource: &ResolvedResource) -> PlanAction {
     // Project from the resolved resource so host-owned schema witnesses stay
     // attached even though this graph-only shell deliberately drops values.
     let mut shell = resource.as_inner().clone();
@@ -568,37 +645,75 @@ fn dependency_only_create(resource: &ResolvedResource) -> Effect {
     shell.module_source = None;
     shell.default_tag_keys = Default::default();
     shell.quoted_string_attrs.clear();
-    Effect::Create(resource.replace_inner(shell))
+    PlanAction::Create(resource.replace_inner(shell))
 }
 
-fn effect_module_source(effect: &Effect) -> Option<&ModuleSource> {
+fn effect_module_source(effect: &PlanAction) -> Option<&ModuleSource> {
     match effect {
-        Effect::Read { resource } => resource.module_source.as_ref(),
-        Effect::Create(resource) | Effect::ResumeCreate { resource, .. } => {
-            resource.module_source.as_ref()
+        PlanAction::DeferredRead { resource } => resource.module_source.as_ref(),
+        PlanAction::Create(resource)
+        | PlanAction::ResumeCreate {
+            resource,
+            started_at: _,
+        } => resource.module_source.as_ref(),
+        PlanAction::Update {
+            to,
+            from: _,
+            identifier: _,
+            changed_attributes: _,
+        } => to.module_source.as_ref(),
+        PlanAction::DeferredCreate(payload) => payload.template.template_resource().module_source(),
+        PlanAction::DeferredReplace(payload) => {
+            payload.template.template_resource().module_source()
         }
-        Effect::Update { to, .. } => to.module_source.as_ref(),
-        Effect::DeferredCreate(payload) => payload.template.template_resource().module_source(),
-        Effect::DeferredReplace(payload) => payload.template.template_resource().module_source(),
-        Effect::Delete { .. }
-        | Effect::Import { .. }
-        | Effect::Remove { .. }
-        | Effect::Move { .. }
-        | Effect::ReleaseListKeys { .. }
-        | Effect::Wait { .. } => None,
+        PlanAction::Delete {
+            id: _,
+            identifier: _,
+            generation: _,
+            directives: _,
+            binding: _,
+            dependencies: _,
+            explicit_dependencies: _,
+            blocked_by_updates: _,
+        }
+        | PlanAction::Import {
+            id: _,
+            identifier: _,
+        }
+        | PlanAction::Remove { id: _ }
+        | PlanAction::Move {
+            from: _,
+            to: _,
+            origin: _,
+        }
+        | PlanAction::ReleaseListKeys {
+            id: _,
+            attribute: _,
+            key_field: _,
+            keys: _,
+        }
+        | PlanAction::Wait {
+            id: _,
+            target_id: _,
+            until: _,
+            until_surface: _,
+            timeout: _,
+            interval: _,
+            explicit_dependencies: _,
+        } => None,
     }
 }
 
 fn node_from_effect(
     idx: usize,
-    effect: &Effect,
+    effect: &PlanAction,
     replacement: Option<ReplaceDisplayInfo<'_>>,
     module: Option<&ModuleInfo>,
 ) -> GraphNode {
     let module_label = module.map(|info| info.label.as_str());
     let anonymous_discriminator = effect_anonymous_discriminator(effect);
     let (mut label, resource_type, kind, mut attribute_names, note) = match effect {
-        Effect::Read { resource } => (
+        PlanAction::DeferredRead { resource } => (
             resource_label(
                 resource.binding.as_ref().map(|binding| binding.as_str()),
                 &resource.id,
@@ -609,7 +724,7 @@ fn node_from_effect(
             Vec::new(),
             None,
         ),
-        Effect::Create(resource) => {
+        PlanAction::Create(resource) => {
             if let Some(replacement) = replacement {
                 (
                     resource_label(
@@ -638,7 +753,7 @@ fn node_from_effect(
                 )
             }
         }
-        Effect::ResumeCreate {
+        PlanAction::ResumeCreate {
             resource,
             started_at: _,
         } => (
@@ -652,7 +767,7 @@ fn node_from_effect(
             Vec::new(),
             Some("resume create".to_string()),
         ),
-        Effect::Update {
+        PlanAction::Update {
             from: _,
             identifier: _,
             to,
@@ -668,7 +783,7 @@ fn node_from_effect(
             changed_attributes.clone(),
             None,
         ),
-        Effect::Delete {
+        PlanAction::Delete {
             id,
             identifier: _,
             generation,
@@ -688,28 +803,32 @@ fn node_from_effect(
             Vec::new(),
             (!generation.is_current()).then(|| "deposed generation".to_string()),
         ),
-        Effect::Import { id, identifier: _ } => (
+        PlanAction::Import { id, identifier: _ } => (
             id.identity_str().to_string(),
             id.display_type(),
             EffectKind::Import,
             Vec::new(),
             None,
         ),
-        Effect::Remove { id } => (
+        PlanAction::Remove { id } => (
             id.identity_str().to_string(),
             id.display_type(),
             EffectKind::Remove,
             Vec::new(),
             Some("remove from state".to_string()),
         ),
-        Effect::Move { from, to, .. } => (
+        PlanAction::Move {
+            from,
+            to,
+            origin: _,
+        } => (
             to.identity_str().to_string(),
             to.display_type(),
             EffectKind::Move,
             Vec::new(),
             Some(format!("from {from}")),
         ),
-        Effect::ReleaseListKeys {
+        PlanAction::ReleaseListKeys {
             id,
             attribute,
             key_field: _,
@@ -725,7 +844,7 @@ fn node_from_effect(
                 if keys.len() == 1 { "" } else { "s" }
             )),
         ),
-        Effect::Wait {
+        PlanAction::Wait {
             id,
             target_id,
             until: _,
@@ -740,14 +859,14 @@ fn node_from_effect(
             Vec::new(),
             None,
         ),
-        Effect::DeferredCreate(payload) => (
+        PlanAction::DeferredCreate(payload) => (
             deferred_label(&payload.template),
             payload.id().display_type(),
             EffectKind::DeferredCreate,
             Vec::new(),
             deferred_after_note(&payload.template),
         ),
-        Effect::DeferredReplace(payload) => (
+        PlanAction::DeferredReplace(payload) => (
             deferred_label(&payload.template),
             payload.id().display_type(),
             EffectKind::DeferredReplace,
@@ -792,28 +911,66 @@ fn deferred_after_note(
     })
 }
 
-fn effect_anonymous_discriminator(effect: &Effect) -> Option<String> {
+fn effect_anonymous_discriminator(effect: &PlanAction) -> Option<String> {
     let (binding, id) = match effect {
-        Effect::Read { resource } => (
+        PlanAction::DeferredRead { resource } => (
             resource.binding.as_ref().map(|binding| binding.as_str()),
             &resource.id,
         ),
-        Effect::Create(resource) | Effect::ResumeCreate { resource, .. } => (
+        PlanAction::Create(resource)
+        | PlanAction::ResumeCreate {
+            resource,
+            started_at: _,
+        } => (
             resource.binding.as_ref().map(|binding| binding.as_str()),
             &resource.id,
         ),
-        Effect::Update { to, .. } => (to.binding.as_ref().map(|binding| binding.as_str()), &to.id),
-        Effect::Delete { binding, id, .. } => (
+        PlanAction::Update {
+            to,
+            from: _,
+            identifier: _,
+            changed_attributes: _,
+        } => (to.binding.as_ref().map(|binding| binding.as_str()), &to.id),
+        PlanAction::Delete {
+            binding,
+            id,
+            identifier: _,
+            generation: _,
+            directives: _,
+            dependencies: _,
+            explicit_dependencies: _,
+            blocked_by_updates: _,
+        } => (
             binding.as_ref().map(|binding| binding.as_str()),
             id.as_inner(),
         ),
-        Effect::ReleaseListKeys { id, .. } => (None, id.as_inner()),
-        Effect::Import { .. }
-        | Effect::Remove { .. }
-        | Effect::Move { .. }
-        | Effect::Wait { .. }
-        | Effect::DeferredCreate(_)
-        | Effect::DeferredReplace(_) => return None,
+        PlanAction::ReleaseListKeys {
+            id,
+            attribute: _,
+            key_field: _,
+            keys: _,
+        } => (None, id.as_inner()),
+        PlanAction::Import {
+            id: _,
+            identifier: _,
+        }
+        | PlanAction::Remove { id: _ }
+        | PlanAction::Move {
+            from: _,
+            to: _,
+            origin: _,
+        }
+        | PlanAction::Wait {
+            id: _,
+            target_id: _,
+            until: _,
+            until_surface: _,
+            timeout: _,
+            interval: _,
+            explicit_dependencies: _,
+        }
+        | PlanAction::DeferredCreate(_)
+        | PlanAction::DeferredReplace(_) => return None,
     };
     resource_anonymous_discriminator(binding, id)
 }
@@ -1283,7 +1440,7 @@ mod tests {
         unresolved_resources: &[UnresolvedResource],
         summary: &PlanChangeSummary,
     ) -> GraphModel {
-        let plan = crate::test_support::admit_fixture_plan(plan, None);
+        let plan = crate::test_support::classify_fixture_plan(plan, None);
         build_model(input(
             &plan.schedule(&Default::default()),
             desired_resources,
@@ -1293,7 +1450,7 @@ mod tests {
     }
 
     fn input<'a>(
-        scheduled: &'a carina_core::replacement::ScheduledPlan<'a>,
+        scheduled: &'a carina_core::classified_plan::ClassifiedSchedule<'a>,
         desired_resources: &'a [ResolvedResource],
         unresolved_resources: &'a [UnresolvedResource],
         summary: &'a PlanChangeSummary,
@@ -1370,7 +1527,7 @@ mod tests {
                 .expect("ignore_changes path resolves");
 
         let effect = dependency_only_create(&resource);
-        let Effect::Create(shell) = effect else {
+        let PlanAction::Create(shell) = effect else {
             panic!("dependency shell must be a create effect");
         };
 
@@ -1443,14 +1600,16 @@ mod tests {
             }
             plan.add(cleanup);
             let summary = PlanChangeSummary::new(
-                &plan,
+                &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
                 &[],
                 &crate::plan_summary::resolved_deferred_for_for_test([]),
                 &[],
             );
             let admitted = plan.admit(&schemas).unwrap();
+            let classified =
+                carina_core::classified_plan::ClassifiedPlan::for_test_admitted(&admitted);
             let scheduled =
-                admitted.schedule(&HashMap::from([(id, Current::CreateInFlight(pending))]));
+                classified.schedule(&HashMap::from([(id, Current::CreateInFlight(pending))]));
             let model = build_model(input(&scheduled, &[], &[], &summary));
             let (from, to) = if identified { (0, 1) } else { (1, 0) };
             assert_eq!(model.ordering_edges.len(), 1);
@@ -1496,7 +1655,7 @@ mod tests {
             &desired,
             &unresolved,
             &PlanChangeSummary::new(
-                &plan,
+                &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
                 &[],
                 &crate::plan_summary::resolved_deferred_for_for_test([]),
                 &[],
@@ -1526,7 +1685,7 @@ mod tests {
             &desired,
             &unresolved,
             &PlanChangeSummary::new(
-                &plan,
+                &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
                 &[],
                 &crate::plan_summary::resolved_deferred_for_for_test([]),
                 &[],
@@ -1560,7 +1719,7 @@ mod tests {
             &desired,
             &unresolved,
             &PlanChangeSummary::new(
-                &plan,
+                &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
                 &[],
                 &crate::plan_summary::resolved_deferred_for_for_test([]),
                 &[],
@@ -1587,7 +1746,8 @@ mod tests {
             ForBinding::Simple("item".to_string()),
             Resource::new("test.Widget", "widgets"),
         );
-        let effect = Effect::DeferredCreate(crate::test_support::compiled_loop(Box::new(template)));
+        let effect =
+            PlanAction::DeferredCreate(crate::test_support::compiled_loop(Box::new(template)));
 
         let node = node_from_effect(0, &effect, None, None);
 
@@ -1684,7 +1844,7 @@ mod tests {
             &desired,
             &unresolved,
             &PlanChangeSummary::new(
-                &plan,
+                &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
                 &[],
                 &crate::plan_summary::resolved_deferred_for_for_test([]),
                 &[],
@@ -1709,7 +1869,7 @@ mod tests {
             &[],
             &[],
             &PlanChangeSummary::new(
-                &plan,
+                &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
                 &[],
                 &crate::plan_summary::resolved_deferred_for_for_test([]),
                 &[],
@@ -1745,7 +1905,7 @@ mod tests {
             &desired,
             &unresolved,
             &PlanChangeSummary::new(
-                &plan,
+                &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
                 &[],
                 &crate::plan_summary::resolved_deferred_for_for_test([]),
                 &[],
@@ -1766,7 +1926,7 @@ mod tests {
             crate::fixture_plan::build_plan_from_fixture_name(&runtime, "replace_create_only")
                 .expect("fixture mock inputs must be valid");
         let model = build_model(PlanImageInput {
-            scheduled: &crate::test_support::admit_fixture_plan(
+            scheduled: &crate::test_support::classify_fixture_plan(
                 &fixture.plan,
                 Some(&fixture.schemas),
             )
@@ -1777,7 +1937,7 @@ mod tests {
             expansion_trace: None,
             state: None,
             summary: &PlanChangeSummary::new(
-                &fixture.plan,
+                &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&fixture.plan),
                 &[],
                 &fixture.deferred_for_expressions,
                 &[],
@@ -1825,7 +1985,7 @@ mod tests {
             &[],
             &[],
             &PlanChangeSummary::new(
-                &plan,
+                &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
                 &[],
                 &crate::plan_summary::resolved_deferred_for_for_test([]),
                 &[],
@@ -1873,11 +2033,12 @@ mod tests {
         let model = build_model(PlanImageInput {
             expansion_trace: Some(&trace),
             ..input(
-                &crate::test_support::admit_fixture_plan(&plan, None).schedule(&Default::default()),
+                &crate::test_support::classify_fixture_plan(&plan, None)
+                    .schedule(&Default::default()),
                 &desired,
                 &unresolved,
                 &PlanChangeSummary::new(
-                    &plan,
+                    &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
                     &[],
                     &crate::plan_summary::resolved_deferred_for_for_test([]),
                     &[],
@@ -1930,11 +2091,12 @@ mod tests {
         let model = build_model(PlanImageInput {
             expansion_trace: Some(&trace),
             ..input(
-                &crate::test_support::admit_fixture_plan(&plan, None).schedule(&Default::default()),
+                &crate::test_support::classify_fixture_plan(&plan, None)
+                    .schedule(&Default::default()),
                 &desired,
                 &unresolved,
                 &PlanChangeSummary::new(
-                    &plan,
+                    &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
                     &[],
                     &crate::plan_summary::resolved_deferred_for_for_test([]),
                     &[],
@@ -1963,7 +2125,7 @@ mod tests {
         )
         .expect("fixture mock inputs must be valid");
         let model = build_model(PlanImageInput {
-            scheduled: &crate::test_support::admit_fixture_plan(
+            scheduled: &crate::test_support::classify_fixture_plan(
                 &fixture.plan,
                 Some(&fixture.schemas),
             )
@@ -1974,7 +2136,7 @@ mod tests {
             expansion_trace: Some(&fixture.expansion_trace),
             state: None,
             summary: &PlanChangeSummary::new(
-                &fixture.plan,
+                &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&fixture.plan),
                 &[],
                 &fixture.deferred_for_expressions,
                 &[],

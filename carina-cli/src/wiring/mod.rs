@@ -256,13 +256,19 @@ impl fmt::Debug for PlannedPlan {
 
 /// Opaque execution evidence retained by a planned outcome. Output consumers
 /// can extract this wrapper but cannot reach raw Update observations through it.
-pub struct PlannedExecutionPlan(Box<carina_core::input_rules::InputCheckedPlan>);
+pub struct PlannedExecutionPlan(
+    Box<carina_core::input_rules::InputCheckedPlan>,
+    Box<carina_core::classified_plan::ClassifiedPlan>,
+);
 impl fmt::Debug for PlannedExecutionPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("PlannedExecutionPlan(<execution>)")
     }
 }
 impl PlannedExecutionPlan {
+    pub(crate) fn classified(&self) -> &carina_core::classified_plan::ClassifiedPlan {
+        &self.1
+    }
     pub(crate) fn checked(&self) -> &carina_core::input_rules::InputCheckedPlan {
         &self.0
     }
@@ -271,12 +277,27 @@ impl PlannedExecutionPlan {
         *self.0
     }
 }
+#[cfg(test)]
 impl From<Box<carina_core::input_rules::InputCheckedPlan>> for PlannedExecutionPlan {
     fn from(plan: Box<carina_core::input_rules::InputCheckedPlan>) -> Self {
-        Self(plan)
+        let classified = carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan);
+        Self(plan, Box::new(classified))
     }
 }
 impl PlannedPlan {
+    pub(crate) fn classified(&self) -> &carina_core::classified_plan::ClassifiedPlan {
+        match self {
+            Self::Rendered {
+                plan,
+                display: _display,
+                references: _references,
+            } => plan.classified(),
+            Self::Unrendered {
+                plan,
+                references: _references,
+            } => plan.classified(),
+        }
+    }
     pub(crate) fn checked(&self) -> &carina_core::input_rules::InputCheckedPlan {
         match self {
             Self::Rendered { plan, .. } | Self::Unrendered { plan, .. } => plan.checked(),
@@ -346,7 +367,10 @@ impl PlanOutcome {
     }
     #[cfg(test)]
     pub(crate) fn summary(&self) -> carina_core::plan::PlanSummary {
-        self.as_plan().summary()
+        match self {
+            Self::Planned(plan) => plan.classified().summary(),
+            Self::Diagnostics(_diagnostics) => carina_core::plan::PlanSummary::default(),
+        }
     }
     pub(crate) fn mutation_count(&self) -> usize {
         self.as_plan().mutation_count()
@@ -374,6 +398,7 @@ pub(crate) async fn prepare_plan_outcome(
     preparation: &mut carina_core::references::ReferencePreparation,
     row_request: RowRequest,
     managed_current: &HashMap<ResourceId, Current>,
+    data_source_values: &DataSourceValues,
     state_file: &carina_state::ObservedStateFile,
     schemas: &SchemaRegistry,
     input_types: &carina_core::input_rules::InputTypeContext,
@@ -392,26 +417,39 @@ pub(crate) async fn prepare_plan_outcome(
             }));
         }
     };
+    let historical = crate::commands::plan::collect_historical_display_attributes_with_reads(
+        &plan,
+        managed_current,
+        state_file,
+        data_source_values,
+    )?;
+    let executable_values = data_source_values.clone().into_executable()?;
+    let classified = carina_core::classified_plan::ClassifiedPlan::from_checked(
+        &plan,
+        &executable_values,
+        &historical,
+    )?;
     let planned = match row_request {
         RowRequest::Render(detail) => {
-            let historical = crate::commands::plan::collect_historical_display_attributes(
-                &plan,
-                managed_current,
-                state_file,
-            )?;
             let display = preparation
                 .display(
-                    &plan, &planning, historical, detail, schemas, explicit, provider,
+                    &classified,
+                    &planning,
+                    historical,
+                    detail,
+                    schemas,
+                    explicit,
+                    provider,
                 )
                 .await?;
             PlannedPlan::Rendered {
-                plan: Box::new(plan).into(),
+                plan: PlannedExecutionPlan(Box::new(plan), Box::new(classified)),
                 display: Box::new(display.value),
                 references: display.references,
             }
         }
         RowRequest::None => PlannedPlan::Unrendered {
-            plan: Box::new(plan).into(),
+            plan: PlannedExecutionPlan(Box::new(plan), Box::new(classified)),
             references: planning,
         },
     };
@@ -490,7 +528,7 @@ impl PlanContext {
                 deleted: &std::collections::HashMap::new(),
                 plan: self.plan.as_plan(),
                 current: &self.managed_current,
-                reads: &self.data_source_values,
+                reads: self.data_source_values.observed_reads(),
             })
     }
 }
@@ -10295,7 +10333,7 @@ struct ManagedCurrentView<'a> {
 }
 
 impl<'a> ManagedCurrentView<'a> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn base(base: &'a HashMap<ResourceId, Current>) -> Self {
         Self {
             base,
@@ -10930,7 +10968,7 @@ fn data_source_refresh_bindings_from_refs(
 /// Test-facing adapter for the production phase-2 classifier. The returned map
 /// is keyed by data-source id; an empty input-details vector is valid when
 /// parsing folded the value but retained `dependency_bindings`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn classify_apply_time_data_source_read_inputs<S>(
     data_sources: &[DataSource<S>],
     managed: &[Resource],
