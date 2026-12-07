@@ -263,17 +263,17 @@ fn completed_reads_case4_new_upstream_stays_deferred() {
 #[test]
 fn completed_reads_deferred_only_plan_preserves_base_detailed_exitcode() {
     let scenario = Scenario::new("reads_deferred");
+    scenario.edit(
+        "main.crn",
+        "mock.test.resource { name = \"c-${q.names[0]}\" }",
+        "",
+    );
     scenario.apply();
     let mut seed = scenario.seed();
     for attributes in seed["states"].as_object_mut().unwrap().values_mut() {
         attributes.as_object_mut().unwrap().remove("identifier");
     }
     scenario.write_seed(&seed);
-    scenario.edit(
-        "main.crn",
-        "mock.test.resource { name = \"c-${q.names[0]}\" }",
-        "mock.test.resource { name = \"c-n1\" }",
-    );
     let json = scenario.json();
     let effects = json["plan"]["effects"].as_array().unwrap();
     assert_eq!(effects.len(), 1, "{json}");
