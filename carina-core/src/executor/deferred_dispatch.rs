@@ -6,7 +6,10 @@ use crate::parser::{
     CompiledDeferredForExpression as DeferredForExpression, DeferredForExpansionError,
     DeferredForTarget, ShapeMismatch,
 };
-use crate::resource::{AccessPath, DeferredValue, ResolvedResourceError, ResourceId, Value};
+use crate::resource::{
+    AbsoluteBindingAddress, AccessPath, DeferredValue, LoopSlot, NoPlaceholder,
+    ResolvedResourceError, ResourceId, Value,
+};
 #[cfg(test)]
 use crate::schema::SchemaRegistry;
 
@@ -48,6 +51,24 @@ pub enum DeferredCreateFailure {
         expression: String,
         incomplete_producers: Vec<String>,
         candidates: Vec<String>,
+    },
+    /// The iterable evaluated successfully to a scalar rather than a collection.
+    IterableNotCollection {
+        file: Option<String>,
+        line: usize,
+        binding: Box<DeferredForTarget>,
+        expression: String,
+        expected: &'static str,
+        got: String,
+    },
+    /// Evaluation failed, so retrying a pending producer cannot resolve it.
+    IterableEvaluationFailed {
+        file: Option<String>,
+        line: usize,
+        binding: Box<DeferredForTarget>,
+        expression: String,
+        candidates: Vec<String>,
+        error: Box<crate::resource::knowledge::KnowledgeError>,
     },
     /// The iterable attribute exists but is not a collection shape supported
     /// by deferred-for expansion.
@@ -199,12 +220,38 @@ impl std::fmt::Display for DeferredCreateFailure {
                 expression,
                 candidates: _candidates,
                 mismatch,
+            } => fmt_deferred_for_shape_mismatch(
+                formatter,
+                deferred_for_failure_prefix(file.as_deref(), *line, binding),
+                expression,
+                mismatch.expected_kind(),
+                mismatch.got_kind(),
+            ),
+            DeferredCreateFailure::IterableNotCollection {
+                file,
+                line,
+                binding,
+                expression,
+                expected,
+                got,
+            } => fmt_deferred_for_shape_mismatch(
+                formatter,
+                deferred_for_failure_prefix(file.as_deref(), *line, binding),
+                expression,
+                expected,
+                got,
+            ),
+            DeferredCreateFailure::IterableEvaluationFailed {
+                file,
+                line,
+                binding,
+                expression,
+                candidates: _candidates,
+                error: _error,
             } => write!(
                 formatter,
-                "{}`{expression}` is a {}, expected {}",
+                "{}`{expression}` could not be evaluated",
                 deferred_for_failure_prefix(file.as_deref(), *line, binding),
-                mismatch.got_kind(),
-                mismatch.expected_kind(),
             ),
             DeferredCreateFailure::IterableUnknown {
                 file,
@@ -275,6 +322,19 @@ impl std::fmt::Display for DeferredCreateFailure {
     }
 }
 
+fn fmt_deferred_for_shape_mismatch(
+    formatter: &mut std::fmt::Formatter<'_>,
+    prefix: String,
+    expression: &str,
+    expected: &str,
+    got: &str,
+) -> std::fmt::Result {
+    write!(
+        formatter,
+        "{prefix}expected a {expected} for `{expression}`, got {got}",
+    )
+}
+
 fn deferred_for_failure_prefix(
     file: Option<&str>,
     line: usize,
@@ -308,6 +368,7 @@ impl std::error::Error for DeferredCreateFailure {
             Self::ProviderConfig { error } => Some(error),
             Self::EnumCanonicalization { error } => Some(error),
             Self::AnonymousIdentity { error } => Some(error),
+            Self::IterableEvaluationFailed { error, .. } => Some(error.as_ref()),
             Self::IterableAbsent {
                 file: _file,
                 line: _line,
@@ -325,6 +386,14 @@ impl std::error::Error for DeferredCreateFailure {
                 incomplete_producers: _incomplete_producers,
                 candidates: _candidates,
             } => None,
+            Self::IterableNotCollection {
+                file: _file,
+                line: _line,
+                binding: _binding,
+                expression: _expression,
+                expected: _expected,
+                got: _got,
+            } => None,
             Self::ShapeMismatch {
                 file: _file,
                 line: _line,
@@ -338,6 +407,60 @@ impl std::error::Error for DeferredCreateFailure {
                 occupied_by: _occupied_by,
             } => None,
         }
+    }
+}
+
+fn require_deferred_iterable<'a, S, D>(
+    template: &crate::parser::DeferredForExpression<
+        S,
+        NoPlaceholder,
+        LoopSlot,
+        AbsoluteBindingAddress,
+        D,
+    >,
+    classified: crate::resource::knowledge::Classification<'a>,
+    expression: &str,
+    incomplete_producers: &[String],
+    candidates: &[String],
+) -> Result<crate::resource::knowledge::PlanIterable<'a>, DeferredCreateFailure> {
+    use crate::resource::knowledge::{Classification, PlanIterable};
+
+    let evaluation_failed = |error| DeferredCreateFailure::IterableEvaluationFailed {
+        file: template.file().map(str::to_owned),
+        line: template.line(),
+        binding: Box::new(template.target().clone()),
+        expression: expression.to_owned(),
+        candidates: candidates.to_vec(),
+        error: Box::new(error),
+    };
+    match classified {
+        Classification::Known(value) => PlanIterable::from_known(value.clone()).ok_or_else(|| {
+            DeferredCreateFailure::IterableNotCollection {
+                file: template.file().map(str::to_owned),
+                line: template.line(),
+                binding: Box::new(template.target().clone()),
+                expression: expression.to_owned(),
+                expected: match &template.binding {
+                    crate::parser::ForBinding::Map(_, _) => "map",
+                    crate::parser::ForBinding::Simple(_)
+                    | crate::parser::ForBinding::Indexed(_, _) => "list",
+                },
+                got: crate::validation::typecheck::value_kind_name(&value.to_value())
+                    .to_ascii_lowercase(),
+            }
+        }),
+        Classification::ShapeKnown(value) => {
+            PlanIterable::from_shape(value).map_err(evaluation_failed)
+        }
+        Classification::Failed(value) => Err(evaluation_failed(value.error())),
+        Classification::Pending(_) => Err(DeferredCreateFailure::IterableUnknown {
+            file: template.file().map(str::to_owned),
+            line: template.line(),
+            binding: Box::new(template.target().clone()),
+            expression: expression.to_owned(),
+            incomplete_producers: incomplete_producers.to_vec(),
+            candidates: candidates.to_vec(),
+        }),
     }
 }
 
@@ -448,52 +571,13 @@ pub(super) fn materialize_deferred_create<
             ),
         })?;
     let require_iterable = |classified| {
-        Ok(match classified {
-            crate::resource::knowledge::Classification::Known(value) => {
-                crate::resource::knowledge::PlanIterable::from_known(value).ok_or_else(|| {
-                    DeferredCreateFailure::IterableUnknown {
-                        file: template.file().map(str::to_owned),
-                        line: template.line(),
-                        binding: Box::new(template.target().clone()),
-                        expression: expression.clone(),
-                        incomplete_producers: incomplete_producers.clone(),
-                        candidates: candidates.clone(),
-                    }
-                })?
-            }
-            crate::resource::knowledge::Classification::ShapeKnown(value) => {
-                crate::resource::knowledge::PlanIterable::from_shape(value).map_err(|_| {
-                    DeferredCreateFailure::IterableUnknown {
-                        file: template.file().map(str::to_owned),
-                        line: template.line(),
-                        binding: Box::new(template.target().clone()),
-                        expression: expression.clone(),
-                        incomplete_producers: incomplete_producers.clone(),
-                        candidates: candidates.clone(),
-                    }
-                })?
-            }
-            crate::resource::knowledge::Classification::Failed(_) => {
-                return Err(DeferredCreateFailure::IterableUnknown {
-                    file: template.file().map(str::to_owned),
-                    line: template.line(),
-                    binding: Box::new(template.target().clone()),
-                    expression: expression.clone(),
-                    incomplete_producers: incomplete_producers.clone(),
-                    candidates: candidates.clone(),
-                });
-            }
-            crate::resource::knowledge::Classification::Pending(_) => {
-                return Err(DeferredCreateFailure::IterableUnknown {
-                    file: template.file().map(str::to_owned),
-                    line: template.line(),
-                    binding: Box::new(template.target().clone()),
-                    expression: expression.clone(),
-                    incomplete_producers: incomplete_producers.clone(),
-                    candidates: candidates.clone(),
-                });
-            }
-        })
+        require_deferred_iterable(
+            template,
+            classified,
+            &expression,
+            &incomplete_producers,
+            &candidates,
+        )
     };
     let members = match template.target() {
         DeferredForTarget::Bound(bound) => {
@@ -774,7 +858,7 @@ mod tests {
         crate::parser::DeferredForExpression::new(
             None,
             1,
-            "for (_, account) in (up.accounts ?? [])".to_string(),
+            "for (_, account) in up.accounts ?? []".to_string(),
             crate::parser::DeferredForTarget::bound(
                 crate::resource::absolute_binding_address_for_test("children"),
             )
@@ -1483,7 +1567,7 @@ mod tests {
     fn deferred_for_shape_failure_uses_authored_iterable() {
         let mut template = coalesced_template();
         template.binding = ForBinding::Map("key".into(), "account".into());
-        template.header = "for key, account in (up.accounts ?? [])".into();
+        template.header = "for key, account in up.accounts ?? []".into();
         let mut bindings = ResolvedBindings::default();
         bindings.set_with_completeness(
             "up",
@@ -1503,8 +1587,121 @@ mod tests {
         ));
         assert_eq!(
             error.to_string(),
-            "line 1: cannot create the resources of `children`: `(up.accounts ?? [])` is a list, expected map",
+            "line 1: cannot create the resources of `children`: expected a map for `up.accounts ?? []`, got list",
         );
+    }
+
+    #[test]
+    fn deferred_for_known_scalar_reports_its_kind_without_retry_advice() {
+        use std::error::Error;
+
+        for (scalar, got) in [
+            (ConcreteValue::String("account".into()), "string"),
+            (ConcreteValue::Int(7), "int"),
+            (ConcreteValue::Float(crate::finite(1.5)), "float"),
+            (ConcreteValue::Bool(true), "bool"),
+            (
+                ConcreteValue::EnumIdentifier(crate::resource::RawEnumIdentifier::parse(
+                    "test.Mode.active",
+                )),
+                "enum",
+            ),
+            (
+                ConcreteValue::Duration(std::time::Duration::from_secs(1)),
+                "duration",
+            ),
+        ] {
+            for (binding, expected) in [
+                (ForBinding::Simple("account".into()), "list"),
+                (ForBinding::Indexed("_".into(), "account".into()), "list"),
+                (ForBinding::Map("key".into(), "account".into()), "map"),
+            ] {
+                let mut template = coalesced_template();
+                template.binding = binding;
+                let mut bindings = ResolvedBindings::default();
+                bindings.set_with_completeness(
+                    "up",
+                    HashMap::from([("accounts".into(), Value::Concrete(scalar.clone()))]),
+                    BindingValueSource::Local,
+                    BindingCompleteness::Complete,
+                );
+
+                let error = materialize_for_test(&template, &bindings)
+                    .expect_err("a known scalar cannot supply loop members");
+                assert!(
+                    matches!(&error, DeferredCreateFailure::IterableNotCollection { .. }),
+                    "{error:?}",
+                );
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "line 1: cannot create the resources of `children`: expected a {expected} for `up.accounts ?? []`, got {got}",
+                    ),
+                );
+                assert!(error.source().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_for_failed_iterable_preserves_evaluation_source() {
+        use crate::resource::knowledge::{Classification, KnowledgeContext, KnowledgeError};
+        use std::error::Error;
+
+        let failed = Value::Deferred(DeferredValue::Unavailable {
+            name: crate::builtins::BuiltinFunction::env,
+            args: Vec::new(),
+            reason: crate::resource::UnavailableReason::from_builtin_error(
+                "already attempted".into(),
+            ),
+            source_line: 0.into(),
+        });
+        for (iterable, expression, expected_classification) in [
+            (failed.clone(), "env('FAILED_ITERABLE')", "failed"),
+            (
+                Value::Concrete(ConcreteValue::List(vec![failed])),
+                "[env('FAILED_ITERABLE')]",
+                "shape known",
+            ),
+        ] {
+            let mut template = coalesced_template();
+            template.header = format!("for (_, account) in {expression}");
+            template.iterable = iterable;
+            let bindings = ResolvedBindings::default();
+            let classified = template
+                .iterable
+                .knowledge(&KnowledgeContext::apply(&bindings))
+                .unwrap()
+                .into_classification();
+            let classification = match &classified {
+                Classification::Failed(_) => "failed",
+                Classification::ShapeKnown(_) => "shape known",
+                other => panic!("expected failure evidence, got {other:?}"),
+            };
+            assert_eq!(classification, expected_classification);
+            // The resolver rejects these failures earlier; exercise the same
+            // classification consumer used by materialization directly.
+            let error = require_deferred_iterable(&template, classified, expression, &[], &[])
+                .err()
+                .expect("failed evaluation cannot supply loop members");
+            assert!(matches!(
+                &error,
+                DeferredCreateFailure::IterableEvaluationFailed { .. }
+            ));
+            let source = error
+                .source()
+                .expect("evaluation failure retains its typed source");
+            assert!(matches!(
+                source.downcast_ref::<KnowledgeError>(),
+                Some(KnowledgeError::Unavailable { name, .. }) if name == "env",
+            ));
+            assert_eq!(
+                crate::executor::render_error_chain(&error),
+                format!(
+                    "line 1: cannot create the resources of `children`: `{expression}` could not be evaluated\ncaused by: env(): already attempted",
+                ),
+            );
+        }
     }
 
     #[test]
@@ -1609,7 +1806,7 @@ mod tests {
     #[test]
     fn deferred_iterable_error_reports_every_candidate_reference() {
         let mut template = coalesced_template();
-        template.header = "for (_, account) in (primary.items ?? fallback.items)".into();
+        template.header = "for (_, account) in primary.items ?? fallback.items".into();
         template.iterable = Value::Deferred(DeferredValue::Coalesce {
             value: Box::new(Value::root_resource_ref("primary", "items", vec![])),
             default: Box::new(Value::root_resource_ref("fallback", "items", vec![])),
@@ -1627,7 +1824,7 @@ mod tests {
         let message = error.to_string();
         assert_eq!(
             message,
-            "line 1: cannot create the resources of `children`: `(primary.items ?? fallback.items)` is not known yet. Run apply again to create them.",
+            "line 1: cannot create the resources of `children`: `primary.items ?? fallback.items` is not known yet. Run apply again to create them.",
         );
     }
 }

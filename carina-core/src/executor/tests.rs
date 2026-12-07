@@ -12259,7 +12259,7 @@ async fn apply_time_deferred_create_emits_failed_on_shape_mismatch() {
     assert_eq!(result.failure_count(), 1);
     assert!(observer.events().iter().any(|event| {
         event.contains("failed:test.validation_records")
-            && event.contains("expected list")
+            && event.contains("expected a list for")
             && event.contains("got map")
     }));
 }
