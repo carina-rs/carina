@@ -16,6 +16,77 @@ fn test_github_source(value: &str) -> carina_core::provider_source::GithubSource
 
 use super::*;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn upstream_graph_validation_and_backend_loading_share_pinned_sources() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, count) in [("original", 42), ("replacement", 99)] {
+        let source = root.path().join(name);
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("exports.crn"), "exports { count: Int = 1 }\n").unwrap();
+        std::fs::write(
+            source.join("backend.crn"),
+            "backend local { path = 'carina.state.json' }\n",
+        )
+        .unwrap();
+        let mut state = carina_state::StateFile::new();
+        state.insert_export_json_for_test("count", serde_json::json!(count));
+        std::fs::write(
+            source.join("carina.state.json"),
+            serde_json::to_string(&state).unwrap(),
+        )
+        .unwrap();
+    }
+    let alias = root.path().join("alias");
+    std::os::unix::fs::symlink(root.path().join("original"), &alias).unwrap();
+    let project = root.path().join("down");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(
+        project.join("main.crn"),
+        "let prior = upstream_state { source = '../alias' }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("exports.crn"),
+        "exports { count: Int = prior.count }\n",
+    )
+    .unwrap();
+    let project = ResolvedPath::new(&project).unwrap();
+    let context =
+        carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+    let loaded = carina_core::config_loader::load_configuration_with_config(
+        &project,
+        &context,
+        &SchemaRegistry::new(),
+    )
+    .unwrap();
+    let runtime = crate::test_support::TestCommandRuntime::new();
+    let validated =
+        ProviderLoad::for_test_with_provider_phase(&runtime, Vec::new(), &loaded.parsed.providers)
+            .validate_evaluated_config(
+                loaded.parsed,
+                &project,
+                false,
+                &loaded.duplicate_declarations,
+            )
+            .unwrap();
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(root.path().join("replacement"), &alias).unwrap();
+    let inputs = crate::commands::plan::load_and_resolve_provider_configs(
+        &runtime,
+        validated.input_resources(),
+        &project,
+        &context,
+        validated.context().schemas(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        inputs.remote_bindings()["prior"]["count"],
+        Value::Concrete(ConcreteValue::Int(42))
+    );
+}
+
 #[test]
 fn prefix_pair_resolution_cannot_drop_a_deferred_finding() {
     let mut schemas = SchemaRegistry::new();
@@ -85,7 +156,7 @@ async fn issue_4304_3a_review2_read_only_validation_preserves_authored_defaults(
         .unwrap();
     let read_only = crate::commands::plan::load_and_resolve_read_only_provider_configs(
         &runtime,
-        validated.resources(),
+        validated.input_resources(),
         &project,
         &context,
         validated.context().schemas(),
@@ -94,7 +165,7 @@ async fn issue_4304_3a_review2_read_only_validation_preserves_authored_defaults(
     .unwrap();
     let desired = crate::commands::plan::load_and_resolve_provider_configs(
         &runtime,
-        validated.resources(),
+        validated.input_resources(),
         &project,
         &context,
         validated.context().schemas(),
@@ -2103,15 +2174,17 @@ fn settlement_includes_checks_from_binding_readiness() {
         &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
     )
     .unwrap();
+    let project = carina_core::paths::ResolvedPath::new(".").unwrap();
+    let sources = validation_upstream_sources(&parsed, &project, context.provider_context());
     let report = validation_report_with(
         &context,
         &HashMap::new(),
         &parsed,
-        &carina_core::paths::ResolvedPath::new(".").unwrap(),
+        &project,
         ValidationMode::Recovery,
         &[],
         crate::commands::ConfigNameResolution::EvaluatedOnly,
-        None,
+        sources.accepted(),
         |_parsed, catalog| {
             catalog.record(
                 &expected,

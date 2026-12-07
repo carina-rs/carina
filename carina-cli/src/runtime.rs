@@ -4,9 +4,8 @@ use crate::error::{AppError, CommandInputError};
 use crate::output_style::ColorMode;
 use crate::wiring::TrustedLocalGrantInputs;
 use carina_core::paths::{CanonicalPath, ResolvedPath};
-use carina_core::upstream_exports::{
-    ResolvedUpstreamSource, UpstreamSourceIdentity, UpstreamTypeAuthority,
-};
+use carina_core::upstream_exports::{ResolvedUpstreamSource, UpstreamTypeAuthority};
+use carina_core::upstream_graph::CheckedUpstreamSource;
 use carina_core::{EnvironmentSnapshot, UserDirs};
 use carina_provider_mock::ConfiguredBuiltinMock;
 use std::collections::{HashMap, HashSet};
@@ -99,7 +98,7 @@ impl CommandRuntime {
     /// cached. Holding this lock only covers synchronous parse/expansion.
     pub(crate) fn upstream_source(
         &self,
-        identity: &UpstreamSourceIdentity,
+        checked: &CheckedUpstreamSource,
         context: &carina_core::parser::ProviderContext,
         schemas: &carina_core::schema::SchemaRegistry,
     ) -> Result<Arc<ResolvedUpstreamSource>, AppError> {
@@ -110,7 +109,7 @@ impl CommandRuntime {
             .lock()
             .expect("upstream source cache");
         let sources = sources
-            .entry((identity.source().identity(), identity.binding().into()))
+            .entry((checked.source().identity(), checked.binding().into()))
             .or_default();
         if let Some((_, source)) = sources.iter().find(|(existing, _)| existing == &authority) {
             return Ok(Arc::clone(source));
@@ -119,7 +118,7 @@ impl CommandRuntime {
             carina_core::upstream_exports::UpstreamBootstrapContext::from_runtime(context);
         let source = Arc::new(
             carina_core::validation::deferred_types::TypeCheckSession::run(context, |session| {
-                identity.load(&bootstrap, session, schemas)
+                checked.load(&bootstrap, session, schemas)
             })
             .publish(&mut Vec::new())?,
         );

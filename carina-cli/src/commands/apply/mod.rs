@@ -966,22 +966,13 @@ async fn execute_rehydrated_saved_plan(
 /// produces incorrect cascade re-resolution.
 async fn verify_upstream_snapshot(
     wiring: &crate::wiring::WiringContext,
-    sources: &[crate::commands::plan::UpstreamSource],
+    sources: &carina_core::upstream_graph::CheckedUpstreamSources,
     snapshot: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, Value>>,
-    project_dir: &ResolvedPath,
     apply_target: ApplyTarget<'_>,
 ) -> Result<(), AppError> {
     let provider_context = wiring.provider_context().as_provider_context();
-    let states = sources
-        .iter()
-        .map(|source| ExpandedUpstreamState {
-            binding: source.binding.clone(),
-            source: source.source.clone(),
-        })
-        .collect::<Vec<_>>();
-    let checked = super::plan::check_upstream_sources(&states, project_dir, provider_context)?;
     let mut current = AdmittedRemoteBindings::new();
-    for edge in checked.iter() {
+    for edge in sources.iter() {
         let loaded = super::plan::load_checked_upstream_state(
             wiring.runtime(),
             edge,
@@ -1070,6 +1061,76 @@ mod upstream_snapshot_tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saved_upstream_snapshot_admission_and_verification_share_checked_source() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, declaration, value) in [
+            ("original", "count: Int = 42", serde_json::json!(42)),
+            (
+                "replacement",
+                "count: String = 'replacement'",
+                serde_json::json!("replacement"),
+            ),
+        ] {
+            let directory = root.path().join(name);
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::write(
+                directory.join("exports.crn"),
+                format!("exports {{ {declaration} }}\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                directory.join("backend.crn"),
+                "backend local { path = 'carina.state.json' }\n",
+            )
+            .unwrap();
+            let mut state = carina_state::StateFile::new();
+            state.insert_export_json_for_test("count", value);
+            std::fs::write(
+                directory.join("carina.state.json"),
+                serde_json::to_vec(&state).unwrap(),
+            )
+            .unwrap();
+        }
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(root.path().join("original"), &alias).unwrap();
+        let runtime = crate::test_support::TestCommandRuntime::new();
+        let wiring = crate::wiring::WiringContext::new_for_test(&runtime, vec![], &[]);
+        let context = wiring.provider_context().as_provider_context();
+        let sources = super::super::plan::check_upstream_sources(
+            &[ExpandedUpstreamState {
+                binding: carina_core::resource::absolute_binding_address_for_test("prior"),
+                source: "alias".into(),
+            }],
+            &ResolvedPath::new(root.path()).unwrap(),
+            context,
+        )
+        .unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(root.path().join("replacement"), &alias).unwrap();
+        let snapshot = BTreeMap::from([(
+            "prior".into(),
+            BTreeMap::from([("count".into(), Value::Concrete(ConcreteValue::Int(42)))]),
+        )]);
+        let target = ApplyTarget::Project(root.path());
+        let admitted = super::super::plan::admit_saved_upstream_snapshot(
+            &runtime,
+            &sources,
+            context,
+            wiring.schemas(),
+            &snapshot,
+            target,
+        )
+        .unwrap();
+        assert_eq!(
+            admitted["prior"]["count"],
+            Value::Concrete(ConcreteValue::Int(42))
+        );
+        verify_upstream_snapshot(&wiring, &sources, &snapshot, target)
+            .await
+            .unwrap();
+    }
     fn remote_bindings_for_test(
         bindings: BTreeMap<String, BTreeMap<String, Value>>,
     ) -> AdmittedRemoteBindings {
@@ -1153,15 +1214,20 @@ mod upstream_snapshot_tests {
         std::fs::create_dir(upstream.join("carina.state.json")).unwrap();
         let runtime = crate::test_support::TestCommandRuntime::new();
         let wiring = crate::wiring::WiringContext::new_for_test(&runtime, vec![], &[]);
-        let sources = [crate::commands::plan::UpstreamSource {
+        let sources = [ExpandedUpstreamState {
             binding: carina_core::resource::absolute_binding_address_for_test("orgs"),
             source: "upstream".into(),
         }];
+        let sources = super::super::plan::check_upstream_sources(
+            &sources,
+            &ResolvedPath::new(root.path()).unwrap(),
+            wiring.provider_context().as_provider_context(),
+        )
+        .unwrap();
         let error = verify_upstream_snapshot(
             &wiring,
             &sources,
             &std::collections::BTreeMap::new(),
-            &ResolvedPath::new(root.path()).unwrap(),
             ApplyTarget::Project(root.path()),
         )
         .await
@@ -2206,7 +2272,7 @@ async fn prepare_apply_storage(
                     // for the post-reconciliation lock-held resolution below.
                     let bootstrap_provider_inputs = load_apply_provider_inputs(
                         runtime,
-                        validated_config.resources().parsed(),
+                        validated_config.input_resources(),
                         base_dir,
                         &validated_config
                             .context()
@@ -2385,18 +2451,20 @@ fn reload_apply_configuration_after_bootstrap(
     )
 }
 
-async fn load_apply_provider_inputs<
-    E: carina_core::parser::ExportParamLike<
-            carina_core::resource::NoPlaceholder,
-            carina_core::resource::AbsoluteBindingAddress,
-        > + Clone,
->(
+async fn load_apply_provider_inputs<R>(
     runtime: &crate::runtime::CommandRuntime,
-    parsed: &carina_core::parser::ExpandedFile<E>,
+    parsed: &crate::wiring::ValidationReady<R>,
     base_dir: &ResolvedPath,
     provider_context: &ProviderContext,
     schemas: &carina_core::schema::SchemaRegistry,
-) -> Result<ResolvedProviderInputs, AppError> {
+) -> Result<ResolvedProviderInputs, AppError>
+where
+    R: crate::wiring::ProviderInputResources,
+    R::Exports: carina_core::parser::ExportParamLike<
+            carina_core::resource::NoPlaceholder,
+            carina_core::resource::AbsoluteBindingAddress,
+        > + Clone,
+{
     load_and_resolve_provider_configs(runtime, parsed, base_dir, provider_context, schemas).await
 }
 
@@ -2543,7 +2611,7 @@ async fn run_apply_locked_owned(
             let parsed = canonical_resources.parsed();
             let provider_inputs = load_apply_provider_inputs(
                 validated_config.context().runtime(),
-                parsed,
+                validated_config.input_resources(),
                 project_dir,
                 &validated_config
                     .context()
@@ -4329,9 +4397,21 @@ async fn run_apply_from_plan_locked_owned(
                 })?;
             let plan = checked_plan_file.plan();
 
-            // Admit upstream values before cleanup writes or binding installation.
+            // Walk once before admission, cleanup writes or confirmation, even
+            // when the saved plan has no changes. Keep these pinned sources for
+            // the post-confirmation state comparison too.
+            let upstream_states = rehydrated_plan_file.upstream_sources()
+                .iter()
+                .map(|source| ExpandedUpstreamState {
+                    binding: source.binding.clone(),
+                    source: source.source.clone(),
+                })
+                .collect::<Vec<_>>();
+            let checked_upstream_sources = super::plan::check_upstream_sources(
+                &upstream_states, source, wiring.provider_context().as_provider_context(),
+            )?;
             let upstream_snapshot = super::plan::admit_saved_upstream_snapshot(
-                wiring.runtime(), rehydrated_plan_file.upstream_sources(), source,
+                wiring.runtime(), &checked_upstream_sources,
                 wiring.provider_context().as_provider_context(), wiring.schemas(),
                 rehydrated_plan_file.upstream_snapshot(), apply_target,
             )?;
@@ -4492,12 +4572,11 @@ async fn run_apply_from_plan_locked_owned(
             // compare against the persisted snapshot; if any binding's
             // attribute map disagrees, fail rather than silently mixing
             // plan-time and apply-time values during cascade re-resolution.
-            if !rehydrated_plan_file.upstream_sources().is_empty() {
+            if !checked_upstream_sources.is_empty() {
                 verify_upstream_snapshot(
                     wiring,
-                    rehydrated_plan_file.upstream_sources(),
+                    &checked_upstream_sources,
                     rehydrated_plan_file.upstream_snapshot(),
-                    source,
                     apply_target,
                 )
                 .await?;

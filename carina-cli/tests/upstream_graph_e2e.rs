@@ -65,6 +65,29 @@ impl Fixture {
         self.project("cyc/z", &[("x", "../x")]);
     }
 
+    fn saved_upstream_plan(&self, has_changes: bool) {
+        self.project("up", &[]);
+        let down = self.project("down", &[("up", "../up")]);
+        fs::write(
+            down.join("main.crn"),
+            if has_changes {
+                "mock.test.resource { name = 'down' }\nexports { n: String = up.n }\n"
+            } else {
+                "exports { n: String = up.n }\n"
+            },
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "up"],
+            vec!["apply", "up", "--auto-approve"],
+            vec!["init", "down"],
+            vec!["plan", "down", "--out", "down/p.json"],
+        ] {
+            let output = self.run(&args);
+            assert!(output.status.success(), "{}", text(&output));
+        }
+    }
+
     fn assert_deps_error(&self, args: &[&str], messages: &[&str]) {
         let output = self.run(args);
         assert_eq!(output.status.code(), Some(1), "{}", text(&output));
@@ -334,6 +357,43 @@ fn deps_parse_failure_prevents_all_output() {
     let broken = f.project("broken", &[]);
     fs::write(broken.join("main.crn"), "let =\n").unwrap();
     f.assert_deps_error(&["deps", "ok", "broken", "--json"], &["broken/main.crn"]);
+}
+
+#[test]
+fn deps_failed_directory_is_reported_once_in_both_argument_orders() {
+    let f = Fixture::new();
+    let broken = f.project("broken", &[]);
+    fs::write(broken.join("main.crn"), "let =\n").unwrap();
+    f.project("down", &[("x", "../broken")]);
+    for directories in [["broken", "down"], ["down", "broken"]] {
+        f.assert_deps_error(
+            &["deps", directories[0], directories[1], "--json"],
+            &["broken/main.crn"],
+        );
+    }
+}
+
+#[test]
+fn deps_multiple_upstream_parse_failures_keep_each_snippet() {
+    let f = Fixture::new();
+    for name in ["first", "second"] {
+        let broken = f.project(name, &[]);
+        fs::write(broken.join("main.crn"), "let =\n").unwrap();
+    }
+    f.project("down", &[("first", "../first"), ("second", "../second")]);
+    let output = f.run(&["deps", "down", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(output.stdout.is_empty(), "{}", text(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for name in ["first", "second"] {
+        assert_eq!(
+            stderr.matches(&format!("{name}/main.crn")).count(),
+            1,
+            "{stderr}"
+        );
+    }
+    assert_eq!(stderr.matches("let =").count(), 2, "{stderr}");
+    assert_eq!(stderr.matches("^---").count(), 2, "{stderr}");
 }
 
 #[test]
@@ -613,6 +673,7 @@ fn source_resolution_errors_keep_the_io_cause_on_every_surface() {
         vec!["validate", "chain/c"],
         vec!["validate", "chain/c", "--json"],
         vec!["plan", "chain/c"],
+        vec!["apply", "chain/c", "--auto-approve"],
     ] {
         let output = f.run(&args);
         assert_eq!(output.status.code(), Some(1), "{}", text(&output));
@@ -631,18 +692,37 @@ fn source_resolution_errors_keep_the_io_cause_on_every_surface() {
             );
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if args[0] == "plan" {
-                // Plan's static export discovery reports this before admission.
-                assert!(
-                    stderr.contains("upstream_state `b`: failed to parse source `../b`:"),
+            assert_eq!(stderr.matches(message).count(), 1, "{stderr}");
+            assert!(stderr.contains(&cause), "{stderr}");
+            if args[0] != "deps" {
+                assert_eq!(
+                    stderr.matches("chain/c/up_b.crn:1:35:").count(),
+                    1,
                     "{stderr}"
                 );
-                assert!(!stderr.contains("does not exist"), "{stderr}");
-            } else {
-                assert_eq!(stderr.matches(message).count(), 1, "{stderr}");
             }
-            assert!(stderr.contains(&cause), "{stderr}");
         }
+    }
+}
+
+#[test]
+fn graph_load_errors_keep_declaration_locations_on_validate_and_plan() {
+    let f = Fixture::new();
+    let broken = f.project("broken", &[]);
+    fs::write(broken.join("main.crn"), "let =\n").unwrap();
+    f.project("down", &[("prior", "../broken")]);
+    let init = f.run(&["init", "down"]);
+    assert!(init.status.success(), "{}", text(&init));
+    for command in ["validate", "plan"] {
+        let output = f.run(&[command, "down"]);
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("down/up_prior.crn:1:39: upstream_state 'prior':"),
+            "{command}: {stderr}",
+        );
+        assert_eq!(stderr.matches("broken/main.crn").count(), 1, "{stderr}");
+        assert_eq!(stderr.matches("let =").count(), 1, "{stderr}");
     }
 }
 
@@ -678,4 +758,96 @@ fn apply_upstream_graph_cycle_before_state_writes() {
         "{stderr}"
     );
     assert!(!f.root().join("cyc/x/carina.state.json").exists());
+}
+
+#[test]
+fn saved_plan_apply_upstream_graph_cycle_before_confirmation_even_without_changes() {
+    for has_changes in [false, true] {
+        let f = Fixture::new();
+        f.saved_upstream_plan(has_changes);
+        fs::write(
+            f.root().join("up/up_down.crn"),
+            "let d = upstream_state { source = '../down' }\n",
+        )
+        .unwrap();
+        let message = "upstream_state cycle: down → up → down";
+        for args in [
+            vec!["validate", "down"],
+            vec!["plan", "down"],
+            vec!["apply", "down", "--auto-approve"],
+            vec!["apply", "down/p.json"],
+        ] {
+            let output = f.run(&args);
+            assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.matches(message).count(), 1, "{args:?}: {stderr}");
+            assert!(
+                !text(&output).contains("Do you want to"),
+                "{}",
+                text(&output)
+            );
+        }
+        assert!(!f.root().join("down/carina.state.json").exists());
+    }
+}
+
+#[test]
+fn saved_plan_apply_upstream_graph_missing_source_before_confirmation_even_without_changes() {
+    for has_changes in [false, true] {
+        let f = Fixture::new();
+        f.saved_upstream_plan(has_changes);
+        fs::remove_dir_all(f.root().join("up")).unwrap();
+        let message = "upstream_state 'up' in down: source '../up' does not exist";
+        for args in [
+            vec!["validate", "down"],
+            vec!["plan", "down"],
+            vec!["apply", "down", "--auto-approve"],
+            vec!["apply", "down/p.json"],
+        ] {
+            let output = f.run(&args);
+            assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let message = if args[0] == "validate" {
+                "upstream_state 'up': source '../up' does not exist"
+            } else {
+                message
+            };
+            assert_eq!(stderr.matches(message).count(), 1, "{args:?}: {stderr}");
+            assert!(
+                !text(&output).contains("Do you want to"),
+                "{}",
+                text(&output)
+            );
+        }
+        assert!(!f.root().join("down/carina.state.json").exists());
+    }
+}
+
+#[test]
+fn graph_load_errors_use_same_wording_with_and_without_declaration_location() {
+    let f = Fixture::new();
+    let broken = f.project("broken", &[]);
+    fs::write(broken.join("main.crn"), "let =\n").unwrap();
+    f.project("down", &[("prior", "../broken")]);
+    let init = f.run(&["init", "down"]);
+    assert!(init.status.success(), "{}", text(&init));
+    let deps = f.run(&["deps", "down", "--json"]);
+    assert_eq!(deps.status.code(), Some(1), "{}", text(&deps));
+    let unlocated = String::from_utf8_lossy(&deps.stderr);
+    let message = unlocated
+        .lines()
+        .find_map(|line| {
+            line.find("upstream_state 'prior':")
+                .map(|start| &line[start..])
+        })
+        .expect("the graph walk names the upstream binding");
+    for command in ["validate", "plan"] {
+        let output = f.run(&[command, "down"]);
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("down/up_prior.crn:1:39: {message}")),
+            "{command}: {stderr}"
+        );
+    }
 }

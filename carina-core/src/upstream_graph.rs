@@ -1,6 +1,6 @@
 //! Metadata-only upstream traversal. Only a successful walk can publish edges.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::paths::{CanonicalPath, ResolvedPath};
@@ -63,7 +63,7 @@ impl CheckedUpstreamSources {
 /// Direct sources whose directory metadata loaded successfully. Unlike
 /// `CheckedUpstreamSources`, this grants only static export discovery, never
 /// backend access: another branch or a transitive source may have failed.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AcceptedUpstreamSources(Vec<UpstreamSourceIdentity>);
 
 impl AcceptedUpstreamSources {
@@ -78,35 +78,84 @@ impl AcceptedUpstreamSources {
     }
 }
 
-/// A failed walk retains only discovery authority for accepted directories.
-/// Checked backend edges can be obtained only when every finding is absent.
-#[derive(Debug)]
+/// A report retains discovery authority for accepted directories. Backend
+/// authority requires every selected source's transitive walk to be successful.
+#[derive(Debug, Clone)]
 pub struct UpstreamSourcesReport {
     sources: AcceptedUpstreamSources,
     errors: Vec<UpstreamSourceFinding>,
+    checks: Vec<DirectSourceCheck>,
+}
+
+#[derive(Debug, Clone)]
+struct DirectSourceCheck {
+    binding: String,
+    sources: Vec<UpstreamSourceIdentity>,
+    errors: Vec<Arc<UpstreamGraphError>>,
 }
 
 /// The direct declaration that led the shared walk to a failure. Consumers
 /// can retain construction-time provider context even for a transitive error.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct UpstreamSourceFinding {
     binding: String,
-    error: UpstreamGraphError,
+    error: Arc<UpstreamGraphError>,
 }
 
 impl UpstreamSourceFinding {
     pub fn into_parts(self) -> (String, UpstreamGraphError) {
-        (self.binding, self.error)
+        (self.binding, self.error.as_ref().clone())
     }
 }
 
 impl UpstreamSourcesReport {
+    pub fn accepted(&self) -> &AcceptedUpstreamSources {
+        &self.sources
+    }
+
+    pub fn findings(&self) -> impl Iterator<Item = &UpstreamGraphError> {
+        self.errors.iter().map(|finding| finding.error.as_ref())
+    }
+
+    /// Select backend authority from this exact walk, retaining failures even
+    /// when a failed directory was first reached through another declaration.
+    pub fn checked_for(
+        &self,
+        mut selected: impl FnMut(&str) -> bool,
+    ) -> Result<CheckedUpstreamSources, Vec<UpstreamSourceFinding>> {
+        let mut sources = Vec::new();
+        let mut errors: Vec<UpstreamSourceFinding> = Vec::new();
+        for check in &self.checks {
+            if !selected(&check.binding) {
+                continue;
+            }
+            sources.extend(check.sources.iter().cloned());
+            for error in &check.errors {
+                if !errors
+                    .iter()
+                    .any(|finding| Arc::ptr_eq(&finding.error, error))
+                {
+                    errors.push(UpstreamSourceFinding {
+                        binding: check.binding.clone(),
+                        error: Arc::clone(error),
+                    });
+                }
+            }
+        }
+        if errors.is_empty() {
+            sources.sort_by(|left, right| left.binding().cmp(right.binding()));
+            Ok(CheckedUpstreamSources::new(sources))
+        } else {
+            Err(errors)
+        }
+    }
+
     pub fn into_parts(self) -> (AcceptedUpstreamSources, Vec<UpstreamGraphError>) {
         (
             self.sources,
             self.errors
                 .into_iter()
-                .map(|finding| finding.error)
+                .map(|finding| finding.error.as_ref().clone())
                 .collect(),
         )
     }
@@ -120,7 +169,7 @@ impl UpstreamSourcesReport {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum UpstreamGraphError {
     /// Only the cycle, with the first identity repeated at the end.
     Cycle(Vec<CanonicalPath>),
@@ -132,7 +181,7 @@ pub enum UpstreamGraphError {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct UpstreamLoadDeclaration {
     directory: CanonicalPath,
     binding: String,
@@ -184,7 +233,7 @@ pub fn walk_upstream_graph(
 ) -> Result<UpstreamGraph, Vec<UpstreamGraphError>> {
     let mut walk = Walk::new(bootstrap, base);
     for root in roots {
-        walk.visit(root, None);
+        let _ = walk.visit(root, None);
     }
     if walk.errors.is_empty() {
         Ok(UpstreamGraph {
@@ -192,7 +241,7 @@ pub fn walk_upstream_graph(
                 .directories
                 .into_iter()
                 .map(|(directory, visited)| {
-                    let VisitedDirectory::Loaded(edges) = visited else {
+                    let VisitedDirectory::Loaded { edges, .. } = visited else {
                         unreachable!("a failed metadata load always records a finding");
                     };
                     (directory, CheckedUpstreamSources::new(edges))
@@ -200,7 +249,11 @@ pub fn walk_upstream_graph(
                 .collect(),
         })
     } else {
-        Err(walk.errors)
+        Err(walk
+            .errors
+            .into_iter()
+            .map(|error| error.as_ref().clone())
+            .collect())
     }
 }
 
@@ -215,7 +268,12 @@ pub fn walk_upstream_sources<B: crate::resource::BindingAddress>(
 ) -> Result<CheckedUpstreamSources, Vec<UpstreamGraphError>> {
     walk_upstream_sources_report(directory, declarations, bootstrap, base)
         .into_checked()
-        .map_err(|findings| findings.into_iter().map(|finding| finding.error).collect())
+        .map_err(|findings| {
+            findings
+                .into_iter()
+                .map(|finding| finding.into_parts().1)
+                .collect()
+        })
 }
 
 /// Retain static discovery authority for accepted direct directories while
@@ -230,26 +288,44 @@ pub fn walk_upstream_sources_report<B: crate::resource::BindingAddress>(
     walk.stack.push(directory.identity());
     let directory = directory.with_diagnostic_base(base);
     let mut sources = Vec::new();
-    let mut errors = Vec::new();
+    let mut errors: Vec<UpstreamSourceFinding> = Vec::new();
+    let mut checks = Vec::new();
     for declaration in declarations {
-        sources.extend(walk.visit_sources(&directory, std::slice::from_ref(declaration)));
-        errors.extend(std::mem::take(&mut walk.errors).into_iter().map(|error| {
-            UpstreamSourceFinding {
-                binding: declaration.binding.to_string(),
-                error,
+        let (accepted, failures) =
+            walk.visit_sources(&directory, std::slice::from_ref(declaration));
+        checks.push(DirectSourceCheck {
+            binding: declaration.binding.to_string(),
+            sources: accepted.clone(),
+            errors: failures.clone(),
+        });
+        sources.extend(accepted);
+        for error in failures {
+            if !errors
+                .iter()
+                .any(|finding| Arc::ptr_eq(&finding.error, &error))
+            {
+                errors.push(UpstreamSourceFinding {
+                    binding: declaration.binding.to_string(),
+                    error,
+                });
             }
-        }));
+        }
+        walk.errors.clear();
     }
     sources.sort_by(|left, right| left.binding().cmp(right.binding()));
     walk.stack.pop();
     UpstreamSourcesReport {
         sources: AcceptedUpstreamSources(sources),
         errors,
+        checks,
     }
 }
 
 enum VisitedDirectory {
-    Loaded(Vec<UpstreamSourceIdentity>),
+    Loaded {
+        edges: Vec<UpstreamSourceIdentity>,
+        errors: Vec<Arc<UpstreamGraphError>>,
+    },
     Failed(Arc<crate::config_loader::ConfigurationLoadFailure>),
 }
 
@@ -257,9 +333,9 @@ struct Walk<'a> {
     bootstrap: &'a UpstreamBootstrapContext,
     base: Option<&'a CanonicalPath>,
     directories: HashMap<CanonicalPath, VisitedDirectory>,
-    reported_cycles: HashSet<Vec<CanonicalPath>>,
+    reported_cycles: HashMap<Vec<CanonicalPath>, Arc<UpstreamGraphError>>,
     stack: Vec<CanonicalPath>,
-    errors: Vec<UpstreamGraphError>,
+    errors: Vec<Arc<UpstreamGraphError>>,
 }
 
 impl<'a> Walk<'a> {
@@ -268,62 +344,77 @@ impl<'a> Walk<'a> {
             bootstrap,
             base,
             directories: HashMap::new(),
-            reported_cycles: HashSet::new(),
+            reported_cycles: HashMap::new(),
             stack: Vec::new(),
             errors: Vec::new(),
         }
     }
 
-    fn visit(&mut self, directory: &ResolvedPath, declaration: Option<UpstreamLoadDeclaration>) {
+    fn visit(
+        &mut self,
+        directory: &ResolvedPath,
+        declaration: Option<UpstreamLoadDeclaration>,
+    ) -> Vec<Arc<UpstreamGraphError>> {
         let identity = directory.identity();
         if let Some(start) = self.stack.iter().position(|node| node == &identity) {
             let mut cycle = self.stack[start..].to_vec();
             cycle.push(identity);
-            if self.reported_cycles.insert(cycle.clone()) {
-                self.errors.push(UpstreamGraphError::Cycle(cycle));
+            if let Some(error) = self.reported_cycles.get(&cycle) {
+                return vec![Arc::clone(error)];
             }
-            return;
+            let error = Arc::new(UpstreamGraphError::Cycle(cycle.clone()));
+            self.reported_cycles.insert(cycle, Arc::clone(&error));
+            self.errors.push(Arc::clone(&error));
+            return vec![error];
         }
         if let Some(visited) = self.directories.get(&identity) {
-            if let VisitedDirectory::Failed(error) = visited
-                && declaration.is_some()
-            {
-                self.errors.push(UpstreamGraphError::Load {
+            return match visited {
+                VisitedDirectory::Loaded { errors, .. } => errors.clone(),
+                VisitedDirectory::Failed(error) => vec![Arc::new(UpstreamGraphError::Load {
                     declaration,
                     error: Arc::clone(error),
-                });
-            }
-            return;
+                })],
+            };
         }
         let directory = directory.with_diagnostic_base(self.base);
         let loaded = match self.bootstrap.load_metadata_report(&directory) {
             Ok(loaded) => loaded,
             Err(error) => {
-                let error = Arc::new(error);
+                let failure = Arc::new(error);
+                let error = Arc::new(UpstreamGraphError::Load {
+                    declaration,
+                    error: Arc::clone(&failure),
+                });
                 self.directories
-                    .insert(identity, VisitedDirectory::Failed(Arc::clone(&error)));
-                self.errors
-                    .push(UpstreamGraphError::Load { declaration, error });
-                return;
+                    .insert(identity, VisitedDirectory::Failed(failure));
+                self.errors.push(Arc::clone(&error));
+                return vec![error];
             }
         };
         self.stack.push(identity.clone());
-        let edges = self.visit_sources(&directory, &loaded.parsed.upstream_states);
+        let (edges, errors) = self.visit_sources(&directory, &loaded.parsed.upstream_states);
         self.stack.pop();
-        self.directories
-            .insert(identity, VisitedDirectory::Loaded(edges));
+        self.directories.insert(
+            identity,
+            VisitedDirectory::Loaded {
+                edges,
+                errors: errors.clone(),
+            },
+        );
+        errors
     }
 
     fn visit_sources<B: crate::resource::BindingAddress>(
         &mut self,
         directory: &ResolvedPath,
         declarations: &[crate::parser::UpstreamState<B>],
-    ) -> Vec<UpstreamSourceIdentity> {
+    ) -> (Vec<UpstreamSourceIdentity>, Vec<Arc<UpstreamGraphError>>) {
         let mut edges = Vec::new();
+        let mut errors = Vec::new();
         for declaration in declarations {
             match UpstreamSourceIdentity::resolve_directory(declaration, directory) {
                 Ok(edge) => {
-                    self.visit(
+                    let failures = self.visit(
                         edge.source(),
                         Some(UpstreamLoadDeclaration {
                             directory: directory.identity(),
@@ -331,23 +422,32 @@ impl<'a> Walk<'a> {
                             source: declaration.source.clone(),
                         }),
                     );
+                    for error in failures {
+                        if !errors.iter().any(|known| Arc::ptr_eq(known, &error)) {
+                            errors.push(error);
+                        }
+                    }
                     if matches!(
                         self.directories.get(&edge.source().identity()),
-                        Some(VisitedDirectory::Loaded(_))
+                        Some(VisitedDirectory::Loaded { .. })
                     ) {
                         edges.push(edge);
                     }
                 }
                 Err(UpstreamDirectoryError::Missing(error)) => {
-                    self.errors.push(UpstreamGraphError::MissingSource(error))
+                    let error = Arc::new(UpstreamGraphError::MissingSource(error));
+                    self.errors.push(Arc::clone(&error));
+                    errors.push(error);
                 }
-                Err(UpstreamDirectoryError::Resolution(error)) => self
-                    .errors
-                    .push(UpstreamGraphError::SourceResolution(error)),
+                Err(UpstreamDirectoryError::Resolution(error)) => {
+                    let error = Arc::new(UpstreamGraphError::SourceResolution(error));
+                    self.errors.push(Arc::clone(&error));
+                    errors.push(error);
+                }
             }
         }
         edges.sort_by(|left, right| left.binding().cmp(right.binding()));
-        edges
+        (edges, errors)
     }
 }
 
@@ -489,6 +589,53 @@ mod tests {
             errors[1].render(Some(&base)).contains("a_broken"),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn upstream_graph_reports_each_failed_directory_once_in_both_root_orders() {
+        let root = tempfile::tempdir().unwrap();
+        let broken = directory(root.path(), "broken", "");
+        fs::write(root.path().join("broken/main.crn"), "let =").unwrap();
+        let down = directory(
+            root.path(),
+            "down",
+            "let first = upstream_state { source = '../broken' }\nlet second = upstream_state { source = '../broken' }\n",
+        );
+        let base = CanonicalPath::new(root.path()).unwrap();
+        for roots in [
+            [broken.clone(), down.clone()],
+            [down.clone(), broken.clone()],
+        ] {
+            let errors = walk_upstream_graph(&roots, &bootstrap(), Some(&base)).unwrap_err();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn upstream_graph_selected_checks_retain_shared_failures_and_allow_unrelated_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let down = directory(
+            root.path(),
+            "down",
+            "let first = upstream_state { source = '../broken' }\nlet second = upstream_state { source = '../broken' }\nlet good = upstream_state { source = '../good' }\n",
+        );
+        directory(root.path(), "broken", "");
+        fs::write(root.path().join("broken/main.crn"), "let =").unwrap();
+        let good = directory(root.path(), "good", "");
+        let bootstrap = bootstrap();
+        let loaded = bootstrap.load_metadata_report(&down).unwrap();
+        let report =
+            walk_upstream_sources_report(&down, &loaded.parsed.upstream_states, &bootstrap, None);
+        assert_eq!(report.clone().into_parts().1.len(), 2);
+        let errors = report
+            .checked_for(|binding| binding == "second")
+            .unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors.into_iter().next().unwrap().into_parts().0, "second");
+        let checked = report.checked_for(|binding| binding == "good").unwrap();
+        assert_eq!(checked.len(), 1);
+        assert_eq!(checked[0].source().identity(), good.identity());
+        assert!(report.checked_for(|_| true).is_err());
     }
 
     #[test]

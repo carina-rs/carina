@@ -804,12 +804,12 @@ pub struct ValidatedWiring {
     load: CompleteProviderLoad,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum ValidationReadyOrigin {
-    Parsed,
+    Parsed(Arc<carina_core::upstream_graph::UpstreamSourcesReport>),
     SavedPlanArtifact,
     #[cfg(any(test, feature = "test-utils"))]
-    Fixture,
+    Fixture(OnceLock<Arc<carina_core::upstream_graph::UpstreamSourcesReport>>),
 }
 
 /// Sealed payload accepted by [`ValidatedConfig`].
@@ -817,7 +817,8 @@ enum ValidationReadyOrigin {
 /// Production parsed configurations can enter this wrapper only with the
 /// resolved file returned by the core bare-binding authority. Saved plans use
 /// a separate private constructor because serialized artifacts contain no
-/// parser-authored side data.
+/// parser-authored side data. Parsed origins require the graph report created
+/// before validation; provider-input loading keeps that exact report.
 pub struct ValidationReady<R> {
     inner: R,
     origin: ValidationReadyOrigin,
@@ -836,10 +837,10 @@ impl ValidationReady<()> {
 
 impl<R> ValidationReady<R> {
     #[cfg(any(test, feature = "test-utils"))]
-    fn for_fixture(inner: R) -> Self {
+    pub(crate) fn for_fixture(inner: R) -> Self {
         Self {
             inner,
-            origin: ValidationReadyOrigin::Fixture,
+            origin: ValidationReadyOrigin::Fixture(OnceLock::new()),
             provider_plan: provider_mod::ProviderPlan::state_only(),
         }
     }
@@ -909,11 +910,14 @@ impl<R> ValidationReady<R> {
 }
 
 impl<E> ValidationReady<ExpandedFile<E>> {
-    fn from_resolved_file(file: carina_core::validation::ResolvedFile<E>) -> Self {
+    fn from_resolved_file(
+        file: carina_core::validation::ResolvedFile<E>,
+        sources: Arc<carina_core::upstream_graph::UpstreamSourcesReport>,
+    ) -> Self {
         let provider_plan = file.provider_plan();
         Self {
             inner: file.into_file(),
-            origin: ValidationReadyOrigin::Parsed,
+            origin: ValidationReadyOrigin::Parsed(sources),
             provider_plan,
         }
     }
@@ -923,11 +927,12 @@ impl<E> ValidationReady<CanonicalResourcePair<E>> {
     fn from_resolved_pair(
         parsed: carina_core::validation::ResolvedFile<E>,
         unresolved: Vec<Resource>,
+        sources: Arc<carina_core::upstream_graph::UpstreamSourcesReport>,
     ) -> Self {
         let provider_plan = parsed.provider_plan();
         Self {
             inner: CanonicalResourcePair::from_resolved_file(parsed, unresolved),
-            origin: ValidationReadyOrigin::Parsed,
+            origin: ValidationReadyOrigin::Parsed(sources),
             provider_plan,
         }
     }
@@ -939,6 +944,132 @@ impl<R> std::ops::Deref for ValidationReady<R> {
     fn deref(&self) -> &Self::Target {
         &self.inner
     }
+}
+
+pub(crate) trait ProviderInputResources {
+    type Exports;
+    fn provider_input_file(&self) -> &ExpandedFile<Self::Exports>;
+}
+
+impl<E> ProviderInputResources for ExpandedFile<E> {
+    type Exports = E;
+    fn provider_input_file(&self) -> &ExpandedFile<E> {
+        self
+    }
+}
+
+impl<E> ProviderInputResources for CanonicalResourcePair<E> {
+    type Exports = E;
+    fn provider_input_file(&self) -> &ExpandedFile<E> {
+        self.parsed()
+    }
+}
+
+pub(crate) enum ProviderInputSources<'a> {
+    Parsed(&'a carina_core::upstream_graph::UpstreamSourcesReport),
+    #[cfg(any(test, feature = "test-utils"))]
+    Fixture(FixtureProviderInputSources<'a>),
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) struct FixtureProviderInputSources<'a> {
+    cache: &'a OnceLock<Arc<carina_core::upstream_graph::UpstreamSourcesReport>>,
+    declarations: &'a [carina_core::parser::ExpandedUpstreamState],
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl<'a> FixtureProviderInputSources<'a> {
+    pub(crate) fn resolve(
+        self,
+        base_dir: &ResolvedPath,
+        context: &carina_core::parser::ProviderContext,
+    ) -> &'a carina_core::upstream_graph::UpstreamSourcesReport {
+        self.cache.get_or_init(|| {
+            validation_upstream_sources_for_declarations(self.declarations, base_dir, context)
+        })
+    }
+}
+
+impl<R> ValidationReady<R> {
+    pub(crate) fn provider_input_sources(&self) -> ProviderInputSources<'_>
+    where
+        R: ProviderInputResources,
+    {
+        match &self.origin {
+            ValidationReadyOrigin::Parsed(sources) => ProviderInputSources::Parsed(sources),
+            ValidationReadyOrigin::SavedPlanArtifact => {
+                unreachable!("unit-typed saved artifacts cannot prepare parsed provider inputs")
+            }
+            #[cfg(any(test, feature = "test-utils"))]
+            ValidationReadyOrigin::Fixture(cache) => {
+                ProviderInputSources::Fixture(FixtureProviderInputSources {
+                    cache,
+                    declarations: &self.provider_input_file().upstream_states,
+                })
+            }
+        }
+    }
+}
+
+fn validation_upstream_sources(
+    parsed: &carina_core::config_loader::InferredRootDirectory,
+    base_dir: &ResolvedPath,
+    context: &carina_core::parser::ProviderContext,
+) -> Arc<carina_core::upstream_graph::UpstreamSourcesReport> {
+    validation_upstream_sources_for_declarations(&parsed.upstream_states, base_dir, context)
+}
+
+fn validation_upstream_sources_for_declarations<B: BindingAddress>(
+    declarations: &[carina_core::parser::UpstreamState<B>],
+    base_dir: &ResolvedPath,
+    context: &carina_core::parser::ProviderContext,
+) -> Arc<carina_core::upstream_graph::UpstreamSourcesReport> {
+    let base = crate::commands::shared::upstream_graph::canonical_cwd();
+    Arc::new(carina_core::upstream_graph::walk_upstream_sources_report(
+        base_dir,
+        declarations,
+        &carina_core::upstream_exports::UpstreamBootstrapContext::from_runtime(context),
+        base.as_ref(),
+    ))
+}
+
+fn upstream_validation_findings(
+    sources: &carina_core::upstream_graph::UpstreamSourcesReport,
+    parsed: &carina_core::config_loader::InferredRootDirectory,
+    project: &ResolvedPath,
+    mode: ValidationMode,
+) -> Vec<AppError> {
+    if !mode.checks_resources() {
+        return Vec::new();
+    }
+    let base = crate::commands::shared::upstream_graph::canonical_cwd();
+    crate::commands::shared::upstream_graph::at_declarations(
+        parsed,
+        project,
+        sources.findings().cloned().collect(),
+        |finding, location| {
+            crate::commands::shared::upstream_graph::into_app_error_at(
+                finding,
+                location,
+                base.as_ref(),
+            )
+        },
+    )
+}
+
+fn include_upstream_findings<T>(
+    result: Result<T, NonEmptyValidationErrors>,
+    findings: Vec<AppError>,
+) -> Result<T, NonEmptyValidationErrors> {
+    if findings.is_empty() {
+        return result;
+    }
+    let mut findings =
+        NonEmptyValidationErrors::try_from(findings).expect("graph findings are nonempty");
+    if let Err(errors) = result {
+        findings.0.extend(errors.0);
+    }
+    Err(findings)
 }
 
 /// Provider wiring and the exact configuration state validated against it.
@@ -1536,7 +1667,7 @@ fn validation_report_from<'a>(
     base_dir: &ResolvedPath,
     skip_resource_validation: bool,
     duplicate_declarations: &[carina_core::config_loader::DuplicateDeclaration],
-    upstream_sources: Option<&carina_core::upstream_graph::AcceptedUpstreamSources>,
+    upstream_sources: &carina_core::upstream_graph::AcceptedUpstreamSources,
 ) -> ValidationReport<'a> {
     validation_report_with(
         context,
@@ -1560,7 +1691,7 @@ fn validation_report_with<'a, T>(
     mode: ValidationMode,
     duplicate_declarations: &[carina_core::config_loader::DuplicateDeclaration],
     name_resolution: crate::commands::ConfigNameResolution,
-    upstream_sources: Option<&carina_core::upstream_graph::AcceptedUpstreamSources>,
+    upstream_sources: &carina_core::upstream_graph::AcceptedUpstreamSources,
     finish: impl FnOnce(
         carina_core::identifier::PrefixCanonicalized<
             'a,
@@ -1688,6 +1819,11 @@ fn resolve_config_pair_errors_with_context(
             context,
             catalog,
             load_findings,
+            upstream_sources: validation_upstream_sources(
+                &parsed,
+                base_dir,
+                context.provider_context(),
+            ),
         },
         parsed,
         unresolved,
@@ -1705,6 +1841,7 @@ struct ProviderValidationInputs<'a> {
     context: &'a WiringContext,
     catalog: carina_core::parser::ProviderContext,
     load_findings: Vec<AppError>,
+    upstream_sources: Arc<carina_core::upstream_graph::UpstreamSourcesReport>,
 }
 
 /// Resolve and settle using the same catalog through binding readiness.
@@ -1721,7 +1858,10 @@ fn resolve_config_pair_errors_with_catalog(
         context,
         catalog,
         load_findings,
+        upstream_sources,
     } = providers;
+    let upstream_findings =
+        upstream_validation_findings(&upstream_sources, &parsed, base_dir, mode);
     let checks =
         carina_core::validation::deferred_types::TypeCheckSession::run(&catalog, |catalog| {
             let result = crate::commands::validate_and_resolve_errors_inner(
@@ -1734,6 +1874,7 @@ fn resolve_config_pair_errors_with_catalog(
                 mode,
                 duplicate_declarations,
                 crate::commands::ConfigNameResolution::Paired(Box::new(unresolved)),
+                upstream_sources.accepted(),
             )
             .and_then(|resolved| {
                 let resources = match resolved {
@@ -1744,13 +1885,18 @@ fn resolve_config_pair_errors_with_catalog(
                 };
                 resolve_pair_binding_uses(*resources, base_dir, context, catalog)
                     .map(|(parsed, unresolved)| {
-                        ValidationReady::from_resolved_pair(parsed, unresolved)
+                        ValidationReady::from_resolved_pair(
+                            parsed,
+                            unresolved,
+                            Arc::clone(&upstream_sources),
+                        )
                     })
                     .map_err(|error| {
                         NonEmptyValidationErrors::try_from(vec![error])
                             .expect("one readiness error")
                     })
             });
+            let result = include_upstream_findings(result, upstream_findings);
             append_load_findings(result, load_findings)
         });
     let (result, sink) = settle_provider_checks(checks);
@@ -1898,10 +2044,25 @@ impl ProviderLoad {
         base_dir: &ResolvedPath,
         duplicate_declarations: &[carina_core::config_loader::DuplicateDeclaration],
     ) -> Result<ValidatedStateRefresh, AppError> {
-        let desired_source = resolve_config_pair_errors_with_context(
-            &ValidationPipelineAccess::refresh_shadow(),
+        let upstream_sources =
+            validation_upstream_sources(&parsed, base_dir, self.context.provider_context());
+        let catalog = self
+            .context
+            .validation_catalog(&parsed.providers, &self.load_errors);
+        let load_findings = provider_load_findings(
             &self.context,
             &self.load_errors,
+            &parsed.providers,
+            ValidationMode::Recovery,
+        );
+        let desired_source = resolve_config_pair_errors_with_catalog(
+            &ValidationPipelineAccess::refresh_shadow(),
+            ProviderValidationInputs {
+                context: &self.context,
+                catalog,
+                load_findings,
+                upstream_sources: Arc::clone(&upstream_sources),
+            },
             parsed.clone(),
             unresolved,
             base_dir,
@@ -1915,8 +2076,14 @@ impl ProviderLoad {
             );
         })
         .ok();
-        let configuration =
-            self.validate_read_only_config(parsed, base_dir, duplicate_declarations)?;
+        let configuration = self.validate_evaluated_config_with_upstreams(
+            parsed,
+            base_dir,
+            ValidationMode::Recovery,
+            duplicate_declarations,
+            crate::commands::ConfigNameResolution::ReadOnly,
+            upstream_sources,
+        )?;
         Ok(ValidatedStateRefresh {
             configuration,
             desired_source,
@@ -2002,15 +2169,25 @@ impl ProviderLoad {
         skip_resource_validation: bool,
         duplicate_declarations: &[carina_core::config_loader::DuplicateDeclaration],
     ) -> ValidationReport<'a> {
-        validation_report_from(
+        let upstream_sources =
+            validation_upstream_sources(parsed, base_dir, self.context.provider_context());
+        let upstream_findings = upstream_validation_findings(
+            &upstream_sources,
+            parsed,
+            base_dir,
+            ValidationMode::from_skip_resource_validation(skip_resource_validation),
+        );
+        let mut report = validation_report_from(
             &self.context,
             &self.load_errors,
             parsed,
             base_dir,
             skip_resource_validation,
             duplicate_declarations,
-            None,
-        )
+            upstream_sources.accepted(),
+        );
+        report.result = include_upstream_findings(report.result, upstream_findings);
+        report
     }
 
     /// Validate configuration for read/delete commands without resolving tags
@@ -2056,6 +2233,29 @@ impl ProviderLoad {
         duplicate_declarations: &[carina_core::config_loader::DuplicateDeclaration],
         name_resolution: crate::commands::ConfigNameResolution,
     ) -> Result<ValidatedConfig<ExpandedInferredFile>, AppError> {
+        let upstream_sources =
+            validation_upstream_sources(&parsed, base_dir, self.context.provider_context());
+        self.validate_evaluated_config_with_upstreams(
+            parsed,
+            base_dir,
+            mode,
+            duplicate_declarations,
+            name_resolution,
+            upstream_sources,
+        )
+    }
+
+    fn validate_evaluated_config_with_upstreams(
+        self,
+        parsed: carina_core::config_loader::InferredRootDirectory,
+        base_dir: &ResolvedPath,
+        mode: ValidationMode,
+        duplicate_declarations: &[carina_core::config_loader::DuplicateDeclaration],
+        name_resolution: crate::commands::ConfigNameResolution,
+        upstream_sources: Arc<carina_core::upstream_graph::UpstreamSourcesReport>,
+    ) -> Result<ValidatedConfig<ExpandedInferredFile>, AppError> {
+        let upstream_findings =
+            upstream_validation_findings(&upstream_sources, &parsed, base_dir, mode);
         let report = validation_report_with(
             &self.context,
             &self.load_errors,
@@ -2064,7 +2264,7 @@ impl ProviderLoad {
             mode,
             duplicate_declarations,
             name_resolution,
-            None,
+            upstream_sources.accepted(),
             |parsed, catalog| {
                 require_expanded_config(parsed.parsed(), base_dir)?;
                 resolve_file_binding_uses(parsed, base_dir, &self.context, catalog)
@@ -2072,6 +2272,7 @@ impl ProviderLoad {
         );
         report.print_warnings();
         let (result, schemas) = report.into_parts();
+        let result = include_upstream_findings(result, upstream_findings);
         debug_assert_eq!(schemas.len(), self.context.schemas().len());
         let parsed = match result {
             Ok(parsed) => parsed,
@@ -2086,7 +2287,7 @@ impl ProviderLoad {
             wiring: ValidatedWiring {
                 load: self.into_complete()?,
             },
-            resources: ValidationReady::from_resolved_file(parsed),
+            resources: ValidationReady::from_resolved_file(parsed, upstream_sources),
             config_state: std::marker::PhantomData,
         })
     }
@@ -2217,9 +2418,10 @@ impl From<ValidatedConfig<ExpandedInferredFile>> for ValidatedStateRefresh {
         let parsed = configuration.resources().clone();
         // Keep the paired top-level topology; deferred bodies remain in `parsed`.
         let unresolved = parsed.resources.clone(); // allow: direct — fixture test inspection
-        let desired_source = Some(ValidationReady::for_fixture(
-            CanonicalResourcePair::for_test(parsed, unresolved),
-        ));
+        let mut desired_source =
+            ValidationReady::for_fixture(CanonicalResourcePair::for_test(parsed, unresolved));
+        desired_source.origin = configuration.resources.origin.clone();
+        let desired_source = Some(desired_source);
         Self {
             configuration,
             desired_source,
@@ -2328,7 +2530,7 @@ impl ReportingProviderLoad {
             base_dir,
             false,
             duplicate_declarations,
-            Some(upstream_sources),
+            upstream_sources,
         )
     }
 
@@ -2340,15 +2542,25 @@ impl ReportingProviderLoad {
         skip_resource_validation: bool,
         duplicate_declarations: &[carina_core::config_loader::DuplicateDeclaration],
     ) -> ValidationReport<'a> {
-        validation_report_from(
+        let upstream_sources =
+            validation_upstream_sources(parsed, base_dir, self.context.provider_context());
+        let upstream_findings = upstream_validation_findings(
+            &upstream_sources,
+            parsed,
+            base_dir,
+            ValidationMode::from_skip_resource_validation(skip_resource_validation),
+        );
+        let mut report = validation_report_from(
             &self.context,
             &self.load_errors,
             parsed,
             base_dir,
             skip_resource_validation,
             duplicate_declarations,
-            None,
-        )
+            upstream_sources.accepted(),
+        );
+        report.result = include_upstream_findings(report.result, upstream_findings);
+        report
     }
 
     pub(crate) fn schemas(&self) -> &SchemaRegistry {
@@ -2457,6 +2669,7 @@ impl ValidatedWiring {
                 .expect("test parser placeholders must be fully expanded")
             },
         );
+        let provider_plan = parsed.provider_plan();
         ValidatedConfig {
             wiring: ValidatedWiring {
                 load: CompleteProviderLoad {
@@ -2469,7 +2682,11 @@ impl ValidatedWiring {
                     },
                 },
             },
-            resources: ValidationReady::from_resolved_pair(parsed, unresolved),
+            resources: ValidationReady {
+                inner: CanonicalResourcePair::from_resolved_file(parsed, unresolved),
+                origin: ValidationReadyOrigin::Fixture(OnceLock::new()),
+                provider_plan,
+            },
             config_state: std::marker::PhantomData,
         }
     }
@@ -2527,6 +2744,10 @@ impl<R> ValidatedConfig<R> {
     /// Borrow the exact provider context that validated this configuration.
     pub fn context(&self) -> &WiringContext {
         self.wiring.context()
+    }
+
+    pub(crate) fn input_resources(&self) -> &ValidationReady<R> {
+        &self.resources
     }
 
     /// Borrow the validated resources without allowing them to be detached or

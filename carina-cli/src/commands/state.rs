@@ -1387,7 +1387,7 @@ async fn run_state_bucket_delete(
     let resource_type = selection.resource_type();
     let provider_inputs = load_state_bucket_delete_provider_inputs(
         runtime,
-        validated_config.resources(),
+        validated_config.input_resources(),
         base_dir,
         &validated_config
             .context()
@@ -1491,9 +1491,9 @@ fn state_bucket_delete_error(
     }
 }
 
-async fn load_state_bucket_delete_provider_inputs<E>(
+async fn load_state_bucket_delete_provider_inputs<R: crate::wiring::ProviderInputResources>(
     runtime: &crate::runtime::CommandRuntime,
-    parsed: &carina_core::parser::ExpandedFile<E>,
+    parsed: &crate::wiring::ValidationReady<R>,
     base_dir: &carina_core::paths::ResolvedPath,
     provider_context: &ProviderContext,
     schemas: &carina_core::schema::SchemaRegistry,
@@ -1652,7 +1652,7 @@ pub(crate) async fn run_state_refresh_locked(
 
     let provider_inputs = load_and_resolve_read_only_provider_configs(
         validated_config.context().runtime(),
-        parsed,
+        validated_config.input_resources(),
         base_dir,
         &ctx.provider_context().with_runtime(provider_context),
         ctx.schemas(),
@@ -3488,6 +3488,7 @@ mod tests {
             parsed,
             &carina_core::paths::ResolvedPath::new(&downstream).unwrap(),
         );
+        let parsed = crate::wiring::ValidationReady::for_fixture(parsed);
         let inputs = load_state_bucket_delete_provider_inputs(
             &crate::test_support::TestCommandRuntime::new(),
             &parsed,
@@ -3757,6 +3758,7 @@ mod tests {
             &carina_core::paths::ResolvedPath::new(&downstream).unwrap(),
         );
 
+        let parsed = crate::wiring::ValidationReady::for_fixture(parsed);
         let error = match load_state_bucket_delete_provider_inputs(
             &crate::test_support::TestCommandRuntime::new(),
             &parsed,
@@ -3788,6 +3790,7 @@ mod tests {
             parsed,
             &carina_core::paths::ResolvedPath::new(&base_dir).unwrap(),
         );
+        let parsed = crate::wiring::ValidationReady::for_fixture(parsed);
         let inputs = load_state_bucket_delete_provider_inputs(
             &crate::test_support::TestCommandRuntime::new(),
             &parsed,
@@ -3855,6 +3858,7 @@ mod tests {
             &carina_core::paths::ResolvedPath::new(temp.path()).unwrap(),
         );
 
+        let parsed = crate::wiring::ValidationReady::for_fixture(parsed);
         let inputs = load_state_bucket_delete_provider_inputs(
             &crate::test_support::TestCommandRuntime::new(),
             &parsed,

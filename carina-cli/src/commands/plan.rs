@@ -5878,7 +5878,7 @@ pub(crate) async fn run_plan_using(
         .with_runtime(provider_context);
     let provider_inputs = load_and_resolve_provider_configs(
         validated_config.context().runtime(),
-        validated_config.resources().parsed(),
+        validated_config.input_resources(),
         base_dir,
         &catalog,
         validated_config.context().schemas(),
@@ -6258,7 +6258,7 @@ pub(crate) async fn prepare_plan_identity_and_provider_inputs(
 
     let provider_inputs = load_and_resolve_provider_configs(
         validated_config.context().runtime(),
-        validated_config.resources().parsed(),
+        validated_config.input_resources(),
         base_dir,
         &validated_config
             .context()
@@ -6486,35 +6486,50 @@ fn provider_config_resolution_error(
 }
 
 /// Desired commands load all upstreams and receive configurations carrying tags.
-pub(crate) async fn load_and_resolve_provider_configs<
-    E: carina_core::parser::ExportParamLike<
+pub(crate) async fn load_and_resolve_provider_configs<R>(
+    runtime: &crate::runtime::CommandRuntime,
+    config: &crate::wiring::ValidationReady<R>,
+    _fixture_base_dir: &ResolvedPath,
+    provider_context: &ProviderContext,
+    schemas: &carina_core::schema::SchemaRegistry,
+) -> Result<ResolvedProviderInputs, AppError>
+where
+    R: crate::wiring::ProviderInputResources,
+    R::Exports: carina_core::parser::ExportParamLike<
             carina_core::resource::NoPlaceholder,
             carina_core::resource::AbsoluteBindingAddress,
         > + Clone,
->(
-    runtime: &crate::runtime::CommandRuntime,
-    parsed: &carina_core::parser::ExpandedFile<E>,
-    base_dir: &ResolvedPath,
-    provider_context: &ProviderContext,
-    schemas: &carina_core::schema::SchemaRegistry,
-) -> Result<ResolvedProviderInputs, AppError> {
-    let sources = if parsed.upstream_states.is_empty() {
-        None
-    } else {
-        Some(check_upstream_sources(
-            &parsed.upstream_states,
-            base_dir,
-            provider_context,
-        )?)
+{
+    let parsed = config.provider_input_file();
+    let base = super::shared::upstream_graph::canonical_cwd();
+    let sources = match config.provider_input_sources() {
+        crate::wiring::ProviderInputSources::Parsed(sources) => sources,
+        #[cfg(any(test, feature = "test-utils"))]
+        crate::wiring::ProviderInputSources::Fixture(fixture) => {
+            fixture.resolve(_fixture_base_dir, provider_context)
+        }
     };
+    let sources = sources.checked_for(|_| true).map_err(|findings| {
+        super::shared::upstream_graph::collect_errors(
+            findings
+                .into_iter()
+                .map(|finding| {
+                    super::shared::upstream_graph::into_app_error(
+                        finding.into_parts().1,
+                        base.as_ref(),
+                    )
+                })
+                .collect(),
+        )
+    })?;
     crate::wiring::settle_type_checks(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
             provider_context,
             async |session| {
-                let remote_bindings = if let Some(sources) = &sources {
+                let remote_bindings = if !sources.is_empty() {
                     load_checked_upstream_states_with_authored_payloads(
                         runtime,
-                        sources,
+                        &sources,
                         provider_context,
                         schemas,
                         None,
@@ -6552,13 +6567,23 @@ pub(crate) async fn load_and_resolve_provider_configs<
 
 /// Read/delete commands load only construction-attribute upstreams. This entry
 /// cannot return desired configurations.
-pub(crate) async fn load_and_resolve_read_only_provider_configs<E>(
+pub(crate) async fn load_and_resolve_read_only_provider_configs<
+    R: crate::wiring::ProviderInputResources,
+>(
     runtime: &crate::runtime::CommandRuntime,
-    parsed: &carina_core::parser::ExpandedFile<E>,
-    base_dir: &ResolvedPath,
+    config: &crate::wiring::ValidationReady<R>,
+    _fixture_base_dir: &ResolvedPath,
     provider_context: &ProviderContext,
     schemas: &carina_core::schema::SchemaRegistry,
 ) -> Result<ReadOnlyProviderInputs, AppError> {
+    let parsed = config.provider_input_file();
+    let sources = match config.provider_input_sources() {
+        crate::wiring::ProviderInputSources::Parsed(sources) => sources,
+        #[cfg(any(test, feature = "test-utils"))]
+        crate::wiring::ProviderInputSources::Fixture(fixture) => {
+            fixture.resolve(_fixture_base_dir, provider_context)
+        }
+    };
     crate::wiring::settle_type_checks(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
             provider_context,
@@ -6566,7 +6591,7 @@ pub(crate) async fn load_and_resolve_read_only_provider_configs<E>(
                 let remote_bindings = load_provider_referenced_upstream_states(
                     runtime,
                     parsed,
-                    base_dir,
+                    sources,
                     provider_context,
                     schemas,
                 )
@@ -6625,40 +6650,31 @@ struct ProviderReferencedUpstream {
 async fn load_provider_referenced_upstream_states<E>(
     runtime: &crate::runtime::CommandRuntime,
     parsed: &carina_core::parser::ExpandedFile<E>,
-    base_dir: &ResolvedPath,
+    sources: &carina_core::upstream_graph::UpstreamSourcesReport,
     provider_context: &ProviderContext,
     schemas: &carina_core::schema::SchemaRegistry,
 ) -> Result<AdmittedRemoteBindings, AppError> {
     let referenced = provider_referenced_upstream_states(parsed);
-    let declarations = referenced
-        .iter()
-        .map(|referenced| referenced.upstream.clone())
-        .collect::<Vec<_>>();
     let requirements: HashMap<_, _> = referenced
         .iter()
         .map(|referenced| (referenced.upstream.binding.as_str(), referenced))
         .collect();
     let base = super::shared::upstream_graph::canonical_cwd();
-    let checked = carina_core::upstream_graph::walk_upstream_sources_report(
-        base_dir,
-        &declarations,
-        &carina_core::upstream_exports::UpstreamBootstrapContext::from_runtime(provider_context),
-        base.as_ref(),
-    )
-    .into_checked()
-    .map_err(|findings| {
-        super::shared::upstream_graph::collect_errors(
-            findings
-                .into_iter()
-                .map(|finding| {
-                    let (binding, error) = finding.into_parts();
-                    requirements[binding.as_str()].required_by.upstream_error(
-                        super::shared::upstream_graph::into_app_error(error, base.as_ref()),
-                    )
-                })
-                .collect(),
-        )
-    })?;
+    let checked = sources
+        .checked_for(|binding| requirements.contains_key(binding))
+        .map_err(|findings| {
+            super::shared::upstream_graph::collect_errors(
+                findings
+                    .into_iter()
+                    .map(|finding| {
+                        let (binding, error) = finding.into_parts();
+                        requirements[binding.as_str()].required_by.upstream_error(
+                            super::shared::upstream_graph::into_app_error(error, base.as_ref()),
+                        )
+                    })
+                    .collect(),
+            )
+        })?;
     let mut remote_bindings = AdmittedRemoteBindings::new();
     for edge in checked.iter() {
         let referenced = requirements[edge.binding()];
@@ -6910,7 +6926,7 @@ async fn load_checked_upstream_state_with_authored_payloads(
     let identity = edge.identity();
     let source_abs = identity.source();
     let (backend, metadata) =
-        build_upstream_backend(runtime, identity, provider_context, schemas).await?;
+        build_upstream_backend(runtime, edge, provider_context, schemas).await?;
 
     let published_exports = backend.read_published_exports().await.map_err(|error| {
         AppError::Backend(carina_state::BackendError::UpstreamExportRead(Box::new(
@@ -6960,32 +6976,19 @@ async fn load_checked_upstream_state_with_authored_payloads(
 /// Check this before state writes, binding installation or apply confirmation.
 pub(crate) fn admit_saved_upstream_snapshot(
     runtime: &crate::runtime::CommandRuntime,
-    sources: &[UpstreamSource],
-    base_dir: &ResolvedPath,
+    sources: &carina_core::upstream_graph::CheckedUpstreamSources,
     provider_context: &ProviderContext,
     schemas: &carina_core::schema::SchemaRegistry,
     values: &BTreeMap<String, BTreeMap<String, Value>>,
     apply_target: crate::commands::apply::ApplyTarget<'_>,
 ) -> Result<AdmittedRemoteBindings, AppError> {
     let mut admitted = AdmittedRemoteBindings::new();
-    for source in sources {
-        let binding = source.binding.to_string();
+    for source in sources.iter() {
+        let binding = source.binding().to_owned();
         let Some(values) = values.get(&binding) else {
             continue;
         };
-        let identity = carina_core::upstream_exports::UpstreamSourceIdentity::resolve(
-            &carina_core::parser::ExpandedUpstreamState {
-                binding: source.binding.clone(),
-                source: source.source.clone(),
-            },
-            base_dir,
-        )
-        .map_err(|error| AppError::UpstreamSourceResolution {
-            binding: binding.clone(),
-            source_path: source.source.clone(),
-            error,
-        })?;
-        let metadata = runtime.upstream_source(&identity, provider_context, schemas)?;
+        let metadata = runtime.upstream_source(source, provider_context, schemas)?;
         let exports = crate::wiring::settle_upstream_admission(
             carina_core::validation::deferred_types::TypeCheckSession::run(
                 provider_context,
@@ -7031,7 +7034,7 @@ pub(crate) async fn load_upstream_states<B: carina_core::resource::BindingAddres
 /// backends must never be opened (carina-rs/carina#2608).
 async fn build_upstream_backend(
     runtime: &crate::runtime::CommandRuntime,
-    identity: &carina_core::upstream_exports::UpstreamSourceIdentity,
+    edge: &carina_core::upstream_graph::CheckedUpstreamSource,
     provider_context: &ProviderContext,
     schemas: &carina_core::schema::SchemaRegistry,
 ) -> Result<
@@ -7042,7 +7045,7 @@ async fn build_upstream_backend(
     AppError,
 > {
     let color_mode = runtime.color_mode();
-    let loaded = runtime.upstream_source(identity, provider_context, schemas)?;
+    let loaded = runtime.upstream_source(edge, provider_context, schemas)?;
     let source_abs = loaded.source();
 
     // Anchor local-backend state paths and the backend lock at the upstream's
@@ -7104,6 +7107,41 @@ mod load_upstream_states_tests {
     use std::fs;
 
     #[tokio::test]
+    async fn upstream_backend_opener_requires_checked_source() {
+        let root = tempfile::tempdir().unwrap();
+        let upstream = root.path().join("upstream");
+        fs::create_dir(&upstream).unwrap();
+        write_upstream_admission_source(&upstream, "count: Int = seed");
+        write_state(&upstream, &[("count", serde_json::json!(42))]);
+        let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+        let sources = check_upstream_sources(
+            &[UpstreamState {
+                binding: absolute_binding("orgs"),
+                source: "upstream".into(),
+            }],
+            &ResolvedPath::new(root.path()).unwrap(),
+            &context,
+        )
+        .unwrap();
+        let (backend, metadata) = build_upstream_backend(
+            &crate::test_support::TestCommandRuntime::new(),
+            &sources[0],
+            &context,
+            &carina_core::schema::SchemaRegistry::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(metadata.binding(), "orgs");
+        assert_eq!(metadata.source().identity(), sources[0].source().identity());
+        let exports = backend.read_published_exports().await.unwrap().unwrap();
+        assert_eq!(
+            exports.values()["count"].decoded_json(),
+            serde_json::json!(42)
+        );
+    }
+
+    #[tokio::test]
     async fn desired_provider_inputs_use_parsed_upstreams_after_root_changes() {
         let root = tempfile::tempdir().unwrap();
         let upstream = root.path().join("upstream");
@@ -7132,6 +7170,7 @@ mod load_upstream_states_tests {
             .into_expanded(&schemas, &context)
             .unwrap();
 
+        let parsed = crate::wiring::ValidationReady::for_fixture(parsed);
         for edited in [
             "let replacement = upstream_state { source = '../upstream' }\n",
             "let = invalid after loading\n",
@@ -7212,13 +7251,10 @@ mod load_upstream_states_tests {
                 "orgs".into(),
                 BTreeMap::from([("count".into(), Value::Concrete(ConcreteValue::Int(73)))]),
             )]);
+            let sources = check_upstream_sources(&parsed.upstream_states, &base, &context).unwrap();
             let saved = admit_saved_upstream_snapshot(
                 &runtime,
-                &[UpstreamSource {
-                    binding: absolute_binding("orgs"),
-                    source: "../upstream".into(),
-                }],
-                &base,
+                &sources,
                 &context,
                 wiring.schemas(),
                 &snapshot,
@@ -7476,6 +7512,7 @@ mod load_upstream_states_tests {
             carina_core::resource::PublicValue::admit(root_resource_ref("mgmt", "region")).unwrap(),
         );
 
+        let parsed = crate::wiring::ValidationReady::for_fixture(parsed);
         let loaded = load_and_resolve_read_only_provider_configs(
             &crate::test_support::TestCommandRuntime::new(),
             &parsed,
@@ -7519,6 +7556,7 @@ mod load_upstream_states_tests {
         let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
         let schemas = carina_core::schema::SchemaRegistry::new();
         let base = ResolvedPath::new(temp.path()).unwrap();
+        let parsed = crate::wiring::ValidationReady::for_fixture(parsed);
         let desired = load_and_resolve_provider_configs(
             &crate::test_support::TestCommandRuntime::new(),
             &parsed,
@@ -7697,32 +7735,27 @@ mod load_upstream_states_tests {
     #[test]
     fn round1_6_saved_source_join_keeps_io_error_and_is_not_drift() {
         let root = tempfile::tempdir().unwrap();
-        let runtime = crate::test_support::TestCommandRuntime::new();
         let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
-        let error = admit_saved_upstream_snapshot(
-            &runtime,
-            &[UpstreamSource {
+        let error = check_upstream_sources(
+            &[UpstreamState {
                 binding: absolute_binding("orgs"),
                 source: "bad\0source".into(),
             }],
             &ResolvedPath::new(root.path()).unwrap(),
             &context,
-            &carina_core::schema::SchemaRegistry::new(),
-            &std::collections::BTreeMap::from([("orgs".into(), std::collections::BTreeMap::new())]),
-            crate::commands::apply::ApplyTarget::Project(root.path()),
         )
         .unwrap_err();
         let message = crate::error::format_error_with_source_chain(&error);
         assert!(!message.contains("drifted"), "{message}");
         assert_eq!(error.to_string(), message);
         assert!(std::error::Error::source(&error).is_none());
-        let AppError::UpstreamSourceResolution {
-            error: io_error, ..
-        } = &error
-        else {
+        let AppError::UpstreamDirectoryResolution(resolution) = &error else {
             panic!("source resolution must retain its typed I/O error: {error:?}");
         };
-        assert!(message.ends_with(&io_error.to_string()), "{error:?}");
+        assert!(
+            message.ends_with(&resolution.io_error().to_string()),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
@@ -7842,6 +7875,7 @@ mod load_upstream_states_tests {
         });
         let parsed = resolve_file_for_test(parsed, dir.path());
 
+        let parsed = crate::wiring::ValidationReady::for_fixture(parsed);
         let error = match load_and_resolve_provider_configs(
             &crate::test_support::TestCommandRuntime::new(),
             &parsed,
@@ -7891,6 +7925,7 @@ mod load_upstream_states_tests {
         });
         let parsed = resolve_file_for_test(parsed, dir.path());
 
+        let parsed = crate::wiring::ValidationReady::for_fixture(parsed);
         let error = match load_and_resolve_provider_configs(
             &crate::test_support::TestCommandRuntime::new(),
             &parsed,
@@ -7952,6 +7987,7 @@ mod load_upstream_states_tests {
         ]);
         let parsed = resolve_file_for_test(parsed, temp.path());
 
+        let parsed = crate::wiring::ValidationReady::for_fixture(parsed);
         let inputs = load_and_resolve_read_only_provider_configs(
             &crate::test_support::TestCommandRuntime::new(),
             &parsed,
@@ -7997,6 +8033,7 @@ mod load_upstream_states_tests {
         parsed.resources.push(relay); // allow: direct — fixture test inspection
         let parsed = resolve_file_for_test(parsed, &downstream);
 
+        let parsed = crate::wiring::ValidationReady::for_fixture(parsed);
         let inputs = load_and_resolve_read_only_provider_configs(
             &crate::test_support::TestCommandRuntime::new(),
             &parsed,
@@ -8092,11 +8129,19 @@ mod load_upstream_states_tests {
             })
             .into();
         let parsed = resolve_file_for_test(parsed, temp.path());
+        let parsed = crate::wiring::ValidationReady::for_fixture(parsed);
+        let project = ResolvedPath::new(temp.path()).unwrap();
+        let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+        let crate::wiring::ProviderInputSources::Fixture(fixture) = parsed.provider_input_sources()
+        else {
+            panic!("fixture sources must be resolved with explicit inputs");
+        };
+        let sources = fixture.resolve(&project, &context);
         let error = load_provider_referenced_upstream_states(
             &crate::test_support::TestCommandRuntime::new(),
             &parsed,
-            &ResolvedPath::new(temp.path()).unwrap(),
-            &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+            sources,
+            &context,
             &carina_core::schema::SchemaRegistry::new(),
         )
         .await

@@ -683,6 +683,7 @@ pub(crate) fn validate_and_resolve_errors_inner<'s>(
     mode: ValidationMode,
     duplicate_declarations: &[DuplicateDeclaration],
     name_resolution: ConfigNameResolution,
+    upstream_sources: &carina_core::upstream_graph::AcceptedUpstreamSources,
 ) -> Result<ResolvedConfig<'s>, NonEmptyValidationErrors> {
     let report = validate_and_resolve_report_inner(
         access,
@@ -694,7 +695,7 @@ pub(crate) fn validate_and_resolve_errors_inner<'s>(
         mode,
         duplicate_declarations,
         name_resolution,
-        None,
+        upstream_sources,
     );
     access.publish_warnings(|| {
         for warning in report.warnings {
@@ -721,7 +722,7 @@ pub(crate) fn validate_and_resolve_report_inner<'s>(
     mode: ValidationMode,
     duplicate_declarations: &[DuplicateDeclaration],
     name_resolution: ConfigNameResolution,
-    upstream_sources: Option<&carina_core::upstream_graph::AcceptedUpstreamSources>,
+    upstream_sources: &carina_core::upstream_graph::AcceptedUpstreamSources,
 ) -> ConfigurationValidation<ResolvedConfig<'s>> {
     let mut warnings = Vec::new();
     let mut directive_errors = Vec::new();
@@ -797,11 +798,10 @@ fn complete_function_promises<E, D, B: BindingAddress>(
         D,
         B,
     >,
-    base_dir: &ResolvedPath,
     ctx: &WiringContext,
     context: &ValidationProviderCatalog,
     signatures: &module_resolver::ResolvedModuleSignatures,
-    upstream_sources: Option<&carina_core::upstream_graph::AcceptedUpstreamSources>,
+    upstream_sources: &carina_core::upstream_graph::AcceptedUpstreamSources,
 ) -> Result<
     Vec<carina_core::parser::Located<carina_core::parser::retained::FunctionTypePromise>>,
     carina_core::parser::AnalysisTreeError,
@@ -824,20 +824,12 @@ where
         return Ok(Vec::new());
     }
     let tree = carina_core::parser::AnalysisTree::try_from_file(file)?;
-    let (upstream, _) = match upstream_sources {
-        Some(sources) => carina_core::upstream_exports::resolve_accepted_upstream_exports_report(
-            sources,
-            &tree,
-            context,
-            Some(ctx.schemas()),
-        ),
-        None => carina_core::upstream_exports::resolve_upstream_exports_report(
-            base_dir,
-            &tree,
-            context,
-            Some(ctx.schemas()),
-        ),
-    }?;
+    let (upstream, _) = carina_core::upstream_exports::resolve_accepted_upstream_exports_report(
+        upstream_sources,
+        &tree,
+        context,
+        Some(ctx.schemas()),
+    )?;
     let bindings = carina_core::binding_index::BindingIndex::from_parsed_with_upstream_exports_and_module_signatures_in_session(
         file, ctx.schemas(), Some(&upstream), signatures, context,
     );
@@ -857,7 +849,7 @@ fn validate_and_resolve_configuration<'s>(
     duplicate_declarations: &[DuplicateDeclaration],
     mode: ValidationMode,
     name_resolution: ConfigNameResolution,
-    upstream_sources: Option<&carina_core::upstream_graph::AcceptedUpstreamSources>,
+    upstream_sources: &carina_core::upstream_graph::AcceptedUpstreamSources,
     authored_inputs: &mut carina_core::input_rules::AuthoredInputs,
     warnings: &mut Vec<ConfigurationWarning>,
     validation: &mut carina_core::validation::ConversionValidation<AppError>,
@@ -1183,7 +1175,6 @@ fn validate_and_resolve_configuration<'s>(
                 complete_function_promises(
                     &full,
                     graph,
-                    base_dir,
                     ctx,
                     enriched_context,
                     &imported_module_signatures,
@@ -1193,7 +1184,6 @@ fn validate_and_resolve_configuration<'s>(
             _ => complete_function_promises(
                 &full,
                 parsed.parsed(),
-                base_dir,
                 ctx,
                 enriched_context,
                 &imported_module_signatures,
@@ -1412,22 +1402,12 @@ fn validate_and_resolve_configuration<'s>(
         None
     };
     let (upstream_exports, upstream_resolve_errors) = if let Some(analysis) = &expanded_analysis {
-        let resolved = match upstream_sources {
-            Some(sources) => {
-                carina_core::upstream_exports::resolve_accepted_upstream_exports_report(
-                    sources,
-                    analysis,
-                    enriched_context,
-                    Some(ctx.schemas()),
-                )
-            }
-            None => carina_core::upstream_exports::resolve_upstream_exports_report(
-                base_dir,
-                analysis,
-                enriched_context,
-                Some(ctx.schemas()),
-            ),
-        };
+        let resolved = carina_core::upstream_exports::resolve_accepted_upstream_exports_report(
+            upstream_sources,
+            analysis,
+            enriched_context,
+            Some(ctx.schemas()),
+        );
         match resolved {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -1704,6 +1684,7 @@ mod tests {
             ValidationMode,
             &[DuplicateDeclaration],
             ConfigNameResolution,
+            &carina_core::upstream_graph::AcceptedUpstreamSources,
         ) -> Result<ResolvedConfig<'s>, crate::wiring::NonEmptyValidationErrors>;
 
     #[test]

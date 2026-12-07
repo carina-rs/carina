@@ -22,7 +22,7 @@ carina validate [PATH]
 6. **Duplicate attributes** -- Warns when the same attribute key appears multiple times in a resource block. The last value wins, but this is likely unintentional. Duplicate keys inside an invalid `secret(...)` collection payload are redacted and the warning points to the outer `secret` token.
 7. **Secret positions and reads** -- Allows `secret()` and `decrypt()` only as complete resource attribute values or literal map/struct field values along the attribute's literal path, including fields in lists of structs. Calls defining ordinary let values, or inside module value arguments/outputs, functions, enclosing expressions, exports, provider configuration or backend configuration, are errors. Reading a secret-authored attribute or any node containing one is an error; move reusable public parts into a `let`. Known map/list payload types fail validation. Unresolved payload types are checked during planning before any provider mutation in live or saved-plan apply. See [allowed and rejected examples with validation errors](/reference/dsl/built-in-functions/#secret).
 
-Validation also checks the full `upstream_state` graph for cycles and missing source directories, including transitive upstreams.
+Validation also checks the full `upstream_state` graph, including transitive upstreams. It fails on cycles, missing source directories, directories with no `.crn` files, and source parse or load failures.
 
 ## Output
 

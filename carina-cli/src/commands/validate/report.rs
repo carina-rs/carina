@@ -881,85 +881,32 @@ fn collect_configuration(
         base.as_ref(),
     )
     .into_parts();
-    if !findings.is_empty() {
-        let mut declarations =
-            match carina_core::parser::AnalysisTree::try_from_file(parsed.parsed()) {
-                Ok(tree) => tree.upstream_states().to_vec(),
-                Err(error) => {
-                    errors.push(AppError::AnalysisInvariant(error).into());
-                    Vec::new()
-                }
-            };
-        let project_identity = project.identity();
-        for finding in findings {
-            use carina_core::upstream_graph::UpstreamGraphError;
-            let declaration_key = match &finding {
-                UpstreamGraphError::MissingSource(error) => Some((
-                    error.directory(),
-                    error.binding(),
-                    std::borrow::Cow::Borrowed(error.source_path()),
-                )),
-                UpstreamGraphError::SourceResolution(error) => Some((
-                    error.directory(),
-                    error.binding(),
-                    std::borrow::Cow::Borrowed(error.source_path()),
-                )),
-                UpstreamGraphError::Load {
-                    declaration: Some(declaration),
-                    ..
-                } => Some((
-                    declaration.directory(),
-                    declaration.binding(),
-                    declaration.source().to_string_lossy(),
-                )),
-                UpstreamGraphError::Cycle(_)
-                | UpstreamGraphError::Load {
-                    declaration: None, ..
-                } => None,
-            };
-            // Consume each authored declaration once, matching both binding and
-            // source so duplicate bindings keep their own file and span.
-            let location = declaration_key
-                .filter(|(directory, _, _)| *directory == &project_identity)
-                .and_then(|(_, binding, source)| {
-                    declarations
-                        .iter()
-                        .position(|declaration| {
-                            declaration.detail().binding.as_str() == binding
-                                && declaration.detail().source.to_string_lossy() == source
-                        })
-                        .map(|index| declarations.remove(index).location().clone())
-                });
-            let error = match (finding, location) {
-                (UpstreamGraphError::MissingSource(error), Some(location)) => {
-                    AppError::UpstreamSource {
-                        finding: Box::new(carina_core::parser::Located::new(location, error)),
+    errors.extend(
+        crate::commands::shared::upstream_graph::at_declarations(
+            parsed,
+            project,
+            findings,
+            |finding, location| {
+                use carina_core::upstream_graph::UpstreamGraphError;
+                match (finding, location) {
+                    (UpstreamGraphError::MissingSource(error), Some(location)) => {
+                        AppError::UpstreamSource {
+                            finding: Box::new(carina_core::parser::Located::new(location, error)),
+                        }
+                    }
+                    (finding, location) => {
+                        crate::commands::shared::upstream_graph::into_app_error_at(
+                            finding,
+                            location,
+                            base.as_ref(),
+                        )
                     }
                 }
-                (UpstreamGraphError::SourceResolution(error), Some(location)) => {
-                    AppError::UpstreamDirectoryResolutionAtDeclaration(Box::new(
-                        carina_core::parser::Located::new(location, error),
-                    ))
-                }
-                (
-                    UpstreamGraphError::Load {
-                        declaration, error, ..
-                    },
-                    location,
-                ) => {
-                    AppError::UpstreamGraphLoad(Box::new(crate::error::UpstreamGraphLoadFailure {
-                        location,
-                        declaration,
-                        error,
-                    }))
-                }
-                (finding, _) => {
-                    crate::commands::shared::upstream_graph::into_app_error(finding, base.as_ref())
-                }
-            };
-            errors.push(error.into());
-        }
-    }
+            },
+        )
+        .into_iter()
+        .map(Into::into),
+    );
     let mut warnings = Vec::new();
     let mut events = Vec::new();
     for warning in &parsed.warnings {
