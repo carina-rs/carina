@@ -43,7 +43,16 @@ struct Fixture {
 
 impl Fixture {
     fn new(up_main: &str) -> Self {
+        Self::with_module(up_main, None)
+    }
+
+    fn with_module(up_main: &str, module_main: Option<&str>) -> Self {
         let root = tempfile::tempdir().expect("tempdir");
+        if let Some(module_main) = module_main {
+            let module = root.path().join("mod");
+            fs::create_dir(&module).expect("create module directory");
+            fs::write(module.join("main.crn"), module_main).expect("write module configuration");
+        }
         let base = root.path().join("base");
         let up = root.path().join("up");
         for project in [&base, &up] {
@@ -125,6 +134,57 @@ fn export_only_apply_writes_upstream_interpolation() {
     let fixture = Fixture::new(r#"exports { y = "${base.x}-z" }"#);
     fixture.apply_up();
     fixture.assert_exports(serde_json::json!({ "y": "k-1-z" }));
+}
+
+fn assert_reapply_writes_changed_upstream_export(up_main: &str) {
+    let fixture = Fixture::new(up_main);
+    fixture.apply_up();
+    fixture.assert_exports(serde_json::json!({ "x": "k-1" }));
+
+    fixture.write_base("k-2");
+    fixture.apply_base();
+    fixture.apply_up();
+    fixture.assert_exports(serde_json::json!({ "x": "k-2" }));
+}
+
+#[test]
+fn reapply_writes_changed_upstream_export() {
+    assert_reapply_writes_changed_upstream_export("exports { x = base.x }");
+}
+
+#[test]
+fn resource_reapply_writes_changed_upstream_export() {
+    assert_reapply_writes_changed_upstream_export(CONSUMER_AND_EXPORT);
+}
+
+fn assert_module_output_from_upstream_argument_is_written(expression: &str, expected: &str) {
+    let module_main = format!(
+        "arguments {{\n  a: String\n}}\n\
+         attributes {{\n  o = {expression}\n}}\n"
+    );
+    let fixture = Fixture::with_module(
+        "let m = use { source = '../mod' }\n\
+         let i = m { a = base.x }\n\
+         exports { x = i.o }",
+        Some(&module_main),
+    );
+    fixture.apply_up();
+    fixture.assert_exports(serde_json::json!({ "x": expected }));
+}
+
+#[test]
+fn module_output_from_upstream_argument_is_written() {
+    assert_module_output_from_upstream_argument_is_written("a", "k-1");
+}
+
+#[test]
+fn module_output_from_upstream_argument_interpolation_is_written() {
+    assert_module_output_from_upstream_argument_is_written(r#""${a}-m""#, "k-1-m");
+}
+
+#[test]
+fn module_output_from_upstream_argument_function_is_written() {
+    assert_module_output_from_upstream_argument_is_written("upper(a)", "K-1");
 }
 
 #[test]
