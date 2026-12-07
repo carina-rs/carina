@@ -11862,6 +11862,7 @@ async fn deferred_materialization_failure_retains_reason_in_result_and_event() {
             line: 1,
             binding,
             expression,
+            incomplete_producers: _incomplete_producers,
             candidates: _candidates,
         } if file == "main.crn"
             && binding.bound_binding_address() == Some(&absolute_binding("validation_records"))
@@ -11871,7 +11872,7 @@ async fn deferred_materialization_failure_retains_reason_in_result_and_event() {
         observer.events().iter().any(|event| {
             event.contains("failed:test.validation_records")
                 && event.contains("cert.domain_validation_options")
-                && event.contains("binding `validation_records`")
+                && event.contains("cannot create the resources of `validation_records`")
                 && event.contains("main.crn:1")
         }),
         "events: {:?}",

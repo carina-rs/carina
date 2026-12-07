@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 
-use crate::binding_index::ResolvedBindings;
+use crate::binding_index::{BindingCompleteness, ResolvedBindings};
 use crate::effect::Effect;
 use crate::parser::{
     CompiledDeferredForExpression as DeferredForExpression, DeferredForExpansionError,
     DeferredForTarget, ShapeMismatch,
 };
-use crate::resource::{ResolvedResourceError, ResourceId};
+use crate::resource::{AccessPath, DeferredValue, ResolvedResourceError, ResourceId, Value};
 #[cfg(test)]
 use crate::schema::SchemaRegistry;
 
@@ -35,6 +35,8 @@ pub enum DeferredCreateFailure {
         line: usize,
         binding: Box<DeferredForTarget>,
         expression: String,
+        reference: Option<Box<AccessPath>>,
+        empty_iterable: &'static str,
         candidates: Vec<String>,
     },
     /// The iterable still depends on an incomplete producer even though the
@@ -44,6 +46,7 @@ pub enum DeferredCreateFailure {
         line: usize,
         binding: Box<DeferredForTarget>,
         expression: String,
+        incomplete_producers: Vec<String>,
         candidates: Vec<String>,
     },
     /// The iterable attribute exists but is not a collection shape supported
@@ -170,43 +173,71 @@ impl std::fmt::Display for DeferredCreateFailure {
                 line,
                 binding,
                 expression,
-                candidates,
-            } => write!(
-                formatter,
-                "{}deferred-for iterable `{expression}` is absent for binding `{binding}` after resolving candidates: {}",
-                source_location(file.as_deref(), *line),
-                candidates.join(", "),
-                binding = binding.scheduler_key(),
-            ),
+                reference,
+                empty_iterable,
+                candidates: _candidates,
+            } => {
+                write!(
+                    formatter,
+                    "{}",
+                    deferred_for_failure_prefix(file.as_deref(), *line, binding),
+                )?;
+                match reference {
+                    Some(reference) => write!(
+                        formatter,
+                        "`{}` has no value for `{}`. If it can be missing, write `({expression} ?? {empty_iterable})` to create no resources in that case.",
+                        reference.binding(),
+                        reference.attribute(),
+                    ),
+                    None => write!(formatter, "`{expression}` has no value."),
+                }
+            }
             DeferredCreateFailure::ShapeMismatch {
                 file,
                 line,
                 binding,
                 expression,
-                candidates,
+                candidates: _candidates,
                 mismatch,
             } => write!(
                 formatter,
-                "{}deferred-for expansion for binding `{binding}` expected {} for `{expression}` but got {} (candidates: {})",
-                source_location(file.as_deref(), *line),
-                mismatch.expected_kind(),
+                "{}`{expression}` is a {}, expected {}",
+                deferred_for_failure_prefix(file.as_deref(), *line, binding),
                 mismatch.got_kind(),
-                candidates.join(", "),
-                binding = binding.scheduler_key(),
+                mismatch.expected_kind(),
             ),
             DeferredCreateFailure::IterableUnknown {
                 file,
                 line,
                 binding,
                 expression,
-                candidates,
-            } => write!(
-                formatter,
-                "{}deferred-for iterable `{expression}` for binding `{binding}` is still unknown at dispatch (candidates: {})",
-                source_location(file.as_deref(), *line),
-                candidates.join(", "),
-                binding = binding.scheduler_key(),
-            ),
+                incomplete_producers,
+                candidates: _candidates,
+            } => {
+                write!(
+                    formatter,
+                    "{}`{expression}` is not known yet",
+                    deferred_for_failure_prefix(file.as_deref(), *line, binding),
+                )?;
+                if incomplete_producers.is_empty() {
+                    formatter.write_str(". Run apply again to create them.")
+                } else {
+                    let producers = incomplete_producers
+                        .iter()
+                        .map(|producer| format!("`{producer}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let verb = if incomplete_producers.len() == 1 {
+                        "was"
+                    } else {
+                        "were"
+                    };
+                    write!(
+                        formatter,
+                        " because {producers} {verb} only partly read. Run apply again to finish reading {producers} and create them.",
+                    )
+                }
+            }
             DeferredCreateFailure::ValueAccess { error: _error } => {
                 formatter.write_str("deferred-for value resolution failed")
             }
@@ -244,6 +275,21 @@ impl std::fmt::Display for DeferredCreateFailure {
     }
 }
 
+fn deferred_for_failure_prefix(
+    file: Option<&str>,
+    line: usize,
+    target: &DeferredForTarget,
+) -> String {
+    let subject = match target {
+        DeferredForTarget::Bound(_) => format!("`{}`", target.display_name()),
+        DeferredForTarget::Unbound { .. } => "this loop".to_owned(),
+    };
+    format!(
+        "{}cannot create the resources of {subject}: ",
+        source_location(file, line),
+    )
+}
+
 fn source_location(file: Option<&str>, line: usize) -> String {
     match file {
         Some(file) => format!("{file}:{line}: "),
@@ -267,13 +313,16 @@ impl std::error::Error for DeferredCreateFailure {
                 line: _line,
                 binding: _binding,
                 expression: _expression,
+                reference: _reference,
+                empty_iterable: _empty_iterable,
                 candidates: _candidates,
-            }
-            | Self::IterableUnknown {
+            } => None,
+            Self::IterableUnknown {
                 file: _file,
                 line: _line,
                 binding: _binding,
                 expression: _expression,
+                incomplete_producers: _incomplete_producers,
                 candidates: _candidates,
             } => None,
             Self::ShapeMismatch {
@@ -304,7 +353,41 @@ pub(super) fn materialize_deferred_create<
     bindings: &ResolvedBindings,
     identity_inputs: &DeferredIdentityInputs<'_>,
 ) -> Result<Vec<Effect<S>>, DeferredCreateFailure> {
-    let expression = crate::value::format_value(&template.iterable);
+    let expression = template.header.split_once(" in ").map_or_else(
+        || crate::value::format_value(&template.iterable),
+        |(_, iterable)| iterable.to_owned(),
+    );
+    let reference = match &template.iterable {
+        Value::Deferred(DeferredValue::ResourceRef { path }) if path.segments().is_empty() => {
+            // Module arguments can resolve to a reference without naming that
+            // path in the authored header. Keep their wording expression-based.
+            expression
+                .strip_suffix(path.attribute())
+                .and_then(|prefix| prefix.strip_suffix('.'))
+                .filter(|binding| {
+                    path.binding()
+                        .strip_suffix(*binding)
+                        .is_some_and(|scope| scope.is_empty() || scope.ends_with('.'))
+                })
+                .map(|_| path)
+        }
+        _ => None,
+    };
+    let incomplete_producers = if reference.is_some() {
+        template
+            .root_bindings()
+            .into_iter()
+            .filter(|binding| {
+                matches!(
+                    bindings.completeness(binding.as_str()),
+                    Some(BindingCompleteness::Incomplete | BindingCompleteness::PartialReadBack(_))
+                )
+            })
+            .map(|binding| binding.to_string())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let candidates = template
         .reference_candidates()
         .into_iter()
@@ -315,11 +398,7 @@ pub(super) fn materialize_deferred_create<
         identity_inputs.type_checks,
     )
     .map_err(|message| DeferredCreateFailure::ValueAccess {
-        error: DeferredForExpansionError::resolution(
-            template.line(),
-            crate::value::format_value(&template.iterable),
-            message,
-        ),
+        error: DeferredForExpansionError::resolution(template.line(), expression.clone(), message),
     })? {
         crate::resolver::ValueResolution::Present(value) => value,
         crate::resolver::ValueResolution::Unknown(value)
@@ -334,6 +413,12 @@ pub(super) fn materialize_deferred_create<
                 line: template.line(),
                 binding: Box::new(template.target().clone()),
                 expression,
+                reference: reference.cloned().map(Box::new),
+                empty_iterable: match &template.binding {
+                    crate::parser::ForBinding::Map(_, _) => "{}",
+                    crate::parser::ForBinding::Simple(_)
+                    | crate::parser::ForBinding::Indexed(_, _) => "[]",
+                },
                 candidates,
             });
         }
@@ -343,6 +428,7 @@ pub(super) fn materialize_deferred_create<
                 line: template.line(),
                 binding: Box::new(template.target().clone()),
                 expression,
+                incomplete_producers,
                 candidates,
             });
         }
@@ -370,6 +456,7 @@ pub(super) fn materialize_deferred_create<
                         line: template.line(),
                         binding: Box::new(template.target().clone()),
                         expression: expression.clone(),
+                        incomplete_producers: incomplete_producers.clone(),
                         candidates: candidates.clone(),
                     }
                 })?
@@ -381,6 +468,7 @@ pub(super) fn materialize_deferred_create<
                         line: template.line(),
                         binding: Box::new(template.target().clone()),
                         expression: expression.clone(),
+                        incomplete_producers: incomplete_producers.clone(),
                         candidates: candidates.clone(),
                     }
                 })?
@@ -391,6 +479,7 @@ pub(super) fn materialize_deferred_create<
                     line: template.line(),
                     binding: Box::new(template.target().clone()),
                     expression: expression.clone(),
+                    incomplete_producers: incomplete_producers.clone(),
                     candidates: candidates.clone(),
                 });
             }
@@ -400,6 +489,7 @@ pub(super) fn materialize_deferred_create<
                     line: template.line(),
                     binding: Box::new(template.target().clone()),
                     expression: expression.clone(),
+                    incomplete_producers: incomplete_producers.clone(),
                     candidates: candidates.clone(),
                 });
             }
@@ -422,6 +512,7 @@ pub(super) fn materialize_deferred_create<
                         line: template.line(),
                         binding: Box::new(template.target().clone()),
                         expression: expression.clone(),
+                        incomplete_producers: incomplete_producers.clone(),
                         candidates: candidates.clone(),
                     });
                 }
@@ -470,7 +561,7 @@ pub(super) fn materialize_deferred_create<
                     file: template.file().map(str::to_owned),
                     line: template.line(),
                     binding: Box::new(template.target().clone()),
-                    expression: crate::value::format_value(&template.iterable),
+                    expression: expression.clone(),
                     candidates: template.reference_candidates().into_iter().collect(),
                     mismatch: Box::new(mismatch),
                 }
@@ -1389,8 +1480,136 @@ mod tests {
     }
 
     #[test]
+    fn deferred_for_shape_failure_uses_authored_iterable() {
+        let mut template = coalesced_template();
+        template.binding = ForBinding::Map("key".into(), "account".into());
+        template.header = "for key, account in (up.accounts ?? [])".into();
+        let mut bindings = ResolvedBindings::default();
+        bindings.set_with_completeness(
+            "up",
+            HashMap::from([(
+                "accounts".into(),
+                Value::Concrete(ConcreteValue::List(Vec::new())),
+            )]),
+            BindingValueSource::Local,
+            BindingCompleteness::Complete,
+        );
+
+        let error = materialize_for_test(&template, &bindings)
+            .expect_err("a list cannot supply a map loop");
+        assert!(matches!(
+            &error,
+            DeferredCreateFailure::ShapeMismatch { .. }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "line 1: cannot create the resources of `children`: `(up.accounts ?? [])` is a list, expected map",
+        );
+    }
+
+    #[test]
+    fn deferred_for_absent_expression_has_no_attribute_hint() {
+        let mut template = coalesced_template();
+        template.header = "for (_, account) in up.accounts.items".into();
+        template.iterable = Value::root_resource_ref("up", "accounts", vec!["items".into()]);
+        let mut bindings = ResolvedBindings::default();
+        bindings.set_with_completeness(
+            "up",
+            HashMap::new(),
+            BindingValueSource::Local,
+            BindingCompleteness::Complete,
+        );
+
+        let error = materialize_for_test(&template, &bindings)
+            .expect_err("the complete producer omits the iterable");
+        assert!(matches!(
+            &error,
+            DeferredCreateFailure::IterableAbsent { .. }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "line 1: cannot create the resources of `children`: `up.accounts.items` has no value.",
+        );
+    }
+
+    #[test]
+    fn deferred_for_unbound_failure_refers_to_this_loop() {
+        let parsed = crate::parser::parse(
+            "let up = upstream_state { source = '../upstream' }\nfor (_, account) in up.accounts { mock.test.Child { name = account } }\n",
+            &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+        ).unwrap();
+        let DeferredForTarget::Unbound { template } =
+            parsed.parsed_deferred_for_expressions()[0].target()
+        else {
+            panic!("expected an unbound loop");
+        };
+        let mut target = DeferredForTarget::Unbound {
+            template: template.clone(),
+        };
+        target.set_loop_display_file("main.crn");
+        let error = DeferredCreateFailure::IterableUnknown {
+            file: Some("main.crn".into()),
+            line: 2,
+            binding: Box::new(target),
+            expression: "up.accounts".into(),
+            incomplete_producers: Vec::new(),
+            candidates: vec!["up.accounts".into()],
+        };
+        assert_eq!(
+            error.to_string(),
+            "main.crn:2: cannot create the resources of this loop: `up.accounts` is not known yet. Run apply again to create them.",
+        );
+    }
+
+    #[test]
+    fn deferred_for_unknown_authored_binding_has_no_producer_hint() {
+        let mut template = coalesced_template();
+        template.header = "for (_, account) in accounts".into();
+        template.iterable = Value::root_resource_ref("up", "accounts", vec![]);
+        let mut bindings = ResolvedBindings::default();
+        bindings.set_with_completeness(
+            "up",
+            HashMap::new(),
+            BindingValueSource::Local,
+            BindingCompleteness::Incomplete,
+        );
+
+        let error = materialize_for_test(&template, &bindings)
+            .expect_err("the resolved reference still needs a producer read");
+        assert_eq!(
+            error.to_string(),
+            "line 1: cannot create the resources of `children`: `accounts` is not known yet. Run apply again to create them.",
+        );
+    }
+
+    #[test]
+    fn deferred_for_unknown_failure_names_every_incomplete_producer_in_plan_order() {
+        let error = DeferredCreateFailure::IterableUnknown {
+            file: Some("mod/main.crn".into()),
+            line: 5,
+            binding: Box::new(
+                DeferredForTarget::bound(crate::resource::absolute_binding_address_for_test(
+                    "r.rs",
+                ))
+                .unwrap(),
+            ),
+            expression: "producer.generated_strings".into(),
+            incomplete_producers: vec!["r.producer".into(), "r.secondary".into()],
+            candidates: vec![
+                "r.producer.generated_strings".into(),
+                "r.secondary.generated_strings".into(),
+            ],
+        };
+        assert_eq!(
+            error.to_string(),
+            "mod/main.crn:5: cannot create the resources of `r.rs`: `producer.generated_strings` is not known yet because `r.producer`, `r.secondary` were only partly read. Run apply again to finish reading `r.producer`, `r.secondary` and create them.",
+        );
+    }
+
+    #[test]
     fn deferred_iterable_error_reports_every_candidate_reference() {
         let mut template = coalesced_template();
+        template.header = "for (_, account) in (primary.items ?? fallback.items)".into();
         template.iterable = Value::Deferred(DeferredValue::Coalesce {
             value: Box::new(Value::root_resource_ref("primary", "items", vec![])),
             default: Box::new(Value::root_resource_ref("fallback", "items", vec![])),
@@ -1406,7 +1625,9 @@ mod tests {
             &["fallback.items".to_string(), "primary.items".to_string()],
         );
         let message = error.to_string();
-        assert!(message.contains("fallback.items"), "{message}");
-        assert!(message.contains("primary.items"), "{message}");
+        assert_eq!(
+            message,
+            "line 1: cannot create the resources of `children`: `(primary.items ?? fallback.items)` is not known yet. Run apply again to create them.",
+        );
     }
 }

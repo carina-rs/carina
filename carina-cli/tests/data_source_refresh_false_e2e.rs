@@ -144,7 +144,8 @@ fn assert_clean_data_source_plan(label: &str, output: &Output, expected_reads: u
         "{label} must have no managed-resource changes after reading the data source:\n{rendered}",
     );
     assert!(
-        !rendered.contains("forces replacement") && !rendered.contains("still unknown at dispatch"),
+        !rendered.contains("forces replacement")
+            && !rendered.contains("cannot create the resources of"),
         "{label} retained an unresolved data-source value:\n{rendered}",
     );
 }
