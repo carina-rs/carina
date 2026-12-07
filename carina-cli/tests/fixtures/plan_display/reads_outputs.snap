@@ -1,0 +1,19 @@
+---
+source: carina-cli/tests/completed_read_display_e2e.rs
+assertion_line: 152
+expression: text
+---
+Execution Plan:
+
+  + mock.test.resource mock_test_resource_5d9cb3c9
+      name: 'x'
+      identifier: (known after apply)
+
+Data sources read during plan:
+
+  <= mock.test.PlanOutputs q
+      name_regex: 'a'
+      public_result: 'visible-output'
+      token: (secret)
+
+Plan: 1 to add, 0 to change, 0 to destroy.

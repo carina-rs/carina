@@ -52,8 +52,7 @@ use super::{DriftCommand, verify_for_mutation};
 use crate::DetailLevel;
 use crate::commands::plan::{
     CheckExportsPreApplyInput, LivePlanFileValues, PlanFile, PlanFileDecodeError, ReloadedPlanFile,
-    ResolvedProviderInputs, SavedDataSourceValue, collect_historical_display_attributes,
-    load_and_resolve_provider_configs,
+    ResolvedProviderInputs, SavedDataSourceValue, load_and_resolve_provider_configs,
 };
 use crate::commands::shared::effect_execution::{
     execute_import_effects, execute_state_only_effects,
@@ -2806,7 +2805,7 @@ async fn run_apply_locked_owned(
                 }
 
                 let summary = PlanChangeSummary::new(
-                    execution_plan,
+                    plan.classified(),
                     &export_changes,
                     &residual_deferred_for,
                     &directive_changes,
@@ -2915,7 +2914,7 @@ async fn run_apply_locked_owned(
                 execution_plan,
             );
             let summary = PlanChangeSummary::new(
-                execution_plan,
+                plan.classified(),
                 &export_changes,
                 &residual_deferred_for,
                 &directive_changes,
@@ -4350,6 +4349,10 @@ async fn run_apply_from_plan_locked_owned(
                 .clone()
                 .into_executable()
                 .map_err(|error| AppError::Config(error.to_string()))?;
+            let historical_display = super::plan::collect_historical_display_attributes_with_reads(
+                plan, &managed_current, &observation_authority.clone().bind(state_file.clone()), &data_source_values,
+            )?;
+            let display_plan = carina_core::classified_plan::ClassifiedPlan::from_checked(plan, &executable_data_source_values, &historical_display)?;
             // Use the same saved binding view for the state-only fast path
             // and executor, including compositions, reads and wait aliases.
             let pre_apply_input_current = carina_core::resource::into_plan_input_current_map(
@@ -4405,17 +4408,12 @@ async fn run_apply_from_plan_locked_owned(
                     return Ok(SavedPlanApplyAfterHeartbeat::Done(None));
                 }
 
-                let historical_display = collect_historical_display_attributes(
-                    plan,
-                    &managed_current,
-                    &observation_authority.clone().bind(state_file.clone()),
-                )?;
                 let summary = PlanChangeSummary::from_reloaded_plan(
-                    rehydrated_plan_file.reloaded_plan_file(),
+                    &display_plan, rehydrated_plan_file.reloaded_plan_file(),
                 );
                 print_plan(
                     color_mode,
-                    plan,
+                    &display_plan,
                     &summary,
                     DetailLevel::Full,
                     &historical_display,
@@ -4455,14 +4453,12 @@ async fn run_apply_from_plan_locked_owned(
             }
 
             // Build display-safe historical attributes from current and persisted state.
-            let historical_display =
-                collect_historical_display_attributes(plan, &managed_current, &observation_authority.clone().bind(state_file.clone()))?;
 
             let summary =
-                PlanChangeSummary::from_reloaded_plan(rehydrated_plan_file.reloaded_plan_file());
+                PlanChangeSummary::from_reloaded_plan(&display_plan, rehydrated_plan_file.reloaded_plan_file());
             print_plan(
                 color_mode,
-                plan,
+                &display_plan,
                 &summary,
                 DetailLevel::Full,
                 &historical_display,

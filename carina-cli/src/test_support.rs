@@ -160,6 +160,15 @@ pub(crate) async fn missing_s3_backend_with_settings(
 /// Presentation fixtures often omit provider schemas. Give those resource
 /// types an explicit coexistence policy; keep any schema supplied by the test.
 #[cfg(test)]
+pub(crate) fn classify_fixture_plan<S: Clone>(
+    plan: &carina_core::plan::Plan<S>,
+    schemas: Option<&carina_core::schema::SchemaRegistry>,
+) -> carina_core::classified_plan::ClassifiedPlan<S> {
+    let admitted = admit_fixture_plan(plan, schemas);
+    carina_core::classified_plan::ClassifiedPlan::for_test_admitted(&admitted)
+}
+
+#[cfg(test)]
 pub(crate) fn admit_fixture_plan<S: Clone>(
     plan: &carina_core::plan::Plan<S>,
     schemas: Option<&carina_core::schema::SchemaRegistry>,
@@ -683,7 +692,7 @@ pub(crate) fn protected_observation(
                 state.id.clone(),
                 carina_core::resource::Current::from_snapshot(state.clone()),
             )]),
-            reads: &carina_core::data_source_value::DataSourceValues::empty(),
+            reads: carina_core::data_source_value::ObservedDataSourceReads::empty(),
         })
         .unwrap()
         .into_managed();

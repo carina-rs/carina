@@ -198,6 +198,7 @@ fn completed_reads_case2_update_live_and_saved_preview() {
             applied.contains("Apply complete! 1 changes applied."),
             "{applied}"
         );
+        assert!(applied.contains("Data sources read during plan:\n\n  <= mock.iam.Roles q\n      name_regex: 'a'\n      names: ['n1', 'n2']"), "{applied}");
         assert!(
             !action_tree(&plan_body(&applied)).contains("mock.iam.Roles"),
             "{applied}"
@@ -427,6 +428,11 @@ fn completed_reads_provider_outputs_are_real_values_and_protected_everywhere() {
         "completed read values must be in the informational image section"
     );
     assert!(svg.contains("(secret)"));
+    scenario.ok(&["plan", "--image", "plan.png", "."]);
+    assert_eq!(
+        &fs::read(scenario.project.join("plan.png")).unwrap()[..8],
+        b"\x89PNG\r\n\x1a\n"
+    );
     snapshot("reads_outputs", &body);
     let tui = render_pty(&scenario, &["plan", "--tui", "."]);
     assert!(!tui.contains("read-output-4667-plaintext"), "{tui}");
@@ -435,6 +441,9 @@ fn completed_reads_provider_outputs_are_real_values_and_protected_everywhere() {
     assert!(tui.contains("(secret)"), "{tui}");
     assert!(tui.contains("visible-output"), "{tui}");
     snapshot("reads_outputs_tui", &tui);
+    scenario.ok(&["plan", "--out", "protected.plan.json", "."]);
+    let wire = fs::read_to_string(scenario.project.join("protected.plan.json")).unwrap();
+    assert!(!wire.contains("read-output-4667-plaintext"));
 }
 
 #[test]

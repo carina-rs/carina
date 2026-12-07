@@ -4,6 +4,7 @@ use std::fmt::Write;
 
 use crate::output_style::{ColoredString, Colorize};
 
+use carina_core::classified_plan::{ClassifiedPlan, PlanAction};
 use carina_core::detail_rows::{
     DetailRow, HistoricalDisplayAttributes, ListOfMapsDiffField, ListOfMapsDiffItem,
     ListOfMapsDiffItemKind, ListOfMapsDiffModified, MapDiffEntryIR, PlanDisplay,
@@ -13,7 +14,7 @@ use carina_core::detail_rows::{
 use carina_core::effect::DeletedInstanceKey;
 use carina_core::effect::Effect;
 use carina_core::plan::{
-    DeferredSummaryAction, DestroyOrdering, Plan, PlanSummaryPart, ReplaceDisplayInfo,
+    DeferredSummaryAction, DestroyOrdering, PlanSummaryPart, ReplaceDisplayInfo,
 };
 #[cfg(test)]
 use carina_core::plan_tree::shorten_attr_name;
@@ -38,19 +39,28 @@ use crate::plan_summary::PlanChangeSummary;
 /// the planning seam. The test-only legacy-map implementation keeps older
 /// rendering fixtures concise without reopening the production boundary.
 pub trait HistoricalDisplaySource<S = ModuleSource> {
-    fn historical_display<'a>(&'a self, plan: &Plan<S>) -> Cow<'a, HistoricalDisplayAttributes>;
+    fn historical_display<'a>(
+        &'a self,
+        plan: &ClassifiedPlan<S>,
+    ) -> Cow<'a, HistoricalDisplayAttributes>;
 }
 
 impl<S> HistoricalDisplaySource<S> for HistoricalDisplayAttributes {
-    fn historical_display<'a>(&'a self, _plan: &Plan<S>) -> Cow<'a, HistoricalDisplayAttributes> {
+    fn historical_display<'a>(
+        &'a self,
+        _plan: &ClassifiedPlan<S>,
+    ) -> Cow<'a, HistoricalDisplayAttributes> {
         Cow::Borrowed(self)
     }
 }
 
 #[cfg(test)]
 impl HistoricalDisplaySource for HashMap<DeletedInstanceKey, HashMap<String, Value>> {
-    fn historical_display<'a>(&'a self, plan: &Plan) -> Cow<'a, HistoricalDisplayAttributes> {
-        let mut display = HistoricalDisplayAttributes::for_test_plan(plan);
+    fn historical_display<'a>(
+        &'a self,
+        plan: &ClassifiedPlan,
+    ) -> Cow<'a, HistoricalDisplayAttributes> {
+        let mut display = plan.historical().clone();
         #[allow(clippy::iter_over_hash_type)]
         // keyed rebuild: test display attributes are installed by distinct delete-instance keys
         for (key, attributes) in self {
@@ -114,23 +124,64 @@ struct Sigil {
 }
 
 impl Sigil {
-    fn from_effect<S>(color_mode: crate::output_style::ColorMode, effect: &Effect<S>) -> Self {
+    fn from_effect<S>(color_mode: crate::output_style::ColorMode, effect: &PlanAction<S>) -> Self {
         let raw = effect.display_glyph();
         let rendered = match effect {
-            Effect::Create(_) | Effect::DeferredCreate(_) => raw.green(color_mode).bold(color_mode),
-            Effect::ResumeCreate { .. } => raw.cyan(color_mode).bold(color_mode),
-            Effect::Update { .. } => raw.yellow(color_mode).bold(color_mode),
-            Effect::DeferredReplace(_) => raw.magenta(color_mode).bold(color_mode),
-            Effect::Delete { .. } => raw.red(color_mode).bold(color_mode),
-            Effect::Read { .. } | Effect::Import { .. } => raw.cyan(color_mode).bold(color_mode),
+            PlanAction::Create(_) | PlanAction::DeferredCreate(_) => {
+                raw.green(color_mode).bold(color_mode)
+            }
+            PlanAction::ResumeCreate {
+                resource: _,
+                started_at: _,
+            } => raw.cyan(color_mode).bold(color_mode),
+            PlanAction::Update {
+                from: _,
+                identifier: _,
+                to: _,
+                changed_attributes: _,
+            } => raw.yellow(color_mode).bold(color_mode),
+            PlanAction::DeferredReplace(_) => raw.magenta(color_mode).bold(color_mode),
+            PlanAction::Delete {
+                id: _,
+                identifier: _,
+                generation: _,
+                directives: _,
+                binding: _,
+                dependencies: _,
+                explicit_dependencies: _,
+                blocked_by_updates: _,
+            } => raw.red(color_mode).bold(color_mode),
+            PlanAction::DeferredRead { resource: _ }
+            | PlanAction::Import {
+                id: _,
+                identifier: _,
+            } => raw.cyan(color_mode).bold(color_mode),
             // carina#3332: the previous `x` (red, bold) shape-collides
             // with the `✗` failure indicator used in apply output.
             // Use `~` (yellow, bold) — the same family as Move's `->`
             // and the trailing `(remove from state)` annotation
             // disambiguates from Update's `~` line.
-            Effect::Remove { .. } | Effect::Move { .. } => raw.yellow(color_mode).bold(color_mode),
-            Effect::ReleaseListKeys { .. } => raw.yellow(color_mode).bold(color_mode),
-            Effect::Wait { .. } => raw.magenta(color_mode).bold(color_mode),
+            PlanAction::Remove { id: _ }
+            | PlanAction::Move {
+                from: _,
+                to: _,
+                origin: _,
+            } => raw.yellow(color_mode).bold(color_mode),
+            PlanAction::ReleaseListKeys {
+                id: _,
+                attribute: _,
+                key_field: _,
+                keys: _,
+            } => raw.yellow(color_mode).bold(color_mode),
+            PlanAction::Wait {
+                id: _,
+                target_id: _,
+                until: _,
+                until_surface: _,
+                timeout: _,
+                interval: _,
+                explicit_dependencies: _,
+            } => raw.magenta(color_mode).bold(color_mode),
         };
         Self { raw, rendered }
     }
@@ -139,7 +190,7 @@ impl Sigil {
         color_mode: crate::output_style::ColorMode,
         create_before_destroy: bool,
     ) -> Self {
-        let raw = Effect::replace_display_glyph(create_before_destroy);
+        let raw = PlanAction::replace_display_glyph(create_before_destroy);
         Self {
             raw,
             rendered: raw.magenta(color_mode).bold(color_mode),
@@ -372,10 +423,21 @@ pub(crate) fn format_persisted_directive_changes(
     out
 }
 
+/// Text previews cannot accept an unclassified execution plan.
+///
+/// ```compile_fail,E0308
+/// use std::collections::HashMap;
+/// use carina_cli::{DetailLevel, display::print_plan, output_style::ColorMode, plan_summary::PlanChangeSummary};
+/// use carina_core::{detail_rows::{DetailComparisons, HistoricalDisplayAttributes}, plan::AdmittedPlan, provider::ProviderRouter};
+/// fn raw(plan: &AdmittedPlan, summary: &PlanChangeSummary, history: &HistoricalDisplayAttributes, provider: &ProviderRouter) {
+///     print_plan(ColorMode::Plain, plan, summary, DetailLevel::Full, history,
+///         None, &HashMap::new(), None, None, provider, DetailComparisons::RecordedEffects);
+/// }
+/// ```
 #[allow(clippy::too_many_arguments)]
 pub fn print_plan<S: Clone, D: HistoricalDisplaySource<S> + ?Sized>(
     color_mode: crate::output_style::ColorMode,
-    plan: &carina_core::plan::AdmittedPlan<S>,
+    plan: &ClassifiedPlan<S>,
     summary: &PlanChangeSummary,
     detail: DetailLevel,
     historical_display: &D,
@@ -430,7 +492,7 @@ pub(crate) fn print_planned_plan(
         ),
         crate::wiring::PlannedPlan::Unrendered { plan, .. } => print_plan(
             color_mode,
-            plan.checked(),
+            plan.classified(),
             summary,
             DetailLevel::None,
             &HistoricalDisplayAttributes::empty(),
@@ -513,7 +575,7 @@ pub fn format_prepared_plan(
 #[allow(clippy::too_many_arguments)]
 pub fn format_plan_with_delete_instances<S: Clone, D: HistoricalDisplaySource<S> + ?Sized>(
     color_mode: crate::output_style::ColorMode,
-    plan: &carina_core::plan::AdmittedPlan<S>,
+    plan: &ClassifiedPlan<S>,
     summary: &PlanChangeSummary,
     detail: DetailLevel,
     historical_display: &D,
@@ -610,6 +672,37 @@ fn format_plan_display<S>(
             color_mode,
             persisted_directive_changes,
         ));
+    }
+
+    if !plan.completed_reads().is_empty() {
+        writeln!(out).unwrap();
+        writeln!(
+            out,
+            "{}",
+            "Data sources read during plan:"
+                .cyan(color_mode)
+                .bold(color_mode)
+        )
+        .unwrap();
+        writeln!(out).unwrap();
+        let read_detail = match detail {
+            DetailLevel::Full => carina_core::detail_rows::DetailLevel::Full,
+            DetailLevel::Explicit => carina_core::detail_rows::DetailLevel::Explicit,
+            DetailLevel::None => carina_core::detail_rows::DetailLevel::NamesOnly,
+        };
+        for read in plan.completed_reads() {
+            writeln!(
+                out,
+                "  {} {} {}",
+                "<=".cyan(color_mode).bold(color_mode),
+                read.id().display_type().cyan(color_mode).bold(color_mode),
+                read.id().identity_display()
+            )
+            .unwrap();
+            for row in read.detail_rows(read_detail) {
+                render_detail_row_value(color_mode, &mut out, &row, false, "      ");
+            }
+        }
     }
 
     writeln!(out).unwrap();
@@ -761,9 +854,15 @@ pub fn format_destroy_plan_with_delete_instances<D: HistoricalDisplaySource + ?S
     historical_display: &D,
     provider: &ProviderRouter,
 ) -> HostResult<String> {
+    let classified = ClassifiedPlan::new(
+        plan,
+        &carina_core::data_source_value::ExecutableDataSourceValues::empty(),
+        &HistoricalDisplayAttributes::empty(),
+    )?;
+    let plan = &classified;
     let mut out = String::new();
 
-    if plan.effects().is_empty() {
+    if plan.actions().is_empty() {
         return Ok(out);
     }
 
@@ -793,7 +892,7 @@ pub fn format_destroy_plan_with_delete_instances<D: HistoricalDisplaySource + ?S
 fn append_destroy_ordering_warnings<S>(
     color_mode: crate::output_style::ColorMode,
     out: &mut String,
-    plan: &Plan<S>,
+    plan: &ClassifiedPlan<S>,
 ) {
     for notice in plan.destroy_ordering_notices() {
         match notice.ordering() {
@@ -860,7 +959,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
         }
         self.printed.insert(idx);
 
-        let effect = &self.display.plan().effects()[idx];
+        let effect = &self.display.plan().actions()[idx];
         let replacement_info = self.replacement_create_info.get(&idx).copied();
         let sigil = replacement_info
             .map(|metadata| Sigil::replacement(color_mode, metadata.create_before_destroy))
@@ -878,7 +977,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
 
         // --- Resource header line ---
         match effect {
-            Effect::Create(r) => {
+            PlanAction::Create(r) => {
                 if let Some(metadata) = replacement_info {
                     let id = &r.id;
                     let replace_note = if metadata.create_before_destroy {
@@ -947,7 +1046,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
                     .unwrap();
                 }
             }
-            Effect::ResumeCreate {
+            PlanAction::ResumeCreate {
                 resource,
                 started_at,
             } => {
@@ -968,7 +1067,12 @@ impl<'a, S> TreeRenderContext<'a, S> {
                 )
                 .unwrap();
             }
-            Effect::Update { to, .. } => {
+            PlanAction::Update {
+                to,
+                from: _,
+                identifier: _,
+                changed_attributes: _,
+            } => {
                 let id = &to.id;
                 let moved_note = self
                     .moved_origins
@@ -1003,12 +1107,15 @@ impl<'a, S> TreeRenderContext<'a, S> {
                     .unwrap();
                 }
             }
-            Effect::Delete {
+            PlanAction::Delete {
                 id,
                 identifier,
                 generation,
                 binding,
-                ..
+                directives: _,
+                dependencies: _,
+                explicit_dependencies: _,
+                blocked_by_updates: _,
             } => {
                 let display_name = binding
                     .as_ref()
@@ -1035,7 +1142,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
                 )
                 .unwrap();
             }
-            Effect::Read { resource } => {
+            PlanAction::DeferredRead { resource } => {
                 if self.detail == DetailLevel::None {
                     let name_part = format_compact_name(
                         carina_core::parser::ResourceRef::DataSource(resource.as_inner()),
@@ -1063,7 +1170,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
                     .unwrap();
                 }
             }
-            Effect::Import { id, identifier } => {
+            PlanAction::Import { id, identifier } => {
                 // Concrete identifiers print bare; deferred expressions stay visible.
                 let identifier_str = carina_core::effect::format_import_identifier(identifier);
                 writeln!(
@@ -1076,7 +1183,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
                 )
                 .unwrap();
             }
-            Effect::Remove { id } => {
+            PlanAction::Remove { id } => {
                 writeln!(
                     self.out,
                     "{}{} {} {}",
@@ -1119,7 +1226,11 @@ impl<'a, S> TreeRenderContext<'a, S> {
                     has_displayed_attrs = true;
                 }
             }
-            Effect::Move { from, to, .. } => {
+            PlanAction::Move {
+                from,
+                to,
+                origin: _,
+            } => {
                 // Skip Move line display when an Update/Replace effect already exists
                 // for this target — those effects show "(moved from: ...)" annotation.
                 // Pure moves (no Update/Replace) must be displayed.
@@ -1137,7 +1248,12 @@ impl<'a, S> TreeRenderContext<'a, S> {
                 )
                 .unwrap();
             }
-            Effect::ReleaseListKeys { id, .. } => {
+            PlanAction::ReleaseListKeys {
+                id,
+                attribute: _,
+                key_field: _,
+                keys: _,
+            } => {
                 writeln!(
                     self.out,
                     "{}{} {} {}",
@@ -1148,8 +1264,14 @@ impl<'a, S> TreeRenderContext<'a, S> {
                 )
                 .unwrap();
             }
-            Effect::Wait {
-                id, until_surface, ..
+            PlanAction::Wait {
+                id,
+                until_surface,
+                target_id: _,
+                until: _,
+                timeout: _,
+                interval: _,
+                explicit_dependencies: _,
             } => {
                 let binding = id.identity_str();
                 writeln!(
@@ -1161,7 +1283,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
                 )
                 .unwrap();
             }
-            Effect::DeferredCreate(payload) => {
+            PlanAction::DeferredCreate(payload) => {
                 let template = &payload.template;
                 let verb = deferred_for_verb(self.display.plan(), template);
                 let display_name = deferred_for_display_name(template, verb);
@@ -1190,7 +1312,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
                 }
                 has_displayed_attrs = true;
             }
-            Effect::DeferredReplace(payload) => {
+            PlanAction::DeferredReplace(payload) => {
                 let template = payload.template.as_ref();
                 let verb = deferred_for_verb(self.display.plan(), template);
                 let display_name = deferred_for_display_name(template, verb)
@@ -1281,7 +1403,17 @@ impl<'a, S> TreeRenderContext<'a, S> {
 
         // Extract current effect's binding name for children
         let current_binding = {
-            if let Effect::Delete { binding, .. } = effect {
+            if let PlanAction::Delete {
+                binding,
+                id: _,
+                identifier: _,
+                generation: _,
+                directives: _,
+                dependencies: _,
+                explicit_dependencies: _,
+                blocked_by_updates: _,
+            } = effect
+            {
                 binding.as_ref().map(ToString::to_string)
             } else {
                 effect
@@ -1331,7 +1463,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
     }
 
     fn child_render_items(&self, child_indices: &[usize]) -> Vec<ChildRenderItem> {
-        child_render_items(self.display.plan().effects(), child_indices)
+        child_render_items(self.display.plan().actions(), child_indices)
     }
 
     fn will_render(&self, item: &ChildRenderItem) -> bool {
@@ -1348,23 +1480,60 @@ impl<'a, S> TreeRenderContext<'a, S> {
             return false;
         }
 
-        let Some(effect) = self.display.plan().effects().get(idx) else {
+        let Some(effect) = self.display.plan().actions().get(idx) else {
             return false;
         };
 
         match effect {
-            Effect::Move { to, .. } => !self.update_or_replace_targets.contains(to),
-            Effect::Create(_)
-            | Effect::ResumeCreate { .. }
-            | Effect::Update { .. }
-            | Effect::Delete { .. }
-            | Effect::Read { .. }
-            | Effect::Import { .. }
-            | Effect::Remove { .. }
-            | Effect::ReleaseListKeys { .. }
-            | Effect::Wait { .. }
-            | Effect::DeferredCreate(_)
-            | Effect::DeferredReplace(_) => true,
+            PlanAction::Move {
+                to,
+                from: _,
+                origin: _,
+            } => !self.update_or_replace_targets.contains(to),
+            PlanAction::Create(_)
+            | PlanAction::ResumeCreate {
+                resource: _,
+                started_at: _,
+            }
+            | PlanAction::Update {
+                from: _,
+                identifier: _,
+                to: _,
+                changed_attributes: _,
+            }
+            | PlanAction::Delete {
+                id: _,
+                identifier: _,
+                generation: _,
+                directives: _,
+                binding: _,
+                dependencies: _,
+                explicit_dependencies: _,
+                blocked_by_updates: _,
+            }
+            | PlanAction::DeferredRead { resource: _ }
+            | PlanAction::Import {
+                id: _,
+                identifier: _,
+            }
+            | PlanAction::Remove { id: _ }
+            | PlanAction::ReleaseListKeys {
+                id: _,
+                attribute: _,
+                key_field: _,
+                keys: _,
+            }
+            | PlanAction::Wait {
+                id: _,
+                target_id: _,
+                until: _,
+                until_surface: _,
+                timeout: _,
+                interval: _,
+                explicit_dependencies: _,
+            }
+            | PlanAction::DeferredCreate(_)
+            | PlanAction::DeferredReplace(_) => true,
         }
     }
 
@@ -1378,8 +1547,8 @@ impl<'a, S> TreeRenderContext<'a, S> {
                 if !self.will_render_effect_tree(*idx)
                     && !self.printed.contains(idx)
                     && matches!(
-                        self.display.plan().effects().get(*idx),
-                        Some(Effect::Move { to, .. })
+                        self.display.plan().actions().get(*idx),
+                        Some(PlanAction::Move { to, from: _, origin: _ })
                             if self.update_or_replace_targets.contains(to)
                     )
                 {
@@ -1497,23 +1666,61 @@ fn format_plan_tree<'a, S>(
         .collect();
 
     let update_or_replace_targets: HashSet<ResourceId> = plan
-        .effects()
-        .iter()
-        .enumerate()
+        .actions()
+        .indexed()
         .filter_map(|(idx, e)| match e {
-            Effect::Update { to, .. } => Some(to.id.clone()),
-            Effect::Create(r) if replacement_create_info.contains_key(&idx) => Some(r.id.clone()),
-            Effect::Read { .. }
-            | Effect::Create(_)
-            | Effect::ResumeCreate { .. }
-            | Effect::Delete { .. }
-            | Effect::Import { .. }
-            | Effect::Remove { .. }
-            | Effect::Move { .. }
-            | Effect::ReleaseListKeys { .. }
-            | Effect::Wait { .. }
-            | Effect::DeferredCreate(_)
-            | Effect::DeferredReplace(_) => None,
+            PlanAction::Update {
+                to,
+                from: _,
+                identifier: _,
+                changed_attributes: _,
+            } => Some(to.id.clone()),
+            PlanAction::Create(r) if replacement_create_info.contains_key(&idx) => {
+                Some(r.id.clone())
+            }
+            PlanAction::DeferredRead { resource: _ }
+            | PlanAction::Create(_)
+            | PlanAction::ResumeCreate {
+                resource: _,
+                started_at: _,
+            }
+            | PlanAction::Delete {
+                id: _,
+                identifier: _,
+                generation: _,
+                directives: _,
+                binding: _,
+                dependencies: _,
+                explicit_dependencies: _,
+                blocked_by_updates: _,
+            }
+            | PlanAction::Import {
+                id: _,
+                identifier: _,
+            }
+            | PlanAction::Remove { id: _ }
+            | PlanAction::Move {
+                from: _,
+                to: _,
+                origin: _,
+            }
+            | PlanAction::ReleaseListKeys {
+                id: _,
+                attribute: _,
+                key_field: _,
+                keys: _,
+            }
+            | PlanAction::Wait {
+                id: _,
+                target_id: _,
+                until: _,
+                until_surface: _,
+                timeout: _,
+                interval: _,
+                explicit_dependencies: _,
+            }
+            | PlanAction::DeferredCreate(_)
+            | PlanAction::DeferredReplace(_) => None,
         })
         .collect();
 
@@ -1585,7 +1792,9 @@ fn format_plan_tree<'a, S>(
 
     // Print any remaining effects that weren't reachable from roots
     // (e.g., circular dependencies or isolated resources)
-    let remaining: Vec<_> = (0..plan.effects().len())
+    let remaining: Vec<_> = plan
+        .actions()
+        .indices()
         .filter(|idx| !ctx.printed.contains(idx))
         .filter(|idx| !ctx.replacement_delete_indices.contains(idx))
         .collect();
@@ -1601,7 +1810,7 @@ fn format_plan_tree<'a, S>(
         )?;
     }
 
-    let effected_ids: HashSet<_> = plan.effects().iter().map(Effect::resource_id).collect();
+    let effected_ids: HashSet<_> = plan.actions().iter().map(PlanAction::resource_id).collect();
     for summary in plan
         .ignored_change_summaries()
         .iter()
@@ -1685,7 +1894,7 @@ struct CompositionGroup {
     /// fixtures, hand-built traces); the renderer drops the
     /// parenthesized suffix then.
     source_path: Option<String>,
-    /// Root indices in `plan.effects()` that belong to this group.
+    /// Root indices in `plan.actions()` that belong to this group.
     leaves: Vec<usize>,
 }
 
@@ -1694,7 +1903,7 @@ struct CompositionGroup {
 /// outermost composition in the trace lands in the grouped bucket
 /// under that call site; everything else stays ungrouped.
 fn group_roots_by_outermost_composition<S>(
-    plan: &Plan<S>,
+    plan: &ClassifiedPlan<S>,
     roots: &[usize],
     expansion_trace: Option<&carina_core::resource::ExpansionTrace>,
 ) -> CompositionGroups {
@@ -1717,7 +1926,7 @@ fn group_roots_by_outermost_composition<S>(
     let mut ungrouped: Vec<usize> = Vec::new();
 
     for &root_idx in roots {
-        let effect = &plan.effects()[root_idx];
+        let effect = &plan.actions()[root_idx];
         let outer = effect
             .as_resource_ref()
             .map(|rref| carina_core::resource::PersistentId::new(rref.id().clone()))
@@ -1887,7 +2096,30 @@ fn render_detail_row<S>(
     color_mode: crate::output_style::ColorMode,
     out: &mut String,
     row: &DetailRow,
-    effect: &Effect<S>,
+    effect: &PlanAction<S>,
+    attr_prefix: &str,
+) {
+    let deleted = matches!(
+        effect,
+        PlanAction::Delete {
+            id: _,
+            identifier: _,
+            generation: _,
+            directives: _,
+            binding: _,
+            dependencies: _,
+            explicit_dependencies: _,
+            blocked_by_updates: _
+        }
+    );
+    render_detail_row_value(color_mode, out, row, deleted, attr_prefix);
+}
+
+fn render_detail_row_value(
+    color_mode: crate::output_style::ColorMode,
+    out: &mut String,
+    row: &DetailRow,
+    deleted: bool,
     attr_prefix: &str,
 ) {
     match row {
@@ -1930,21 +2162,11 @@ fn render_detail_row<S>(
             ref_binding: _,
             annotation,
         } => {
-            let cv = match effect {
-                Effect::Delete { .. } => {
+            let cv = match deleted {
+                true => {
                     render_value_ansi(color_mode, value, AnsiValueStyle::RedStrikethrough, None)
                 }
-                Effect::Read { .. }
-                | Effect::Create(_)
-                | Effect::ResumeCreate { .. }
-                | Effect::Update { .. }
-                | Effect::Import { .. }
-                | Effect::Remove { .. }
-                | Effect::Move { .. }
-                | Effect::ReleaseListKeys { .. }
-                | Effect::Wait { .. }
-                | Effect::DeferredCreate(_)
-                | Effect::DeferredReplace(_) => colored_value(color_mode, value),
+                false => colored_value(color_mode, value),
             };
             let annotation_suffix = annotation_suffix(color_mode, annotation.as_deref());
             writeln!(out, "{}{}: {}{}", attr_prefix, key, cv, annotation_suffix).unwrap();
@@ -1956,24 +2178,14 @@ fn render_detail_row<S>(
             let layout =
                 carina_core::value::PrettyLayout::for_attribute(attr_prefix.chars().count(), key);
             let pretty = value.render(layout);
-            let cv = match effect {
-                Effect::Delete { .. } => render_value_ansi(
+            let cv = match deleted {
+                true => render_value_ansi(
                     color_mode,
                     &pretty,
                     AnsiValueStyle::RedStrikethrough,
                     Some(attr_prefix),
                 ),
-                Effect::Read { .. }
-                | Effect::Create(_)
-                | Effect::ResumeCreate { .. }
-                | Effect::Update { .. }
-                | Effect::Import { .. }
-                | Effect::Remove { .. }
-                | Effect::Move { .. }
-                | Effect::ReleaseListKeys { .. }
-                | Effect::Wait { .. }
-                | Effect::DeferredCreate(_)
-                | Effect::DeferredReplace(_) => render_value_ansi(
+                false => render_value_ansi(
                     color_mode,
                     &pretty,
                     AnsiValueStyle::Semantic,
@@ -2000,24 +2212,14 @@ fn render_detail_row<S>(
                 let layout =
                     carina_core::value::PrettyLayout::for_map_key(entry_indent_cols, &entry.key);
                 let pretty = entry.value.render(layout);
-                let cv = match effect {
-                    Effect::Delete { .. } => render_value_ansi(
+                let cv = match deleted {
+                    true => render_value_ansi(
                         color_mode,
                         &pretty,
                         AnsiValueStyle::RedStrikethrough,
                         Some(attr_prefix),
                     ),
-                    Effect::Read { .. }
-                    | Effect::Create(_)
-                    | Effect::ResumeCreate { .. }
-                    | Effect::Update { .. }
-                    | Effect::Import { .. }
-                    | Effect::Remove { .. }
-                    | Effect::Move { .. }
-                    | Effect::ReleaseListKeys { .. }
-                    | Effect::Wait { .. }
-                    | Effect::DeferredCreate(_)
-                    | Effect::DeferredReplace(_) => render_value_ansi(
+                    false => render_value_ansi(
                         color_mode,
                         &pretty,
                         AnsiValueStyle::Semantic,

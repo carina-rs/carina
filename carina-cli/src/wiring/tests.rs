@@ -5204,8 +5204,16 @@ let shared = read test.shared.Type {}
     let plan_context = plan_context.resources();
 
     let summary = plan_context.plan.summary();
-    assert_eq!(summary.read, 1);
+    assert_eq!(summary.read, 0);
     assert_eq!(summary.delete, 1);
+    let PlanOutcome::Planned(display) = &plan_context.plan else {
+        panic!("valid managed-orphan and data-source plan");
+    };
+    assert_eq!(display.classified().completed_reads().len(), 1);
+    assert_eq!(
+        display.classified().completed_reads()[0].id(),
+        &data_source_id
+    );
     assert_eq!(plan_context.plan.effects().len(), 2);
     assert!(plan_context.plan.errors().is_empty());
 

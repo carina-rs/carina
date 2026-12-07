@@ -1775,8 +1775,9 @@ impl<S, V: PlanValueKind> Plan<S, V> {
         self.effects.iter().any(|e| e.is_mutating())
     }
 
-    /// Generate a summary of the Plan for display
-    pub fn summary(&self) -> PlanSummary {
+    /// Internal structural counts. Human-facing counts are available through
+    /// `ClassifiedPlan`, after completed reads have left the action view.
+    pub(crate) fn summary(&self) -> PlanSummary {
         let mut summary = PlanSummary::default();
         let deferred_summary = crate::plan_tree::deferred_summary_for_plan(self);
         let replacement_create_indices: HashSet<usize> = self

@@ -19,7 +19,7 @@ use crate::differ::{
 use crate::effect::{DeletedInstanceKey, Effect, EffectGeneration};
 use crate::explicit::{ExplicitProjection, ProjectedAuthoring};
 use crate::non_empty::NonEmptyVec;
-use crate::plan::{AdmittedPlan, Plan, ReplaceDisplayInfo};
+use crate::plan::{Plan, ReplaceDisplayInfo};
 use crate::provider::{ComparisonResolutionError, HostResult, ProviderRouter};
 use crate::provider::{NestedWriteOnlyRecord, PersistedAttributes};
 use crate::resource::{
@@ -80,6 +80,7 @@ pub enum DetailLevel {
 /// ```
 #[derive(Debug, Clone)]
 pub struct HistoricalDisplayAttributes {
+    reads: HashMap<ResourceId, crate::value::ProtectedObservation>,
     updates: HashMap<ResourceId, HistoricalUpdateAttributes>,
     deletes: HashMap<DeletedInstanceKey, HistoricalDeleteAttributes>,
     old_instances: HashMap<DeletedInstanceKey, crate::value::ProtectedObservation>,
@@ -109,9 +110,13 @@ struct HistoricalDeleteAttributes {
 }
 
 impl HistoricalDisplayAttributes {
+    pub(crate) fn read(&self, id: &ResourceId) -> Option<&crate::value::ProtectedObservation> {
+        self.reads.get(id)
+    }
     /// A display without historical observations.
     pub fn empty() -> Self {
         Self {
+            reads: HashMap::new(),
             updates: HashMap::new(),
             deletes: HashMap::new(),
             old_instances: HashMap::new(),
@@ -129,6 +134,7 @@ impl HistoricalDisplayAttributes {
     ) -> Result<Self, crate::value::SerializationError> {
         observations.check_plan(plan)?;
         let mut display = Self::for_plan(plan);
+        display.reads = observations.reads().clone();
         display.old_instances = observations.old_instance_history().clone();
         display.replacements = observations.replacement_history().clone();
         display.deferred = observations.deferred_history().clone();
@@ -193,6 +199,7 @@ impl HistoricalDisplayAttributes {
     /// Update, Delete or replacement history through the typed setters.
     pub(crate) fn for_plan<S, V: crate::resource::PlanValueKind>(plan: &Plan<S, V>) -> Self {
         let mut display = Self {
+            reads: HashMap::new(),
             updates: HashMap::new(),
             deletes: HashMap::new(),
             old_instances: HashMap::new(),
@@ -260,7 +267,7 @@ impl HistoricalDisplayAttributes {
                 deleted: &std::collections::HashMap::new(),
                 plan,
                 current: &HashMap::new(),
-                reads: &crate::data_source_value::DataSourceValues::empty(),
+                reads: crate::data_source_value::ObservedDataSourceReads::empty(),
             })
             .expect("fixture observations bind to the complete plan");
         Self::from_observations(plan, &observations).expect("fixture products belong to this plan")
@@ -268,9 +275,9 @@ impl HistoricalDisplayAttributes {
 
     /// A display getter exposes a draft containing only protected history.
     /// The admitted execution plan stays private to comparison/dispatch.
-    fn protected_plan<S: Clone, V: crate::resource::PlanValueKind>(
+    pub(crate) fn protected_plan<S: Clone, V: crate::resource::PlanValueKind>(
         &self,
-        plan: &AdmittedPlan<S, V>,
+        plan: &Plan<S, V>,
     ) -> Plan<S, V> {
         let protect_delete = |key: &DeletedInstanceKey, _values: &BTreeMap<String, Value>| {
             self.deferred
@@ -278,7 +285,7 @@ impl HistoricalDisplayAttributes {
                 .map(|observation| observation.display_attributes().clone())
                 .unwrap_or_default()
         };
-        let mut protected = plan.clone().into_unadmitted();
+        let mut protected = plan.clone();
         for effect in protected.effects_mut() {
             match effect {
                 Effect::Update { from, .. } => {
@@ -744,7 +751,7 @@ pub enum ListOfMapsDiffField {
 /// }
 /// ```
 ///
-/// ```compile_fail,E0596
+/// ```compile_fail,E0599
 /// use carina_core::{detail_rows::PreparedPlanDisplay, plan::PlanError};
 /// fn mutate_plan(display: &mut PreparedPlanDisplay, error: PlanError) {
 ///     display.plan().add_error(error);
@@ -752,16 +759,16 @@ pub enum ListOfMapsDiffField {
 /// ```
 #[derive(Debug)]
 pub struct PreparedPlanDisplay {
-    plan: Plan,
+    plan: crate::classified_plan::ClassifiedPlan,
     historical: HistoricalDisplayAttributes,
     detail: DetailLevel,
-    rows: Vec<Vec<DetailRow>>,
+    rows: BTreeMap<usize, Vec<DetailRow>>,
 }
 
 impl PreparedPlanDisplay {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
-        plan: std::sync::Arc<crate::input_rules::InputCheckedPlan>,
+        plan: std::sync::Arc<crate::classified_plan::ClassifiedPlan>,
         historical: HistoricalDisplayAttributes,
         detail: DetailLevel,
         registry: &SchemaRegistry,
@@ -774,15 +781,15 @@ impl PreparedPlanDisplay {
             .map(|info| (info.create_idx, info))
             .collect::<HashMap<_, _>>();
         let rows = {
-            plan.effects()
-                .iter()
-                .enumerate()
-                .map(|(index, effect)| {
+            plan.actions()
+                .indexed()
+                .map(|(index, _action)| {
+                    let effect = plan.action_effect(index).expect("classified action index");
                     let mut rows = if let (Effect::Create(to), Some(replacement)) =
                         (effect, replacements.get(&index))
                     {
                         build_replace_detail_rows_from_display(
-                            &plan,
+                            plan.raw(),
                             to,
                             *replacement,
                             &historical,
@@ -803,12 +810,12 @@ impl PreparedPlanDisplay {
                             DetailComparisons::Planning(references),
                         )
                     }?;
-                    rows.extend(plan.pending_rows(index));
-                    Ok(rows)
+                    rows.extend(plan.pending_rows(index).iter().cloned());
+                    Ok((index, rows))
                 })
-                .collect::<HostResult<Vec<_>>>()?
+                .collect::<HostResult<BTreeMap<_, _>>>()?
         };
-        let protected_plan = historical.protected_plan(plan.plan());
+        let protected_plan = plan.with_history(&historical);
         Ok(Self {
             plan: protected_plan,
             historical,
@@ -817,7 +824,7 @@ impl PreparedPlanDisplay {
         })
     }
 
-    pub fn plan(&self) -> &Plan {
+    pub fn plan(&self) -> &crate::classified_plan::ClassifiedPlan {
         &self.plan
     }
 
@@ -830,6 +837,7 @@ impl PreparedPlanDisplay {
             plan: &self.plan,
             protected_plan: DisplayPlan::Borrowed(&self.plan),
             historical: &self.historical,
+            additional_changes: false,
             rows: DisplayRows::Prepared {
                 detail: self.detail,
                 rows: &self.rows,
@@ -846,6 +854,15 @@ pub enum DetailComparisons<'a> {
     RecordedEffects,
 }
 
+/// Raw admitted plans cannot bypass read classification:
+///
+/// ```compile_fail,E0308
+/// use carina_core::{detail_rows::{PlanDisplay, HistoricalDisplayAttributes, DetailComparisons}, plan::AdmittedPlan};
+/// fn raw(plan: &AdmittedPlan, history: &HistoricalDisplayAttributes) {
+///     PlanDisplay::unprepared(plan, history, DetailComparisons::RecordedEffects);
+/// }
+/// ```
+///
 /// Read-only display input. Prepared rows can enter this view only through
 /// their owning [`PreparedPlanDisplay`], so they cannot be paired with another
 /// plan, even one with the same number of effects.
@@ -854,30 +871,124 @@ pub struct PlanDisplay<
     S = crate::resource::ModuleSource,
     V: crate::resource::PlanValueKind = crate::resource::NoPlaceholder,
 > {
-    plan: &'a Plan<S, V>,
+    plan: &'a crate::classified_plan::ClassifiedPlan<S, V>,
     protected_plan: DisplayPlan<'a, S, V>,
     historical: &'a HistoricalDisplayAttributes,
+    additional_changes: bool,
     rows: DisplayRows<'a>,
 }
 
 enum DisplayPlan<'a, S, V: crate::resource::PlanValueKind> {
-    Borrowed(&'a Plan<S, V>),
-    Owned(Box<Plan<S, V>>),
+    Borrowed(&'a crate::classified_plan::ClassifiedPlan<S, V>),
+    Owned(Box<crate::classified_plan::ClassifiedPlan<S, V>>),
 }
 
 enum DisplayRows<'a> {
     Prepared {
         detail: DetailLevel,
-        rows: &'a [Vec<DetailRow>],
+        rows: &'a BTreeMap<usize, Vec<DetailRow>>,
     },
     Build(DetailComparisons<'a>),
+}
+
+/// A state inventory is not a plan. Its existing read-shaped rows keep their
+/// established tree and count without claiming an apply-time read outcome.
+pub struct StateInventoryDisplay {
+    pub rows: Vec<StateInventoryRow>,
+}
+
+pub struct StateInventoryRow {
+    pub resource_type: String,
+    pub name: String,
+    pub details: Vec<DetailRow>,
+    pub children: Vec<usize>,
+    pub parent: Option<usize>,
+    pub depth: usize,
+}
+
+impl StateInventoryDisplay {
+    pub fn new<S, V: crate::resource::PlanValueKind>(
+        plan: &crate::plan::AdmittedPlan<S, V>,
+    ) -> HostResult<Self> {
+        let graph = crate::plan_tree::build_raw_dependency_graph(plan);
+        let (roots, dependents) = crate::plan_tree::single_parent_tree_from_graph(&graph);
+        let mut parents = vec![None; plan.effects().len()];
+        let mut depths = vec![0; plan.effects().len()];
+        let mut stack = roots
+            .into_iter()
+            .map(|index| (index, 0))
+            .collect::<Vec<_>>();
+        while let Some((index, depth)) = stack.pop() {
+            depths[index] = depth;
+            for &child in dependents.get(&index).into_iter().flatten() {
+                parents[child] = Some(index);
+                stack.push((child, depth + 1));
+            }
+        }
+        let mut rows = Vec::new();
+        for (index, effect) in plan.effects().iter().enumerate() {
+            let Effect::Read { resource } = effect else {
+                return Err(crate::provider::HostError::invalid_input(
+                    "state inventory requires observation rows",
+                ));
+            };
+            let view = effect
+                .as_resource_ref()
+                .expect("inventory read has a resource view");
+            let parent_binding = parents[index]
+                .and_then(|parent| plan.effects()[parent].binding_address())
+                .map(|binding| binding.into_owned());
+            let name = resource
+                .binding
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    crate::plan_tree::extract_compact_hint(
+                        view,
+                        parent_binding.as_ref().map(|binding| binding.as_str()),
+                    )
+                    .map(|hint| format!("({hint})"))
+                    .unwrap_or_else(|| resource.id.identity_display().to_string())
+                });
+            rows.push(StateInventoryRow {
+                resource_type: resource.id.display_type(),
+                name,
+                details: build_create_rows(
+                    &resource.attributes,
+                    &DefaultTagKeys::default(),
+                    None,
+                    DetailLevel::Full,
+                ),
+                children: dependents.get(&index).cloned().unwrap_or_default(),
+                parent: parents[index],
+                depth: depths[index],
+            });
+        }
+        Ok(Self { rows })
+    }
+
+    pub fn summary(&self) -> crate::plan::PlanSummary {
+        crate::plan::PlanSummary {
+            read: self.rows.len(),
+            create: 0,
+            update: 0,
+            replace: 0,
+            delete: 0,
+            deferred: Vec::new(),
+            import: 0,
+            remove: 0,
+            moved: 0,
+            release: 0,
+            wait: 0,
+        }
+    }
 }
 
 impl<'a, S, V: crate::resource::PlanValueKind> PlanDisplay<'a, S, V> {
     /// A saved plan or a test comparison that builds its rows on demand.
     /// This constructor cannot accept prepared rows.
     pub fn unprepared(
-        plan: &'a AdmittedPlan<S, V>,
+        plan: &'a crate::classified_plan::ClassifiedPlan<S, V>,
         historical: &'a HistoricalDisplayAttributes,
         comparisons: DetailComparisons<'a>,
     ) -> Self
@@ -886,13 +997,24 @@ impl<'a, S, V: crate::resource::PlanValueKind> PlanDisplay<'a, S, V> {
     {
         Self {
             plan,
-            protected_plan: DisplayPlan::Owned(Box::new(historical.protected_plan(plan))),
+            protected_plan: DisplayPlan::Owned(Box::new(plan.with_history(historical))),
             historical,
+            additional_changes: false,
             rows: DisplayRows::Build(comparisons),
         }
     }
 
-    pub fn plan(&self) -> &Plan<S, V> {
+    /// Exports and persisted directives belong to command-level summaries.
+    pub fn with_additional_changes(mut self, changed: bool) -> Self {
+        self.additional_changes = changed;
+        self
+    }
+
+    pub fn has_changes(&self) -> bool {
+        self.plan().has_action_changes() || self.additional_changes
+    }
+
+    pub fn plan(&self) -> &crate::classified_plan::ClassifiedPlan<S, V> {
         match &self.protected_plan {
             DisplayPlan::Borrowed(plan) => plan,
             DisplayPlan::Owned(plan) => plan,
@@ -921,7 +1043,7 @@ impl<'a, S, V: crate::resource::PlanValueKind> PlanDisplay<'a, S, V> {
                     ));
                 }
                 return rows
-                    .get(index)
+                    .get(&index)
                     .map(|rows| std::borrow::Cow::Borrowed(rows.as_slice()))
                     .ok_or_else(|| {
                         crate::provider::HostError::invalid_input(
@@ -931,7 +1053,7 @@ impl<'a, S, V: crate::resource::PlanValueKind> PlanDisplay<'a, S, V> {
             }
             DisplayRows::Build(comparisons) => *comparisons,
         };
-        let effect = self.plan.effects().get(index).ok_or_else(|| {
+        let effect = self.plan.action_effect(index).ok_or_else(|| {
             crate::provider::HostError::invalid_input("plan has no effect at this index")
         })?;
         let replacement = self
@@ -940,7 +1062,7 @@ impl<'a, S, V: crate::resource::PlanValueKind> PlanDisplay<'a, S, V> {
             .find(|info| info.create_idx == index);
         let rows = if let (Effect::Create(to), Some(replacement)) = (effect, replacement) {
             build_replace_detail_rows_from_display(
-                self.plan,
+                self.plan.raw(),
                 to,
                 replacement,
                 self.historical,
@@ -967,7 +1089,7 @@ impl<'a, S, V: crate::resource::PlanValueKind> PlanDisplay<'a, S, V> {
 
 /// Build detail rows for an effect using delete attributes keyed by resource
 /// id plus generation.
-pub fn build_detail_rows_by_instance<S, V: crate::resource::PlanValueKind>(
+pub(crate) fn build_detail_rows_by_instance<S, V: crate::resource::PlanValueKind>(
     effect: &Effect<S, V>,
     registry: Option<&SchemaRegistry>,
     detail: DetailLevel,
@@ -1145,6 +1267,36 @@ pub fn delete_identifier_fallback_row<S, V: crate::resource::PlanValueKind>(
         ref_binding: None,
         annotation: None,
     })
+}
+
+pub fn action_delete_identifier_fallback_row<S: Clone, V: crate::resource::PlanValueKind>(
+    action: &crate::classified_plan::PlanAction<S, V>,
+) -> Option<DetailRow> {
+    delete_identifier_fallback_row(&action.to_effect())
+}
+
+pub(crate) fn completed_read_rows<P: crate::resource::StateValueLeaf>(
+    inputs: &IndexMap<String, crate::resource::Value<P>>,
+    observation: &crate::value::ProtectedObservation,
+    detail: DetailLevel,
+) -> Vec<DetailRow> {
+    if detail == DetailLevel::NamesOnly {
+        return Vec::new();
+    }
+    let mut rows = build_create_rows(inputs, &DefaultTagKeys::default(), None, detail);
+    let outputs: IndexMap<_, _> = observation
+        .display_attributes()
+        .iter()
+        .filter(|(key, _value)| !inputs.contains_key(*key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    rows.extend(build_create_rows(
+        &outputs,
+        &DefaultTagKeys::default(),
+        None,
+        detail,
+    ));
+    rows
 }
 
 fn build_create_rows<P: crate::resource::StateValueLeaf>(
@@ -1944,7 +2096,7 @@ fn build_attribute_diff_rows<S, D, R: ReferenceEquality, V: crate::resource::Pla
 /// effect. This helper owns the delete-index lookup so every renderer consumes
 /// the same masked historical view rather than reconstructing that lookup.
 #[allow(clippy::too_many_arguments)]
-pub fn build_replace_detail_rows_from_display<S, D, V: crate::resource::PlanValueKind>(
+pub(crate) fn build_replace_detail_rows_from_display<S, D, V: crate::resource::PlanValueKind>(
     plan: &Plan<S, V>,
     to: &crate::resource::Resource<S, V, crate::resource::AbsoluteBindingAddress, D>,
     replacement: ReplaceDisplayInfo<'_>,

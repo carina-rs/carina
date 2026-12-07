@@ -74,7 +74,7 @@ mod tests {
                 .expect("fixture mock inputs must be valid");
         let summary = crate::fixture_plan::build_fixture_plan_change_summary(&fixture);
         let model = build_model(PlanImageInput {
-            scheduled: &crate::test_support::admit_fixture_plan(
+            scheduled: &crate::test_support::classify_fixture_plan(
                 &fixture.plan,
                 Some(&fixture.schemas),
             )

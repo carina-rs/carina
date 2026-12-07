@@ -10,6 +10,7 @@ use crate::resource::ResolvedResourceId;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use crate::classified_plan::{ClassifiedPlan, PlanAction, PlanActions};
 use crate::detail_rows::DetailRow;
 use crate::effect::Effect;
 use crate::plan::{DeferredSummaryAction, DeferredSummaryEntry, Plan, ReplaceDisplayInfo};
@@ -24,7 +25,7 @@ pub enum ChildRenderItem {
 }
 
 pub fn child_render_items<S, V: crate::resource::PlanValueKind>(
-    effects: &[Effect<S, V>],
+    effects: &PlanActions<S, V>,
     child_indices: &[usize],
 ) -> Vec<ChildRenderItem> {
     child_indices
@@ -40,7 +41,7 @@ pub struct DeferredSummaryForPlan {
     pub entries: Vec<DeferredSummaryEntry>,
 }
 
-pub fn deferred_summary_for_plan<S, V: crate::resource::PlanValueKind>(
+pub(crate) fn deferred_summary_for_plan<S, V: crate::resource::PlanValueKind>(
     plan: &Plan<S, V>,
 ) -> DeferredSummaryForPlan {
     let entries = plan
@@ -49,12 +50,12 @@ pub fn deferred_summary_for_plan<S, V: crate::resource::PlanValueKind>(
         .filter_map(|effect| match effect {
             Effect::DeferredCreate(payload) => Some(DeferredSummaryEntry {
                 upstream_binding: payload.template.binding_description(),
-                verb: deferred_for_verb(plan, &payload.template).to_string(),
+                verb: raw_deferred_for_verb(plan, &payload.template).to_string(),
                 action: DeferredSummaryAction::Add,
             }),
             Effect::DeferredReplace(payload) => Some(DeferredSummaryEntry {
                 upstream_binding: payload.template.binding_description(),
-                verb: deferred_for_verb(plan, &payload.template).to_string(),
+                verb: raw_deferred_for_verb(plan, &payload.template).to_string(),
                 action: DeferredSummaryAction::Replace,
             }),
             Effect::Read { .. }
@@ -79,7 +80,7 @@ pub fn deferred_for_source<S, P: crate::resource::ValueKind, T: crate::resource:
     crate::value::format_value(&template.iterable)
 }
 
-pub fn deferred_for_verb<S, D, V: crate::resource::PlanValueKind>(
+pub(crate) fn raw_deferred_for_verb<S, D, V: crate::resource::PlanValueKind>(
     plan: &Plan<S, V>,
     template: &crate::parser::DeferredForExpression<S, V, V::Template, AbsoluteBindingAddress, D>,
 ) -> &'static str {
@@ -93,6 +94,91 @@ pub fn deferred_for_verb<S, D, V: crate::resource::PlanValueKind>(
     } else {
         "resolves"
     }
+}
+
+pub fn deferred_for_verb<S, D, V: crate::resource::PlanValueKind>(
+    plan: &ClassifiedPlan<S, V>,
+    template: &crate::parser::DeferredForExpression<S, V, V::Template, AbsoluteBindingAddress, D>,
+) -> &'static str {
+    let roots = template.root_bindings();
+    if plan.actions().iter().any(|action| {
+        action
+            .binding_address()
+            .is_some_and(|binding| roots.contains(binding.as_ref()))
+    }) {
+        "applies"
+    } else {
+        "resolves"
+    }
+}
+
+pub fn deferred_summary_for_classified_plan<S, V: crate::resource::PlanValueKind>(
+    plan: &ClassifiedPlan<S, V>,
+) -> DeferredSummaryForPlan {
+    let mut entries = Vec::new();
+    for action in plan.actions().iter() {
+        let (template, kind) = match action {
+            PlanAction::DeferredCreate(payload) => (&payload.template, DeferredSummaryAction::Add),
+            PlanAction::DeferredReplace(payload) => {
+                (&payload.template, DeferredSummaryAction::Replace)
+            }
+            PlanAction::DeferredRead {
+                resource: _resource,
+            } => continue,
+            PlanAction::Create(_resource)
+            | PlanAction::ResumeCreate {
+                resource: _resource,
+                started_at: _,
+            } => continue,
+            PlanAction::Update {
+                from: _,
+                identifier: _,
+                to: _,
+                changed_attributes: _,
+            }
+            | PlanAction::Delete {
+                id: _,
+                identifier: _,
+                generation: _,
+                directives: _,
+                binding: _,
+                dependencies: _,
+                explicit_dependencies: _,
+                blocked_by_updates: _,
+            }
+            | PlanAction::Import {
+                id: _,
+                identifier: _,
+            }
+            | PlanAction::Remove { id: _ }
+            | PlanAction::Move {
+                from: _,
+                to: _,
+                origin: _,
+            }
+            | PlanAction::ReleaseListKeys {
+                id: _,
+                attribute: _,
+                key_field: _,
+                keys: _,
+            }
+            | PlanAction::Wait {
+                id: _,
+                target_id: _,
+                until: _,
+                until_surface: _,
+                timeout: _,
+                interval: _,
+                explicit_dependencies: _,
+            } => continue,
+        };
+        entries.push(DeferredSummaryEntry {
+            upstream_binding: template.binding_description(),
+            verb: deferred_for_verb(plan, template).to_string(),
+            action: kind,
+        });
+    }
+    DeferredSummaryForPlan { entries }
 }
 
 pub fn deferred_for_display_name<
@@ -232,11 +318,38 @@ impl DependencyGraph {
     }
 }
 
-/// Build the dependency graph maps from a plan's effects.
+/// Build the dependency graph from classified pending actions only.
 pub fn build_dependency_graph<S, V: crate::resource::PlanValueKind>(
+    plan: &ClassifiedPlan<S, V>,
+) -> DependencyGraph {
+    let effects = plan
+        .actions()
+        .indices()
+        .map(|index| (index, plan.action_effect(index).expect("classified action")))
+        .collect();
+    build_dependency_graph_from_indexed_effects(&effects, plan.replace_display_info())
+}
+
+pub(crate) fn build_raw_dependency_graph<S, V: crate::resource::PlanValueKind>(
     plan: &Plan<S, V>,
 ) -> DependencyGraph {
     build_dependency_graph_from_effects(plan.effects(), plan.replace_display_info())
+}
+
+/// Add metadata-only unchanged connectors without admitting raw read effects.
+pub fn build_dependency_graph_from_actions<
+    'a,
+    S: Clone + 'a,
+    V: crate::resource::PlanValueKind + 'a,
+>(
+    actions: impl IntoIterator<Item = (usize, &'a PlanAction<S, V>)>,
+    replacements: impl IntoIterator<Item = ReplaceDisplayInfo<'a>>,
+) -> DependencyGraph {
+    let effects = actions
+        .into_iter()
+        .map(|(index, action)| (index, action.to_effect()))
+        .collect();
+    build_dependency_graph_from_indexed_effects(&effects, replacements)
 }
 
 /// Build dependency graph maps from borrowed effect-like values.
@@ -244,8 +357,19 @@ pub fn build_dependency_graph<S, V: crate::resource::PlanValueKind>(
 /// This is the same analysis as [`build_dependency_graph`], but permits
 /// display-only callers to append lightweight synthetic effects without
 /// cloning the plan or the values carried by its real effects.
-pub fn build_dependency_graph_from_effects<'a, E, S, V: crate::resource::PlanValueKind>(
+pub(crate) fn build_dependency_graph_from_effects<'a, E, S, V: crate::resource::PlanValueKind>(
     effects: &[E],
+    replacement_display: impl IntoIterator<Item = ReplaceDisplayInfo<'a>>,
+) -> DependencyGraph
+where
+    E: AsRef<Effect<S, V>>,
+{
+    let indexed = effects.iter().enumerate().collect();
+    build_dependency_graph_from_indexed_effects(&indexed, replacement_display)
+}
+
+fn build_dependency_graph_from_indexed_effects<'a, E, S, V: crate::resource::PlanValueKind>(
+    effects: &BTreeMap<usize, E>,
     replacement_display: impl IntoIterator<Item = ReplaceDisplayInfo<'a>>,
 ) -> DependencyGraph
 where
@@ -268,7 +392,7 @@ where
         effect_types: HashMap::new(),
     };
     let mut value_references = HashMap::new();
-    for (index, effect) in effects.iter().enumerate() {
+    for (&index, effect) in effects {
         if suppressed_deletes.contains(&index) {
             continue;
         }
@@ -286,7 +410,7 @@ where
                 binding,
                 dependencies: prior,
                 ..
-            }) = effects.get(*delete_index).map(AsRef::as_ref)
+            }) = effects.get(delete_index).map(AsRef::as_ref)
         {
             dependencies.extend(prior.iter().cloned());
             graph.id_to_effect.insert(old_id.clone(), index);
@@ -382,7 +506,7 @@ where
                 graph
                     .binding_to_effect
                     .get(binding)
-                    .map(|producer| effects[*producer].as_ref().scheduler_id())
+                    .map(|producer| effects[producer].as_ref().scheduler_id())
             }));
     }
     graph
@@ -400,7 +524,13 @@ where
 /// Returns (roots, dependents) where roots are sorted and each parent's
 /// children are sorted by the same total effect order.
 pub fn build_single_parent_tree<S, V: crate::resource::PlanValueKind>(
-    plan: &Plan<S, V>,
+    _plan: &ClassifiedPlan<S, V>,
+    graph: &DependencyGraph,
+) -> (Vec<usize>, HashMap<usize, Vec<usize>>) {
+    single_parent_tree_from_graph(graph)
+}
+
+pub(crate) fn single_parent_tree_from_graph(
     graph: &DependencyGraph,
 ) -> (Vec<usize>, HashMap<usize, Vec<usize>>) {
     let id_to_effect = &graph.id_to_effect;
@@ -427,7 +557,7 @@ pub fn build_single_parent_tree<S, V: crate::resource::PlanValueKind>(
 
     // Step 1: Build the full reverse dependency map (all parents)
     let mut all_dependents: HashMap<usize, Vec<usize>> = HashMap::new();
-    for idx in 0..plan.effects().len() {
+    for &idx in graph.effect_deps.keys() {
         all_dependents.insert(idx, Vec::new());
     }
     for (idx, deps) in effect_deps {
@@ -503,7 +633,7 @@ pub fn build_single_parent_tree<S, V: crate::resource::PlanValueKind>(
     // For nested-under-dependent resources, their parent is the first
     // dependent (by sort order).
     let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
-    for idx in 0..plan.effects().len() {
+    for &idx in graph.effect_deps.keys() {
         dependents.insert(idx, Vec::new());
     }
 
@@ -684,6 +814,15 @@ pub fn shorten_service_name<'a>(attr_name: &str, value: &'a str) -> Cow<'a, str>
 
 #[cfg(test)]
 mod tests {
+    fn build_dependency_graph(plan: &crate::plan::Plan) -> super::DependencyGraph {
+        super::build_raw_dependency_graph(plan)
+    }
+    fn build_single_parent_tree(
+        _plan: &crate::plan::Plan,
+        graph: &super::DependencyGraph,
+    ) -> (Vec<usize>, std::collections::HashMap<usize, Vec<usize>>) {
+        super::single_parent_tree_from_graph(graph)
+    }
     use super::*;
     use crate::effect::SchedulerKey;
     use crate::effect::{ChangedCreateOnly, DeferredReplaceDelete, NonEmptyDeletes};
@@ -1256,7 +1395,10 @@ mod tests {
         });
 
         assert_eq!(
-            child_render_items(plan.effects(), &[0, 1, 2]),
+            child_render_items(
+                crate::classified_plan::ClassifiedPlan::for_test_plan(&plan).actions(),
+                &[0, 1, 2]
+            ),
             vec![
                 ChildRenderItem::Normal(0),
                 ChildRenderItem::Normal(1),

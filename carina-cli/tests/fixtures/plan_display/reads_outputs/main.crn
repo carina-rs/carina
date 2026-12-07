@@ -1,1 +1,1 @@
-let x = mock.test.resource { name = "x" }
+mock.test.resource { name = "x" }

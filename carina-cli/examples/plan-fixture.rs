@@ -172,6 +172,15 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if fp.plan.has_errors() {
+        let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/plan_display")
+            .join(&fixture);
+        for error in fp.plan.errors() {
+            eprintln!("error: {}", error.display_with_project_dir(&fixture_dir));
+        }
+        return ExitCode::from(1);
+    }
     let plan = match fp.plan.clone().admit(&fp.schemas) {
         Ok(plan) => plan,
         Err(error) => {
@@ -184,6 +193,10 @@ fn main() -> ExitCode {
     };
     let historical_display =
         delete_instance_attributes_from_plan(&fp.plan, &fp.managed_current, fp.state_file.as_ref());
+    let classified = fp
+        .classified
+        .as_ref()
+        .expect("fixture diagnostics must be handled before display");
     let summary = build_fixture_plan_change_summary(&fp);
 
     let (rendered_image, rendered_inline_image) = if !images.is_empty() {
@@ -195,7 +208,7 @@ fn main() -> ExitCode {
             images.file(),
             images.inline(),
             PlanImageInput {
-                scheduled: &plan.schedule(&fp.managed_current),
+                scheduled: &classified.schedule(&fp.managed_current),
                 desired_resources: &fp.desired_resources,
                 unresolved_resources: &fp.unresolved_resources,
                 compositions: &fp.compositions,
@@ -260,11 +273,12 @@ fn main() -> ExitCode {
                 .map(|display| display.view())
                 .unwrap_or_else(|| {
                     carina_core::detail_rows::PlanDisplay::unprepared(
-                        &plan,
+                        classified,
                         &historical_display,
                         fp.references.for_display(),
                     )
-                }),
+                })
+                .with_additional_changes(summary.has_changes()),
             &fp.schemas,
             Some(&fp.prev_explicit),
             &provider,
@@ -311,7 +325,7 @@ fn main() -> ExitCode {
     } else {
         if let Err(error) = print_plan(
             color_mode,
-            &plan,
+            classified,
             &summary,
             detail,
             &historical_display,

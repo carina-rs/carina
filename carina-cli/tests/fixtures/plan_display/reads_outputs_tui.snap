@@ -1,0 +1,37 @@
+---
+source: carina-cli/tests/completed_read_display_e2e.rs
+assertion_line: 152
+expression: text
+---
+┌ Plan (Plan: 1 to create, 0 to update, 0 to delete) ──────────────────────────────────────────────────────────────────────────────────────┐
+│+ mock.test.resource (name: x)                                                                                                            │
+│ Data sources read during plan:                                                                                                           │
+│    └── <= mock.test.PlanOutputs q                                                                                                        │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌ Details ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│<= mock.test.PlanOutputs q                                                                                                                │
+│                                                                                                                                          │
+│  name_regex: 'a'                                                                                                                         │
+│  public_result: 'visible-output'                                                                                                         │
+│  token: (secret)                                                                                                                         │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ / search  ↑↓/jk navigate  Tab switch panel  Enter detail  q/Esc quit
