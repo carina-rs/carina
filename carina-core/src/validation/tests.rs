@@ -8476,7 +8476,7 @@ fn pre_apply_export_check_retains_expression_for_post_apply_resolution() {
         crate::validation::deferred_types::with_session_for_test(&provider_context, |session| {
             resolve_export_values_post_apply(
                 &pre_apply,
-                &bindings("beta-id"),
+                bindings("beta-id"),
                 session,
                 crate::parser::retained::ProjectedPhase::apply_context(
                     &crate::resource::knowledge::KnowledgeContext::apply(&bindings("beta-id")),
@@ -8494,6 +8494,116 @@ fn pre_apply_export_check_retains_expression_for_post_apply_resolution() {
         )))
         .as_ref(),
     );
+}
+
+#[test]
+fn post_apply_export_resolution_retains_checked_upstreams_and_refreshes_locals() {
+    use crate::binding_index::{BindingCompleteness, BindingValueSource, ResolvedBindings};
+
+    let string = |value: &str| RuntimeValue::Concrete(RuntimeConcreteValue::String(value.into()));
+    let mut pre_bindings = ResolvedBindings::default();
+    pre_bindings.set_with_completeness(
+        "r",
+        [("identifier".into(), string("old-local"))],
+        BindingValueSource::Local,
+        BindingCompleteness::Complete,
+    );
+    pre_bindings.set(
+        "base",
+        [("x".into(), string("k-1"))],
+        BindingValueSource::Upstream,
+    );
+    let exports = [
+        (
+            "local",
+            RuntimeValue::root_resource_ref("r", "identifier", vec![]),
+        ),
+        (
+            "upstream",
+            RuntimeValue::root_resource_ref("base", "x", vec![]),
+        ),
+        (
+            "combined",
+            RuntimeValue::Deferred(RuntimeDeferredValue::Interpolation(vec![
+                RuntimeInterpolationPart::Expr(RuntimeValue::root_resource_ref(
+                    "base",
+                    "x",
+                    vec![],
+                )),
+                RuntimeInterpolationPart::Literal("-".into()),
+                RuntimeInterpolationPart::Expr(RuntimeValue::root_resource_ref(
+                    "r",
+                    "identifier",
+                    vec![],
+                )),
+            ])),
+        ),
+    ]
+    .map(|(name, value)| RuntimeInferredExportParam {
+        source: Default::default(),
+        name: name.into(),
+        static_type: crate::static_type::ExportStaticType::Declared(local_type(TypeExpr::String)),
+        value: Some(crate::resource::PublicValue::admit(value).unwrap()),
+    });
+    let provider_context =
+        loaded_context_for_test(ProviderContext::new(crate::EnvironmentSnapshot::empty()));
+    let checks =
+        crate::validation::deferred_types::with_session_for_test(&provider_context, |session| {
+            [
+                check_export_values_pre_apply(
+                    &exports,
+                    &pre_bindings,
+                    session,
+                    crate::parser::retained::ProjectedPhase::plan_context(
+                        &crate::resource::knowledge::KnowledgeContext::plan(&pre_bindings),
+                    ),
+                )
+                .expect("pre-apply export check"),
+                check_export_values_for_validation(&exports, &pre_bindings, session)
+                    .expect_ordinary_for_test()
+                    .expect("validation export check"),
+            ]
+        });
+
+    // A later load cannot replace the upstream snapshot the exports were checked
+    // against, and retaining it must not freeze local pre-apply observations.
+    pre_bindings.set(
+        "base",
+        [("x".into(), string("later-upstream"))],
+        BindingValueSource::Upstream,
+    );
+    for (checked, include_later_upstream) in checks.iter().flat_map(|checked| {
+        [false, true].map(|include_later_upstream| (checked, include_later_upstream))
+    }) {
+        let mut post_bindings = if include_later_upstream {
+            pre_bindings.clone()
+        } else {
+            ResolvedBindings::default()
+        };
+        post_bindings.set_with_completeness(
+            "r",
+            [("identifier".into(), string("new-local"))],
+            BindingValueSource::Local,
+            BindingCompleteness::Complete,
+        );
+        let resolved = crate::validation::deferred_types::with_session_for_test(
+            &provider_context,
+            |session| {
+                let phase = crate::parser::retained::ProjectedPhase::apply_context(
+                    &crate::resource::knowledge::KnowledgeContext::apply(&post_bindings),
+                );
+                resolve_export_values_post_apply(checked, post_bindings, session, phase)
+            },
+        )
+        .expect("post-apply export resolution");
+        assert_eq!(resolved.as_slice().len(), exports.len());
+        for (param, expected) in resolved.iter().zip(["new-local", "k-1", "k-1-new-local"]) {
+            assert_eq!(
+                param.value.as_ref().map(|value| value.as_value()),
+                Some(&string(expected))
+            );
+        }
+    }
 }
 
 #[test]

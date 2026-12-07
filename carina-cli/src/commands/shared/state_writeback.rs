@@ -749,13 +749,14 @@ pub(crate) fn resolve_export_values_post_apply<D>(
                 // reference can become concrete only after a successful mutation. Run the
                 // same constructor again so the post-apply value is checked before the
                 // serializer can observe it.
+                let phase = carina_core::parser::retained::ProjectedPhase::apply_context(
+                    &carina_core::resource::knowledge::KnowledgeContext::apply(&bindings),
+                );
                 carina_core::validation::resolve_export_values_post_apply(
                     input.export_params,
-                    &bindings,
+                    bindings,
                     session,
-                    carina_core::parser::retained::ProjectedPhase::apply_context(
-                        &carina_core::resource::knowledge::KnowledgeContext::apply(&bindings),
-                    ),
+                    phase,
                 )
                 .map_err(AppError::Validation)
             },

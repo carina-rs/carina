@@ -10,6 +10,14 @@ fn run(project: &Path, args: &[&str]) -> Output {
         .env("NO_COLOR", "1")
         .env_remove("CLICOLOR_FORCE")
         .env("CARINA_MOCK_STATE_FILE", project.join("mock-state.json"))
+        .env(
+            "CARINA_MOCK_REFERENCE_TABLE",
+            serde_json::json!({
+                "k-1": { "Ok": { "Resolved": "k-1" } },
+                "k-2": { "Ok": { "Resolved": "k-2" } },
+            })
+            .to_string(),
+        )
         .args(args)
         .output()
         .expect("run carina")
@@ -120,13 +128,26 @@ fn export_only_apply_writes_upstream_interpolation() {
 }
 
 #[test]
-fn state_refresh_writes_updated_upstream_export() {
+fn state_refresh_keeps_stored_upstream_export_until_4675() {
     let fixture = Fixture::new(CONSUMER_AND_EXPORT);
     fixture.apply_up();
     fixture.assert_exports(serde_json::json!({ "x": "k-1" }));
 
     fixture.write_base("k-2");
     fixture.apply_base();
-    run_success(&fixture.up, &["state", "refresh"]);
-    fixture.assert_exports(serde_json::json!({ "x": "k-2" }));
+
+    // carina#4675: refresh does not load upstreams yet, so it reports the
+    // unresolved export and preserves the value stored by the successful apply.
+    let output = run(&fixture.up, &["state", "refresh"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !output.status.success(),
+        "state refresh unexpectedly succeeded:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("! export x not written: unresolved reference base.x"),
+        "state refresh did not report the unresolved upstream export:\n{stdout}{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    fixture.assert_exports(serde_json::json!({ "x": "k-1" }));
 }
