@@ -472,13 +472,35 @@ impl ClassifiedSchedule<'_> {
         crate::executor::PlanSchedulerEndpoint,
         crate::executor::PlanSchedulerEndpoint,
     )> {
-        crate::executor::build_plan_scheduler_dependency_edges(&self.scheduled, unresolved)
-            .into_iter()
-            .filter(|(from, to)| {
-                self.plan.actions().get(from.effect_index).is_some()
-                    && self.plan.actions().get(to.effect_index).is_some()
-            })
-            .collect()
+        let mut successors = BTreeMap::<_, Vec<_>>::new();
+        for (from, to) in
+            crate::executor::build_plan_scheduler_dependency_edges(&self.scheduled, unresolved)
+        {
+            successors.entry(from).or_default().push(to);
+        }
+        let mut edges = std::collections::BTreeSet::new();
+        for (from, targets) in &successors {
+            if self.plan.actions().get(from.effect_index).is_none() {
+                continue;
+            }
+            let mut pending = targets.clone();
+            let mut visited = std::collections::BTreeSet::new();
+            while let Some(to) = pending.pop() {
+                if !visited.insert(to) {
+                    continue;
+                }
+                if self.plan.actions().get(to.effect_index).is_some() {
+                    if *from != to {
+                        edges.insert((*from, to));
+                    }
+                } else if let Some(next) = successors.get(&to) {
+                    // Completed reads disappear from the image, but their
+                    // dependency paths must still order the visible actions.
+                    pending.extend(next);
+                }
+            }
+        }
+        edges
     }
 }
 
