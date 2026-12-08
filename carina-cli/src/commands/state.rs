@@ -6559,12 +6559,15 @@ mod tests {
             crate::test_support::persisted([ResolvedResourceId::with_provider_identity(
                 "awscc", "ec2.Vpc", "vpc", None,
             )]);
-        row.explicit = carina_core::explicit::ExplicitFields::Struct {
-            children: HashMap::from([(
-                "cidr_block".to_string(),
-                carina_core::explicit::ExplicitFields::Leaf,
-            )]),
-        };
+        row.set_stored_explicit_for_test(carina_core::explicit::StoredExplicit {
+            explicit: carina_core::explicit::ExplicitFields::Struct {
+                children: HashMap::from([(
+                    "cidr_block".to_string(),
+                    carina_core::explicit::ExplicitFields::Leaf,
+                )]),
+            },
+            pending_removals: None,
+        });
         row = crate::fixture_resource_state_metadata(row, Some(vec!["token".to_string()]), None);
         let deposed_key = deposed_key("prior-generation");
         row.deposed.push(deposed_instance(
@@ -6645,7 +6648,7 @@ mod tests {
             std::collections::BTreeMap::from([("name".to_string(), "prod-".to_string())])
         );
         assert!(matches!(
-            &refreshed.explicit,
+            &refreshed.stored_explicit_for_test().explicit,
             carina_core::explicit::ExplicitFields::Struct { children }
                 if children.contains_key("cidr_block")
         ));
@@ -6816,7 +6819,10 @@ mod tests {
         ));
         let mut prior = ResourceState::try_applied("ec2.InternetGateway", "igw", "mock", "igw-id")
             .expect("fixture identifier is non-empty");
-        prior.explicit = ExplicitFields::Unrecorded;
+        prior.set_stored_explicit_for_test(carina_core::explicit::StoredExplicit {
+            explicit: ExplicitFields::Unrecorded,
+            pending_removals: None,
+        });
         let mut state = StateFile::new();
         state
             .upsert_resource(prior)
@@ -6858,7 +6864,7 @@ mod tests {
             .find_resource_for_id(&id)
             .expect("refreshed IGW row must remain");
         assert_eq!(
-            row.explicit,
+            row.stored_explicit_for_test().explicit,
             ExplicitFields::Struct {
                 children: HashMap::new()
             },
@@ -6870,10 +6876,7 @@ mod tests {
                 &desired,
                 &fresh,
                 &saved,
-                Some(&carina_core::explicit::ExplicitFieldsView::new(
-                    &row.explicit,
-                    row.pending_removals.as_ref()
-                )),
+                Some(&row.explicit_view()),
                 schemas
                     .get_for(&desired)
                     .map(|schema| schema.schema().as_schema()),
@@ -6914,7 +6917,10 @@ mod tests {
                 ),
             ]),
         };
-        prior.explicit = prior_explicit.clone();
+        prior.set_stored_explicit_for_test(carina_core::explicit::StoredExplicit {
+            explicit: prior_explicit.clone(),
+            pending_removals: None,
+        });
         let mut state = StateFile::new();
         state
             .upsert_resource(prior)
@@ -6964,7 +6970,8 @@ mod tests {
             .find_resource_for_id(&id)
             .expect("refreshed IGW row must remain");
         assert_eq!(
-            row.explicit, prior_explicit,
+            row.stored_explicit_for_test().explicit,
+            prior_explicit,
             "refresh must not record an unapplied removal as authored state"
         );
         let saved = state.build_saved_attrs().lift(&schemas);
@@ -6974,10 +6981,7 @@ mod tests {
             &desired,
             &fresh,
             &saved,
-            Some(&carina_core::explicit::ExplicitFieldsView::new(
-                &row.explicit,
-                row.pending_removals.as_ref(),
-            )),
+            Some(&row.explicit_view()),
             schemas
                 .get_for(&desired)
                 .map(|schema| schema.schema().as_schema()),
@@ -7036,10 +7040,7 @@ mod tests {
             &desired,
             &provider_state,
             &prior_saved,
-            Some(&carina_core::explicit::ExplicitFieldsView::new(
-                &prior.explicit,
-                prior.pending_removals.as_ref(),
-            )),
+            Some(&prior.explicit_view()),
             None,
             &carina_core::differ::exact_comparison_schema_for_tests(),
             &carina_core::references::prepare_empty_for_tests(),
@@ -7085,11 +7086,8 @@ mod tests {
         let refreshed = refreshed_state
             .find_resource_for_id(&id)
             .expect("refreshed row should remain");
-        let explicit = refreshed.explicit.clone();
-        let view = carina_core::explicit::ExplicitFieldsView::new(
-            &explicit,
-            refreshed.pending_removals.as_ref(),
-        );
+        let explicit = refreshed.stored_explicit_for_test().explicit;
+        let view = refreshed.explicit_view();
         let saved = refreshed_state
             .build_saved_attrs()
             .lift(&SchemaRegistry::new());

@@ -1028,6 +1028,13 @@ pub struct SentDesiredAttributes<'a> {
     attributes: Vec<(&'a String, SnapshotValue)>,
     sent: SentAttributes,
     removed: BTreeSet<String>,
+    kind: SentDesiredKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SentDesiredKind {
+    Create,
+    Update,
 }
 
 impl<'a> SentDesiredAttributes<'a> {
@@ -1035,6 +1042,7 @@ impl<'a> SentDesiredAttributes<'a> {
         attributes: impl IntoIterator<Item = (&'a String, &'a Value<P>)>,
         sent: SentAttributes,
         removed: BTreeSet<String>,
+        kind: SentDesiredKind,
     ) -> Self {
         Self {
             attributes: attributes
@@ -1043,7 +1051,12 @@ impl<'a> SentDesiredAttributes<'a> {
                 .collect(),
             sent,
             removed,
+            kind,
         }
+    }
+
+    pub(crate) fn is_create(&self) -> bool {
+        matches!(self.kind, SentDesiredKind::Create)
     }
 
     /// Provider-ready desired values retained by the accepted operation.
@@ -2988,6 +3001,7 @@ impl FreshPendingCreate {
             self.writeback.attributes().values().iter(),
             SentAttributes::from_create_sent(&self.sent, self.writeback.sent_attributes()),
             BTreeSet::new(),
+            SentDesiredKind::Create,
         )
     }
 
@@ -3433,6 +3447,7 @@ impl<S: TextState> IdentifiedCreate<S, PreparedCreateWriteback> {
             self.writeback.attributes().values().iter(),
             SentAttributes::from_create_sent(sent, self.writeback.sent_attributes()),
             BTreeSet::new(),
+            SentDesiredKind::Create,
         ))
     }
 

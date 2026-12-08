@@ -1318,7 +1318,7 @@ fn assert_explicit_struct_keys(explicit: &ExplicitFields, expected: &[&str]) {
 }
 
 fn row_view(row: &ResourceState) -> ExplicitFieldsView {
-    ExplicitFieldsView::new(&row.explicit, row.pending_removals.as_ref())
+    row.explicit_view()
 }
 
 fn pending_rules(paths: &[&[&str]]) -> Option<PendingRemovals> {
@@ -1637,6 +1637,35 @@ fn release_list_keys_only_demotes_matching_authoring_entries() {
     assert!(matches!(elements[0], ExplicitFields::Struct { .. }));
     assert!(matches!(elements[1], ExplicitFields::Unrecorded));
     assert!(matches!(elements[2], ExplicitFields::Unrecorded));
+
+    // A desired-backed refresh can drop the entire attribute before the
+    // release effect is saved. Repeated releases must then be harmless.
+    let mut row = row.clone();
+    row.set_stored_explicit(StoredExplicit {
+        explicit: ExplicitFields::Struct {
+            children: HashMap::new(),
+        },
+        pending_removals: None,
+    });
+    let before = serde_json::to_value(&row).unwrap();
+    state.upsert_resource(row).expect("replace release fixture");
+    for _ in 0..2 {
+        state
+            .release_list_keys(
+                effect.as_release_list_keys().expect("release capability"),
+                &key_field,
+            )
+            .expect("already released attribute must save successfully");
+    }
+    assert_eq!(
+        serde_json::to_value(
+            state
+                .find_resource("mock", "test.KeyedSettings", "settings",)
+                .unwrap()
+        )
+        .unwrap(),
+        before
+    );
 }
 
 #[test]
@@ -4123,7 +4152,7 @@ fn test_from_provider_state_replaces_prior_authored_keys_after_all_attributes_ar
             &resolved(&resource),
             &provider_state,
             &saved,
-            Some(&ExplicitFieldsView::Unrecorded),
+            Some(&ExplicitFieldsView::new(&ExplicitFields::Unrecorded, None)),
             Some(&schema),
         ),
         Diff::NoChange(_)

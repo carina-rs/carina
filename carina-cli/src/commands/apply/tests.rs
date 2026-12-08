@@ -8820,9 +8820,12 @@ fn build_state_after_apply_preserves_block_unique_name_attribute() {
     // Verify explicit tree includes "policies" (canonical name, not "policy")
     let carina_core::explicit::ExplicitFields::Struct {
         children: explicit_children,
-    } = &saved.explicit
+    } = &saved.stored_explicit_for_test().explicit
     else {
-        panic!("saved.explicit must be Struct, got: {:?}", saved.explicit);
+        panic!(
+            "saved.explicit must be Struct, got: {:?}",
+            saved.stored_explicit_for_test().explicit
+        );
     };
     assert!(
         explicit_children.contains_key("policies"),
@@ -9090,11 +9093,11 @@ fn block_unique_name_attribute_state_roundtrip() {
     );
     let carina_core::explicit::ExplicitFields::Struct {
         children: explicit_children,
-    } = &saved_rs.explicit
+    } = &saved_rs.stored_explicit_for_test().explicit
     else {
         panic!(
             "saved_rs.explicit must be Struct, got: {:?}",
-            saved_rs.explicit
+            saved_rs.stored_explicit_for_test().explicit
         );
     };
     assert!(

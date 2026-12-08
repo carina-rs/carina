@@ -8,7 +8,7 @@ use carina_core::effect::{MoveAuthority, ReleaseListKeysEffect};
 use carina_core::executor::{AcceptedRequest, AcceptedRequestKind};
 use carina_core::explicit::{
     self, DesiredAuthoringBasis, ExplicitFields, ExplicitFieldsView, PendingRemovals,
-    PriorStoredAuthoring,
+    PriorStoredAuthoring, StoredExplicit,
 };
 use carina_core::name_override::NameOverrideSource;
 pub use carina_core::name_override::{ApplyDecision, NameOverride, should_apply_override};
@@ -1497,10 +1497,7 @@ impl StateFile {
         for rs in &self.resources {
             if !is_empty_explicit(&rs.explicit) || rs.pending_removals.is_some() {
                 let id = Self::id_for_resource_state(rs);
-                result.insert(
-                    id,
-                    ExplicitFieldsView::new(&rs.explicit, rs.pending_removals.as_ref()),
-                );
+                result.insert(id, rs.explicit_view());
             }
         }
         result
@@ -1826,7 +1823,19 @@ impl StateFile {
         };
 
         let attribute = release.attribute();
-        let stored = self.resources[position]
+        let row = &self.resources[position];
+        let view = row.explicit_view();
+        let ExplicitFieldsView::Struct { children, .. } = &view else {
+            return Err(BackendError::InvalidState(format!(
+                "cannot release keyed list entries for {id}.{attribute}: root authoring record is not a struct"
+            )));
+        };
+        // Desired-backed writeback may already have released the whole
+        // attribute. The provider's retained values do not restore authoring.
+        if !children.contains_key(attribute) {
+            return Ok(());
+        }
+        let stored = row
             .persisted_attributes()
             .and_then(|attributes| attributes.get(attribute))
             .ok_or_else(|| {
@@ -1840,16 +1849,16 @@ impl StateFile {
             )));
         };
 
-        let ExplicitFields::Struct { children } = &mut self.resources[position].explicit else {
-            return Err(BackendError::InvalidState(format!(
-                "cannot release keyed list entries for {id}.{attribute}: root authoring record is not a struct"
-            )));
+        let mut authoring_record = StoredExplicit {
+            explicit: row.explicit.clone(),
+            pending_removals: row.pending_removals.clone(),
         };
-        let authoring = children.get_mut(attribute).ok_or_else(|| {
-            BackendError::InvalidState(format!(
-                "cannot release keyed list entries for {id}.{attribute}: authoring record is missing"
-            ))
-        })?;
+        let ExplicitFields::Struct { children } = &mut authoring_record.explicit else {
+            unreachable!("the reader view has a struct root");
+        };
+        let Some(authoring) = children.get_mut(attribute) else {
+            return Ok(());
+        };
 
         if !matches!(authoring, ExplicitFields::ListElements { .. }) {
             let element_authoring = match authoring.clone() {
@@ -1890,6 +1899,7 @@ impl StateFile {
                 *explicit = ExplicitFields::Unrecorded;
             }
         }
+        self.resources[position].set_stored_explicit(authoring_record);
         Ok(())
     }
 
@@ -2191,6 +2201,20 @@ impl DeposedInstance {
 /// let state = ResourceState::new("mock.test.resource", "example", "mock");
 /// let _raw = &state.attributes;
 /// ```
+///
+/// Authoring records must be read together through [`ResourceState::explicit_view`].
+///
+/// ```compile_fail,E0616
+/// use carina_state::state::ResourceState;
+/// let state = ResourceState::new("mock.test.resource", "example", "mock");
+/// let _ = &state.explicit;
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_state::state::ResourceState;
+/// let state = ResourceState::new("mock.test.resource", "example", "mock");
+/// let _ = &state.pending_removals;
+/// ```
 #[derive(Debug, Clone, Serialize)]
 pub struct ResourceState {
     /// Resource type (e.g., "s3.Bucket", "ec2.Vpc")
@@ -2226,10 +2250,10 @@ pub struct ResourceState {
     ///
     /// Writes rebuild the tree from authored values using an aligned builder.
     #[serde(default, skip_serializing_if = "is_empty_explicit")]
-    pub explicit: ExplicitFields,
+    explicit: ExplicitFields,
     /// Unconfirmed removals, without list indices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_removals: Option<PendingRemovals>,
+    pending_removals: Option<PendingRemovals>,
     /// The binding name for this resource (from `let` bindings in DSL).
     /// Stored so orphan Delete effects can have tree structure.
     #[serde(default)]
@@ -2276,6 +2300,34 @@ impl<'de> Deserialize<'de> for ResourceState {
     }
 }
 impl ResourceState {
+    /// Read authored fields and pending removals as one comparison view.
+    pub fn explicit_view(&self) -> ExplicitFieldsView {
+        ExplicitFieldsView::new(&self.explicit, self.pending_removals.as_ref())
+    }
+
+    /// Install both records produced by the authoring writer.
+    fn set_stored_explicit(&mut self, authoring: StoredExplicit) {
+        self.explicit = authoring.explicit;
+        self.pending_removals = authoring.pending_removals;
+    }
+
+    /// Inspect the raw persisted records in tests.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn stored_explicit_for_test(&self) -> StoredExplicit {
+        StoredExplicit {
+            explicit: self.explicit.clone(),
+            pending_removals: self.pending_removals.clone(),
+        }
+    }
+
+    /// Install fixture authoring records without exposing a production writer.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn set_stored_explicit_for_test(&mut self, authoring: StoredExplicit) {
+        self.set_stored_explicit(authoring);
+    }
+
     fn identity_fields(&self) -> carina_core::state_document::StateRowIdentity<'_> {
         (&self.provider, &self.resource_type, &self.identity)
     }
@@ -2394,7 +2446,10 @@ impl RefreshableResourceState<'_> {
         // An orphan has no desired resource from which to rebuild authoring
         // metadata. Preserve the prior record, conservatively discarding only
         // stored-index alignment that a provider refresh may have invalidated.
-        refreshed.explicit = explicit::demote_list_elements_to_union(&source.explicit);
+        refreshed.set_stored_explicit(StoredExplicit {
+            explicit: explicit::demote_list_elements_to_union(&source.explicit),
+            pending_removals: source.pending_removals.clone(),
+        });
         Ok(refreshed)
     }
 }
@@ -2989,8 +3044,7 @@ impl ResourceState {
             schema,
             comparison,
         );
-        self.explicit = authoring.explicit;
-        self.pending_removals = authoring.pending_removals;
+        self.set_stored_explicit(authoring);
         self.binding = resource.binding.clone();
         self.dependency_bindings = resource.persisted_value_destroy_dependencies().clone();
     }
@@ -3240,12 +3294,15 @@ impl ResourceState {
                     // Only a legacy unknown record can be safely seeded from
                     // the desired resource.
                     if matches!(row.explicit, ExplicitFields::Unrecorded) {
-                        row.explicit = explicit::build_from_read_resource_for_stored_values(
-                            resource,
-                            &BTreeMap::<String, SnapshotValue>::new(),
-                            schema,
-                            comparison,
-                        );
+                        row.set_stored_explicit(StoredExplicit {
+                            explicit: explicit::build_from_read_resource_for_stored_values(
+                                resource,
+                                &BTreeMap::<String, SnapshotValue>::new(),
+                                schema,
+                                comparison,
+                            ),
+                            pending_removals: row.pending_removals.clone(),
+                        });
                     }
                     return Ok(row);
                 }

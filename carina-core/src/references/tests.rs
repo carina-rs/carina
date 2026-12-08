@@ -2135,7 +2135,9 @@ async fn unordered_list_index_ignore_precedes_projection_pairing_and_saved_merge
     fixture.desired = vec![ResolvedResource::new(resource)];
     let explicit = HashMap::from([(
         fixture.desired[0].id.clone(),
-        crate::explicit::build_from_resource(fixture.desired[0].as_resource()).into(),
+        crate::explicit::ExplicitFieldsView::from_desired(crate::explicit::build_from_resource(
+            fixture.desired[0].as_resource(),
+        )),
     )]);
     let references = fixture.prepare().await.unwrap();
     let plan = fixture.plan_with_explicit(&references, &explicit).unwrap();
@@ -3209,7 +3211,9 @@ async fn round4_historical_list_pairing_uses_only_unmatched_reference_values() {
     );
     let explicit = HashMap::from([(
         fixture.desired[0].id.clone(),
-        crate::explicit::build_from_resource(fixture.desired[0].as_resource()).into(),
+        crate::explicit::ExplicitFieldsView::from_desired(crate::explicit::build_from_resource(
+            fixture.desired[0].as_resource(),
+        )),
     )]);
     let rows = crate::detail_rows::build_detail_rows_by_instance(
         &plan.effects()[0],
@@ -3767,12 +3771,13 @@ async fn round5_projected_list_notes_keep_the_current_operand_origin() {
                 crate::explicit::ExplicitFieldsView::ListElements {
                     elements: vec![
                         crate::explicit::ExplicitFieldsView::Unrecorded,
-                        crate::explicit::build_from_value(&round5_entry(
-                            "alias/deleted",
-                            "user",
-                            string("same"),
-                        ))
-                        .into(),
+                        crate::explicit::ExplicitFieldsView::from_desired(
+                            crate::explicit::build_from_value(&round5_entry(
+                                "alias/deleted",
+                                "user",
+                                string("same"),
+                            )),
+                        ),
                     ],
                 },
             )]),
@@ -3942,7 +3947,9 @@ async fn round5_projected_write_only_reference_is_still_a_desired_operand() {
     .lift(&fixture.registry);
     let explicit = HashMap::from([(
         id,
-        crate::explicit::build_from_resource(fixture.desired[0].as_resource()).into(),
+        crate::explicit::ExplicitFieldsView::from_desired(crate::explicit::build_from_resource(
+            fixture.desired[0].as_resource(),
+        )),
     )]);
     let error = ReferencePreparation::default()
         .plan(

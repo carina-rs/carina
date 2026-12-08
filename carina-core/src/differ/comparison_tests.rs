@@ -3584,7 +3584,9 @@ fn carina3122_cloudfront_allowed_methods_set_is_no_change_via_pipeline() {
     // The carina-cli plan path passes `prev_explicit` built from the
     // desired resource so server-side defaults are projected out of
     // the state side before comparison. Model that here.
-    let prev_explicit = crate::explicit::build_from_resource(&resources[0]).into();
+    let prev_explicit = crate::explicit::ExplicitFieldsView::from_desired(
+        crate::explicit::build_from_resource(&resources[0]),
+    );
 
     let current = states.into_values().next().unwrap();
     let current = match &current {
@@ -3737,7 +3739,9 @@ fn carina3122_cloudfront_allowed_methods_ordered_list_does_change_via_pipeline()
     states.insert(st.id.clone(), Current::from_state(st));
     canonicalize_states_with_schemas(&mut states, &registry);
 
-    let prev_explicit = crate::explicit::build_from_resource(&resources[0]).into();
+    let prev_explicit = crate::explicit::ExplicitFieldsView::from_desired(
+        crate::explicit::build_from_resource(&resources[0]),
+    );
     let current = states.into_values().next().unwrap();
     let current = match &current {
         Current::Absent(state) => state.state(),
@@ -3814,7 +3818,9 @@ fn newly_authored_tags_diff(repository: &str, server_tag: bool) -> Diff {
             "hosted_zone_tags",
             Value::Concrete(ConcreteValue::List(vec![])),
         );
-    let explicit = crate::explicit::build_from_resource(&prior).into();
+    let explicit = crate::explicit::ExplicitFieldsView::from_desired(
+        crate::explicit::build_from_resource(&prior),
+    );
     let saved = crate::test_support::snapshot_attributes(prior.attributes);
     let desired = Resource::new("test.HostedZone", "zone")
         .with_attribute("name", text("carina-rs.dev"))
@@ -3865,7 +3871,9 @@ fn newly_authored_nested_field_match_is_no_change() {
             text("active"),
         )]))),
     );
-    let explicit = crate::explicit::build_from_resource(&prior).into();
+    let explicit = crate::explicit::ExplicitFieldsView::from_desired(
+        crate::explicit::build_from_resource(&prior),
+    );
     let saved = crate::test_support::snapshot_attributes(prior.attributes);
     let config = Value::Concrete(ConcreteValue::Map(IndexMap::from([
         ("mode".into(), text("active")),

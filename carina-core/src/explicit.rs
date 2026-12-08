@@ -162,23 +162,47 @@ pub enum DesiredAuthoringBasis<'a> {
 /// Transient reader view combining authored fields and pending removals.
 /// It cannot be serialized as a state row. All comparison and display readers
 /// obtain pending field visibility and whole-list retry semantics through `new`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// Raw authoring alone cannot be converted into a reader view.
+///
+/// ```compile_fail,E0277
+/// use carina_core::explicit::{ExplicitFields, ExplicitFieldsView};
+/// let view: ExplicitFieldsView = ExplicitFields::Leaf.into();
+/// ```
+///
+/// Views cannot be persisted as authoring records.
+///
+/// ```compile_fail,E0624
+/// use carina_core::explicit::ExplicitFieldsView;
+/// fn persist(view: &ExplicitFieldsView) {
+///     let _ = view.to_stored();
+/// }
+/// ```
+///
+/// Variants are readable but cannot be constructed outside this crate.
+///
+/// ```compile_fail,E0639
+/// use carina_core::explicit::ExplicitFieldsView;
+/// let view = ExplicitFieldsView::Struct { children: Default::default() };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExplicitFieldsView {
-    #[default]
+    #[non_exhaustive]
     Leaf,
+    #[non_exhaustive]
     Struct {
         children: HashMap<String, ExplicitFieldsView>,
     },
-    List {
-        element: Box<ExplicitFieldsView>,
-    },
-    ListElements {
-        elements: Vec<ExplicitFieldsView>,
-    },
+    #[non_exhaustive]
+    List { element: Box<ExplicitFieldsView> },
+    #[non_exhaustive]
+    ListElements { elements: Vec<ExplicitFieldsView> },
+    #[non_exhaustive]
     WholeList {
         authored: Box<ExplicitFields>,
         pending: PendingPaths,
     },
+    #[non_exhaustive]
     Unrecorded,
 }
 
@@ -267,7 +291,7 @@ impl ExplicitFieldsView {
         true
     }
 
-    pub fn to_stored(&self) -> StoredExplicit {
+    fn to_stored(&self) -> StoredExplicit {
         fn split(
             view: &ExplicitFieldsView,
             prefix: &mut Vec<String>,
@@ -316,10 +340,8 @@ impl ExplicitFieldsView {
             pending_removals: PendingRemovals::try_new(pending),
         }
     }
-}
 
-impl From<ExplicitFields> for ExplicitFieldsView {
-    fn from(explicit: ExplicitFields) -> Self {
+    pub(crate) fn from_desired(explicit: ExplicitFields) -> Self {
         Self::new(&explicit, None)
     }
 }
@@ -395,7 +417,8 @@ pub fn build_from_read_resource_for_stored_values<S, D, P: StateValueLeaf, R: Re
 /// Reconcile both persisted authoring records using the evidence for this write.
 ///
 /// Accepted sent/removed attributes replace prior authoring and clear every
-/// pending descendant. Other attributes retain live removals separately from
+/// pending descendant. Creates discard the prior generation's records for all
+/// attributes. Other attributes retain live removals separately from
 /// their desired-backed authored tree. Imports establish desired authoring
 /// without carrying any pending removals.
 pub fn build_from_resource_for_stored_values<S, D, P: StateValueLeaf, R: ReferenceEquality>(
@@ -423,6 +446,13 @@ pub fn build_from_resource_for_stored_values<S, D, P: StateValueLeaf, R: Referen
             )
             .into();
         }
+    };
+    // A create establishes a new generation, so no prior authoring or pending
+    // removal can be evidence for any of its attributes.
+    let prior_stored_authoring = if sent_desired.as_ref().is_some_and(|sent| sent.is_create()) {
+        None
+    } else {
+        prior_stored_authoring
     };
     let mut rebuilt = match prior_stored_authoring {
         Some(prior) => build_carried_from_resource_for_stored_values(
@@ -645,6 +675,9 @@ pub fn build_carried_from_resource_for_stored_values<
     if let Some(pending) = prior_pending_removals {
         for path in pending.iter() {
             let (key, tail) = path.split_first().expect("pending paths are non-empty");
+            if !desired_snapshot.contains_key(key) && context.omission_is_release(key) {
+                continue;
+            }
             if pending_path_is_live(
                 desired_snapshot.get(key),
                 fresh_snapshot.get(key),
@@ -704,6 +737,15 @@ struct CarryContext<'a, R: ReferenceEquality> {
 }
 
 impl<'a, R: ReferenceEquality> CarryContext<'a, R> {
+    fn omission_is_release(self, key: &str) -> bool {
+        match self.location {
+            CarryLocation::Resource(schema) => schema
+                .and_then(|schema| schema.attributes.get(key))
+                .is_some_and(|attribute| attribute.keyed_partial_update.is_some()),
+            CarryLocation::Value(_) => false,
+        }
+    }
+
     fn resource(
         schema: Option<&'a ResourceSchema>,
         defs: &'a BTreeMap<String, AttributeType>,
@@ -875,10 +917,10 @@ fn carry_struct_fields<R: ReferenceEquality>(
                 );
                 rebuilt_children.insert(key.clone(), carried.explicit);
             }
-            (None, Some(_)) => {
+            (None, Some(_)) if !context.omission_is_release(key) => {
                 pending_removals.insert(vec![key.clone()]);
             }
-            (Some(_), None) | (None, None) => {}
+            (Some(_), None) | (None, _) => {}
         }
     }
 
@@ -1772,7 +1814,7 @@ impl<'a> ProjectionChildren<'a> {
         }
         let desired = match desired {
             // Desired positions do not establish stored list alignment.
-            ProjectionDesiredValue::Present(value, _) => Some(ExplicitFieldsView::from(
+            ProjectionDesiredValue::Present(value, _) => Some(ExplicitFieldsView::from_desired(
                 build_from_value_conservatively(value),
             )),
             ProjectionDesiredValue::Absent | ProjectionDesiredValue::Conservative => None,
@@ -1826,7 +1868,7 @@ impl ProjectionList<'_> {
                         .iter()
                         .filter(|item| matches!(item, Value::Concrete(_)))
                         .map(|value| {
-                            ExplicitFieldsView::from(build_from_value_conservatively(value))
+                            ExplicitFieldsView::from_desired(build_from_value_conservatively(value))
                         }),
                 ))
             }
@@ -2693,6 +2735,119 @@ mod tests {
             None,
             &crate::differ::exact_comparison_context_for_tests(),
         )
+    }
+
+    #[test]
+    fn stored_writer_create_discards_prior_generation_authoring_and_pending() {
+        let authored: Resource = Resource::new("example.Listener", "listener")
+            .with_attribute("tags", Value::Concrete(ConcreteValue::Map(IndexMap::new())))
+            .with_attribute(
+                "items",
+                Value::Concrete(ConcreteValue::List(vec![rule(80, Some("old"))])),
+            );
+        let desired: Resource = Resource::new("example.Listener", "listener").with_attribute(
+            "items",
+            Value::Concrete(ConcreteValue::List(vec![rule(80, None)])),
+        );
+        let prior_values = authored.attributes.clone().into_iter().collect();
+        let prior = StoredExplicit {
+            explicit: build_from_resource(&authored),
+            pending_removals: PendingRemovals::try_new([
+                vec!["tags".into()],
+                vec!["items".into(), "description".into()],
+            ]),
+        };
+        let fresh = BTreeMap::from([
+            (
+                "tags".into(),
+                Value::Concrete(ConcreteValue::Map(IndexMap::new())),
+            ),
+            (
+                "items".into(),
+                Value::Concrete(ConcreteValue::List(vec![
+                    rule(80, Some("provider-default")),
+                    rule(443, None),
+                ])),
+            ),
+        ]);
+        let accepted = crate::executor::AcceptedRequest::from_create_permit_for_test(
+            &crate::test_utils::prepared_write::create_permit(&desired),
+        );
+        let rebuilt = stored_writer(
+            &desired,
+            &prior_values,
+            &prior,
+            &fresh,
+            DesiredAuthoringBasis::Sent(accepted.sent_desired_attributes()),
+        );
+        assert_struct_keys(&rebuilt.explicit, &["items"]);
+        assert!(rebuilt.pending_removals.is_none());
+        let ExplicitFields::Struct { children } = &rebuilt.explicit else {
+            panic!("expected resource-root Struct");
+        };
+        let ExplicitFields::ListElements { elements } = &children["items"] else {
+            panic!("expected aligned item authoring");
+        };
+        assert_struct_keys(&elements[0], &["port"]);
+        assert_eq!(elements[1], ExplicitFields::Unrecorded);
+    }
+
+    #[test]
+    fn carried_keyed_attribute_omission_releases_without_pending_on_repeated_reads() {
+        let schema = crate::schema::PatternResourceSchema::new("example.Listener")
+            .attribute(
+                crate::schema::PatternAttributeSchema::optional(
+                    "settings",
+                    crate::schema::PatternAttributeType::list(
+                        crate::schema::PatternAttributeType::struct_(
+                            "Setting",
+                            vec![
+                                crate::schema::PatternStructField::required(
+                                    "key",
+                                    crate::schema::PatternAttributeType::string(),
+                                )
+                                .build(),
+                            ],
+                        ),
+                    ),
+                )
+                .keyed_partial_update("key")
+                .build(),
+            )
+            .validate()
+            .unwrap();
+        let authored: Resource = Resource::new("example.Listener", "listener").with_attribute(
+            "settings",
+            Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
+                ConcreteValue::Map(IndexMap::from([(
+                    "key".into(),
+                    Value::Concrete(ConcreteValue::String("a".into())),
+                )])),
+            )])),
+        );
+        let desired: Resource = Resource::new("example.Listener", "listener");
+        let stored = authored.attributes.clone().into_iter().collect();
+        let mut prior = StoredExplicit::from(build_from_resource(&authored));
+        // Clear both newly detected omissions and pending paths from a previous row.
+        for pending in [None, PendingRemovals::try_new([vec!["settings".into()]])] {
+            prior.pending_removals = pending;
+            for _ in 0..2 {
+                prior = build_from_resource_for_stored_values(
+                    &desired,
+                    Some(PriorStoredAuthoring {
+                        attributes: &stored,
+                        explicit: &prior.explicit,
+                        pending_removals: prior.pending_removals.as_ref(),
+                    }),
+                    &stored,
+                    DesiredAuthoringBasis::CarriedRead,
+                    Some(schema.as_schema()),
+                    &crate::differ::exact_comparison_context_for_tests(),
+                );
+                assert_struct_keys(&prior.explicit, &[]);
+                assert!(prior.pending_removals.is_none());
+            }
+        }
     }
 
     #[test]
@@ -5198,8 +5353,8 @@ mod tests {
         ]));
         let explicit = ExplicitFieldsView::ListElements {
             elements: vec![
-                union_projection_element("authored_a").into(),
-                union_projection_element("authored_b").into(),
+                ExplicitFieldsView::from_desired(union_projection_element("authored_a")),
+                ExplicitFieldsView::from_desired(union_projection_element("authored_b")),
             ],
         };
         let stored_cases = [
@@ -5243,8 +5398,8 @@ mod tests {
         let current = Value::Concrete(ConcreteValue::List(vec![duplicate, unmatched]));
         let explicit = ExplicitFieldsView::ListElements {
             elements: vec![
-                union_projection_element("authored_a").into(),
-                union_projection_element("authored_b").into(),
+                ExplicitFieldsView::from_desired(union_projection_element("authored_a")),
+                ExplicitFieldsView::from_desired(union_projection_element("authored_b")),
             ],
         };
 
@@ -5439,7 +5594,7 @@ mod tests {
                 "items".into(),
                 ExplicitFieldsView::ListElements {
                     elements: vec![
-                        authored_keyed_value().into(),
+                        ExplicitFieldsView::from_desired(authored_keyed_value()),
                         ExplicitFieldsView::Unrecorded,
                     ],
                 },
