@@ -231,7 +231,7 @@ pub fn walk_upstream_graph(
     bootstrap: &UpstreamBootstrapContext,
     base: Option<&CanonicalPath>,
 ) -> Result<UpstreamGraph, Vec<UpstreamGraphError>> {
-    let mut walk = Walk::new(bootstrap, base);
+    let mut walk = Walk::new(bootstrap, MetadataLabels::Graph(base));
     for root in roots {
         let _ = walk.visit(root, None);
     }
@@ -277,22 +277,21 @@ pub fn walk_upstream_sources<B: crate::resource::BindingAddress>(
 }
 
 /// Retain static discovery authority for accepted direct directories while
-/// collecting every failure with its root declaration's binding.
+/// collecting every failure with its root declaration's binding. Source
+/// diagnostics preserve the caller's authored paths, independently of graph labels.
 pub fn walk_upstream_sources_report<B: crate::resource::BindingAddress>(
     directory: &ResolvedPath,
     declarations: &[crate::parser::UpstreamState<B>],
     bootstrap: &UpstreamBootstrapContext,
     base: Option<&CanonicalPath>,
 ) -> UpstreamSourcesReport {
-    let mut walk = Walk::new(bootstrap, base);
+    let mut walk = Walk::new(bootstrap, MetadataLabels::Authored(base));
     walk.stack.push(directory.identity());
-    let directory = directory.with_diagnostic_base(base);
     let mut sources = Vec::new();
     let mut errors: Vec<UpstreamSourceFinding> = Vec::new();
     let mut checks = Vec::new();
     for declaration in declarations {
-        let (accepted, failures) =
-            walk.visit_sources(&directory, std::slice::from_ref(declaration));
+        let (accepted, failures) = walk.visit_sources(directory, std::slice::from_ref(declaration));
         checks.push(DirectSourceCheck {
             binding: declaration.binding.to_string(),
             sources: accepted.clone(),
@@ -329,9 +328,14 @@ enum VisitedDirectory {
     Failed(Arc<crate::config_loader::ConfigurationLoadFailure>),
 }
 
+enum MetadataLabels<'a> {
+    Graph(Option<&'a CanonicalPath>),
+    Authored(Option<&'a CanonicalPath>),
+}
+
 struct Walk<'a> {
     bootstrap: &'a UpstreamBootstrapContext,
-    base: Option<&'a CanonicalPath>,
+    labels: MetadataLabels<'a>,
     directories: HashMap<CanonicalPath, VisitedDirectory>,
     reported_cycles: HashMap<Vec<CanonicalPath>, Arc<UpstreamGraphError>>,
     stack: Vec<CanonicalPath>,
@@ -339,10 +343,10 @@ struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    fn new(bootstrap: &'a UpstreamBootstrapContext, base: Option<&'a CanonicalPath>) -> Self {
+    fn new(bootstrap: &'a UpstreamBootstrapContext, labels: MetadataLabels<'a>) -> Self {
         Self {
             bootstrap,
-            base,
+            labels,
             directories: HashMap::new(),
             reported_cycles: HashMap::new(),
             stack: Vec::new(),
@@ -376,10 +380,17 @@ impl<'a> Walk<'a> {
                 })],
             };
         }
-        let directory = directory.with_diagnostic_base(self.base);
+        let directory = match self.labels {
+            MetadataLabels::Graph(base) => directory.with_diagnostic_base(base),
+            MetadataLabels::Authored(_) => directory.clone(),
+        };
         let loaded = match self.bootstrap.load_metadata_report(&directory) {
             Ok(loaded) => loaded,
             Err(error) => {
+                let error = match self.labels {
+                    MetadataLabels::Graph(_) => error,
+                    MetadataLabels::Authored(base) => error.with_diagnostic_base(&directory, base),
+                };
                 let failure = Arc::new(error);
                 let error = Arc::new(UpstreamGraphError::Load {
                     declaration,

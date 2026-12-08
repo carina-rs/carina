@@ -219,7 +219,7 @@ impl UpstreamSourceIdentity {
         Ok(Self {
             binding: upstream.binding.to_string(),
             authored_source: upstream.source.clone(),
-            source: base.join_display(&base.persisted_path().display().join(&upstream.source))?,
+            source: base.join(&upstream.source)?,
         })
     }
 

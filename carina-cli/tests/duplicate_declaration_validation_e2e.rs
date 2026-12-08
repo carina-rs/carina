@@ -148,7 +148,18 @@ fn cross_file_duplicate_upstream_state_binding_is_one_error() {
             "let shared = upstream_state { source = \"./upstream\" }\n",
         ),
     ]);
-    std::fs::create_dir(fixture.path().join("upstream")).expect("upstream source dir");
+    let upstream = fixture.path().join("upstream");
+    std::fs::create_dir(&upstream).expect("upstream source dir");
+    std::fs::write(
+        upstream.join("backend.crn"),
+        "backend local { path = 'carina.state.json' }\n",
+    )
+    .expect("upstream backend");
+    std::fs::write(
+        upstream.join("exports.crn"),
+        "exports { value: String = 'fixture' }\n",
+    )
+    .expect("upstream exports");
 
     let diagnostics = validate(&fixture);
 

@@ -1194,8 +1194,60 @@ impl LoadedConfig {
 #[error("{message}")]
 pub struct ConfigurationLoadFailure {
     kind: ConfigurationLoadFailureKind,
-    message: String,
+    message: ConfigurationLoadMessage,
     diagnostics: Vec<ConfigurationLoadDiagnostic>,
+}
+
+/// Parse context is separate from the parser's authored findings, so graph
+/// labels can change without changing a finding's file or discarding its cause.
+#[derive(Debug)]
+enum ConfigurationLoadMessage {
+    Text(String),
+    Located {
+        context: PathBuf,
+        error: std::sync::Arc<parser::ParseError>,
+    },
+    Parse(std::sync::Arc<parser::ParseError>),
+    Multiple(Vec<ConfigurationLoadMessage>),
+}
+
+impl ConfigurationLoadMessage {
+    fn rebase_context(&mut self, source: &Path, target: &crate::paths::DisplayPath) {
+        match self {
+            Self::Located { context, .. } => {
+                if let Ok(relative) = context.strip_prefix(source) {
+                    *context = target.join(relative).into_source_path();
+                }
+            }
+            Self::Multiple(messages) => {
+                for message in messages {
+                    message.rebase_context(source, target);
+                }
+            }
+            Self::Text(_) | Self::Parse(_) => {}
+        }
+    }
+}
+
+impl fmt::Display for ConfigurationLoadMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(message) => f.write_str(message),
+            Self::Located { context, error } => {
+                f.write_str(&render_located_parse_error(error, context))
+            }
+            Self::Parse(error) => fmt::Display::fmt(error, f),
+            Self::Multiple(messages) => {
+                for (index, message) in messages.iter().enumerate() {
+                    if index > 0 {
+                        writeln!(f)?;
+                    }
+                    fmt::Display::fmt(message, f)?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Original parse failures and file-only I/O failures, without terminal parsing.
@@ -1203,7 +1255,7 @@ pub struct ConfigurationLoadFailure {
 pub enum ConfigurationLoadDiagnostic {
     Parse {
         file: Option<PathBuf>,
-        error: Box<parser::ParseError>,
+        error: std::sync::Arc<parser::ParseError>,
     },
     Message {
         file: Option<PathBuf>,
@@ -1231,32 +1283,55 @@ impl ConfigurationLoadFailure {
         &self.diagnostics
     }
 
+    pub(crate) fn with_diagnostic_base(
+        mut self,
+        directory: &ResolvedPath,
+        base: Option<&crate::paths::CanonicalPath>,
+    ) -> Self {
+        self.message.rebase_context(
+            &directory.source_label(),
+            directory.with_diagnostic_base(base).display(),
+        );
+        self
+    }
+
     fn located(located: LocatedParseError, fallback: &Path) -> Self {
+        let context = located
+            .error
+            .element_diagnostic()
+            .map(|finding| finding.location().file().path().to_path_buf())
+            .or_else(|| located.source_file.clone())
+            .unwrap_or_else(|| fallback.to_path_buf());
+        let error: std::sync::Arc<parser::ParseError> = located.error.into();
         Self {
             kind: if located.backend {
                 ConfigurationLoadFailureKind::BackendInput
             } else {
                 ConfigurationLoadFailureKind::Configuration
             },
-            message: located.render(fallback),
+            message: ConfigurationLoadMessage::Located {
+                context,
+                error: std::sync::Arc::clone(&error),
+            },
             diagnostics: vec![ConfigurationLoadDiagnostic::Parse {
                 file: located.source_file,
-                error: located.error,
+                error,
             }],
         }
     }
 
     fn parse(error: parser::ParseError, backend: bool) -> Self {
+        let error = std::sync::Arc::new(error);
         Self {
             kind: if backend {
                 ConfigurationLoadFailureKind::BackendInput
             } else {
                 ConfigurationLoadFailureKind::Configuration
             },
-            message: error.to_string(),
+            message: ConfigurationLoadMessage::Parse(std::sync::Arc::clone(&error)),
             diagnostics: vec![ConfigurationLoadDiagnostic::Parse {
                 file: error.source_file().map(Path::to_path_buf),
-                error: Box::new(error),
+                error,
             }],
         }
     }
@@ -1272,7 +1347,7 @@ impl ConfigurationLoadFailure {
                 file: Some(file.to_path_buf()),
                 message: diagnostic,
             }],
-            message,
+            message: ConfigurationLoadMessage::Text(message),
         }
     }
 
@@ -1309,7 +1384,7 @@ impl From<String> for ConfigurationLoadFailure {
                 file: None,
                 message: message.clone(),
             }],
-            message,
+            message: ConfigurationLoadMessage::Text(message),
         }
     }
 }
@@ -1430,22 +1505,20 @@ fn load_configuration_in_context(
             let backend = parse_errors
                 .iter()
                 .any(|error| error.kind() == ConfigurationLoadFailureKind::BackendInput);
-            let message = parse_errors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n");
+            let mut messages = Vec::new();
+            let mut diagnostics = Vec::new();
+            for error in parse_errors {
+                messages.push(error.message);
+                diagnostics.extend(error.diagnostics);
+            }
             return Err(ConfigurationLoadFailure {
                 kind: if backend {
                     ConfigurationLoadFailureKind::BackendInput
                 } else {
                     ConfigurationLoadFailureKind::Configuration
                 },
-                message,
-                diagnostics: parse_errors
-                    .into_iter()
-                    .flat_map(|error| error.diagnostics)
-                    .collect(),
+                message: ConfigurationLoadMessage::Multiple(messages),
+                diagnostics,
             });
         }
 
@@ -2137,34 +2210,29 @@ impl LocatedParseError {
             },
         }
     }
+}
 
-    fn render(&self, fallback: &Path) -> String {
-        if parser::ParseError::omit_display_context([Some(self.error.as_ref())]) {
-            return self
-                .error
-                .display_in_file(self.source_file.as_deref().unwrap_or(fallback))
-                .to_string();
-        }
-        if let Some(finding) = self.error.element_diagnostic() {
-            let location = finding.location();
-            let span = location.span();
-            // Located::Display already includes the detail. Render its chain
-            // separately so the diagnostic appears only once.
-            return format!(
-                "{}:{}:{}: {}",
-                location.file().path().display(),
-                span.start_line(),
-                span.start_column(),
-                crate::executor::render_error_chain(finding.detail())
-            );
-        }
-        let location = self.source_file.as_deref().unwrap_or(fallback);
-        format!(
-            "{}: {}",
-            location.display(),
-            crate::executor::render_error_chain(self.error.as_ref())
-        )
+fn render_located_parse_error(error: &parser::ParseError, context: &Path) -> String {
+    if parser::ParseError::omit_display_context([Some(error)]) {
+        return error.display_in_file(context).to_string();
     }
+    if let Some(finding) = error.element_diagnostic() {
+        let span = finding.location().span();
+        // Located::Display already includes the detail. Render its chain
+        // separately so the diagnostic appears only once.
+        return format!(
+            "{}:{}:{}: {}",
+            context.display(),
+            span.start_line(),
+            span.start_column(),
+            crate::executor::render_error_chain(finding.detail())
+        );
+    }
+    format!(
+        "{}: {}",
+        context.display(),
+        crate::executor::render_error_chain(error)
+    )
 }
 
 pub fn parse_directory_files(

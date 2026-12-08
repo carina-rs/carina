@@ -77,8 +77,13 @@ pub(crate) fn collect_errors(mut errors: Vec<AppError>) -> AppError {
 /// Attach authored locations once, matching both binding and source so even
 /// duplicate declarations retain their own source spans. Presentation remains
 /// specific to the command or structured validation report.
+/// The caller supplies analysis so its invariant failures survive even when
+/// the walk has no upstream findings.
 pub(crate) fn at_declarations(
-    parsed: &carina_core::config_loader::InferredRootDirectory,
+    analysis: Result<
+        carina_core::config_loader::InferredRootAnalysis<'_>,
+        carina_core::parser::AnalysisTreeError,
+    >,
     project: &ResolvedPath,
     findings: Vec<UpstreamGraphError>,
     mut present: impl FnMut(
@@ -87,11 +92,8 @@ pub(crate) fn at_declarations(
     ) -> AppError,
 ) -> Vec<AppError> {
     let mut errors = Vec::new();
-    if findings.is_empty() {
-        return errors;
-    }
-    let mut declarations = match carina_core::parser::AnalysisTree::try_from_file(parsed.parsed()) {
-        Ok(tree) => tree.upstream_states().to_vec(),
+    let mut declarations = match analysis {
+        Ok(analysis) => analysis.tree().upstream_states().to_vec(),
         Err(error) => {
             errors.push(AppError::AnalysisInvariant(error));
             Vec::new()

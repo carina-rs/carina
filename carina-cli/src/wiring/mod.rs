@@ -1042,11 +1042,15 @@ fn upstream_validation_findings(
     if !mode.checks_resources() {
         return Vec::new();
     }
+    let findings: Vec<_> = sources.findings().cloned().collect();
+    if findings.is_empty() {
+        return Vec::new();
+    }
     let base = crate::commands::shared::upstream_graph::canonical_cwd();
     crate::commands::shared::upstream_graph::at_declarations(
-        parsed,
+        parsed.analysis(),
         project,
-        sources.findings().cloned().collect(),
+        findings,
         |finding, location| {
             crate::commands::shared::upstream_graph::into_app_error_at(
                 finding,

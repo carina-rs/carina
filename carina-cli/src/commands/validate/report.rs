@@ -883,7 +883,7 @@ fn collect_configuration(
     .into_parts();
     errors.extend(
         crate::commands::shared::upstream_graph::at_declarations(
-            parsed,
+            parsed.analysis(),
             project,
             findings,
             |finding, location| {
