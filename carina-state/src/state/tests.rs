@@ -3113,6 +3113,7 @@ fn state_writer_reauthored_paths_clear_pending_on_applied_and_carried_rows() {
         &["tags"],
     ));
     for basis in [RowBasis::Applied(&accepted), RowBasis::Carried] {
+        let sent_tags = matches!(basis, RowBasis::Applied(_));
         let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
             &resolved(&desired),
             &fresh,
@@ -3124,11 +3125,15 @@ fn state_writer_reauthored_paths_clear_pending_on_applied_and_carried_rows() {
         .unwrap();
         assert!(row.pending_removals.is_none());
         let json = serde_json::to_value(&row).unwrap();
-        assert!(json["explicit"]["children"].get("tags").is_some());
-        assert!(
-            json["explicit"]["children"]["settings"]["children"]
-                .get("description")
-                .is_some()
+        assert_eq!(
+            json["explicit"],
+            if sent_tags {
+                serde_json::json!({"kind": "struct", "children": {
+                    "tags": {"kind": "struct", "children": {}}
+                }})
+            } else {
+                serde_json::json!({"kind": "struct", "children": {}})
+            }
         );
     }
 }
@@ -3818,8 +3823,8 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
     );
 
     // The fresh element that still has description now pairs uniquely to the
-    // desired element that re-authored it. A carried refresh can therefore
-    // clear the marker without guessing about the other duplicate.
+    // desired element that re-adds it. A carried refresh clears the marker,
+    // but cannot author a field absent from the prior explicit record.
     let refreshed = resource_state_from_provider_state_for_resource_and_schema_for_test(
         &resolved(&applied),
         &provider,
@@ -3828,23 +3833,19 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
         RowBasis::Carried,
         None,
     )
-    .expect("re-added field should converge on refresh");
+    .expect("re-added field should clear the pending removal on refresh");
     let ExplicitFields::Struct { children } = &refreshed.explicit else {
         panic!("expected refreshed root Struct");
     };
-    let readded_rules_record = serde_json::json!({
-        "kind": "list-elements",
-        "elements": [
-            {"kind": "struct", "children": {
-                "port": {"kind": "leaf"},
-                "description": {"kind": "leaf"}
-            }},
-            {"kind": "struct", "children": {"port": {"kind": "leaf"}}}
-        ]
-    });
     assert_eq!(
         serde_json::to_value(&children["rules"]).unwrap(),
-        readded_rules_record
+        serde_json::json!({
+            "kind": "list-elements",
+            "elements": [
+                {"kind": "struct", "children": {"port": {"kind": "leaf"}}},
+                {"kind": "struct", "children": {"port": {"kind": "leaf"}}}
+            ]
+        })
     );
     assert!(refreshed.pending_removals.is_none());
 
@@ -3881,7 +3882,16 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
     };
     assert_eq!(
         serde_json::to_value(&children["rules"]).unwrap(),
-        readded_rules_record
+        serde_json::json!({
+            "kind": "list-elements",
+            "elements": [
+                {"kind": "struct", "children": {
+                    "port": {"kind": "leaf"},
+                    "description": {"kind": "leaf"}
+                }},
+                {"kind": "struct", "children": {"port": {"kind": "leaf"}}}
+            ]
+        })
     );
     assert!(applied_row.pending_removals.is_none());
 

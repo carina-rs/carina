@@ -6889,7 +6889,7 @@ mod tests {
     }
 
     #[test]
-    fn current_refresh_keeps_prior_authored_tags_when_desired_has_removed_them() {
+    fn current_refresh_records_removed_tags_as_pending_removal() {
         let color_mode = crate::output_style::ColorMode::Plain;
         use carina_core::differ::{Diff, diff_for_test as diff};
         use carina_core::explicit::ExplicitFields;
@@ -6969,10 +6969,18 @@ mod tests {
         let row = state
             .find_resource_for_id(&id)
             .expect("refreshed IGW row must remain");
+        let stored = row.stored_explicit_for_test();
         assert_eq!(
-            row.stored_explicit_for_test().explicit,
-            prior_explicit,
-            "refresh must not record an unapplied removal as authored state"
+            stored.explicit,
+            ExplicitFields::Struct {
+                children: HashMap::from([("name".to_string(), ExplicitFields::Leaf)]),
+            },
+            "refresh must retain only prior-authored fields still in config"
+        );
+        assert_eq!(
+            serde_json::to_value(&stored.pending_removals).unwrap(),
+            json!([["tags"]]),
+            "refresh must record the removed tags path as a pending removal"
         );
         let saved = state.build_saved_attrs().lift(&schemas);
         let Diff::Update {
