@@ -69,8 +69,10 @@
 //! }
 //! ```
 
+mod desired_addresses;
 mod plan_reads;
 mod release_witness;
+pub use desired_addresses::ResolvedDesiredAddresses;
 use plan_reads::PostExpansionPlanInput;
 pub(crate) use release_witness::{ReleaseWitness, write_resource_state};
 
@@ -4562,60 +4564,6 @@ pub(crate) struct LateAnonymousIdentityInputs<'a, 'd> {
     pub state_block_claims: &'a StateBlockClaims,
     pub providers: &'a [ExpandedProviderConfig],
     pub comparison_provider: &'a ProviderRouter,
-}
-
-/// Desired addresses captured only after late identity resolution, including
-/// children that retained deferred loops can still produce.
-pub struct ResolvedDesiredAddresses<'a> {
-    ids: HashSet<ResolvedResourceId>,
-    deferred_for: &'a carina_core::parser::ResolvedDeferredForExpressions,
-}
-
-enum DesiredAddress<'a> {
-    Resource(&'a ResolvedResourceId),
-    DeferredLoop(&'a carina_core::parser::ExpandedDeferredForExpression),
-}
-
-impl DesiredAddress<'_> {
-    fn can_produce(&self, id: &ResolvedResourceId) -> bool {
-        match self {
-            Self::Resource(desired) => *desired == id,
-            Self::DeferredLoop(template) => template.contains_managed_member(id),
-        }
-    }
-}
-
-impl<'a> ResolvedDesiredAddresses<'a> {
-    fn from_resources(
-        resources: &[Resource],
-        deferred_for: &'a carina_core::parser::ResolvedDeferredForExpressions,
-    ) -> Result<Self, AppError> {
-        let ids = resources
-            .iter()
-            .map(|resource| {
-                ResolvedResourceId::try_new(resource.id.clone()).ok_or_else(|| {
-                    carina_core::resource::PendingResourceIdentityError::new(resource.id.clone())
-                })
-            })
-            .collect::<Result<HashSet<_>, _>>()?;
-        Ok(Self { ids, deferred_for })
-    }
-
-    fn candidates(&self, id: &ResolvedResourceId) -> impl Iterator<Item = DesiredAddress<'_>> {
-        self.ids
-            .get(id)
-            .into_iter()
-            .map(DesiredAddress::Resource)
-            .chain(self.deferred_for.iter().map(DesiredAddress::DeferredLoop))
-    }
-
-    fn can_produce(&self, id: &ResolvedResourceId) -> bool {
-        self.candidates(id).any(|address| address.can_produce(id))
-    }
-
-    fn into_concrete_ids(self) -> HashSet<ResolvedResourceId> {
-        self.ids
-    }
 }
 
 pub(crate) fn reconcile_late_anonymous_identities<'d>(
@@ -9556,7 +9504,7 @@ pub fn validate_plan_time_state_block_collisions(
     state_file: &Option<StateFile>,
 ) -> Result<(), AppError> {
     for (from, _to) in moved_pairs {
-        if desired.ids.contains(from) {
+        if desired.can_produce(from) {
             return Err(AppError::Validation(format!(
                 "moved/rename pair from {} collides with a desired resource: applying this plan would both upsert and clean up the same resource id",
                 from.human()

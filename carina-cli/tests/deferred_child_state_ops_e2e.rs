@@ -532,6 +532,69 @@ fn assert_removed_collision(apply: bool) {
     }
 }
 
+fn assert_moved_source_collision(original_shape: LoopShape, target: &str, apply: bool) {
+    let scenario = Scenario::new();
+    scenario.deferred_loop(original_shape);
+    assert_success(
+        "initial deferred-loop apply",
+        &scenario.apply(ApplyMode::Live, GENERATED_STRINGS),
+    );
+    let source = original_shape.child(0);
+    row(&scenario.state(), &source);
+    let state_before =
+        fs::read(scenario.project.join("carina.state.json")).expect("state before collision");
+    let objects_before = fs::read(&scenario.mock_state).expect("objects before collision");
+    scenario.deferred_loop(LoopShape::Positional);
+    scenario.producer("producer2");
+    let pending = assert_success(
+        "plan producer replacement",
+        &scenario.carina(&["plan", "."]),
+    );
+    assert_pending(&pending, LoopShape::Positional);
+    scenario.write(
+        "moved.crn",
+        &format!(
+            "moved {{ from = mock.test.resource '{source}' to = mock.test.resource '{target}' }}\n"
+        ),
+    );
+    scenario.clear_operations();
+
+    let output = if apply {
+        scenario.apply(ApplyMode::Live, GENERATED_STRINGS)
+    } else {
+        scenario.carina(&["plan", "."])
+    };
+    let text = output_text(&output);
+    assert!(
+        !output.status.success(),
+        "moved source collision with a deferred child must be rejected:\n{text}",
+    );
+    assert!(
+        text.contains(&format!(
+            "moved/rename pair from mock.test.resource {source} collides with a desired resource: applying this plan would both upsert and clean up the same resource id"
+        )),
+        "expected existing collision wording:\n{text}",
+    );
+    assert_eq!(
+        fs::read(scenario.project.join("carina.state.json")).expect("state after collision"),
+        state_before,
+        "collision must leave state byte-for-byte unchanged",
+    );
+    assert_eq!(
+        fs::read(&scenario.mock_state).expect("objects after collision"),
+        objects_before,
+    );
+    let operations = scenario.operations();
+    assert!(
+        operations.iter().all(|line| {
+            !line.starts_with("create ")
+                && !line.starts_with("update ")
+                && !line.starts_with("delete ")
+        }),
+        "collision must be rejected before any provider mutation: {operations:?}",
+    );
+}
+
 fn assert_deferred_replan(shape: LoopShape) {
     let scenario = Scenario::new();
     scenario.deferred_loop(shape);
@@ -634,6 +697,21 @@ fn removed_deferred_child_collision_is_rejected_by_plan() {
 #[test]
 fn removed_deferred_child_collision_is_rejected_before_live_apply() {
     assert_removed_collision(true);
+}
+
+#[test]
+fn moved_deferred_child_source_collision_is_rejected_by_plan() {
+    assert_moved_source_collision(LoopShape::Positional, "keep", false);
+}
+
+#[test]
+fn moved_deferred_child_source_collision_is_rejected_before_live_apply() {
+    assert_moved_source_collision(LoopShape::Positional, "keep", true);
+}
+
+#[test]
+fn moved_value_keyed_to_positional_deferred_child_collision_is_rejected_by_plan() {
+    assert_moved_source_collision(LoopShape::ValueKeyed, "rs[0]", false);
 }
 
 #[test]
