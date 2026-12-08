@@ -539,6 +539,7 @@ fn render_pty(scenario: &Scenario, args: &[&str]) -> String {
     let mut parser = vt100::Parser::new(32, 140, 0);
     let mut selected_read = false;
     let rendered = loop {
+        // wall-clock-ok: hang guard for a real PTY child process running the TUI.
         match receive.recv_timeout(Duration::from_secs(90)) {
             Ok(bytes) => {
                 parser.process(&bytes);
