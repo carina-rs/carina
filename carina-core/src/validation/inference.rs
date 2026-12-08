@@ -186,6 +186,153 @@ pub fn bindings_from_parts<S, P: PlaceholderKind + PartialEq, B: BindingAddress>
     out
 }
 
+/// Ordinary declarations belong to their authored configuration. An upstream's
+/// inferred surface is checked with the consumer's catalog, which may lack an
+/// otherwise valid provider namespace. Keep that authority explicit throughout
+/// judgement instead of relaxing ordinary function and expression checks.
+#[derive(Clone, Copy)]
+pub(crate) enum JudgementTypeContext<'a> {
+    Authored(&'a crate::parser::ProviderContext),
+    UpstreamExport(&'a crate::parser::ProviderContext),
+}
+
+impl<'a> JudgementTypeContext<'a> {
+    pub(crate) fn provider_context(self) -> &'a crate::parser::ProviderContext {
+        match self {
+            Self::Authored(context) | Self::UpstreamExport(context) => context,
+        }
+    }
+
+    pub(crate) fn inferred_type(self, ty: &TypeExpr) -> Result<TypeExpr, InferenceIssue> {
+        match self {
+            Self::Authored(_) => Ok(ty.clone()),
+            Self::UpstreamExport(context) => {
+                resolve_inference_type(ty, context).map(ResolvedInferenceType::into_type_expr)
+            }
+        }
+    }
+
+    pub(crate) fn function_annotation(self, ty: &TypeExpr) -> Result<TypeExpr, InferenceIssue> {
+        match self {
+            Self::Authored(context) => {
+                crate::validation::resolve_type_expr(ty, context).map_err(|error| {
+                    InferenceError::UnknownType {
+                        reason: error.to_string(),
+                    }
+                    .into()
+                })
+            }
+            Self::UpstreamExport(context) => {
+                resolve_inference_type(ty, context).map(ResolvedInferenceType::into_type_expr)
+            }
+        }
+    }
+}
+
+/// A type whose named leaves have been classified under inference authority.
+/// Unavailable declarations are carried by `InferenceIssue`, never by this witness.
+struct ResolvedInferenceType(TypeExpr);
+
+impl ResolvedInferenceType {
+    fn into_type_expr(self) -> TypeExpr {
+        self.0
+    }
+}
+
+fn custom_type_schema_unavailable(identity: crate::schema::TypeIdentity) -> InferenceIssue {
+    InferenceIssue::NotInferable(NotInferableReason::CustomTypeSchemaUnavailable { identity })
+}
+
+fn resolve_inference_type_members<'a>(
+    types: impl IntoIterator<Item = &'a TypeExpr>,
+    context: &crate::parser::ProviderContext,
+) -> Result<Vec<TypeExpr>, InferenceIssue> {
+    let mut resolved = Vec::new();
+    let mut unavailable = None;
+    for ty in types {
+        match resolve_inference_type(ty, context) {
+            Ok(ty) => resolved.push(ty.into_type_expr()),
+            Err(issue @ InferenceIssue::Failed(_)) => return Err(issue),
+            Err(issue @ InferenceIssue::NotInferable(_)) => {
+                unavailable.get_or_insert(issue);
+            }
+        }
+    }
+    match unavailable {
+        Some(issue) => Err(issue),
+        None => Ok(resolved),
+    }
+}
+
+/// Resolve inferred declarations without treating a consumer's absent provider
+/// namespace as an invalid upstream declaration. Loaded namespaces stay strict.
+fn resolve_inference_type(
+    ty: &TypeExpr,
+    context: &crate::parser::ProviderContext,
+) -> Result<ResolvedInferenceType, InferenceIssue> {
+    let resolved = match ty {
+        TypeExpr::List(inner) => TypeExpr::List(Box::new(
+            resolve_inference_type(inner, context)?.into_type_expr(),
+        )),
+        TypeExpr::Map(inner) => TypeExpr::Map(Box::new(
+            resolve_inference_type(inner, context)?.into_type_expr(),
+        )),
+        TypeExpr::Struct { fields } => TypeExpr::Struct {
+            fields: fields
+                .iter()
+                .map(|(name, _)| name.clone())
+                .zip(resolve_inference_type_members(
+                    fields.iter().map(|(_, field)| field),
+                    context,
+                )?)
+                .collect(),
+        },
+        TypeExpr::Union(members) => {
+            TypeExpr::Union(resolve_inference_type_members(members, context)?)
+        }
+        TypeExpr::UnloadedSchemaType(_) | TypeExpr::DottedUnresolved(_) => {
+            let identity = match ty {
+                TypeExpr::UnloadedSchemaType(unloaded) => unloaded.identity().clone(),
+                TypeExpr::DottedUnresolved(path) => {
+                    let mut segments = path.resource_type.split('.').collect::<Vec<_>>();
+                    let kind = segments.pop().expect("resource type path has a kind");
+                    crate::schema::TypeIdentity::new(Some(path.provider.as_str()), segments, kind)
+                }
+                _ => unreachable!("named inference declaration"),
+            };
+            let resolved = crate::validation::resolve_type_expr(ty, context).map_err(|error| {
+                if matches!(
+                    &error,
+                    crate::static_type::StaticTypeResolutionError::UnknownCustomType { .. }
+                        | crate::static_type::StaticTypeResolutionError::UnknownCustomTypeWithSuggestion { .. }
+                ) && identity.provider.as_deref().is_some_and(|namespace| {
+                    !context.custom_types.namespace_is_loaded(namespace)
+                }) {
+                    custom_type_schema_unavailable(identity.clone())
+                } else {
+                    InferenceError::TypeResolution { error }.into()
+                }
+            })?;
+            match resolved {
+                TypeExpr::UnloadedSchemaType(_) | TypeExpr::DottedUnresolved(_) => {
+                    return Err(custom_type_schema_unavailable(identity));
+                }
+                resolved => resolved,
+            }
+        }
+        TypeExpr::String
+        | TypeExpr::Bool
+        | TypeExpr::Int
+        | TypeExpr::Float
+        | TypeExpr::Duration
+        | TypeExpr::Simple(_)
+        | TypeExpr::SchemaType { .. }
+        | TypeExpr::Ref(_)
+        | TypeExpr::StringLiteral(_) => ty.clone(),
+    };
+    Ok(ResolvedInferenceType(resolved))
+}
+
 #[derive(Clone, Copy)]
 struct InferenceSchemaContext<'a> {
     schemas: &'a SchemaRegistry,
@@ -701,11 +848,39 @@ impl<B: BindingAddress> SchemaCheckedExportParams<B> {
         &self.parameters
     }
 
-    fn into_parameters(
+    pub(crate) fn into_parameters(
         self,
     ) -> Vec<crate::parser::InferredExportParam<crate::resource::ParserPlaceholder, B>> {
         self.parameters
     }
+}
+
+/// Infer a remote source's export surface with the consumer's schema authority.
+/// Ordinary configuration inference continues to use authored judgement rules.
+pub(crate) fn infer_upstream_export_params<D, B: BindingAddress>(
+    parsed: crate::parser::File<
+        crate::parser::ParsedExportParam<crate::resource::ParserPlaceholder, B>,
+        crate::resource::ParserPlaceholder,
+        crate::resource::ParserPlaceholder,
+        D,
+        B,
+    >,
+    schemas: &SchemaRegistry,
+    provider_context: &crate::parser::ProviderContext,
+) -> SchemaCheckedExportParams<B>
+where
+    D: crate::parser::DeferredForPhaseTraversal<
+            crate::resource::ParserPlaceholder,
+            crate::resource::ParserPlaceholder,
+            B,
+        >,
+{
+    let judged = crate::parser::retained::JudgedFile::with_type_context(
+        parsed,
+        schemas,
+        JudgementTypeContext::UpstreamExport(provider_context),
+    );
+    infer_export_params(&judged)
 }
 
 /// Infer export types from a schema-judged configuration without cloning its file.
@@ -886,6 +1061,15 @@ impl std::fmt::Display for AttachedInferenceFailure<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&format_inference_error(self.name, self.error))
     }
+}
+
+/// An upstream export's inference failure, retained after source discovery.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{}", format_inference_error(name, error))]
+pub struct ExportInferenceFailure {
+    pub name: String,
+    // Display includes this cause; retain its type without a duplicate source link.
+    pub error: InferenceError,
 }
 
 /// Proof-bearing export view whose inference ran against loaded provider schemas.
@@ -1203,13 +1387,190 @@ mod tests {
             .attribute(PatternAttributeSchema::optional("vpc_id", vpc_id_custom()).build())
     }
 
-    #[test]
-    fn unloaded_inferred_scalar_kind_defers_without_panicking() {
-        let annotation = crate::parser::parse_type_expr_str(
-            "Count",
-            &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+    fn judged_upstream_function_type(
+        source: &str,
+        context: &ProviderContext,
+    ) -> Result<TypeExpr, InferenceIssue> {
+        let bootstrap = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let parsed = crate::parser::parse_file(
+            source,
+            std::path::Path::new("function-inference.crn"),
+            &bootstrap,
         )
         .unwrap();
+        let schemas = SchemaRegistry::new();
+        let judged = crate::parser::retained::JudgedFile::with_type_context(
+            parsed,
+            &schemas,
+            JudgementTypeContext::UpstreamExport(context),
+        );
+        judged
+            .report()
+            .binding(&RelativeBindingName::new("result"))
+            .unwrap()
+            .static_type()
+            .cloned()
+    }
+
+    fn count_catalog() -> ProviderContext {
+        ProviderContext {
+            custom_types: crate::parser::ProviderCustomTypes::loaded(
+                std::collections::HashSet::from([crate::parser::OwnedTypeIdentity::provider(
+                    "test",
+                    TypeIdentity::from_schema_type("test", "types", "Count"),
+                    crate::schema::RefinedScalarKind::Int,
+                )]),
+                Box::new(|_, _| Ok(())),
+            ),
+            ..ProviderContext::new(crate::EnvironmentSnapshot::empty())
+        }
+    }
+
+    #[test]
+    fn unavailable_function_schema_is_shared_by_every_upstream_inference_route() {
+        let identity = TypeIdentity::from_schema_type("test", "types", "Count");
+        let unavailable = crate::parser::LoadedProviderContext::empty_for_test();
+        let loaded = count_catalog();
+        let unrelated = ProviderContext {
+            custom_types: crate::parser::ProviderCustomTypes::loaded(
+                std::collections::HashSet::from([crate::parser::OwnedTypeIdentity::provider(
+                    "other",
+                    TypeIdentity::from_schema_type("other", "types", "Count"),
+                    crate::schema::RefinedScalarKind::Int,
+                )]),
+                Box::new(|_, _| Ok(())),
+            ),
+            ..ProviderContext::new(crate::EnvironmentSnapshot::empty())
+        };
+        let partial = ProviderContext {
+            custom_types: loaded
+                .custom_types
+                .with_failed_providers(std::collections::BTreeSet::from(["test".into()])),
+            ..loaded.clone()
+        };
+        let mut resource_kinds_only = unavailable.as_provider_context().clone();
+        resource_kinds_only
+            .resource_types
+            .insert(("test".into(), "Item".into()));
+        for source in [
+            "fn typed(): test.types.Count { 1 }\nlet result = typed()",
+            "fn typed(value: test.types.Count): Int { 1 }\nlet result = typed(1)",
+            "fn typed(value: test.types.Count): test.types.Count { value }\nlet result = typed(1)",
+            "fn inner(value: test.types.Count): test.types.Count { value }\nfn outer(value: Int): test.types.Count { inner(value) }\nlet result = outer(1)",
+            "fn typed(): list(test.types.Count) { [1] }\nlet result = typed()",
+            "fn typed(): map(test.types.Count) { { one = 1 } }\nlet result = typed()",
+            "fn typed(value: list(test.types.Count)): Int { 1 }\nlet result = typed([1])",
+            "fn typed(value: map(test.types.Count)): Int { 1 }\nlet result = typed({ one = 1 })",
+            "fn typed(value: list(test.types.Count)): test.types.Count { value[0] }\nlet result = typed([1])",
+            "fn typed(value: map(test.types.Count)): test.types.Count { value['one'] }\nlet result = typed({ one = 1 })",
+            "fn typed(): struct { count: test.types.Count } { { count = 1 } }\nlet result = typed()",
+            "fn typed(value: struct { count: test.types.Count }): Int { value.count }\nlet result = typed({ count = 1 })",
+            "fn typed(): test.types.Count | Int { 1 }\nlet result = typed()",
+            "fn typed(): test.types.Count { 1 }\nlet result = [typed()]",
+            "fn typed(): test.types.Count { 1 }\nlet result = { one = typed() }",
+            "fn typed(value: test.types.Count): Int { value + 1 }\nlet result = typed(1)",
+            "arguments { value: test.types.Count }\nlet result = value",
+            "arguments { values: list(test.types.Count) }\nlet result = values[0]",
+            "arguments { values: map(test.types.Count) }\nlet result = values['one']",
+            "arguments { value: struct { count: test.types.Count } }\nlet result = value.count",
+        ] {
+            for context in [
+                unavailable.as_provider_context(),
+                &unrelated,
+                &partial,
+                &resource_kinds_only,
+            ] {
+                assert_eq!(
+                    judged_upstream_function_type(source, context),
+                    Err(InferenceIssue::NotInferable(
+                        NotInferableReason::CustomTypeSchemaUnavailable {
+                            identity: identity.clone()
+                        },
+                    )),
+                    "{source}",
+                );
+            }
+            let known = judged_upstream_function_type(source, &loaded);
+            assert!(known.is_ok(), "{source}: {known:?}");
+        }
+    }
+
+    #[test]
+    fn loaded_function_schema_rejects_misspelled_custom_types() {
+        let context = count_catalog();
+        for source in [
+            "fn typed(): test.types.Cout { 1 }\nlet result = typed()",
+            "fn typed(value: test.types.Cout): Int { 1 }\nlet result = typed(1)",
+            "fn typed(): list(test.types.Cout) { [1] }\nlet result = typed()",
+            "fn typed(value: map(test.types.Cout)): Int { 1 }\nlet result = typed({ one = 1 })",
+            "fn typed(): absent.types.Count | test.types.Cout { 1 }\nlet result = typed()",
+            "fn typed(): struct { deferred: absent.types.Count, typo: test.types.Cout } { { deferred = 1, typo = 1 } }\nlet result = typed()",
+            "fn typed(value: struct { deferred: absent.types.Count, typo: test.types.Cout }): Int { 1 }\nlet result = typed({ deferred = 1, typo = 1 })",
+        ] {
+            let error = judged_upstream_function_type(source, &context).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    InferenceIssue::Failed(InferenceError::TypeResolution {
+                        error: crate::static_type::StaticTypeResolutionError::UnknownCustomTypeWithSuggestion { name, .. }
+                    }) if name == "test.types.Cout"
+                ),
+                "{source}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn loaded_empty_provider_namespace_keeps_unknown_types_failed() {
+        struct EmptyProvider;
+        impl crate::parser::CustomTypeResolver for EmptyProvider {
+            fn validate_validated(
+                &self,
+                _owner: &str,
+                _value: crate::schema::LocallyValidatedCustomType<'_>,
+            ) -> Result<(), crate::parser::CustomTypeValidationError> {
+                panic!("unknown type must not reach a validator")
+            }
+        }
+        impl crate::parser::ProviderCustomTypeSource for EmptyProvider {
+            fn provider_names(&self) -> std::collections::BTreeSet<String> {
+                std::collections::BTreeSet::from(["test".into()])
+            }
+            fn known_custom_types(
+                &self,
+            ) -> std::collections::BTreeSet<crate::parser::OwnedTypeIdentity> {
+                Default::default()
+            }
+            fn assignability_closures(
+                &self,
+            ) -> std::collections::BTreeMap<
+                crate::parser::SchemaTypeOwner,
+                crate::schema::AssignabilityClosure,
+            > {
+                Default::default()
+            }
+        }
+        let context = ProviderContext {
+            custom_types: crate::parser::ProviderCustomTypes::from_source(EmptyProvider),
+            ..ProviderContext::new(crate::EnvironmentSnapshot::empty())
+        };
+        let error = judged_upstream_function_type(
+            "fn typed(): test.types.Count { 1 }\nlet result = typed()",
+            &context,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            InferenceIssue::Failed(InferenceError::TypeResolution {
+                error: crate::static_type::StaticTypeResolutionError::UnknownCustomType { name }
+            }) if name == "test.types.Count"
+        ));
+    }
+
+    #[test]
+    fn unloaded_inferred_scalar_kind_defers_without_panicking() {
+        let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let annotation = crate::parser::parse_type_expr_str("Count", &context).unwrap();
         assert!(
             matches!(inferred_scalar_kind(&annotation), Err(NotInferableReason::CustomTypeSchemaUnavailable { identity }) if identity == crate::schema::TypeIdentity::bare("Count"))
         );

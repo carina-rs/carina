@@ -50,7 +50,7 @@ carinaには、「今はまだ決まっていない」を表す形がいくつ�
 - 利用側で名前を解決できない型は`UnnameableInConsumer`が元の型と`StaticTypeResolutionError`を保持します。
 - iterableの外形だけが分かる場合は`DeferredIterableShape`が`List`と`Map`を表します。
 
-`InferenceFailed`はvalidate、plan、applyで同じ診断になります。`NotInferable`と`UnnameableInConsumer`は型を比較せず、参照先の存在だけを確かめます。
+upstreamのexportの型推論に失敗した場合は、利用側の未検査状態にはせず、validate、plan、apply、LSPでupstreamのソースエラーとして報告します。`NotInferable`と`UnnameableInConsumer`は型を比較せず、参照先の存在だけを確かめます。
 
 ## 検証が何をするか
 

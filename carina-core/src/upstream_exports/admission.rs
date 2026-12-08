@@ -449,7 +449,7 @@ mod tests {
     }
     use crate::static_type::{
         ConsumerExportStaticType, ConsumerInferredUncheckedReason, ConsumerResolvedType,
-        InferenceError, NotInferableReason, StaticType,
+        NotInferableReason, StaticType,
     };
 
     struct NoWarnings;
@@ -490,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn inferred_unchecked_exports_reach_consumers_unchanged_without_warning() {
+    fn valid_inferred_unchecked_exports_reach_consumers_unchanged_without_warning() {
         let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
         let expected = TypeExpr::DottedUnresolved(ResourceTypePath::new("unavailable", "Thing.Id"));
         let StaticType::Unchecked(unnameable) =
@@ -499,11 +499,8 @@ mod tests {
             panic!("fixture named type must be unresolved");
         };
         let reasons = vec![
-            ConsumerInferredUncheckedReason::InferenceFailed(InferenceError::UnknownType {
-                reason: "fixture inference failure".into(),
-            }),
             ConsumerInferredUncheckedReason::NotInferable(NotInferableReason::ValueDependent {
-                reason: "runtime lookup".into(),
+                reason: "type unavailable for a conversion-carrying metadata query".into(),
             }),
             ConsumerInferredUncheckedReason::NotInferable(NotInferableReason::MissingValue),
             ConsumerInferredUncheckedReason::NotInferable(

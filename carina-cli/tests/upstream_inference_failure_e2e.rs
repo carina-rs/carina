@@ -117,6 +117,12 @@ fn assert_upstream_source_error(
             describe(output),
         );
     }
+    assert_eq!(
+        messages.matches(diagnostic).count(),
+        1,
+        "carina {operation} must render the upstream diagnostic once\n{}",
+        describe(output),
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -223,7 +229,51 @@ rejects_inference_failure!(live_apply_rejects_used_failed_export, LiveApply, tru
 rejects_inference_failure!(live_apply_rejects_unused_failed_export, LiveApply, false);
 
 #[test]
-#[ignore = "k09: discovery exports Known(String); public-value/secret-use validation fails separately from export inference (#4636)"]
+fn saved_apply_rejects_export_inference_broken_after_plan() {
+    let root = tempfile::tempdir().expect("create fixture root");
+    let upstream = root.path().join("up");
+    let downstream = root.path().join("down");
+    write_project(&upstream, VALID_UPSTREAM);
+    write_project(&downstream, &downstream_source(true));
+    assert_success(&run_cli(&upstream, &["init", "."]), "init upstream");
+    assert_success(
+        &run_cli(&upstream, &["apply", "--auto-approve", "."]),
+        "apply valid upstream",
+    );
+    assert_success(&run_cli(&downstream, &["init", "."]), "init downstream");
+    assert_success(
+        &run_cli(&downstream, &["plan", "--out", "saved.plan", "."]),
+        "save plan while upstream is valid",
+    );
+    assert!(downstream.join("saved.plan").is_file());
+
+    fs::write(upstream.join("main.crn"), INVALID_UPSTREAM).expect("invalidate upstream source");
+    assert_upstream_rejects(&upstream, INFERENCE_ERROR);
+
+    let output = run_cli(&downstream, &["apply", "--auto-approve", "saved.plan"]);
+    assert_upstream_source_error(
+        &output,
+        "apply saved.plan after invalidating upstream",
+        INFERENCE_ERROR,
+        "../up/main.crn:2:3:",
+        false,
+    );
+    assert_eq!(
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        )
+        .matches(INFERENCE_ERROR)
+        .count(),
+        1,
+        "saved apply must render the diagnostic exactly once across both streams\n{}",
+        describe(&output),
+    );
+}
+
+#[test]
+#[ignore = "k09: discovery exports Known(String); public-value/secret-use validation fails separately from export inference (carina#4676)"]
 fn k09_secret_reference_is_reported_as_upstream_source_error() {
     let root = tempfile::tempdir().expect("create fixture root");
     let upstream = root.path().join("up");

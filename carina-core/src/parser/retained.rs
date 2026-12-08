@@ -1427,8 +1427,19 @@ where
         schemas: &'a crate::schema::SchemaRegistry,
         config: &super::ProviderContext,
     ) -> Self {
-        let mut file = file;
-        judge_configuration(&mut file, schemas, config);
+        Self::with_type_context(
+            file,
+            schemas,
+            crate::validation::inference::JudgementTypeContext::Authored(config),
+        )
+    }
+
+    pub(crate) fn with_type_context(
+        mut file: super::File<E, ParserPlaceholder, ParserPlaceholder, D, B>,
+        schemas: &'a crate::schema::SchemaRegistry,
+        types: crate::validation::inference::JudgementTypeContext<'_>,
+    ) -> Self {
+        judge_configuration_with_type_context(&mut file, schemas, types);
         Self {
             file,
             schemas,
@@ -1458,6 +1469,24 @@ pub(crate) fn judge_configuration<
 ) where
     D: super::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
+    judge_configuration_with_type_context(
+        file,
+        schemas,
+        crate::validation::inference::JudgementTypeContext::Authored(config),
+    );
+}
+
+fn judge_configuration_with_type_context<
+    E: super::ExportParamLike<ParserPlaceholder, B>,
+    D,
+    B: BindingAddress,
+>(
+    file: &mut super::File<E, ParserPlaceholder, ParserPlaceholder, D, B>,
+    schemas: &crate::schema::SchemaRegistry,
+    types: crate::validation::inference::JudgementTypeContext<'_>,
+) where
+    D: super::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
+{
     prepare_slots(file, schemas);
     let inferred_exports = file
         .export_params
@@ -1468,7 +1497,7 @@ pub(crate) fn judge_configuration<
     let mut report = judgement::judge_expressions_with_export_owners(
         file,
         schemas,
-        config,
+        types,
         None,
         &inferred_exports,
     );
@@ -4018,6 +4047,24 @@ mod judgement {
 
     trait InferenceMut: std::ops::Deref<Target = JudgedExprData> + Sized {
         fn data_mut(&mut self) -> &mut JudgedExprData;
+        fn resolve_static_type(&mut self, types: inference::JudgementTypeContext<'_>) {
+            let (resolution, owner) = match &self.judgement {
+                ExprJudgement::Typed { ty, owner, .. } => (types.inferred_type(ty), *owner),
+                _ => return,
+            };
+            match resolution {
+                Ok(resolved) => {
+                    if let ExprJudgement::Typed { ty, .. } = &mut self.data_mut().judgement {
+                        *ty = resolved;
+                    }
+                }
+                Err(issue) => {
+                    let mut classified = declared(Err(issue), false);
+                    classified.report_at(owner);
+                    self.data_mut().judgement = classified.judgement.clone();
+                }
+            }
+        }
         fn report_at(&mut self, owner: FailureOwner) {
             match &mut self.data_mut().judgement {
                 ExprJudgement::Typed { owner: current, .. }
@@ -5703,7 +5750,13 @@ mod judgement {
     where
         D: super::super::DeferredForPhaseTraversal<P, T, B>,
     {
-        judge_expressions_with_export_owners(file, schemas, config, upstream, &[])
+        judge_expressions_with_export_owners(
+            file,
+            schemas,
+            inference::JudgementTypeContext::Authored(config),
+            upstream,
+            &[],
+        )
     }
 
     pub(super) fn judge_expressions_with_export_owners<
@@ -5715,13 +5768,14 @@ mod judgement {
     >(
         file: &super::super::File<E, P, T, D, B>,
         schemas: &crate::schema::SchemaRegistry,
-        config: &super::super::ProviderContext,
+        types: inference::JudgementTypeContext<'_>,
         upstream: Option<&crate::upstream_exports::UpstreamExports<B>>,
         inferred_exports: &[DeclarationLocation],
     ) -> ExpressionReport<B>
     where
         D: super::super::DeferredForPhaseTraversal<P, T, B>,
     {
+        let config = types.provider_context();
         let expressions = file.parser_binding_metadata.syntax().expressions();
         let mut bindings = inference::bindings_from_parsed(file);
         for wait in &file.wait_bindings {
@@ -5875,6 +5929,7 @@ mod judgement {
             inferred_export_nodes,
             schemas,
             config,
+            types,
             memo: HashMap::new(),
             work: Vec::new(),
             active: std::collections::HashSet::new(),
@@ -6089,6 +6144,7 @@ mod judgement {
         inferred_export_nodes: std::collections::HashSet<(ExpressionInstance, NodeId)>,
         schemas: &'a crate::schema::SchemaRegistry,
         config: &'a super::super::ProviderContext,
+        types: inference::JudgementTypeContext<'a>,
         memo: HashMap<(usize, DiagnosticScope, JudgementDemand), JudgedExpr>,
         work: Vec<JudgeWork<B>>,
         active: std::collections::HashSet<usize>,
@@ -6675,11 +6731,14 @@ mod judgement {
                 self.placement_owner.as_deref(),
                 &mut self.placements,
             );
-            let result = if rejected {
+            let mut result = if rejected {
                 value_dependent("conversion placement is rejected")
             } else {
                 self.infer(expression, &children)
             };
+            // Upstream inference classifies named leaves with consumer authority;
+            // authored judgements retain their declaration and sink owners.
+            result.resolve_static_type(self.types);
             use conversion::flow::{JudgementEdges as E, NonCrossedEdge as N};
 
             let edges = match &root.kind {
@@ -6888,9 +6947,7 @@ mod judgement {
             context: &str,
         ) -> Option<InferredExpr> {
             let error = match crate::validation::typecheck::admit_function_expression(
-                expression,
-                sink,
-                self.config,
+                expression, sink, self.types,
             ) {
                 Ok(
                     ExpressionAdmission::ValueCheck
@@ -6907,15 +6964,9 @@ mod judgement {
             };
             let error = match error {
                 crate::validation::typecheck::FunctionExpressionError::Annotation(error) => {
-                    let mut failed = declared(
-                        Err(InferenceError::UnknownType {
-                            reason: error.to_string(),
-                        }
-                        .into()),
-                        expression.concrete(),
-                    );
-                    // Declaration resolution owns this error. It still makes
-                    // the function/call judgement invalid.
+                    let mut failed = declared(Err(error), expression.concrete());
+                    // Declaration resolution retains failure or unavailable
+                    // authority on the function/call judgement.
                     failed.report_at(FailureOwner::Reported);
                     return Some(failed);
                 }
@@ -6994,7 +7045,7 @@ mod judgement {
             steps: &[PathSegment],
             binding: &str,
         ) -> Result<TypeExpr, InferenceIssue> {
-            let mut current = ty.clone();
+            let mut current = self.types.inferred_type(ty)?;
             for step in steps {
                 if let TypeExpr::Ref(path) | TypeExpr::DottedUnresolved(path) = &current
                     && self

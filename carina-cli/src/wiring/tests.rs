@@ -206,7 +206,8 @@ fn round1_4_chained_upstream_diagnostics_are_rendered_once() {
                         carina_core::parser::TypeExpr::Int,
                     ),
                     &context,
-                ),
+                )
+                .unwrap(),
             ),
             value: None,
         },
@@ -267,7 +268,8 @@ fn review_6_settlement_keeps_typed_admission_error_with_diagnostics() {
                 carina_core::validation::resolve_export_static_type_for_consumer(
                     ExportStaticType::Declared(carina_core::parser::TypeExpr::Int),
                     context,
-                ),
+                )
+                .unwrap(),
             ),
             value: None,
         },
