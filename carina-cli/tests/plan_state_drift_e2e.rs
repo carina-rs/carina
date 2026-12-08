@@ -45,7 +45,7 @@ exports { region: String = "ap-northeast-1" }"#,
     .unwrap();
 
     let state = serde_json::json!({
-        "version": 21,
+        "version": 22,
         "exports_version": 1,
         "serial": serial,
         "lineage": lineage,
@@ -132,7 +132,7 @@ fn concurrent_apply_between_read_and_display_emits_drift_warning() {
     let stderr = plan_with_concurrent_writer(dir, move || {
         // Simulate a concurrent `apply`: same lineage, bumped serial.
         let state = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 8,
             "lineage": "lineage-A",
@@ -194,7 +194,7 @@ fn invalid_resource_identity_at_t1_preserves_leaf_detail_once() {
     let writer_path = state_path.clone();
     let stderr = plan_with_concurrent_writer(dir, move || {
         let state = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 8,
             "lineage": "lineage-A",

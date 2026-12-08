@@ -156,7 +156,10 @@ fn carina3122_live_distribution_readback_defaults_are_projected_away() {
         &desired,
         &current,
         &saved,
-        Some(&prev_explicit),
+        Some(&carina_core::explicit::ExplicitFieldsView::new(
+            &prev_explicit,
+            None,
+        )),
         None,
         &comparison,
         &carina_core::references::prepare_empty_for_tests(),

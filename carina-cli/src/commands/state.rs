@@ -5704,7 +5704,7 @@ mod tests {
             return;
         }
 
-        let found = StateFile::CURRENT_VERSION - 1;
+        let found = 20;
         let mut state = serde_json::to_value(load_fixture_state()).unwrap();
         state["version"] = json!(found);
         let contents = state.to_string();
@@ -5715,7 +5715,7 @@ mod tests {
                 Err(BackendError::StateVersionTooOld {
                     found: actual_found,
                     supported,
-                }) if *actual_found == found && *supported == StateFile::CURRENT_VERSION
+                }) if *actual_found == found && *supported == 21
             ),
             "completion must preserve the typed old-version classification"
         );
@@ -6870,7 +6870,10 @@ mod tests {
                 &desired,
                 &fresh,
                 &saved,
-                Some(&row.explicit),
+                Some(&carina_core::explicit::ExplicitFieldsView::new(
+                    &row.explicit,
+                    row.pending_removals.as_ref()
+                )),
                 schemas
                     .get_for(&desired)
                     .map(|schema| schema.schema().as_schema()),
@@ -6971,7 +6974,10 @@ mod tests {
             &desired,
             &fresh,
             &saved,
-            Some(&row.explicit),
+            Some(&carina_core::explicit::ExplicitFieldsView::new(
+                &row.explicit,
+                row.pending_removals.as_ref(),
+            )),
             schemas
                 .get_for(&desired)
                 .map(|schema| schema.schema().as_schema()),
@@ -7030,7 +7036,10 @@ mod tests {
             &desired,
             &provider_state,
             &prior_saved,
-            Some(&prior.explicit),
+            Some(&carina_core::explicit::ExplicitFieldsView::new(
+                &prior.explicit,
+                prior.pending_removals.as_ref(),
+            )),
             None,
             &carina_core::differ::exact_comparison_schema_for_tests(),
             &carina_core::references::prepare_empty_for_tests(),
@@ -7077,6 +7086,10 @@ mod tests {
             .find_resource_for_id(&id)
             .expect("refreshed row should remain");
         let explicit = refreshed.explicit.clone();
+        let view = carina_core::explicit::ExplicitFieldsView::new(
+            &explicit,
+            refreshed.pending_removals.as_ref(),
+        );
         let saved = refreshed_state
             .build_saved_attrs()
             .lift(&SchemaRegistry::new());
@@ -7085,7 +7098,7 @@ mod tests {
                 &desired,
                 &provider_state,
                 &saved,
-                Some(&explicit),
+                Some(&view),
                 None,
                 &carina_core::differ::exact_comparison_schema_for_tests(),
                 &carina_core::references::prepare_empty_for_tests(),

@@ -6843,9 +6843,20 @@ async fn assert_failed_nested_pending_removal_is_replanned(
 
     if complete_retry {
         assert_eq!(
-            row["explicit"]["children"]["rules"]["kind"],
-            serde_json::json!("whole-value"),
-            "ambiguous carried list identity must fall back to whole-value authoring"
+            row["explicit"]["children"]["rules"],
+            serde_json::json!({
+                "kind": "list-elements",
+                "elements": [
+                    {"kind": "struct", "children": {"port": {"kind": "leaf"}}},
+                    {"kind": "struct", "children": {"port": {"kind": "leaf"}}}
+                ]
+            }),
+            "ambiguous carried list identity must preserve the authored record"
+        );
+        assert_eq!(
+            row["pending_removals"],
+            serde_json::json!([["rules", "description"]]),
+            "the ambiguous nested removal must remain pending without a list index"
         );
     }
 
@@ -6923,7 +6934,11 @@ async fn assert_failed_nested_pending_removal_is_replanned(
     assert_eq!(
         applied_row["explicit"]["children"]["rules"]["kind"],
         serde_json::json!("list-elements"),
-        "an Applied write must clear the whole-value fallback"
+        "an Applied write must rebuild the authored list record"
+    );
+    assert!(
+        applied_row.get("pending_removals").is_none(),
+        "an Applied write must clear the pending nested removal"
     );
 
     let (parsed, unresolved_parsed) = load();
@@ -8893,7 +8908,10 @@ fn block_unique_name_attribute_no_diff_when_hydrated() {
         &resolved(resource),
         &current,
         &saved,
-        Some(&prev_explicit),
+        Some(&carina_core::explicit::ExplicitFieldsView::new(
+            &prev_explicit,
+            None,
+        )),
         Some(schema.as_schema()),
         &carina_core::differ::exact_comparison_schema_for_tests(),
         &carina_core::references::prepare_empty_for_tests(),
@@ -9631,7 +9649,7 @@ fn resolve_exports_resolves_cross_file_resource_refs() {
     // Build a state file with a resource that has a binding and attributes
     let state = {
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 1,
             "lineage": "test",
@@ -9719,7 +9737,7 @@ fn resolve_exports_resolves_module_call_attribute_via_composition() {
 
     let state = {
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 1,
             "lineage": "test",
@@ -9842,7 +9860,7 @@ fn resolve_exports_resolves_chained_module_call_attribute_via_two_compositions()
 
     let state = {
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 1,
             "lineage": "test",
@@ -10021,7 +10039,7 @@ fn resolve_exports_picks_post_apply_role_arn_after_replace_3169() {
     // what `resolve_export_values_post_apply` sees as its `state` argument.
     let post_apply_state_file = {
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 2,
             "lineage": "test",
@@ -10212,7 +10230,7 @@ fn resolve_exports_resolves_data_source_attribute_after_apply_3266() {
     // to `state.resources`.
     let post_apply_state_file = {
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 2,
             "lineage": "test",

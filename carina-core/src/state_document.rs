@@ -1,5 +1,5 @@
 //! The shared state-document decoder used by state loading and observation authority.
-use crate::explicit::ExplicitFields;
+use crate::explicit::{ExplicitFields, PendingPaths, PendingRemovals};
 use crate::name_override::NameOverride;
 use crate::provider::{
     AppliedIdentifier, InFlightCreate, NestedWriteOnlyRecord, PersistedAttributes,
@@ -15,11 +15,12 @@ use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-pub const CURRENT_STATE_VERSION: u32 = 21;
+pub const CURRENT_STATE_VERSION: u32 = 22;
+const MIN_READABLE_STATE_VERSION: u32 = 21;
 pub const CURRENT_EXPORTS_VERSION: u32 = 1;
 
 /// Check the state body version before exports-version validation or row decoding.
-fn validate_state_header(bytes: &[u8]) -> Result<(), StateDocumentDecodeError> {
+fn validate_state_header(bytes: &[u8]) -> Result<u32, StateDocumentDecodeError> {
     #[derive(Deserialize)]
     struct StateHeader {
         version: u32,
@@ -27,10 +28,10 @@ fn validate_state_header(bytes: &[u8]) -> Result<(), StateDocumentDecodeError> {
     }
     let header: StateHeader =
         serde_json::from_slice(bytes).map_err(StateDocumentDecodeError::json_at_root)?;
-    if header.version < CURRENT_STATE_VERSION {
+    if header.version < MIN_READABLE_STATE_VERSION {
         return Err(StateDocumentDecodeError::StateVersionTooOld {
             found: header.version,
-            supported: CURRENT_STATE_VERSION,
+            supported: MIN_READABLE_STATE_VERSION,
         });
     }
     if header.version > CURRENT_STATE_VERSION {
@@ -39,7 +40,8 @@ fn validate_state_header(bytes: &[u8]) -> Result<(), StateDocumentDecodeError> {
             supported: CURRENT_STATE_VERSION,
         });
     }
-    validate_exports_version(header.exports_version)
+    validate_exports_version(header.exports_version)?;
+    Ok(header.version)
 }
 
 /// A complete, typed document. Observation authority can only be minted by
@@ -332,6 +334,8 @@ pub struct DecodedResourceState {
     ///
     /// Writes rebuild this tree from authored values using an aligned builder.
     pub explicit: ExplicitFields,
+    /// Unconfirmed removal paths, rooted at the resource attributes.
+    pub pending_removals: Option<PendingRemovals>,
     /// The binding name for this resource (from `let` bindings in DSL).
     /// Stored so orphan Delete effects can have tree structure.
     pub binding: Option<AbsoluteBindingAddress>,
@@ -382,6 +386,8 @@ struct EncodedResourceState {
     name_overrides: HashMap<String, NameOverride>,
     #[serde(default)]
     explicit: ExplicitFields,
+    #[serde(default)]
+    pending_removals: Option<PendingRemovals>,
     #[serde(default)]
     binding: Option<AbsoluteBindingAddress>,
     #[serde(default)]
@@ -476,6 +482,7 @@ impl<'de> Deserialize<'de> for DecodedResourceState {
             prefixes: encoded.prefixes,
             name_overrides: encoded.name_overrides,
             explicit: encoded.explicit,
+            pending_removals: encoded.pending_removals,
             binding: encoded.binding,
             dependency_bindings,
         })
@@ -532,13 +539,100 @@ pub fn validate_deposed_identities<'a>(
     Ok(())
 }
 
+/// The only supported historical authoring encoding. Keeping this enum private
+/// ensures v22 rows cannot accidentally decode the removed whole-value variant.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum V21ExplicitFields {
+    Leaf,
+    Struct { children: HashMap<String, Self> },
+    List { element: Box<Self> },
+    ListElements { elements: Vec<Self> },
+    WholeValue { pending: PendingPaths },
+    Unrecorded,
+}
+
+impl V21ExplicitFields {
+    fn convert(
+        self,
+        prefix: &mut Vec<String>,
+        pending: &mut BTreeSet<Vec<String>>,
+    ) -> ExplicitFields {
+        match self {
+            Self::Leaf => ExplicitFields::Leaf,
+            Self::Unrecorded => ExplicitFields::Unrecorded,
+            Self::Struct { children } => ExplicitFields::Struct {
+                children: children
+                    .into_iter()
+                    .map(|(key, child)| {
+                        prefix.push(key.clone());
+                        let child = child.convert(prefix, pending);
+                        prefix.pop();
+                        (key, child)
+                    })
+                    .collect(),
+            },
+            Self::List { element } => ExplicitFields::List {
+                element: Box::new(element.convert(prefix, pending)),
+            },
+            Self::ListElements { elements } => ExplicitFields::ListElements {
+                elements: elements
+                    .into_iter()
+                    .map(|element| element.convert(prefix, pending))
+                    .collect(),
+            },
+            Self::WholeValue { pending: paths } => {
+                for path in paths.iter() {
+                    let mut full_path = prefix.clone();
+                    full_path.extend_from_slice(path);
+                    pending.insert(full_path);
+                }
+                ExplicitFields::Leaf
+            }
+        }
+    }
+}
+
+fn convert_v21_row(
+    value: &mut serde_json::Value,
+    index: usize,
+) -> Result<(), StateDocumentDecodeError> {
+    let Some(explicit) = value.get("explicit").cloned() else {
+        return Ok(());
+    };
+    let legacy: V21ExplicitFields = serde_path_to_error::deserialize(explicit.into_deserializer())
+        .map_err(|error| {
+            let path = format!("resources[{index}].explicit.{}", error.path());
+            StateDocumentDecodeError::Json {
+                json_path: path,
+                source: error.into_inner(),
+            }
+        })?;
+    let mut pending = BTreeSet::new();
+    let explicit = legacy.convert(&mut Vec::new(), &mut pending);
+    value["explicit"] =
+        serde_json::to_value(explicit).map_err(StateDocumentDecodeError::json_at_root)?;
+    if let Some(existing) = value.get("pending_removals") {
+        let existing: Option<PendingRemovals> = serde_json::from_value(existing.clone())
+            .map_err(StateDocumentDecodeError::json_at_root)?;
+        if let Some(existing) = existing {
+            pending.extend(existing.iter().map(<[String]>::to_vec));
+        }
+    }
+    if let Some(pending) = PendingRemovals::try_new(pending) {
+        value["pending_removals"] =
+            serde_json::to_value(pending).map_err(StateDocumentDecodeError::json_at_root)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn decode_state_document(
     bytes: &[u8],
 ) -> Result<DecodedStateDocument, StateDocumentDecodeError> {
     let content = std::str::from_utf8(bytes).map_err(|error| {
         StateDocumentDecodeError::Validation(format!("State file is not valid UTF-8: {error}"))
     })?;
-    validate_state_header(content.as_bytes())?;
+    let version = validate_state_header(content.as_bytes())?;
     let mut deserializer = serde_json::Deserializer::from_str(content);
     let mut path = serde_path_to_error::Track::new();
     let mut wire_order = crate::json_field_order::JsonFieldOrder::default();
@@ -555,7 +649,10 @@ pub(crate) fn decode_state_document(
         .resources
         .into_iter()
         .enumerate()
-        .map(|(index, value)| {
+        .map(|(index, mut value)| {
+            if version == 21 {
+                convert_v21_row(&mut value, index)?;
+            }
             let identity = value
                 .get("identity")
                 .or_else(|| value.get("name"))
@@ -626,4 +723,32 @@ pub(crate) fn decode_state_document(
     }))
     .map_err(StateDocumentDecodeError::Validation)?;
     Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v23_is_rejected_before_exports_and_row_decoding() {
+        let error =
+            decode_state_document(br#"{"version":23,"resources":[{"invalid":true}]}"#).unwrap_err();
+        assert!(matches!(
+            error,
+            StateDocumentDecodeError::StateVersionTooNew {
+                found: 23,
+                supported: 22
+            }
+        ));
+    }
+
+    #[test]
+    fn current_rows_reject_the_removed_whole_value_encoding() {
+        let row = serde_json::json!({
+            "resource_type": "listener.Listener", "identity": "listener", "provider": "mock",
+            "current": {"kind": "none"},
+            "explicit": {"kind": "whole-value", "pending": [["description"]]}
+        });
+        assert!(serde_json::from_value::<DecodedResourceState>(row).is_err());
+    }
 }

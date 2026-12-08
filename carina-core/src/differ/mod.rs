@@ -114,7 +114,7 @@ pub fn managed_binding_stability(
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
     registry: &SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     provider: &ProviderRouter,
     references: &crate::references::ResolvedReferences,
 ) -> PlanComparisonResult<HashMap<ResourceId, ManagedBindingStability>> {
@@ -144,7 +144,7 @@ pub fn pre_graph_managed_binding_stability(
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
     registry: &SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     provider: &ProviderRouter,
     references: &crate::references::ResolvedReferences,
 ) -> Result<
@@ -208,7 +208,7 @@ pub(crate) fn managed_binding_stability_for_resources<'a, D: 'a + Clone>(
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
     registry: &SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     provider: &ProviderRouter,
     references: &crate::references::ResolvedReferences,
 ) -> PlanComparisonResult<HashMap<ResourceId, ManagedBindingStability>> {
@@ -910,7 +910,7 @@ fn create_plan_for_tests(
     directives_map: &HashMap<ResourceId, crate::resource::PersistedDirectives>,
     registry: &crate::schema::SchemaRegistry,
     saved_attrs: &crate::provider::LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     orphans: &Orphans,
     wait_bindings: &[crate::parser::WaitBinding<crate::resource::AbsoluteBindingAddress>],
 ) -> crate::plan::Plan {
@@ -1148,62 +1148,62 @@ fn unique_elements_by_key<'a, P: crate::resource::ValueKind>(
 
 fn authored_saved_keys<P: crate::resource::ValueKind>(
     saved_value: &Value<P>,
-    authoring: &crate::explicit::ExplicitFields,
+    authoring: &crate::explicit::ExplicitFieldsView,
     key_field: &str,
 ) -> std::collections::BTreeSet<String> {
     let Some(elements) = concrete_list(saved_value) else {
         return std::collections::BTreeSet::new();
     };
     match authoring {
-        crate::explicit::ExplicitFields::Unrecorded => std::collections::BTreeSet::new(),
-        crate::explicit::ExplicitFields::ListElements { elements: records }
+        crate::explicit::ExplicitFieldsView::Unrecorded => std::collections::BTreeSet::new(),
+        crate::explicit::ExplicitFieldsView::ListElements { elements: records }
             if records.len() != elements.len() =>
         {
             std::collections::BTreeSet::new()
         }
-        crate::explicit::ExplicitFields::ListElements { elements: records } => records
+        crate::explicit::ExplicitFieldsView::ListElements { elements: records } => records
             .iter()
             .zip(elements)
             .filter(|(record, _)| key_field_was_authored(record, key_field))
             .filter_map(|(_, element)| keyed_element_key(element, key_field).map(str::to_owned))
             .collect(),
-        crate::explicit::ExplicitFields::List { element }
+        crate::explicit::ExplicitFieldsView::List { element }
             if !key_field_was_authored(element, key_field) =>
         {
             std::collections::BTreeSet::new()
         }
-        crate::explicit::ExplicitFields::Struct { .. }
+        crate::explicit::ExplicitFieldsView::Struct { .. }
             if !key_field_was_authored(authoring, key_field) =>
         {
             std::collections::BTreeSet::new()
         }
-        crate::explicit::ExplicitFields::Leaf
-        | crate::explicit::ExplicitFields::Struct { .. }
-        | crate::explicit::ExplicitFields::List { .. }
-        | crate::explicit::ExplicitFields::WholeValue { .. } => elements
+        crate::explicit::ExplicitFieldsView::Leaf
+        | crate::explicit::ExplicitFieldsView::Struct { .. }
+        | crate::explicit::ExplicitFieldsView::List { .. }
+        | crate::explicit::ExplicitFieldsView::WholeList { .. } => elements
             .iter()
             .filter_map(|element| keyed_element_key(element, key_field).map(str::to_owned))
             .collect(),
     }
 }
 
-fn key_field_was_authored(record: &crate::explicit::ExplicitFields, key_field: &str) -> bool {
+fn key_field_was_authored(record: &crate::explicit::ExplicitFieldsView, key_field: &str) -> bool {
     match record {
-        crate::explicit::ExplicitFields::Unrecorded => false,
-        crate::explicit::ExplicitFields::Struct { children } => children
+        crate::explicit::ExplicitFieldsView::Unrecorded => false,
+        crate::explicit::ExplicitFieldsView::Struct { children } => children
             .get(key_field)
-            .is_some_and(|field| !matches!(field, crate::explicit::ExplicitFields::Unrecorded)),
-        crate::explicit::ExplicitFields::List { element } => {
+            .is_some_and(|field| !matches!(field, crate::explicit::ExplicitFieldsView::Unrecorded)),
+        crate::explicit::ExplicitFieldsView::List { element } => {
             key_field_was_authored(element, key_field)
         }
-        // Leaf is the legacy whole-value record. WholeValue deliberately
+        // Leaf is the legacy whole-value record. WholeList deliberately
         // retains whole-list authoring when identity could not be transferred.
-        crate::explicit::ExplicitFields::Leaf
-        | crate::explicit::ExplicitFields::WholeValue { .. } => true,
+        crate::explicit::ExplicitFieldsView::Leaf
+        | crate::explicit::ExplicitFieldsView::WholeList { .. } => true,
         // A nested list cannot be the scalar string key proven by schema
         // validation. Treat malformed legacy metadata as no evidence rather
         // than releasing a key on a guess.
-        crate::explicit::ExplicitFields::ListElements { .. } => false,
+        crate::explicit::ExplicitFieldsView::ListElements { .. } => false,
     }
 }
 
@@ -1211,10 +1211,10 @@ fn find_keyed_partial_update_releases(
     desired: &CanonicalComparisonAttributes,
     current: &CanonicalComparisonAttributes,
     saved: Option<&CanonicalComparisonAttributes>,
-    prev_explicit: Option<&crate::explicit::ExplicitFields>,
+    prev_explicit: Option<&crate::explicit::ExplicitFieldsView>,
     schema: &ValidatedResourceSchema,
 ) -> Vec<PlannedListKeyRelease> {
-    let (Some(saved), Some(crate::explicit::ExplicitFields::Struct { children })) =
+    let (Some(saved), Some(crate::explicit::ExplicitFieldsView::Struct { children })) =
         (saved, prev_explicit)
     else {
         return Vec::new();
@@ -1275,12 +1275,12 @@ fn remove_keys_from_list<P: crate::resource::ValueKind>(
 }
 
 fn filter_explicit_list_elements<P: crate::resource::ValueKind>(
-    explicit: &mut crate::explicit::ExplicitFields,
+    explicit: &mut crate::explicit::ExplicitFieldsView,
     saved_value: &Value<P>,
     key_field: &str,
     released: &HashSet<&str>,
 ) {
-    let crate::explicit::ExplicitFields::ListElements { elements: records } = explicit else {
+    let crate::explicit::ExplicitFieldsView::ListElements { elements: records } = explicit else {
         return;
     };
     let Some(saved_elements) = concrete_list(saved_value) else {
@@ -1304,7 +1304,7 @@ struct ExistingComparisonInputs<'a, 'context> {
     current_attributes: &'a CanonicalComparisonAttributes,
     saved: Option<&'a CanonicalComparisonAttributes>,
     nested_write_only: &'a NestedWriteOnlyRecord,
-    prev_explicit: Option<&'a crate::explicit::ExplicitFields>,
+    prev_explicit: Option<&'a crate::explicit::ExplicitFieldsView>,
     schema: Option<&'a ResourceSchema>,
     context: &'a PlanningComparison<'context>,
     observations: &'a ObservationComparison<'a>,
@@ -1372,7 +1372,7 @@ fn diff_present_resource_with_releases<D: Clone>(
         if let Some(value) = filtered_current.get_mut(&release.attribute) {
             remove_keys_from_list(value, key_field, &released);
         }
-        if let (Some(saved), Some(crate::explicit::ExplicitFields::Struct { children })) =
+        if let (Some(saved), Some(crate::explicit::ExplicitFieldsView::Struct { children })) =
             (filtered_saved.as_mut(), filtered_explicit.as_mut())
             && let (Some(saved_value), Some(explicit)) = (
                 saved.get(&release.attribute),
@@ -1526,7 +1526,7 @@ pub fn diff(
     desired: &ResolvedResource,
     current: &State,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: Option<&crate::explicit::ExplicitFields>,
+    prev_explicit: Option<&crate::explicit::ExplicitFieldsView>,
     comparison: crate::provider::ResolvedComparison<'_>,
     context: &PlanningComparison<'_>,
 ) -> PlanComparisonResult<Diff> {
@@ -1550,7 +1550,7 @@ pub fn diff_for_test<P: crate::resource::StateValueLeaf>(
     desired: &ResolvedResource,
     current: &crate::resource::State<P>,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: Option<&crate::explicit::ExplicitFields>,
+    prev_explicit: Option<&crate::explicit::ExplicitFieldsView>,
     schema: Option<&ResourceSchema>,
     context_schema: &ComparisonSchema<'_>,
     references: &crate::references::ResolvedReferences,
@@ -1574,7 +1574,7 @@ fn diff_with_schema(
     desired: &ResolvedResource,
     current: &State,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: Option<&crate::explicit::ExplicitFields>,
+    prev_explicit: Option<&crate::explicit::ExplicitFieldsView>,
     schema: &ValidatedResourceSchema,
     context: &PlanningComparison<'_>,
     observations: &ObservationComparison<'_>,
@@ -1595,7 +1595,7 @@ fn diff_with_comparison_schema(
     desired: &ResolvedResource,
     current: &State,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: Option<&crate::explicit::ExplicitFields>,
+    prev_explicit: Option<&crate::explicit::ExplicitFieldsView>,
     schema: Option<&ResourceSchema>,
     context: &PlanningComparison<'_>,
     observations: &ObservationComparison<'_>,
@@ -1666,7 +1666,7 @@ pub(crate) fn diff_test<P: crate::resource::StateValueLeaf>(
     desired: &Resource,
     current: &crate::resource::State<P>,
     saved: Option<&BTreeMap<String, crate::resource::SnapshotValue>>,
-    prev_explicit: Option<&crate::explicit::ExplicitFields>,
+    prev_explicit: Option<&crate::explicit::ExplicitFieldsView>,
     schema: Option<&ResourceSchema>,
     context_schema: &ComparisonSchema<'_>,
 ) -> Diff {

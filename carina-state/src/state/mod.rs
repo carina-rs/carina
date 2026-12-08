@@ -6,7 +6,9 @@ use carina_core::binding_index::SecretPreservingAttributes;
 use carina_core::differ::{ComparisonContext, Orphan, ReferenceEquality};
 use carina_core::effect::{MoveAuthority, ReleaseListKeysEffect};
 use carina_core::executor::{AcceptedRequest, AcceptedRequestKind};
-use carina_core::explicit::{self, ExplicitFields};
+use carina_core::explicit::{
+    self, ExplicitFields, ExplicitFieldsView, PendingRemovals, PriorStoredAuthoring, StoredExplicit,
+};
 use carina_core::name_override::NameOverrideSource;
 pub use carina_core::name_override::{ApplyDecision, NameOverride, should_apply_override};
 use carina_core::parser::StateBlockAddress;
@@ -1494,16 +1496,18 @@ impl StateFile {
         }
     }
 
-    /// Build a map of `ExplicitFields` trees (one per resource) recording
-    /// which fields the user explicitly wrote in their `.crn`. The differ
-    /// uses these trees both to detect attribute removals and to project
-    /// the actual-state side before computing diffs (refs awscc#206).
-    pub fn build_explicit(&self) -> HashMap<ResourceId, ExplicitFields> {
+    /// Build each resource's comparison view from its authored tree and pending
+    /// removals. The shared view gives diffing and display the same whole-list
+    /// retry semantics without putting pending paths back in `explicit`.
+    pub fn build_explicit(&self) -> HashMap<ResourceId, ExplicitFieldsView> {
         let mut result = HashMap::new();
         for rs in &self.resources {
-            if !is_empty_explicit(&rs.explicit) {
+            if !is_empty_explicit(&rs.explicit) || rs.pending_removals.is_some() {
                 let id = Self::id_for_resource_state(rs);
-                result.insert(id, rs.explicit.clone());
+                result.insert(
+                    id,
+                    ExplicitFieldsView::new(&rs.explicit, rs.pending_removals.as_ref()),
+                );
             }
         }
         result
@@ -1858,9 +1862,7 @@ impl StateFile {
             let element_authoring = match authoring.clone() {
                 ExplicitFields::List { element } => *element,
                 ExplicitFields::Unrecorded => ExplicitFields::Unrecorded,
-                ExplicitFields::Leaf
-                | ExplicitFields::Struct { .. }
-                | ExplicitFields::WholeValue { .. } => authoring.clone(),
+                ExplicitFields::Leaf | ExplicitFields::Struct { .. } => authoring.clone(),
                 ExplicitFields::ListElements { .. } => unreachable!("matched above"),
             };
             *authoring = ExplicitFields::ListElements {
@@ -2232,6 +2234,9 @@ pub struct ResourceState {
     /// Writes rebuild the tree from authored values using an aligned builder.
     #[serde(default, skip_serializing_if = "is_empty_explicit")]
     pub explicit: ExplicitFields,
+    /// Unconfirmed removals, without list indices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_removals: Option<PendingRemovals>,
     /// The binding name for this resource (from `let` bindings in DSL).
     /// Stored so orphan Delete effects can have tree structure.
     #[serde(default)]
@@ -2293,6 +2298,7 @@ impl ResourceState {
             prefixes: row.prefixes,
             name_overrides: row.name_overrides,
             explicit: row.explicit,
+            pending_removals: row.pending_removals,
             binding: row.binding,
             dependency_bindings: row.dependency_bindings,
             deposed: row
@@ -2696,6 +2702,7 @@ impl ResourceState {
             prefixes: Default::default(),
             name_overrides: HashMap::new(),
             explicit: ExplicitFields::default(),
+            pending_removals: None,
             binding: None,
             dependency_bindings: PersistedDestroyDependencies::default(),
         }
@@ -2967,7 +2974,7 @@ impl ResourceState {
         }
         self.directives = PersistedDirectives::desired_for(resource);
         self.prefixes = resource.prefixes.clone();
-        self.explicit = match authoring_basis {
+        let authoring = match authoring_basis {
             DesiredAuthoringBasis::Sent(sent_desired) => {
                 let prior_stored_attributes = existing.map(|existing| {
                     existing
@@ -2975,9 +2982,14 @@ impl ResourceState {
                         .map(PersistedAttributes::to_values)
                         .unwrap_or_default()
                 });
-                let prior_stored_authoring = existing
-                    .zip(prior_stored_attributes.as_ref())
-                    .map(|(existing, attributes)| (attributes, &existing.explicit));
+                let prior_stored_authoring =
+                    existing
+                        .zip(prior_stored_attributes.as_ref())
+                        .map(|(existing, attributes)| PriorStoredAuthoring {
+                            attributes,
+                            explicit: &existing.explicit,
+                            pending_removals: existing.pending_removals.as_ref(),
+                        });
                 explicit::build_from_resource_for_stored_values_after_send(
                     resource,
                     prior_stored_authoring,
@@ -2994,6 +3006,7 @@ impl ResourceState {
                     schema,
                     comparison,
                 )
+                .into()
             }
             DesiredAuthoringBasis::CarriedRead => Self::carried_explicit_for_stored_values(
                 resource,
@@ -3003,6 +3016,8 @@ impl ResourceState {
                 comparison,
             ),
         };
+        self.explicit = authoring.explicit;
+        self.pending_removals = authoring.pending_removals;
         self.binding = resource.binding.clone();
         self.dependency_bindings = resource.persisted_value_destroy_dependencies().clone();
     }
@@ -3013,14 +3028,15 @@ impl ResourceState {
         stored_attributes: &BTreeMap<String, SnapshotValue>,
         schema: Option<&ResourceSchema>,
         comparison: &ComparisonContext<'_, R>,
-    ) -> ExplicitFields {
+    ) -> StoredExplicit {
         let Some(existing) = existing else {
             return explicit::build_from_read_resource_for_stored_values(
                 resource,
                 stored_attributes,
                 schema,
                 comparison,
-            );
+            )
+            .into();
         };
         let prior_stored_attributes = existing
             .persisted_attributes()
@@ -3030,6 +3046,7 @@ impl ResourceState {
             resource,
             &prior_stored_attributes,
             &existing.explicit,
+            existing.pending_removals.as_ref(),
             stored_attributes,
             schema,
             comparison,

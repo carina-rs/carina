@@ -61,7 +61,7 @@ use crate::ValueDescription;
 use crate::diff_helpers::{list_element_type, map_entry_subtype, schema_aware_equal};
 use crate::differ::{ComparisonContext, ReferenceEquality};
 use crate::effect::MoveAuthority;
-use crate::explicit::ExplicitFields;
+use crate::explicit::ExplicitFieldsView;
 use crate::parser::display_string_literal;
 use crate::provider::{AppliedIdentifier, InFlightCreate, UnknownCreateOutcome};
 use crate::schema::{
@@ -7878,9 +7878,9 @@ fn lists_equal_hashed<P: ValueKind, B: BindingAddress>(
 /// Merge desired value with saved state to fill in unmanaged nested fields.
 ///
 /// `prior_explicit` is the authoring tree for this value. At each map node:
-/// - [`ExplicitFields::Unrecorded`], [`ExplicitFields::Leaf`], or a shape mismatch keeps the
+/// - [`ExplicitFieldsView::Unrecorded`], [`ExplicitFieldsView::Leaf`], or a shape mismatch keeps the
 ///   legacy full merge;
-/// - [`ExplicitFields::WholeValue`] only has special meaning for lists; at a
+/// - [`ExplicitFieldsView::WholeList`] only has special meaning for lists; at a
 ///   malformed map position it keeps the conservative legacy full merge;
 /// - a saved key absent from prior authored children is unmanaged and is retained;
 /// - a saved key present in prior authored children but absent from desired was removed by the
@@ -7888,7 +7888,7 @@ fn lists_equal_hashed<P: ValueKind, B: BindingAddress>(
 /// - matching desired/saved children recurse with that child's prior authoring node.
 ///
 /// Removal detection at list positions requires a stored-index-aligned
-/// [`ExplicitFields::ListElements`] node. Legacy list authoring shapes keep the conservative full
+/// [`ExplicitFieldsView::ListElements`] node. Legacy list authoring shapes keep the conservative full
 /// merge for every element.
 mod snapshot_comparison;
 pub(crate) use snapshot_comparison::*;

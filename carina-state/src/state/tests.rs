@@ -555,17 +555,16 @@ fn carried_reference_list_keeps_removal_provenance_across_alias_and_arn() {
         let ExplicitFields::Struct { children } = &row.explicit else {
             panic!("resource authoring")
         };
-        match &children["rules"] {
-            ExplicitFields::WholeValue { pending } => assert_eq!(
-                serde_json::to_value(pending).unwrap(),
-                serde_json::json!([["removed"]])
-            ),
-            ExplicitFields::ListElements { elements } => assert!(
-                matches!(&elements[0],
-                ExplicitFields::Struct { children } if children.contains_key("removed")),
+        if row.pending_removals.is_some() {
+            assert_pending_rules(&row, &[&["removed"]]);
+        } else {
+            let ExplicitFields::ListElements { elements } = &children["rules"] else {
+                panic!("removal evidence lost for {desired_key}");
+            };
+            assert!(
+                matches!(&elements[0], ExplicitFields::Struct { children } if children.contains_key("removed")),
                 "{elements:?}"
-            ),
-            other => panic!("removal evidence lost for {desired_key}: {other:?}"),
+            );
         }
     }
 }
@@ -619,7 +618,7 @@ fn diff<P: StateValueLeaf>(
     desired: &carina_core::resource::ResolvedResource,
     current: &State<P>,
     saved_attrs: &carina_core::provider::LiftedSavedAttrs,
-    prev_explicit: Option<&carina_core::explicit::ExplicitFields>,
+    prev_explicit: Option<&carina_core::explicit::ExplicitFieldsView>,
     schema: Option<&carina_core::schema::CompiledResourceSchema>,
 ) -> carina_core::differ::Diff {
     carina_core::differ::diff_for_test(
@@ -745,8 +744,8 @@ fn create_outcome_unknown_row_round_trips_without_identifier_or_token() {
     );
     assert_eq!(row.deposed.len(), 1);
 
-    let encoded = serde_json::to_value(&state).expect("v21 state must serialize");
-    assert_eq!(encoded["version"], serde_json::json!(21));
+    let encoded = serde_json::to_value(&state).expect("v22 state must serialize");
+    assert_eq!(encoded["version"], serde_json::json!(22));
     assert_eq!(
         encoded["resources"][0]["current"],
         serde_json::json!({
@@ -1292,6 +1291,19 @@ fn carried_rules_fixture(
     )
     .expect("carried row");
 
+    if carried.pending_removals.is_some() {
+        let stored = carried.persisted_attributes().unwrap().to_values();
+        assert_eq!(
+            carried.explicit,
+            explicit::build_from_read_resource_for_stored_values(
+                &desired,
+                &stored,
+                None,
+                &exact_comparison_context()
+            ),
+            "whole-list retries retain exactly the normal desired-backed authoring"
+        );
+    }
     (desired, fresh, carried)
 }
 
@@ -1305,15 +1317,30 @@ fn assert_explicit_struct_keys(explicit: &ExplicitFields, expected: &[&str]) {
     }
 }
 
-fn whole_value(paths: &[&[&str]]) -> ExplicitFields {
-    ExplicitFields::WholeValue {
-        pending: carina_core::explicit::PendingPaths::try_new(
-            paths
-                .iter()
-                .map(|path| path.iter().map(|segment| (*segment).to_string()).collect()),
-        )
-        .expect("test pending paths are non-empty and valid"),
-    }
+fn row_view(row: &ResourceState) -> ExplicitFieldsView {
+    ExplicitFieldsView::new(&row.explicit, row.pending_removals.as_ref())
+}
+
+fn pending_rules(paths: &[&[&str]]) -> Option<PendingRemovals> {
+    PendingRemovals::try_new(paths.iter().map(|path| {
+        std::iter::once("rules".to_string())
+            .chain(path.iter().map(|segment| (*segment).to_string()))
+            .collect()
+    }))
+}
+
+fn assert_pending_rules(row: &ResourceState, paths: &[&[&str]]) {
+    assert_eq!(row.pending_removals, pending_rules(paths));
+    let ExplicitFields::Struct { children } = &row.explicit else {
+        panic!("resource authoring");
+    };
+    let ExplicitFields::ListElements { elements } = &children["rules"] else {
+        panic!(
+            "expected desired-backed authored list: {:?}",
+            children["rules"]
+        );
+    };
+    assert!(!elements.is_empty());
 }
 
 #[test]
@@ -1323,17 +1350,115 @@ fn test_state_file_new() {
         serde_json::to_value(&state).unwrap()["version"],
         StateFile::CURRENT_VERSION
     );
-    assert_eq!(StateFile::CURRENT_VERSION, 21);
+    assert_eq!(StateFile::CURRENT_VERSION, 22);
     assert_eq!(state.serial, 0);
     assert!(!state.lineage.is_empty());
     assert!(state.resources.is_empty());
 }
 
 #[test]
+fn v21_nested_whole_values_convert_to_leaf_and_resource_rooted_pending_removals() {
+    let mut document = serde_json::to_value(StateFile::new()).unwrap();
+    document["version"] = serde_json::json!(21);
+    let mut row =
+        serde_json::to_value(ResourceState::new("listener.Listener", "listener", "mock")).unwrap();
+    row["explicit"] = serde_json::json!({
+        "kind": "struct", "children": {
+            "name": {"kind": "leaf"},
+            "settings": {"kind": "struct", "children": {
+                "rules": {"kind": "whole-value", "pending": [["description"], ["nested", "tag"]]}
+            }},
+            "listeners": {"kind": "list-elements", "elements": [
+                {"kind": "struct", "children": {
+                    "rules": {"kind": "whole-value", "pending": [["description"]]}
+                }},
+                {"kind": "unrecorded"}
+            ]},
+            "legacy": {"kind": "list", "element": {
+                "kind": "struct", "children": {
+                    "rules": {"kind": "whole-value", "pending": [["tag"]]}
+                }
+            }}
+        }
+    });
+    document["resources"] = serde_json::json!([row]);
+    let converted = load_state(&document.to_string()).expect("v21 converts on read");
+    let encoded = serde_json::to_value(&converted).unwrap();
+    assert_eq!(encoded["version"], 22);
+    assert_eq!(
+        encoded["resources"][0]["explicit"],
+        serde_json::json!({
+            "kind": "struct", "children": {
+                "name": {"kind": "leaf"},
+                "settings": {"kind": "struct", "children": {"rules": {"kind": "leaf"}}},
+                "listeners": {"kind": "list-elements", "elements": [
+                    {"kind": "struct", "children": {"rules": {"kind": "leaf"}}},
+                    {"kind": "unrecorded"}
+                ]},
+                "legacy": {"kind": "list", "element": {
+                    "kind": "struct", "children": {"rules": {"kind": "leaf"}}
+                }}
+            }
+        })
+    );
+    assert_eq!(
+        encoded["resources"][0]["pending_removals"],
+        serde_json::json!([
+            ["legacy", "rules", "tag"],
+            ["listeners", "rules", "description"],
+            ["settings", "rules", "description"],
+            ["settings", "rules", "nested", "tag"]
+        ])
+    );
+    assert_eq!(encoded["serial"], document["serial"]);
+    assert_eq!(encoded["lineage"], document["lineage"]);
+    let reloaded = load_state(&encoded.to_string()).unwrap();
+    assert_eq!(serde_json::to_value(&reloaded).unwrap(), encoded);
+}
+
+#[test]
+fn v22_authored_fields_and_pending_removals_round_trip_independently() {
+    let mut state = StateFile::new();
+    let mut row = ResourceState::new("listener.Listener", "listener", "mock");
+    row.explicit = ExplicitFields::Struct {
+        children: HashMap::from([(
+            "rules".to_string(),
+            ExplicitFields::ListElements {
+                elements: vec![ExplicitFields::Struct {
+                    children: HashMap::from([("port".to_string(), ExplicitFields::Leaf)]),
+                }],
+            },
+        )]),
+    };
+    row.pending_removals = pending_rules(&[&["description"]]);
+    state.upsert_resource(row.clone()).unwrap();
+    let encoded = serde_json::to_value(&state).unwrap();
+    assert_eq!(encoded["version"], 22);
+    assert_eq!(
+        encoded["resources"][0]["pending_removals"],
+        serde_json::json!([["rules", "description"]])
+    );
+    let reloaded = load_state(&encoded.to_string()).unwrap();
+    assert_eq!(reloaded.resources()[0].explicit, row.explicit);
+    assert_eq!(
+        reloaded.resources()[0].pending_removals,
+        row.pending_removals
+    );
+    assert_eq!(serde_json::to_value(reloaded).unwrap(), encoded);
+    row.pending_removals = None;
+    assert!(
+        serde_json::to_value(&row)
+            .unwrap()
+            .get("pending_removals")
+            .is_none()
+    );
+}
+
+#[test]
 fn current_state_round_trip_keeps_user_and_provider_marker_strings_plain() {
     use carina_core::resource::{Resource, State as ProviderState};
 
-    assert_eq!(StateFile::CURRENT_VERSION, 21);
+    assert_eq!(StateFile::CURRENT_VERSION, 22);
     let marker = valid_legacy_marker_shaped_string("state-marker-collision");
     let plain = Value::Concrete(ConcreteValue::String(marker.clone().into()));
     let resource = Resource::with_provider("mock", "test.Resource", "main", None)
@@ -2693,7 +2818,7 @@ fn test_from_provider_state_carry_prior_seeds_unrecorded_from_desired_without_pr
             &resolved(&resource),
             &provider_state,
             &saved,
-            Some(&stored.explicit),
+            Some(&row_view(stored)),
             Some(&schema),
         ),
         Diff::NoChange(_)
@@ -2711,7 +2836,7 @@ fn test_from_provider_state_carry_prior_seeds_unrecorded_from_desired_without_pr
         &removed_name,
         &provider_state,
         &saved,
-        Some(&stored.explicit),
+        Some(&row_view(stored)),
         Some(&schema),
     )
     else {
@@ -2998,7 +3123,7 @@ fn carried_top_level_unrecorded_child_still_plans_its_removal() {
             &resolved(&desired),
             &provider_state,
             &saved,
-            Some(&carried.explicit),
+            Some(&row_view(&carried)),
             None,
         ),
         Diff::Update {
@@ -3017,7 +3142,9 @@ fn carried_list_pending_removal_transfers_across_unique_reorder() {
         vec![list_rule(443, None), list_rule(80, None)],
         vec![list_rule(443, None), list_rule(80, Some("web"))],
     );
+    assert!(carried.pending_removals.is_none());
     let explicit = carried.explicit.clone();
+    let view = row_view(&carried);
     let ExplicitFields::Struct { children } = &explicit else {
         panic!("expected carried root Struct");
     };
@@ -3037,7 +3164,7 @@ fn carried_list_pending_removal_transfers_across_unique_reorder() {
             &resolved(&desired),
             &fresh,
             &saved,
-            Some(&explicit),
+            Some(&view),
             None,
         ),
         Diff::Update {
@@ -3149,12 +3276,9 @@ fn carried_ambiguous_heterogeneous_removal_retries_the_whole_list() {
     let desired_rules = vec![list_rule(80, None), list_rule(80, Some("b"))];
     let (desired, fresh, carried) =
         carried_rules_fixture(applied_rules.clone(), desired_rules, applied_rules);
-    let ExplicitFields::Struct { children } = &carried.explicit else {
-        panic!("expected carried root Struct");
-    };
-    assert_eq!(children["rules"], whole_value(&[&["description"]]));
+    assert_pending_rules(&carried, &[&["description"]]);
 
-    let explicit = carried.explicit.clone();
+    let explicit = row_view(&carried);
     let mut state = StateFile::new();
     state.upsert_resource(carried).unwrap();
     let saved = state
@@ -3182,19 +3306,21 @@ fn carried_list_pending_removal_with_duplicates_falls_back_to_whole_value() {
         vec![list_rule(80, None), list_rule(80, None)],
         vec![list_rule(80, Some("web")), list_rule(80, None)],
     );
-    let ExplicitFields::Struct { children } = &carried.explicit else {
-        panic!("expected carried root Struct");
-    };
-    assert_eq!(children["rules"], whole_value(&[&["description"]]));
+    assert_pending_rules(&carried, &[&["description"]]);
 
     let mut state = StateFile::new();
     state.upsert_resource(carried).unwrap();
-    let encoded = serde_json::to_string(&state).expect("WholeValue state serializes");
-    assert!(encoded.contains(r#""kind":"whole-value""#));
-    let reloaded = load_state(&encoded).expect("current WholeValue state reloads");
+    let encoded = serde_json::to_string(&state).expect("pending-removal state serializes");
+    assert!(encoded.contains(r#""pending_removals":[["rules","description"]]"#));
+    assert!(!encoded.contains("whole-value"));
+    let reloaded = load_state(&encoded).expect("current pending-removal state reloads");
     assert_eq!(
         reloaded.resources()[0].explicit,
         state.resources()[0].explicit
+    );
+    assert_eq!(
+        reloaded.resources()[0].pending_removals,
+        state.resources()[0].pending_removals
     );
 }
 
@@ -3211,25 +3337,26 @@ fn carried_converged_duplicate_elements_stay_aligned_across_refresh() {
         carried_rules_fixture(rules.clone(), rules.clone(), rules);
 
     let assert_aligned = |row: &ResourceState| {
+        assert!(
+            row.pending_removals.is_none(),
+            "a converged list must clear pending removals"
+        );
         let ExplicitFields::Struct { children } = &row.explicit else {
             panic!("expected carried root Struct");
         };
         assert!(
             matches!(children["rules"], ExplicitFields::ListElements { .. }),
-            "a converged duplicate list must not acquire WholeValue: {:?}",
+            "a converged duplicate list must not acquire pending removals: {:?}",
             children["rules"]
         );
     };
     assert_aligned(&first_refresh);
 
-    // A stale WholeValue from an earlier ambiguous removal must clear under
+    // A stale pending removal from an earlier ambiguous removal must clear under
     // the same converged counts, even though the duplicate elements still
     // cannot be assigned identities.
     let mut stale_marker = first_refresh.clone();
-    let ExplicitFields::Struct { children } = &mut stale_marker.explicit else {
-        panic!("expected carried root Struct");
-    };
-    children.insert("rules".to_string(), whole_value(&[&["description"]]));
+    stale_marker.pending_removals = pending_rules(&[&["description"]]);
     let marker_refresh = resource_state_from_provider_state_for_resource_and_schema_for_test(
         &resolved(&desired),
         &fresh,
@@ -3238,7 +3365,7 @@ fn carried_converged_duplicate_elements_stay_aligned_across_refresh() {
         RowBasis::Carried,
         None,
     )
-    .expect("converged authored counts should clear a stale WholeValue");
+    .expect("converged authored counts should clear stale pending removals");
     assert_aligned(&marker_refresh);
 
     let second_refresh = resource_state_from_provider_state_for_resource_and_schema_for_test(
@@ -3262,7 +3389,7 @@ fn carried_converged_duplicate_elements_stay_aligned_across_refresh() {
             &resolved(&desired),
             &fresh,
             &saved,
-            Some(&second_refresh.explicit),
+            Some(&row_view(&second_refresh)),
             None,
         ),
         Diff::NoChange(_)
@@ -3295,10 +3422,7 @@ fn carried_list_pending_removal_with_reorder_and_mutation_falls_back_to_whole_va
             with_protocol(list_rule(80, Some("web"))),
         ],
     );
-    let ExplicitFields::Struct { children } = carried.explicit else {
-        panic!("expected carried root Struct");
-    };
-    assert_eq!(children["rules"], whole_value(&[&["description"]]));
+    assert_pending_rules(&carried, &[&["description"]]);
 }
 
 #[test]
@@ -3315,16 +3439,10 @@ fn carried_whole_value_keeps_remaining_pending_removal_after_partial_success() {
     ];
     let (desired, _fresh, first_carried) =
         carried_rules_fixture(applied_rules.clone(), desired_rules, applied_rules);
-    let ExplicitFields::Struct { children } = &first_carried.explicit else {
-        panic!("expected carried root Struct");
-    };
-    assert_eq!(
-        children["rules"],
-        whole_value(&[&["description"], &["tag"]])
-    );
+    assert_pending_rules(&first_carried, &[&["description"], &["tag"]]);
 
     // The description removal completed out of band, but the tag removal did
-    // not. Clearing WholeValue here would hide the remaining removal again.
+    // not. Clearing pending removals here would hide the remaining removal again.
     let partially_updated = State::existing(
         desired.id.clone(),
         HashMap::from([(
@@ -3345,12 +3463,9 @@ fn carried_whole_value_keeps_remaining_pending_removal_after_partial_success() {
         None,
     )
     .expect("partial provider progress should remain carryable");
-    let ExplicitFields::Struct { children } = &carried.explicit else {
-        panic!("expected carried root Struct");
-    };
-    assert_eq!(children["rules"], whole_value(&[&["tag"]]));
+    assert_pending_rules(&carried, &[&["tag"]]);
 
-    let explicit = carried.explicit.clone();
+    let explicit = row_view(&carried);
     let mut state = StateFile::new();
     state.upsert_resource(carried).unwrap();
     let saved = state
@@ -3445,9 +3560,16 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
     assert_eq!(
         serde_json::to_value(&children["rules"]).unwrap(),
         serde_json::json!({
-            "kind": "whole-value",
-            "pending": [["description"]]
+            "kind": "list-elements",
+            "elements": [
+                {"kind": "struct", "children": {"port": {"kind": "leaf"}}},
+                {"kind": "struct", "children": {"port": {"kind": "leaf"}}}
+            ]
         })
+    );
+    assert_eq!(
+        serde_json::to_value(&marker).unwrap()["pending_removals"],
+        serde_json::json!([["rules", "description"]])
     );
 
     // The fresh element that still has description now pairs uniquely to the
@@ -3465,12 +3587,23 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
     let ExplicitFields::Struct { children } = &refreshed.explicit else {
         panic!("expected refreshed root Struct");
     };
-    assert!(matches!(
-        children["rules"],
-        ExplicitFields::ListElements { .. }
-    ));
+    let readded_rules_record = serde_json::json!({
+        "kind": "list-elements",
+        "elements": [
+            {"kind": "struct", "children": {
+                "port": {"kind": "leaf"},
+                "description": {"kind": "leaf"}
+            }},
+            {"kind": "struct", "children": {"port": {"kind": "leaf"}}}
+        ]
+    });
+    assert_eq!(
+        serde_json::to_value(&children["rules"]).unwrap(),
+        readded_rules_record
+    );
+    assert!(refreshed.pending_removals.is_none());
 
-    let explicit = refreshed.explicit.clone();
+    let explicit = row_view(&refreshed);
     let mut state = StateFile::new();
     state.upsert_resource(refreshed.clone()).unwrap();
     let saved = state
@@ -3501,10 +3634,11 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
     let ExplicitFields::Struct { children } = &applied_row.explicit else {
         panic!("expected applied root Struct");
     };
-    assert!(matches!(
-        children["rules"],
-        ExplicitFields::ListElements { .. }
-    ));
+    assert_eq!(
+        serde_json::to_value(&children["rules"]).unwrap(),
+        readded_rules_record
+    );
+    assert!(applied_row.pending_removals.is_none());
 
     let mut state = StateFile::new();
     state.upsert_resource(applied_row.clone()).unwrap();
@@ -3516,7 +3650,7 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
             &resolved(&applied),
             &provider,
             &saved,
-            Some(&applied_row.explicit),
+            Some(&row_view(&applied_row)),
             Some(&schema),
         ),
         Diff::NoChange(_)
@@ -3545,7 +3679,7 @@ fn carried_legacy_list_mixed_refresh_rebuilds_alignment_and_plans_clean() {
                 vec![
                     StructField::optional("port", AttributeType::int()).build(),
                     StructField::optional("description", AttributeType::string()).build(),
-                    // Deliberately not read-only: WholeValue would expose this
+                    // Deliberately not read-only: Whole-list comparison would expose this
                     // provider-populated field as a phantom removal.
                     StructField::optional("provider_status", AttributeType::string()).build(),
                 ],
@@ -3617,7 +3751,7 @@ fn carried_legacy_list_mixed_refresh_rebuilds_alignment_and_plans_clean() {
             &resolved(&desired),
             &provider,
             &saved,
-            Some(&refreshed.explicit),
+            Some(&row_view(&refreshed)),
             Some(&schema),
         ),
         Diff::NoChange(_)
@@ -3631,7 +3765,7 @@ fn carried_list_without_pending_removal_keeps_rebuilt_alignment() {
         vec![list_rule(80, Some("web")), list_rule(443, None)],
         vec![list_rule(443, None), list_rule(80, Some("web"))],
     );
-    let ExplicitFields::Struct { children } = carried.explicit else {
+    let ExplicitFields::Struct { children } = &carried.explicit else {
         panic!("expected carried root Struct");
     };
     let ExplicitFields::ListElements { elements } = &children["rules"] else {
@@ -3763,7 +3897,7 @@ fn test_from_provider_state_replaces_prior_authored_keys_after_all_attributes_ar
             &resolved(&resource),
             &provider_state,
             &saved,
-            Some(&reloaded_row.explicit),
+            Some(&row_view(reloaded_row)),
             Some(&schema),
         ),
         Diff::NoChange(_)
@@ -3773,7 +3907,7 @@ fn test_from_provider_state_replaces_prior_authored_keys_after_all_attributes_ar
             &resolved(&resource),
             &provider_state,
             &saved,
-            Some(&ExplicitFields::Unrecorded),
+            Some(&ExplicitFieldsView::Unrecorded),
             Some(&schema),
         ),
         Diff::NoChange(_)
@@ -3884,7 +4018,7 @@ fn bodyless_refresh_demotes_reordered_list_elements_and_merge_stays_conservative
             &resolved(&reauthored),
             &reordered_provider,
             &saved,
-            Some(&row.explicit),
+            Some(&row_view(&row)),
             None,
         ),
         Diff::NoChange(_)
@@ -3907,9 +4041,10 @@ fn bodyless_refresh_preserves_whole_value_without_guessing_alignment() {
     .with_identifier("listener-id");
     let mut existing = ResourceState::new("listener.Listener", "listener", "mock");
     existing.explicit = ExplicitFields::Struct {
-        children: HashMap::from([("rules".to_string(), whole_value(&[&["description"]]))]),
+        children: HashMap::from([("rules".to_string(), ExplicitFields::Leaf)]),
     };
 
+    existing.pending_removals = pending_rules(&[&["description"]]);
     let refreshed = existing
         .refreshable()
         .expect("orphan row is refreshable")
@@ -3917,6 +4052,7 @@ fn bodyless_refresh_preserves_whole_value_without_guessing_alignment() {
         .expect("orphan refresh succeeds");
 
     assert_eq!(refreshed.explicit, existing.explicit);
+    assert_eq!(refreshed.pending_removals, existing.pending_removals);
 }
 
 #[test]
@@ -5236,7 +5372,7 @@ fn current_deposed_entries_round_trip() {
     use super::load_state;
 
     let json = r#"{
-    "version": 21,
+    "version": 22,
     "serial": 7,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -5308,7 +5444,7 @@ fn current_deposed_entries_round_trip() {
 }
 
 #[test]
-fn v21_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes() {
+fn v22_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes() {
     use carina_core::resource::EnumValueResolver;
     use carina_core::schema::{CompiledAttributeType as AttributeType, TypeIdentity};
 
@@ -5361,7 +5497,7 @@ fn v21_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
         )])),
     )])));
     let json = serde_json::json!({
-        "version": 21,
+        "version": 22,
         "exports_version": PublishedExports::CURRENT_VERSION,
         "serial": 1,
         "lineage": "enum-and-dollar-key-round-trip",
@@ -5386,9 +5522,9 @@ fn v21_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
         "exports": {}
     });
 
-    let state = load_state(&json.to_string()).expect("v21 attribute trees load");
-    let serialized = serde_json::to_value(&state).expect("v21 state serializes");
-    assert_eq!(serialized["version"], 21);
+    let state = load_state(&json.to_string()).expect("v22 attribute trees load");
+    let serialized = serde_json::to_value(&state).expect("v22 state serializes");
+    assert_eq!(serialized["version"], 22);
     assert_eq!(
         serialized["resources"][0]["current"]["attributes"]["tree"],
         encoded_tree
@@ -5397,7 +5533,7 @@ fn v21_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
         serialized["resources"][0]["deposed"][0]["attributes"]["tree"],
         encoded_tree
     );
-    let reloaded = load_state(&serialized.to_string()).expect("serialized v21 state reloads");
+    let reloaded = load_state(&serialized.to_string()).expect("serialized v22 state reloads");
     for state in [&state, &reloaded] {
         let row = &state.resources()[0];
         for attributes in [
@@ -5409,7 +5545,7 @@ fn v21_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
         }
     }
     assert_eq!(
-        serde_json::to_value(&reloaded).expect("reloaded v21 state serializes"),
+        serde_json::to_value(&reloaded).expect("reloaded v22 state serializes"),
         serialized
     );
 }
@@ -5419,7 +5555,7 @@ fn load_state_retains_identifier_none_rows_for_typed_classification() {
     use super::load_state;
 
     let json = r#"{
-    "version": 21,
+    "version": 22,
     "serial": 7,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -5704,7 +5840,7 @@ fn load_state_accepts_resource_identities_differing_on_each_axis() {
 }
 
 #[test]
-fn v21_state_rejects_destroy_dependencies_that_are_not_managed_rows() {
+fn v22_state_rejects_destroy_dependencies_that_are_not_managed_rows() {
     let invalid_dependencies = [
         (
             "synthetic wait",
@@ -6204,7 +6340,7 @@ fn typed_data_source_cleanup_removes_historical_null_identifier_row() {
     use super::load_state;
 
     let json = r#"{
-    "version": 21,
+    "version": 22,
     "serial": 14,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -6263,7 +6399,7 @@ fn typed_data_source_cleanup_preserves_managed_row_with_identifier() {
     use super::load_state;
 
     let json = r#"{
-    "version": 21,
+    "version": 22,
     "serial": 14,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -9657,7 +9793,7 @@ fn identified_create_records_nested_leaf_from_desired_under_ancestor_secret_wrap
                     &resolved(&resource),
                     &current,
                     &saved,
-                    Some(&row.explicit),
+                    Some(&row_view(&row)),
                     Some(schema.as_schema()),
                 ),
                 Diff::NoChange(_)
@@ -10789,7 +10925,7 @@ fn conservative_list_authoring_round_trips_and_recovers_on_writeback() {
     use carina_core::differ::Diff;
 
     let json = r#"{
-    "version": 21,
+    "version": 22,
     "serial": 1,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -10883,7 +11019,7 @@ fn conservative_list_authoring_round_trips_and_recovers_on_writeback() {
             &resolved(&desired),
             &current,
             &saved,
-            Some(&legacy_explicit),
+            Some(&ExplicitFieldsView::new(&legacy_explicit, None)),
             None,
         ),
         Diff::NoChange(_)
@@ -10981,7 +11117,7 @@ fn repeated_writeback_realigns_reordered_elements_and_plan_uses_first_row_alignm
         &resolved(&removed),
         &first_provider,
         &saved,
-        Some(&first_row.explicit),
+        Some(&row_view(&first_row)),
         None,
     );
     let Diff::Update {
@@ -11029,7 +11165,7 @@ fn repeated_writeback_realigns_reordered_elements_and_plan_uses_first_row_alignm
             &resolved(&removed),
             &expected_effective,
             &saved,
-            Some(&first_row.explicit),
+            Some(&row_view(&first_row)),
             None,
         ),
         Diff::NoChange(_)
@@ -11089,7 +11225,7 @@ fn build_explicit_yields_per_resource_trees() {
     let map = state.build_explicit();
     let id = ResourceId::with_provider_identity("aws", "s3.Bucket", "my-bucket", None);
     assert!(map.contains_key(&id));
-    assert!(matches!(map[&id], ExplicitFields::Struct { .. }));
+    assert!(matches!(map[&id], ExplicitFieldsView::Struct { .. }));
 }
 
 #[test]
@@ -11154,7 +11290,7 @@ fn partial_read_marker_round_trips_through_state_json() {
 #[test]
 fn missing_partial_read_field_defaults_to_none() {
     let json = r#"{
-    "version": 21,
+    "version": 22,
     "serial": 0,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",

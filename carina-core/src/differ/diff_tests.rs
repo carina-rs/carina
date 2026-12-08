@@ -18,7 +18,7 @@ fn diff_test<P: crate::resource::StateValueLeaf>(
     desired: &Resource,
     current: &crate::resource::State<P>,
     saved: Option<&BTreeMap<String, crate::resource::SnapshotValue>>,
-    prev_explicit: Option<&crate::explicit::ExplicitFields>,
+    prev_explicit: Option<&crate::explicit::ExplicitFieldsView>,
     schema: Option<&ResourceSchema>,
 ) -> Diff {
     super::diff_test(
@@ -64,19 +64,25 @@ fn keyed_partial_update_release_requires_the_element_key_to_be_authored() {
     let saved = Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
         ConcreteValue::Map(fields),
     )]));
-    let value_only = crate::explicit::ExplicitFields::ListElements {
-        elements: vec![crate::explicit::ExplicitFields::Struct {
-            children: HashMap::from([("value".to_string(), crate::explicit::ExplicitFields::Leaf)]),
+    let value_only = crate::explicit::ExplicitFieldsView::ListElements {
+        elements: vec![crate::explicit::ExplicitFieldsView::Struct {
+            children: HashMap::from([(
+                "value".to_string(),
+                crate::explicit::ExplicitFieldsView::Leaf,
+            )]),
         }],
     };
 
     assert!(authored_saved_keys(&saved, &value_only, "key").is_empty());
 
-    let keyed = crate::explicit::ExplicitFields::ListElements {
-        elements: vec![crate::explicit::ExplicitFields::Struct {
+    let keyed = crate::explicit::ExplicitFieldsView::ListElements {
+        elements: vec![crate::explicit::ExplicitFieldsView::Struct {
             children: HashMap::from([
-                ("key".to_string(), crate::explicit::ExplicitFields::Leaf),
-                ("value".to_string(), crate::explicit::ExplicitFields::Leaf),
+                ("key".to_string(), crate::explicit::ExplicitFieldsView::Leaf),
+                (
+                    "value".to_string(),
+                    crate::explicit::ExplicitFieldsView::Leaf,
+                ),
             ]),
         }],
     };

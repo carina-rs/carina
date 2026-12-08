@@ -443,7 +443,7 @@ pub fn print_plan<S: Clone, D: HistoricalDisplaySource<S> + ?Sized>(
     historical_display: &D,
     schemas: Option<&SchemaRegistry>,
     moved_origins: &HashMap<ResourceId, ResourceId>,
-    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFields>>,
+    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>>,
     expansion_trace: Option<&carina_core::resource::ExpansionTrace>,
     provider: &ProviderRouter,
     comparisons: carina_core::detail_rows::DetailComparisons<'_>,
@@ -475,7 +475,7 @@ pub(crate) fn print_planned_plan(
     summary: &PlanChangeSummary,
     schemas: Option<&SchemaRegistry>,
     moved_origins: &HashMap<ResourceId, ResourceId>,
-    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFields>>,
+    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>>,
     expansion_trace: Option<&carina_core::resource::ExpansionTrace>,
     provider: &ProviderRouter,
 ) -> HostResult<()> {
@@ -514,7 +514,7 @@ pub fn print_prepared_plan(
     summary: &PlanChangeSummary,
     schemas: Option<&SchemaRegistry>,
     moved_origins: &HashMap<ResourceId, ResourceId>,
-    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFields>>,
+    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>>,
     expansion_trace: Option<&carina_core::resource::ExpansionTrace>,
     provider: &ProviderRouter,
 ) -> HostResult<()> {
@@ -541,7 +541,7 @@ pub fn format_prepared_plan(
     summary: &PlanChangeSummary,
     schemas: Option<&SchemaRegistry>,
     moved_origins: &HashMap<ResourceId, ResourceId>,
-    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFields>>,
+    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>>,
     expansion_trace: Option<&carina_core::resource::ExpansionTrace>,
     provider: &ProviderRouter,
 ) -> HostResult<String> {
@@ -581,7 +581,7 @@ pub fn format_plan_with_delete_instances<S: Clone, D: HistoricalDisplaySource<S>
     historical_display: &D,
     schemas: Option<&SchemaRegistry>,
     moved_origins: &HashMap<ResourceId, ResourceId>,
-    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFields>>,
+    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>>,
     expansion_trace: Option<&carina_core::resource::ExpansionTrace>,
     provider: &ProviderRouter,
     comparisons: carina_core::detail_rows::DetailComparisons<'_>,
@@ -608,7 +608,7 @@ fn format_plan_display<S: Clone>(
     detail: DetailLevel,
     schemas: Option<&SchemaRegistry>,
     moved_origins: &HashMap<ResourceId, ResourceId>,
-    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFields>>,
+    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>>,
     expansion_trace: Option<&carina_core::resource::ExpansionTrace>,
     provider: &ProviderRouter,
 ) -> HostResult<String> {
@@ -935,7 +935,7 @@ struct TreeRenderContext<'a, S> {
     /// Per-resource user-authoring trees, used by `build_detail_rows`
     /// to project the actual-state side before unchanged-attribute
     /// counting (refs awscc#206).
-    prev_explicit: Option<&'a HashMap<ResourceId, carina_core::explicit::ExplicitFields>>,
+    prev_explicit: Option<&'a HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>>,
     /// ResourceIds that are targets of Update or Replace effects.
     /// Used to skip Move line display when the move is already shown via annotation.
     update_or_replace_targets: HashSet<ResourceId>,
@@ -1647,7 +1647,7 @@ fn format_plan_tree<'a, S: Clone>(
     detail: DetailLevel,
     schemas: Option<&'a SchemaRegistry>,
     moved_origins: &'a HashMap<ResourceId, ResourceId>,
-    prev_explicit: Option<&'a HashMap<ResourceId, carina_core::explicit::ExplicitFields>>,
+    prev_explicit: Option<&'a HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>>,
     expansion_trace: Option<&carina_core::resource::ExpansionTrace>,
     provider: &'a ProviderRouter,
 ) -> HostResult<String> {

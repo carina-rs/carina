@@ -2154,7 +2154,7 @@ mod post_apply_states_tests {
 
         // state.resources carries the POST-apply value — this must win.
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 1,
             "lineage": "test",

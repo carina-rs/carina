@@ -3575,7 +3575,7 @@ fn create_plan(
     directives_map: &HashMap<ResourceId, carina_core::resource::PersistedDirectives>,
     registry: &SchemaRegistry,
     saved_attrs: &carina_core::provider::LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     orphans: &Orphans,
     wait_bindings: &[carina_core::parser::WaitBinding<
         carina_core::resource::AbsoluteBindingAddress,
@@ -5819,14 +5819,14 @@ fn test_merge_default_tags_prevents_false_diff() {
 
     // Simulate prev_explicit from a previous apply that included "tags"
     // (because default tags were merged correctly in the plan path).
-    let mut prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFields> =
+    let mut prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView> =
         HashMap::new();
     prev_explicit.insert(
         resource.id.clone(),
-        carina_core::explicit::ExplicitFields::Struct {
+        carina_core::explicit::ExplicitFieldsView::Struct {
             children: std::collections::HashMap::from([(
                 "tags".to_string(),
-                carina_core::explicit::ExplicitFields::Leaf,
+                carina_core::explicit::ExplicitFieldsView::Leaf,
             )]),
         },
     );
@@ -6822,7 +6822,7 @@ fn import_replaces_only_a_create_outcome_unknown_row() {
     let address = StateBlockAddress::new("mock", "test.Resource", "unknown");
     let state = carina_state::load_state(
         &serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": carina_state::PublishedExports::CURRENT_VERSION,
             "serial": 1,
             "lineage": "import-unknown",
@@ -6942,7 +6942,7 @@ fn import_does_not_suppress_unknown_outcome_from_another_provider_instance() {
     );
     let state = carina_state::load_state(
         &serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": carina_state::PublishedExports::CURRENT_VERSION,
             "serial": 1,
             "lineage": "import-other-instance",

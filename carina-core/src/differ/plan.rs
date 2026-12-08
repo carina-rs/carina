@@ -912,7 +912,7 @@ pub fn create_plan(
     directives_map: &HashMap<ResourceId, PersistedDirectives>,
     registry: &SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     wait_bindings: &[ResolvedWaitBinding],
     references: &crate::references::ResolvedReferences,
 ) -> super::PlanComparisonResult<Plan> {
@@ -944,7 +944,7 @@ pub fn create_plan_for_test(
     directives_map: &HashMap<ResourceId, PersistedDirectives>,
     registry: &SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     wait_bindings: &[ResolvedWaitBinding],
 ) -> super::PlanComparisonResult<Plan> {
     let (registry, comparison_provider) = crate::provider::comparison_fixture_for_test(
@@ -985,7 +985,7 @@ pub(crate) fn create_plan_with_provider(
     directives_map: &HashMap<ResourceId, PersistedDirectives>,
     registry: &SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     wait_bindings: &[ResolvedWaitBinding],
     references: &crate::references::ResolvedReferences,
 ) -> super::PlanComparisonResult<Plan> {
@@ -1028,7 +1028,7 @@ pub fn create_plan_with_cascades(
     directives_map: &HashMap<ResourceId, PersistedDirectives>,
     registry: &SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     wait_bindings: &[ResolvedWaitBinding],
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
     references: &crate::references::ResolvedReferences,
@@ -1173,7 +1173,7 @@ fn create_plan_parts(
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
     registry: &SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     orphans: &super::Orphans,
     wait_bindings: &[ResolvedWaitBinding],
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,

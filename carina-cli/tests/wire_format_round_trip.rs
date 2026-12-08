@@ -61,7 +61,7 @@ fn current_plan_fixture(fixture: &str) -> String {
 
 #[test]
 fn current_state_binding_addresses_and_resolved_dependencies_round_trip() {
-    assert_eq!(StateFile::CURRENT_VERSION, 21);
+    assert_eq!(StateFile::CURRENT_VERSION, 22);
     let fixture = include_str!("fixtures/module_binding_wire_compat/carina.state.json");
     let original: Value = serde_json::from_str(fixture).expect("fixture must contain valid JSON");
     let decoded: StateFile = load_state(fixture).expect("fixture must pass the state version gate");
@@ -74,7 +74,7 @@ fn current_state_binding_addresses_and_resolved_dependencies_round_trip() {
     assert_eq!(
         carina_core::utils::pretty_with_newline(&decoded).unwrap(),
         fixture,
-        "format 21 must retain the exact state fixture bytes"
+        "format 22 must retain the exact state fixture bytes"
     );
     let reserialized = serde_json::to_value(&decoded).expect("fixture must re-serialize");
 

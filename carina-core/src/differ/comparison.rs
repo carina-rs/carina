@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use indexmap::IndexMap;
 
-use crate::explicit::{ExplicitFields, ExplicitProjection};
+use crate::explicit::{ExplicitFieldsView, ExplicitProjection};
 use crate::numeric::compare_int_float;
 use crate::provider::{InitializedProvider, NestedWriteOnlyRecord, ReferenceScope};
 use crate::references::{ReferenceOperand, ReferenceSide};
@@ -1555,7 +1555,7 @@ pub(crate) struct TypedAttr<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct SavedAttr<'a> {
     pub(crate) views: SavedValueViews<'a>,
-    pub(crate) authoring: &'a ExplicitFields,
+    pub(crate) authoring: &'a ExplicitFieldsView,
     pub(crate) origins: Option<&'a OperandOrigins>,
 }
 
@@ -2027,23 +2027,23 @@ impl AuthoredAttributeViews<'_> {
 /// authored value remains visible when desired omits it.
 pub(super) fn project_authored_attribute_views<'a, R: ReferenceEquality>(
     masked: &'a MaskedComparisonAttributes,
-    prev_explicit: Option<&ExplicitFields>,
+    prev_explicit: Option<&ExplicitFieldsView>,
     schema: Option<&ResourceSchema>,
     context: &ComparisonContext<'_, R>,
 ) -> AuthoredAttributeViews<'a> {
     let current = masked.current();
     let saved = masked.saved();
     let (removal_evidence, previously_authored_top_level_attributes) = match prev_explicit {
-        Some(ExplicitFields::Struct { children }) => (
+        Some(ExplicitFieldsView::Struct { children }) => (
             AuthoredRemovalEvidence::Recorded,
             children.keys().cloned().collect(),
         ),
         Some(
-            ExplicitFields::Leaf
-            | ExplicitFields::List { .. }
-            | ExplicitFields::ListElements { .. }
-            | ExplicitFields::WholeValue { .. }
-            | ExplicitFields::Unrecorded,
+            ExplicitFieldsView::Leaf
+            | ExplicitFieldsView::List { .. }
+            | ExplicitFieldsView::ListElements { .. }
+            | ExplicitFieldsView::WholeList { .. }
+            | ExplicitFieldsView::Unrecorded,
         )
         | None => (AuthoredRemovalEvidence::Unrecorded, Vec::new()),
     };
@@ -2090,7 +2090,7 @@ impl<'a> AttributeValueViews<'a> {
 
 pub(super) fn find_changed_attributes_with_ignores(
     values: AttributeValueViews<'_>,
-    prev_explicit: Option<&ExplicitFields>,
+    prev_explicit: Option<&ExplicitFieldsView>,
     schema: Option<&ResourceSchema>,
     ignore_changes: &ResolvedIgnoreChanges,
     context: &PlanningComparison<'_>,
@@ -2199,17 +2199,17 @@ pub(super) fn find_changed_attributes_with_ignores(
                         .unwrap_or_else(|| SavedValueViews::same(projected_value)),
                     origins: Some(&projected.saved_origins),
                     authoring: match prev_explicit {
-                        Some(ExplicitFields::Struct { children }) => {
-                            children.get(key).unwrap_or(&ExplicitFields::Unrecorded)
+                        Some(ExplicitFieldsView::Struct { children }) => {
+                            children.get(key).unwrap_or(&ExplicitFieldsView::Unrecorded)
                         }
-                        Some(authoring @ ExplicitFields::Unrecorded) => authoring,
+                        Some(authoring @ ExplicitFieldsView::Unrecorded) => authoring,
                         Some(
-                            ExplicitFields::Leaf
-                            | ExplicitFields::List { .. }
-                            | ExplicitFields::ListElements { .. }
-                            | ExplicitFields::WholeValue { .. },
+                            ExplicitFieldsView::Leaf
+                            | ExplicitFieldsView::List { .. }
+                            | ExplicitFieldsView::ListElements { .. }
+                            | ExplicitFieldsView::WholeList { .. },
                         )
-                        | None => &ExplicitFields::Unrecorded,
+                        | None => &ExplicitFieldsView::Unrecorded,
                     },
                 })
             }),
@@ -2332,7 +2332,7 @@ pub(super) fn find_changed_attributes(
     current: &BTreeMap<String, Value>,
     saved: Option<&BTreeMap<String, Value>>,
     nested_write_only: &NestedWriteOnlyRecord,
-    prev_explicit: Option<&ExplicitFields>,
+    prev_explicit: Option<&ExplicitFieldsView>,
     schema: Option<&ResourceSchema>,
     context: &PlanningComparison<'_>,
     observations: &ObservationComparison<'_>,

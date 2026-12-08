@@ -1,5 +1,5 @@
 //! Plan and apply reject v20 local state without rewriting its bytes.
-//! Destroy and refresh handle retyped bindings with v21 orphans.
+//! Destroy and refresh handle retyped bindings with v22 orphans.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -95,12 +95,12 @@ fn retyped_binding(command: &[&str]) {
 }
 
 #[test]
-fn destroy_retyped_binding_with_v21_orphan() {
+fn destroy_retyped_binding_with_v22_orphan() {
     retyped_binding(&["destroy", "--auto-approve", "."]);
 }
 
 #[test]
-fn refresh_retyped_binding_with_v21_orphan() {
+fn refresh_retyped_binding_with_v22_orphan() {
     retyped_binding(&["state", "refresh", "."]);
 }
 

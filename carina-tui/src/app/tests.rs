@@ -241,6 +241,13 @@ fn whole_value_list_uses_whole_value_detail_row() {
         "rules",
         Value::Concrete(ConcreteValue::List(vec![rule(None), rule(None)])),
     ));
+    let authored = carina_core::explicit::ExplicitFields::Struct {
+        children: to
+            .attributes
+            .iter()
+            .map(|(key, value)| (key.clone(), carina_core::explicit::build_from_value(value)))
+            .collect(),
+    };
     let mut plan = Plan::new();
     plan.add(Effect::Update {
         identifier: crate::fixture_applied_identifier("listener-id"),
@@ -248,19 +255,14 @@ fn whole_value_list_uses_whole_value_detail_row() {
         to,
         changed_attributes: vec!["rules".to_string()],
     });
+    let pending = carina_core::explicit::PendingRemovals::try_new([vec![
+        "rules".to_string(),
+        "description".to_string(),
+    ]])
+    .unwrap();
     let prev_explicit = HashMap::from([(
         id.clone(),
-        carina_core::explicit::ExplicitFields::Struct {
-            children: HashMap::from([(
-                "rules".to_string(),
-                carina_core::explicit::ExplicitFields::WholeValue {
-                    pending: carina_core::explicit::PendingPaths::try_new([vec![
-                        "description".to_string(),
-                    ]])
-                    .unwrap(),
-                },
-            )]),
-        },
+        carina_core::explicit::ExplicitFieldsView::new(&authored, Some(&pending)),
     )]);
 
     let rule_type = AttributeType::list(AttributeType::struct_(

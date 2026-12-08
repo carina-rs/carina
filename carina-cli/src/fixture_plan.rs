@@ -273,7 +273,7 @@ pub struct FixturePlan {
     /// `carina.state.json`. Forwarded to `format_plan` so server-side
     /// default fields the user never wrote do not surface in plan
     /// output (refs awscc#206).
-    pub prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    pub prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     /// Plan-scoped lineage of leaf nodes back to their composition
     /// call sites — surfaced here so fixture-based snapshot tests
     /// can render the composition-group header the same way the

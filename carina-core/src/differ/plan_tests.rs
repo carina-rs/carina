@@ -8,7 +8,7 @@ use crate::resource::PersistedDirectives;
 use indexmap::IndexMap;
 use std::collections::{BTreeMap, HashSet};
 
-use crate::explicit::{ExplicitFields, PendingPaths};
+use crate::explicit::ExplicitFieldsView;
 use crate::plan::{
     PlanErrorKind, PreventDestroyAction, PreventDestroySource, ReplacementCannotCoexistError,
     SchemaNotRegisteredError,
@@ -27,7 +27,7 @@ fn diff_test<P: crate::resource::StateValueLeaf>(
     desired: &Resource,
     current: &crate::resource::State<P>,
     saved: Option<&BTreeMap<String, crate::resource::SnapshotValue>>,
-    prev_explicit: Option<&ExplicitFields>,
+    prev_explicit: Option<&ExplicitFieldsView>,
     schema: Option<&ResourceSchema>,
 ) -> Diff {
     super::diff_test(
@@ -803,13 +803,13 @@ fn provider_ready<S: Clone, D: Clone + Default>(
     )
 }
 
-/// Build an `ExplicitFields::Struct` whose `Leaf` children record the
+/// Build an `ExplicitFieldsView::Struct` whose `Leaf` children record the
 /// top-level keys previously authored by the user.
-fn explicit_top_level(keys: &[&str]) -> ExplicitFields {
-    ExplicitFields::Struct {
+fn explicit_top_level(keys: &[&str]) -> ExplicitFieldsView {
+    ExplicitFieldsView::Struct {
         children: keys
             .iter()
-            .map(|k| ((*k).to_string(), ExplicitFields::Leaf))
+            .map(|k| ((*k).to_string(), ExplicitFieldsView::Leaf))
             .collect(),
     }
 }
@@ -968,16 +968,16 @@ fn nested_create_only_plan(
             )]),
         ),
     )]);
-    let mut config_children = HashMap::from([("mutable".to_string(), ExplicitFields::Leaf)]);
+    let mut config_children = HashMap::from([("mutable".to_string(), ExplicitFieldsView::Leaf)]);
     if authored_immutable {
-        config_children.insert("immutable".to_string(), ExplicitFields::Leaf);
+        config_children.insert("immutable".to_string(), ExplicitFieldsView::Leaf);
     }
     let prev_explicit = HashMap::from([(
         id,
-        ExplicitFields::Struct {
+        ExplicitFieldsView::Struct {
             children: HashMap::from([(
                 "config".to_string(),
-                ExplicitFields::Struct {
+                ExplicitFieldsView::Struct {
                     children: config_children,
                 },
             )]),
@@ -1025,7 +1025,7 @@ fn plan_nested_create_only_with_authoring(
     schema: crate::schema::ResourceSchema,
     desired_config: Value,
     current_config: Value,
-    authoring: ExplicitFields,
+    authoring: ExplicitFieldsView,
 ) -> Plan {
     let desired =
         Resource::new("example.Widget", "widget").with_attribute("config", desired_config);
@@ -1086,16 +1086,19 @@ fn authored_empty_struct_removes_nested_create_only_only_with_authoring_evidence
             Value::Concrete(ConcreteValue::String("authored-or-provider".into())),
         )])));
         let authoring = if recorded {
-            ExplicitFields::Struct {
+            ExplicitFieldsView::Struct {
                 children: HashMap::from([(
                     "config".to_string(),
-                    ExplicitFields::Struct {
-                        children: HashMap::from([("immutable".to_string(), ExplicitFields::Leaf)]),
+                    ExplicitFieldsView::Struct {
+                        children: HashMap::from([(
+                            "immutable".to_string(),
+                            ExplicitFieldsView::Leaf,
+                        )]),
                     },
                 )]),
             }
         } else {
-            ExplicitFields::Unrecorded
+            ExplicitFieldsView::Unrecorded
         };
         let plan = plan_nested_create_only_with_authoring(
             schema,
@@ -1154,11 +1157,11 @@ fn canonical_empty_nested_create_only_struct_does_not_replace_mutable_update() {
         ),
     ])));
     let current_config = nested_config("old", None);
-    let authoring = ExplicitFields::Struct {
+    let authoring = ExplicitFieldsView::Struct {
         children: HashMap::from([(
             "config".to_string(),
-            ExplicitFields::Struct {
-                children: HashMap::from([("mutable".to_string(), ExplicitFields::Leaf)]),
+            ExplicitFieldsView::Struct {
+                children: HashMap::from([("mutable".to_string(), ExplicitFieldsView::Leaf)]),
             },
         )]),
     };
@@ -2007,17 +2010,17 @@ fn server_default_struct_field_does_not_appear_in_diff() {
     );
 
     // prev_explicit reflects what the user wrote: lifecycle_configuration > rules
-    let prev_explicit = ExplicitFields::Struct {
+    let prev_explicit = ExplicitFieldsView::Struct {
         children: std::collections::HashMap::from([(
             "lifecycle_configuration".to_string(),
-            ExplicitFields::Struct {
+            ExplicitFieldsView::Struct {
                 children: std::collections::HashMap::from([(
                     "rules".to_string(),
-                    ExplicitFields::List {
-                        element: Box::new(ExplicitFields::Struct {
+                    ExplicitFieldsView::List {
+                        element: Box::new(ExplicitFieldsView::Struct {
                             children: std::collections::HashMap::from([(
                                 "id".to_string(),
-                                ExplicitFields::Leaf,
+                                ExplicitFieldsView::Leaf,
                             )]),
                         }),
                     },
@@ -2069,13 +2072,13 @@ fn nested_authored_field_removal_produces_update_patch_without_removed_field() {
         distribution_id,
         crate::test_support::snapshot_attributes(current_attrs),
     )]);
-    let prev_explicit = ExplicitFields::Struct {
+    let prev_explicit = ExplicitFieldsView::Struct {
         children: HashMap::from([(
             "distribution_config".to_string(),
-            ExplicitFields::Struct {
+            ExplicitFieldsView::Struct {
                 children: HashMap::from([
-                    ("enabled".to_string(), ExplicitFields::Leaf),
-                    ("web_acl_id".to_string(), ExplicitFields::Leaf),
+                    ("enabled".to_string(), ExplicitFieldsView::Leaf),
+                    ("web_acl_id".to_string(), ExplicitFieldsView::Leaf),
                 ]),
             },
         )]),
@@ -2144,11 +2147,11 @@ fn saved_server_default_nested_field_not_authored_remains_no_change() {
     ])));
     let current_attrs = HashMap::from([("lifecycle_configuration".to_string(), current_config)]);
     let current = existing_state(bucket_id, current_attrs.clone());
-    let prev_explicit = ExplicitFields::Struct {
+    let prev_explicit = ExplicitFieldsView::Struct {
         children: HashMap::from([(
             "lifecycle_configuration".to_string(),
-            ExplicitFields::Struct {
-                children: HashMap::from([("rule".to_string(), ExplicitFields::Leaf)]),
+            ExplicitFieldsView::Struct {
+                children: HashMap::from([("rule".to_string(), ExplicitFieldsView::Leaf)]),
             },
         )]),
     };
@@ -2205,14 +2208,14 @@ fn list_union_authoring_does_not_turn_provider_field_into_removal() {
         Resource::new("example.Listener", "listener").with_attribute("rules", desired_rules);
     let current_attrs = HashMap::from([("rules".to_string(), current_rules)]);
     let current = existing_state(resource_id, current_attrs.clone());
-    let prev_explicit = ExplicitFields::Struct {
+    let prev_explicit = ExplicitFieldsView::Struct {
         children: HashMap::from([(
             "rules".to_string(),
-            ExplicitFields::List {
-                element: Box::new(ExplicitFields::Struct {
+            ExplicitFieldsView::List {
+                element: Box::new(ExplicitFieldsView::Struct {
                     children: HashMap::from([
-                        ("port".to_string(), ExplicitFields::Leaf),
-                        ("description".to_string(), ExplicitFields::Leaf),
+                        ("port".to_string(), ExplicitFieldsView::Leaf),
+                        ("description".to_string(), ExplicitFieldsView::Leaf),
                     ]),
                 }),
             },
@@ -2260,18 +2263,18 @@ fn list_elements_authored_field_removal_produces_update_for_paired_element() {
         Resource::new("example.Listener", "listener").with_attribute("rules", desired_rules);
     let current_attrs = HashMap::from([("rules".to_string(), current_rules)]);
     let current = existing_state(resource_id, current_attrs.clone());
-    let prev_explicit = ExplicitFields::Struct {
+    let prev_explicit = ExplicitFieldsView::Struct {
         children: HashMap::from([(
             "rules".to_string(),
-            ExplicitFields::ListElements {
+            ExplicitFieldsView::ListElements {
                 elements: vec![
-                    ExplicitFields::Struct {
-                        children: HashMap::from([("port".to_string(), ExplicitFields::Leaf)]),
+                    ExplicitFieldsView::Struct {
+                        children: HashMap::from([("port".to_string(), ExplicitFieldsView::Leaf)]),
                     },
-                    ExplicitFields::Struct {
+                    ExplicitFieldsView::Struct {
                         children: HashMap::from([
-                            ("port".to_string(), ExplicitFields::Leaf),
-                            ("description".to_string(), ExplicitFields::Leaf),
+                            ("port".to_string(), ExplicitFieldsView::Leaf),
+                            ("description".to_string(), ExplicitFieldsView::Leaf),
                         ]),
                     },
                 ],
@@ -2279,7 +2282,7 @@ fn list_elements_authored_field_removal_produces_update_for_paired_element() {
         )]),
     };
 
-    let ExplicitFields::Struct { children } = &prev_explicit else {
+    let ExplicitFieldsView::Struct { children } = &prev_explicit else {
         unreachable!();
     };
     let effective_desired = crate::resource::merge_with_saved(
@@ -2350,8 +2353,8 @@ fn legacy_migrated_leaf_list_authoring_preserves_provider_nested_fields() {
         .with_attribute("rules", desired_rules.clone());
     let current_attrs = HashMap::from([("rules".to_string(), current_rules)]);
     let current = existing_state(resource_id, current_attrs.clone());
-    let prev_explicit = ExplicitFields::Struct {
-        children: HashMap::from([("rules".to_string(), ExplicitFields::Leaf)]),
+    let prev_explicit = ExplicitFieldsView::Struct {
+        children: HashMap::from([("rules".to_string(), ExplicitFieldsView::Leaf)]),
     };
 
     let result = diff_test(
@@ -2389,14 +2392,13 @@ fn whole_value_list_authoring_compares_and_sends_the_full_desired_list() {
         .with_attribute("rules", desired_rules.clone());
     let current_attrs = HashMap::from([("rules".to_string(), current_rules)]);
     let current = existing_state(resource_id, current_attrs.clone());
-    let prev_explicit = ExplicitFields::Struct {
-        children: HashMap::from([(
-            "rules".to_string(),
-            ExplicitFields::WholeValue {
-                pending: PendingPaths::try_new([vec!["description".to_string()]]).unwrap(),
-            },
-        )]),
-    };
+    let authored = crate::explicit::build_from_resource(&desired);
+    let pending = crate::explicit::PendingRemovals::try_new([vec![
+        "rules".to_string(),
+        "description".to_string(),
+    ]])
+    .unwrap();
+    let prev_explicit = ExplicitFieldsView::new(&authored, Some(&pending));
 
     let result = diff_test(
         &desired,
@@ -2414,7 +2416,7 @@ fn whole_value_list_authoring_compares_and_sends_the_full_desired_list() {
         ..
     } = result
     else {
-        panic!("WholeValue list authoring must compare the full list value");
+        panic!("WholeList list authoring must compare the full list value");
     };
     assert_eq!(changed_attributes, vec!["rules".to_string()]);
 
@@ -2493,14 +2495,15 @@ fn unchanged_dsl_after_writeback_pairs_raw_saved_list_without_phantom_removal() 
         None,
         &super::exact_comparison_context_for_tests(),
     );
-    let ExplicitFields::Struct { children } = &prior else {
+    let prior = ExplicitFieldsView::new(&prior.explicit, prior.pending_removals.as_ref());
+    let ExplicitFieldsView::Struct { children } = &prior else {
         panic!("expected resource-root Struct");
     };
-    let ExplicitFields::ListElements { elements } = &children["rules"] else {
+    let ExplicitFieldsView::ListElements { elements } = &children["rules"] else {
         panic!("expected stored-index-aligned ListElements");
     };
     assert_eq!(elements.len(), 3);
-    assert!(matches!(elements[2], ExplicitFields::Unrecorded));
+    assert!(matches!(elements[2], ExplicitFieldsView::Unrecorded));
 
     let current = State::existing(authored.id.clone(), saved_attributes.clone())
         .with_identifier(authored.id.identity_display().to_string());
@@ -2541,8 +2544,8 @@ fn migrated_leaf_authoring_for_map_preserves_provider_nested_fields() {
         Resource::new("example.Service", "service").with_attribute("settings", desired_settings);
     let current_attrs = HashMap::from([("settings".to_string(), current_settings)]);
     let current = existing_state(resource_id, current_attrs.clone());
-    let prev_explicit = ExplicitFields::Struct {
-        children: HashMap::from([("settings".to_string(), ExplicitFields::Leaf)]),
+    let prev_explicit = ExplicitFieldsView::Struct {
+        children: HashMap::from([("settings".to_string(), ExplicitFieldsView::Leaf)]),
     };
 
     let result = diff_test(
@@ -2597,13 +2600,13 @@ fn nested_reference_removal_updates_consumer_before_deleting_orphan() {
     .lift(&SchemaRegistry::new());
     let prev_explicit = HashMap::from([(
         distribution_id.clone(),
-        ExplicitFields::Struct {
+        ExplicitFieldsView::Struct {
             children: HashMap::from([(
                 "distribution_config".to_string(),
-                ExplicitFields::Struct {
+                ExplicitFieldsView::Struct {
                     children: HashMap::from([
-                        ("enabled".to_string(), ExplicitFields::Leaf),
-                        ("web_acl_id".to_string(), ExplicitFields::Leaf),
+                        ("enabled".to_string(), ExplicitFieldsView::Leaf),
+                        ("web_acl_id".to_string(), ExplicitFieldsView::Leaf),
                     ]),
                 },
             )]),
@@ -3651,10 +3654,10 @@ fn plan_converges_after_projection_empties_authored_top_level_struct() {
         &schemas,
         std::slice::from_ref(&desired),
     );
-    let prev_explicit = ExplicitFields::Struct {
+    let prev_explicit = ExplicitFieldsView::Struct {
         children: HashMap::from([(
             "config".to_string(),
-            ExplicitFields::Struct {
+            ExplicitFieldsView::Struct {
                 children: HashMap::new(),
             },
         )]),
@@ -3731,15 +3734,15 @@ fn plan_converges_after_projection_empties_authored_nested_struct() {
         &schemas,
         std::slice::from_ref(&desired),
     );
-    let prev_explicit = ExplicitFields::Struct {
+    let prev_explicit = ExplicitFieldsView::Struct {
         children: HashMap::from([(
             "settings".to_string(),
-            ExplicitFields::Struct {
+            ExplicitFieldsView::Struct {
                 children: HashMap::from([
-                    ("x".to_string(), ExplicitFields::Leaf),
+                    ("x".to_string(), ExplicitFieldsView::Leaf),
                     (
                         "config".to_string(),
-                        ExplicitFields::Struct {
+                        ExplicitFieldsView::Struct {
                             children: HashMap::new(),
                         },
                     ),
@@ -3809,11 +3812,11 @@ fn plan_still_removes_projected_non_empty_authored_struct() {
         &schemas,
         std::slice::from_ref(&desired),
     );
-    let prev_explicit = ExplicitFields::Struct {
+    let prev_explicit = ExplicitFieldsView::Struct {
         children: HashMap::from([(
             "config".to_string(),
-            ExplicitFields::Struct {
-                children: HashMap::from([("label".to_string(), ExplicitFields::Leaf)]),
+            ExplicitFieldsView::Struct {
+                children: HashMap::from([("label".to_string(), ExplicitFieldsView::Leaf)]),
             },
         )]),
     };

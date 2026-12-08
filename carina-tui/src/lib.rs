@@ -34,7 +34,7 @@ use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{ExecutableCommand, execute};
 use ratatui::prelude::*;
 
-use carina_core::explicit::ExplicitFields;
+use carina_core::explicit::ExplicitFieldsView;
 use carina_core::module::FileSignature;
 #[cfg(test)]
 use carina_core::plan::Plan;
@@ -235,7 +235,7 @@ impl std::error::Error for TuiError {
 pub fn run<S: Clone, V: carina_core::resource::PlanValueKind>(
     display: carina_core::detail_rows::PlanDisplay<'_, S, V>,
     schemas: &SchemaRegistry,
-    prev_explicit: Option<&HashMap<ResourceId, ExplicitFields>>,
+    prev_explicit: Option<&HashMap<ResourceId, ExplicitFieldsView>>,
     provider: &ProviderRouter,
 ) -> Result<(), TuiError> {
     let mut app = App::from_display(display, schemas, prev_explicit, provider)
@@ -256,7 +256,7 @@ fn app_for_run(
     plan: &Plan,
     schemas: &SchemaRegistry,
     historical_display: &carina_core::detail_rows::HistoricalDisplayAttributes,
-    prev_explicit: Option<&HashMap<ResourceId, ExplicitFields>>,
+    prev_explicit: Option<&HashMap<ResourceId, ExplicitFieldsView>>,
     provider: &ProviderRouter,
     comparisons: carina_core::detail_rows::DetailComparisons<'_>,
 ) -> Result<App, TuiError> {

@@ -1,5 +1,5 @@
 {
-  "version": 21,
+  "version": 22,
   "exports_version": 1,
   "serial": 1,
   "lineage": "test-lineage-deferred-for-with-unrelated-delete",
