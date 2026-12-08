@@ -97,7 +97,7 @@ fn observed_secret_nested_divergence_renders_changed_and_unchanged_marks() {
         crate::output_style::ColorMode::Plain,
         &plan,
         &PlanChangeSummary::new(
-            &plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
@@ -157,7 +157,7 @@ fn format_plan_for_test<S: Clone, D: HistoricalDisplaySource<S> + ?Sized>(
         plan,
     )
     .expect("fixture mock inputs must be valid");
-    let plan = crate::test_support::admit_fixture_plan(plan, schemas);
+    let plan = crate::test_support::classify_fixture_plan(plan, schemas);
     format_plan_with_delete_instances(
         color_mode,
         &plan,
@@ -270,9 +270,9 @@ fn test_print_plan_with_external_dependency_does_not_panic() {
     // Should not panic
     print_plan(
         color_mode,
-        &crate::test_support::admit_fixture_plan(&plan, None),
+        &crate::test_support::classify_fixture_plan(&plan, None),
         &PlanChangeSummary::new(
-            &plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
@@ -319,7 +319,7 @@ fn apply_plan_displays_missing_persisted_destroy_dependency_warning() {
         color_mode,
         &plan,
         &PlanChangeSummary::new(
-            &plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
@@ -357,9 +357,9 @@ fn test_print_plan_with_internal_dependency_does_not_panic() {
     // Should not panic
     print_plan(
         color_mode,
-        &crate::test_support::admit_fixture_plan(&plan, None),
+        &crate::test_support::classify_fixture_plan(&plan, None),
         &PlanChangeSummary::new(
-            &plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
@@ -396,8 +396,9 @@ fn build_plan_tree(
     HashMap<usize, String>,
     HashMap<usize, String>,
 ) {
-    let graph = build_dependency_graph(plan);
-    let (roots, dependents) = build_single_parent_tree(plan, &graph);
+    let classified = carina_core::classified_plan::ClassifiedPlan::for_test_plan(plan);
+    let graph = build_dependency_graph(&classified);
+    let (roots, dependents) = build_single_parent_tree(&graph);
     (roots, dependents, graph.effect_bindings, graph.effect_types)
 }
 
@@ -905,9 +906,9 @@ fn test_print_plan_compact_does_not_panic() {
     // Should not panic
     print_plan(
         color_mode,
-        &crate::test_support::admit_fixture_plan(&plan, None),
+        &crate::test_support::classify_fixture_plan(&plan, None),
         &PlanChangeSummary::new(
-            &plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
@@ -951,9 +952,9 @@ fn test_print_plan_compact_with_anonymous_resources() {
     // Should not panic; anonymous resources should show hints
     print_plan(
         color_mode,
-        &crate::test_support::admit_fixture_plan(&plan, None),
+        &crate::test_support::classify_fixture_plan(&plan, None),
         &PlanChangeSummary::new(
-            &plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
@@ -1087,7 +1088,7 @@ fn test_deferred_create_renders_deferred_until_apply_marker() {
         color_mode,
         &plan,
         &PlanChangeSummary::new(
-            &plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
@@ -1265,7 +1266,7 @@ fn test_deferred_replace_renders_top_level() {
         color_mode,
         &plan,
         &PlanChangeSummary::new(
-            &plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
@@ -1316,7 +1317,7 @@ fn test_deferred_replace_renders_dependent_children() {
         color_mode,
         &plan,
         &PlanChangeSummary::new(
-            &plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
@@ -1356,7 +1357,7 @@ fn test_deferred_replace_keeps_unrelated_same_type_delete() {
         color_mode,
         &plan,
         &PlanChangeSummary::new(
-            &plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
@@ -1981,7 +1982,7 @@ fn plan_summary_carries_the_exact_export_changes_rendered_by_text_output() {
         )),
     }];
     let summary = PlanChangeSummary::new(
-        &plan,
+        &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
         &export_changes,
         &crate::plan_summary::resolved_deferred_for_for_test([]),
         &[],
@@ -2149,7 +2150,13 @@ fn delete_pretty_attribute_does_not_strike_indentation() {
 
     let mut out = String::new();
     // Non-empty `attr_prefix` so continuation lines have a real indent.
-    render_detail_row(color_mode, &mut out, &row, &effect, "    ");
+    render_detail_row_value(
+        color_mode,
+        &mut out,
+        &row,
+        matches!(effect, Effect::Delete { .. }),
+        "    ",
+    );
 
     // A style that opens on one line and resets on a later line keeps
     // strikethrough/red active across the intervening newline(s), so
@@ -2222,7 +2229,13 @@ fn forcing_changed_uses_plain_green_cli_value() {
     };
 
     let mut out = String::new();
-    render_detail_row(color_mode, &mut out, &row, &effect, "  ");
+    render_detail_row_value(
+        color_mode,
+        &mut out,
+        &row,
+        matches!(effect, Effect::Delete { .. }),
+        "  ",
+    );
 
     assert!(
         out.contains("\u{1b}[32m'new'\u{1b}[0m"),
@@ -2258,7 +2271,13 @@ fn forcing_changed_multiline_green_style_does_not_cross_newline() {
     };
 
     let mut out = String::new();
-    render_detail_row(color_mode, &mut out, &row, &effect, "  ");
+    render_detail_row_value(
+        color_mode,
+        &mut out,
+        &row,
+        matches!(effect, Effect::Delete { .. }),
+        "  ",
+    );
 
     assert!(
         !out.contains("\u{1b}[32m\n"),
@@ -2294,7 +2313,13 @@ fn string_list_diff_renders_preformatted_literals_without_adding_quotes() {
     };
 
     let mut out = String::new();
-    render_detail_row(color_mode, &mut out, &row, &effect, "");
+    render_detail_row_value(
+        color_mode,
+        &mut out,
+        &row,
+        matches!(effect, Effect::Delete { .. }),
+        "",
+    );
 
     assert!(
         strip_ansi(&out).contains("  + 'a'\n"),
@@ -2412,7 +2437,7 @@ fn module_children_render_with_tree_connectors() {
         color_mode,
         &plan,
         &PlanChangeSummary::new(
-            &plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
@@ -2469,7 +2494,7 @@ fn module_child_connector_gutter_extends_through_nested_dependents() {
         color_mode,
         &plan,
         &PlanChangeSummary::new(
-            &plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
@@ -2525,7 +2550,7 @@ fn module_group_with_only_suppressed_move_does_not_emit_orphan_gutter() {
         &plan,
     )
     .expect("fixture mock inputs must be valid");
-    let admitted_plan = crate::test_support::admit_fixture_plan(&plan, None);
+    let admitted_plan = crate::test_support::classify_fixture_plan(&plan, None);
     let mut ctx = TreeRenderContext {
         out: format!(
             "{}\n",
@@ -2540,6 +2565,7 @@ fn module_group_with_only_suppressed_move_does_not_emit_orphan_gutter() {
             &admitted_plan,
             &historical_display,
             carina_core::detail_rows::DetailComparisons::RecordedEffects,
+            carina_core::detail_rows::OtherChanges::Present,
         ),
         dependents: HashMap::new(),
         replacement_create_info: HashMap::new(),
@@ -2625,7 +2651,7 @@ fn resource_with_only_suppressed_move_dependent_does_not_emit_orphan_gutter() {
         &plan,
     )
     .expect("fixture mock inputs must be valid");
-    let admitted_plan = crate::test_support::admit_fixture_plan(&plan, None);
+    let admitted_plan = crate::test_support::classify_fixture_plan(&plan, None);
     let mut ctx = TreeRenderContext {
         out: String::new(),
         printed: HashSet::new(),
@@ -2633,6 +2659,7 @@ fn resource_with_only_suppressed_move_dependent_does_not_emit_orphan_gutter() {
             &admitted_plan,
             &historical_display,
             carina_core::detail_rows::DetailComparisons::RecordedEffects,
+            carina_core::detail_rows::OtherChanges::Present,
         ),
         dependents: HashMap::from([(0, vec![1])]),
         replacement_create_info: HashMap::new(),

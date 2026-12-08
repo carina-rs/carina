@@ -1,0 +1,32 @@
+{
+  "version": 3,
+  "states": {},
+  "data_sources": {
+    "iam.Roles.q": {
+      "names": [
+        "n1",
+        "n2"
+      ]
+    },
+    "iam.Roles.q2": {
+      "names": [
+        "chain"
+      ]
+    },
+    "iam.Roles.later": {
+      "names": [
+        "later"
+      ]
+    },
+    "test.PlanOutputs.q": {
+      "public_result": "visible-output",
+      "token": "placeholder"
+    },
+    "iam.Roles.m_1810043440900010.q": {
+      "names": [
+        "n1",
+        "n2"
+      ]
+    }
+  }
+}

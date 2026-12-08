@@ -1,0 +1,21 @@
+---
+source: carina-cli/tests/completed_read_display_e2e.rs
+assertion_line: 152
+expression: text
+---
+Execution Plan:
+
+  + mock.test.resource r
+      name: 'a'
+      identifier: (known after apply)
+        │
+        └─ <= mock.iam.Roles later (data source)
+              name_regex: r.identifier
+
+Data sources read during plan:
+
+  <= mock.iam.Roles q
+      name_regex: 'a'
+      names: ['n1', 'n2']
+
+Plan: 1 to read, 1 to add, 0 to change, 0 to destroy.

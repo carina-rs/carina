@@ -1,17 +1,18 @@
 //! Application state for the TUI plan viewer
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use carina_core::classified_plan::{ClassifiedPlan, PlanAction, PlanActions};
 use carina_core::detail_rows::{
-    DetailLevel, DetailRow, HistoricalDisplayAttributes, PlanDisplay,
-    delete_identifier_fallback_row,
+    DetailLevel, DetailRow, HistoricalDisplayAttributes, OtherChanges, PlanDisplay,
 };
-use carina_core::effect::Effect;
 use carina_core::explicit::ExplicitFields;
-use carina_core::plan::{Plan, PlanSummary, ReplaceDisplayInfo};
+#[cfg(test)]
+use carina_core::plan::Plan;
+use carina_core::plan::{PlanSummary, ReplaceDisplayInfo};
 use carina_core::plan_tree::{
-    build_dependency_graph_from_effects, build_single_parent_tree_from_effects,
-    deferred_for_detail_rows, deferred_for_display_name, deferred_for_verb, extract_compact_hint,
+    build_dependency_graph_from_actions, build_single_parent_tree, deferred_for_detail_rows,
+    deferred_for_display_name, deferred_for_verb, extract_compact_hint,
 };
 use carina_core::provider::{HostResult, ProviderRouter};
 use carina_core::resource::ResourceId;
@@ -105,10 +106,12 @@ impl App {
         let historical_display = HistoricalDisplayAttributes::for_test_plan(plan);
         let (schemas, provider) = carina_core::provider::comparison_fixture_for_test(
             schemas,
-            plan.effects().iter().map(Effect::resource_id),
+            plan.effects()
+                .iter()
+                .map(carina_core::effect::Effect::resource_id),
         );
         Self::new(
-            &plan.clone().admit(&schemas).unwrap(),
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(plan),
             &schemas,
             &historical_display,
             None,
@@ -116,43 +119,45 @@ impl App {
             carina_core::detail_rows::DetailComparisons::Planning(
                 &carina_core::references::prepare_empty_for_tests(),
             ),
+            OtherChanges::Present,
         )
         .expect("test plan display must resolve every comparison")
     }
 
     pub fn new(
-        plan: &carina_core::plan::AdmittedPlan,
+        plan: &ClassifiedPlan,
         schemas: &SchemaRegistry,
         historical_display: &HistoricalDisplayAttributes,
         prev_explicit: Option<&HashMap<ResourceId, ExplicitFields>>,
         provider: &ProviderRouter,
         comparisons: carina_core::detail_rows::DetailComparisons<'_>,
+        other_changes: OtherChanges,
     ) -> HostResult<Self> {
         Self::from_display(
-            PlanDisplay::unprepared(plan, historical_display, comparisons),
+            PlanDisplay::unprepared(plan, historical_display, comparisons, other_changes),
             schemas,
             prev_explicit,
             provider,
         )
     }
 
-    pub fn from_display<S, V: carina_core::resource::PlanValueKind>(
+    pub fn from_display<S: Clone, V: carina_core::resource::PlanValueKind>(
         display: PlanDisplay<'_, S, V>,
         schemas: &SchemaRegistry,
         prev_explicit: Option<&HashMap<ResourceId, ExplicitFields>>,
         provider: &ProviderRouter,
     ) -> HostResult<Self> {
+        let show_completed_reads = display.has_changes();
         let plan = display.plan();
         let replacement_display: Vec<_> = plan.replace_display_info().collect();
         let replacement_create_info: HashMap<_, _> = replacement_display
             .iter()
             .map(|metadata| (metadata.create_idx, *metadata))
             .collect();
-        let effects = display.effects();
+        let effects = display.actions();
         let nodes = effects
-            .iter()
-            .enumerate()
-            .map(|(idx, _effect)| {
+            .indexed()
+            .map(|(idx, _)| {
                 effect_to_node(
                     &display,
                     idx,
@@ -161,16 +166,24 @@ impl App {
                     prev_explicit,
                     provider,
                 )
+                .map(|node| (idx, node))
             })
-            .collect::<HostResult<Vec<_>>>()?;
-        Ok(Self::from_nodes(plan, effects, nodes, replacement_display))
+            .collect::<HostResult<BTreeMap<_, _>>>()?;
+        Ok(Self::from_nodes(
+            plan,
+            effects,
+            nodes,
+            replacement_display,
+            show_completed_reads,
+        ))
     }
 
-    fn from_nodes<S, V: carina_core::resource::PlanValueKind>(
-        plan: &Plan<S, V>,
-        effects: &[Effect<S, V>],
-        mut nodes: Vec<TreeNode>,
+    fn from_nodes<S: Clone, V: carina_core::resource::PlanValueKind>(
+        plan: &ClassifiedPlan<S, V>,
+        effects: &PlanActions<S, V>,
+        mut nodes: BTreeMap<usize, TreeNode>,
         replacement_display: Vec<ReplaceDisplayInfo<'_>>,
+        show_completed_reads: bool,
     ) -> Self {
         let replacement_delete_indices: HashSet<_> = replacement_display
             .iter()
@@ -181,7 +194,6 @@ impl App {
             .map(|metadata| (metadata.create_idx, *metadata))
             .collect();
         let plan_summary = plan.summary();
-        let summary = format!("{}", plan_summary);
 
         // Build tree structure from dependency analysis
         build_tree_structure(plan, effects, &mut nodes);
@@ -189,29 +201,65 @@ impl App {
         // Shorten effect labels: strip provider prefix, use binding or compact hint
         shorten_effect_labels(effects, &mut nodes);
 
-        let mut suppressed: HashSet<usize> = HashSet::new();
+        let mut suppressed = HashSet::new();
 
         // Suppress Move nodes when an Update exists for the same target,
         // matching CLI behavior (the move info is shown as annotation on Update).
         let update_or_replace_targets: HashSet<ResourceId> = effects
-            .iter()
-            .enumerate()
+            .indexed()
             .filter_map(|(idx, e)| match e {
-                Effect::Update { to, .. } => Some(to.id.clone()),
-                Effect::Create(r) if replacement_create_info.contains_key(&idx) => {
+                PlanAction::Update {
+                    to,
+                    from: _,
+                    identifier: _,
+                    changed_attributes: _,
+                } => Some(to.id.clone()),
+                PlanAction::Create(r) if replacement_create_info.contains_key(&idx) => {
                     Some(r.id.clone())
                 }
-                Effect::Read { .. }
-                | Effect::Create(_)
-                | Effect::ResumeCreate { .. }
-                | Effect::Delete { .. }
-                | Effect::Import { .. }
-                | Effect::Remove { .. }
-                | Effect::Move { .. }
-                | Effect::ReleaseListKeys { .. }
-                | Effect::Wait { .. }
-                | Effect::DeferredCreate(_)
-                | Effect::DeferredReplace(_) => None,
+                PlanAction::DeferredRead { resource: _ }
+                | PlanAction::Create(_)
+                | PlanAction::ResumeCreate {
+                    resource: _,
+                    started_at: _,
+                }
+                | PlanAction::Delete {
+                    id: _,
+                    identifier: _,
+                    generation: _,
+                    directives: _,
+                    binding: _,
+                    dependencies: _,
+                    explicit_dependencies: _,
+                    blocked_by_updates: _,
+                }
+                | PlanAction::Import {
+                    id: _,
+                    identifier: _,
+                }
+                | PlanAction::Remove { id: _ }
+                | PlanAction::Move {
+                    from: _,
+                    to: _,
+                    origin: _,
+                }
+                | PlanAction::ReleaseListKeys {
+                    id: _,
+                    attribute: _,
+                    key_field: _,
+                    keys: _,
+                }
+                | PlanAction::Wait {
+                    id: _,
+                    target_id: _,
+                    until: _,
+                    until_surface: _,
+                    timeout: _,
+                    interval: _,
+                    explicit_dependencies: _,
+                }
+                | PlanAction::DeferredCreate(_)
+                | PlanAction::DeferredReplace(_) => None,
             })
             .collect();
 
@@ -219,10 +267,13 @@ impl App {
 
         suppressed.extend(
             effects
-                .iter()
-                .enumerate()
+                .indexed()
                 .filter_map(|(i, e)| {
-                    if let Effect::Move { to, .. } = e
+                    if let PlanAction::Move {
+                        to,
+                        from: _,
+                        origin: _,
+                    } = e
                         && update_or_replace_targets.contains(to)
                     {
                         return Some(i);
@@ -232,35 +283,80 @@ impl App {
                 .collect::<HashSet<_>>(),
         );
 
-        if !suppressed.is_empty() {
-            // Build old→new index mapping for remapping parent/children references
-            let index_map: Vec<Option<usize>> = {
-                let mut map = Vec::with_capacity(nodes.len());
-                let mut new_idx = 0usize;
-                for old_idx in 0..nodes.len() {
-                    if suppressed.contains(&old_idx) {
-                        map.push(None);
-                    } else {
-                        map.push(Some(new_idx));
-                        new_idx += 1;
-                    }
-                }
-                map
-            };
+        nodes.retain(|idx, _| !suppressed.contains(idx));
+        // Map original effect indices to the final contiguous display indices.
+        let index_map: HashMap<_, _> = nodes
+            .keys()
+            .enumerate()
+            .map(|(new_idx, &old_idx)| (old_idx, new_idx))
+            .collect();
+        let mut nodes: Vec<_> = nodes
+            .into_values()
+            .map(|mut node| {
+                node.parent = node.parent.and_then(|p| index_map.get(&p).copied());
+                node.children = node
+                    .children
+                    .into_iter()
+                    .filter_map(|c| index_map.get(&c).copied())
+                    .collect();
+                node
+            })
+            .collect();
 
-            let mut old_idx = 0;
-            nodes.retain(|_| {
-                let keep = !suppressed.contains(&old_idx);
-                old_idx += 1;
-                keep
+        if show_completed_reads && !plan.completed_reads().is_empty() {
+            let header = nodes.len();
+            let children = (header + 1..header + 1 + plan.completed_reads().len()).collect();
+            nodes.push(TreeNode {
+                effect_label: "Data sources read during plan:".to_string(),
+                resource_type: "Data sources read during plan:".to_string(),
+                name_part: String::new(),
+                symbol: String::new(),
+                kind: EffectKind::Read,
+                detail_rows: Vec::new(),
+                children,
+                depth: 0,
+                parent: None,
             });
-
-            for node in &mut nodes {
-                node.parent = node.parent.and_then(|p| index_map[p]);
-                node.children = node.children.iter().filter_map(|&c| index_map[c]).collect();
+            for read in plan.completed_reads() {
+                nodes.push(TreeNode {
+                    effect_label: read.id().human().to_string(),
+                    resource_type: read.id().display_type(),
+                    name_part: read.id().identity_display().to_string(),
+                    symbol: "<=".to_string(),
+                    kind: EffectKind::Read,
+                    detail_rows: read.detail_rows(DetailLevel::Full),
+                    children: Vec::new(),
+                    depth: 1,
+                    parent: Some(header),
+                });
             }
         }
+        Self::from_final_nodes(nodes, plan_summary)
+    }
 
+    pub fn from_state_inventory(
+        inventory: carina_core::detail_rows::StateInventoryDisplay,
+    ) -> Self {
+        let summary = inventory.summary();
+        let nodes = inventory
+            .rows
+            .into_iter()
+            .map(|row| TreeNode {
+                effect_label: format!("{} {}", row.resource_type, row.name),
+                resource_type: row.resource_type,
+                name_part: row.name,
+                symbol: "<=".to_string(),
+                kind: EffectKind::Read,
+                detail_rows: row.details,
+                children: row.children,
+                depth: row.depth,
+                parent: row.parent,
+            })
+            .collect();
+        Self::from_final_nodes(nodes, summary)
+    }
+
+    fn from_final_nodes(nodes: Vec<TreeNode>, plan_summary: PlanSummary) -> Self {
         let mut list_state = ListState::default();
         if !nodes.is_empty() {
             list_state.select(Some(0));
@@ -269,7 +365,7 @@ impl App {
             nodes,
             selected: 0,
             list_state,
-            summary,
+            summary: plan_summary.to_string(),
             plan_summary,
             focused_panel: FocusedPanel::Tree,
             detail_scroll: 0,
@@ -687,18 +783,18 @@ impl App {
 /// - Builds forward/reverse dependency maps from `ResourceRef` attributes
 /// - Assigns each resource a single parent (shallowest dependency)
 /// - Sorts siblings by `(resource_type, binding_name, effect_index)`
-fn build_tree_structure<S, V: carina_core::resource::PlanValueKind>(
-    plan: &Plan<S, V>,
-    effects: &[Effect<S, V>],
-    nodes: &mut [TreeNode],
+fn build_tree_structure<S: Clone, V: carina_core::resource::PlanValueKind>(
+    plan: &ClassifiedPlan<S, V>,
+    effects: &PlanActions<S, V>,
+    nodes: &mut BTreeMap<usize, TreeNode>,
 ) {
     if nodes.is_empty() {
         return;
     }
 
     // Build dependency graph and single-parent tree using shared logic
-    let graph = build_dependency_graph_from_effects(effects, plan.replace_display_info());
-    let (roots, dependents) = build_single_parent_tree_from_effects(effects, &graph);
+    let graph = build_dependency_graph_from_actions(effects.indexed(), plan.replace_display_info());
+    let (roots, dependents) = build_single_parent_tree(&graph);
 
     // Step 3: Compute depth and parent/children relationships via DFS
     fn assign_tree(
@@ -706,12 +802,13 @@ fn build_tree_structure<S, V: carina_core::resource::PlanValueKind>(
         depth: usize,
         parent: Option<usize>,
         dependents: &HashMap<usize, Vec<usize>>,
-        nodes: &mut [TreeNode],
+        nodes: &mut BTreeMap<usize, TreeNode>,
     ) {
-        nodes[idx].depth = depth;
-        nodes[idx].parent = parent;
+        let node = nodes.get_mut(&idx).expect("action has a tree node");
+        node.depth = depth;
+        node.parent = parent;
         let children = dependents.get(&idx).cloned().unwrap_or_default();
-        nodes[idx].children = children.clone();
+        node.children = children.clone();
         for child in children {
             assign_tree(child, depth + 1, Some(idx), dependents, nodes);
         }
@@ -727,10 +824,11 @@ fn build_tree_structure<S, V: carina_core::resource::PlanValueKind>(
 
 /// Shorten effect labels: strip provider prefix and use binding name or compact hint.
 fn shorten_effect_labels<S, V: carina_core::resource::PlanValueKind>(
-    effects: &[Effect<S, V>],
-    nodes: &mut [TreeNode],
+    effects: &PlanActions<S, V>,
+    nodes: &mut BTreeMap<usize, TreeNode>,
 ) {
-    for (idx, effect) in effects.iter().enumerate() {
+    for (idx, effect) in effects.indexed() {
+        let node = nodes.get_mut(&idx).expect("action has a tree node");
         // carina#3181 PR D: `Effect` payloads are typestate structs;
         // reach them through the shared `ResourceLike` view.
         let resource = effect.as_resource_ref();
@@ -746,9 +844,19 @@ fn shorten_effect_labels<S, V: carina_core::resource::PlanValueKind>(
                     .unwrap_or_else(|| r.id().identity_display().to_string())
             } else {
                 // For anonymous resources, try to extract a compact hint
-                let parent_binding = nodes[idx].parent.and_then(|p_idx| {
+                let parent_binding = node.parent.and_then(|p_idx| {
                     let p_effect = &effects[p_idx];
-                    if let Effect::Delete { binding, .. } = p_effect {
+                    if let PlanAction::Delete {
+                        binding,
+                        id: _,
+                        identifier: _,
+                        generation: _,
+                        directives: _,
+                        dependencies: _,
+                        explicit_dependencies: _,
+                        blocked_by_updates: _,
+                    } = p_effect
+                    {
                         return binding.as_ref().map(ToString::to_string);
                     }
                     p_effect
@@ -767,25 +875,34 @@ fn shorten_effect_labels<S, V: carina_core::resource::PlanValueKind>(
                 origin.append_display_suffix(&mut name_part);
             }
 
-            nodes[idx].resource_type = display_type.clone();
-            nodes[idx].name_part = name_part.clone();
-            nodes[idx].effect_label = format!("{} {}", display_type, name_part);
-        } else if let Effect::Move { to, .. } = effect {
+            node.resource_type = display_type.clone();
+            node.name_part = name_part.clone();
+            node.effect_label = format!("{} {}", display_type, name_part);
+        } else if let PlanAction::Move {
+            to,
+            from: _,
+            origin: _,
+        } = effect
+        {
             let display_type = to.display_type();
             let mut name_part = to.identity_str().to_string();
             if let Some(origin) = effect.loop_origin() {
                 name_part.push_str("  ");
                 origin.append_display_suffix(&mut name_part);
-                nodes[idx].effect_label.push_str("  ");
-                origin.append_display_suffix(&mut nodes[idx].effect_label);
+                node.effect_label.push_str("  ");
+                origin.append_display_suffix(&mut node.effect_label);
             }
-            nodes[idx].resource_type = display_type.clone();
-            nodes[idx].name_part = name_part;
-        } else if let Effect::Delete {
+            node.resource_type = display_type.clone();
+            node.name_part = name_part;
+        } else if let PlanAction::Delete {
             id,
             identifier,
             generation,
-            ..
+            directives: _,
+            binding: _,
+            dependencies: _,
+            explicit_dependencies: _,
+            blocked_by_updates: _,
         } = effect
         {
             let display_type = id.display_type();
@@ -797,14 +914,14 @@ fn shorten_effect_labels<S, V: carina_core::resource::PlanValueKind>(
             } else {
                 id.identity_str().to_string()
             };
-            nodes[idx].resource_type = display_type.clone();
-            nodes[idx].name_part = name_part.clone();
-            nodes[idx].effect_label = format!("{} {}", display_type, name_part);
+            node.resource_type = display_type.clone();
+            node.name_part = name_part.clone();
+            node.effect_label = format!("{} {}", display_type, name_part);
         }
     }
 }
 
-fn effect_to_node<S, V: carina_core::resource::PlanValueKind>(
+fn effect_to_node<S: Clone, V: carina_core::resource::PlanValueKind>(
     display: &PlanDisplay<'_, S, V>,
     index: usize,
     schemas: &SchemaRegistry,
@@ -822,8 +939,8 @@ fn effect_to_node<S, V: carina_core::resource::PlanValueKind>(
         )?
         .into_owned();
     let plan = display.plan();
-    let effect = &display.effects()[index];
-    if let Effect::Remove { id } = effect {
+    let effect = &display.actions()[index];
+    if let PlanAction::Remove { id } = effect {
         detail_rows.extend(
             plan.abandoned_deposed_generations()
                 .filter(|(abandoned_id, _)| *abandoned_id == id)
@@ -834,7 +951,7 @@ fn effect_to_node<S, V: carina_core::resource::PlanValueKind>(
     }
 
     Ok(match effect {
-        Effect::Read { resource } => TreeNode {
+        PlanAction::DeferredRead { resource } => TreeNode {
             effect_label: format!("{}", resource.id.human()),
             resource_type: resource.id.display_type(),
             name_part: resource.id.identity_display().to_string(),
@@ -845,13 +962,13 @@ fn effect_to_node<S, V: carina_core::resource::PlanValueKind>(
             depth: 0,
             parent: None,
         },
-        Effect::Create(resource) => TreeNode {
+        PlanAction::Create(resource) => TreeNode {
             effect_label: format!("{}", resource.id.human()),
             resource_type: resource.id.display_type(),
             name_part: resource.id.identity_display().to_string(),
             symbol: replacement_info
                 .map(|metadata| {
-                    Effect::replace_display_glyph(metadata.create_before_destroy).to_string()
+                    PlanAction::replace_display_glyph(metadata.create_before_destroy).to_string()
                 })
                 .unwrap_or_else(|| effect.display_glyph().to_string()),
             kind: if replacement_info.is_some() {
@@ -864,7 +981,7 @@ fn effect_to_node<S, V: carina_core::resource::PlanValueKind>(
             depth: 0,
             parent: None,
         },
-        Effect::ResumeCreate {
+        PlanAction::ResumeCreate {
             resource,
             started_at,
         } => TreeNode {
@@ -881,7 +998,12 @@ fn effect_to_node<S, V: carina_core::resource::PlanValueKind>(
             depth: 0,
             parent: None,
         },
-        Effect::Update { to, .. } => {
+        PlanAction::Update {
+            to,
+            from: _,
+            identifier: _,
+            changed_attributes: _,
+        } => {
             let id = &to.id;
             TreeNode {
                 effect_label: format!("{}", id.human()),
@@ -895,15 +1017,20 @@ fn effect_to_node<S, V: carina_core::resource::PlanValueKind>(
                 parent: None,
             }
         }
-        Effect::Delete {
+        PlanAction::Delete {
             id,
             identifier,
             generation,
-            ..
+            directives: _,
+            binding: _,
+            dependencies: _,
+            explicit_dependencies: _,
+            blocked_by_updates: _,
         } => {
             let mut detail_rows = detail_rows;
             if detail_rows.is_empty()
-                && let Some(row) = delete_identifier_fallback_row(effect)
+                && let Some(row) =
+                    carina_core::detail_rows::action_delete_identifier_fallback_row(effect)
             {
                 detail_rows.push(row);
             }
@@ -926,7 +1053,7 @@ fn effect_to_node<S, V: carina_core::resource::PlanValueKind>(
                 parent: None,
             }
         }
-        Effect::Import { id, .. } => TreeNode {
+        PlanAction::Import { id, identifier: _ } => TreeNode {
             effect_label: format!("{}", id.human()),
             resource_type: id.display_type(),
             name_part: id.identity_str().to_string(),
@@ -937,7 +1064,7 @@ fn effect_to_node<S, V: carina_core::resource::PlanValueKind>(
             depth: 0,
             parent: None,
         },
-        Effect::Remove { id } => TreeNode {
+        PlanAction::Remove { id } => TreeNode {
             effect_label: format!("{}", id.human()),
             resource_type: id.display_type(),
             name_part: id.identity_str().to_string(),
@@ -956,7 +1083,11 @@ fn effect_to_node<S, V: carina_core::resource::PlanValueKind>(
             depth: 0,
             parent: None,
         },
-        Effect::Move { from, to, .. } => TreeNode {
+        PlanAction::Move {
+            from,
+            to,
+            origin: _,
+        } => TreeNode {
             effect_label: format!("{} -> {}", from.human(), to.human()),
             resource_type: to.display_type(),
             name_part: to.identity_str().to_string(),
@@ -967,7 +1098,12 @@ fn effect_to_node<S, V: carina_core::resource::PlanValueKind>(
             depth: 0,
             parent: None,
         },
-        Effect::ReleaseListKeys { id, .. } => TreeNode {
+        PlanAction::ReleaseListKeys {
+            id,
+            attribute: _,
+            key_field: _,
+            keys: _,
+        } => TreeNode {
             effect_label: format!("{} (release keyed list entries)", id.human()),
             resource_type: id.display_type(),
             name_part: id.identity_str().to_string(),
@@ -978,8 +1114,14 @@ fn effect_to_node<S, V: carina_core::resource::PlanValueKind>(
             depth: 0,
             parent: None,
         },
-        Effect::Wait {
-            id, until_surface, ..
+        PlanAction::Wait {
+            id,
+            until_surface,
+            target_id: _,
+            until: _,
+            timeout: _,
+            interval: _,
+            explicit_dependencies: _,
         } => {
             let binding = id.identity_str().to_string();
             TreeNode {
@@ -994,7 +1136,7 @@ fn effect_to_node<S, V: carina_core::resource::PlanValueKind>(
                 parent: None,
             }
         }
-        Effect::DeferredCreate(payload) => {
+        PlanAction::DeferredCreate(payload) => {
             let template = &payload.template;
             let verb = deferred_for_verb(plan, template);
             let upstream_binding = template.binding_description();
@@ -1016,7 +1158,7 @@ fn effect_to_node<S, V: carina_core::resource::PlanValueKind>(
                 parent: None,
             }
         }
-        Effect::DeferredReplace(payload) => {
+        PlanAction::DeferredReplace(payload) => {
             let verb = deferred_for_verb(plan, &payload.template);
             let upstream_binding = payload.template.binding_description();
             let mut rows = deferred_for_detail_rows(&payload.template, &upstream_binding, verb);

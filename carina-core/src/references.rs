@@ -636,7 +636,7 @@ impl ReferencePreparation {
     #[allow(clippy::too_many_arguments)]
     pub async fn display(
         &mut self,
-        plan: &crate::input_rules::InputCheckedPlan,
+        plan: &crate::classified_plan::ClassifiedPlan,
         planning: &ResolvedReferences,
         historical: crate::detail_rows::HistoricalDisplayAttributes,
         detail: crate::detail_rows::DetailLevel,
@@ -652,11 +652,57 @@ impl ReferencePreparation {
                 let mut values = Vec::new();
                 let mut ignores = HashMap::new();
                 let no_ignores = ResolvedIgnoreChanges::default();
-                for effect in plan.effects() {
+                for effect in plan.actions().iter() {
                     let resource = match effect {
-                        crate::effect::Effect::Create(resource)
-                        | crate::effect::Effect::Update { to: resource, .. } => resource,
-                        _ => continue,
+                        crate::classified_plan::PlanAction::Create(resource)
+                        | crate::classified_plan::PlanAction::Update {
+                            from: _,
+                            identifier: _,
+                            to: resource,
+                            changed_attributes: _,
+                        } => resource,
+                        crate::classified_plan::PlanAction::DeferredRead { resource: _ }
+                        | crate::classified_plan::PlanAction::ResumeCreate {
+                            resource: _,
+                            started_at: _,
+                        }
+                        | crate::classified_plan::PlanAction::Delete {
+                            id: _,
+                            identifier: _,
+                            generation: _,
+                            directives: _,
+                            binding: _,
+                            dependencies: _,
+                            explicit_dependencies: _,
+                            blocked_by_updates: _,
+                        }
+                        | crate::classified_plan::PlanAction::Import {
+                            id: _,
+                            identifier: _,
+                        }
+                        | crate::classified_plan::PlanAction::Remove { id: _ }
+                        | crate::classified_plan::PlanAction::Move {
+                            from: _,
+                            to: _,
+                            origin: _,
+                        }
+                        | crate::classified_plan::PlanAction::ReleaseListKeys {
+                            id: _,
+                            attribute: _,
+                            key_field: _,
+                            keys: _,
+                        }
+                        | crate::classified_plan::PlanAction::Wait {
+                            id: _,
+                            target_id: _,
+                            until: _,
+                            until_surface: _,
+                            timeout: _,
+                            interval: _,
+                            explicit_dependencies: _,
+                        }
+                        | crate::classified_plan::PlanAction::DeferredCreate(_)
+                        | crate::classified_plan::PlanAction::DeferredReplace(_) => continue,
                     };
                     ignores.insert(&resource.id, &resource.resolved_ignore_changes);
                     if let Some(schema) = registry.get_for(resource) {
@@ -784,9 +830,10 @@ impl ReferencePreparation {
         };
         let historical =
             crate::detail_rows::HistoricalDisplayAttributes::for_planning(&plan, saved);
+        let classified = crate::classified_plan::ClassifiedPlan::for_test_plan(&plan);
         let display = self
             .display(
-                &plan,
+                &classified,
                 &prepared.references,
                 historical,
                 crate::detail_rows::DetailLevel::Full,
@@ -910,7 +957,7 @@ impl<'run> RecordingSession<'run> {
     #[allow(clippy::too_many_arguments)]
     fn render(
         self,
-        plan: Arc<crate::input_rules::InputCheckedPlan>,
+        plan: Arc<crate::classified_plan::ClassifiedPlan>,
         planning: &ResolvedReferences,
         historical: crate::detail_rows::HistoricalDisplayAttributes,
         detail: crate::detail_rows::DetailLevel,

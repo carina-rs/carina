@@ -686,6 +686,74 @@ fn assert_deferred_replan(shape: LoopShape) {
 }
 
 #[test]
+fn plan_reads_and_deferred_child_takeovers_remain_separate() {
+    for operation in [Operation::Move, Operation::Import] {
+        let scenario = Scenario::new();
+        let identifier = scenario.prepare_object(operation);
+        scenario.deferred_loop(LoopShape::Positional);
+        scenario.state_op(operation, "rs[0]", &identifier);
+        scenario.write(
+            "data.crn",
+            "let q = read mock.iam.Roles { name_regex = 'a' }\n",
+        );
+        let mut seed = read_json(&scenario.mock_state);
+        seed["data_sources"] = serde_json::json!({"iam.Roles.q": {"names": ["n1"]}});
+        fs::write(&scenario.mock_state, serde_json::to_vec(&seed).unwrap()).unwrap();
+
+        let text = assert_success(
+            "plan completed read and child takeover",
+            &scenario.carina(&["plan", ".", "--out", "p.json", "--image", "plan.svg"]),
+        );
+        let (actions, reads) = text
+            .split_once("Data sources read during plan:")
+            .expect(&text);
+        assert_pending(actions, LoopShape::Positional);
+        let takeover = match operation {
+            Operation::Move => "  -> mock.test.resource rs[0] (moved from: old)".to_string(),
+            Operation::Import => {
+                format!("  <- mock.test.resource rs[0] (import: {identifier})")
+            }
+        };
+        assert!(
+            actions.lines().any(|line| line.trim_end() == takeover),
+            "{text}"
+        );
+        assert!(!actions.contains("<= mock.iam.Roles q"), "{text}");
+        assert_line_ends_with(reads, "<= mock.iam.Roles q");
+        assert!(reads.contains("n1"), "{text}");
+        assert!(!text.contains("to read"), "{text}");
+        assert!(
+            text.contains(&format!("1 to {}", operation.name())),
+            "{text}"
+        );
+        assert_serialized_takeover(
+            &read_json(&scenario.project.join("p.json")),
+            operation,
+            "rs[0]",
+        );
+
+        let image = fs::read_to_string(scenario.project.join("plan.svg")).unwrap();
+        assert!(image.contains("rs[0]"), "{image}");
+        assert!(image.contains("Data sources read during plan:"), "{image}");
+        assert!(image.contains("n1"), "{image}");
+
+        let saved = assert_success(
+            "apply saved read and child takeover plan",
+            &scenario.apply(ApplyMode::SavedPlan, GENERATED_STRINGS),
+        );
+        let (actions, reads) = saved
+            .split_once("Data sources read during plan:")
+            .expect(&saved);
+        assert!(
+            actions.lines().any(|line| line.trim_end() == takeover),
+            "{saved}"
+        );
+        assert_line_ends_with(reads, "<= mock.iam.Roles q");
+        assert!(!saved.contains("to read"), "{saved}");
+    }
+}
+
+#[test]
 fn moved_takes_over_positional_deferred_child() {
     assert_takeover(LoopShape::Positional, Operation::Move, ApplyMode::Live);
 }

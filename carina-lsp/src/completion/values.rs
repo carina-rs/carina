@@ -17,8 +17,8 @@ use carina_core::schema::{
     TypeIdentity, TypeInSchema,
 };
 use carina_core::static_type::{
-    ConsumerExportStaticType, ConsumerInferredUncheckedReason, InferenceError, NotInferableReason,
-    StaticType, UnnameableInConsumer,
+    ConsumerExportStaticType, ConsumerInferredUncheckedReason, NotInferableReason, StaticType,
+    UnnameableInConsumer,
 };
 use carina_core::upstream_exports::{UpstreamExportEntry, UpstreamExportType};
 
@@ -54,7 +54,6 @@ enum UpstreamCompletionStaticType<'a> {
     DeclaredUnnameable(&'a UnnameableInConsumer),
     InferredUnnameable(&'a UnnameableInConsumer),
     NotInferable(&'a NotInferableReason),
-    InferenceFailed(&'a InferenceError),
     InferenceNotRun,
 }
 
@@ -118,9 +117,6 @@ fn structural_type_for_completion(entry: &UpstreamExportEntry) -> UpstreamComple
         UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Unchecked(
             ConsumerInferredUncheckedReason::NotInferable(reason),
         ))) => UpstreamCompletionStaticType::NotInferable(reason),
-        UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::InferenceFailed(error),
-        ))) => UpstreamCompletionStaticType::InferenceFailed(error),
         UpstreamExportType::InferenceNotRun => UpstreamCompletionStaticType::InferenceNotRun,
     }
 }
@@ -133,7 +129,6 @@ impl<'a> UpstreamCompletionStaticType<'a> {
                 Some(StructuralTypeForCompletion::Unnameable(reason.original()))
             }
             Self::NotInferable(_reason) => None,
-            Self::InferenceFailed(_error) => None,
             Self::InferenceNotRun => None,
         }
     }
@@ -152,7 +147,6 @@ impl<'a> UpstreamCompletionStaticType<'a> {
             }
             Self::DeclaredUnnameable(_reason) | Self::InferredUnnameable(_reason) => true,
             Self::NotInferable(_reason) => false,
-            Self::InferenceFailed(_error) => false,
             Self::InferenceNotRun => false,
         }
     }
@@ -177,10 +171,6 @@ impl<'a> UpstreamCompletionStaticType<'a> {
             Self::NotInferable(reason) => {
                 format!("export from upstream_state `{binding}` (type not inferable: {reason})")
             }
-            Self::InferenceFailed(error) => format!(
-                "export from upstream_state `{binding}` \
-                 (upstream export type inference failed: {error})"
-            ),
             Self::InferenceNotRun => format!("export from upstream_state `{binding}`"),
         }
     }
@@ -210,10 +200,6 @@ impl<'a> UpstreamCompletionStaticType<'a> {
             Self::NotInferable(reason) => {
                 format!("export from upstream_state `{binding}` (type not inferable: {reason})")
             }
-            Self::InferenceFailed(error) => format!(
-                "export from upstream_state `{binding}` \
-                 (upstream export type inference failed: {error})"
-            ),
             Self::InferenceNotRun => format!("export from upstream_state `{binding}`"),
         }
     }
@@ -2951,8 +2937,8 @@ mod return_type_fits_tests {
             carina_core::static_type::ExportStaticType::Declared(TypeExpr::DottedUnresolved(
                 carina_core::parser::ResourceTypePath::new("awscc", "ec2.VpcId"),
             ));
-        let carina_core::static_type::ConsumerExportStaticType::Declared(StaticType::Unchecked(
-            reason,
+        let Ok(carina_core::static_type::ConsumerExportStaticType::Declared(
+            StaticType::Unchecked(reason),
         )) = carina_core::validation::resolve_export_static_type_for_consumer(
             declared,
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),

@@ -1,0 +1,2 @@
+let q = read mock.iam.Roles { name_regex = "a" }
+let q2 = read mock.iam.Roles { name_regex = q.names[0] }

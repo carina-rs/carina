@@ -208,6 +208,7 @@ pub(crate) fn render_svg(model: &GraphModel, layout: &Layout, theme: SvgTheme) -
     render_edges(&mut out, model, layout, style);
     render_module_band_labels(&mut out, model, layout, style);
     render_nodes(&mut out, model, layout, style);
+    render_completed_reads(&mut out, model, layout, style);
     render_legend(&mut out, model, layout, style);
 
     writeln!(out, "  </g>").unwrap();
@@ -997,6 +998,45 @@ fn node_halo(node: &GraphNode) -> Option<BlastKind> {
     }
 }
 
+fn render_completed_reads(
+    out: &mut String,
+    model: &GraphModel,
+    layout: &Layout,
+    style: RenderStyle,
+) {
+    let Some(mut y) = layout.completed_reads_top else {
+        return;
+    };
+    writeln!(out, "    <g id=\"completed-reads\">").unwrap();
+    writeln!(out, "      <text{} x=\"28\" y=\"{y:.1}\" font-size=\"13\" font-weight=\"600\" fill=\"{}\">Data sources read during plan:</text>", style.class("fill-primary"), style.palette.primary_text).unwrap();
+    y += 32.0;
+    for read in &model.completed_reads {
+        writeln!(
+            out,
+            "      <text{} x=\"28\" y=\"{y:.1}\" font-size=\"12\" fill=\"{}\">&lt;= {}</text>",
+            style.class("fill-body"),
+            style.palette.body_text,
+            escape(&read.label)
+        )
+        .unwrap();
+        y += 16.0;
+        for (key, value) in &read.attributes {
+            writeln!(
+                out,
+                "      <text{} x=\"56\" y=\"{y:.1}\" font-size=\"12\" fill=\"{}\">{}: {}</text>",
+                style.class("fill-body"),
+                style.palette.body_text,
+                escape(key),
+                escape(value)
+            )
+            .unwrap();
+            y += 16.0;
+        }
+        y += 16.0;
+    }
+    writeln!(out, "    </g>").unwrap();
+}
+
 fn render_legend(out: &mut String, model: &GraphModel, layout: &Layout, render_style: RenderStyle) {
     let palette = render_style.palette;
     let kinds = [
@@ -1195,7 +1235,7 @@ mod tests {
         });
         let summary = crate::fixture_plan::build_fixture_plan_change_summary(&fixture);
         let model = build_model(PlanImageInput {
-            scheduled: &crate::test_support::admit_fixture_plan(
+            scheduled: &crate::test_support::classify_fixture_plan(
                 &fixture.plan,
                 Some(&fixture.schemas),
             )
@@ -1289,13 +1329,13 @@ mod tests {
         });
         let desired = vec![resolved(resource)];
         let summary = crate::plan_summary::PlanChangeSummary::new(
-            &plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
         );
         let model = build_model(PlanImageInput {
-            scheduled: &crate::test_support::admit_fixture_plan(&plan, None)
+            scheduled: &crate::test_support::classify_fixture_plan(&plan, None)
                 .schedule(&Default::default()),
             desired_resources: &desired,
             unresolved_resources: &[],
@@ -1352,13 +1392,13 @@ mod tests {
         });
         let desired = vec![resolved(resource)];
         let summary = crate::plan_summary::PlanChangeSummary::new(
-            &plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
         );
         let model = build_model(PlanImageInput {
-            scheduled: &crate::test_support::admit_fixture_plan(&plan, None)
+            scheduled: &crate::test_support::classify_fixture_plan(&plan, None)
                 .schedule(&Default::default()),
             desired_resources: &desired,
             unresolved_resources: &[],
@@ -1472,13 +1512,13 @@ mod tests {
             .map(|resource| UnresolvedResource::from_pre_resolve(resource.as_inner().clone()))
             .collect();
         let summary = crate::plan_summary::PlanChangeSummary::new(
-            &plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
         );
         let model = build_model(PlanImageInput {
-            scheduled: &crate::test_support::admit_fixture_plan(&plan, None)
+            scheduled: &crate::test_support::classify_fixture_plan(&plan, None)
                 .schedule(&Default::default()),
             desired_resources: &desired,
             unresolved_resources: &unresolved,
@@ -1637,7 +1677,7 @@ mod tests {
         .expect("fixture mock inputs must be valid");
         let summary = crate::fixture_plan::build_fixture_plan_change_summary(&fixture);
         let model = build_model(PlanImageInput {
-            scheduled: &crate::test_support::admit_fixture_plan(
+            scheduled: &crate::test_support::classify_fixture_plan(
                 &fixture.plan,
                 Some(&fixture.schemas),
             )

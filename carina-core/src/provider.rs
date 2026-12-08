@@ -8611,6 +8611,16 @@ pub(crate) fn canonicalize_custom_type_value(
     declared_type: &AttributeType,
     value: &Value,
 ) -> Result<Option<CanonicalCustomTypeValue>, CustomTypeCanonicalizationError> {
+    canonicalize_custom_type_value_in(declared_type, value)
+}
+
+pub(crate) fn canonicalize_custom_type_value_in<
+    P: crate::resource::PlaceholderKind,
+    B: crate::resource::BindingAddress,
+>(
+    declared_type: &AttributeType,
+    value: &Value<P, B>,
+) -> Result<Option<CanonicalCustomTypeValue>, CustomTypeCanonicalizationError> {
     match declared_type.raw_shape() {
         RawShape::UnloadedSchemaType(_) => {
             return Err(CustomTypeCanonicalizationError::ProvidersNotLoaded);
@@ -8697,9 +8707,9 @@ pub(crate) fn canonicalize_custom_type_value(
                     value: *value,
                 }
             })?;
-            canonicalize_custom_type_value(
+            canonicalize_custom_type_value_in(
                 declared_type,
-                &Value::Concrete(ConcreteValue::Float(float)),
+                &Value::<P, B>::Concrete(ConcreteValue::Float(float)),
             )
         }
         (
@@ -8813,12 +8823,21 @@ pub(crate) fn canonicalize_custom_type_value(
             | RawShape::Ref(_),
             _,
         ) => unreachable!("identified scalar guard excludes non-scalar declarations"),
-        (_, crate::resource::Value::Reference(never)) => match *never {},
-        (_, crate::resource::Value::Conversion(never)) => match *never {},
+        (_, crate::resource::Value::Reference(never)) => {
+            match *P::no_reference_payload::<B>(never) {}
+        }
+        (_, crate::resource::Value::Conversion(never)) => {
+            match *P::no_conversion_payload::<B>(never) {}
+        }
     }
 }
 
-fn custom_type_concrete_value_kind(value: &ConcreteValue) -> &'static str {
+fn custom_type_concrete_value_kind<
+    P: crate::resource::PlaceholderKind,
+    B: crate::resource::BindingAddress,
+>(
+    value: &ConcreteValue<P, B>,
+) -> &'static str {
     match value {
         ConcreteValue::String(_) => "string",
         ConcreteValue::EnumIdentifier(_) => "enum identifier",
@@ -9579,10 +9598,13 @@ impl From<CustomTypeBridgeDecodeError> for CustomTypeDispatchError {
     }
 }
 
-pub(crate) fn bridge_text_to_typed_value(
+pub(crate) fn bridge_text_to_typed_value<
+    P: crate::resource::PlaceholderKind,
+    B: crate::resource::BindingAddress,
+>(
     scalar_kind: RefinedScalarKind,
     canonical_text: ValueString,
-) -> Result<Value, CustomTypeBridgeDecodeError> {
+) -> Result<Value<P, B>, CustomTypeBridgeDecodeError> {
     match scalar_kind {
         RefinedScalarKind::String => Ok(Value::Concrete(ConcreteValue::String(canonical_text))),
         RefinedScalarKind::Int => Ok(Value::Concrete(ConcreteValue::Int(
@@ -9927,6 +9949,10 @@ impl<F> crate::parser::ProviderCustomTypeSource for FactoryCustomTypeResolver<F>
 where
     F: ProviderFactorySource + 'static,
 {
+    fn provider_names(&self) -> BTreeSet<String> {
+        self.index.keys().cloned().collect()
+    }
+
     fn known_custom_types(&self) -> BTreeSet<crate::parser::OwnedTypeIdentity> {
         FactoryCustomTypeResolver::known_custom_types(self)
     }

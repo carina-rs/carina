@@ -432,15 +432,16 @@ fn managed_to_data_source_plan_keeps_orphan_delete_and_data_source_read() {
     assert_success("managed-to-data-source plan", &plan);
     let text = output_text(&plan);
     assert!(
-        text.contains("<= mock.iam.Roles roles (data source)"),
-        "plan must retain the data-source read\n{text}",
+        text.split_once("Data sources read during plan:")
+            .is_some_and(|(_, reads)| reads.contains("<= mock.iam.Roles roles")),
+        "plan must retain the data-source read in the completed-reads block\n{text}",
     );
     assert!(
         text.contains("- mock.iam.Roles roles"),
         "plan must retain the managed orphan delete\n{text}",
     );
     assert!(
-        text.contains("Plan: 1 to read, 0 to add, 0 to change, 1 to destroy."),
+        text.contains("Plan: 0 to add, 0 to change, 1 to destroy."),
         "plan summary must include the orphan delete\n{text}",
     );
 }

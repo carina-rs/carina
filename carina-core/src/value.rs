@@ -1494,7 +1494,6 @@ impl PrettyValue {
         needs_trailing_separator(&self.value)
     }
 
-    #[cfg(test)]
     pub(crate) fn value(&self) -> &SnapshotValue {
         &self.value
     }

@@ -172,6 +172,14 @@ impl ResolvedPath {
         CanonicalPath(self.resolved.clone())
     }
 
+    /// Rebase diagnostic labels without resolving or changing the pinned IO address.
+    pub fn with_diagnostic_base(&self, base: Option<&CanonicalPath>) -> Self {
+        Self {
+            display: DisplayPath(PathBuf::from(self.identity().render_relative_to(base))),
+            ..self.clone()
+        }
+    }
+
     /// Resolve a child from this pinned address. Absolute paths produced from
     /// the carried display spelling are mapped back into the same pinned tree.
     pub fn join(&self, child: impl AsRef<Path>) -> io::Result<Self> {
@@ -670,6 +678,20 @@ fn pin_io_path(path: &Path, links: usize) -> io::Result<PathBuf> {
 pub struct CanonicalPath(PathBuf);
 
 impl CanonicalPath {
+    /// Render an identity relative to its canonical base when contained in it,
+    /// or as an absolute path otherwise. Without a base, paths are absolute.
+    pub fn render_relative_to(&self, base: Option<&Self>) -> String {
+        let path = base
+            .and_then(|base| self.0.strip_prefix(&base.0).ok())
+            .unwrap_or(&self.0);
+        if path.as_os_str().is_empty() {
+            ".".into()
+        } else {
+            path.to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/")
+        }
+    }
+
     pub fn ancestors(&self) -> impl Iterator<Item = Self> + '_ {
         self.0.ancestors().map(|path| Self(path.to_path_buf()))
     }

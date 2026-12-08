@@ -317,8 +317,7 @@ fn push_added_removed_block(
 mod tests {
     use super::*;
     use carina_core::detail_rows::{
-        DetailLevel, DetailRow, HistoricalDisplayAttributes, NonEmptyListOfMapsBlock,
-        build_detail_rows_by_instance,
+        DetailLevel, DetailRow, HistoricalDisplayAttributes, NonEmptyListOfMapsBlock, PlanDisplay,
     };
     use carina_core::effect::Effect;
     use carina_core::plan::Plan;
@@ -379,18 +378,18 @@ mod tests {
             std::iter::once(&id),
         );
 
-        build_detail_rows_by_instance(
-            &plan.effects()[0],
-            Some(&schemas),
-            DetailLevel::Explicit,
+        let classified = carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan);
+        PlanDisplay::unprepared(
+            &classified,
             &historical,
-            None,
-            &provider,
             carina_core::detail_rows::DetailComparisons::Planning(
                 &carina_core::references::prepare_empty_for_tests(),
             ),
+            carina_core::detail_rows::OtherChanges::Present,
         )
+        .detail_rows(0, DetailLevel::Explicit, Some(&schemas), None, &provider)
         .expect("diff display test must use the production comparison path")
+        .into_owned()
     }
 
     #[test]

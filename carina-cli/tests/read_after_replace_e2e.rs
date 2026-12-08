@@ -390,6 +390,47 @@ fn assert_success(label: &str, output: &Output) {
     );
 }
 
+#[test]
+fn completed_reads_cases5_6_7_replacement_controls_stay_deferred() {
+    for (name, count) in [
+        ("replace_plain", 1),
+        ("replace_chained", 2),
+        ("replace_in_module", 1),
+    ] {
+        for saved in [false, true] {
+            let scenario = Scenario::applied_fixture(name);
+            let output = scenario.carina(&["plan", "--out", "display.plan.json", "."]);
+            assert_success("replacement plan", &output);
+            let text = output_text(&output);
+            assert!(text.contains(&format!("Plan: {count} to read,")), "{text}");
+            assert_eq!(text.matches("(data source)").count(), count, "{text}");
+            assert!(!text.contains("Data sources read during plan:"), "{text}");
+            scenario.clear_operations();
+            let output = if saved {
+                scenario.carina(&[
+                    "apply",
+                    "--auto-approve",
+                    "--lock=false",
+                    "display.plan.json",
+                ])
+            } else {
+                scenario.carina(&["apply", "--auto-approve", "--lock=false", "."])
+            };
+            assert_success("replacement apply", &output);
+            let expected = if name == "replace_chained" { 6 } else { 5 };
+            assert!(
+                output_text(&output)
+                    .contains(&format!("Apply complete! {expected} changes applied.")),
+                "{}",
+                output_text(&output)
+            );
+            let mut checks = Checks::default();
+            check_apply(&mut checks, &scenario, "replacement display control");
+            checks.finish(name);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Checks(Vec<String>);
 

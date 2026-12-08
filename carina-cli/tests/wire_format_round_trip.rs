@@ -106,6 +106,31 @@ fn current_saved_plan_binding_addresses_and_resolved_dependencies_round_trip() {
 }
 
 #[test]
+fn completed_read_mixed_base_saved_plan_round_trips_every_byte() {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/plan_display/reads_mixed");
+    // Only the header changes from the v48 capture for payload takeover ownership.
+    let fixture = include_str!("fixtures/plan_display/reads_mixed/carina.v48.plan.json")
+        .replacen("  \"version\": 48,\n", "  \"version\": 49,\n", 1)
+        .replace("<TIMESTAMP>", "2026-12-07T00:00:00Z")
+        .replace("<SOURCE>", source.to_str().unwrap());
+    let wire = assert_json_value_round_trip::<PlanFile>(&fixture);
+    assert_eq!(wire["version"], 49);
+    assert_eq!(
+        wire["plan"]["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|effect| effect.get("Read").is_some())
+            .count(),
+        2
+    );
+    let outcomes = wire["data_source_values"].as_array().unwrap();
+    assert_eq!(outcomes[0]["value"]["kind"], "read");
+    assert_eq!(outcomes[1]["value"]["kind"], "deferred_to_apply");
+}
+
+#[test]
 fn v47_saved_plan_is_rejected_before_removed_unknown_tags_are_decoded() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("v47.plan.json");

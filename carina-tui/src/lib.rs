@@ -232,7 +232,7 @@ impl std::error::Error for TuiError {
 /// matching CLI `--detail full` behavior.
 /// When prior authoring records are provided, ambiguous pending list removals
 /// use the same whole-value display as the CLI.
-pub fn run<S, V: carina_core::resource::PlanValueKind>(
+pub fn run<S: Clone, V: carina_core::resource::PlanValueKind>(
     display: carina_core::detail_rows::PlanDisplay<'_, S, V>,
     schemas: &SchemaRegistry,
     prev_explicit: Option<&HashMap<ResourceId, ExplicitFields>>,
@@ -240,6 +240,14 @@ pub fn run<S, V: carina_core::resource::PlanValueKind>(
 ) -> Result<(), TuiError> {
     let mut app = App::from_display(display, schemas, prev_explicit, provider)
         .map_err(TuiError::PlanDisplay)?;
+    run_tui(ui::draw, handle_key, &mut app).map_err(TuiError::Io)
+}
+
+/// Display managed-state observations with their established inventory rows.
+pub fn run_inventory(
+    inventory: carina_core::detail_rows::StateInventoryDisplay,
+) -> Result<(), TuiError> {
+    let mut app = App::from_state_inventory(inventory);
     run_tui(ui::draw, handle_key, &mut app).map_err(TuiError::Io)
 }
 
@@ -253,12 +261,13 @@ fn app_for_run(
     comparisons: carina_core::detail_rows::DetailComparisons<'_>,
 ) -> Result<App, TuiError> {
     App::new(
-        &plan.clone().admit(schemas).unwrap(),
+        &carina_core::classified_plan::ClassifiedPlan::for_test_plan(plan),
         schemas,
         historical_display,
         prev_explicit,
         provider,
         comparisons,
+        carina_core::detail_rows::OtherChanges::Present,
     )
     .map_err(TuiError::PlanDisplay)
 }

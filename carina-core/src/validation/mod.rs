@@ -5,6 +5,7 @@ pub use crate::schema::value_validation::{
     SymbolicDiagnosticCoverage, SymbolicFinding, SymbolicFindingOrigin,
 };
 pub mod admission;
+mod declared_source;
 pub mod deferred_populate;
 pub mod deferred_types;
 pub mod depends_on;
@@ -25,6 +26,7 @@ pub use parameter_findings::{ParameterValueError, ParameterValueFinding};
 pub mod wait;
 
 use crate::resource::ValueKind;
+use declared_source::ResolvedDeclaredSource;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
@@ -44,8 +46,8 @@ use crate::resource::{
     RelativeBindingName, Resource as GenericResource, Value as GenericValue,
 };
 use crate::schema::{
-    BindingKind, BindingShadowsEnumMemberError, CompiledAttributeType as AttributeType,
-    FieldAncestry, MismatchTypeNames, SchemaRegistry, Shape, TypeError, TypeIdentity,
+    BindingKind, CompiledAttributeType as AttributeType, FieldAncestry, MismatchTypeNames,
+    SchemaRegistry, Shape, TypeError, TypeIdentity,
 };
 use crate::static_type::{
     ConsumerExportStaticType, ConsumerInferredUncheckedReason, ConsumerResolvedType,
@@ -1100,24 +1102,19 @@ fn enum_shadow_or_existing(
     resolver: &EnumValueResolver<'_, crate::schema::Compiled>,
     existing_error: BindingResolutionError,
 ) -> BindingResolutionError {
-    let Some(identity) = resolver.enum_identity() else {
+    let Some(member) = resolver.closed_member(&RawEnumIdentifier::parse(use_site.name.clone()))
+    else {
         return existing_error;
     };
-    match resolver.resolve_member(&RawEnumIdentifier::parse(use_site.name.clone())) {
-        Ok((_canonical, qualified)) if qualified.to_string() != use_site.name => {
-            BindingResolutionError::Type(TypeError::BindingShadowsEnumMember(Box::new(
-                BindingShadowsEnumMemberError {
-                    name: use_site.name.clone(),
-                    binding_kind: match &use_site.binding {
-                        crate::parser::BareBindingKind::Value { declaration } => *declaration,
-                        crate::parser::BareBindingKind::Structural { .. } => BindingKind::Let,
-                    },
-                    r#enum: identity,
-                    qualified,
-                },
-            )))
+    let binding_kind = match &use_site.binding {
+        crate::parser::BareBindingKind::Value { declaration } => *declaration,
+        crate::parser::BareBindingKind::Structural { .. } => BindingKind::Let,
+    };
+    match member.shadow_error(binding_kind) {
+        Some(error) => {
+            BindingResolutionError::Type(TypeError::BindingShadowsEnumMember(Box::new(error)))
         }
-        Ok(_) | Err(_) => existing_error,
+        None => existing_error,
     }
 }
 
@@ -1152,21 +1149,13 @@ fn enum_target_from_sink<'a>(sink: RefSink<'a>) -> Option<ExpectedEnumTarget<'a>
 
 fn declared_value_assignable_to_sink<B: BindingAddress>(
     name: &str,
-    declared_type: &TypeExpr,
-    value: &GenericValue<ParserPlaceholder, B>,
-    sink: RefSink<'_>,
+    source: &ResolvedDeclaredSource<'_, B>,
     provider_context: typecheck::TypecheckProviderContext<'_>,
     schemas: &SchemaRegistry,
 ) -> Result<(), BindingResolutionError> {
+    let sink = source.sink();
     let config = provider_context.as_provider_context();
-    let resolved =
-        resolve_type_expr(declared_type, config).map_err(BindingResolutionError::TypeResolution)?;
-    let resolved = crate::parser::resolve_type_expr_from_schemas(&resolved, schemas, config)
-        .map_err(BindingResolutionError::TypeResolution)?;
-    let Some(source) = lift_type_expr(&resolved) else {
-        return Ok(());
-    };
-    let source = crate::schema::TypeInSchema::schemaless(&source);
+    let source_type = source.ty();
     let interpolation_sink =
         lift_type_expr(&INTERPOLATION_REF_SINK).expect("built-in interpolation operand types lift");
     let lifted_sink;
@@ -1194,7 +1183,7 @@ fn declared_value_assignable_to_sink<B: BindingAddress>(
             lifted_sink.assignment_sink(&config.custom_types)
         }
     };
-    let assignment = source.assignment_to(target);
+    let assignment = source_type.assignment_to(target);
     let assignable = if config.custom_types_loaded() {
         assignment
             .require_loaded()
@@ -1216,7 +1205,7 @@ fn declared_value_assignable_to_sink<B: BindingAddress>(
         };
         return crate::schema::validate_attr_with_defs(
             target.as_type(),
-            value,
+            source.value(),
             target.defs(),
             ancestry,
         )
@@ -1228,7 +1217,7 @@ fn declared_value_assignable_to_sink<B: BindingAddress>(
     // lexical provenance, even after the caller's value has been substituted.
     Err(BindingResolutionError::ReferenceType(Box::new(
         BindingReferenceTypeError {
-            types: MismatchTypeNames::for_types(*target, source),
+            types: MismatchTypeNames::for_types(*target, source_type),
             declared: None,
             path: ModuleCallDiagnosticPath::Authored(ReferencePath::Binding(
                 RelativeBindingName::new(name),
@@ -1665,11 +1654,19 @@ fn binding_value_constraints<B: BindingAddress>(
         );
     }
     if let Some(declared_type) = declared_type {
-        return declared_value_assignable_to_sink(
-            &use_site.name,
+        let Some(source) = ResolvedDeclaredSource::resolve(
             declared_type,
             value,
             sink,
+            context.provider_context,
+            context.schemas,
+        )?
+        else {
+            return Ok(());
+        };
+        return declared_value_assignable_to_sink(
+            &use_site.name,
+            &source,
             context.provider_context,
             context.schemas,
         );
@@ -8500,11 +8497,14 @@ pub fn resolve_file_type_exprs_best_effort<
     Ok(())
 }
 
+/// Resolve an export for a consumer without admitting a failed inference.
+/// Missing schema authority remains an explicit unchecked reason; inference
+/// errors belong to the upstream source and must be reported by discovery.
 pub fn resolve_export_static_type_for_consumer(
     static_type: ExportStaticType,
     config: &ProviderContext,
-) -> ConsumerExportStaticType {
-    match static_type {
+) -> Result<ConsumerExportStaticType, crate::static_type::InferenceError> {
+    let resolved = match static_type {
         ExportStaticType::Declared(type_expr) => {
             ConsumerExportStaticType::Declared(resolve_consumer_static_type(&type_expr, config))
         }
@@ -8517,10 +8517,18 @@ pub fn resolve_export_static_type_for_consumer(
             };
             ConsumerExportStaticType::Inferred(resolved)
         }
-        ExportStaticType::Inferred(StaticType::Unchecked(reason)) => {
-            ConsumerExportStaticType::Inferred(StaticType::Unchecked(reason.into()))
+        ExportStaticType::Inferred(StaticType::Unchecked(
+            crate::static_type::InferredUncheckedReason::NotInferable(reason),
+        )) => ConsumerExportStaticType::Inferred(StaticType::Unchecked(
+            ConsumerInferredUncheckedReason::NotInferable(reason),
+        )),
+        ExportStaticType::Inferred(StaticType::Unchecked(
+            crate::static_type::InferredUncheckedReason::InferenceFailed(error),
+        )) => {
+            return Err(error);
         }
-    }
+    };
+    Ok(resolved)
 }
 
 /// Return whether a merged configuration directory is a module definition.

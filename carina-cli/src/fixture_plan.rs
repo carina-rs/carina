@@ -246,6 +246,8 @@ impl FixtureReferences {
 
 /// Complete output of fixture-based plan construction.
 pub struct FixturePlan {
+    pub classified: Option<carina_core::classified_plan::ClassifiedPlan>,
+    pub data_source_values: DataSourceValues,
     pub plan: Plan,
     pub checked: Option<carina_core::input_rules::InputCheckedPlan>,
     pub references: FixtureReferences,
@@ -286,17 +288,13 @@ impl FixturePlan {
         provider: &ProviderRouter,
     ) -> carina_core::provider::HostResult<Option<carina_core::detail_rows::PreparedPlanDisplay>>
     {
-        let Some(checked) = &self.checked else {
+        let Some(classified) = &self.classified else {
             return Ok(None);
         };
-        let historical = delete_instance_attributes_from_plan(
-            &self.plan,
-            &self.managed_current,
-            self.state_file.as_ref(),
-        );
+        let historical = classified.historical().clone();
         carina_core::references::ReferencePreparation::default()
             .display(
-                checked,
+                classified,
                 &self.references.0,
                 historical,
                 detail,
@@ -388,7 +386,10 @@ pub fn build_fixture_plan_change_summary(fixture: &FixturePlan) -> PlanChangeSum
         &fixture.plan,
     );
     PlanChangeSummary::new(
-        &fixture.plan,
+        fixture
+            .classified
+            .as_ref()
+            .expect("diagnostic fixtures have no display summary"),
         &export_changes,
         &fixture.deferred_for_expressions,
         &directive_changes,
@@ -710,18 +711,63 @@ where
             );
         }
     }
-    let data_source_values = DataSourceValues::from_data_sources(&data_sources, |data_source| {
-        DataSourceValue::read(
-            (data_source_states
-                .get(&data_source.id)
-                .cloned()
-                .expect("fixture initialized every data-source state"))
-            .to_snapshot(),
-        )
+    // Optional address-selected responses are fixture data, not provider I/O.
+    let seed_path = fixture_path.join("mock-provider-state.json");
+    if seed_path.exists() {
+        let seed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(seed_path).expect("read fixture mock responses"))
+                .expect("fixture mock response JSON");
+        for source in &data_sources {
+            let address = format!(
+                "{}.{}",
+                source.id.resource_type,
+                source.id.identity_display()
+            );
+            if let Some(attributes) = seed["data_sources"][&address].as_object() {
+                let attributes = attributes
+                    .iter()
+                    .map(|(key, value)| {
+                        let value: carina_core::value::PersistedValue =
+                            serde_json::from_value(value.clone())
+                                .expect("fixture persisted output");
+                        (
+                            key.clone(),
+                            value
+                                .decode()
+                                .expect("fixture output is available")
+                                .to_value_at(format!("{address}.{key}"))
+                                .expect("fixture output is executable"),
+                        )
+                    })
+                    .collect();
+                let attributes =
+                    carina_provider_mock::protect_data_source_outputs(&source.id, attributes);
+                data_source_states.insert(
+                    source.id.clone(),
+                    State::existing(source.id.clone(), attributes),
+                );
+            }
+        }
+    }
+    let deferred_inputs = crate::wiring::classify_apply_time_data_source_read_inputs(
+        &data_sources,
+        sorted_resources,
+        &managed_current,
+    );
+    let data_source_values = DataSourceValues::from_data_sources(&data_sources, |source| {
+        match deferred_inputs.get(&source.id) {
+            Some(inputs) => DataSourceValue::deferred_to_apply(inputs.clone()),
+            None => DataSourceValue::read(
+                data_source_states
+                    .get(&source.id)
+                    .expect("fixture initialized every source")
+                    .to_snapshot(),
+            ),
+        }
     });
 
-    // Fixtures have no provider/upstream I/O phase. Only loops rooted in the
-    // loaded managed-state view can materialize here; keep every other loop as
+    // Fixtures have no provider/upstream I/O phase. Loops rooted in loaded
+    // managed state or seeded completed reads can materialize here; keep every other loop as
     // a display residual instead of turning it into an executable deferred
     // create. This stays fixture-only because production must retain those
     // deferred creates for apply-time expansion.
@@ -730,6 +776,16 @@ where
             .sorted_resources()
             .iter()
             .filter_map(|resource| resource.binding.clone())
+            .chain(
+                data_source_values
+                    .iter()
+                    .filter_map(|(source, value)| match value {
+                        DataSourceValue::Read(state) if state.exists => source.binding.clone(),
+                        DataSourceValue::Read(_state) => None,
+                        DataSourceValue::DeferredToApply(_inputs) => None,
+                        DataSourceValue::BlockedByPlanError => None,
+                    }),
+            )
             .collect();
     let (non_managed_deferred_for, _managed_deferred_for) = parsed
         .deferred_for_expressions()
@@ -820,6 +876,8 @@ where
                     .expect("fixture moved-hint comparisons must resolve");
             let references = FixtureReferences(carina_core::references::prepare_empty_for_tests());
             FixturePlan {
+                classified: None,
+                data_source_values: data_source_values.clone(),
                 plan,
                 checked: None,
                 references,
@@ -880,6 +938,7 @@ where
                 wait_aliases: _,
             } = artifacts;
 
+            let classified = plan.classified().clone();
             let (checked, references) = match plan {
                 crate::wiring::PlannedPlan::Unrendered { plan, references } => {
                     (plan.into_checked(), FixtureReferences(references))
@@ -914,6 +973,8 @@ where
             .expect("fixture exports must resolve without secrets");
 
             FixturePlan {
+                classified: Some(classified),
+                data_source_values: data_source_values.clone(),
                 plan,
                 checked: Some(checked),
                 references,
@@ -1670,6 +1731,68 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn completed_read_fixture_examples_retain_final_outcomes() {
+        for (name, completed, deferred, creates) in [
+            ("reads_literal", 1, 0, 1),
+            ("reads_consumers", 1, 0, 3),
+            ("reads_chained", 2, 0, 1),
+            ("reads_deferred", 0, 1, 2),
+            ("reads_mixed", 1, 1, 1),
+            ("reads_module", 1, 0, 2),
+        ] {
+            let runtime = crate::test_support::TestCommandRuntime::new();
+            let fixture = build_plan_from_fixture_name(&runtime, name).unwrap();
+            let classified = fixture.classified.as_ref().expect("valid fixture");
+            assert_eq!(classified.completed_reads().len(), completed, "{name}");
+            assert_eq!(classified.summary().read, deferred, "{name}");
+            assert_eq!(classified.summary().create, creates, "{name}");
+            assert_eq!(
+                fixture.data_source_values.iter().count(),
+                completed + deferred,
+                "{name}"
+            );
+            if name == "reads_consumers" {
+                let provider = provider_router_for_plan(&runtime, &fixture.plan).unwrap();
+                let display =
+                    tokio::runtime::Runtime::new()
+                        .unwrap()
+                        .block_on(fixture.prepare_display(
+                            carina_core::detail_rows::DetailLevel::Full,
+                            &provider,
+                        ))
+                        .unwrap()
+                        .unwrap();
+                let output = crate::display::format_prepared_plan(
+                    runtime.color_mode(),
+                    &display,
+                    &build_fixture_plan_change_summary(&fixture),
+                    Some(&fixture.schemas),
+                    &fixture.moved_origins,
+                    Some(&fixture.prev_explicit),
+                    Some(&fixture.expansion_trace),
+                    &provider,
+                )
+                .unwrap();
+                let expected = include_str!("../tests/fixtures/plan_display/reads_case3.snap")
+                    .split("\n---\n")
+                    .nth(1)
+                    .unwrap();
+                assert_eq!(output.trim(), expected.trim());
+            }
+            if name == "reads_module" {
+                let read = &classified.completed_reads()[0];
+                assert!(
+                    read.rendered_attributes()
+                        .iter()
+                        .any(|(key, value)| key == "names" && value.plain() == "['n1', 'n2']"),
+                    "module fixture read {} must use its seeded response",
+                    read.id()
+                );
+            }
+        }
+    }
 
     #[test]
     fn r11_fixture_plan_skip_validation_keeps_judge_conversion_errors() {

@@ -824,10 +824,10 @@ pub type SnapshotPlan<S = ModuleSource> = Plan<S, SnapshotLeaf>;
 /// A draft cannot enter the display boundary:
 ///
 /// ```compile_fail,E0308
-/// use carina_core::{detail_rows::{PlanDisplay, HistoricalDisplayAttributes, DetailComparisons}, plan::Plan};
+/// use carina_core::{detail_rows::{PlanDisplay, HistoricalDisplayAttributes, DetailComparisons, OtherChanges}, plan::Plan};
 /// let draft: Plan = Plan::new();
 /// let historical = HistoricalDisplayAttributes::empty();
-/// PlanDisplay::unprepared(&draft, &historical, DetailComparisons::RecordedEffects);
+/// PlanDisplay::unprepared(&draft, &historical, DetailComparisons::RecordedEffects, OtherChanges::Absent);
 /// ```
 ///
 /// A draft cannot enter the executor either:
@@ -1902,8 +1902,9 @@ impl<S, V: PlanValueKind> Plan<S, V> {
         self.effects.iter().any(|e| e.is_mutating())
     }
 
-    /// Generate a summary of the Plan for display
-    pub fn summary(&self) -> PlanSummary {
+    /// Internal structural counts. Human-facing counts are available through
+    /// `ClassifiedPlan`, after completed reads have left the action view.
+    pub(crate) fn summary(&self) -> PlanSummary {
         let mut summary = PlanSummary::default();
         let deferred_summary = crate::plan_tree::deferred_summary_for_plan(self);
         let replacement_create_indices: HashSet<usize> = self
