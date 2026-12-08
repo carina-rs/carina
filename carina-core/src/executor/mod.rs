@@ -14,6 +14,7 @@
 pub(crate) mod basic;
 mod deferred_dispatch;
 mod delete;
+mod import;
 pub(crate) mod input_discharge;
 pub mod normalized;
 #[cfg(test)]
@@ -36,6 +37,7 @@ pub use delete::{
     DeleteCompletion, DeleteRelease, DeleteScheduleError, DeleteScheduler, ScheduledDelete,
     dispatch_delete, prepare_initial_delete,
 };
+pub use import::{ImportOutcome, execute_import};
 pub use input_discharge::{DeletePermit, PreparedCreateWriteback, PreparedWrite};
 pub use parallel::classify_stalled_effects;
 pub use scheduler::prepare_initial_create;

@@ -181,8 +181,7 @@ pub(super) async fn execute_deferred_takeover<S: Clone>(
     shutdown: &crate::shutdown::ShutdownToken,
     type_checks: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
 ) -> Result<Option<crate::resource::SnapshotState>, super::EffectFailureKind> {
-    use super::EffectFailureKind;
-    use crate::shutdown::{CleanupInterrupted, LoopShutdownPhase, LoopStep};
+    use super::{EffectFailureKind, ImportOutcome, execute_import};
 
     match action {
         DeferredChildAction::Create(_) => unreachable!("only takeovers execute at the gate"),
@@ -214,60 +213,25 @@ pub(super) async fn execute_deferred_takeover<S: Clone>(
                         error,
                     )
                 })? {
-                    crate::resolver::ValueResolution::Present(value) => value,
-                    crate::resolver::ValueResolution::Absent(_)
-                    | crate::resolver::ValueResolution::Unknown(_) => {
-                        return Err(EffectFailureKind::message(format!(
-                            "Import failed for {}: identifier is not known",
-                            resource.id
-                        )));
-                    }
+                    crate::resolver::ValueResolution::Present(value)
+                    | crate::resolver::ValueResolution::Unknown(value) => value,
+                    // Let the shared import boundary diagnose an unresolved
+                    // identifier, including an absent reference.
+                    crate::resolver::ValueResolution::Absent(_) => identifier.clone(),
                 };
-            let proof = identifier
-                .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
-                .map(|proof| proof.into_classification())
-                .map_err(crate::effect::ImportIdentifierError::knowledge_failure)
-                .and_then(crate::effect::require_import_value)
-                .and_then(|known| crate::effect::resolve_import_identifier(&known))
-                .map_err(|error| {
-                    EffectFailureKind::execution_with_context(
-                        format!("Import failed for {}", resource.id),
-                        error,
-                    )
-                })?;
-            let proof = crate::effect::applied_import_identifier(&proof).map_err(|error| {
-                EffectFailureKind::execution_with_context(
-                    format!("Import failed for {}", resource.id),
-                    error,
-                )
-            })?;
-            let cleanup_loop = shutdown.cleanup_aware_loop();
-            let cleanup_wait = match cleanup_loop.step() {
-                LoopStep::Continue(wait) if matches!(wait.phase(), LoopShutdownPhase::Running) => {
-                    wait
-                }
-                LoopStep::Continue(_) | LoopStep::Abandon => return Ok(None),
-            };
-            let id = resource.resolved_id();
-            let read = provider.read(&id, &proof, crate::provider::ReadRequest);
-            let outcome = match cleanup_wait.until_cleanup_priority(read).await {
-                CleanupInterrupted::Completed(outcome) => outcome,
-                CleanupInterrupted::Abandoned => return Ok(None),
-            };
-            let state = outcome
-                .map_err(|error| {
-                    EffectFailureKind::provider_with_context(
-                        format!("Import failed for {id}"),
-                        error,
-                    )
-                })?
-                .into_state();
-            if !state.exists {
-                return Err(EffectFailureKind::message(format!(
-                    "Import failed for {id}: resource not found"
-                )));
+            match execute_import(
+                &resource.resolved_id(),
+                &identifier,
+                provider,
+                shutdown,
+                |_| {},
+            )
+            .await
+            {
+                ImportOutcome::Imported(state) => Ok(Some(state)),
+                ImportOutcome::Failed(failure) => Err(failure),
+                ImportOutcome::Interrupted => Ok(None),
             }
-            Ok(Some(state.to_snapshot()))
         }
     }
 }

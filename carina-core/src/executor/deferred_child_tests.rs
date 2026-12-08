@@ -318,3 +318,199 @@ async fn missing_deferred_move_keeps_created_children_checkpointed() {
 async fn missing_deferred_import_does_not_dispatch_a_read() {
     execute_takeover_case(DeferredChildOperation::Import, true).await;
 }
+
+#[tokio::test]
+async fn deferred_child_import_failures_match_ordinary_import_diagnostics() {
+    crate::validation::deferred_types::with_session_for_test_async(
+        &crate::parser::LoadedProviderContext::empty_for_test(),
+        async |type_checks| {
+            for (identifier, reads, expected) in [
+                (
+                    Value::Concrete(ConcreteValue::String("".into())),
+                    0,
+                    "invalid provider identifier. Set import.id to the non-empty identifier used by the provider.",
+                ),
+                (
+                    Value::Concrete(ConcreteValue::Int(42)),
+                    0,
+                    "did not resolve to a concrete string",
+                ),
+                (
+                    Value::Deferred(DeferredValue::Unknown(
+                        crate::resource::ApplyTimeUnknown::PendingReRead(
+                            crate::resource::PendingReRead::not_found(),
+                        ),
+                    )),
+                    0,
+                    "did not resolve to a concrete string",
+                ),
+                (
+                    Value::Concrete(ConcreteValue::String("missing-id".into())),
+                    2,
+                    "with id missing-id not found",
+                ),
+                (
+                    Value::Deferred(DeferredValue::Secret(
+                        crate::resource::SecretPayload::from_observation(Value::Concrete(
+                            ConcreteValue::String("private-id".into()),
+                        )),
+                    )),
+                    2,
+                    "not found",
+                ),
+            ] {
+                let resource = child(0);
+                let id = resource.resolved_id();
+                let provider = MockProvider::new();
+                for _ in 0..reads {
+                    provider.push_read(Ok(State::not_found(resource.id.clone())));
+                }
+                let boundary = crate::provider::ProviderBoundary::fixture(&provider);
+                let mut display = None;
+                let ImportOutcome::Failed(ordinary) = execute_import(
+                    &id,
+                    &identifier,
+                    &boundary,
+                    &ShutdownToken::running(),
+                    |identifier| display = Some(identifier.to_owned()),
+                )
+                .await else {
+                    panic!("ordinary import must fail");
+                };
+                let deferred = deferred_dispatch::execute_deferred_takeover(
+                    &DeferredChildAction::Import { resource, identifier },
+                    &ResolvedBindings::default(),
+                    &HashMap::new(),
+                    &boundary,
+                    &ShutdownToken::running(),
+                    type_checks,
+                )
+                .await
+                .unwrap_err();
+                let rendered = render_error_chain(&ordinary);
+                assert_eq!(rendered, render_error_chain(&deferred));
+                assert!(rendered.contains(expected), "{rendered}");
+                assert!(!rendered.contains("private-id"));
+                assert!(!display.as_deref().unwrap_or_default().contains("private-id"));
+                assert_eq!(provider.calls().len(), reads);
+                assert_eq!(display.is_some(), reads > 0);
+            }
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn deferred_child_import_provider_failure_matches_ordinary_and_keeps_cause() {
+    let provider = MockProvider::new();
+    for _ in 0..2 {
+        provider.push_read(Err(ProviderError::api_error("lookup failed")));
+    }
+    let resource = child(0);
+    let id = resource.resolved_id();
+    let identifier = Value::Concrete(ConcreteValue::String("existing-id".into()));
+    let boundary = crate::provider::ProviderBoundary::fixture(&provider);
+    let ImportOutcome::Failed(ordinary) = execute_import(
+        &id,
+        &identifier,
+        &boundary,
+        &ShutdownToken::running(),
+        |_| {},
+    )
+    .await
+    else {
+        panic!("ordinary import must fail");
+    };
+    let deferred = crate::validation::deferred_types::with_session_for_test_async(
+        &crate::parser::LoadedProviderContext::empty_for_test(),
+        async |type_checks| {
+            deferred_dispatch::execute_deferred_takeover(
+                &DeferredChildAction::Import {
+                    resource,
+                    identifier,
+                },
+                &ResolvedBindings::default(),
+                &HashMap::new(),
+                &boundary,
+                &ShutdownToken::running(),
+                type_checks,
+            )
+            .await
+            .unwrap_err()
+        },
+    )
+    .await;
+    assert_eq!(ordinary.to_string(), deferred.to_string());
+    let EffectFailureKind::Provider { error, .. } = ordinary else {
+        panic!("import must retain the provider failure kind");
+    };
+    assert!(error.as_error().source().is_some());
+    assert_eq!(provider.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn import_returns_snapshot_and_reports_display_before_read() {
+    let provider = MockProvider::new();
+    let id = child(0).resolved_id();
+    let state =
+        State::existing(id.clone().into_inner(), HashMap::new()).with_identifier("existing-id");
+    provider.push_read(Ok(state.clone()));
+    let outcome = execute_import(
+        &id,
+        &Value::Concrete(ConcreteValue::String("existing-id".into())),
+        &crate::provider::ProviderBoundary::fixture(&provider),
+        &ShutdownToken::running(),
+        |identifier| {
+            assert_eq!(identifier, "existing-id");
+            assert!(provider.calls().is_empty());
+        },
+    )
+    .await;
+    let ImportOutcome::Imported(imported) = outcome else {
+        panic!("expected imported snapshot: {outcome:?}");
+    };
+    assert_eq!(imported, state);
+    assert_eq!(provider.calls(), [("read".into(), id.to_string())]);
+}
+
+#[tokio::test]
+async fn import_shutdown_prevents_dispatch_and_progress_output() {
+    for cleanup in [false, true] {
+        let provider = MockProvider::new();
+        let (trigger, shutdown) = shutdown_channel();
+        trigger.request_graceful_shutdown();
+        if cleanup {
+            trigger.prioritize_cleanup();
+        }
+        let outcome = execute_import(
+            &child(0).resolved_id(),
+            &Value::Concrete(ConcreteValue::String("existing-id".into())),
+            &crate::provider::ProviderBoundary::fixture(&provider),
+            &shutdown,
+            |_| panic!("interrupted import must not emit progress"),
+        )
+        .await;
+        assert!(matches!(outcome, ImportOutcome::Interrupted));
+        assert!(provider.calls().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn import_in_flight_read_drains_until_cleanup_priority() {
+    let (trigger, shutdown) = shutdown_channel();
+    let id = child(0).resolved_id();
+    let identifier = Value::Concrete(ConcreteValue::String("existing-id".into()));
+    let boundary = crate::provider::ProviderBoundary::fixture(&PendingRefreshProvider);
+    let mut read = Box::pin(execute_import(
+        &id,
+        &identifier,
+        &boundary,
+        &shutdown,
+        |_| {},
+    ));
+    assert!(futures::poll!(&mut read).is_pending());
+    trigger.request_graceful_shutdown();
+    assert!(futures::poll!(&mut read).is_pending());
+    trigger.prioritize_cleanup();
+    assert!(matches!(read.await, ImportOutcome::Interrupted));
+}
