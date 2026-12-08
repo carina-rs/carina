@@ -23,7 +23,7 @@ use carina_core::schema::{
 use carina_core::test_utils::loopback::{ArmedLoopbackServer, LoopbackListener, read_http_request};
 use carina_state::{DeposedInstance, DeposedKey, NameOverride, ResourceState};
 use indexmap::IndexMap;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -38,6 +38,8 @@ mod provider_event_inventory;
 mod attribute_admission;
 #[path = "tests/cancellation_fixture.rs"]
 mod cancellation_fixture;
+#[path = "tests/removed_key_writeback.rs"]
+mod removed_key_writeback;
 #[path = "tests/storage_readiness.rs"]
 mod storage_readiness;
 
@@ -2971,6 +2973,9 @@ struct ApplyTimeReadShared {
     consumer_description: Arc<Mutex<Option<Value>>>,
     read_calls: Arc<AtomicUsize>,
     allow_internet_gateway_updates: Arc<AtomicBool>,
+    // Measurement-only controls: existing fixtures keep their original responses.
+    update_response_defaults: Arc<Mutex<BTreeMap<String, Value>>>,
+    update_patches: Arc<Mutex<Vec<Vec<PatchOp>>>>,
 }
 
 struct ApplyTimeReadFactory {
@@ -3073,6 +3078,55 @@ impl ProviderFactory for ApplyTimeReadFactory {
                     )
                     .as_data_source(),
                 PatternResourceSchema::new("ec2.InternetGateway")
+                    .attribute(
+                        PatternAttributeSchema::optional(
+                            "policy_document",
+                            PatternAttributeType::struct_(
+                                "MeasurementPolicyDocument",
+                                vec![
+                                    PatternStructField::optional(
+                                        "version",
+                                        PatternAttributeType::string(),
+                                    )
+                                    .build(),
+                                    PatternStructField::optional(
+                                        "statement",
+                                        PatternAttributeType::list(PatternAttributeType::struct_(
+                                            "MeasurementPolicyStatement",
+                                            vec![
+                                                PatternStructField::optional(
+                                                    "effect",
+                                                    PatternAttributeType::string(),
+                                                )
+                                                .build(),
+                                                PatternStructField::optional(
+                                                    "principal",
+                                                    PatternAttributeType::string(),
+                                                )
+                                                .build(),
+                                                PatternStructField::optional(
+                                                    "action",
+                                                    PatternAttributeType::list(
+                                                        PatternAttributeType::string(),
+                                                    ),
+                                                )
+                                                .build(),
+                                                PatternStructField::optional(
+                                                    "resource",
+                                                    PatternAttributeType::list(
+                                                        PatternAttributeType::string(),
+                                                    ),
+                                                )
+                                                .build(),
+                                            ],
+                                        )),
+                                    )
+                                    .build(),
+                                ],
+                            ),
+                        )
+                        .build(),
+                    )
                     .attribute(
                         PatternAttributeSchema::optional("name", PatternAttributeType::string())
                             .build(),
@@ -3812,6 +3866,11 @@ impl Provider for ApplyTimeReadProvider {
             let supports_update = id.resource_type == "ec2.NatGateway"
                 || (id.resource_type == "ec2.InternetGateway"
                     && shared.allow_internet_gateway_updates.load(Ordering::SeqCst));
+            shared
+                .update_patches
+                .lock()
+                .unwrap()
+                .push(request.patch().ops.clone());
             if !supports_update {
                 return Err(ProviderError::internal("unexpected update").for_resource(id));
             }
@@ -3842,6 +3901,23 @@ impl Provider for ApplyTimeReadProvider {
                     }
                     PatchOp::Remove { key } => {
                         attrs.remove(key);
+                    }
+                }
+            }
+            if id.resource_type == "ec2.InternetGateway" {
+                for (key, value) in shared.update_response_defaults.lock().unwrap().iter() {
+                    let returned = attrs.entry(key.clone()).or_insert_with(|| value.clone());
+                    // Opt-in defaults also fill missing fields of a returned struct.
+                    if let (
+                        Value::Concrete(ConcreteValue::Map(returned)),
+                        Value::Concrete(ConcreteValue::Map(defaults)),
+                    ) = (returned, value)
+                    {
+                        for (field, default) in defaults {
+                            returned
+                                .entry(field.clone())
+                                .or_insert_with(|| default.clone());
+                        }
                     }
                 }
             }
