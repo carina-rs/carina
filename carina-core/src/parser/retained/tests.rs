@@ -4,6 +4,7 @@ use crate::schema::{
     PatternAttributeSchema, PatternAttributeType, PatternResourceSchema, SchemaRegistry,
 };
 use crate::static_type::{InferenceError, InferenceIssue};
+use crate::validation::inference::JudgementTypeContext;
 use crate::validation::typecheck::check_type_expr_value_providerless;
 
 fn config() -> ProviderContext {
@@ -510,8 +511,12 @@ fn coalesce_keeps_assignment_and_function_reference_policies() {
         let result = report.binding(&RelativeBindingName::new("result")).unwrap();
         assert!(admit_expression(result, &sink).is_err(), "{expression}");
         assert!(
-            crate::validation::typecheck::admit_function_expression(result, &sink, &config())
-                .is_ok(),
+            crate::validation::typecheck::admit_function_expression(
+                result,
+                &sink,
+                JudgementTypeContext::Authored(&config())
+            )
+            .is_ok(),
             "function references retain apply-time validation: {expression}"
         );
     }
@@ -580,7 +585,12 @@ fn module_parameter_uses_its_declaration_in_every_instance() {
     let report = judge_expressions(&module, &SchemaRegistry::new(), &config());
     let result = report.binding(&RelativeBindingName::new("result")).unwrap();
     assert!(
-        crate::validation::typecheck::admit_function_expression(result, &sink, &config()).is_err()
+        crate::validation::typecheck::admit_function_expression(
+            result,
+            &sink,
+            JudgementTypeContext::Authored(&config())
+        )
+        .is_err()
     );
 }
 
@@ -723,8 +733,12 @@ fn unloaded_function_annotation_keeps_the_scalar_floor() {
         let (_, report) = source_schema_report(&format!("let result = {value}"));
         let result = report.binding(&RelativeBindingName::new("result")).unwrap();
         assert!(
-            crate::validation::typecheck::admit_function_expression(result, &sink, &config())
-                .is_err(),
+            crate::validation::typecheck::admit_function_expression(
+                result,
+                &sink,
+                JudgementTypeContext::Authored(&config())
+            )
+            .is_err(),
             "{value} was admitted without an annotation authority"
         );
     }
@@ -768,7 +782,12 @@ fn declared_string_cannot_enter_an_unloaded_nominal_sink() {
         "test.Unavailable",
     ));
     assert!(
-        crate::validation::typecheck::admit_function_expression(result, &sink, &config()).is_err()
+        crate::validation::typecheck::admit_function_expression(
+            result,
+            &sink,
+            JudgementTypeContext::Authored(&config())
+        )
+        .is_err()
     );
 }
 
@@ -800,7 +819,12 @@ fn provider_authority_cannot_supply_a_strings_missing_nominal_identity() {
     assert!(matches!(sink, TypeExpr::UnloadedSchemaType(_)));
     assert!(admit_expression(result, &sink).is_err());
     assert!(
-        crate::validation::typecheck::admit_function_expression(result, &sink, &config()).is_err()
+        crate::validation::typecheck::admit_function_expression(
+            result,
+            &sink,
+            JudgementTypeContext::Authored(&config())
+        )
+        .is_err()
     );
 }
 
@@ -1246,9 +1270,12 @@ fn union_proof_preference_keeps_provider_pending_and_function_precedence() {
         };
         let sink = TypeExpr::Union(members);
         let ordinary = admit_expression(result, &sink).unwrap();
-        let function =
-            crate::validation::typecheck::admit_function_expression(result, &sink, &context)
-                .unwrap();
+        let function = crate::validation::typecheck::admit_function_expression(
+            result,
+            &sink,
+            JudgementTypeContext::Authored(&context),
+        )
+        .unwrap();
         if pending_first {
             assert!(
                 matches!(ordinary, ExpressionAdmission::ProviderPending(_)),

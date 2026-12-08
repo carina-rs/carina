@@ -1180,6 +1180,9 @@ pub enum AppError {
     UpstreamResolution(
         Box<carina_core::parser::Located<carina_core::upstream_exports::UpstreamResolveFailure>>,
     ),
+    // Display already includes the upstream context and located source error.
+    #[error("{0}")]
+    UpstreamSourceLoad(Box<carina_core::upstream_exports::UpstreamSourceLoadError>),
 
     #[error("{0}")]
     AttributePrefix(Box<carina_core::identifier::AttributePrefixFinding>),
@@ -2017,6 +2020,7 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         }
         AppError::ProviderTypeCheck(_)
         | AppError::UpstreamReference(_)
+        | AppError::UpstreamSourceLoad(_)
         | AppError::AttributePrefix(_)
         | AppError::ProviderConfiguration(_)
         | AppError::SavedPlanProviderConfiguration(_)
@@ -2206,6 +2210,9 @@ impl From<carina_core::upstream_exports::UpstreamSourceLoadError> for AppError {
             error @ carina_core::upstream_exports::UpstreamSourceLoadError::Configuration {
                 ..
             } => Self::Config(error.to_string()),
+            error @ carina_core::upstream_exports::UpstreamSourceLoadError::Source { .. } => {
+                Self::UpstreamSourceLoad(Box::new(error))
+            }
             carina_core::upstream_exports::UpstreamSourceLoadError::Invariant(error) => {
                 error.into()
             }

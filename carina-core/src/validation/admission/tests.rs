@@ -2708,6 +2708,10 @@ mod identity_member_obligations {
             }
         }
         impl crate::parser::ProviderCustomTypeSource for EdgeCatalog {
+            fn provider_names(&self) -> std::collections::BTreeSet<String> {
+                std::collections::BTreeSet::from(["test".into()])
+            }
+
             fn known_custom_types(
                 &self,
             ) -> std::collections::BTreeSet<crate::parser::OwnedTypeIdentity> {

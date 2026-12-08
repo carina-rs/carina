@@ -2712,7 +2712,6 @@ fn upstream_state_dot_completion_detail_distinguishes_static_type_states() {
            known: String = 'known'\n\
            unnameable: awscc.ec2.VpcId = 'vpc-1'\n\
            not_inferable = parent.y\n\
-           inference_failed = [1, 'a']\n\
          }\n",
     )
     .unwrap();
@@ -2740,10 +2739,6 @@ fn upstream_state_dot_completion_detail_distinguishes_static_type_states() {
     assert_eq!(
         detail("not_inferable"),
         "export from upstream_state `up` (type not inferable: binding `parent` is not inferable in this context)",
-    );
-    assert_eq!(
-        detail("inference_failed"),
-        "export from upstream_state `up` (upstream export type inference failed: collection element types disagree: `Int` vs `String`)",
     );
 }
 

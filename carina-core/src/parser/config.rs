@@ -1214,6 +1214,7 @@ pub fn validate_custom_type_value(
 /// A provider-derived resolver whose recognition keys come from the same
 /// indexed schema snapshot as its validation implementation.
 pub(crate) trait ProviderCustomTypeSource: CustomTypeResolver + 'static {
+    fn provider_names(&self) -> BTreeSet<String>;
     fn known_custom_types(&self) -> BTreeSet<OwnedTypeIdentity>;
     fn assignability_closures(
         &self,
@@ -1275,6 +1276,7 @@ where
 #[derive(Clone)]
 pub struct ProviderCustomTypes {
     state: std::sync::Arc<ProviderCustomTypeState>,
+    loaded_namespaces: BTreeSet<String>,
 }
 
 enum ProviderCustomTypeState {
@@ -1297,6 +1299,7 @@ impl Default for ProviderCustomTypes {
     fn default() -> Self {
         Self {
             state: std::sync::Arc::new(ProviderCustomTypeState::Unloaded),
+            loaded_namespaces: BTreeSet::new(),
         }
     }
 }
@@ -1375,6 +1378,7 @@ impl ProviderCustomTypes {
         known: HashSet<OwnedTypeIdentity>,
         resolver: CustomTypeValidatorFn,
     ) -> Self {
+        let loaded_namespaces = Self::namespaces(&known, BTreeSet::new());
         let declarations = known.clone();
         // These fixtures model annotation callbacks. The public resolver still
         // receives only a locally checked proof before invoking the callback.
@@ -1386,6 +1390,7 @@ impl ProviderCustomTypes {
             target => resolver(target, value),
         };
         Self {
+            loaded_namespaces,
             state: std::sync::Arc::new(ProviderCustomTypeState::Loaded {
                 known: known.into_iter().collect(),
                 resolver: std::sync::Arc::new(resolver),
@@ -1423,12 +1428,14 @@ impl ProviderCustomTypes {
 
     pub(crate) fn from_source(source: impl ProviderCustomTypeSource) -> Self {
         let known = source.known_custom_types();
+        let loaded_namespaces = Self::namespaces(&known, source.provider_names());
         let assignability_closures = source.assignability_closures();
         let source = std::sync::Arc::new(source);
         let validation_source = std::sync::Arc::clone(&source);
         let declaration_source = std::sync::Arc::clone(&source);
         let projection_source = std::sync::Arc::clone(&source);
         Self {
+            loaded_namespaces,
             state: std::sync::Arc::new(ProviderCustomTypeState::Loaded {
                 known,
                 resolver: validation_source,
@@ -1450,6 +1457,7 @@ impl ProviderCustomTypes {
             return self.clone();
         }
         Self {
+            loaded_namespaces: self.loaded_namespaces.clone(),
             state: std::sync::Arc::new(ProviderCustomTypeState::Partial {
                 loaded: self.clone(),
                 failed_providers,
@@ -1459,6 +1467,23 @@ impl ProviderCustomTypes {
 
     pub fn is_partial(&self) -> bool {
         matches!(self.state.as_ref(), ProviderCustomTypeState::Partial { .. })
+    }
+
+    fn namespaces<'a>(
+        known: impl IntoIterator<Item = &'a OwnedTypeIdentity>,
+        mut providers: BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        for owned in known {
+            providers.extend(owned.provider_names().map(str::to_owned));
+        }
+        providers
+    }
+
+    /// Whether this snapshot contains a namespace's declarations, including
+    /// a loaded provider that declares no custom types. This records catalog
+    /// availability; it does not select an identity's validation owner.
+    pub(crate) fn namespace_is_loaded(&self, namespace: &str) -> bool {
+        self.loaded_namespaces.contains(namespace)
     }
 
     /// Whether a missing identity may belong to an unavailable provider.
@@ -1845,6 +1870,7 @@ impl LoadedProviderContext {
     pub fn empty_for_test() -> Self {
         Self::new(ProviderContext {
             custom_types: ProviderCustomTypes {
+                loaded_namespaces: BTreeSet::new(),
                 state: std::sync::Arc::new(ProviderCustomTypeState::Loaded {
                     known: BTreeSet::new(),
                     resolver: std::sync::Arc::new(
@@ -2000,5 +2026,25 @@ impl crate::resource::InsideSecret for CustomTypeValidationError {
             | Self::ConflictingEnumDefinitions { .. }
             | Self::ConflictingEnumSpelling { .. }) => error,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loaded_namespaces_follow_owners_instead_of_identity_namespaces() {
+        let custom_types = ProviderCustomTypes::loaded(
+            HashSet::from([OwnedTypeIdentity::provider(
+                "awscc",
+                TypeIdentity::from_schema_type("aws", "types", "Count"),
+                RefinedScalarKind::Int,
+            )]),
+            Box::new(|_, _| Ok(())),
+        );
+
+        assert!(custom_types.namespace_is_loaded("awscc"));
+        assert!(!custom_types.namespace_is_loaded("aws"));
     }
 }

@@ -15,10 +15,17 @@ fn case_diagnostics(case: &str) -> (Vec<Diagnostic>, serde_json::Value) {
         .join("../carina-cli/tests/fixtures/inferred_upstream_export_types")
         .join(case)
         .join("down");
+    directory_diagnostics(&directory, case == "inferred_enum_identifiers")
+}
+
+fn directory_diagnostics(
+    directory: &std::path::Path,
+    enum_identifiers: bool,
+) -> (Vec<Diagnostic>, serde_json::Value) {
     let path = directory.join("main.crn");
     let source = std::fs::read_to_string(&path).unwrap();
     let factory = || -> Box<dyn ProviderFactory> {
-        if case == "inferred_enum_identifiers" {
+        if enum_identifiers {
             enum_schema::factories().pop().unwrap()
         } else {
             Box::new(ConfiguredBuiltinMock::new(
@@ -207,4 +214,60 @@ fn module_interpolation_matches_main_single_error() {
         "module_interpolation_to_cidr",
         "module call 'child (anonymous call)': argument 'a' is declared as Ipv4Cidr, but its value has type String, so validate cannot prove it fits. Pass a value known at validate, or declare the argument as String and let the resource attribute that receives it check the value.",
     );
+}
+
+#[test]
+fn failed_export_inference_is_an_upstream_source_error_with_cli_parity() {
+    for uses_export in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let upstream = root.path().join("up");
+        let downstream = root.path().join("down");
+        for directory in [&upstream, &downstream] {
+            std::fs::create_dir(directory).unwrap();
+            std::fs::write(directory.join("providers.crn"), "provider mock {}\n").unwrap();
+            std::fs::write(
+                directory.join("backend.crn"),
+                "backend local { path = \"carina.state.json\" }\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            upstream.join("main.crn"),
+            "exports {\n  x = [\"a\", 1]\n}\n",
+        )
+        .unwrap();
+        let attribute = if uses_export {
+            "list = up.x"
+        } else {
+            "plain = \"z\""
+        };
+        std::fs::write(
+            downstream.join("main.crn"),
+            format!(
+                "let up = upstream_state {{ source = \"../up\" }}\nmock.example.consumer {{ {attribute} }}\n"
+            ),
+        )
+        .unwrap();
+
+        let (diagnostics, cli) = directory_diagnostics(&downstream, false);
+        let errors: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+            .collect();
+        assert_eq!(
+            errors.len(),
+            1,
+            "uses_export={uses_export}: {diagnostics:#?}; {cli}"
+        );
+        let message = &errors[0].message;
+        for expected in [
+            "upstream_state `up`: failed to parse source `../up`:",
+            "up/main.crn:2:3:",
+            "export 'x': type annotation required: collection element types disagree: `String` vs `Int`",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+        assert_eq!(cli["status"], "error", "{cli}");
+        assert_message_and_location("failed export inference", errors[0], &cli, message);
+    }
 }

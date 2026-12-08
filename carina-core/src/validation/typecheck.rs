@@ -34,7 +34,7 @@ impl<'a> ValueCheckEvidence<'a> {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FunctionExpressionError {
     #[error(transparent)]
-    Annotation(#[from] crate::static_type::StaticTypeResolutionError),
+    Annotation(#[from] crate::static_type::InferenceIssue),
     #[error(transparent)]
     Expression(#[from] crate::static_type::InferenceError),
 }
@@ -42,9 +42,11 @@ pub(crate) enum FunctionExpressionError {
 pub(crate) fn admit_function_expression(
     expression: &JudgedExpr,
     expected: &TypeExpr,
-    config: &ProviderContext,
+    types: super::inference::JudgementTypeContext<'_>,
 ) -> Result<crate::parser::retained::ExpressionAdmission, SinkRejection<FunctionExpressionError>> {
-    let sink = super::resolve_type_expr(expected, config)
+    let config = types.provider_context();
+    let sink = types
+        .function_annotation(expected)
         .map_err(|error| SinkRejection::Ordinary(FunctionExpressionError::Annotation(error)))?;
     crate::parser::retained::admit_with_context(
         expression,

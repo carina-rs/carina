@@ -9949,6 +9949,10 @@ impl<F> crate::parser::ProviderCustomTypeSource for FactoryCustomTypeResolver<F>
 where
     F: ProviderFactorySource + 'static,
 {
+    fn provider_names(&self) -> BTreeSet<String> {
+        self.index.keys().cloned().collect()
+    }
+
     fn known_custom_types(&self) -> BTreeSet<crate::parser::OwnedTypeIdentity> {
         FactoryCustomTypeResolver::known_custom_types(self)
     }
