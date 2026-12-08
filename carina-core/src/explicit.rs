@@ -3245,7 +3245,16 @@ mod tests {
         );
         let prior_values = authored.attributes.clone().into_iter().collect();
         let prior = StoredExplicit::from_authored(build_from_resource(&authored));
-        let fresh = desired.attributes.clone().into_iter().collect();
+        // A matching read would be adopted under decision B; this addition is unapplied.
+        let fresh = desired
+            .clone()
+            .with_attribute(
+                "description",
+                Value::Concrete(ConcreteValue::String("provider-default".into())),
+            )
+            .attributes
+            .into_iter()
+            .collect();
 
         let rebuilt = stored_writer(
             &desired,
@@ -3258,6 +3267,45 @@ mod tests {
         assert_struct_keys(&rebuilt.explicit, &["name"]);
         assert_eq!(rebuilt.explicit, prior.explicit);
         assert!(rebuilt.pending_removals.is_none());
+    }
+
+    #[test]
+    fn stored_writer_carried_write_adopts_equal_configured_attribute() {
+        let tags = |owner: &str| {
+            Value::Concrete(ConcreteValue::Map(IndexMap::from([(
+                "Owner".to_string(),
+                Value::Concrete(ConcreteValue::String(owner.into())),
+            )])))
+        };
+        let authored: Resource = Resource::new("example.Listener", "listener")
+            .with_attribute("name", Value::Concrete(ConcreteValue::String("x".into())));
+        let desired = authored.clone().with_attribute("tags", tags("a"));
+        // The provider already has tags, but the prior authoring record contains only name.
+        let prior_values = desired.attributes.clone().into_iter().collect();
+        let prior = StoredExplicit::from_authored(build_from_resource(&authored));
+
+        for (read_owner, expected) in [("provider-default", &authored), ("a", &desired)] {
+            let fresh = desired
+                .clone()
+                .with_attribute("tags", tags(read_owner))
+                .attributes
+                .into_iter()
+                .collect();
+            let rebuilt = stored_writer(
+                &desired,
+                &prior_values,
+                &prior,
+                &fresh,
+                DesiredAuthoringBasis::CarriedRead,
+            );
+
+            assert_eq!(
+                rebuilt.explicit,
+                build_from_resource(expected),
+                "a carried write must adopt tags only when the read equals the config (Owner={read_owner})"
+            );
+            assert!(rebuilt.pending_removals.is_none());
+        }
     }
 
     #[test]

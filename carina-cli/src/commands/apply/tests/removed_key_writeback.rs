@@ -495,6 +495,156 @@ async fn removed_key_writeback_failed_removal_control() {
     );
 }
 
+async fn assert_adopted_equal_value_is_authored_and_removal_is_planned(
+    label: &str,
+    step1: &str,
+    step2: &str,
+    provider_tags: serde_json::Value,
+    adopted_key: &str,
+) {
+    const SIBLING_ONE: &str = "let nat = mock.ec2.NatGateway { tags = { version = \"one\" } }\n";
+    const SIBLING_TWO: &str = "let nat = mock.ec2.NatGateway { tags = { version = \"two\" } }\n";
+
+    let fixture = ApplyCancellationFixture::new();
+    let state_path = fixture.state_path().display().to_string();
+    let fixture = fixture.with_raw_config(format!(
+        "backend local {{ path = \"{state_path}\" }}\nprovider mock {{}}\n"
+    ));
+    let focus_path = fixture.config_path().join("focus.crn");
+    let sibling_path = fixture.config_path().join("sibling.crn");
+    std::fs::write(&focus_path, step1).unwrap();
+    std::fs::write(&sibling_path, SIBLING_ONE).unwrap();
+    let shared = ApplyTimeReadShared::default();
+    let read_tags = carina_core::value::json_to_dsl_value(&provider_tags)
+        .unwrap()
+        .unwrap();
+    shared
+        .create_response_defaults
+        .lock()
+        .unwrap()
+        .insert("tags".to_string(), read_tags.clone());
+    let wiring = ValidatedWiring::from_factories_for_test(
+        fixture.runtime(),
+        vec![Box::new(ApplyTimeReadFactory {
+            shared: shared.clone(),
+        })],
+        &[],
+    );
+    let (step1_plan, creates) = plan(&fixture, &wiring).await;
+    assert!(creates, "initial plan must create resources: {step1_plan}");
+    apply(&fixture, &wiring)
+        .await
+        .expect("step1 apply succeeds");
+    let initial = saved_row(&fixture).await;
+    assert!(
+        initial["explicit"]["children"]["tags"]["children"]
+            .get(adopted_key)
+            .is_none(),
+        "step1 must not author the provider-only tag: {initial:#}"
+    );
+    // Create defaults fill absent attributes, not entries in an authored map.
+    // For the nested case, add the provider-only entry before the next read.
+    if initial["current"]["attributes"]["tags"] != provider_tags {
+        shared
+            .created_roles
+            .lock()
+            .unwrap()
+            .get_mut("igw")
+            .unwrap()
+            .insert("tags".to_string(), read_tags);
+    }
+    shared.operations.lock().unwrap().clear();
+
+    std::fs::write(&focus_path, step2).unwrap();
+    // Reach resource writeback by updating only the independent sibling.
+    std::fs::write(&sibling_path, SIBLING_TWO).unwrap();
+    let (step2_plan, step2_has_changes) = plan(&fixture, &wiring).await;
+    assert!(
+        step2_has_changes
+            && step2_plan.contains("ec2.NatGateway nat")
+            && !step2_plan.contains("ec2.InternetGateway igw")
+            && step2_plan.contains("Plan: 0 to add, 1 to change, 0 to destroy."),
+        "step2 must update only the sibling, with no change for igw:\n{step2_plan}"
+    );
+    // InternetGateway updates are disabled, so an accidental send would fail apply.
+    apply(&fixture, &wiring)
+        .await
+        .expect("step2 apply succeeds without sending a write for igw");
+    assert!(
+        shared.operations.lock().unwrap().is_empty(),
+        "step2 must not send a create or delete"
+    );
+    assert_eq!(
+        shared.update_patches.lock().unwrap().len(),
+        1,
+        "step2 must send only the sibling update"
+    );
+    let step2_row = saved_row(&fixture).await;
+
+    std::fs::write(&focus_path, step1).unwrap();
+    let (step3_plan, step3_has_changes) = plan(&fixture, &wiring).await;
+    // Print before the regression assertions so a red run still emits both actual plans.
+    println!(
+        "\nDE_MEASUREMENT_BEGIN {label}\n\
+         files: main.crn (local backend + mock provider), focus.crn, sibling.crn\n\
+         STEP1 focus.crn:\n{step1}STEP2 focus.crn:\n{step2}STEP3 focus.crn:\n{step1}\
+         STEP1 sibling.crn:\n{SIBLING_ONE}STEP2/3 sibling.crn:\n{SIBLING_TWO}\
+         STEP2 PLAN:\n{step2_plan}STEP2 SAVED ROW:\n{}\n\
+         STEP3 PLAN:\n{step3_plan}STEP3 HAS_CHANGES: {step3_has_changes}\n\
+         DE_MEASUREMENT_END {label}\n",
+        serde_json::to_string_pretty(&step2_row).unwrap(),
+    );
+    assert_eq!(
+        step2_row["explicit"]["children"]["tags"]["children"][adopted_key],
+        serde_json::json!({"kind": "leaf"}),
+        "a carried write must author an equal configured tag: {step2_row:#}"
+    );
+    assert_eq!(step2_row["current"]["attributes"]["tags"], provider_tags);
+    assert!(
+        step3_has_changes
+            && step3_plan.contains("tags")
+            && step3_plan.contains(&format!("- {adopted_key}:"))
+            && step3_plan.contains("Plan: 0 to add, 1 to change, 0 to destroy."),
+        "removing the adopted tag must plan a tags update:\n{step3_plan}"
+    );
+}
+
+#[tokio::test]
+async fn removed_key_writeback_adopted_equal_value_is_authored_and_removal_is_planned() {
+    assert_adopted_equal_value_is_authored_and_removal_is_planned(
+        "B-adopted-equal-tags",
+        "let igw = mock.ec2.InternetGateway { name = \"x\" }\n",
+        r#"let igw = mock.ec2.InternetGateway {
+  name = "x"
+  tags = { Owner = "a" }
+}
+"#,
+        serde_json::json!({"Owner": "a"}),
+        "Owner",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn removed_key_writeback_adopted_equal_nested_map_value_is_authored_and_removal_is_planned() {
+    assert_adopted_equal_value_is_authored_and_removal_is_planned(
+        "B-adopted-equal-nested-tag",
+        r#"let igw = mock.ec2.InternetGateway {
+  name = "x"
+  tags = { Name = "x" }
+}
+"#,
+        r#"let igw = mock.ec2.InternetGateway {
+  name = "x"
+  tags = { Name = "x", team = "t" }
+}
+"#,
+        serde_json::json!({"Name": "x", "team": "t"}),
+        "team",
+    )
+    .await;
+}
+
 async fn assert_carried_write_does_not_author_unapplied_attribute(refresh: bool) {
     const AUTHORED: &str = "let igw = mock.ec2.InternetGateway { name = \"x\" }\n";
     const UNAPPLIED: &str = r#"let igw = mock.ec2.InternetGateway {
