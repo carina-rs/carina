@@ -85,7 +85,8 @@ pub use directive_expr::{
     SerializableDirectivePhase,
 };
 pub use enum_value::{
-    CanonicalEnumValue, EnumValueResolver, RawEnumIdentifier, RawEnumIdentifierParts,
+    BindingShadowsEnumMemberError, CanonicalEnumValue, EnumValueResolver, RawEnumIdentifier,
+    RawEnumIdentifierParts,
 };
 pub(crate) use enum_value::{enum_value_comparison_key, enum_values_equal};
 pub(crate) use ignore_changes::MaskedComparisonAttributes;

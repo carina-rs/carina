@@ -766,6 +766,75 @@ pub(crate) fn validate_schema_custom_type_with_context<P: PlaceholderKind, B: Bi
     validate_schema_custom_type_key_with_context(owned, value, config, Some(owned))
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DeclaredScalarError {
+    #[error(transparent)]
+    Declaration(Box<super::CustomTypeValidationError>),
+    #[error(transparent)]
+    Value(Box<crate::schema::TypeError>),
+}
+
+pub(crate) fn schema_enum_declaration(
+    owned: &super::ResolvedSchemaType,
+    config: &ProviderContext,
+) -> Result<Option<crate::schema::CompiledAttributeType>, super::CustomTypeValidationError> {
+    match owned.resolve_projection(config)? {
+        Some(declaration)
+            if matches!(
+                declaration.raw_shape(),
+                crate::schema::RawShape::Enum { .. }
+            ) =>
+        {
+            Ok(Some(declaration))
+        }
+        Some(_) => Ok(None),
+        None => config.enum_declaration(owned),
+    }
+}
+
+/// Resolve enum spellings through their declaration before checking scalar
+/// constraints. Refined scalar identifiers retain their existing text bridge.
+pub(crate) fn canonicalize_declared_scalar_value<P: PlaceholderKind, B: BindingAddress>(
+    owned: &super::ResolvedSchemaType,
+    value: &GenericValue<P, B>,
+    config: &ProviderContext,
+) -> Result<Option<GenericValue<P, B>>, DeclaredScalarError> {
+    let enumeration = schema_enum_declaration(owned, config)
+        .map_err(|error| DeclaredScalarError::Declaration(Box::new(error)))?;
+    let canonical_text = if let Some(enumeration) = enumeration {
+        crate::provider::canonicalize_custom_type_value_in(&enumeration, value)
+            .map_err(|error| DeclaredScalarError::Value(Box::new(error.into_type_error())))?
+            .map(|canonical| canonical.as_str().to_string())
+    } else {
+        match value {
+            GenericValue::Concrete(ConcreteValue::EnumIdentifier(raw)) => {
+                Some(raw.as_str().to_string())
+            }
+            GenericValue::Concrete(ConcreteValue::CanonicalEnum(canonical)) => {
+                Some(canonical.api_value().to_string())
+            }
+            _ => None,
+        }
+    };
+    canonical_text
+        .map(|text| {
+            let source = match value {
+                GenericValue::Concrete(ConcreteValue::String(source)) => Some(source),
+                _ => None,
+            };
+            crate::provider::bridge_text_to_typed_value(
+                owned.scalar_kind(),
+                ValueString::derived_from(text, source),
+            )
+            .map_err(|error| {
+                DeclaredScalarError::Value(Box::new(crate::schema::TypeError::ValidationFailed {
+                    message: crate::executor::render_error_chain(&error).into(),
+                }))
+            })
+        })
+        .transpose()
+}
+
 fn validate_schema_custom_type_key_with_context<P: PlaceholderKind, B: BindingAddress>(
     owned: &crate::parser::OwnedTypeIdentity,
     value: &crate::resource::knowledge::KnownValue<'_, P, B>,
@@ -872,50 +941,12 @@ fn validate_schema_custom_type_key_with_context<P: PlaceholderKind, B: BindingAd
                 error: Box::new(error),
             }
         };
-        let enumeration = match projection.as_ref() {
-            Some(declaration)
-                if matches!(
-                    declaration.raw_shape(),
-                    crate::schema::RawShape::Enum { .. }
-                ) =>
-            {
-                Some(declaration.clone())
-            }
-            Some(_) => None,
-            None => config.custom_type_resolver().enum_declaration(owned)?,
-        };
-        let canonical_text = if let Some(enumeration) = enumeration {
-            crate::provider::canonicalize_custom_type_value(&enumeration, &value)
-                .map_err(|error| invalid_value(error.into_type_error()))?
-                .map(|canonical| canonical.as_str().to_string())
-        } else {
-            match &value {
-                GenericValue::Concrete(ConcreteValue::EnumIdentifier(raw)) => {
-                    Some(raw.as_str().to_string())
-                }
-                GenericValue::Concrete(ConcreteValue::CanonicalEnum(canonical)) => {
-                    Some(canonical.api_value().to_string())
-                }
-                _ => None,
-            }
-        };
-        let scalar = match canonical_text {
-            Some(text) => {
-                let source = match &value {
-                    GenericValue::Concrete(ConcreteValue::String(source)) => Some(source),
-                    _ => None,
-                };
-                let text = ValueString::derived_from(text, source);
-                crate::provider::bridge_text_to_typed_value(owned.scalar_kind(), text).map_err(
-                    |error| {
-                        invalid_value(crate::schema::TypeError::ValidationFailed {
-                            message: crate::executor::render_error_chain(&error).into(),
-                        })
-                    },
-                )?
-            }
-            None => value,
-        };
+        let scalar = canonicalize_declared_scalar_value(witness, &value, config)
+            .map_err(|error| match error {
+                DeclaredScalarError::Declaration(error) => *error,
+                DeclaredScalarError::Value(error) => invalid_value(*error),
+            })?
+            .unwrap_or(value);
         let scalar = scalar
             .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
             .map(|proof| proof.into_classification())

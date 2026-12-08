@@ -4,8 +4,9 @@ use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::provider_text::DiagnosticText;
 use crate::schema::{
-    Compiled, Draft, DslMap, EnumParts, ExpectedEnumVariant, InvalidEnumValueKind,
+    BindingKind, Compiled, Draft, DslMap, EnumParts, ExpectedEnumVariant, InvalidEnumValueKind,
     PatternAttributeType, PatternForm, TypeError, TypeIdentity, enum_value_matches,
 };
 use crate::utils::{NamespacedId, extract_enum_value_with_values, validate_enum_namespace};
@@ -219,6 +220,73 @@ impl fmt::Display for CanonicalEnumValue {
     }
 }
 
+/// A lexical binding that shadows a member proven to belong to a closed enum.
+/// Only closed-member evidence can construct this diagnostic.
+///
+/// ```compile_fail,E0451
+/// use carina_core::schema::{
+///     BindingKind, BindingShadowsEnumMemberError, ExpectedEnumVariant, TypeIdentity,
+/// };
+///
+/// fn forge(name: String, binding_kind: BindingKind, enumeration: TypeIdentity,
+///          qualified: ExpectedEnumVariant) {
+///     let _ = BindingShadowsEnumMemberError {
+///         name, binding_kind, r#enum: enumeration, qualified,
+///     };
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error(
+        "`{}` was interpreted as the `{binding_kind}` binding; if you meant the enum `{}` value, write `{qualified}`",
+        DiagnosticText::new(name), DiagnosticText::new(&r#enum.kind)
+    )]
+pub struct BindingShadowsEnumMemberError {
+    name: String,
+    binding_kind: BindingKind,
+    r#enum: TypeIdentity,
+    qualified: ExpectedEnumVariant,
+}
+
+impl BindingShadowsEnumMemberError {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn binding_kind(&self) -> BindingKind {
+        self.binding_kind
+    }
+
+    pub fn enum_identity(&self) -> &TypeIdentity {
+        &self.r#enum
+    }
+
+    pub fn qualified(&self) -> &ExpectedEnumVariant {
+        &self.qualified
+    }
+}
+
+/// Evidence that a spelling belongs to a declared closed enum value set.
+/// Ordinary open-enum value resolution cannot construct this evidence.
+pub(crate) struct ClosedEnumMember {
+    name: String,
+    canonical: CanonicalEnumValue,
+    qualified: ExpectedEnumVariant,
+}
+
+impl ClosedEnumMember {
+    pub(crate) fn shadow_error(
+        self,
+        binding_kind: BindingKind,
+    ) -> Option<BindingShadowsEnumMemberError> {
+        (self.qualified.to_string() != self.name).then_some(BindingShadowsEnumMemberError {
+            name: self.name,
+            binding_kind,
+            r#enum: self.canonical.identity,
+            qualified: self.qualified,
+        })
+    }
+}
+
 pub struct EnumValueResolver<'a, R: PatternForm = Draft> {
     attr_type: &'a PatternAttributeType<R>,
     defs: Option<&'a BTreeMap<String, PatternAttributeType<R>>>,
@@ -258,6 +326,17 @@ impl<'a, R: PatternForm> EnumValueResolver<'a, R> {
 }
 
 impl EnumValueResolver<'_, Compiled> {
+    pub(crate) fn closed_member(&self, raw: &RawEnumIdentifier) -> Option<ClosedEnumMember> {
+        let (_, values, ..) = self.parts().ok()?;
+        values?;
+        let (canonical, qualified) = self.resolve_member(raw).ok()?;
+        Some(ClosedEnumMember {
+            name: raw.as_str().to_string(),
+            canonical,
+            qualified,
+        })
+    }
+
     pub fn resolve_raw(&self, raw: &RawEnumIdentifier) -> Result<CanonicalEnumValue, TypeError> {
         self.resolve_text(raw.as_str(), EnumInputPhase::RawDsl)
     }
@@ -268,7 +347,7 @@ impl EnumValueResolver<'_, Compiled> {
     /// The qualified form is derived from the declaration's structured
     /// identity and API→DSL map; callers never reconstruct it from display
     /// strings.
-    pub fn resolve_member(
+    fn resolve_member(
         &self,
         raw: &RawEnumIdentifier,
     ) -> Result<(CanonicalEnumValue, ExpectedEnumVariant), TypeError> {

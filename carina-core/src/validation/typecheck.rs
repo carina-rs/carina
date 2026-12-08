@@ -3073,17 +3073,22 @@ mod tests {
         let schema_type = TypeExpr::SchemaType {
             owned: crate::parser::OwnedTypeIdentity::provider(
                 "test",
-                identity,
+                identity.clone(),
                 crate::schema::RefinedScalarKind::String,
             )
             .unbounded_witness_for_test(),
         };
-        let value = Value::Concrete(ConcreteValue::enum_identifier("test.widget.Mode.dsl_value"));
+        for value in [
+            Value::Concrete(ConcreteValue::enum_identifier("test.widget.Mode.dsl_value")),
+            Value::Concrete(ConcreteValue::CanonicalEnum(
+                CanonicalEnumValue::new_for_test(identity, "API_VALUE"),
+            )),
+        ] {
+            check_with_config(&schema_type, &value, &config)
+                .expect("raw and canonical declared enum members must validate");
+        }
 
-        check_with_config(&schema_type, &value, &config)
-            .expect("the declared enum member must validate");
-
-        assert_eq!(*seen.lock().unwrap(), ["API_VALUE"]);
+        assert_eq!(*seen.lock().unwrap(), ["API_VALUE", "API_VALUE"]);
     }
 
     #[test]

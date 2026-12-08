@@ -176,13 +176,14 @@ pub(crate) use expressions::string_literal::{
 pub use expressions::string_literal::{display_string_literal, encode_string_literal};
 #[cfg(test)]
 pub(crate) use functions::custom_type_lookup_for_schema;
+pub(crate) use functions::{
+    DeclaredScalarError, canonicalize_declared_scalar_value, contains_module_argument_matching,
+    custom_type_lookup_for_owner, function_argument_as_eval, schema_enum_declaration,
+    validate_builtin_custom_type, validate_schema_custom_type_with_context,
+};
 pub use functions::{
     contains_function_call, custom_type_lookup_for_factory, validate_custom_type,
     validate_schema_custom_type,
-};
-pub(crate) use functions::{
-    contains_module_argument_matching, custom_type_lookup_for_owner, function_argument_as_eval,
-    validate_builtin_custom_type, validate_schema_custom_type_with_context,
 };
 #[cfg(test)]
 pub(crate) use resolve::resolve_resource_refs_defer_unknown_functions;
