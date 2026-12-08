@@ -17,13 +17,14 @@ use crate::schema::{Compiled, SchemaRegistry, TypeIdentity, TypeInSchema};
 pub(super) struct ResolvedDeclaredSource<'a, B: BindingAddress> {
     ty: LiftedType,
     value: Cow<'a, Value<ParserPlaceholder, B>>,
+    sink: RefSink<'a>,
 }
 
 impl<'a, B: BindingAddress> ResolvedDeclaredSource<'a, B> {
     pub(super) fn resolve(
         declared_type: &TypeExpr,
         value: &'a Value<ParserPlaceholder, B>,
-        sink: RefSink<'_>,
+        sink: RefSink<'a>,
         provider_context: typecheck::TypecheckProviderContext<'_>,
         schemas: &SchemaRegistry,
     ) -> Result<Option<Self>, BindingResolutionError> {
@@ -57,6 +58,7 @@ impl<'a, B: BindingAddress> ResolvedDeclaredSource<'a, B> {
         Ok(Some(Self {
             ty,
             value: resolved_value,
+            sink,
         }))
     }
 
@@ -67,6 +69,10 @@ impl<'a, B: BindingAddress> ResolvedDeclaredSource<'a, B> {
     pub(super) fn value(&self) -> &Value<ParserPlaceholder, B> {
         &self.value
     }
+
+    pub(super) fn sink(&self) -> RefSink<'a> {
+        self.sink
+    }
 }
 
 fn enum_sink_identity(
@@ -75,9 +81,8 @@ fn enum_sink_identity(
     schemas: &SchemaRegistry,
 ) -> Result<Option<TypeIdentity>, BindingResolutionError> {
     match sink {
-        RefSink::EffectiveType {
-            attr_type, defs, ..
-        } => Ok(EnumValueResolver::with_defs(attr_type, defs).enum_identity()),
+        // Resource enum sinks are checked earlier by binding_value_constraints.
+        RefSink::EffectiveType { .. } => Ok(None),
         RefSink::TypeExpr(type_expr) => {
             let resolved = resolve_type_expr(type_expr, config)
                 .and_then(|resolved| resolve_type_expr_from_schemas(&resolved, schemas, config))

@@ -252,14 +252,115 @@ fn enum_argument_into_string_argument_keeps_both_original_mismatches() {
         .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
         .map(|diagnostic| (diagnostic.range.start.line, diagnostic.message.as_str()))
         .collect();
-    if !inner_errors.is_empty() {
-        assert_eq!(
-            inner_errors,
-            vec![(2, mismatch)],
-            "inner/main.crn: {:#?}",
-            lsp[2].1,
-        );
-    }
+    // Standalone inner analysis has no caller value; the base LSP path also reports no error.
+    assert!(
+        inner_errors.is_empty(),
+        "inner/main.crn must retain its empty standalone error set: {inner_errors:#?}",
+    );
+}
+
+#[test]
+fn nested_enum_forwarding_to_a_different_enum_identity_keeps_mismatches() {
+    let fixture = module_fixture(
+        IDENTIFIER,
+        ZONE_TYPE,
+        "aws.ec2.Vpc {\n  cidr_block = '10.0.0.0/16'\n  instance_tenancy = az\n}\n",
+    );
+    std::fs::write(
+        fixture.path().join("inner/arguments.crn"),
+        "arguments { az: aws.ec2.Vpc.InstanceTenancy }\n",
+    )
+    .unwrap();
+    let mut schemas = schemas();
+    schemas.insert(
+        "aws",
+        ResourceSchema::new("ec2.Vpc")
+            .attribute(AttributeSchema::required("cidr_block", AttributeType::string()).build())
+            .attribute(
+                AttributeSchema::required(
+                    "instance_tenancy",
+                    AttributeType::enum_(
+                        TypeIdentity::from_schema_type("aws", "ec2.Vpc", "InstanceTenancy"),
+                        Some(vec!["default".to_string(), "dedicated".to_string()]),
+                        vec![],
+                        None,
+                        None,
+                    ),
+                )
+                .build(),
+            )
+            .validate()
+            .unwrap(),
+    );
+    let cli = cli_diagnostics(factories_for(&schemas), &fixture);
+    let located = message_multiset(cli.iter().map(|message| {
+        message
+            .strip_prefix(&format!("{}/", fixture.path().display()))
+            .unwrap_or(message)
+    }));
+    let mismatch = "module call 'inner (anonymous call)': argument 'az': cannot assign aws.AvailabilityZone.ZoneName to 'az': expected aws.ec2.Vpc.InstanceTenancy, got aws.AvailabilityZone.ZoneName (from az)";
+    assert_eq!(
+        located,
+        BTreeMap::from([(format!("outer/main.crn at line 2\n{mismatch}"), 1)]),
+        "different enum identities must retain the module-argument mismatch: {cli:#?}",
+    );
+    let engine = engine_with_schemas(schemas);
+    let lsp = MODULE_FILES.map(|file| (file, lsp_diagnostics(&engine, &fixture, file)));
+    assert!(
+        cli.iter()
+            .all(|message| !message.contains("was interpreted as"))
+            && lsp.iter().all(|(_, diagnostics)| diagnostics
+                .iter()
+                .all(|diagnostic| !diagnostic.message.contains("was interpreted as"))),
+        "different enum identities must not offer enum-shadow hints: CLI={cli:#?}; LSP={lsp:#?}",
+    );
+}
+
+#[test]
+fn nested_closed_enum_dsl_alias_forwarding_reaches_canonical_inner_slot() {
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "aws",
+        ResourceSchema::new("ec2.FlowLog")
+            .attribute(
+                AttributeSchema::required(
+                    "resource_type",
+                    AttributeType::enum_(
+                        TypeIdentity::from_schema_type("aws", "ec2.FlowLog", "ResourceType"),
+                        Some(vec!["VPC".to_string()]),
+                        vec![("VPC".to_string(), "vpc".to_string())],
+                        None,
+                        None,
+                    ),
+                )
+                .build(),
+            )
+            .validate()
+            .unwrap(),
+    );
+    let actual = "aws.ec2.FlowLog.ResourceType.vpc";
+    let fixture = module_fixture(
+        actual,
+        "aws.ec2.FlowLog.ResourceType",
+        "aws.ec2.FlowLog {\n  resource_type = az\n}\n",
+    );
+    assert_valid_fixture(&fixture, schemas.clone(), actual);
+    let file = cli_validated_file(factories_for(&schemas), &fixture);
+    let flow_log = file
+        .iter_top_level_resources()
+        .find(|resource| resource.id().resource_type == "ec2.FlowLog")
+        .expect("expanded inner flow log");
+    let attributes = flow_log.attributes();
+    let Some(Value::Concrete(ConcreteValue::CanonicalEnum(canonical))) =
+        attributes.get("resource_type")
+    else {
+        panic!("inner resource_type must be canonical: {attributes:?}");
+    };
+    assert_eq!(canonical.api_value(), "VPC");
+    assert_eq!(
+        canonical.identity(),
+        &TypeIdentity::from_schema_type("aws", "ec2.FlowLog", "ResourceType"),
+    );
 }
 
 fn inner_zone(actual: &str) -> CanonicalEnumValue {

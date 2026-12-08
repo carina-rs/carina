@@ -1150,10 +1150,10 @@ fn enum_target_from_sink<'a>(sink: RefSink<'a>) -> Option<ExpectedEnumTarget<'a>
 fn declared_value_assignable_to_sink<B: BindingAddress>(
     name: &str,
     source: &ResolvedDeclaredSource<'_, B>,
-    sink: RefSink<'_>,
     provider_context: typecheck::TypecheckProviderContext<'_>,
     schemas: &SchemaRegistry,
 ) -> Result<(), BindingResolutionError> {
+    let sink = source.sink();
     let config = provider_context.as_provider_context();
     let source_type = source.ty();
     let interpolation_sink =
@@ -1667,7 +1667,6 @@ fn binding_value_constraints<B: BindingAddress>(
         return declared_value_assignable_to_sink(
             &use_site.name,
             &source,
-            sink,
             context.provider_context,
             context.schemas,
         );
