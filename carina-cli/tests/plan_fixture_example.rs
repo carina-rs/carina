@@ -36,17 +36,16 @@ fn build_plan_from_fixture_name(
 fn render_plan(fixture: &str, detail: DetailLevel) -> String {
     let runtime = carina_cli::test_support::TestCommandRuntime::new();
     let fp = build_plan_from_fixture_name(&runtime, fixture);
-    let delete_attributes =
-        delete_instance_attributes_from_plan(&fp.plan, &fp.managed_current, fp.state_file.as_ref());
+    let classified = fp.classified.as_ref().expect("valid fixture display");
     let summary = build_fixture_plan_change_summary(&fp);
     let provider =
         provider_router_for_plan(&runtime, &fp.plan).expect("fixture mock inputs must be valid");
     format_plan_with_delete_instances(
         ColorMode::Plain,
-        &fp.plan.clone().admit(&fp.schemas).unwrap(),
+        classified,
         &summary,
         detail,
-        &delete_attributes,
+        classified.historical(),
         Some(&fp.schemas),
         &fp.moved_origins,
         Some(&fp.prev_explicit),

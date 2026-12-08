@@ -1,0 +1,1 @@
+exports { fixture_name: String = x.name }

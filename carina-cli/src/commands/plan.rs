@@ -3028,6 +3028,20 @@ pub(crate) fn collect_historical_display_attributes<S: Clone>(
     managed_current: &HashMap<ResourceId, Current>,
     state_file: &carina_state::ObservedStateFile,
 ) -> Result<HistoricalDisplayAttributes, carina_core::value::SerializationError> {
+    collect_historical_display_attributes_with_reads(
+        plan,
+        managed_current,
+        state_file,
+        &carina_core::data_source_value::DataSourceValues::<S>::empty(),
+    )
+}
+
+pub(crate) fn collect_historical_display_attributes_with_reads<S: Clone, D: Clone>(
+    plan: &Plan<S>,
+    managed_current: &HashMap<ResourceId, Current>,
+    state_file: &carina_state::ObservedStateFile,
+    reads: &carina_core::data_source_value::DataSourceValues<S, D>,
+) -> Result<HistoricalDisplayAttributes, carina_core::value::SerializationError> {
     let mut deleted = HashMap::new();
     for effect in plan.effects() {
         for key in effect.deleted_resource_attribute_keys() {
@@ -3046,10 +3060,11 @@ pub(crate) fn collect_historical_display_attributes<S: Clone>(
     let observations =
         state_file
             .authority()
-            .protect(carina_core::value::ObservationInputs::Display {
+            .protect(carina_core::value::ObservationInputs::Plan {
                 plan,
                 current: managed_current,
                 deleted: &deleted,
+                reads: reads.observed_reads(),
             })?;
     HistoricalDisplayAttributes::from_observations(plan, &observations)
 }
@@ -3410,6 +3425,7 @@ mod historical_display_tests {
                 &mut carina_core::references::ReferencePreparation::default(),
                 request,
                 &self.managed,
+                &carina_core::data_source_value::DataSourceValues::empty(),
                 &carina_state::ObservedStateFile::for_test(None),
                 &self.schemas,
                 &carina_core::input_rules::InputTypeContext::empty(),
@@ -3616,7 +3632,7 @@ mod historical_display_tests {
         // Neither frontend may compare again: this router has no provider.
         let no_provider = ProviderRouter::new();
         let summary = crate::plan_summary::PlanChangeSummary::new(
-            &plan,
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
             &[],
             &crate::plan_summary::resolved_deferred_for_for_test([]),
             &[],
@@ -3624,7 +3640,7 @@ mod historical_display_tests {
         for detail in [crate::DetailLevel::Full, crate::DetailLevel::Explicit] {
             let display = preparation
                 .display(
-                    &crate::test_support::creation_fixture::checked(plan.clone(), &schemas),
+                    &crate::test_support::classify_fixture_plan(&plan, Some(&schemas)),
                     &references,
                     historical.clone(),
                     detail.to_core(),
@@ -3651,8 +3667,13 @@ mod historical_display_tests {
             assert!(output.contains("key/display"), "{output}");
             assert!(!output.contains("key/planning"), "{output}");
             if detail == crate::DetailLevel::Full {
-                carina_tui::App::from_display(display.value.view(), &schemas, None, &no_provider)
-                    .expect("TUI must also reuse the final clean-pass rows");
+                carina_tui::App::from_display(
+                    display.value.view(summary.other_changes()),
+                    &schemas,
+                    None,
+                    &no_provider,
+                )
+                .expect("TUI must also reuse the final clean-pass rows");
             }
         }
     }
@@ -3709,7 +3730,7 @@ mod historical_display_tests {
         let (schemas, provider) =
             carina_core::provider::comparison_fixture_for_test(&schemas, std::iter::once(&id));
         let app = carina_tui::App::new(
-            &plan.clone().admit(&schemas).unwrap(),
+            &crate::test_support::classify_fixture_plan(&plan, Some(&schemas)),
             &schemas,
             &historical,
             None,
@@ -3717,6 +3738,7 @@ mod historical_display_tests {
             carina_core::detail_rows::DetailComparisons::Planning(
                 &carina_core::references::prepare_empty_for_tests(),
             ),
+            carina_core::detail_rows::OtherChanges::Present,
         )
         .expect("detail-row fixture must have an initialized provider route");
         let rendered = format!("{:?}", app.nodes[0].detail_rows);
@@ -6024,7 +6046,7 @@ pub(crate) async fn run_plan_using(
         ctx.plan.as_plan(),
     );
     let summary = PlanChangeSummary::new(
-        ctx.plan.as_plan(),
+        planned.classified(),
         &export_changes,
         &ctx.residual_deferred_for,
         &directive_changes,
@@ -6082,7 +6104,7 @@ pub(crate) async fn run_plan_using(
         match planned {
             crate::wiring::PlannedPlan::Rendered { display, .. } if tui => {
                 carina_tui::run(
-                    display.view(),
+                    display.view(summary.other_changes()),
                     ctx_wiring.schemas(),
                     Some(&ctx.prev_explicit),
                     &ctx.provider,
@@ -6169,7 +6191,7 @@ pub(crate) async fn run_plan_using(
             file: image,
             inline: inline_image,
             input: PlanImageInput {
-                scheduled: &planned.checked().schedule(&ctx.managed_current),
+                scheduled: &planned.classified().schedule(&ctx.managed_current),
                 desired_resources: &ctx.sorted_resources,
                 unresolved_resources: &ctx.unresolved_resources,
                 compositions: &ctx.compositions,
@@ -9480,7 +9502,12 @@ mod run_plan_out_tests {
             )));
         }
         let deferred = crate::plan_summary::resolved_deferred_for_for_test([]);
-        let summary = PlanChangeSummary::new(&plan, &[], &deferred, &[]);
+        let summary = PlanChangeSummary::new(
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
+            &[],
+            &deferred,
+            &[],
+        );
         let desired_resources = Vec::new();
         let unresolved_resources = Vec::new();
         let compositions = Vec::new();
@@ -9495,7 +9522,7 @@ mod run_plan_out_tests {
                 file: Some(&image_target),
                 inline: None,
                 input: PlanImageInput {
-                    scheduled: &crate::test_support::admit_fixture_plan(&plan, None)
+                    scheduled: &crate::test_support::classify_fixture_plan(&plan, None)
                         .schedule(&Default::default()),
                     desired_resources: &desired_resources,
                     unresolved_resources: &unresolved_resources,
@@ -9538,7 +9565,12 @@ mod run_plan_out_tests {
             )));
         }
         let deferred = crate::plan_summary::resolved_deferred_for_for_test([]);
-        let summary = PlanChangeSummary::new(&plan, &[], &deferred, &[]);
+        let summary = PlanChangeSummary::new(
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
+            &[],
+            &deferred,
+            &[],
+        );
         let desired_resources = Vec::new();
         let unresolved_resources = Vec::new();
         let compositions = Vec::new();
@@ -9559,7 +9591,7 @@ mod run_plan_out_tests {
                         theme: Theme::Light,
                     }),
                     input: PlanImageInput {
-                        scheduled: &crate::test_support::admit_fixture_plan(&plan, None)
+                        scheduled: &crate::test_support::classify_fixture_plan(&plan, None)
                             .schedule(&Default::default()),
                         desired_resources: &desired_resources,
                         unresolved_resources: &unresolved_resources,

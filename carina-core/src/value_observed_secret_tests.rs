@@ -328,7 +328,7 @@ fn observed_secret_absent_attribute_stays_absent() {
                 state.id.clone(),
                 crate::resource::Current::from_snapshot(state.clone()),
             )]),
-            reads: &crate::data_source_value::DataSourceValues::empty(),
+            reads: crate::data_source_value::ObservedDataSourceReads::empty(),
         })
         .unwrap();
     assert!(

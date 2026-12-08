@@ -71,12 +71,17 @@ fn format_plan<D: crate::display::HistoricalDisplaySource + ?Sized>(
     let deferred_for_expressions = crate::plan_summary::resolved_deferred_for_for_test(
         deferred_for_expressions.iter().cloned(),
     );
-    let summary = PlanChangeSummary::new(plan, export_changes, &deferred_for_expressions, &[]);
+    let summary = PlanChangeSummary::new(
+        &carina_core::classified_plan::ClassifiedPlan::for_test_plan(plan),
+        export_changes,
+        &deferred_for_expressions,
+        &[],
+    );
     let provider = provider_router_for_plan(&crate::test_support::TestCommandRuntime::new(), plan)
         .expect("fixture mock inputs must be valid");
     format_plan_with_delete_instances(
         color_mode,
-        &crate::test_support::admit_fixture_plan(plan, schemas),
+        &crate::test_support::classify_fixture_plan(plan, schemas),
         &summary,
         detail,
         historical_display,
@@ -754,7 +759,7 @@ fn snapshot_state_only_directive_change() {
     let output = strip_ansi(
         &format_plan_with_delete_instances(
             color_mode,
-            &crate::test_support::admit_fixture_plan(&fp.plan, Some(&fp.schemas)),
+            fp.classified.as_ref().expect("valid state-only fixture"),
             &summary,
             DetailLevel::Full,
             &historical_display,
@@ -852,7 +857,9 @@ fn snapshot_anonymous_create_only_rekey() {
     let (plan, schemas, moved_origins) =
         build_plan_from_fixture(color_mode, "anonymous_create_only_rekey");
     assert_eq!(
-        plan.summary().replace,
+        carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan)
+            .summary()
+            .replace,
         1,
         "partial create-only match must remain a Replace"
     );
@@ -886,7 +893,7 @@ fn anonymous_old_identity_name_override_is_a_pure_move() {
 
     let fixture = build_plan_from_fixture_name(&runtime, "anonymous_old_identity_name_override")
         .expect("fixture mock inputs must be valid");
-    let summary = fixture.plan.summary();
+    let summary = fixture.classified.as_ref().unwrap().summary();
 
     assert_eq!(summary.create, 0);
     assert_eq!(summary.update, 0);
@@ -902,8 +909,18 @@ fn snapshot_anonymous_old_identity_update() {
     let color_mode = crate::output_style::ColorMode::Plain;
     let (plan, schemas, moved_origins) =
         build_plan_from_fixture(color_mode, "anonymous_old_identity_update");
-    assert_eq!(plan.summary().update, 1);
-    assert_eq!(plan.summary().moved, 1);
+    assert_eq!(
+        carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan)
+            .summary()
+            .update,
+        1
+    );
+    assert_eq!(
+        carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan)
+            .summary()
+            .moved,
+        1
+    );
 
     let output = strip_ansi(&format_plan(
         color_mode,
@@ -933,7 +950,7 @@ fn assert_anonymous_loop_fixture(
     let runtime = crate::test_support::TestCommandRuntime::new().with_color_mode(color_mode);
     let fixture = build_plan_from_fixture_name(&runtime, fixture_name)
         .expect("fixture mock inputs must be valid");
-    let summary = fixture.plan.summary();
+    let summary = fixture.classified.as_ref().unwrap().summary();
 
     assert_eq!(
         summary.create, expected_create,
@@ -1779,7 +1796,7 @@ fn assert_pure_move_snapshot(
     let runtime = crate::test_support::TestCommandRuntime::new().with_color_mode(color_mode);
     let fp =
         build_plan_from_fixture_name(&runtime, fixture).expect("fixture mock inputs must be valid");
-    let summary = fp.plan.summary();
+    let summary = fp.classified.as_ref().unwrap().summary();
     assert_eq!(summary.create, 0, "{fixture} unexpectedly creates");
     assert_eq!(summary.delete, 0, "{fixture} unexpectedly deletes");
     assert_eq!(summary.moved, 1, "{fixture} must contain one move");
@@ -1849,7 +1866,7 @@ fn assert_suggested_move_snapshot(
             .any(|resource| resource.resolved_id().identity_str() == expected_to),
         "{fixture} must materialize {expected_to} in desired resources"
     );
-    let summary = fp.plan.summary();
+    let summary = fp.classified.as_ref().unwrap().summary();
     assert_eq!(summary.create, 1, "{fixture} must create one resource");
     assert_eq!(summary.delete, 1, "{fixture} must destroy one resource");
     assert_eq!(summary.moved, 0, "{fixture} must not contain a move");
@@ -1994,7 +2011,7 @@ fn snapshot_moved_hint_ambiguous() {
     let color_mode = crate::output_style::ColorMode::Plain;
     let fp = build_plan_from_fixture_name(&runtime, "moved_hint_ambiguous")
         .expect("fixture mock inputs must be valid");
-    let summary = fp.plan.summary();
+    let summary = fp.classified.as_ref().unwrap().summary();
     assert_eq!(summary.create, 2);
     assert_eq!(summary.delete, 2);
     assert_eq!(summary.moved, 0);
@@ -2048,9 +2065,24 @@ fn snapshot_moved_claims_precede_heuristics() {
     let color_mode = crate::output_style::ColorMode::Plain;
     let (plan, schemas, moved_origins) =
         build_plan_from_fixture(color_mode, "moved_claims_precede_heuristics");
-    assert_eq!(plan.summary().create, 0);
-    assert_eq!(plan.summary().delete, 0);
-    assert_eq!(plan.summary().moved, 1);
+    assert_eq!(
+        carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan)
+            .summary()
+            .create,
+        0
+    );
+    assert_eq!(
+        carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan)
+            .summary()
+            .delete,
+        0
+    );
+    assert_eq!(
+        carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan)
+            .summary()
+            .moved,
+        1
+    );
     assert!(
         plan.effects()
             .iter()
@@ -3640,10 +3672,15 @@ fn round2_saved_plan_matches_existing_nested_and_tags_snapshots() {
         .expect("ordinary desired values cross the saved-plan snapshot boundary");
         let provider =
             provider_router_for_plan(&runtime, &plan).expect("fixture mock inputs must be valid");
-        let summary = PlanChangeSummary::new(&plan, &[], &fp.deferred_for_expressions, &[]);
+        let summary = PlanChangeSummary::new(
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
+            &[],
+            &fp.deferred_for_expressions,
+            &[],
+        );
         let output = format_plan_with_delete_instances(
             runtime.color_mode(),
-            &crate::test_support::admit_fixture_plan(&plan, Some(&fp.schemas)),
+            &crate::test_support::classify_fixture_plan(&plan, Some(&fp.schemas)),
             &summary,
             DetailLevel::Full,
             &carina_core::detail_rows::HistoricalDisplayAttributes::for_test_plan(&plan),

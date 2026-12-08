@@ -1,0 +1,10 @@
+{
+  "commit": "94d8d54d0b8c1e768015ae0beffeae5f4852eda9",
+  "binary_sha256": "c1ade7602a28e9a0f840f785bc39d66d901fb6079a2e18e781f3bd8ce2793bbf",
+  "command": "cargo build -p carina-cli --bin carina; carina init .; carina plan --out golden.plan.json .",
+  "normalized_top_level_fields": [
+    "timestamp",
+    "source_path",
+    "source_identity"
+  ]
+}

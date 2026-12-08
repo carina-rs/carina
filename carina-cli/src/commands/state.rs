@@ -1285,18 +1285,7 @@ async fn run_state_show(
     if tui {
         let plan =
             build_plan_from_state(&state).admit(&carina_core::schema::SchemaRegistry::new())?;
-        let historical_display = carina_core::detail_rows::HistoricalDisplayAttributes::empty();
-        let prev_explicit = state.build_explicit();
-        carina_tui::run(
-            carina_core::detail_rows::PlanDisplay::unprepared(
-                &plan,
-                &historical_display,
-                carina_core::detail_rows::DetailComparisons::RecordedEffects,
-            ),
-            &carina_core::schema::SchemaRegistry::new(),
-            Some(&prev_explicit),
-            &carina_core::provider::ProviderRouter::new(),
-        )?;
+        carina_tui::run_inventory(carina_core::detail_rows::StateInventoryDisplay::new(&plan)?)?;
     } else {
         let output = format_state_show(&state);
         print!("{}", output);

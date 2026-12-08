@@ -1,0 +1,17 @@
+---
+source: carina-cli/tests/completed_read_display_e2e.rs
+expression: text
+---
+Execution Plan:
+
+  ~ mock.test.resource x
+      comment: (none) → 'changed'
+      # (1 unchanged attribute hidden)
+
+Data sources read during plan:
+
+  <= mock.iam.Roles q
+      name_regex: 'a'
+      names: ['n1', 'n2']
+
+Plan: 0 to add, 1 to change, 0 to destroy.

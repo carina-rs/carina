@@ -1,0 +1,23 @@
+---
+source: carina-cli/tests/completed_read_display_e2e.rs
+assertion_line: 152
+expression: text
+---
+Execution Plan:
+
+  -/+ mock.test.resource each[0] (must be replaced)
+      name: 'f-n1' → 'f-m1' (forces replacement)
+  -/+ mock.test.resource mock_test_resource_89ed3450 (must be replaced)
+      name: 'c-n1' → 'c-m1' (forces replacement)
+
+Exports:
+
+  ~ seen: list(String) = ['n1', 'n2'] → ['m1', 'n2']
+
+Data sources read during plan:
+
+  <= mock.iam.Roles q
+      name_regex: 'a'
+      names: ['m1', 'n2']
+
+Plan: 0 to add, 0 to change, 2 to replace, 0 to destroy, 1 export change(s).
