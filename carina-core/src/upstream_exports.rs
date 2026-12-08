@@ -968,6 +968,16 @@ pub struct UpstreamDirectoryResolutionError {
 }
 
 impl UpstreamDirectoryResolutionError {
+    pub(crate) fn with_diagnostic_base(
+        mut self,
+        base: Option<&crate::paths::CanonicalPath>,
+    ) -> Self {
+        self.directory = crate::paths::DisplayPath::for_diagnostics(std::path::Path::new(
+            &self.directory_identity.render_relative_to(base),
+        ));
+        self
+    }
+
     pub fn directory(&self) -> &crate::paths::CanonicalPath {
         &self.directory_identity
     }

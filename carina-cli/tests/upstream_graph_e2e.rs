@@ -365,11 +365,172 @@ fn deps_failed_directory_is_reported_once_in_both_argument_orders() {
     let broken = f.project("broken", &[]);
     fs::write(broken.join("main.crn"), "let =\n").unwrap();
     f.project("down", &[("x", "../broken")]);
+    let mut messages = Vec::new();
     for directories in [["broken", "down"], ["down", "broken"]] {
-        f.assert_deps_error(
-            &["deps", directories[0], directories[1], "--json"],
-            &["broken/main.crn"],
-        );
+        let output = f.run(&["deps", directories[0], directories[1], "--json"]);
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+        assert!(output.stdout.is_empty(), "{}", text(&output));
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(message.matches("broken/main.crn").count(), 1, "{message}");
+        messages.push(message);
+    }
+    assert_eq!(
+        messages[0], messages[1],
+        "root order must not change a finding"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn upstream_graph_findings_have_identical_messages_across_commands() {
+    for layout in [
+        "missing-direct",
+        "missing-transitive",
+        "cycle",
+        "eloop",
+        "unparsable-direct",
+        "unparsable-transitive",
+    ] {
+        let f = Fixture::new();
+        f.saved_upstream_plan(false);
+        let (expected, located) = match layout {
+            "missing-direct" => {
+                fs::remove_dir_all(f.root().join("up")).unwrap();
+                (
+                    "upstream_state 'up' in down: source '../up' does not exist".to_owned(),
+                    true,
+                )
+            }
+            "missing-transitive" => {
+                fs::write(
+                    f.root().join("up/up_b.crn"),
+                    "let b = upstream_state { source = '../missing' }\n",
+                )
+                .unwrap();
+                (
+                    "upstream_state 'b' in up: source '../missing' does not exist".to_owned(),
+                    false,
+                )
+            }
+            "cycle" => {
+                fs::write(
+                    f.root().join("up/up_down.crn"),
+                    "let d = upstream_state { source = '../down' }\n",
+                )
+                .unwrap();
+                ("upstream_state cycle: down → up → down".to_owned(), false)
+            }
+            "eloop" => {
+                let up = f.root().join("up");
+                fs::remove_dir_all(&up).unwrap();
+                std::os::unix::fs::symlink("up", &up).unwrap();
+                let reason = fs::metadata(up).unwrap_err();
+                (
+                    format!("upstream_state 'up' in down: cannot resolve source '../up': {reason}"),
+                    true,
+                )
+            }
+            "unparsable-direct" => {
+                fs::write(f.root().join("up/main.crn"), "let =\n").unwrap();
+                ("upstream_state 'up' in down: up/main.crn:".to_owned(), true)
+            }
+            "unparsable-transitive" => {
+                let broken = f.project("broken", &[]);
+                fs::write(broken.join("main.crn"), "let =\n").unwrap();
+                fs::write(
+                    f.root().join("up/up_b.crn"),
+                    "let b = upstream_state { source = '../broken' }\n",
+                )
+                .unwrap();
+                (
+                    "upstream_state 'b' in up: broken/main.crn:".to_owned(),
+                    false,
+                )
+            }
+            _ => unreachable!(),
+        };
+        let output = f.run(&["validate", "down", "--json"]);
+        assert_eq!(output.status.code(), Some(1), "{layout}: {}", text(&output));
+        assert!(output.stderr.is_empty(), "{layout}: {}", text(&output));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let findings = report["errors"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{layout}: {report}");
+        let message = findings[0]["message"].as_str().unwrap();
+        if layout.starts_with("unparsable") {
+            assert!(message.starts_with(&expected), "{layout}: {report}");
+            assert_eq!(message.matches("let =").count(), 1, "{layout}: {report}");
+        } else {
+            assert_eq!(message, expected, "{layout}: {report}");
+        }
+        let parse_file = match layout {
+            "unparsable-direct" => Some("up/main.crn"),
+            "unparsable-transitive" => Some("broken/main.crn"),
+            _ => None,
+        };
+        if let Some(file) = parse_file {
+            assert_eq!(findings[0]["location"]["file"], file, "{layout}: {report}");
+            assert_eq!(
+                findings[0]["location"]["range"]["start"]["line"], 1,
+                "{layout}: {report}"
+            );
+        } else if located {
+            assert_eq!(
+                findings[0]["location"]["file"], "down/up_up.crn",
+                "{layout}: {report}"
+            );
+            assert_eq!(
+                findings[0]["location"]["range"]["start"]["line"], 1,
+                "{layout}: {report}"
+            );
+            assert_eq!(
+                findings[0]["location"]["range"]["start"]["column"], 36,
+                "{layout}: {report}"
+            );
+        } else {
+            assert!(findings[0]["location"].is_null(), "{layout}: {report}");
+        }
+        for args in [
+            vec!["validate", "down"],
+            vec!["plan", "down"],
+            vec!["apply", "down", "--auto-approve"],
+            vec!["apply", "down/p.json"],
+            vec!["deps", "down", "--json"],
+        ] {
+            let output = f.run(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{layout}, {args:?}: {}",
+                text(&output)
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let rendered = stderr
+                .lines()
+                .map(|line| {
+                    line.strip_prefix("Error: ")
+                        .expect("each diagnostic line has the CLI error prefix")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let prefix = "down/up_up.crn:1:36: ";
+            if located && args[0] != "deps" && args != ["apply", "down/p.json"] {
+                assert!(
+                    rendered.starts_with(prefix),
+                    "{layout}, {args:?}: {rendered}"
+                );
+            }
+            assert_eq!(
+                rendered.strip_prefix(prefix).unwrap_or(&rendered),
+                message,
+                "{layout}, {args:?}"
+            );
+            assert!(
+                !text(&output).contains("Do you want to"),
+                "{}",
+                text(&output)
+            );
+        }
+        assert!(!f.root().join("down/carina.state.json").exists());
     }
 }
 
@@ -471,7 +632,7 @@ fn validate_upstream_graph_direct_missing_keeps_location_once() {
     assert_eq!(errors.len(), 1, "{report}");
     assert_eq!(
         errors[0]["message"],
-        "upstream_state 'nope': source '../nope' does not exist"
+        "upstream_state 'nope' in miss/m: source '../nope' does not exist"
     );
     assert!(
         errors[0]["location"]["file"]
@@ -718,7 +879,7 @@ fn graph_load_errors_keep_declaration_locations_on_validate_and_plan() {
         assert_eq!(output.status.code(), Some(1), "{}", text(&output));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("down/up_prior.crn:1:39: upstream_state 'prior':"),
+            stderr.contains("down/up_prior.crn:1:39: upstream_state 'prior' in down:"),
             "{command}: {stderr}",
         );
         assert_eq!(stderr.matches("broken/main.crn").count(), 1, "{stderr}");
@@ -807,11 +968,6 @@ fn saved_plan_apply_upstream_graph_missing_source_before_confirmation_even_witho
             let output = f.run(&args);
             assert_eq!(output.status.code(), Some(1), "{}", text(&output));
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let message = if args[0] == "validate" {
-                "upstream_state 'up': source '../up' does not exist"
-            } else {
-                message
-            };
             assert_eq!(stderr.matches(message).count(), 1, "{args:?}: {stderr}");
             assert!(
                 !text(&output).contains("Do you want to"),
@@ -837,7 +993,7 @@ fn graph_load_errors_use_same_wording_with_and_without_declaration_location() {
     let message = unlocated
         .lines()
         .find_map(|line| {
-            line.find("upstream_state 'prior':")
+            line.find("upstream_state 'prior' in down:")
                 .map(|start| &line[start..])
         })
         .expect("the graph walk names the upstream binding");

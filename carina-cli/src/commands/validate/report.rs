@@ -292,33 +292,7 @@ fn error_diagnostics(error: &AppError) -> Vec<Diagnostic> {
         AppError::ParameterValue { finding, .. } => {
             Diagnostic::located(finding.detail().to_string(), finding.location())
         }
-        AppError::UpstreamSource { finding } => {
-            Diagnostic::located(finding.detail().render_located(), finding.location())
-        }
-        AppError::UpstreamDirectoryResolutionAtDeclaration(finding) => {
-            Diagnostic::located(finding.detail().to_string(), finding.location())
-        }
-        AppError::UpstreamGraphLoad(failure) => {
-            return failure
-                .error
-                .diagnostics()
-                .iter()
-                .flat_map(|diagnostic| match diagnostic {
-                    ConfigurationLoadDiagnostic::Parse { file, error } => {
-                        parse_diagnostics(error, file.as_deref())
-                    }
-                    ConfigurationLoadDiagnostic::Message { file, .. } => {
-                        vec![match &failure.location {
-                            Some(location) => Diagnostic::located(failure.message(), location),
-                            None => Diagnostic {
-                                location: file.as_deref().map(Location::file),
-                                ..Diagnostic::new(failure.message(), "error")
-                            },
-                        }]
-                    }
-                })
-                .collect();
-        }
+        AppError::UpstreamGraph(finding) => upstream_graph_diagnostic(finding),
         AppError::InputFinding(finding) => Diagnostic::input(finding, "error"),
         AppError::InputPreparation(error) => Diagnostic {
             location: error.authored_location().map(Location::authored),
@@ -441,6 +415,50 @@ fn analysis_invariant_diagnostic(error: &carina_core::parser::AnalysisTreeError)
     }
 }
 
+fn upstream_graph_diagnostic(
+    finding: &carina_core::upstream_graph::UpstreamGraphDiagnostic,
+) -> Diagnostic {
+    let mut diagnostic = Diagnostic {
+        location: finding.location().map(Location::authored),
+        ..Diagnostic::new(finding.message(), "error")
+    };
+    if let carina_core::upstream_graph::UpstreamGraphError::Load { error, .. } = finding.finding() {
+        // Keep upstream parser metadata without replacing the shared walk
+        // message with an independently rendered parser diagnostic.
+        let mut parses = error
+            .diagnostics()
+            .iter()
+            .flat_map(|diagnostic| match diagnostic {
+                ConfigurationLoadDiagnostic::Parse { file, error } => error.diagnostics(
+                    file.as_deref(),
+                    carina_core::parser::ParseDiagnosticStyle::Machine,
+                ),
+                ConfigurationLoadDiagnostic::Message { .. } => Vec::new(),
+            });
+        if let Some(parse) = parses.next() {
+            diagnostic.location = parse_diagnostic_location(&parse);
+            if let carina_core::parser::ParseDiagnostic::Finding(finding) = &parse {
+                diagnostic.code = Some(finding.code().to_owned());
+            }
+            diagnostic
+                .related
+                .extend(parses.filter_map(|parse| parse_diagnostic_location(&parse)));
+        } else if diagnostic.location.is_none() {
+            diagnostic.location =
+                error
+                    .diagnostics()
+                    .iter()
+                    .find_map(|diagnostic| match diagnostic {
+                        ConfigurationLoadDiagnostic::Message { file, .. } => {
+                            file.as_deref().map(Location::file)
+                        }
+                        ConfigurationLoadDiagnostic::Parse { .. } => None,
+                    });
+        }
+    }
+    diagnostic
+}
+
 fn module_error_diagnostics(
     errors: Vec<carina_core::module_resolver::ModuleErrorDiagnostic<'_>>,
 ) -> Vec<Diagnostic> {
@@ -487,9 +505,8 @@ fn parse_diagnostics(
         .collect()
 }
 
-fn parse_diagnostic(finding: carina_core::parser::ParseDiagnostic) -> Diagnostic {
-    use carina_core::parser::ParseDiagnostic;
-    let location = finding.file().map(|file| Location {
+fn parse_diagnostic_location(finding: &carina_core::parser::ParseDiagnostic) -> Option<Location> {
+    finding.file().map(|file| Location {
         file: DisplayPath::for_diagnostics(file),
         range: finding.range().map(|span| Range {
             start: Position {
@@ -501,7 +518,12 @@ fn parse_diagnostic(finding: carina_core::parser::ParseDiagnostic) -> Diagnostic
                 column: span.end_column,
             },
         }),
-    });
+    })
+}
+
+fn parse_diagnostic(finding: carina_core::parser::ParseDiagnostic) -> Diagnostic {
+    use carina_core::parser::ParseDiagnostic;
+    let location = parse_diagnostic_location(&finding);
     let (message, code) = match finding {
         ParseDiagnostic::Finding(finding) => (
             finding.message().to_string(),
@@ -886,23 +908,7 @@ fn collect_configuration(
             parsed,
             project,
             findings,
-            |finding, location| {
-                use carina_core::upstream_graph::UpstreamGraphError;
-                match (finding, location) {
-                    (UpstreamGraphError::MissingSource(error), Some(location)) => {
-                        AppError::UpstreamSource {
-                            finding: Box::new(carina_core::parser::Located::new(location, error)),
-                        }
-                    }
-                    (finding, location) => {
-                        crate::commands::shared::upstream_graph::into_app_error_at(
-                            finding,
-                            location,
-                            base.as_ref(),
-                        )
-                    }
-                }
-            },
+            base.as_ref(),
         )
         .into_iter()
         .map(Into::into),

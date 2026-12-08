@@ -1114,8 +1114,12 @@ fn resource_inventory_helper_runs_the_production_upstream_preflight() {
     })
     .expect_err("the production collector must reject the missing upstream");
     let text = panic.downcast_ref::<String>().unwrap();
+    let directory = carina_core::paths::CanonicalPath::new(fixture.path()).unwrap();
     assert!(
-        text.contains("upstream_state 'state': source './missing' does not exist"),
+        text.contains(&format!(
+            "upstream_state 'state' in {}: source './missing' does not exist",
+            directory.render_relative_to(None)
+        )),
         "{text}"
     );
 }
@@ -1823,6 +1827,9 @@ fn malformed_secret_source_is_not_in_json() {
 #[test]
 fn missing_upstream_sources_are_separate_findings_owned_by_each_declaration_file() {
     let fixture = tempfile::tempdir().unwrap();
+    let directory = carina_core::paths::CanonicalPath::new(fixture.path())
+        .unwrap()
+        .render_relative_to(None);
     for (file, binding) in [("a.crn", "first"), ("b.crn", "second")] {
         std::fs::write(
             fixture.path().join(file),
@@ -1835,7 +1842,8 @@ fn missing_upstream_sources_are_separate_findings_owned_by_each_declaration_file
     let json = report(&validate(fixture.path(), true), 2, 0);
     let errors = json["errors"].as_array().unwrap();
     for (file, binding) in [("a.crn", "first"), ("b.crn", "second")] {
-        let message = format!("upstream_state '{binding}': source './missing' does not exist");
+        let message =
+            format!("upstream_state '{binding}' in {directory}: source './missing' does not exist");
         let finding = errors
             .iter()
             .find(|finding| finding["message"] == message)
@@ -1851,13 +1859,20 @@ fn missing_upstream_sources_are_separate_findings_owned_by_each_declaration_file
     assert_eq!(String::from_utf8(human.stdout).unwrap(), "Validating...\n");
     assert_eq!(
         String::from_utf8(human.stderr).unwrap(),
-        "Error: upstream_state 'first': source './missing' does not exist\nError: upstream_state 'second': source './missing' does not exist\n"
+        format!(
+            "Error: {}:2:39: upstream_state 'first' in {directory}: source './missing' does not exist\nError: {}:2:40: upstream_state 'second' in {directory}: source './missing' does not exist\n",
+            fixture.path().join("a.crn").display(),
+            fixture.path().join("b.crn").display()
+        )
     );
 }
 
 #[test]
 fn identical_missing_upstream_sources_keep_distinct_authored_locations() {
     let fixture = tempfile::tempdir().unwrap();
+    let directory = carina_core::paths::CanonicalPath::new(fixture.path())
+        .unwrap()
+        .render_relative_to(None);
     for file in ["a.crn", "b.crn"] {
         std::fs::write(
             fixture.path().join(file),
@@ -1871,7 +1886,10 @@ fn identical_missing_upstream_sources_keep_distinct_authored_locations() {
         .unwrap()
         .iter()
         .filter(|finding| {
-            finding["message"] == "upstream_state 'shared': source './missing' does not exist"
+            finding["message"]
+                == format!(
+                    "upstream_state 'shared' in {directory}: source './missing' does not exist"
+                )
         })
         .collect::<Vec<_>>();
     assert_eq!(findings.len(), 2, "{json}");
@@ -1887,6 +1905,9 @@ fn identical_missing_upstream_sources_keep_distinct_authored_locations() {
 #[test]
 fn missing_upstream_with_duplicate_binding_keeps_its_own_source_location() {
     let fixture = tempfile::tempdir().unwrap();
+    let directory = carina_core::paths::CanonicalPath::new(fixture.path())
+        .unwrap()
+        .render_relative_to(None);
     std::fs::create_dir(fixture.path().join("existing")).unwrap();
     std::fs::write(
         fixture.path().join("existing/main.crn"),
@@ -1909,7 +1930,10 @@ fn missing_upstream_with_duplicate_binding_keeps_its_own_source_location() {
         .unwrap()
         .iter()
         .find(|finding| {
-            finding["message"] == "upstream_state 'shared': source './missing' does not exist"
+            finding["message"]
+                == format!(
+                    "upstream_state 'shared' in {directory}: source './missing' does not exist"
+                )
         })
         .unwrap_or_else(|| panic!("missing source diagnostic: {json}"));
     assert_eq!(

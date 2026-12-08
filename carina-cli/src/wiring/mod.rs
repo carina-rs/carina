@@ -1047,13 +1047,7 @@ fn upstream_validation_findings(
         parsed,
         project,
         sources.findings().cloned().collect(),
-        |finding, location| {
-            crate::commands::shared::upstream_graph::into_app_error_at(
-                finding,
-                location,
-                base.as_ref(),
-            )
-        },
+        base.as_ref(),
     )
 }
 

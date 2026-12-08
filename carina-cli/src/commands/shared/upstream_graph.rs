@@ -2,7 +2,7 @@ use carina_core::parser::ProviderContext;
 use carina_core::paths::{CanonicalPath, ResolvedPath};
 use carina_core::upstream_exports::UpstreamBootstrapContext;
 use carina_core::upstream_graph::{
-    CheckedUpstreamSources, UpstreamGraphError, walk_upstream_sources,
+    CheckedUpstreamSources, UpstreamGraphDiagnostic, UpstreamGraphError, walk_upstream_sources,
 };
 
 use crate::error::AppError;
@@ -43,27 +43,14 @@ pub(crate) fn into_app_error(error: UpstreamGraphError, base: Option<&CanonicalP
     into_app_error_at(error, None, base)
 }
 
-pub(crate) fn into_app_error_at(
+fn into_app_error_at(
     error: UpstreamGraphError,
     location: Option<carina_core::parser::DeclarationLocation>,
     base: Option<&CanonicalPath>,
 ) -> AppError {
-    match error {
-        UpstreamGraphError::SourceResolution(error) => match location {
-            Some(location) => AppError::UpstreamDirectoryResolutionAtDeclaration(Box::new(
-                carina_core::parser::Located::new(location, error),
-            )),
-            None => AppError::UpstreamDirectoryResolution(Box::new(error)),
-        },
-        UpstreamGraphError::Load {
-            declaration, error, ..
-        } => AppError::UpstreamGraphLoad(Box::new(crate::error::UpstreamGraphLoadFailure {
-            location,
-            declaration,
-            error,
-        })),
-        error => AppError::Config(error.render(base)),
-    }
+    AppError::UpstreamGraph(Box::new(UpstreamGraphDiagnostic::new(
+        error, base, location,
+    )))
 }
 
 pub(crate) fn collect_errors(mut errors: Vec<AppError>) -> AppError {
@@ -75,16 +62,13 @@ pub(crate) fn collect_errors(mut errors: Vec<AppError>) -> AppError {
 }
 
 /// Attach authored locations once, matching both binding and source so even
-/// duplicate declarations retain their own source spans. Presentation remains
-/// specific to the command or structured validation report.
+/// duplicate declarations retain their own source spans. Every consumer receives
+/// the same diagnostic type; callers cannot supply command-specific renderers.
 pub(crate) fn at_declarations(
     parsed: &carina_core::config_loader::InferredRootDirectory,
     project: &ResolvedPath,
     findings: Vec<UpstreamGraphError>,
-    mut present: impl FnMut(
-        UpstreamGraphError,
-        Option<carina_core::parser::DeclarationLocation>,
-    ) -> AppError,
+    base: Option<&CanonicalPath>,
 ) -> Vec<AppError> {
     let mut errors = Vec::new();
     if findings.is_empty() {
@@ -137,7 +121,7 @@ pub(crate) fn at_declarations(
                     })
                     .map(|index| declarations.remove(index).location().clone())
             });
-        errors.push(present(finding, location));
+        errors.push(into_app_error_at(finding, location, base));
     }
     errors
 }

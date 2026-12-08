@@ -200,10 +200,41 @@ impl UpstreamLoadDeclaration {
     }
 }
 
-impl UpstreamGraphError {
-    pub fn render(&self, base: Option<&CanonicalPath>) -> String {
-        match self {
-            Self::Cycle(nodes) => format!(
+/// One presentation for a walk finding, retaining its typed cause and optional
+/// direct declaration. Structured reports use `message` and `location`; text
+/// commands use Display, which adds only the declaration's location prefix.
+#[derive(Debug, Clone)]
+pub struct UpstreamGraphDiagnostic {
+    finding: UpstreamGraphError,
+    base: Option<CanonicalPath>,
+    location: Option<crate::parser::DeclarationLocation>,
+}
+
+impl UpstreamGraphDiagnostic {
+    pub fn new(
+        finding: UpstreamGraphError,
+        base: Option<&CanonicalPath>,
+        location: Option<crate::parser::DeclarationLocation>,
+    ) -> Self {
+        Self {
+            finding,
+            base: base.cloned(),
+            location,
+        }
+    }
+
+    pub fn finding(&self) -> &UpstreamGraphError {
+        &self.finding
+    }
+
+    pub fn location(&self) -> Option<&crate::parser::DeclarationLocation> {
+        self.location.as_ref()
+    }
+
+    pub fn message(&self) -> String {
+        let base = self.base.as_ref();
+        match &self.finding {
+            UpstreamGraphError::Cycle(nodes) => format!(
                 "upstream_state cycle: {}",
                 nodes
                     .iter()
@@ -211,17 +242,42 @@ impl UpstreamGraphError {
                     .collect::<Vec<_>>()
                     .join(" → ")
             ),
-            Self::MissingSource(error) => error.render(base),
-            Self::SourceResolution(error) => error.to_string(),
-            Self::Load {
+            UpstreamGraphError::MissingSource(error) => error.render(base),
+            UpstreamGraphError::SourceResolution(error) => {
+                error.clone().with_diagnostic_base(base).to_string()
+            }
+            UpstreamGraphError::Load {
                 declaration: Some(declaration),
                 error,
-                ..
-            } => format!("upstream_state '{}': {error}", declaration.binding()),
-            Self::Load { error, .. } => error.to_string(),
+            } => format!(
+                "upstream_state '{}' in {}: {error}",
+                declaration.binding(),
+                declaration.directory().render_relative_to(base),
+            ),
+            UpstreamGraphError::Load {
+                declaration: None,
+                error,
+            } => error.to_string(),
         }
     }
 }
+
+impl std::fmt::Display for UpstreamGraphDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = self.message();
+        match &self.location {
+            Some(location) => write!(
+                f,
+                "{}",
+                crate::parser::Located::new(location.clone(), message)
+            ),
+            None => f.write_str(&message),
+        }
+    }
+}
+
+// Display includes all cause detail once; `finding` retains the typed cause.
+impl std::error::Error for UpstreamGraphDiagnostic {}
 
 /// Walk every root and transitive upstream through the bootstrap metadata
 /// loader. `base` controls diagnostic labels only; it is the caller's canonical
@@ -370,10 +426,24 @@ impl<'a> Walk<'a> {
         if let Some(visited) = self.directories.get(&identity) {
             return match visited {
                 VisitedDirectory::Loaded { errors, .. } => errors.clone(),
-                VisitedDirectory::Failed(error) => vec![Arc::new(UpstreamGraphError::Load {
-                    declaration,
-                    error: Arc::clone(error),
-                })],
+                VisitedDirectory::Failed(error) => {
+                    let is_root = declaration.is_none();
+                    let finding = Arc::new(UpstreamGraphError::Load {
+                        declaration,
+                        error: Arc::clone(error),
+                    });
+                    // An explicitly requested root owns its load failure, even
+                    // if an upstream edge reached it first. Keep one report in
+                    // place, with wording independent of root argument order.
+                    if is_root
+                        && let Some(recorded) = self.errors.iter_mut().find(|recorded| {
+                            matches!(recorded.as_ref(), UpstreamGraphError::Load { error: known, .. } if Arc::ptr_eq(known, error))
+                        })
+                    {
+                        *recorded = Arc::clone(&finding);
+                    }
+                    vec![finding]
+                }
             };
         }
         let directory = directory.with_diagnostic_base(self.base);
@@ -475,6 +545,10 @@ mod tests {
         ResolvedPath::new(path).unwrap()
     }
 
+    fn message(finding: &UpstreamGraphError, base: &CanonicalPath) -> String {
+        UpstreamGraphDiagnostic::new(finding.clone(), Some(base), None).message()
+    }
+
     fn bootstrap() -> UpstreamBootstrapContext {
         UpstreamBootstrapContext::from_runtime(&crate::parser::ProviderContext::new(
             crate::EnvironmentSnapshot::empty(),
@@ -544,7 +618,7 @@ mod tests {
         assert_eq!(nodes.len(), 3);
         assert_eq!(nodes.first(), nodes.last());
         assert_eq!(
-            errors[0].render(Some(&base)),
+            message(&errors[0], &base),
             "upstream_state cycle: x → y → x"
         );
     }
@@ -561,10 +635,11 @@ mod tests {
         let base = CanonicalPath::new(root.path()).unwrap();
         let errors = walk_upstream_graph(&[down], &bootstrap(), Some(&base)).unwrap_err();
         assert_eq!(errors.len(), 2, "{errors:?}");
-        assert!(errors.iter().any(
-            |e| e.render(Some(&base)) == "upstream_state 'empty': No .crn files found in empty"
-        ));
-        assert!(errors.iter().any(|e| e.render(Some(&base))
+        assert!(
+            errors.iter().any(|e| message(e, &base)
+                == "upstream_state 'empty' in down: No .crn files found in empty")
+        );
+        assert!(errors.iter().any(|e| message(e, &base)
             == "upstream_state 'missing' in down: source '../missing' does not exist"));
     }
 
@@ -586,7 +661,7 @@ mod tests {
             "{errors:?}"
         );
         assert!(
-            errors[1].render(Some(&base)).contains("a_broken"),
+            message(&errors[1], &base).contains("a_broken"),
             "{errors:?}"
         );
     }
@@ -602,13 +677,16 @@ mod tests {
             "let first = upstream_state { source = '../broken' }\nlet second = upstream_state { source = '../broken' }\n",
         );
         let base = CanonicalPath::new(root.path()).unwrap();
+        let mut messages = Vec::new();
         for roots in [
             [broken.clone(), down.clone()],
             [down.clone(), broken.clone()],
         ] {
             let errors = walk_upstream_graph(&roots, &bootstrap(), Some(&base)).unwrap_err();
             assert_eq!(errors.len(), 1, "{errors:?}");
+            messages.push(message(&errors[0], &base));
         }
+        assert_eq!(messages[0], messages[1]);
     }
 
     #[test]
@@ -651,7 +729,7 @@ mod tests {
             walk_upstream_graph(&[node.clone(), node], &bootstrap(), Some(&base)).unwrap_err();
         let rendered = errors
             .iter()
-            .map(|error| error.render(Some(&base)))
+            .map(|error| message(error, &base))
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(
@@ -674,10 +752,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(errors.len(), 1);
-        assert_eq!(
-            errors[0].render(Some(&base)),
-            "No .crn files found in empty"
-        );
+        assert_eq!(message(&errors[0], &base), "No .crn files found in empty");
     }
 
     #[test]
@@ -692,15 +767,15 @@ mod tests {
         fs::write(root.path().join("broken/main.crn"), "let =").unwrap();
         let base = CanonicalPath::new(root.path()).unwrap();
         let bootstrap = bootstrap();
-        let message = bootstrap
+        let loader_message = bootstrap
             .load_metadata(&broken.with_diagnostic_base(Some(&base)))
             .err()
             .unwrap();
         let errors = walk_upstream_graph(&[down], &bootstrap, Some(&base)).unwrap_err();
         assert_eq!(errors.len(), 1);
         assert_eq!(
-            errors[0].render(Some(&base)),
-            format!("upstream_state 'broken': {message}")
+            message(&errors[0], &base),
+            format!("upstream_state 'broken' in down: {loader_message}")
         );
     }
 
@@ -717,7 +792,7 @@ mod tests {
             .expect_err("selected or saved declarations must include their root in cycle checking");
         assert_eq!(errors.len(), 1);
         assert_eq!(
-            errors[0].render(Some(&base)),
+            message(&errors[0], &base),
             "upstream_state cycle: node → node"
         );
     }

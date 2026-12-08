@@ -7749,7 +7749,12 @@ mod load_upstream_states_tests {
         assert!(!message.contains("drifted"), "{message}");
         assert_eq!(error.to_string(), message);
         assert!(std::error::Error::source(&error).is_none());
-        let AppError::UpstreamDirectoryResolution(resolution) = &error else {
+        let AppError::UpstreamGraph(finding) = &error else {
+            panic!("source resolution must retain its typed finding: {error:?}");
+        };
+        let carina_core::upstream_graph::UpstreamGraphError::SourceResolution(resolution) =
+            finding.finding()
+        else {
             panic!("source resolution must retain its typed I/O error: {error:?}");
         };
         assert!(
@@ -8210,7 +8215,12 @@ mod load_upstream_states_tests {
         )
         .await
         .unwrap_err();
-        let AppError::UpstreamDirectoryResolution(resolution) = &error else {
+        let AppError::UpstreamGraph(finding) = &error else {
+            panic!("source resolution must retain its typed finding: {error:?}");
+        };
+        let carina_core::upstream_graph::UpstreamGraphError::SourceResolution(resolution) =
+            finding.finding()
+        else {
             panic!("plan/apply preflight must preserve the typed source-resolution cause: {error}");
         };
         let cause = resolution.io_error();
