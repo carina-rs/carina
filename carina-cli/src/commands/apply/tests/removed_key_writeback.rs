@@ -290,6 +290,93 @@ async fn removed_key_writeback_tags_readback_is_idempotent() {
 }
 
 #[tokio::test]
+async fn removed_key_writeback_replace_does_not_carry_prior_generation_authoring() {
+    let fixture = ApplyCancellationFixture::new();
+    let state_path = fixture.state_path().display().to_string();
+    let fixture = fixture.with_raw_config(format!(
+        "backend local {{ path = \"{state_path}\" }}\nprovider mock {{}}\n"
+    ));
+    let focus_path = fixture.config_path().join("focus.crn");
+    std::fs::write(
+        &focus_path,
+        "let igw = mock.ec2.InternetGateway {\n\
+           replacement_token = \"one\"\n\
+           tags = { version = \"one\" }\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.config_path().join("sibling.crn"),
+        "let nat = mock.ec2.NatGateway { tags = { version = \"one\" } }\n",
+    )
+    .unwrap();
+    let shared = ApplyTimeReadShared::default();
+    shared
+        .allow_internet_gateway_deletes
+        .store(true, Ordering::SeqCst);
+    shared.create_response_defaults.lock().unwrap().insert(
+        "tags".to_string(),
+        Value::Concrete(ConcreteValue::Map(IndexMap::new())),
+    );
+    let wiring = ValidatedWiring::from_factories_for_test(
+        fixture.runtime(),
+        vec![Box::new(ApplyTimeReadFactory {
+            shared: shared.clone(),
+        })],
+        &[],
+    );
+    let (step1_plan, creates) = plan(&fixture, &wiring).await;
+    assert!(creates, "initial plan must create resources: {step1_plan}");
+    apply(&fixture, &wiring)
+        .await
+        .expect("step1 apply succeeds");
+    let initial = saved_row(&fixture).await;
+    assert_eq!(initial["current"]["attributes"]["tags"]["version"], "one");
+    assert!(initial["explicit"]["children"].get("tags").is_some());
+    shared.operations.lock().unwrap().clear();
+
+    std::fs::write(
+        &focus_path,
+        "let igw = mock.ec2.InternetGateway { replacement_token = \"two\" }\n",
+    )
+    .unwrap();
+    let (step2_plan, replaces) = plan(&fixture, &wiring).await;
+    assert!(replaces, "step2 must change the resource: {step2_plan}");
+    assert!(
+        step2_plan.contains("Plan: 0 to add, 0 to change, 1 to replace, 0 to destroy."),
+        "removing tags and changing a create-only field must plan a replacement:\n{step2_plan}"
+    );
+    apply(&fixture, &wiring)
+        .await
+        .expect("step2 replacement apply succeeds");
+    assert_eq!(
+        *shared.operations.lock().unwrap(),
+        ["delete:igw", "create:igw"],
+        "step2 must delete the old generation and create its replacement"
+    );
+    let row = saved_row(&fixture).await;
+    let (next, has_changes) = plan(&fixture, &wiring).await;
+    assert_eq!(row["current"]["attributes"]["replacement_token"], "two");
+    assert_eq!(
+        row["current"]["attributes"]["tags"],
+        serde_json::json!({}),
+        "the new generation must return the provider's empty tags default"
+    );
+    assert!(
+        row.get("pending_removals").is_none(),
+        "replacement must not carry removals from the prior generation: {row:#}"
+    );
+    assert!(
+        row["explicit"]["children"].get("tags").is_none(),
+        "replacement must not carry prior-generation tags authoring: {row:#}"
+    );
+    assert!(
+        !has_changes && next.contains("No changes."),
+        "replacement must converge after omitting tags:\n{next}"
+    );
+}
+
+#[tokio::test]
 async fn removed_key_writeback_default_policy_readback_is_idempotent() {
     let measured = measure("E-policy-default-returned", POLICY, EMPTY, serde_json::json!({
         "policy_document": {"version": "2008-10-17", "statement": [{"effect": "Allow", "principal": "*", "action": ["*"], "resource": ["*"]}]}

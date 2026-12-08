@@ -2974,6 +2974,8 @@ struct ApplyTimeReadShared {
     read_calls: Arc<AtomicUsize>,
     allow_internet_gateway_updates: Arc<AtomicBool>,
     // Measurement-only controls: existing fixtures keep their original responses.
+    allow_internet_gateway_deletes: Arc<AtomicBool>,
+    create_response_defaults: Arc<Mutex<BTreeMap<String, Value>>>,
     update_response_defaults: Arc<Mutex<BTreeMap<String, Value>>>,
     update_patches: Arc<Mutex<Vec<Vec<PatchOp>>>>,
 }
@@ -3078,6 +3080,14 @@ impl ProviderFactory for ApplyTimeReadFactory {
                     )
                     .as_data_source(),
                 PatternResourceSchema::new("ec2.InternetGateway")
+                    .attribute(
+                        PatternAttributeSchema::optional(
+                            "replacement_token",
+                            PatternAttributeType::string(),
+                        )
+                        .create_only()
+                        .build(),
+                    )
                     .attribute(
                         PatternAttributeSchema::optional(
                             "policy_document",
@@ -3829,6 +3839,11 @@ impl Provider for ApplyTimeReadProvider {
                     .entry("max_session_duration".to_string())
                     .or_insert_with(|| Value::Concrete(ConcreteValue::Int(3600)));
             }
+            if id.resource_type == "ec2.InternetGateway" {
+                for (key, value) in shared.create_response_defaults.lock().unwrap().iter() {
+                    attrs.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
             if id.identity_str().expect("resolved identity") == "consumer" {
                 *shared.consumer_description.lock().unwrap() = attrs.get("description").cloned();
             }
@@ -3937,7 +3952,23 @@ impl Provider for ApplyTimeReadProvider {
     ) -> BoxFuture<'_, ProviderResult<()>> {
         let id = attempt.id();
         let id = id.clone();
-        Box::pin(async move { Err(ProviderError::internal("unexpected delete").for_resource(id)) })
+        let shared = self.shared.clone();
+        Box::pin(async move {
+            if id.resource_type == "ec2.InternetGateway"
+                && shared.allow_internet_gateway_deletes.load(Ordering::SeqCst)
+            {
+                let identity = id.identity_str().expect("resolved identity");
+                shared.created_roles.lock().unwrap().remove(identity);
+                shared
+                    .operations
+                    .lock()
+                    .unwrap()
+                    .push(format!("delete:{identity}"));
+                Ok(())
+            } else {
+                Err(ProviderError::internal("unexpected delete").for_resource(id))
+            }
+        })
     }
 
     fn required_permissions(

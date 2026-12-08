@@ -193,6 +193,62 @@ fn keyed_partial_update_release_is_state_only_and_converges() {
 }
 
 #[test]
+fn releasing_every_key_by_removing_the_attribute_converges() {
+    let scenario = Scenario::new();
+    scenario.write_items(&[("a", "1"), ("b", "2")]);
+    scenario.apply();
+    scenario.clear_provider_logs();
+
+    // With no blocks, main.crn omits target_group_attributes entirely.
+    scenario.write_items(&[]);
+    let plan = scenario.plan();
+    assert_release(&plan, "a", "1");
+    assert_release(&plan, "b", "2");
+    assert!(
+        plan.contains("Plan: 0 to add, 0 to change, 0 to destroy, 2 to release."),
+        "removing the whole attribute must release both keys:\n{plan}"
+    );
+
+    let apply = scenario.apply();
+    assert_release(&apply, "a", "1");
+    assert_release(&apply, "b", "2");
+    let state: JsonValue = serde_json::from_slice(
+        &fs::read(scenario.project.join("carina.state.json")).expect("read saved state"),
+    )
+    .expect("parse saved state");
+    let row = state["resources"]
+        .as_array()
+        .expect("saved resources")
+        .iter()
+        .find(|row| row["resource_type"] == "test.keyed_partial_update_list")
+        .expect("saved keyed partial-update resource");
+    assert!(
+        row.get("pending_removals").is_none(),
+        "released keys must not remain pending removals: {row:#}"
+    );
+    assert!(
+        !scenario
+            .operation_log()
+            .lines()
+            .any(|line| line.starts_with("update ")),
+        "release-only apply reached provider update:\n{}",
+        scenario.operation_log()
+    );
+    assert!(
+        scenario.update_requests().is_empty(),
+        "release-only apply captured an update request"
+    );
+    assert_eq!(scenario.mock_value("a").as_deref(), Some("1"));
+    assert_eq!(scenario.mock_value("b").as_deref(), Some("2"));
+
+    let next = scenario.plan();
+    assert!(
+        next.contains("No changes. Infrastructure is up-to-date."),
+        "releasing every key must converge without another release:\n{next}"
+    );
+}
+
+#[test]
 fn keyed_partial_update_release_and_update_sends_only_remaining_keys() {
     let scenario = Scenario::new();
     scenario.write_items(&[("a", "1"), ("b", "2")]);
