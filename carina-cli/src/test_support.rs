@@ -381,19 +381,40 @@ pub async fn run_plan_with_factories(
     path: &std::path::Path,
     factories: Vec<crate::wiring::LoadedProviderFactory>,
 ) -> Result<bool, crate::error::AppError> {
+    let context = carina_core::parser::ProviderContext::new(runtime.environment().clone());
+    run_plan_with_context_and_factories(
+        runtime,
+        path,
+        factories,
+        &context,
+        crate::DetailLevel::None,
+        false,
+    )
+    .await
+}
+
+/// Run the real plan command with supplied provider factories and runtime context.
+pub async fn run_plan_with_context_and_factories(
+    runtime: &CommandRuntime,
+    path: &std::path::Path,
+    factories: Vec<crate::wiring::LoadedProviderFactory>,
+    context: &carina_core::parser::ProviderContext,
+    detail: crate::DetailLevel,
+    refresh: bool,
+) -> Result<bool, crate::error::AppError> {
     crate::commands::plan::run_plan_using(
         runtime,
         path,
         None,
         None,
         None,
-        crate::DetailLevel::None,
+        detail,
+        false,
+        refresh,
         false,
         false,
         false,
-        false,
-        false,
-        &carina_core::parser::ProviderContext::new(runtime.environment().clone()),
+        context,
         |runtime, providers, _| {
             Ok(crate::wiring::ProviderLoad::for_test_with_provider_phase(
                 runtime, factories, providers,
