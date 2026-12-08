@@ -152,8 +152,8 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                     });
                 }
 
-                // Fold known inputs for completed and deferred reads. Inputs that need
-                // apply retain structural refs; the graph keeps their authored provenance.
+                // Resolve completed read inputs while retaining structural inputs for
+                // deferred and blocked reads in the plan and saved plan.
                 let mut data_sources_for_plan = prepare_data_sources_for_plan(
                     &data_source_values,
                     override_aware_resources.bindings(),

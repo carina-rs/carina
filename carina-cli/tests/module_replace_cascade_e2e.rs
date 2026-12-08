@@ -471,7 +471,7 @@ fn module_attribute_phase2_read_errors_are_held() {
         });
         assert_success("module held read-error plan", &plan);
         let rendered = output_text(&plan);
-        assert!(rendered.contains("name_regex: 'k2'"), "{rendered}");
+        assert!(rendered.contains("name_regex: m.rid"), "{rendered}");
         assert!(!rendered.to_lowercase().contains("error"), "{rendered}");
         assert!(!rendered.to_lowercase().contains("warning"), "{rendered}");
         let json = scenario.carina(&["plan", "--json", "."]);
@@ -484,7 +484,7 @@ fn module_attribute_phase2_read_errors_are_held() {
                 .iter()
                 .any(|effect| {
                     effect["Read"]["resource"]["attributes"]["name_regex"]
-                        == json!({"String": "k2"})
+                        == json!({"ResourceRef": {"path": {"binding": "m", "attribute": "rid"}}})
                 }),
             "{json:#}"
         );

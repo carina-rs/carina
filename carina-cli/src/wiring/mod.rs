@@ -10882,7 +10882,6 @@ fn resolve_data_source_refs_for_refresh_from_refs(
         carina_core::resolver::resolve_data_source_refs(
             std::slice::from_mut(&mut resolved),
             &bindings,
-            carina_core::resolver::DataSourceRefResolution::Current,
             session,
         )
         .map_err(AppError::ValueResolution)?;
@@ -11077,30 +11076,17 @@ pub(crate) fn prepare_data_sources_for_plan(
     bindings: &ResolvedBindings,
     session: &ValidationProviderCatalog<'_>,
 ) -> Result<Vec<DataSource>, AppError> {
-    use carina_core::resolver::{DataSourceRefResolution, resolve_data_source_refs};
+    use carina_core::resolver::resolve_data_source_refs;
 
-    // Held errors and replacement deferrals still have plan-known inputs.
-    // Resolve completed and deferred reads through the same bindings.
-    // Only unfinished reads retain unavailable replacement values.
-    // These plan targets remain paired with structural authored origins. The
-    // executor resolves those origins again against post-update bindings for
-    // both live and saved-plan reads (ProviderCheckInputs::PlanNormalized).
+    // Only completed reads resolve their inputs. Deferred and blocked reads
+    // retain authored references in the plan and saved plan so apply can
+    // resolve them against the resources produced by that execution.
     let mut prepared = Vec::with_capacity(data_source_values.data_sources().len());
     for (source, outcome) in data_source_values.iter() {
         let mut source = source.clone();
-        let resolution = match outcome {
-            DataSourceValue::Read(_) => Some(DataSourceRefResolution::Current),
-            DataSourceValue::DeferredToApply(_) => Some(DataSourceRefResolution::Plan),
-            DataSourceValue::BlockedByPlanError => None,
-        };
-        if let Some(resolution) = resolution {
-            resolve_data_source_refs(
-                std::slice::from_mut(&mut source),
-                bindings,
-                resolution,
-                session,
-            )
-            .map_err(AppError::ValueResolution)?;
+        if matches!(outcome, DataSourceValue::Read(_)) {
+            resolve_data_source_refs(std::slice::from_mut(&mut source), bindings, session)
+                .map_err(AppError::ValueResolution)?;
         }
         prepared.push(source);
     }

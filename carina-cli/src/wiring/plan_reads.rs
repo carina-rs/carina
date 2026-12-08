@@ -592,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn read_plan_inputs_resolve_module_values_and_keep_replacement_identifiers() {
+    fn read_plan_inputs_resolve_completed_reads_and_keep_unfinished_inputs() {
         use carina_core::binding_index::ManagedBindingStability;
         use carina_core::resource::{
             LiveComposition, LiveCompositionAttribute, LiveCompositionSignature, PublicValue,
@@ -657,16 +657,15 @@ mod tests {
         parsed.compositions = compositions.to_vec();
         parsed.data_sources = queries.to_vec();
         let graph = carina_core::resolved_graph::resolve_expanded_graph(parsed.into()).unwrap();
-        for completed in [false, true] {
-            let values = DataSourceValues::from_data_sources(&queries, |query| {
-                if completed {
-                    DataSourceValue::read(
-                        State::existing(query.id.clone(), HashMap::<String, Value>::new())
-                            .to_snapshot(),
-                    )
-                } else {
-                    DataSourceValue::deferred_to_apply(unresolved_data_source_inputs(query))
-                }
+        for outcome in 0..3 {
+            let completed = outcome == 2;
+            let values = DataSourceValues::from_data_sources(&queries, |query| match outcome {
+                0 => DataSourceValue::deferred_to_apply(unresolved_data_source_inputs(query)),
+                1 => DataSourceValue::blocked_by_plan_error(),
+                _ => DataSourceValue::read(
+                    State::existing(query.id.clone(), HashMap::<String, Value>::new())
+                        .to_snapshot(),
+                ),
             });
             // A completed refresh can be authoritative despite conservative plan stability.
             let bindings = ResolvedBindings::pre_apply_live_with_stability(
@@ -686,15 +685,12 @@ mod tests {
             )
             .unwrap();
             for (prepared, authored) in prepared.into_iter().zip(&queries) {
-                assert_eq!(prepared.attributes["name_regex"], text("k2"));
-                assert_eq!(
-                    prepared.attributes["identifier"],
-                    if completed {
-                        text("old-id")
-                    } else {
-                        authored.attributes["identifier"].clone()
-                    }
-                );
+                if completed {
+                    assert_eq!(prepared.attributes["name_regex"], text("k2"));
+                    assert_eq!(prepared.attributes["identifier"], text("old-id"));
+                } else {
+                    assert_eq!(prepared.attributes, authored.attributes);
+                }
                 assert_eq!(
                     prepared.attributes.keys().collect::<Vec<_>>(),
                     authored.attributes.keys().collect::<Vec<_>>()

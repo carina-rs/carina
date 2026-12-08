@@ -737,7 +737,6 @@ fn inplace_control() {
 #[test]
 fn deferred_read_uses_post_update_provider_value() {
     let mut checks = Checks::default();
-    let mut direct_read_plan = None;
     for (saved, via_module) in [(false, false), (false, true), (true, false), (true, true)] {
         let scenario = Scenario::applied_fixture("inplace_control");
         let label = match (saved, via_module) {
@@ -795,29 +794,15 @@ mock.test.resource {{ name = "c-${{q.names[0]}}" }}
         };
         assert_success(label, &displayed);
         let rendered = output_text(&displayed);
-        let read_inputs: Vec<_> = rendered
-            .lines()
-            .filter(|line| {
-                let line = line.trim_start();
-                line.starts_with("name_regex:") || line.starts_with("names:")
-            })
-            .map(str::to_owned)
-            .collect();
-        assert!(
-            read_inputs
-                .iter()
-                .any(|line| line.trim_start().starts_with("name_regex:")),
-            "{label}: plan must render q's input:\n{rendered}"
-        );
-        if via_module {
-            let (direct_inputs, direct_rendered) = direct_read_plan.as_ref().unwrap();
-            assert_eq!(
-                &read_inputs, direct_inputs,
-                "{label}: module and direct read inputs must render identically:\ndirect:\n{direct_rendered}\nmodule:\n{rendered}"
-            );
+        let expected_read_input = if via_module {
+            "name_regex: m.rid"
         } else {
-            direct_read_plan = Some((read_inputs, rendered));
-        }
+            "name_regex: r.identifier"
+        };
+        assert!(
+            rendered.contains(expected_read_input),
+            "{label}: plan must render q's structural input:\n{rendered}"
+        );
         let plan = if saved {
             let plan = read_json_file(&scenario.project.join("change.plan"));
             let origin = plan["data_source_origins"]
