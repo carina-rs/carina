@@ -2966,6 +2966,31 @@ mod tests {
     }
 
     #[test]
+    fn stored_writer_carried_write_does_not_author_unapplied_attribute() {
+        let authored: Resource = Resource::new("example.Listener", "listener")
+            .with_attribute("name", Value::Concrete(ConcreteValue::String("x".into())));
+        let desired = authored.clone().with_attribute(
+            "description",
+            Value::Concrete(ConcreteValue::String("x".into())),
+        );
+        let prior_values = authored.attributes.clone().into_iter().collect();
+        let prior = StoredExplicit::from(build_from_resource(&authored));
+        let fresh = desired.attributes.clone().into_iter().collect();
+
+        let rebuilt = stored_writer(
+            &desired,
+            &prior_values,
+            &prior,
+            &fresh,
+            DesiredAuthoringBasis::CarriedRead,
+        );
+
+        assert_struct_keys(&rebuilt.explicit, &["name"]);
+        assert_eq!(rebuilt.explicit, prior.explicit);
+        assert!(rebuilt.pending_removals.is_none());
+    }
+
+    #[test]
     fn stored_writer_carried_removals_survive_repeated_reads_and_clear_independently() {
         let settings = |description| {
             let mut fields = IndexMap::from([(

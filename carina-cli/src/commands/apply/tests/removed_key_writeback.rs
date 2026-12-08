@@ -495,6 +495,134 @@ async fn removed_key_writeback_failed_removal_control() {
     );
 }
 
+async fn assert_carried_write_does_not_author_unapplied_attribute(refresh: bool) {
+    const AUTHORED: &str = "let igw = mock.ec2.InternetGateway { name = \"x\" }\n";
+    const UNAPPLIED: &str = r#"let igw = mock.ec2.InternetGateway {
+  name = "x"
+  description = "x"
+}
+"#;
+
+    let fixture = ApplyCancellationFixture::new();
+    let state_path = fixture.state_path().display().to_string();
+    let fixture = fixture.with_raw_config(format!(
+        "backend local {{ path = \"{state_path}\" }}\nprovider mock {{}}\n"
+    ));
+    let focus_path = fixture.config_path().join("focus.crn");
+    std::fs::write(&focus_path, AUTHORED).unwrap();
+    std::fs::write(
+        fixture.config_path().join("sibling.crn"),
+        "let nat = mock.ec2.NatGateway { tags = { version = \"one\" } }\n",
+    )
+    .unwrap();
+    let shared = ApplyTimeReadShared::default();
+    shared
+        .include_internet_gateway_description
+        .store(true, Ordering::SeqCst);
+    let wiring = ValidatedWiring::from_factories_for_test(
+        fixture.runtime(),
+        vec![Box::new(ApplyTimeReadFactory {
+            shared: shared.clone(),
+        })],
+        &[],
+    );
+    apply(&fixture, &wiring)
+        .await
+        .expect("step1 apply succeeds");
+    let initial = saved_row(&fixture).await;
+    assert_eq!(
+        initial["explicit"],
+        serde_json::json!({"kind": "struct", "children": {"name": {"kind": "leaf"}}})
+    );
+
+    std::fs::write(&focus_path, UNAPPLIED).unwrap();
+    let loaded = load(&fixture);
+    let errors = validate_with_test_factories(
+        &loaded.parsed,
+        get_base_dir(fixture.config_path()),
+        false,
+        vec![Box::new(ApplyTimeReadFactory {
+            shared: shared.clone(),
+        })],
+        HashMap::new(),
+        &loaded.duplicate_declarations,
+    );
+    assert!(errors.is_empty(), "step2 must validate: {errors:?}");
+    let (step2_plan, updates) = plan(&fixture, &wiring).await;
+    assert!(
+        updates && step2_plan.contains("description"),
+        "step2 must plan the unapplied attribute: {step2_plan}"
+    );
+    if refresh {
+        let config =
+            validated_apply_config_for_test(&wiring, &loaded.parsed, &loaded.unresolved_parsed);
+        let refresh_config =
+            ValidatedConfig::from_wiring_ref_for_test(&wiring, config.resources().parsed().clone());
+        let base_dir = carina_core::paths::ResolvedPath::new(fixture.config_path()).unwrap();
+        crate::commands::state::run_state_refresh_locked(
+            refresh_config,
+            fixture.backend_handle().as_ref(),
+            StateLock::disabled_for_test().as_ref(),
+            &base_dir,
+            fixture.provider_context(),
+            fixture.cancel_token(),
+        )
+        .await
+        .expect("step2 state refresh succeeds without applying description");
+        assert!(shared.update_patches.lock().unwrap().is_empty());
+    } else {
+        shared
+            .allow_internet_gateway_updates
+            .store(false, Ordering::SeqCst);
+        apply(&fixture, &wiring)
+            .await
+            .expect_err("step2 update must be rejected");
+        assert!(
+            shared
+                .update_patches
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .any(|op| matches!(op, PatchOp::Add { key, .. } if key == "description")),
+            "the rejected update must attempt to add description"
+        );
+    }
+    let row = saved_row(&fixture).await;
+    assert!(row["current"]["attributes"].get("description").is_none());
+
+    // A later provider read may return a default for the never-applied field.
+    std::fs::write(&focus_path, AUTHORED).unwrap();
+    shared.read_response_defaults.lock().unwrap().insert(
+        "description".to_string(),
+        Value::Concrete(ConcreteValue::String("".into())),
+    );
+    let (output, has_changes) = plan(&fixture, &wiring).await;
+    assert!(
+        row["explicit"]["children"].get("description").is_none(),
+        "carried write must not author an unapplied attribute (refresh={refresh}): {row:#}\n{output}"
+    );
+    assert_eq!(row["explicit"], initial["explicit"]);
+    assert!(
+        row.get("pending_removals").is_none(),
+        "the never-applied description must not create pending removals: {row:#}"
+    );
+    assert!(
+        !has_changes && output.contains("No changes."),
+        "omitting the never-applied description must converge (refresh={refresh}):\n{output}"
+    );
+}
+
+#[tokio::test]
+async fn removed_key_writeback_carried_write_does_not_author_unapplied_attribute() {
+    assert_carried_write_does_not_author_unapplied_attribute(false).await;
+}
+
+#[tokio::test]
+async fn removed_key_writeback_state_refresh_does_not_author_unapplied_attribute() {
+    assert_carried_write_does_not_author_unapplied_attribute(true).await;
+}
+
 #[tokio::test]
 async fn removed_key_writeback_nested_default_after_success_converges() {
     let measured = measure(

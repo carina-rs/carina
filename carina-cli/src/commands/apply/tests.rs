@@ -2974,9 +2974,11 @@ struct ApplyTimeReadShared {
     read_calls: Arc<AtomicUsize>,
     allow_internet_gateway_updates: Arc<AtomicBool>,
     // Measurement-only controls: existing fixtures keep their original responses.
+    include_internet_gateway_description: Arc<AtomicBool>,
     allow_internet_gateway_deletes: Arc<AtomicBool>,
     create_response_defaults: Arc<Mutex<BTreeMap<String, Value>>>,
     update_response_defaults: Arc<Mutex<BTreeMap<String, Value>>>,
+    read_response_defaults: Arc<Mutex<BTreeMap<String, Value>>>,
     update_patches: Arc<Mutex<Vec<Vec<PatchOp>>>>,
 }
 
@@ -3201,7 +3203,21 @@ impl ProviderFactory for ApplyTimeReadFactory {
         };
         schema_drafts
             .into_iter()
-            .map(|schema| {
+            .map(|mut schema| {
+                if schema.resource_type() == "ec2.InternetGateway"
+                    && self
+                        .shared
+                        .include_internet_gateway_description
+                        .load(Ordering::SeqCst)
+                {
+                    schema = schema.attribute(
+                        PatternAttributeSchema::optional(
+                            "description",
+                            PatternAttributeType::string(),
+                        )
+                        .build(),
+                    );
+                }
                 schema
                     .validate()
                     .expect("factory test schema must be valid")
@@ -3766,6 +3782,9 @@ impl Provider for ApplyTimeReadProvider {
                     attrs
                         .entry("tags".to_string())
                         .or_insert_with(|| Value::Concrete(ConcreteValue::Map(IndexMap::new())));
+                    for (key, value) in shared.read_response_defaults.lock().unwrap().iter() {
+                        attrs.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
                 }
                 Ok(fixture_read_outcome(
                     State::<carina_core::resource::NoPlaceholder>::existing(id, attrs)
