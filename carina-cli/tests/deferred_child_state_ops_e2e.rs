@@ -733,7 +733,23 @@ fn plan_reads_and_deferred_child_takeovers_remain_separate() {
         );
 
         let image = fs::read_to_string(scenario.project.join("plan.svg")).unwrap();
-        assert!(image.contains("rs[0]"), "{image}");
+        let takeover_node = image
+            .split("<g>")
+            .filter_map(|group| group.split_once("</g>").map(|(node, _)| node))
+            .find(|node| node.contains(">rs[0]</text>"))
+            .expect("image must contain the takeover's own node");
+        match operation {
+            Operation::Move => {
+                assert!(takeover_node.contains(">move</text>"), "{takeover_node}");
+                assert!(
+                    takeover_node.contains(">from mock.test.resource.old</text>"),
+                    "{takeover_node}"
+                );
+            }
+            Operation::Import => {
+                assert!(takeover_node.contains(">import</text>"), "{takeover_node}");
+            }
+        }
         assert!(image.contains("Data sources read during plan:"), "{image}");
         assert!(image.contains("n1"), "{image}");
 

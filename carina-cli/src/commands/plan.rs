@@ -17,7 +17,9 @@ use carina_core::config_loader::load_configuration_with_config;
 use carina_core::data_source_value::DataSourceValue;
 use carina_core::detail_rows::HistoricalDisplayAttributes;
 use carina_core::differ::rebind_current_for_move;
-use carina_core::effect::{Effect, EffectGeneration, UnresolvedSavedEffect};
+#[cfg(any(test, feature = "test-utils"))]
+use carina_core::effect::Effect;
+use carina_core::effect::{EffectGeneration, UnresolvedSavedEffect};
 use carina_core::parser::{
     ExpandedBackendConfig as BackendConfig, ProviderConfig, ProviderContext,
     ResolvedProviderConfigs, SavedProviderConfigs, UpstreamState,

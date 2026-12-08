@@ -826,9 +826,9 @@ impl PreparedPlanDisplay {
                 })
                 .collect::<HostResult<BTreeMap<_, _>>>()?
         };
-        for (offset, operation) in plan.execution_plan().deferred_child_ops().enumerate() {
+        for (index, operation) in plan.deferred_child_display_ops().indexed() {
             rows.insert(
-                plan.effect_index_bound() + offset,
+                index,
                 build_detail_rows_by_instance(
                     &operation.display_effect::<crate::resource::ModuleSource>(),
                     Some(registry),
@@ -864,6 +864,7 @@ impl PreparedPlanDisplay {
             plan: &self.plan,
             protected_plan: DisplayPlan::Borrowed(&self.plan),
             effects: DisplayEffectList::Borrowed(&self.effects),
+            deferred_child_ops: self.plan.deferred_child_display_ops(),
             historical: &self.historical,
             other_changes,
             rows: DisplayRows::Prepared {
@@ -918,6 +919,7 @@ pub struct PlanDisplay<
     plan: &'a crate::classified_plan::ClassifiedPlan<S, V>,
     protected_plan: DisplayPlan<'a, S, V>,
     effects: DisplayEffectList<'a, S, V>,
+    deferred_child_ops: crate::classified_plan::DeferredChildDisplayOps<'a, V>,
     historical: &'a HistoricalDisplayAttributes,
     other_changes: OtherChanges,
     rows: DisplayRows<'a>,
@@ -1052,6 +1054,7 @@ impl<'a, S, V: crate::resource::PlanValueKind> PlanDisplay<'a, S, V> {
             plan,
             protected_plan: DisplayPlan::Owned(Box::new(protected_plan)),
             effects: DisplayEffectList::Owned(effects),
+            deferred_child_ops: plan.deferred_child_display_ops(),
             historical,
             other_changes,
             rows: DisplayRows::Build(comparisons),
@@ -1108,9 +1111,9 @@ impl<'a, S, V: crate::resource::PlanValueKind> PlanDisplay<'a, S, V> {
             }
             DisplayRows::Build(comparisons) => *comparisons,
         };
-        let child_effect = index
-            .checked_sub(self.plan.effect_index_bound())
-            .and_then(|offset| self.plan.execution_plan().deferred_child_ops().nth(offset))
+        let child_effect = self
+            .deferred_child_ops
+            .get(index)
             .map(crate::effect::DeferredChildOp::display_effect::<S>);
         let effect = self
             .plan

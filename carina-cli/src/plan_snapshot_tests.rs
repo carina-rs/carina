@@ -349,7 +349,7 @@ fn snapshot_iam_preflight_warning_appears_after_plan_summary() {
 ///   echoed verbatim from the user source),
 /// - that wait effects are placed in the tree as children of their
 ///   target (`cert`) — the tree shape is wired in
-///   `plan_tree::build_dependency_graph`.
+///   `plan_tree::build_dependency_graph_from_actions`.
 #[test]
 fn snapshot_wait_cert() {
     let color_mode = crate::output_style::ColorMode::Plain;

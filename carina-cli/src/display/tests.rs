@@ -1,5 +1,7 @@
 use super::*;
-use carina_core::plan_tree::{build_dependency_graph, build_single_parent_tree};
+use carina_core::plan_tree::{
+    DisplayEffects, build_dependency_graph_from_actions, build_single_parent_tree,
+};
 
 use crate::output_style::Colorize;
 
@@ -397,7 +399,11 @@ fn build_plan_tree(
     HashMap<usize, String>,
 ) {
     let classified = carina_core::classified_plan::ClassifiedPlan::for_test_plan(plan);
-    let graph = build_dependency_graph(&classified);
+    let display = DisplayEffects::for_plan(&classified);
+    let graph = build_dependency_graph_from_actions(
+        display.actions().indexed(),
+        classified.replace_display_info(),
+    );
     let (roots, dependents) = build_single_parent_tree(&graph);
     (roots, dependents, graph.effect_bindings, graph.effect_types)
 }
