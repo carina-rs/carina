@@ -1,0 +1,7 @@
+let mod = use { source = "./mod" }
+let m = mod { rk = "k2" }
+let cs = for s in ["x", "y"] {
+  mock.test.resource {
+    name = "${s}-${m.rid}"
+  }
+}

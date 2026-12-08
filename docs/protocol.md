@@ -166,7 +166,7 @@ rule: all alternatives must infer identical `TypeExpr`s. Slot reads differing
 only in member layers therefore compare equal. An explicit compatible annotation
 accepts otherwise mixed declarations; inference does not widen their types.
 
-Schema fingerprint encoding is v13. Saved-plan format 48 supersedes 47.
+Schema fingerprint encoding is v13. Saved-plan format 49 supersedes 48.
 Replacement `required_by` and `required_children` values are non-empty ordered
 sets of resource or deferred-effect identities. Decoding rejects empty lists.
 The format retains quoted validation string literals, checked for interpolation on decode.
@@ -174,7 +174,10 @@ Saved module `pending_constraints` contain value expressions (`ValidateExpr`), n
 replay reloads identity/member constraints from fingerprint-checked provider
 schemas. Format 48 removes unresolved upstream-export values. Upstream state and required
 exports must resolve during loading; apply-time managed-resource reads remain
-deferred. Format-47 and older plans must be regenerated; their version gate fails
+deferred. Format 49 records consumer attributes and their reference hints under
+`value_dependency_reads[].references`, preserving module output provenance for
+replacement cascades. Empty reference maps are omitted. Format-48 and older
+plans must be regenerated; their version gate fails
 before payload decoding or fingerprint verification.
 
 Every typed destination uses one String/Int identity rule: same identity

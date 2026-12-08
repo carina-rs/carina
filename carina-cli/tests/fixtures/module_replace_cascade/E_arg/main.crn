@@ -1,0 +1,4 @@
+let mod = use { source = "./mod" }
+let cons = use { source = "./cons" }
+let m = mod { rk = "k1" }
+let n = cons { v = m.rid }

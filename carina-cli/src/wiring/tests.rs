@@ -10211,6 +10211,7 @@ fn resolve_data_source_refs_replaces_resource_ref_with_concrete_value() {
                 &[sso],
                 &[mizzy],
                 DataSourceRefreshContext {
+                    graph_metadata: &Default::default(),
                     compositions: &[],
                     managed_current: ManagedCurrentView::base(&crate::managed_current_from_states(
                         current_states.clone(),
@@ -10271,6 +10272,7 @@ fn resolve_data_source_refs_for_refresh_defers_unresolved_apply_time_input() {
                 &[target],
                 &[lookup],
                 DataSourceRefreshContext {
+                    graph_metadata: &Default::default(),
                     compositions: &[],
                     managed_current: ManagedCurrentView::base(&HashMap::new()),
                     remote_bindings: &Default::default(),
@@ -10320,6 +10322,7 @@ fn resolve_data_source_refs_for_refresh_defers_bare_binding_ref_to_new_resource(
                 &[target],
                 &[lookup],
                 DataSourceRefreshContext {
+                    graph_metadata: &Default::default(),
                     compositions: &[],
                     managed_current: ManagedCurrentView::base(&HashMap::new()),
                     remote_bindings: &Default::default(),
@@ -10358,6 +10361,7 @@ fn resolve_data_source_refs_for_refresh_defers_unknown_input_instead_of_calling_
                 &[],
                 &[lookup],
                 DataSourceRefreshContext {
+                    graph_metadata: &Default::default(),
                     compositions: &[],
                     managed_current: ManagedCurrentView::base(&HashMap::new()),
                     remote_bindings: &Default::default(),
@@ -10410,6 +10414,7 @@ fn resolve_data_source_refs_for_refresh_defers_resolvable_interpolation_when_tar
                 &[target],
                 &[lookup],
                 DataSourceRefreshContext {
+                    graph_metadata: &Default::default(),
                     compositions: &[],
                     managed_current: ManagedCurrentView::base(&HashMap::new()),
                     remote_bindings: &Default::default(),
@@ -10458,6 +10463,7 @@ fn resolve_data_source_refs_for_refresh_defers_folded_input_with_missing_depende
                 &[target],
                 &[lookup],
                 DataSourceRefreshContext {
+                    graph_metadata: &Default::default(),
                     compositions: &[],
                     managed_current: ManagedCurrentView::base(&HashMap::new()),
                     remote_bindings: &Default::default(),
@@ -11059,6 +11065,7 @@ fn resolve_data_source_refs_for_refresh_does_not_treat_missing_create_only_readb
                 &[target],
                 &[lookup],
                 DataSourceRefreshContext {
+                    graph_metadata: &Default::default(),
                     compositions: &[],
                     managed_current: ManagedCurrentView::base(&crate::managed_current_from_states(
                         current_states.clone(),
@@ -11122,6 +11129,7 @@ fn resolve_data_source_refs_for_refresh_defers_when_any_input_references_new_res
                 &[existing, target],
                 &[lookup],
                 DataSourceRefreshContext {
+                    graph_metadata: &Default::default(),
                     compositions: &[],
                     managed_current: ManagedCurrentView::base(&crate::managed_current_from_states(
                         current_states.clone(),
@@ -11178,6 +11186,7 @@ fn resolve_data_source_refs_for_refresh_defers_read_chain_from_new_resource() {
                 &[target],
                 &[first, second],
                 DataSourceRefreshContext {
+                    graph_metadata: &Default::default(),
                     compositions: &[],
                     managed_current: ManagedCurrentView::base(&HashMap::new()),
                     remote_bindings: &Default::default(),
@@ -11260,6 +11269,7 @@ fn provisional_data_source_classifier_reads_existing_resource_before_plan_replac
                 &[target],
                 &[lookup],
                 DataSourceRefreshContext {
+                    graph_metadata: &Default::default(),
                     compositions: &[],
                     managed_current: ManagedCurrentView::base(&crate::managed_current_from_states(
                         current_states.clone(),
@@ -11318,6 +11328,7 @@ async fn literal_input_data_source_refresh_reads_provider_once() {
                         &[],
                         &[lookup],
                         DataSourceRefreshContext {
+                            graph_metadata: &Default::default(),
                             compositions: &[],
                             managed_current: ManagedCurrentView::base(&HashMap::new()),
                             remote_bindings: &Default::default(),

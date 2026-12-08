@@ -5,12 +5,12 @@ use std::collections::{HashMap, HashSet};
 use carina_core::effect::Effect;
 use carina_core::executor::unresolved_data_source_inputs;
 use carina_core::plan::Plan;
-use carina_core::resource::{AbsoluteBindingAddress, DataSource, Resource, ResourceId};
+use carina_core::resource::{ResolvedDataSource, ResolvedResourceId, ResourceId};
 
 use super::*;
 
 #[derive(Debug, Default)]
-pub(super) struct ReplacedByPlan(HashSet<ResourceId>);
+pub(super) struct ReplacedByPlan(HashSet<ResolvedResourceId>);
 
 impl ReplacedByPlan {
     /// The differ is the only authority for replacement, including cascades.
@@ -34,11 +34,11 @@ impl ReplacedByPlan {
                 | Effect::Remove { .. }
                 | Effect::ResumeCreate { .. } => {}
                 Effect::Create(resource) => {
-                    creates.insert(resource.id.clone());
+                    creates.insert(resource.resolved_id());
                 }
                 Effect::Delete { id, generation, .. } => {
                     if generation.is_current() {
-                        deletes.insert(id.as_inner().clone());
+                        deletes.insert(id.clone());
                     }
                 }
                 Effect::DeferredReplace(payload) => {
@@ -47,7 +47,7 @@ impl ReplacedByPlan {
                             .deletes
                             .iter()
                             .filter(|old| old.generation.is_current())
-                            .map(|old| old.id.as_inner().clone()),
+                            .map(|old| old.id.clone()),
                     );
                 }
             }
@@ -56,25 +56,16 @@ impl ReplacedByPlan {
         replaced
     }
 
-    /// Resolve both surviving input references (including bare bindings) and
-    /// folded inputs' recorded value bindings using the per-pass post-expansion
-    /// managed binding index. Every attribute of a replaced resource counts.
+    /// The graph has resolved surviving references and folded inputs' retained
+    /// provenance. Every attribute of a replaced resource counts.
     pub(super) fn inputs_depend_on_replaced_resource<S>(
         &self,
-        resource: &DataSource<S>,
-        managed_by_binding: &HashMap<&AbsoluteBindingAddress, &Resource>,
+        resource: &ResolvedDataSource<S>,
     ) -> bool {
-        unresolved_data_source_inputs(resource).iter().any(|input| {
-            input.any_binding_matches(|binding| {
-                binding
-                    .lookup_borrowed(managed_by_binding)
-                    .is_some_and(|target| self.0.contains(&target.id))
-            })
-        }) || resource.dependencies.value_bindings.iter().any(|binding| {
-            managed_by_binding
-                .get(binding)
-                .is_some_and(|target| self.0.contains(&target.id))
-        })
+        resource
+            .value_dependencies()
+            .iter()
+            .any(|id| self.0.contains(id))
     }
 }
 
@@ -179,16 +170,16 @@ pub(super) struct ReplacementReadPlan<M: PostExpansionMode, E> {
     pub(super) passes: usize,
 }
 
-/// Desired resources take precedence over orphans that share their binding.
-fn managed_binding_index<'a>(
-    desired_resources: &'a [Resource],
-    orphan_resources: &'a [Resource],
-) -> HashMap<&'a AbsoluteBindingAddress, &'a Resource> {
-    orphan_resources
-        .iter()
-        .chain(desired_resources.iter())
-        .filter_map(|resource| resource.binding.as_ref().map(|binding| (binding, resource)))
-        .collect()
+pub(super) fn configured_source_for_read<'a>(
+    sources: &HashMap<&ResourceId, &'a DataSource>,
+    id: &ResourceId,
+) -> Result<&'a DataSource, AppError> {
+    sources
+        .get(id)
+        .copied()
+        .ok_or_else(|| AppError::MissingConfiguredDataSource {
+            id: Box::new(id.clone()),
+        })
 }
 
 fn publish_retry_notices(
@@ -229,29 +220,32 @@ where
     F: Fn(PostExpansionPlanView<E, ChildrenPending>) -> Fut,
     Fut: std::future::Future<Output = Result<PostExpansionPlanView<E, S>, AppError>>,
 {
-    let orphan_resources = data_source_orphan_resources(&reconciled.0);
-    let managed_by_binding =
-        managed_binding_index(&reconciled.0.sorted_resources, &orphan_resources);
+    let managed = reconciled.0.sorted_resources.iter().collect::<Vec<_>>();
     let current = ManagedCurrentView::with_orphans(
         &reconciled.0.state.managed_current,
         &reconciled.0.state.orphans,
     );
-    let mut hold_errors_for = reads
-        .data_sources
+    let resolved_reads = resolve_provisional_data_source_reads(
+        &managed,
+        &reconciled.0.state.orphans,
+        reads.compositions,
+        reads.data_sources,
+        reads.remote_bindings,
+        &reconciled.0.wait_aliases,
+        &reads.graph_metadata,
+    )?;
+    let existing = current
         .iter()
-        .filter(|source| {
-            get_data_source_dependencies(source).iter().any(|binding| {
-                managed_by_binding
-                    .get(binding)
-                    .is_some_and(|target| !managed_resource_is_missing_from_state(target, current))
-            })
+        .filter(|(id, current)| {
+            id.identity_str().is_some() && !matches!(current, Current::Absent(_))
         })
-        .map(|source| (source.id.clone(), unresolved_data_source_inputs(source)))
-        .collect::<HashMap<_, _>>();
+        .map(|(id, _)| ResolvedResourceId::new(id.clone()))
+        .collect();
     // Queries downstream of an eligible read can also be discarded when that
     // read defers. Hold their errors and retry notices under the same closure.
-    propagate_deferred_data_source_chains(reads.data_sources, &mut hold_errors_for);
-    let hold_errors_for = hold_errors_for.into_keys().collect::<HashSet<_>>();
+    let hold_errors_for = data_source_read_dependency_closure(&resolved_reads, &existing, false)
+        .into_keys()
+        .collect::<HashSet<_>>();
     let refresh_phase = reads.refresh_phase;
     let retry_notices = std::sync::Mutex::new(Vec::new());
     let phase2 = read_addressed_data_sources_phase2(
@@ -329,8 +323,6 @@ where
                 child_cache.insert(id, current.clone());
             }
         }
-        let managed = settled.data.sorted_resources.clone();
-        let managed_by_binding = managed_binding_index(&managed, &orphan_resources);
         #[cfg(test)]
         {
             passes += 1;
@@ -357,14 +349,31 @@ where
         };
         let replaced = ReplacedByPlan::from_plan(plan);
         let before = pinned.len();
-        for source in values.data_sources() {
-            if replaced.inputs_depend_on_replaced_resource(source, &managed_by_binding) {
-                pinned
-                    .entry(source.id.clone())
-                    .or_insert_with(|| unresolved_data_source_inputs(source));
+        let source_by_id = values
+            .data_sources()
+            .iter()
+            .map(|source| (&source.id, source))
+            .collect::<HashMap<_, _>>();
+        loop {
+            let previous = pinned.len();
+            for effect in plan.effects() {
+                if let Effect::Read { resource } = effect
+                    && (replaced.inputs_depend_on_replaced_resource(resource)
+                        || resource
+                            .value_dependencies()
+                            .iter()
+                            .any(|id| pinned.contains_key(id.as_inner())))
+                {
+                    let source = configured_source_for_read(&source_by_id, &resource.id)?;
+                    pinned
+                        .entry(source.id.clone())
+                        .or_insert_with(|| unresolved_data_source_inputs(source));
+                }
+            }
+            if pinned.len() == previous {
+                break;
             }
         }
-        propagate_deferred_data_source_chains(values.data_sources(), &mut pinned);
         if pinned.len() == before {
             publish_retry_notices(&retry_notices, &pinned);
             warnings.expansion = artifacts.expanded_resources.parsed().warnings.clone();
@@ -403,12 +412,12 @@ mod tests {
     use super::*;
     use carina_core::effect::{DeferredReplaceDelete, EffectGeneration};
     use carina_core::resource::{
-        ConcreteValue, DeferredValue, InterpolationPart, ResolvedResource, ResolvedResourceId,
-        State, Value,
+        ConcreteValue, DataSource, DeferredValue, InterpolationPart, ResolvedResource,
+        ResolvedResourceId, State, Value,
     };
 
     fn managed(binding: &str) -> Resource {
-        // Deliberately different from the binding: matching must use the index.
+        // Deliberately different from the binding: only the graph resolves it.
         Resource::with_provider(
             "mock",
             "test.resource",
@@ -469,8 +478,12 @@ mod tests {
     }
 
     fn matches(replaced: &ReplacedByPlan, source: &DataSource, target: &Resource) -> bool {
-        let by_binding = HashMap::from([(target.binding.as_ref().unwrap(), target)]);
-        replaced.inputs_depend_on_replaced_resource(source, &by_binding)
+        let graph = carina_core::resolved_graph::ExpandedBindingIndex::for_test_resources(
+            std::slice::from_ref(target),
+        )
+        .unwrap();
+        let source = graph.resolve_data_source(source.clone()).unwrap();
+        replaced.inputs_depend_on_replaced_resource(&source)
     }
 
     #[test]
@@ -485,6 +498,220 @@ mod tests {
                 assert!(matches(&replaced, &source(reference("r", attribute)), &r));
             }
         }
+    }
+
+    #[test]
+    fn read_classification_closes_over_module_outputs_by_resolved_id() {
+        use carina_core::resource::absolute_binding_address_for_test as absolute_binding;
+        use carina_core::resource::{
+            LiveComposition, LiveCompositionAttribute, LiveCompositionSignature, PublicValue,
+        };
+        let target = managed("r");
+        let other = managed("other");
+        let composition = |binding: &'static str, outputs: &[(&str, Value)]| LiveComposition {
+            id: ResolvedResourceId::with_identity("_virtual", binding),
+            signature: LiveCompositionSignature {
+                arguments: Default::default(),
+                attributes: outputs
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            (*name).to_owned(),
+                            LiveCompositionAttribute::from_value(
+                                PublicValue::admit(value.clone()).unwrap(),
+                                None,
+                            ),
+                        )
+                    })
+                    .collect(),
+                pending_constraints: Vec::new(),
+            },
+            binding: Some(absolute_binding(binding)),
+            dependency_bindings: Default::default(),
+            module_name: "module".into(),
+            instance: binding.into(),
+            call_path: crate::test_composition_call_path(),
+            quoted_string_attrs: Default::default(),
+            declaration: Default::default(),
+        };
+        let compositions = [
+            composition(
+                "m",
+                &[
+                    ("rid", reference("r", "identifier")),
+                    ("oid", reference("other", "identifier")),
+                ],
+            ),
+            composition("n", &[("names", reference("q", "names"))]),
+        ];
+        let mut query = source(reference("m", "rid"));
+        query.binding = Some(absolute_binding("q"));
+        let mut downstream = source(reference("n", "names"));
+        downstream.id = ResourceId::with_provider_identity("mock", "iam.Roles", "downstream", None);
+        downstream.binding = Some(absolute_binding("downstream"));
+        let mut unrelated = source(reference("m", "oid"));
+        unrelated.id = ResourceId::with_provider_identity("mock", "iam.Roles", "unrelated", None);
+        unrelated.binding = Some(absolute_binding("unrelated"));
+        let queries = [downstream, query, unrelated];
+        let pending: Resource = Resource::from_id(ResourceId::pending_with_provider(
+            "mock",
+            "test.resource",
+            None,
+        ));
+        let managed = [&target, &other, &pending];
+        let resolved = resolve_provisional_data_source_reads(
+            &managed,
+            &Default::default(),
+            &compositions,
+            &queries,
+            &Default::default(),
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        let expected = queries[..2]
+            .iter()
+            .map(|query| query.id.clone())
+            .collect::<HashSet<_>>();
+        let selected = data_source_read_dependency_closure(
+            &resolved,
+            &HashSet::from([ResolvedResourceId::new(target.id.clone())]),
+            false,
+        );
+        assert_eq!(selected.into_keys().collect::<HashSet<_>>(), expected);
+        let current = crate::managed_current_from_states(HashMap::from([(
+            other.id.clone(),
+            State::existing(other.id.clone(), HashMap::new()),
+        )]));
+        let selected = classify_apply_time_data_source_reads(
+            &resolved,
+            &managed,
+            ManagedCurrentView::base(&current),
+        );
+        assert_eq!(selected.into_keys().collect::<HashSet<_>>(), expected);
+    }
+
+    #[test]
+    fn read_plan_inputs_resolve_completed_reads_and_keep_unfinished_inputs() {
+        use carina_core::binding_index::ManagedBindingStability;
+        use carina_core::resource::{
+            LiveComposition, LiveCompositionAttribute, LiveCompositionSignature, PublicValue,
+            absolute_binding_address_for_test as absolute_binding,
+        };
+
+        let text = |value: &str| Value::Concrete(ConcreteValue::String(value.into()));
+        let managed = [managed("m.r").with_attribute("replacement_key", text("k2"))];
+        let compositions = [LiveComposition {
+            id: ResolvedResourceId::with_identity("_virtual", "m"),
+            signature: LiveCompositionSignature {
+                arguments: Default::default(),
+                attributes: [
+                    ("rk", reference("m.r", "replacement_key")),
+                    ("rid", reference("m.r", "identifier")),
+                ]
+                .into_iter()
+                .map(|(name, value)| {
+                    (
+                        name.to_owned(),
+                        LiveCompositionAttribute::from_value(
+                            PublicValue::admit(value).unwrap(),
+                            None,
+                        ),
+                    )
+                })
+                .collect(),
+                pending_constraints: Vec::new(),
+            },
+            binding: Some(absolute_binding("m")),
+            dependency_bindings: Default::default(),
+            module_name: "module".into(),
+            instance: "m".into(),
+            call_path: crate::test_composition_call_path(),
+            quoted_string_attrs: Default::default(),
+            declaration: Default::default(),
+        }];
+        let queries = [
+            source(reference("m", "rk")).with_attribute("identifier", reference("m", "rid")),
+            DataSource::with_provider("mock", "iam.Roles", "direct", None)
+                .with_attribute("name_regex", reference("m.r", "replacement_key"))
+                .with_attribute("identifier", reference("m.r", "identifier")),
+        ];
+        // An unfinished read must not consume a replacement's old identifier.
+        let current = crate::plan_input_current_from_states(
+            HashMap::from([(
+                managed[0].id.clone(),
+                State::existing(
+                    managed[0].id.clone(),
+                    HashMap::from([
+                        ("replacement_key".into(), text("k1")),
+                        ("identifier".into(), text("old-id")),
+                    ]),
+                )
+                .with_identifier("old-id"),
+            )]),
+            &SchemaRegistry::new(),
+            &managed,
+        );
+        let mut parsed = carina_core::parser::ExpandedInferredFile::default();
+        parsed.resources = managed.to_vec();
+        parsed.compositions = compositions.to_vec();
+        parsed.data_sources = queries.to_vec();
+        let graph = carina_core::resolved_graph::resolve_expanded_graph(parsed.into()).unwrap();
+        for outcome in 0..3 {
+            let completed = outcome == 2;
+            let values = DataSourceValues::from_data_sources(&queries, |query| match outcome {
+                0 => DataSourceValue::deferred_to_apply(unresolved_data_source_inputs(query)),
+                1 => DataSourceValue::blocked_by_plan_error(),
+                _ => DataSourceValue::read(
+                    State::existing(query.id.clone(), HashMap::<String, Value>::new())
+                        .to_snapshot(),
+                ),
+            });
+            // A completed refresh can be authoritative despite conservative plan stability.
+            let bindings = ResolvedBindings::pre_apply_live_with_stability(
+                LivePreApplyInputs {
+                    managed: &managed,
+                    compositions: &compositions,
+                    managed_current: &current,
+                    data_source_values: &values,
+                    remote_bindings: &Default::default(),
+                    wait_aliases: &[],
+                },
+                &HashMap::from([(managed[0].id.clone(), ManagedBindingStability::Unavailable)]),
+            );
+            let prepared = carina_core::validation::deferred_types::with_session_for_test(
+                &carina_core::parser::LoadedProviderContext::empty_for_test(),
+                |session| prepare_data_sources_for_plan(&values, &bindings, session),
+            )
+            .unwrap();
+            for (prepared, authored) in prepared.into_iter().zip(&queries) {
+                if completed {
+                    assert_eq!(prepared.attributes["name_regex"], text("k2"));
+                    assert_eq!(prepared.attributes["identifier"], text("old-id"));
+                } else {
+                    assert_eq!(prepared.attributes, authored.attributes);
+                }
+                assert_eq!(
+                    prepared.attributes.keys().collect::<Vec<_>>(),
+                    authored.attributes.keys().collect::<Vec<_>>()
+                );
+                let resolved = graph
+                    .resolve_data_source_with_dependency_source(prepared, authored.clone())
+                    .unwrap();
+                assert_eq!(
+                    resolved.value_dependencies(),
+                    &std::iter::once(ResolvedResourceId::new(managed[0].id.clone())).collect()
+                );
+            }
+            assert_eq!(values.data_sources(), &queries);
+        }
+    }
+
+    #[test]
+    fn missing_configured_read_source_returns_typed_error() {
+        let query = source(reference("r", "identifier"));
+        let error = configured_source_for_read(&HashMap::new(), &query.id).unwrap_err();
+        assert!(matches!(error, AppError::MissingConfiguredDataSource { id } if *id == query.id));
     }
 
     #[test]
@@ -592,15 +819,18 @@ mod tests {
         let mut orphan = managed("r");
         orphan.id = managed("orphan").id;
         let orphans = [orphan];
-        let by_binding = managed_binding_index(&desired, &orphans);
-        let query = source(reference("r", "identifier"));
+        let graph = carina_core::resolved_graph::ExpandedBindingIndex::for_test_resources(&desired)
+            .unwrap();
+        let query = graph
+            .resolve_data_source(source(reference("r", "identifier")))
+            .unwrap();
         for target in [&desired[0], &orphans[0]] {
             let replaced = ReplacedByPlan::from_plan(&plan([
                 old(target).to_delete_effect(),
                 Effect::Create(resolved(target)),
             ]));
             assert_eq!(
-                replaced.inputs_depend_on_replaced_resource(&query, &by_binding),
+                replaced.inputs_depend_on_replaced_resource(&query),
                 target.id == desired[0].id,
             );
         }
@@ -656,7 +886,12 @@ mod tests {
             );
             let changed =
                 ReplacedByPlan::from_plan(&plan([Effect::DeferredReplace(Box::new(replace))]));
-            assert_eq!(changed.0.contains(&child.id), has_current_delete);
+            assert_eq!(
+                changed
+                    .0
+                    .contains(&ResolvedResourceId::new(child.id.clone())),
+                has_current_delete
+            );
             assert_eq!(
                 matches(
                     &changed,
@@ -665,7 +900,11 @@ mod tests {
                 ),
                 has_current_delete,
             );
-            assert!(!changed.0.contains(&deposed_child.id));
+            assert!(
+                !changed
+                    .0
+                    .contains(&ResolvedResourceId::new(deposed_child.id.clone()))
+            );
             assert!(!matches(
                 &changed,
                 &source(reference("deposed_child", "identifier")),

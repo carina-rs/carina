@@ -61,18 +61,6 @@ impl UnresolvedDataSourceInput {
             .then_some(input)
     }
 
-    /// Compare scheduler identities without returning raw diagnostic data.
-    pub fn any_binding_matches(
-        &self,
-        mut matches: impl FnMut(crate::resource::DependencyKey<AbsoluteBindingAddress>) -> bool,
-    ) -> bool {
-        self.paths
-            .iter()
-            .map(AccessPath::binding_address)
-            .chain(&self.bindings)
-            .any(|binding| matches(crate::resource::DependencyKey::new(binding.clone())))
-    }
-
     pub fn has_unknowns(&self) -> bool {
         !self.unknowns.is_empty()
     }

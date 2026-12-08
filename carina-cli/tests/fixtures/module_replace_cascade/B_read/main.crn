@@ -1,0 +1,8 @@
+let mod = use { source = "./mod" }
+let m = mod { rk = "k1" }
+let q = read mock.iam.Roles {
+  name_regex = m.rid
+}
+let c = mock.test.resource {
+  name = "c-${q.names[0]}"
+}

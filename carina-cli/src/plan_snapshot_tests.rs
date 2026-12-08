@@ -3197,7 +3197,7 @@ fn snapshot_deferred_for_with_dependent_wait() {
                 let mut explicit = resource.explicit_dependencies().clone();
                 explicit.insert(deferred_id.clone());
                 Effect::Create(
-                    ResolvedResource::from_resolved_parts(
+                    carina_core::test_utils::resolved_resource_from_parts(
                         resource.as_inner().clone(),
                         resource.value_dependencies().clone(),
                         explicit,

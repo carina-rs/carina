@@ -1,5 +1,5 @@
 {
-  "version": 48,
+  "version": 49,
   "carina_version": "0.17.0",
   "timestamp": "<TIMESTAMP>",
   "source_path": "<SOURCE>",
@@ -94,6 +94,9 @@
                   "Known": [
                     "identifier"
                   ]
+                },
+                "references": {
+                  "name_regex": "r.identifier"
                 }
               }
             ]

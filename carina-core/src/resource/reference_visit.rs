@@ -43,12 +43,6 @@ impl<K> DependencyKey<K> {
     {
         &self.0 == key
     }
-    pub fn lookup_borrowed<'a, V>(&self, keys: &'a HashMap<&K, V>) -> Option<&'a V>
-    where
-        K: Eq + std::hash::Hash,
-    {
-        keys.get(&self.0)
-    }
     pub fn lookup_indexmap<'a, V>(&self, keys: &'a indexmap::IndexMap<K, V>) -> Option<&'a V>
     where
         K: Eq + std::hash::Hash,

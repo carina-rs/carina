@@ -1328,6 +1328,9 @@ pub enum AppError {
     #[error(transparent)]
     ExpandedGraphResolution(Box<carina_core::resolved_graph::ExpandedGraphResolutionError>),
 
+    #[error("planned data-source read {id} has no configured input source")]
+    MissingConfiguredDataSource { id: Box<ResourceId> },
+
     /// A resource's authored lifecycle paths could not cross the
     /// schema-resolved planning boundary.
     #[error(transparent)]
@@ -2050,6 +2053,7 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::PendingResourceIdentity(_)
         | AppError::DestroyPlan(_)
         | AppError::DeleteSchedule(_)
+        | AppError::MissingConfiguredDataSource { .. }
         | AppError::ExpandedGraphResolution(_)
         | AppError::ResolvedResource(_)
         | AppError::ReplacementAdmission(_)
