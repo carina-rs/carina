@@ -2272,7 +2272,7 @@ mod tests {
                 .resolve_root_for_test(),
             );
         }
-        ResolvedResource::from_resolved_parts(
+        carina_core::test_utils::resolved_resource_from_parts(
             resource.into_value_snapshot(),
             dependencies
                 .iter()
@@ -2993,7 +2993,7 @@ mod tests {
     fn unchanged_nodes_with_distinct_provider_instances_are_both_laid_out() {
         let start = resource("start", &[]);
         let connector = |instance: &str| {
-            ResolvedResource::from_resolved_parts(
+            carina_core::test_utils::resolved_resource_from_parts(
                 Resource::from_id(ResourceId::with_provider_identity(
                     "test",
                     "Widget",
@@ -3009,7 +3009,7 @@ mod tests {
         let beta = connector("beta");
         let alpha_id = GraphNodeId::Unchanged(alpha.resolved_id());
         let beta_id = GraphNodeId::Unchanged(beta.resolved_id());
-        let finish = ResolvedResource::from_resolved_parts(
+        let finish = carina_core::test_utils::resolved_resource_from_parts(
             resource("finish", &[]).as_inner().clone(),
             [alpha.resolved_id(), beta.resolved_id()]
                 .into_iter()

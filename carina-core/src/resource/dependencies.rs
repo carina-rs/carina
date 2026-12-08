@@ -502,7 +502,13 @@ impl DeferredDependencyTemplate {
         schemas: &crate::schema::SchemaRegistry,
     ) -> Result<ResolvedResource<S>, ResolvedResourceError> {
         resolve_resource_ignore_changes(&mut resource, schemas)?;
-        Ok(ResolvedResource::from_resolved_parts_with_reads(
+        Ok(self.with_resource(resource))
+    }
+    pub(crate) fn with_resource<S, P: ValueKind>(
+        &self,
+        resource: Resource<S, P, AbsoluteBindingAddress, ()>,
+    ) -> ResolvedResource<S, P> {
+        ResolvedResource::from_resolved_parts_with_reads(
             resource,
             self.value.clone(),
             self.explicit.clone(),
@@ -511,7 +517,7 @@ impl DeferredDependencyTemplate {
         .with_persisted_destroy_dependencies(
             self.persisted_value.clone(),
             self.persisted_explicit.clone(),
-        ))
+        )
     }
     #[cfg(any(test, feature = "test-utils"))]
     pub fn empty_for_test() -> Self {

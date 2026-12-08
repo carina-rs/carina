@@ -136,7 +136,7 @@ async fn late_execution(failure: Failure) -> ExecutionResult {
     let mut plan = Plan::new();
     let dependency = ResolvedResourceId::new(source.id.clone());
     plan.add(Effect::Create(ResolvedResource::new(source)));
-    let desired = ResolvedResource::from_resolved_parts(
+    let desired = carina_core::test_utils::resolved_resource_from_parts(
         desired,
         std::iter::once(dependency).collect(),
         Default::default(),

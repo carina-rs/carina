@@ -635,11 +635,7 @@ impl<S, V: PlanValueKind> DeferredReplacePayload<S, V> {
                 .with_dependency_phase(());
             resource.id = target_id.into_inner();
             resource.binding = old.binding.clone();
-            let target = crate::resource::ResolvedResource::from_resolved_parts(
-                resource,
-                self.dependency_template.dependencies(),
-                Default::default(),
-            );
+            let target = self.dependency_template.with_resource(resource);
             let mut request = crate::replacement::ReplacementRequest::new(
                 target,
                 NonEmptyDeletes::try_new(vec![old.clone()]).expect("one old instance"),
@@ -3478,6 +3474,40 @@ mod tests {
         )));
 
         assert_eq!(effect.blocking_keys(), test_dependencies(&["cert", "foo"]));
+    }
+
+    #[test]
+    fn deferred_replace_preflight_preserves_dependencies_and_references() {
+        let mut template = deferred_for_template();
+        template.template_attributes_mut().insert(
+            "records".to_string(),
+            Value::root_resource_ref("cert", "identifier", Vec::new()).into_placeholder_type(),
+        );
+        let compiled = compiled_deferred_for_template(template);
+        let Effect::DeferredReplace(original) = deferred_replace_effect() else {
+            panic!("expected a deferred replacement");
+        };
+        let payload = DeferredReplacePayload::new(
+            original.deletes.clone(),
+            compiled.template,
+            compiled.dependency_template,
+        );
+        let requests = payload.preflight_requests();
+        assert_eq!(requests.len(), 1);
+        let target = requests[0].target();
+        let producer = ResolvedResourceId::new(deferred_for_producer().id);
+        assert_eq!(
+            target.referencing_attributes(&producer).collect::<Vec<_>>(),
+            [("records", "cert.identifier")]
+        );
+        assert_eq!(
+            target.known_dependency_reads(&producer),
+            Some(&BTreeSet::from(["identifier".to_string()]))
+        );
+        assert_eq!(
+            target.persisted_value_destroy_dependencies(),
+            &crate::test_support::persisted([producer])
+        );
     }
 
     #[test]

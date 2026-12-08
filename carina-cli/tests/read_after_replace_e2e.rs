@@ -737,22 +737,48 @@ fn inplace_control() {
 #[test]
 fn deferred_read_uses_post_update_provider_value() {
     let mut checks = Checks::default();
-    for saved in [false, true] {
+    let mut direct_read_plan = None;
+    for (saved, via_module) in [(false, false), (false, true), (true, false), (true, true)] {
         let scenario = Scenario::applied_fixture("inplace_control");
-        let label = if saved { "saved plan" } else { "live apply" };
+        let label = match (saved, via_module) {
+            (false, false) => "direct live apply",
+            (false, true) => "module live apply",
+            (true, false) => "direct saved plan",
+            (true, true) => "module saved plan",
+        };
         let main = scenario.project.join("main.crn");
         let mut config = fs::read_to_string(&main).unwrap();
         config.push_str("\nlet n = mock.test.resource { name = \"new\" }\n");
         fs::write(main, config).unwrap();
+        let input = if via_module {
+            let module = scenario.project.join("mod");
+            fs::create_dir(&module).unwrap();
+            fs::write(
+                module.join("main.crn"),
+                "arguments { upstream_id: String }\nattributes { rid = upstream_id }\n",
+            )
+            .unwrap();
+            "m.rid"
+        } else {
+            "r.identifier"
+        };
         fs::write(
             scenario.project.join("data.crn"),
-            r#"
-let q = read mock.iam.Roles {
-  name_regex = r.identifier
+            format!(
+                r#"
+{}
+let q = read mock.iam.Roles {{
+  name_regex = {input}
   names = [n.identifier]
-}
-mock.test.resource { name = "c-${q.names[0]}" }
+}}
+mock.test.resource {{ name = "c-${{q.names[0]}}" }}
 "#,
+                if via_module {
+                    "let forward = use { source = \"./mod\" }\nlet m = forward { upstream_id = r.identifier }"
+                } else {
+                    ""
+                }
+            ),
         )
         .unwrap();
         let mut seed = read_json_file(&scenario.mock_state);
@@ -762,11 +788,35 @@ mock.test.resource { name = "c-${q.names[0]}" }
             serde_json::to_vec_pretty(&seed).unwrap(),
         )
         .unwrap();
-        if saved {
-            assert_success(
-                "save deferred-read update plan",
-                &scenario.carina(&["plan", "--out", "change.plan", "."]),
+        let displayed = if saved {
+            scenario.carina(&["plan", "--out", "change.plan", "."])
+        } else {
+            scenario.carina(&["plan", "."])
+        };
+        assert_success(label, &displayed);
+        let rendered = output_text(&displayed);
+        let read_inputs: Vec<_> = rendered
+            .lines()
+            .filter(|line| {
+                let line = line.trim_start();
+                line.starts_with("name_regex:") || line.starts_with("names:")
+            })
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            read_inputs
+                .iter()
+                .any(|line| line.trim_start().starts_with("name_regex:")),
+            "{label}: plan must render q's input:\n{rendered}"
+        );
+        if via_module {
+            let (direct_inputs, direct_rendered) = direct_read_plan.as_ref().unwrap();
+            assert_eq!(
+                &read_inputs, direct_inputs,
+                "{label}: module and direct read inputs must render identically:\ndirect:\n{direct_rendered}\nmodule:\n{rendered}"
             );
+        } else {
+            direct_read_plan = Some((read_inputs, rendered));
         }
         let plan = if saved {
             let plan = read_json_file(&scenario.project.join("change.plan"));
@@ -778,7 +828,11 @@ mock.test.resource { name = "c-${q.names[0]}" }
                 .unwrap();
             assert_eq!(
                 origin["attributes"]["name_regex"],
-                json!({"ResourceRef": {"path": {"binding": "r", "attribute": "identifier"}}}),
+                if via_module {
+                    json!({"ResourceRef": {"path": {"binding": "m", "attribute": "rid"}}})
+                } else {
+                    json!({"ResourceRef": {"path": {"binding": "r", "attribute": "identifier"}}})
+                },
                 "saved execution origins must retain the structural input"
             );
             plan
@@ -806,10 +860,6 @@ mock.test.resource { name = "c-${q.names[0]}" }
                 .any(|value| {
                     value["id"]["identity"] == "q" && value["value"]["kind"] == "deferred_to_apply"
                 })
-        );
-        eprintln!(
-            "{label}: deferred read display input: {}",
-            read_effects(&plan)["q"]["resource"]["attributes"]["name_regex"]
         );
         scenario.clear_operations();
         let trace = scenario.project.join("update-trace.log");

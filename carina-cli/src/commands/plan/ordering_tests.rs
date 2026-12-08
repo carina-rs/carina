@@ -384,11 +384,13 @@ fn issue_4491_deferred_deletes_and_required_children_inherit_orphan_order() {
             None,
         )
         .into_resolved_dependency_phase_for_test();
-        plan.add(Effect::Create(ResolvedResource::from_resolved_parts(
-            dependent,
-            [id].into_iter().collect(),
-            Default::default(),
-        )));
+        plan.add(Effect::Create(
+            carina_core::test_utils::resolved_resource_from_parts(
+                dependent,
+                [id].into_iter().collect(),
+                Default::default(),
+            ),
+        ));
     }
     let mut schemas = fixture.schemas;
     schemas.insert(

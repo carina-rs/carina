@@ -238,7 +238,7 @@ fn make_resource(
             .unwrap_or_else(|| dependency.identity_str());
         resource.set_attr(format!("ref_{binding}"), root_resource_ref(binding, "id"));
     }
-    ResolvedResource::from_resolved_parts(
+    carina_core::test_utils::resolved_resource_from_parts(
         resource.into_value_snapshot(),
         deps.iter()
             .map(|dependency| dependency.resolved_id())
@@ -1305,11 +1305,13 @@ fn test_deferred_replace_renders_dependent_children() {
     let gate = deferred_replace_validation_records_effect();
     let gate_id = gate.scheduler_id();
     plan.add(gate);
-    plan.add(Effect::Create(ResolvedResource::from_resolved_parts(
-        resolved(dependent).into_inner(),
-        ResolvedDependencies::from_iter([gate_id]),
-        ResolvedDependencies::default(),
-    )));
+    plan.add(Effect::Create(
+        carina_core::test_utils::resolved_resource_from_parts(
+            resolved(dependent).into_inner(),
+            ResolvedDependencies::from_iter([gate_id]),
+            ResolvedDependencies::default(),
+        ),
+    ));
 
     let output = strip_ansi(&format_plan_for_test(
         color_mode,
@@ -1428,7 +1430,7 @@ fn test_resolved_ref_loses_dependency_for_tree_nesting() {
     // ResourceRef values are resolved to strings.
     sg.dependencies.value_bindings = std::collections::BTreeSet::from([absolute_binding("vpc")]);
 
-    let sg = ResolvedResource::from_resolved_parts(
+    let sg = carina_core::test_utils::resolved_resource_from_parts(
         sg.into_value_snapshot(),
         std::iter::once(vpc_to.resolved_id()).collect(),
         Default::default(),

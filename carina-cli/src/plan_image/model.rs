@@ -1814,11 +1814,13 @@ mod tests {
                 .expect("fixture dependency identity"),
             None,
         ));
-        plan.add(Effect::Create(ResolvedResource::from_resolved_parts(
-            consumer.into_value_snapshot(),
-            std::iter::once(alpha).collect(),
-            Default::default(),
-        )));
+        plan.add(Effect::Create(
+            carina_core::test_utils::resolved_resource_from_parts(
+                consumer.into_value_snapshot(),
+                std::iter::once(alpha).collect(),
+                Default::default(),
+            ),
+        ));
 
         let model = model_from_plan(
             &plan,
