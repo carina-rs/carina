@@ -10247,7 +10247,7 @@ impl<'a> EffectiveType<'a> {
         self.find_indexed_field(name, true, budget)
     }
 
-    fn find_field_by_canonical_name_with_budget(
+    pub(crate) fn find_field_by_canonical_name_with_budget(
         &self,
         name: &str,
         budget: &mut ShapeWalkBudget,

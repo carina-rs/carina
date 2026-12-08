@@ -328,3 +328,28 @@ async fn r18_no_as_upstream_annotation_control_keeps_ordinary_messages() {
     assert_eq!(lsp_conversion_count(&observation["lsp"]), 0);
     assert!(!observation.to_string().contains("type resolution failed"));
 }
+
+#[tokio::test]
+async fn r18_for_body_nested_alias_conversion_keeps_plain_read_only_owner() {
+    for (form, operand) in [
+        ("plain", "p.name"),
+        ("unknown_target", "p.name as mock.DoesNotExist"),
+        ("wrong_identity", "p.name as mock.Other"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.write(
+            "main.crn",
+            &format!(
+                "let p = mock.test.resource {{ name = 'stored' }}\n\
+                 let queries = for item in ['one'] {{\n\
+                   read mock.AliasedQuery {{ rule {{ condition {{ name = {operand} }} }} }}\n\
+                 }}\n",
+            ),
+        );
+        let gate = read_only_gate(&fixture);
+        assert_eq!(
+            gate["result"]["ok"], true,
+            "{form} must keep the plain twin's read-only owner: {gate:#?}",
+        );
+    }
+}

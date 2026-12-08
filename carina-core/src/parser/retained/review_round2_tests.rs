@@ -5,12 +5,16 @@ fn function_validation(source: &str) -> Vec<String> {
     let parsed =
         super::super::parse_file(source, Path::new("function-default.crn"), &catalog).unwrap();
     let schemas = crate::schema::SchemaRegistry::new();
-    let configuration =
-        crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+    let configuration = crate::config_loader::load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     configuration
         .judged()
         .report()
-        .findings()
+        .inference_findings()
         .iter()
         .map(|finding| finding.detail().to_string())
         .collect()
@@ -56,21 +60,31 @@ fn tp3_bare_handle_return_keeps_binding_diagnostic_ownership() {
         &super::super::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    let raw = judge_expressions(&parsed, snapshot.schema_registry(), catalog);
+    let raw = judge_expressions(
+        &parsed,
+        snapshot.schema_registry(),
+        catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let configuration = crate::config_loader::load_buffer_configuration(
         &parsed,
         snapshot.schema_registry(),
         catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let messages = |report: &ExpressionReport| {
         report
-            .findings()
+            .inference_findings()
             .iter()
             .map(|finding| finding.detail().to_string())
             .collect::<Vec<_>>()
     };
     assert!(
-        configuration.judged().report().findings().is_empty(),
+        configuration
+            .judged()
+            .report()
+            .inference_findings()
+            .is_empty(),
         "bare handles belong to binding validation; authored: {:?}; with promises: {:?}",
         messages(&raw),
         messages(configuration.judged().report())

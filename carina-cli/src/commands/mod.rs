@@ -794,14 +794,11 @@ fn complete_function_promises<E, D, B: BindingAddress>(
         D,
         B,
     >,
-    base_dir: &ResolvedPath,
+    upstream: &carina_core::upstream_exports::UpstreamExports<B>,
     ctx: &WiringContext,
     context: &ValidationProviderCatalog,
     signatures: &module_resolver::ResolvedModuleSignatures,
-) -> Result<
-    Vec<carina_core::parser::Located<carina_core::parser::retained::FunctionTypePromise>>,
-    carina_core::parser::AnalysisTreeError,
->
+) -> Vec<carina_core::parser::Located<carina_core::parser::retained::FunctionTypePromise>>
 where
     E: Clone + carina_core::parser::ExportParamLike<carina_core::resource::ParserPlaceholder, B>,
     D: Clone
@@ -815,23 +812,17 @@ where
         file,
         ctx.schemas(),
         context.catalog(),
+        carina_core::upstream_exports::UpstreamTypeSource::Available(upstream),
     );
     if !configuration.judged().has_user_functions() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
-    let tree = carina_core::parser::AnalysisTree::try_from_file(file)?;
-    let (upstream, _) = carina_core::upstream_exports::resolve_upstream_exports_report(
-        base_dir,
-        &tree,
-        context,
-        Some(ctx.schemas()),
-    )?;
     let bindings = carina_core::binding_index::BindingIndex::from_parsed_with_upstream_exports_and_module_signatures_in_session(
-        file, ctx.schemas(), Some(&upstream), signatures, context,
+        file, ctx.schemas(), Some(upstream), signatures, context,
     );
-    Ok(configuration
+    configuration
         .judged()
-        .function_type_promise_findings(&bindings))
+        .function_type_promise_findings(&bindings)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -976,16 +967,55 @@ fn validate_and_resolve_configuration<'s>(
             .push(carina_core::validation::ModuleCallFinding::from_type_resolution(diagnostic));
     }
     extend_module_call_errors(errors, root_type_resolution_findings);
+    // Discover root upstream types once. Source judgements own expression
+    // findings; the final resource admission owns slot findings. Expansion
+    // only rebases the root discovery because modules cannot declare upstreams.
+    let (pre_expansion_upstream_exports, upstream_resolve_errors) = if mode.checks_resources() {
+        let tree = match carina_core::parser::AnalysisTree::try_from_file(parsed.parsed()) {
+            Ok(tree) => tree,
+            Err(error) => {
+                errors.push(AppError::AnalysisInvariant(error));
+                return Err(ValidationStopped::existing(errors));
+            }
+        };
+        match carina_core::upstream_exports::resolve_upstream_exports_report(
+            base_dir,
+            &tree,
+            enriched_context,
+            Some(ctx.schemas()),
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                errors.push(AppError::AnalysisInvariant(error));
+                return Err(ValidationStopped::existing(errors));
+            }
+        }
+    } else {
+        (Default::default(), Vec::new())
+    };
+    let pre_expansion_upstream_types = || {
+        if mode.checks_resources() {
+            carina_core::upstream_exports::UpstreamTypeSource::Available(
+                &pre_expansion_upstream_exports,
+            )
+        } else {
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable
+        }
+    };
     let configuration = carina_core::config_loader::load_buffer_configuration(
         parsed.parsed(),
         ctx.schemas(),
         enriched_context.catalog(),
+        pre_expansion_upstream_types(),
     );
     let expression_report = configuration.judged().report();
     extend_secret_use_errors(secret_use_errors, configuration.judged().secret_uses());
+    let declaration_findings = match expression_report.slot_admission() {
+        Ok(report) => report.findings(),
+        Err(_) => expression_report.inference_findings(),
+    };
     errors.extend(
-        expression_report
-            .findings()
+        declaration_findings
             .iter()
             .cloned()
             .map(|finding| AppError::ExpressionType(Box::new(finding))),
@@ -1028,6 +1058,7 @@ fn validate_and_resolve_configuration<'s>(
         parsed.parsed(),
         ctx.schemas(),
         enriched_context.catalog(),
+        pre_expansion_upstream_types(),
     );
     let binding_use_report = carina_core::validation::check_bare_binding_uses(
         &enriched_context.type_context(binding_configuration.judged(), &imported_module_signatures),
@@ -1044,6 +1075,7 @@ fn validate_and_resolve_configuration<'s>(
             module_parsed,
             ctx.schemas(),
             enriched_context.catalog(),
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         extend_secret_use_errors(secret_use_errors, configuration.judged().secret_uses());
         let report = carina_core::validation::check_bare_binding_uses(
@@ -1055,7 +1087,7 @@ fn validate_and_resolve_configuration<'s>(
     let authored_module_call_findings = {
         let module_call_bindings =
             carina_core::binding_index::BindingIndex::from_parsed_with_upstream_exports_and_module_signatures_in_session(
-                parsed.parsed(), ctx.schemas(), None, &imported_module_signatures, enriched_context,
+                parsed.parsed(), ctx.schemas(), mode.checks_resources().then_some(&pre_expansion_upstream_exports), &imported_module_signatures, enriched_context,
             );
         let reference_checks = if !mode.checks_resources() {
             carina_core::validation::ModuleCallReferenceChecks::Skipped
@@ -1150,6 +1182,16 @@ fn validate_and_resolve_configuration<'s>(
         &authored_module_call_findings,
     );
     let module_resolution = module_resolution.into_validation(errors);
+    let upstream_exports = carina_core::upstream_exports::expand_root_upstream_exports(
+        &pre_expansion_upstream_exports,
+    );
+    let expanded_upstream_types = || {
+        if mode.checks_resources() {
+            carina_core::upstream_exports::UpstreamTypeSource::Available(&upstream_exports)
+        } else {
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable
+        }
+    };
     if let module_resolver::ModuleResolutionDiagnosticResult::Expanded { graph } =
         &module_resolution
     {
@@ -1157,6 +1199,7 @@ fn validate_and_resolve_configuration<'s>(
             graph,
             ctx.schemas(),
             enriched_context.catalog(),
+            expanded_upstream_types(),
         );
         extend_secret_use_errors(secret_use_errors, configuration.judged().secret_uses());
         errors.include_file(graph);
@@ -1170,7 +1213,7 @@ fn validate_and_resolve_configuration<'s>(
                 complete_function_promises(
                     &full,
                     graph,
-                    base_dir,
+                    &upstream_exports,
                     ctx,
                     enriched_context,
                     &imported_module_signatures,
@@ -1179,16 +1222,13 @@ fn validate_and_resolve_configuration<'s>(
             _ => complete_function_promises(
                 &full,
                 parsed.parsed(),
-                base_dir,
+                &pre_expansion_upstream_exports,
                 ctx,
                 enriched_context,
                 &imported_module_signatures,
             ),
         };
-        match promises {
-            Ok(findings) => errors.include_function_promises(findings),
-            Err(error) => errors.push(AppError::AnalysisInvariant(error)),
-        }
+        errors.include_function_promises(promises);
     }
     if had_ordinary_failure {
         extend_module_call_errors(errors, authored_module_call_findings);
@@ -1312,6 +1352,7 @@ fn validate_and_resolve_configuration<'s>(
         &parsed,
         ctx.schemas(),
         enriched_context.catalog(),
+        expanded_upstream_types(),
     );
     let binding_use_report = carina_core::validation::check_expanded_bare_binding_uses(
         &enriched_context.type_context(configuration.judged(), &imported_module_signatures),
@@ -1396,23 +1437,6 @@ fn validate_and_resolve_configuration<'s>(
     } else {
         None
     };
-    let (upstream_exports, upstream_resolve_errors) = if let Some(analysis) = &expanded_analysis {
-        match carina_core::upstream_exports::resolve_upstream_exports_report(
-            base_dir,
-            analysis,
-            enriched_context,
-            Some(ctx.schemas()),
-        ) {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                errors.push(AppError::AnalysisInvariant(error));
-                return Err(ValidationStopped::existing(errors));
-            }
-        }
-    } else {
-        (Default::default(), Vec::new())
-    };
-
     let bindings = parsed.binding_index_in_session(
         Some(&upstream_exports),
         &imported_module_signatures,
@@ -1448,6 +1472,21 @@ fn validate_and_resolve_configuration<'s>(
                 .map(|error| AppError::UpstreamResolution(Box::new(error))),
         );
 
+        // Iterable shape findings belong to the upstream occurrence and must
+        // survive an independent slot failure in the same body.
+        errors.extend(
+            carina_core::upstream_exports::check_upstream_state_for_iterable_shapes(
+                analysis,
+                &upstream_exports,
+            )
+            .into_iter()
+            .map(|finding| {
+                AppError::UpstreamReference(Box::new(
+                    crate::error::UpstreamReferenceFailure::Iterable(finding),
+                ))
+            }),
+        );
+
         let export_value_bindings = parsed.resolved_bindings();
         let checked_export_values = carina_core::validation::check_export_values_for_validation(
             parsed.export_params,
@@ -1467,9 +1506,10 @@ fn validate_and_resolve_configuration<'s>(
                 enriched_context.catalog(),
             ),
         );
-        let configuration = resolved_config
-            .canonicalized()
-            .judge(enriched_context.catalog());
+        let configuration = resolved_config.canonicalized().judge(
+            enriched_context.catalog(),
+            carina_core::upstream_exports::UpstreamTypeSource::Available(&upstream_exports),
+        );
         let admission_warnings = crate::wiring::resource_admission_report_in_run(
             ctx,
             configuration.judged(),
@@ -1578,13 +1618,6 @@ fn validate_and_resolve_configuration<'s>(
                 &analysis,
                 &upstream_exports,
             );
-        // #1894 (option 2): cross-directory `for`-iterable shape check.
-        // Surfaces pending `list ↔ map` migrations in the upstream's
-        // `exports.crn` before they hit apply.
-        let shape_errors = carina_core::upstream_exports::check_upstream_state_for_iterable_shapes(
-            &analysis,
-            &upstream_exports,
-        );
         // #1894 follow-up: cross-directory attribute-access shape check.
         // Catches `orgs.account.bad_field` / `orgs.list_field.foo` where
         // the downstream's `.field` chain doesn't fit the upstream's
@@ -1603,11 +1636,6 @@ fn validate_and_resolve_configuration<'s>(
             field_errors
                 .into_iter()
                 .map(UpstreamReferenceFailure::Field)
-                .chain(
-                    shape_errors
-                        .into_iter()
-                        .map(UpstreamReferenceFailure::Iterable),
-                )
                 .chain(
                     attribute_access_errors
                         .into_iter()
@@ -2359,8 +2387,12 @@ child { values = [source] }
         )]);
         let schemas = carina_core::schema::SchemaRegistry::new();
         let catalog = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
-        let configuration =
-            carina_core::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+        let configuration = carina_core::config_loader::load_buffer_configuration(
+            &parsed,
+            &schemas,
+            &catalog,
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let report = carina_core::validation::check_bare_binding_uses(
             &carina_core::validation::ValidationTypeContext::new_providerless(
                 configuration.judged(),

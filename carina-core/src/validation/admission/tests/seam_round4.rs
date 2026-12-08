@@ -48,8 +48,12 @@ fn trace_materialized(
     );
     let parsed =
         crate::parser::parse_file(source, std::path::Path::new("round4.crn"), &catalog).unwrap();
-    let configuration =
-        crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+    let configuration = crate::config_loader::load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let judged = configuration.judged();
     let tree = crate::parser::AnalysisTree::try_from_file(judged.file()).unwrap();
     let resource = tree.resources().next().unwrap();
@@ -383,8 +387,12 @@ fn round5_module_body_slots_keep_per_instance_authored_roots() {
             parsed, &path, session, &schemas,
         )
         .unwrap();
-        let configuration =
-            crate::config_loader::load_buffer_configuration(&expanded, &schemas, &catalog);
+        let configuration = crate::config_loader::load_buffer_configuration(
+            &expanded,
+            &schemas,
+            &catalog,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let judged = configuration.judged();
         let tree = crate::parser::AnalysisTree::try_from_file(judged.file()).unwrap();
         let bindings = BindingIndex::from_parsed(judged.file(), &schemas, &catalog);

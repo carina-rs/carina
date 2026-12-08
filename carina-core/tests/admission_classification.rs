@@ -7,6 +7,43 @@ use carina_core::validation::admission::attributes::{
 };
 use carina_core::validation::deferred_types::with_session_for_test;
 
+#[test]
+fn upstream_undiscovered_report_cannot_admit_bare_binding_slots() {
+    let catalog = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+    let parsed = parse_file_and_resolve(
+        "let up = upstream_state { source = '../up' }\nlet src = mock.Source {}\nlet n = src.count\nlet c = mock.Source { name = n }",
+        std::path::Path::new("admission.crn"),
+        &catalog,
+    ).unwrap();
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "mock",
+        ResourceSchema::new("Source")
+            .attribute(AttributeSchema::optional("name", AttributeType::string()).build())
+            .attribute(AttributeSchema::provider_populated("count", AttributeType::int()).build())
+            .validate()
+            .unwrap(),
+    );
+    let signatures = carina_core::module_resolver::ResolvedModuleSignatures::new();
+    let check = |upstream| {
+        let configuration = load_buffer_configuration(&parsed, &schemas, &catalog, upstream);
+        carina_core::validation::check_bare_binding_uses(
+            &configuration
+                .judged()
+                .providerless_validation_context(&catalog, &signatures),
+        )
+    };
+    let pending = check(carina_core::upstream_exports::UpstreamTypeSource::Unavailable);
+    assert!(
+        pending.findings().is_empty(),
+        "the bare-binding path cannot admit slots using a pending report: {pending:?}",
+    );
+    let exports = Default::default();
+    let ready = check(carina_core::upstream_exports::UpstreamTypeSource::Available(&exports));
+    assert_eq!(ready.findings().len(), 1, "{ready:?}");
+    assert!(ready.findings()[0].error.to_string().contains("Int"));
+}
+
 fn rejects_invalid_product_value(projected: bool) {
     let catalog = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
     let mut schemas = SchemaRegistry::new();
@@ -27,18 +64,24 @@ fn rejects_invalid_product_value(projected: bool) {
         &catalog,
     )
     .unwrap();
-    let configuration = load_buffer_configuration(&parsed, &schemas, &catalog);
+    let configuration = load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &catalog,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let judged = configuration.judged();
     let tree = judged.analysis_tree().unwrap();
     let resource = tree.resources().next().unwrap();
     let mut values = resource.attributes().into_owned();
     values.insert("name".into(), Value::Concrete(ConcreteValue::Int(7)));
     let values = carina_core::test_utils::canonical_caller_values(resource, &values).unwrap();
+    let slot_report = judged.report().slot_admission().unwrap();
     let inputs = if projected {
         assert!(resource.authored_slot("name").is_err());
-        ResourceAttributeInputs::from_resolved(resource, &values, judged.report()).unwrap()
+        ResourceAttributeInputs::from_resolved(resource, &values, &slot_report).unwrap()
     } else {
-        ResourceAttributeInputs::from_report(resource, &values, judged.report())
+        ResourceAttributeInputs::from_report(resource, &values, &slot_report)
     };
     let bindings = judged.parsed().binding_index(&catalog);
     with_session_for_test(&catalog, |session| {

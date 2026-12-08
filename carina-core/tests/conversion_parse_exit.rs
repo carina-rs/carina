@@ -21,7 +21,10 @@ fn parser_conversion_rejections_wait_for_the_presented_exit() {
             });
         let schemas = SchemaRegistry::new();
         let configuration = carina_core::test_utils::load_canonical_buffer_configuration(
-            &parsed, &schemas, &catalog,
+            &parsed,
+            &schemas,
+            &catalog,
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         let judged = configuration.judged();
         let bindings = judged.parsed().binding_index(&catalog);

@@ -143,8 +143,12 @@ fn conversion_lsp_parse_rejection_keeps_the_convert_range_and_cause() {
     .unwrap();
     let catalog =
         carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
-    let configuration =
-        carina_core::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, &catalog);
+    let configuration = carina_core::test_utils::load_canonical_buffer_configuration(
+        &parsed,
+        &schemas,
+        &catalog,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let presented = carina_core::validation::ConversionValidation::<std::convert::Infallible>::new(
         configuration.judged().report(),
     )
@@ -274,13 +278,20 @@ fn conversion_report_fallback_preserves_ordinary_errors_and_detects_missing_outc
             }
             let parsed = carina_core::parser::parse_file(&source, &path, &catalog).unwrap();
             let configuration = carina_core::test_utils::load_canonical_buffer_configuration(
-                &parsed, &schemas, &catalog,
+                &parsed,
+                &schemas,
+                &catalog,
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             );
             let judged = configuration.judged();
             let tree = judged.analysis_tree().unwrap();
             let resource = tree.resources().next().unwrap();
             let values = resource.values();
-            let inputs = ResourceAttributeInputs::from_report(resource, &values, judged.report());
+            let inputs = ResourceAttributeInputs::from_report(
+                resource,
+                &values,
+                &judged.report().slot_admission().unwrap(),
+            );
 
             let bindings = judged.parsed().binding_index(&catalog);
             let mut validation: ConversionValidation = ConversionValidation::new(judged.report());
@@ -306,7 +317,10 @@ fn conversion_report_fallback_preserves_ordinary_errors_and_detects_missing_outc
                             .unwrap();
                     let empty_configuration =
                         carina_core::test_utils::load_canonical_buffer_configuration(
-                            &empty, &schemas, &catalog,
+                            &empty,
+                            &schemas,
+                            &catalog,
+                            carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
                         );
                     validation.admit_remaining_resources(
                         empty_configuration.judged(),

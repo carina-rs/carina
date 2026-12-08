@@ -386,6 +386,10 @@ async fn r13b_upstream_source_type_owner_stage_matrix() {
         let twin = plain_fixture.observe(scene.row, &plain_source).await;
         let (as_fixture, as_source) = fixture(&scene, true);
         let checked = as_fixture.observe(scene.row, &as_source).await;
+        let new_body_mismatch = scene.row == "2 annotated list(Int)";
+        if new_body_mismatch {
+            assert_upstream_body_mismatch(&twin, "expected mock.Name, got Int");
+        }
         let static_wrong_kind = scene.row == "4b annotated Int";
         let wrong_value = matches!(
             scene.row,
@@ -420,17 +424,18 @@ async fn r13b_upstream_source_type_owner_stage_matrix() {
         }
         assert_eq!(checked["plan"]["ok"], !wrong_value, "{checked}");
         if wrong_value {
-            if twin["validate"]["status"] == "error" {
+            if !new_body_mismatch && twin["validate"]["status"] == "error" {
                 assert_eq!(
                     checked["validate"]["status"], "error",
                     "twin={twin}; as={checked}"
                 );
             }
-            if twin["lsp"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|finding| finding["severity"] == 1)
+            if !new_body_mismatch
+                && twin["lsp"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|finding| finding["severity"] == 1)
             {
                 assert!(
                     checked["lsp"]
@@ -489,9 +494,17 @@ async fn r13c_numeric_conversions_and_twins_share_kind_fit_and_bounds() {
             let (fixture, source) = fixture(&scene, converted);
             let result = fixture.observe(scene.row, &source).await;
             let static_rejection = rejected && !deferred;
+            let new_body_mismatch = !converted && scene.row == "12b deferred Float to Int";
+            if new_body_mismatch {
+                assert_upstream_body_mismatch(&result, "expected mock.Count, got Float");
+            }
             assert_eq!(
                 result["validate"]["status"],
-                if static_rejection { "error" } else { "ok" },
+                if static_rejection || new_body_mismatch {
+                    "error"
+                } else {
+                    "ok"
+                },
                 "{result}"
             );
             assert_eq!(
@@ -504,7 +517,7 @@ async fn r13c_numeric_conversions_and_twins_share_kind_fit_and_bounds() {
                 usize::from(converted && static_rejection),
                 "{result}"
             );
-            if !static_rejection {
+            if !static_rejection && !new_body_mismatch {
                 assert!(result["lsp"].as_array().unwrap().is_empty(), "{result}");
             }
             if converted && static_rejection {
@@ -525,7 +538,7 @@ async fn r13c_numeric_conversions_and_twins_share_kind_fit_and_bounds() {
                 );
             }
             assert_eq!(result["plan"]["ok"], !rejected, "{result}");
-            if rejected && deferred {
+            if rejected && deferred && !new_body_mismatch {
                 assert!(
                     result["plan"]["error"]
                         .as_str()

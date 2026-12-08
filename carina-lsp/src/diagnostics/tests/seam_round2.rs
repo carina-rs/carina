@@ -31,10 +31,18 @@ fn check_report_selection(reported: bool) {
         &config,
     )
     .unwrap();
-    let configuration =
-        carina_core::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, &config);
-    let other =
-        carina_core::test_utils::load_canonical_buffer_configuration(&previous, &schemas, &config);
+    let configuration = carina_core::test_utils::load_canonical_buffer_configuration(
+        &parsed,
+        &schemas,
+        &config,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
+    let other = carina_core::test_utils::load_canonical_buffer_configuration(
+        &previous,
+        &schemas,
+        &config,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let tree = configuration.analysis_tree().unwrap();
     let resource = tree.resources().next().unwrap();
     let values = resource.values();
@@ -42,11 +50,13 @@ fn check_report_selection(reported: bool) {
         other.report()
     } else {
         configuration.report()
-    };
+    }
+    .slot_admission()
+    .unwrap();
     let inputs = select_admission_inputs(
         resource,
         &values,
-        report,
+        &report,
         carina_core::validation::admission::attributes::SlotPrechecks::Unreported,
     );
     if reported {
@@ -94,7 +104,7 @@ fn check_report_selection(reported: bool) {
     assert!(errors[0].contains("expected Int, got String"), "{errors:?}");
     if reported {
         let (expected, expected_coverage) = admit(ResourceAttributeInputs::from_report(
-            resource, &values, report,
+            resource, &values, &report,
         ));
         assert_eq!(
             errors, expected,
@@ -105,7 +115,7 @@ fn check_report_selection(reported: bool) {
             "report-only checks confer no authored coverage"
         );
         assert!(expected_coverage.is_empty());
-        for report in [report, configuration.report()] {
+        for report in [report, configuration.report().slot_admission().unwrap()] {
             assert!(
                 report
                     .completeness_report(&coverage)
@@ -175,7 +185,10 @@ fn round2_lsp_missing_expanded_report_selects_main_fallback() {
             )
             .unwrap();
             let configuration = carina_core::test_utils::load_canonical_buffer_configuration(
-                &graph, &schemas, &config,
+                &graph,
+                &schemas,
+                &config,
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             );
             let mut instances = graph.clone();
             for resource in &mut instances.resources {
@@ -189,7 +202,10 @@ fn round2_lsp_missing_expanded_report_selects_main_fallback() {
             }
             let instance_configuration =
                 carina_core::test_utils::load_canonical_buffer_configuration(
-                    &instances, &schemas, &config,
+                    &instances,
+                    &schemas,
+                    &config,
+                    carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
                 );
             let tree = instance_configuration.analysis_tree().unwrap();
             let mut inputs = ExpandedDiagnosticValidationInputs {
@@ -230,8 +246,12 @@ fn canonical_lsp_caller_values_remain_open_but_keys_are_witnessed() {
     let parsed =
         carina_core::parser::parse_file("mock.Test { input = 1 }", Path::new("test.crn"), &config)
             .unwrap();
-    let configuration =
-        carina_core::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, &config);
+    let configuration = carina_core::test_utils::load_canonical_buffer_configuration(
+        &parsed,
+        &schemas,
+        &config,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let tree = configuration.analysis_tree().unwrap();
     let owner = tree.resources().next().unwrap();
     let values = carina_core::test_utils::canonical_caller_values(
@@ -242,7 +262,11 @@ fn canonical_lsp_caller_values_remain_open_but_keys_are_witnessed() {
         )]),
     )
     .unwrap();
-    let inputs = ResourceAttributeInputs::from_report(owner, &values, configuration.report());
+    let inputs = ResourceAttributeInputs::from_report(
+        owner,
+        &values,
+        &configuration.report().slot_admission().unwrap(),
+    );
     let bindings = configuration.parsed().binding_index(&config);
     carina_core::validation::deferred_types::with_session_for_test(&config, |session| {
         let request = ResourceAdmissionRequest::new(
@@ -275,8 +299,12 @@ fn expanded_admission_missing_evidence_is_an_owner_diagnostic() {
     let path = std::path::PathBuf::from("/project/main.crn");
     let source = "mock.Test { input = 1 }\nmock.Previous { input = 2 }";
     let parsed = carina_core::parser::parse_file(source, &path, &config).unwrap();
-    let configuration =
-        carina_core::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, &config);
+    let configuration = carina_core::test_utils::load_canonical_buffer_configuration(
+        &parsed,
+        &schemas,
+        &config,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let tree = configuration.analysis_tree().unwrap();
     let mut resources = tree.resources();
     let owner = resources.next().unwrap();

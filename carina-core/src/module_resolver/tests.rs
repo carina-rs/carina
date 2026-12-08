@@ -8888,6 +8888,7 @@ fn ref_typed_module_argument_used_bare_is_rejected_in_module_context() {
                 &parsed,
                 &schemas,
                 session.catalog(),
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             );
             let context = crate::validation::ValidationTypeContext::in_session(
                 judged_configuration.judged(),

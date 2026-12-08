@@ -10,6 +10,12 @@ use std::hash::{Hash, Hasher};
 pub struct AttributeKey {
     identity: String,
     diagnostic: KeyPresentation,
+    syntax: KeySyntax,
+}
+#[derive(Clone, Copy)]
+enum KeySyntax {
+    Assignment,
+    Block,
 }
 #[derive(Clone)]
 enum KeyPresentation {
@@ -37,12 +43,14 @@ impl AttributeKey {
         Self {
             identity,
             diagnostic: KeyPresentation::Authored(diagnostic),
+            syntax: KeySyntax::Assignment,
         }
     }
     fn authored(pair: Pair<'_, Rule>) -> Self {
         Self {
             identity: pair.as_str().to_owned(),
             diagnostic: KeyPresentation::Authored(AuthoredExpressionText::redact(pair, None)),
+            syntax: KeySyntax::Assignment,
         }
     }
 
@@ -74,6 +82,7 @@ impl AttributeKey {
             Self {
                 identity,
                 diagnostic: KeyPresentation::Authored(authored),
+                syntax: KeySyntax::Assignment,
             }
         } else {
             Self::literal(identity)
@@ -103,9 +112,12 @@ impl AttributeKey {
             Self {
                 identity,
                 diagnostic: KeyPresentation::SecretOwned,
+                syntax: self.syntax,
             }
         } else {
-            Self::literal(identity)
+            let mut key = Self::literal(identity);
+            key.syntax = self.syntax;
+            key
         }
     }
     pub(super) fn lookup_hash<'a, V>(
@@ -134,6 +146,7 @@ impl AttributeKey {
     pub(super) fn with_diagnostic_prefix(self, prefix: &str) -> Self {
         Self {
             identity: format!("{prefix}{}", self.identity),
+            syntax: self.syntax,
             diagnostic: match self.diagnostic {
                 KeyPresentation::Authored(text) => {
                     KeyPresentation::Authored(text.with_diagnostic_prefix(prefix))
@@ -162,6 +175,32 @@ impl AttributeKey {
         schema: &'a crate::schema::ValidatedResourceSchema,
     ) -> Option<crate::schema::EffectiveAttribute<'a>> {
         schema.effective_attribute_by_authored_name(&self.identity)
+    }
+
+    pub(super) fn as_block_name(&self) -> Self {
+        let mut key = self.clone();
+        key.syntax = KeySyntax::Block;
+        key
+    }
+
+    /// A lowered block keeps its authored alias; assignments select canonical
+    /// fields even when another field declares that spelling as a block alias.
+    pub(super) fn effective_field<'a>(
+        &self,
+        parent: &crate::schema::EffectiveType<'a>,
+    ) -> Option<crate::schema::EffectiveField<'a>> {
+        let mut budget = crate::schema::ShapeWalkBudget::new(64);
+        match self.syntax {
+            KeySyntax::Assignment => parent
+                .find_field_by_canonical_name_with_budget(&self.identity, &mut budget)
+                .or_else(|| {
+                    parent.find_field_with_budget(
+                        &self.identity,
+                        &mut crate::schema::ShapeWalkBudget::new(64),
+                    )
+                }),
+            KeySyntax::Block => parent.find_field_with_budget(&self.identity, &mut budget),
+        }
     }
 }
 

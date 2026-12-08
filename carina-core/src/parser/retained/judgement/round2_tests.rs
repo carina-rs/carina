@@ -60,7 +60,10 @@ fn round2_missing_report_preserves_main_resource_error() {
         &schemas,
         crate::identifier::SuffixSource::Preview,
     )
-    .judge(&config);
+    .judge(
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     canonical.edit_judgement_for_test(|judged| {
         let mut report = judged.report().clone();
         Arc::make_mut(&mut report.resource_reports).clear();
@@ -79,7 +82,10 @@ fn round2_unbound_alias_preserves_main_admission() {
         &schemas,
         crate::identifier::SuffixSource::Preview,
     )
-    .judge(&config);
+    .judge(
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     canonical.edit_judgement_for_test(|judged| {
         for resource in &mut judged.file.resources {
             // allow: direct - test a producer's unbound slot alias
@@ -101,6 +107,9 @@ fn round2_unknown_schema_preserves_main_diagnostics() {
         &schemas,
         crate::identifier::SuffixSource::Preview,
     )
-    .judge(&config);
+    .judge(
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     compare("unknown_schema", output(&canonical));
 }
