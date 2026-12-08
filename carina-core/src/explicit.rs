@@ -25,8 +25,8 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-/// A non-empty set of non-empty field paths. Paths contain field names, never
-/// list indices.
+/// A non-empty set of non-empty field paths. Paths contain field names and map
+/// keys (including empty strings), never list indices.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct PendingPaths(BTreeSet<Vec<String>>);
@@ -35,11 +35,7 @@ impl PendingPaths {
     /// Construct a validated, non-empty set of non-empty field paths.
     pub fn try_new(paths: impl IntoIterator<Item = Vec<String>>) -> Option<Self> {
         let paths: BTreeSet<_> = paths.into_iter().collect();
-        (!paths.is_empty()
-            && paths
-                .iter()
-                .all(|path| !path.is_empty() && path.iter().all(|segment| !segment.is_empty())))
-        .then_some(Self(paths))
+        (!paths.is_empty() && paths.iter().all(|path| !path.is_empty())).then_some(Self(paths))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &[String]> {
@@ -59,9 +55,7 @@ impl<'de> Deserialize<'de> for PendingPaths {
     {
         let paths = BTreeSet::<Vec<String>>::deserialize(deserializer)?;
         Self::try_new(paths).ok_or_else(|| {
-            D::Error::custom(
-                "pending paths must contain at least one non-empty field path with non-empty segments",
-            )
+            D::Error::custom("pending paths must be a non-empty set of non-empty field paths")
         })
     }
 }
@@ -3489,6 +3483,46 @@ mod tests {
     }
 
     #[test]
+    fn stored_writer_carried_empty_map_key_removal_keeps_other_pending_paths() {
+        let authored: Resource = Resource::new("example.Listener", "listener")
+            .with_attribute(
+                "labels",
+                Value::Concrete(ConcreteValue::Map(IndexMap::from([(
+                    String::new(),
+                    Value::Concrete(ConcreteValue::String("old".into())),
+                )]))),
+            )
+            .with_attribute("tags", Value::Concrete(ConcreteValue::Map(IndexMap::new())));
+        let desired: Resource = Resource::new("example.Listener", "listener").with_attribute(
+            "labels",
+            Value::Concrete(ConcreteValue::Map(IndexMap::new())),
+        );
+        let prior_values = authored.attributes.clone().into_iter().collect();
+        let prior = StoredExplicit::from_authored(build_from_resource(&authored));
+        let carried = stored_writer(
+            &desired,
+            &prior_values,
+            &prior,
+            &prior_values,
+            DesiredAuthoringBasis::CarriedRead,
+        );
+
+        assert_eq!(carried.explicit, build_from_resource(&desired));
+        assert_eq!(
+            serde_json::to_value(&carried.pending_removals).unwrap(),
+            serde_json::json!([["labels", ""], ["tags"]])
+        );
+        let repeated = stored_writer(
+            &desired,
+            &prior_values,
+            &carried,
+            &prior_values,
+            DesiredAuthoringBasis::CarriedRead,
+        );
+        assert_eq!(repeated, carried);
+    }
+
+    #[test]
     fn stored_writer_carried_removals_survive_repeated_reads_and_clear_independently() {
         let settings = |description| {
             let mut fields = IndexMap::from([(
@@ -4696,11 +4730,31 @@ mod tests {
     }
 
     #[test]
+    fn pending_paths_round_trip_empty_map_keys_without_losing_other_paths() {
+        let pending = PendingPaths::try_new([
+            vec!["labels".to_string(), String::new()],
+            vec!["tags".to_string()],
+        ])
+        .unwrap();
+        let encoded = serde_json::to_value(&pending).unwrap();
+        assert_eq!(encoded, serde_json::json!([["labels", ""], ["tags"]]));
+        assert_eq!(
+            serde_json::from_value::<PendingPaths>(encoded).unwrap(),
+            pending
+        );
+    }
+
+    #[test]
     fn pending_removals_round_trip_as_paths_and_reject_empty_paths() {
-        let json = r#"[["rules","description"],["settings","rules","tag"]]"#;
-        let pending: PendingRemovals = serde_json::from_str(json).unwrap();
-        assert_eq!(serde_json::to_string(&pending).unwrap(), json);
-        for invalid in ["[]", "[[]]", r#"[[""]]"#] {
+        for json in [
+            r#"[["rules","description"],["settings","rules","tag"]]"#,
+            r#"[["labels",""],["tags"]]"#,
+            r#"[[""]]"#,
+        ] {
+            let pending: PendingRemovals = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&pending).unwrap(), json);
+        }
+        for invalid in ["[]", "[[]]", r#"[["tags"],[]]"#] {
             assert!(
                 serde_json::from_str::<PendingRemovals>(invalid).is_err(),
                 "{invalid}"

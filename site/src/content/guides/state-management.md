@@ -19,7 +19,7 @@ Carina's full-state commands write state format v22 and convert v21 on read. Sta
 rewritten once with carina v0.15.0: run `carina apply` or `carina state refresh`
 with that release, then retry with the current binary. The state body version
 is checked before exports-version validation and resource-row decoding.
-`carina state migrate` has been removed. Saved plans from earlier builds must be regenerated with
+`carina state migrate` has been removed. Saved plans from earlier formats must be regenerated with
 `carina plan --out`.
 
 `explicit` records authored fields. Unconfirmed removals are stored separately in
@@ -473,7 +473,7 @@ Use the original element values to pair old indices with new keys. When the list
 
 When the iterable is still unknown at plan time, the loop's existing children are replaced. To preserve the old addresses, keep `for (i, x) in list`. Materialize and inspect the collection, then switch to value keys and author moves when the list is known at plan time.
 
-Regenerate saved plans after upgrading. The current saved-plan format is 47; plans from earlier formats, including 46, are rejected. Recreate them with `carina plan --out`. State uses version 22.
+The current saved-plan format is 48; plans from earlier formats, including 47, are rejected. Recreate them with `carina plan --out`. State uses version 22 and converts v21 on read without requiring a new format 48 plan.
 
 ## Removing resources from state
 

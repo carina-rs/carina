@@ -737,6 +737,45 @@ mod tests {
     }
 
     #[test]
+    fn v21_pending_paths_preserve_empty_map_keys() {
+        let mut row = serde_json::json!({
+            "explicit": {
+                "kind": "whole-value",
+                "pending": [["labels", ""], ["tags"]]
+            }
+        });
+        convert_v21_row(&mut row, 0).unwrap();
+        assert_eq!(row["explicit"], serde_json::json!({"kind": "leaf"}));
+        assert_eq!(
+            row["pending_removals"],
+            serde_json::json!([["labels", ""], ["tags"]])
+        );
+    }
+
+    #[test]
+    fn v21_pending_paths_reject_empty_sets_and_empty_paths() {
+        for pending in [
+            serde_json::json!([]),
+            serde_json::json!([[]]),
+            serde_json::json!([["labels", ""], []]),
+        ] {
+            let mut row = serde_json::json!({
+                "explicit": {"kind": "whole-value", "pending": pending}
+            });
+            let error = convert_v21_row(&mut row, 0).unwrap_err();
+            let StateDocumentDecodeError::Json { source, .. } = error else {
+                panic!("expected invalid pending paths to fail JSON decoding: {error:?}");
+            };
+            assert!(
+                source
+                    .to_string()
+                    .contains("pending paths must be a non-empty set of non-empty field paths"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn current_rows_reject_the_removed_whole_value_encoding() {
         let row = serde_json::json!({
             "resource_type": "listener.Listener", "identity": "listener", "provider": "mock",
