@@ -918,9 +918,14 @@ impl ExpandedBindingIndex {
             result?;
         }
 
-        // Snapshots retain references lost during evaluation. A surviving
-        // reference already resolves this binding precisely; widening it to
-        // the whole composition would add unrelated outputs' dependencies.
+        // Snapshots are resource-wide, not per attribute. Parsing precedes
+        // module expansion, so authored module selections remain structural;
+        // later folding only changes the evaluated copy. The paired
+        // *_with_dependency_source transitions recover every attribute's edges
+        // from that authored tree, including partially folded inputs.
+        // Snapshots recover other bindings lost during evaluation. A surviving
+        // reference already resolves its binding precisely; widening it to the
+        // whole composition would add unrelated outputs' dependencies.
         for binding in snapshots.filter(|binding| !referenced_bindings.contains(*binding)) {
             for id in resolve_target(&ValueDependencyTarget::Binding(binding.clone()))? {
                 dependencies.insert(id.clone());
@@ -1355,6 +1360,7 @@ fn build_expanded_targets<'a, S>(
 /// Final planning still crosses the complete expanded-graph boundary.
 pub fn resolve_data_source_read_dependencies<S: Clone>(
     managed: &[&Resource],
+    prior_orphans: &crate::differ::Orphans,
     compositions: &[crate::resource::LiveComposition],
     data_sources: &[DataSource<S>],
     remote_bindings: &crate::upstream_exports::AdmittedRemoteBindings,
@@ -1380,7 +1386,7 @@ pub fn resolve_data_source_read_dependencies<S: Clone>(
         data_sources,
         wait_aliases.iter().map(|wait| &wait.binding),
         metadata,
-        &Default::default(),
+        prior_orphans,
     )?;
     let mut upstream_bindings = metadata.upstream_bindings.clone();
     upstream_bindings.extend(
@@ -2239,6 +2245,65 @@ mod tests {
     }
 
     #[test]
+    fn partially_folded_module_inputs_keep_all_authored_attribute_dependencies() {
+        let resources = ["r", "other", "unrelated"].map(|binding| {
+            Resource::with_provider("mock", "test.Managed", binding, None)
+                .with_absolute_binding(absolute(binding))
+        });
+        let expected = resources[..2]
+            .iter()
+            .map(|resource| ResolvedResourceId::new(resource.id.clone()))
+            .collect();
+        let mut parsed = crate::parser::ExpandedInferredFile::default()
+            .with_resources_for_test(resources.to_vec());
+        parsed.compositions.push(composition_with_outputs(
+            "m",
+            [
+                ("rid", Value::root_resource_ref("r", "identifier", vec![])),
+                ("x", Value::root_resource_ref("other", "identifier", vec![])),
+                (
+                    "extra",
+                    Value::root_resource_ref("unrelated", "identifier", vec![]),
+                ),
+            ],
+            &[],
+        ));
+        let graph = resolve_expanded_graph(parsed.into()).unwrap();
+        let authored = Resource::new("test.Consumer", "consumer")
+            .with_attribute("input", Value::root_resource_ref("m", "rid", vec![]))
+            .with_attribute("folded", Value::root_resource_ref("m", "x", vec![]));
+        let mut evaluated = authored.clone();
+        evaluated.attributes.insert(
+            "folded".into(),
+            Value::Concrete(ConcreteValue::String("known".into())),
+        );
+        evaluated.dependencies.value_bindings.insert(absolute("m"));
+        let resolved = graph
+            .resolve_resource_with_dependency_source(
+                evaluated.clone(),
+                authored.clone(),
+                &SchemaRegistry::new(),
+            )
+            .unwrap();
+        assert_eq!(resolved.value_dependencies(), &expected);
+        assert_eq!(
+            resolved
+                .referencing_attributes(&ResolvedResourceId::new(resources[1].id.clone()))
+                .collect::<Vec<_>>(),
+            [("folded", "m.x")]
+        );
+        let mut authored_read = DataSource::with_provider("mock", "test.Lookup", "q", None);
+        authored_read.attributes = authored.attributes;
+        let mut evaluated_read = authored_read.clone();
+        evaluated_read.attributes = evaluated.attributes;
+        evaluated_read.dependencies = evaluated.dependencies;
+        let read = graph
+            .resolve_data_source_with_dependency_source(evaluated_read, authored_read)
+            .unwrap();
+        assert_eq!(read.value_dependencies(), &expected);
+    }
+
+    #[test]
     fn folded_data_source_inputs_keep_authored_attribute_provenance() {
         let r = Resource::with_provider("mock", "test.Managed", "address-r", None)
             .with_absolute_binding(absolute("r"));
@@ -2594,6 +2659,7 @@ mod tests {
             let metadata = DataSourceReadGraphMetadata::from_expanded(&parsed);
             let resolved = resolve_data_source_read_dependencies(
                 &parsed.resources.iter().collect::<Vec<_>>(), // allow: direct — fixture test inspection; deferred-for templates are not provisional managed rows
+                &Default::default(),
                 &[],
                 &[source],
                 &Default::default(),
@@ -2603,6 +2669,61 @@ mod tests {
             .unwrap();
             assert_eq!(resolved[0].explicit_dependencies(), &expected);
         }
+    }
+
+    #[test]
+    fn provisional_read_graph_matches_orphan_precedence_for_composition_binding() {
+        let managed = Resource::with_provider("mock", "test.Managed", "new-row", None)
+            .with_absolute_binding(absolute("m.r"));
+        let orphan_resource: Resource =
+            Resource::with_provider("mock", "test.Managed", "old-row", None)
+                .with_absolute_binding(absolute("m"));
+        let orphan_id = ResolvedResourceId::new(orphan_resource.id.clone());
+        let orphans = crate::differ::Orphans::from([(
+            orphan_id,
+            crate::differ::Orphan::from_state(
+                crate::resource::State::existing(
+                    orphan_resource.id.clone(),
+                    HashMap::<String, Value>::new(),
+                )
+                .with_identifier("old-id"),
+                orphan_resource.binding.clone(),
+                Default::default(),
+            ),
+        )]);
+        let mut parsed = crate::parser::ExpandedInferredFile::default()
+            .with_resources_for_test(vec![managed.clone()]);
+        parsed.compositions.push(composition_with_outputs(
+            "m",
+            [("rid", Value::root_resource_ref("m.r", "identifier", vec![]))],
+            &[],
+        ));
+        let source = DataSource::with_provider("mock", "test.Lookup", "q", None)
+            .with_attribute("input", Value::root_resource_ref("m", "rid", vec![]));
+        parsed.data_sources.push(source.clone());
+        let final_graph = resolve_expanded_graph(
+            ConfiguredGraphInput::from(parsed.clone()).with_prior_orphans(orphans.clone()),
+        )
+        .unwrap();
+        let expected = final_graph.resolve_data_source(source).unwrap();
+        let provisional = resolve_data_source_read_dependencies(
+            &[&managed],
+            &orphans,
+            &parsed.compositions,
+            &parsed.data_sources,
+            &Default::default(),
+            &[],
+            &DataSourceReadGraphMetadata::from_expanded(&parsed),
+        )
+        .unwrap();
+        assert_eq!(
+            provisional[0].value_dependencies(),
+            expected.value_dependencies()
+        );
+        assert_eq!(
+            provisional[0].value_dependencies(),
+            &std::iter::once(ResolvedResourceId::new(managed.id)).collect()
+        );
     }
 
     #[test]
@@ -2655,6 +2776,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let resolved = resolve_data_source_read_dependencies(
                 &configuration.resources.iter().collect::<Vec<_>>(),
+                &Default::default(),
                 &configuration.compositions,
                 &configuration.data_sources,
                 &Default::default(),
@@ -2717,6 +2839,7 @@ mod tests {
                     _ => None,
                 })
                 .collect::<Vec<_>>(),
+            &Default::default(),
             &parsed.compositions,
             &[source],
             &Default::default(),

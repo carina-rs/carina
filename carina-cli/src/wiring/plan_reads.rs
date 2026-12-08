@@ -220,32 +220,26 @@ where
     F: Fn(PostExpansionPlanView<E, ChildrenPending>) -> Fut,
     Fut: std::future::Future<Output = Result<PostExpansionPlanView<E, S>, AppError>>,
 {
-    let orphan_resources = data_source_orphan_resources(&reconciled.0);
-    let managed = reconciled
-        .0
-        .sorted_resources
-        .iter()
-        .chain(&orphan_resources)
-        .collect::<Vec<_>>();
+    let managed = reconciled.0.sorted_resources.iter().collect::<Vec<_>>();
     let current = ManagedCurrentView::with_orphans(
         &reconciled.0.state.managed_current,
         &reconciled.0.state.orphans,
     );
     let resolved_reads = resolve_provisional_data_source_reads(
         &managed,
+        &reconciled.0.state.orphans,
         reads.compositions,
         reads.data_sources,
         reads.remote_bindings,
         &reconciled.0.wait_aliases,
         &reads.graph_metadata,
     )?;
-    let existing = managed
+    let existing = current
         .iter()
-        .filter(|resource| {
-            resource.id.identity_str().is_some()
-                && !managed_resource_is_missing_from_state(resource, current)
+        .filter(|(id, current)| {
+            id.identity_str().is_some() && !matches!(current, Current::Absent(_))
         })
-        .map(|resource| ResolvedResourceId::new(resource.id.clone()))
+        .map(|(id, _)| ResolvedResourceId::new(id.clone()))
         .collect();
     // Queries downstream of an eligible read can also be discarded when that
     // read defers. Hold their errors and retry notices under the same closure.
@@ -567,6 +561,7 @@ mod tests {
         let managed = [&target, &other, &pending];
         let resolved = resolve_provisional_data_source_reads(
             &managed,
+            &Default::default(),
             &compositions,
             &queries,
             &Default::default(),

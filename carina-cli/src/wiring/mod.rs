@@ -6874,21 +6874,19 @@ pub(crate) struct AddressedDataSourceReadInputs<'a, 'backend> {
     pub cancel: Option<&'a ShutdownToken>,
 }
 
-/// The same managed/orphan binding identities serve provisional reads and
-/// read-error holding. Desired resources take precedence over historical rows.
-fn data_source_orphan_resources(addressed: &AddressedDeferredForExpansionInputs) -> Vec<Resource> {
-    let mut managed_ids = addressed
-        .sorted_resources
+/// Historical identity rows for value bindings only. Dependency graphs receive
+/// typed prior orphans separately so their shared builder owns precedence.
+fn data_source_orphan_resources(managed: &[&Resource], orphans: &Orphans) -> Vec<Resource> {
+    let mut managed_ids = managed
         .iter()
         .map(|resource| resource.id.clone())
         .collect::<HashSet<_>>();
-    let mut occupied_bindings = addressed
-        .sorted_resources
+    let mut occupied_bindings = managed
         .iter()
         .filter_map(|resource| resource.binding.clone())
         .collect::<HashSet<_>>();
     let mut orphan_resources = Vec::new();
-    for (id, orphan) in &addressed.state.orphans {
+    for (id, orphan) in orphans {
         if !managed_ids.insert(id.clone()) {
             continue;
         }
@@ -6919,12 +6917,7 @@ async fn read_addressed_data_sources_phase2(
         });
     }
 
-    let orphan_resources = data_source_orphan_resources(addressed);
-    let managed = addressed
-        .sorted_resources
-        .iter()
-        .chain(orphan_resources.iter())
-        .collect::<Vec<_>>();
+    let managed = addressed.sorted_resources.iter().collect::<Vec<_>>();
 
     read_data_sources_phase2_to_fixpoint(
         ReadDataSourcesInputs {
@@ -10865,6 +10858,7 @@ fn resolve_data_source_refs_for_refresh_from_refs(
     );
     let resolved_sources = resolve_provisional_data_source_reads(
         managed,
+        managed_current.orphans.unwrap_or(&Orphans::new()),
         compositions,
         data_source_bindings.data_sources(),
         remote_bindings,
@@ -10919,6 +10913,15 @@ fn data_source_refresh_bindings_from_refs(
     schemas: &carina_core::schema::SchemaRegistry,
     wait_aliases: &[WaitAliasSpec],
 ) -> ResolvedBindings {
+    let orphan_resources = managed_current
+        .orphans
+        .map(|orphans| data_source_orphan_resources(managed, orphans))
+        .unwrap_or_default();
+    let managed = managed
+        .iter()
+        .copied()
+        .chain(orphan_resources.iter())
+        .collect::<Vec<_>>();
     let managed_current = carina_core::resource::plan_input_current_map_from_refs(
         managed_current.iter(),
         schemas,
@@ -10950,6 +10953,7 @@ fn data_source_refresh_bindings_from_refs(
 /// planning, including individual module outputs and folded-input provenance.
 fn resolve_provisional_data_source_reads<S: Clone>(
     managed: &[&Resource],
+    prior_orphans: &Orphans,
     compositions: &[LiveComposition],
     data_sources: &[DataSource<S>],
     remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
@@ -10959,6 +10963,7 @@ fn resolve_provisional_data_source_reads<S: Clone>(
     Ok(
         carina_core::resolved_graph::resolve_data_source_read_dependencies(
             managed,
+            prior_orphans,
             compositions,
             data_sources,
             remote_bindings,
@@ -11009,6 +11014,14 @@ fn classify_apply_time_data_source_reads<S>(
                 && managed_resource_is_missing_from_state(resource, managed_current)
         })
         .map(|resource| carina_core::resource::ResolvedResourceId::new(resource.id.clone()))
+        .chain(
+            managed_current
+                .orphans
+                .into_iter()
+                .flat_map(|orphans| orphans.iter())
+                .filter(|(id, _)| matches!(managed_current.get(id), Some(Current::Absent(_))))
+                .map(|(id, _)| carina_core::resource::ResolvedResourceId::new(id.clone())),
+        )
         .collect();
     data_source_read_dependency_closure(data_sources, &missing, true)
 }
@@ -11023,6 +11036,7 @@ pub(crate) fn classify_apply_time_data_source_read_inputs<S: Clone>(
     let managed = managed.iter().collect::<Vec<_>>();
     let resolved = resolve_provisional_data_source_reads(
         &managed,
+        &Default::default(),
         &[],
         data_sources,
         &Default::default(),
@@ -11068,6 +11082,9 @@ pub(crate) fn prepare_data_sources_for_plan(
     // Held errors and replacement deferrals still have plan-known inputs.
     // Resolve completed and deferred reads through the same bindings.
     // Only unfinished reads retain unavailable replacement values.
+    // These plan targets remain paired with structural authored origins. The
+    // executor resolves those origins again against post-update bindings for
+    // both live and saved-plan reads (ProviderCheckInputs::PlanNormalized).
     let mut prepared = Vec::with_capacity(data_source_values.data_sources().len());
     for (source, outcome) in data_source_values.iter() {
         let mut source = source.clone();

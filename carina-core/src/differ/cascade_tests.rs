@@ -1633,11 +1633,10 @@ fn chained_cbd_anonymous_middle_node_auto_promoted() {
         ),
     ]);
 
-    // This test's downstream reference uses the synthetic row-id spelling
-    // `anon-b`; authored DSL cannot reference an anonymous row by that spelling.
-    // The graph resolves authored bindings, so only its test catalog supplies
-    // this alias. Planner payloads stay anonymous and receive dependency IDs
-    // and consumer attribute provenance from that graph.
+    // Anonymous rows cannot be referenced by authored code, so the graph needs
+    // the synthetic `anon-b` binding in its test catalog. Planner payloads stay
+    // anonymous and receive dependency IDs and consumer attribute provenance
+    // from that graph.
     let unresolved = [unresolved_producer, unresolved_middle, unresolved_consumer];
     let mut catalog = unresolved.clone();
     catalog[1].binding = Some(absolute_binding("anon-b"));
