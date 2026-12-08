@@ -152,8 +152,8 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                     });
                 }
 
-                // Refresh-time reads get concrete inputs. Apply-time deferred reads retain
-                // structural refs so saved-plan apply can rebuild their dependency graph.
+                // Fold known inputs for completed and deferred reads. Inputs that need
+                // apply retain structural refs; the graph keeps their authored provenance.
                 let mut data_sources_for_plan = prepare_data_sources_for_plan(
                     &data_source_values,
                     override_aware_resources.bindings(),

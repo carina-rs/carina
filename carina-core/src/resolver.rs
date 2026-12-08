@@ -468,7 +468,12 @@ where
         )?;
     }
     for source in data_sources {
-        resolve_data_source_refs(std::slice::from_mut(&mut source.clone()), &bindings, config)?;
+        resolve_data_source_refs(
+            std::slice::from_mut(&mut source.clone()),
+            &bindings,
+            DataSourceRefResolution::Current,
+            config,
+        )?;
     }
     for composition in compositions {
         // Constraints consume their bound operands even when no module body or
@@ -547,6 +552,7 @@ where
                     resolve_data_source_refs(
                         std::slice::from_mut(&mut *source.clone()),
                         &bindings,
+                        DataSourceRefResolution::Current,
                         config,
                     )?;
                 }
@@ -563,6 +569,14 @@ where
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub enum DataSourceRefResolution {
+    /// Resolve against the available snapshots before or after a provider read.
+    Current,
+    /// Retain inputs that need apply, even when prior state has a value.
+    Plan,
+}
+
 /// Resolve `ResourceRef` values in a slice of [`DataSource`]s against
 /// a pre-built `ResolvedBindings` view (carina#3248).
 ///
@@ -572,9 +586,12 @@ where
 /// include all kinds via [`ResolvedBindings::pre_apply`]. Each data
 /// source's `dependency_bindings` is recorded before resolution
 /// destroys the `ResourceRef` values, mirroring [`resolve_refs_with_state_and_remote`].
+/// Plan resolution uses the shared knowledge classifier to retain inputs that
+/// require apply, including references through module attributes.
 pub fn resolve_data_source_refs(
     data_sources: &mut [DataSource],
     bindings: &ResolvedBindings,
+    resolution: DataSourceRefResolution,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
 ) -> Result<(), ResolutionError> {
     for data_source in data_sources.iter_mut() {
@@ -598,7 +615,24 @@ pub fn resolve_data_source_refs(
     for data_source in data_sources.iter_mut() {
         let mut resolved_attrs: IndexMap<String, Value> = IndexMap::new();
         for (key, value) in &data_source.attributes {
-            let resolved = resolve_ref_value(value, bindings, config)
+            let needs_apply = match resolution {
+                DataSourceRefResolution::Current => Ok(false),
+                DataSourceRefResolution::Plan => value
+                    .knowledge(&crate::resource::knowledge::KnowledgeContext::plan(
+                        bindings,
+                    ))
+                    .map(|knowledge| knowledge.apply_required())
+                    .map_err(ResolutionError::from),
+            };
+            let resolved = needs_apply
+                .and_then(|needs_apply| {
+                    // Plan-resolvable references still need ordinary substitution.
+                    if needs_apply {
+                        Ok(value.clone())
+                    } else {
+                        resolve_ref_value(value, bindings, config)
+                    }
+                })
                 .map_err(|error| error.at_public_slot(&data_source.authored_slots, key))?;
             resolved_attrs.insert(key.clone(), resolved);
         }

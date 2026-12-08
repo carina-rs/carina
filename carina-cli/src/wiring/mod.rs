@@ -447,9 +447,9 @@ pub struct PlanContext {
     /// Module compositions after plan-time constraint evaluation. Pending
     /// constraints must survive in saved plans for apply-time re-evaluation.
     pub compositions: Vec<LiveComposition>,
-    /// Data sources exactly as supplied to the differ. Refresh-time reads
-    /// have concrete inputs; apply-time deferred reads keep structural refs so
-    /// saved-plan apply can reconstruct the same deferred-read set.
+    /// Data sources exactly as supplied to the differ. Plan-known inputs are
+    /// concrete; inputs that need apply retain structural refs and the graph
+    /// preserves dependency provenance for saved-plan execution.
     pub data_sources: Vec<DataSource>,
     pub(crate) managed_current: HashMap<ResourceId, Current>,
     pub(crate) data_source_values: DataSourceValues,
@@ -10888,6 +10888,7 @@ fn resolve_data_source_refs_for_refresh_from_refs(
         carina_core::resolver::resolve_data_source_refs(
             std::slice::from_mut(&mut resolved),
             &bindings,
+            carina_core::resolver::DataSourceRefResolution::Current,
             session,
         )
         .map_err(AppError::ValueResolution)?;
@@ -11062,20 +11063,30 @@ pub(crate) fn prepare_data_sources_for_plan(
     bindings: &ResolvedBindings,
     session: &ValidationProviderCatalog<'_>,
 ) -> Result<Vec<DataSource>, AppError> {
-    let mut prepared = Vec::new();
-    for (resource, value) in data_source_values.iter() {
-        let mut resource = resource.clone();
-        if matches!(value, DataSourceValue::Read(_)) {
-            carina_core::resolver::resolve_data_source_refs(
-                std::slice::from_mut(&mut resource),
+    use carina_core::resolver::{DataSourceRefResolution, resolve_data_source_refs};
+
+    // Held errors and replacement deferrals still have plan-known inputs.
+    // Resolve completed and deferred reads through the same bindings.
+    // Only unfinished reads retain unavailable replacement values.
+    let mut prepared = Vec::with_capacity(data_source_values.data_sources().len());
+    for (source, outcome) in data_source_values.iter() {
+        let mut source = source.clone();
+        let resolution = match outcome {
+            DataSourceValue::Read(_) => Some(DataSourceRefResolution::Current),
+            DataSourceValue::DeferredToApply(_) => Some(DataSourceRefResolution::Plan),
+            DataSourceValue::BlockedByPlanError => None,
+        };
+        if let Some(resolution) = resolution {
+            resolve_data_source_refs(
+                std::slice::from_mut(&mut source),
                 bindings,
+                resolution,
                 session,
             )
             .map_err(AppError::ValueResolution)?;
         }
-        prepared.push(resource);
+        prepared.push(source);
     }
-
     Ok(prepared)
 }
 

@@ -194,6 +194,81 @@ fn resolve_managed_refs_falls_through_state_attributes() {
 }
 
 #[test]
+fn resolve_data_source_refs_plan_folds_module_inputs_without_old_replacement_identifiers() {
+    use crate::binding_index::{LivePreApplyInputs, ManagedBindingStability};
+    use crate::data_source_value::DataSourceValues;
+    use crate::resolver::{DataSourceRefResolution, resolve_data_source_refs};
+    use crate::resource::DataSource;
+
+    let managed = [make_managed("m.r", &[("replacement_key", s("k2"))])];
+    let compositions = [make_virtual(
+        "m",
+        &[
+            ("rk", ref_to("m.r", "replacement_key")),
+            ("rid", ref_to("m.r", "identifier")),
+        ],
+    )];
+    let current = crate::resource::into_plan_input_current_map_from_states(
+        HashMap::from([(
+            managed[0].id.clone(),
+            State::existing(
+                managed[0].id.clone(),
+                HashMap::from([
+                    ("replacement_key".into(), s("k1")),
+                    ("identifier".into(), s("old-id")),
+                ]),
+            )
+            .with_identifier("old-id"),
+        )]),
+        &crate::schema::SchemaRegistry::new(),
+        &managed,
+    );
+    let bindings = ResolvedBindings::pre_apply_live_with_stability(
+        LivePreApplyInputs {
+            managed: &managed,
+            compositions: &compositions,
+            managed_current: &current,
+            data_source_values: &DataSourceValues::empty(),
+            remote_bindings: &Default::default(),
+            wait_aliases: &[],
+        },
+        &HashMap::from([(managed[0].id.clone(), ManagedBindingStability::Unavailable)]),
+    );
+    for (binding, known, pending) in [("m", "rk", "rid"), ("m.r", "replacement_key", "identifier")]
+    {
+        let source = DataSource::with_provider("mock", "iam.Roles", "q", None)
+            .with_attribute("name_regex", ref_to(binding, known))
+            .with_attribute("pending", ref_to(binding, pending));
+        for mode in [
+            DataSourceRefResolution::Current,
+            DataSourceRefResolution::Plan,
+        ] {
+            let mut resolved = source.clone();
+            crate::validation::deferred_types::with_session_for_test(
+                &crate::parser::LoadedProviderContext::empty_for_test(),
+                |session| {
+                    resolve_data_source_refs(
+                        std::slice::from_mut(&mut resolved),
+                        &bindings,
+                        mode,
+                        session,
+                    )
+                },
+            )
+            .unwrap();
+            assert_eq!(resolved.attributes["name_regex"], s("k2"));
+            assert_eq!(
+                resolved.attributes["pending"],
+                match mode {
+                    DataSourceRefResolution::Current => s("old-id"),
+                    DataSourceRefResolution::Plan => source.attributes["pending"].clone(),
+                }
+            );
+        }
+    }
+}
+
+#[test]
 fn resolve_live_composition_refs_post_apply_uses_provided_bindings() {
     // Bindings built externally (#3177's job at apply time). Verify
     // that the post-apply entry resolves `LiveComposition` refs

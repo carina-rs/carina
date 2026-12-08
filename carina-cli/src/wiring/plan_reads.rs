@@ -514,7 +514,7 @@ mod tests {
         };
         let target = managed("r");
         let other = managed("other");
-        let composition = |binding: &str, outputs: &[(&str, Value)]| LiveComposition {
+        let composition = |binding: &'static str, outputs: &[(&str, Value)]| LiveComposition {
             id: ResolvedResourceId::with_identity("_virtual", binding),
             signature: LiveCompositionSignature {
                 arguments: Default::default(),
@@ -594,6 +594,126 @@ mod tests {
             ManagedCurrentView::base(&current),
         );
         assert_eq!(selected.into_keys().collect::<HashSet<_>>(), expected);
+    }
+
+    #[test]
+    fn read_plan_inputs_resolve_module_values_and_keep_replacement_identifiers() {
+        use carina_core::binding_index::ManagedBindingStability;
+        use carina_core::resource::{
+            LiveComposition, LiveCompositionAttribute, LiveCompositionSignature, PublicValue,
+            absolute_binding_address_for_test as absolute_binding,
+        };
+
+        let text = |value: &str| Value::Concrete(ConcreteValue::String(value.into()));
+        let managed = [managed("m.r").with_attribute("replacement_key", text("k2"))];
+        let compositions = [LiveComposition {
+            id: ResolvedResourceId::with_identity("_virtual", "m"),
+            signature: LiveCompositionSignature {
+                arguments: Default::default(),
+                attributes: [
+                    ("rk", reference("m.r", "replacement_key")),
+                    ("rid", reference("m.r", "identifier")),
+                ]
+                .into_iter()
+                .map(|(name, value)| {
+                    (
+                        name.to_owned(),
+                        LiveCompositionAttribute::from_value(
+                            PublicValue::admit(value).unwrap(),
+                            None,
+                        ),
+                    )
+                })
+                .collect(),
+                pending_constraints: Vec::new(),
+            },
+            binding: Some(absolute_binding("m")),
+            dependency_bindings: Default::default(),
+            module_name: "module".into(),
+            instance: "m".into(),
+            call_path: crate::test_composition_call_path(),
+            quoted_string_attrs: Default::default(),
+            declaration: Default::default(),
+        }];
+        let queries = [
+            source(reference("m", "rk")).with_attribute("identifier", reference("m", "rid")),
+            DataSource::with_provider("mock", "iam.Roles", "direct", None)
+                .with_attribute("name_regex", reference("m.r", "replacement_key"))
+                .with_attribute("identifier", reference("m.r", "identifier")),
+        ];
+        // An unfinished read must not consume a replacement's old identifier.
+        let current = crate::plan_input_current_from_states(
+            HashMap::from([(
+                managed[0].id.clone(),
+                State::existing(
+                    managed[0].id.clone(),
+                    HashMap::from([
+                        ("replacement_key".into(), text("k1")),
+                        ("identifier".into(), text("old-id")),
+                    ]),
+                )
+                .with_identifier("old-id"),
+            )]),
+            &SchemaRegistry::new(),
+            &managed,
+        );
+        let mut parsed = carina_core::parser::ExpandedInferredFile::default();
+        parsed.resources = managed.to_vec();
+        parsed.compositions = compositions.to_vec();
+        parsed.data_sources = queries.to_vec();
+        let graph = carina_core::resolved_graph::resolve_expanded_graph(parsed.into()).unwrap();
+        for completed in [false, true] {
+            let values = DataSourceValues::from_data_sources(&queries, |query| {
+                if completed {
+                    DataSourceValue::read(
+                        State::existing(query.id.clone(), HashMap::<String, Value>::new())
+                            .to_snapshot(),
+                    )
+                } else {
+                    DataSourceValue::deferred_to_apply(unresolved_data_source_inputs(query))
+                }
+            });
+            // A completed refresh can be authoritative despite conservative plan stability.
+            let bindings = ResolvedBindings::pre_apply_live_with_stability(
+                LivePreApplyInputs {
+                    managed: &managed,
+                    compositions: &compositions,
+                    managed_current: &current,
+                    data_source_values: &values,
+                    remote_bindings: &Default::default(),
+                    wait_aliases: &[],
+                },
+                &HashMap::from([(managed[0].id.clone(), ManagedBindingStability::Unavailable)]),
+            );
+            let prepared = carina_core::validation::deferred_types::with_session_for_test(
+                &carina_core::parser::LoadedProviderContext::empty_for_test(),
+                |session| prepare_data_sources_for_plan(&values, &bindings, session),
+            )
+            .unwrap();
+            for (prepared, authored) in prepared.into_iter().zip(&queries) {
+                assert_eq!(prepared.attributes["name_regex"], text("k2"));
+                assert_eq!(
+                    prepared.attributes["identifier"],
+                    if completed {
+                        text("old-id")
+                    } else {
+                        authored.attributes["identifier"].clone()
+                    }
+                );
+                assert_eq!(
+                    prepared.attributes.keys().collect::<Vec<_>>(),
+                    authored.attributes.keys().collect::<Vec<_>>()
+                );
+                let resolved = graph
+                    .resolve_data_source_with_dependency_source(prepared, authored.clone())
+                    .unwrap();
+                assert_eq!(
+                    resolved.value_dependencies(),
+                    &std::iter::once(ResolvedResourceId::new(managed[0].id.clone())).collect()
+                );
+            }
+            assert_eq!(values.data_sources(), &queries);
+        }
     }
 
     #[test]
