@@ -4553,8 +4553,9 @@ fn detect_anonymous_to_named_moves_to_fixed_point(
     }
 }
 
-pub(crate) struct LateAnonymousIdentityInputs<'a> {
+pub(crate) struct LateAnonymousIdentityInputs<'a, 'd> {
     pub resources: &'a mut OverrideAwareResources,
+    pub deferred_for: &'d carina_core::parser::ResolvedDeferredForExpressions,
     pub addressed: &'a mut AddressedState,
     pub data_sources: &'a [DataSource],
     pub state_file: Option<&'a StateFile>,
@@ -4563,13 +4564,32 @@ pub(crate) struct LateAnonymousIdentityInputs<'a> {
     pub comparison_provider: &'a ProviderRouter,
 }
 
-/// Desired resource identities captured only after late identity resolution.
-pub struct ResolvedDesiredIds {
+/// Desired addresses captured only after late identity resolution, including
+/// children that retained deferred loops can still produce.
+pub struct ResolvedDesiredAddresses<'a> {
     ids: HashSet<ResolvedResourceId>,
+    deferred_for: &'a carina_core::parser::ResolvedDeferredForExpressions,
 }
 
-impl ResolvedDesiredIds {
-    fn from_resources(resources: &[Resource]) -> Result<Self, AppError> {
+enum DesiredAddress<'a> {
+    Resource(&'a ResolvedResourceId),
+    DeferredLoop(&'a carina_core::parser::ExpandedDeferredForExpression),
+}
+
+impl DesiredAddress<'_> {
+    fn can_produce(&self, id: &ResolvedResourceId) -> bool {
+        match self {
+            Self::Resource(desired) => *desired == id,
+            Self::DeferredLoop(template) => template.contains_managed_member(id),
+        }
+    }
+}
+
+impl<'a> ResolvedDesiredAddresses<'a> {
+    fn from_resources(
+        resources: &[Resource],
+        deferred_for: &'a carina_core::parser::ResolvedDeferredForExpressions,
+    ) -> Result<Self, AppError> {
         let ids = resources
             .iter()
             .map(|resource| {
@@ -4578,14 +4598,30 @@ impl ResolvedDesiredIds {
                 })
             })
             .collect::<Result<HashSet<_>, _>>()?;
-        Ok(Self { ids })
+        Ok(Self { ids, deferred_for })
+    }
+
+    fn candidates(&self, id: &ResolvedResourceId) -> impl Iterator<Item = DesiredAddress<'_>> {
+        self.ids
+            .get(id)
+            .into_iter()
+            .map(DesiredAddress::Resource)
+            .chain(self.deferred_for.iter().map(DesiredAddress::DeferredLoop))
+    }
+
+    fn can_produce(&self, id: &ResolvedResourceId) -> bool {
+        self.candidates(id).any(|address| address.can_produce(id))
+    }
+
+    fn into_concrete_ids(self) -> HashSet<ResolvedResourceId> {
+        self.ids
     }
 }
 
-pub(crate) fn reconcile_late_anonymous_identities(
+pub(crate) fn reconcile_late_anonymous_identities<'d>(
     ctx: &WiringContext,
-    inputs: LateAnonymousIdentityInputs<'_>,
-) -> Result<ResolvedDesiredIds, AppError> {
+    inputs: LateAnonymousIdentityInputs<'_, 'd>,
+) -> Result<ResolvedDesiredAddresses<'d>, AppError> {
     let canonical_resources = carina_core::value::canonicalize_resources_with_schemas(
         inputs.resources.resources_mut(),
         ctx.schemas(),
@@ -4671,7 +4707,10 @@ pub(crate) fn reconcile_late_anonymous_identities(
     // execution as duplicates.
     inputs.resources.unresolved_by_resolved_id()?;
 
-    let desired = ResolvedDesiredIds::from_resources(inputs.resources.resources())?;
+    let desired = ResolvedDesiredAddresses::from_resources(
+        inputs.resources.resources(),
+        inputs.deferred_for,
+    )?;
     apply_detected_resource_moves(
         inputs.addressed,
         moves,
@@ -9511,7 +9550,7 @@ pub fn resolve_state_blocks(
 }
 
 pub fn validate_plan_time_state_block_collisions(
-    desired: &ResolvedDesiredIds,
+    desired: &ResolvedDesiredAddresses<'_>,
     moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
     resolved_targets: &ResolvedStateBlockTargets,
     state_file: &Option<StateFile>,
@@ -9526,7 +9565,7 @@ pub fn validate_plan_time_state_block_collisions(
     }
 
     for from in resolved_targets.removed_from.ids() {
-        if desired.ids.contains(from) {
+        if desired.can_produce(from) {
             return Err(AppError::Validation(format!(
                 "removed block from {} collides with desired resource {}: applying this plan would both upsert and clean up the same resource id",
                 from.human(),

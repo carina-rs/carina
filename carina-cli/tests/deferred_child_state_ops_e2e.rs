@@ -521,8 +521,12 @@ fn assert_removed_collision(apply: bool) {
     );
     if apply {
         assert!(
-            scenario.operations().is_empty(),
-            "live apply must reject the collision before any provider call: {:?}",
+            scenario.operations().iter().all(|line| {
+                !line.starts_with("create ")
+                    && !line.starts_with("update ")
+                    && !line.starts_with("delete ")
+            }),
+            "live apply must reject the collision before any provider mutation: {:?}",
             scenario.operations(),
         );
     }

@@ -235,10 +235,11 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                 // Anonymous identities that depend on normalized ResourceRefs become
                 // concrete only here. State transfer and collision validation therefore
                 // share this same addressed-state owner.
-                let resolved_desired_ids = reconcile_late_anonymous_identities(
+                let resolved_desired_addresses = reconcile_late_anonymous_identities(
                     context,
                     LateAnonymousIdentityInputs {
                         resources: &mut override_aware_resources,
+                        deferred_for: expanded_resources.parsed().deferred_for_expressions(),
                         addressed: &mut addressed,
                         data_sources: &data_sources_for_plan,
                         state_file: state_file.as_ref(),
@@ -248,11 +249,12 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                     },
                 )?;
                 validate_plan_time_state_block_collisions(
-                    &resolved_desired_ids,
+                    &resolved_desired_addresses,
                     &addressed.moved_pairs,
                     resolved_state_block_targets,
                     state_file,
                 )?;
+                let resolved_desired_ids = resolved_desired_addresses.into_concrete_ids();
 
                 let configuration = expanded_resources
                     .into_plan_configuration(&override_aware_resources, &data_sources_for_plan);
@@ -377,32 +379,30 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                     )
                     .await?;
                 let mut state_block_result = Ok(());
-                let plan = prepared
-                    .value
-                    .finish(resolved_desired_ids.ids.iter(), |plan| {
-                        add_deposed_delete_effects(plan, state_file, &addressed.moved_pairs);
-                        plan.block_deletes_on_prior_consumer_updates(&directives_map);
-                        override_aware_resources.apply_plan_stability(
-                            &plan_input_current,
-                            plan,
-                            context.schemas(),
-                        );
+                let plan = prepared.value.finish(resolved_desired_ids.iter(), |plan| {
+                    add_deposed_delete_effects(plan, state_file, &addressed.moved_pairs);
+                    plan.block_deletes_on_prior_consumer_updates(&directives_map);
+                    override_aware_resources.apply_plan_stability(
+                        &plan_input_current,
+                        plan,
+                        context.schemas(),
+                    );
 
-                        // State blocks run after differ/deposed identifier errors so `removed`
-                        // remains the explicit recovery that can suppress those diagnostics.
-                        state_block_result = add_state_block_effects(
-                            plan,
-                            &parsed.state_blocks,
-                            state_file,
-                            &addressed.moved_pairs,
-                            override_aware_resources.resources(),
-                            StateBlockEvaluationContext {
-                                removed: &resolved_state_block_targets.removed_from,
-                                bindings: override_aware_resources.bindings(),
-                                session,
-                            },
-                        );
-                    });
+                    // State blocks run after differ/deposed identifier errors so `removed`
+                    // remains the explicit recovery that can suppress those diagnostics.
+                    state_block_result = add_state_block_effects(
+                        plan,
+                        &parsed.state_blocks,
+                        state_file,
+                        &addressed.moved_pairs,
+                        override_aware_resources.resources(),
+                        StateBlockEvaluationContext {
+                            removed: &resolved_state_block_targets.removed_from,
+                            bindings: override_aware_resources.bindings(),
+                            session,
+                        },
+                    );
+                });
                 state_block_result?;
 
                 let moved_origins = addressed
