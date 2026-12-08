@@ -2236,6 +2236,27 @@ impl EffectWithSource<ModuleSource> {
 }
 
 impl<S, V: PlanValueKind> EffectWithSource<S, V> {
+    /// A move/import declaration addressed to a deferred child belongs to that
+    /// expansion. The flat declarations remain available for display and saved
+    /// plans; only the expansion may turn an owned declaration into an action.
+    pub fn deferred_child_owner<'a>(&self, effects: &'a [Self]) -> Option<&'a ResolvedResourceId> {
+        let target = match self {
+            Self::Move { to, .. } => to,
+            Self::Import { id, .. } => id,
+            _ => return None,
+        };
+        effects.iter().find_map(|effect| {
+            let template = match effect {
+                Self::DeferredCreate(payload) => payload.template.as_ref(),
+                Self::DeferredReplace(payload) => payload.template.as_ref(),
+                _ => return None,
+            };
+            template
+                .contains_managed_member(target)
+                .then(|| template.deferred_effect_id())
+        })
+    }
+
     /// Plain display glyph for this effect.
     ///
     /// Color and text styling stay in each UI sink; this method owns the

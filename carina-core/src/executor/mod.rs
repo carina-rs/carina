@@ -26,7 +26,9 @@ mod replace;
 pub(super) mod scheduler;
 pub(crate) mod wait;
 
-pub use deferred_dispatch::{AnonymousIdentityCollisionSource, DeferredCreateFailure};
+pub use deferred_dispatch::{
+    AnonymousIdentityCollisionSource, DeferredChildOperation, DeferredCreateFailure,
+};
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use delete::delete_permit_for_test;

@@ -81,6 +81,17 @@ fn handle_event<S>(
             // They will appear when they start executing.
         }
         ExecutionEvent::EffectStarted { effect, start: _ } => {
+            if let carina_core::effect::Effect::Import { id, identifier } = effect {
+                let identifier = carina_core::effect::format_import_identifier(identifier);
+                progress_backend.info_line(format!(
+                    "{} Importing {id} (id: {identifier})...",
+                    "<-".cyan(color_mode)
+                ));
+                return;
+            }
+            if matches!(effect, carina_core::effect::Effect::Move { .. }) {
+                return;
+            }
             progress_backend.start_effect(EffectProgressKey::new(effect), format_effect(effect));
         }
         ExecutionEvent::EffectInterrupted { effect, progress } => {
@@ -99,6 +110,19 @@ fn handle_event<S>(
             progress,
             ..
         } => {
+            match effect {
+                carina_core::effect::Effect::Move { from, to, .. } => {
+                    progress_backend
+                        .info_line(format!("{} Moving {from} -> {to}", "->".yellow(color_mode)));
+                    return;
+                }
+                carina_core::effect::Effect::Import { id, .. } => {
+                    progress_backend
+                        .outcome_line(NonFailureOutcome::success(format!("Imported {id}")));
+                    return;
+                }
+                _ => {}
+            }
             let key = EffectProgressKey::new(effect);
             let timing = format!("took {}", format_duration(*duration)).dimmed(color_mode);
             let counter = format_progress(progress).dimmed(color_mode);

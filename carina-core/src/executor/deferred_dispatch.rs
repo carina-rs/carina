@@ -28,6 +28,12 @@ pub(super) struct DeferredIdentityInputs<'a> {
 /// upstream state.
 #[derive(Debug)]
 pub enum DeferredCreateFailure {
+    /// Expansion completed without producing the addressed child. Other
+    /// materialized children may still apply and must be checkpointed.
+    MissingTarget {
+        id: ResourceId,
+        operation: DeferredChildOperation,
+    },
     Replacement {
         error: crate::replacement::ReplacementAdmissionError,
     },
@@ -102,6 +108,220 @@ pub enum DeferredCreateFailure {
         id: ResourceId,
         occupied_by: AnonymousIdentityCollisionSource,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredChildOperation {
+    Move,
+    Import,
+}
+
+impl std::fmt::Display for DeferredChildOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Move => "move",
+            Self::Import => "import",
+        })
+    }
+}
+
+/// Exactly one action is chosen for each materialized child. In particular,
+/// takeover children never enter replacement admission as Creates.
+pub(super) enum DeferredChildAction<S> {
+    Create(crate::resource::ResolvedResource<S>),
+    Move {
+        resource: Box<crate::resource::ResolvedResource<S>>,
+        from: crate::resource::ResolvedResourceId,
+        origin: Option<crate::resource::LoopElementOrigin>,
+    },
+    Import {
+        resource: crate::resource::ResolvedResource<S>,
+        identifier: Value,
+    },
+}
+
+impl<S: Clone> DeferredChildAction<S> {
+    pub(super) fn resource(&self) -> &crate::resource::ResolvedResource<S> {
+        match self {
+            Self::Create(resource) | Self::Import { resource, .. } => resource,
+            Self::Move { resource, .. } => resource,
+        }
+    }
+
+    pub(super) fn effect(&self) -> Effect<S> {
+        match self {
+            Self::Create(resource) => Effect::Create(resource.clone()),
+            Self::Move {
+                resource,
+                from,
+                origin,
+            } => Effect::Move {
+                from: from.clone(),
+                to: resource.resolved_id(),
+                origin: origin.clone(),
+            },
+            Self::Import {
+                resource,
+                identifier,
+            } => Effect::Import {
+                id: resource.resolved_id(),
+                identifier: identifier.clone(),
+            },
+        }
+    }
+}
+
+/// The gate executes takeovers before releasing its remaining create children.
+/// `None` means shutdown interrupted the read, so no ownership was transferred.
+pub(super) async fn execute_deferred_takeover<S: Clone>(
+    action: &DeferredChildAction<S>,
+    bindings: &ResolvedBindings,
+    current: &std::collections::HashMap<ResourceId, crate::resource::Current>,
+    provider: &dyn crate::provider::HostProvider,
+    shutdown: &crate::shutdown::ShutdownToken,
+    type_checks: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+) -> Result<Option<crate::resource::SnapshotState>, super::EffectFailureKind> {
+    use super::EffectFailureKind;
+    use crate::shutdown::{CleanupInterrupted, LoopShutdownPhase, LoopStep};
+
+    match action {
+        DeferredChildAction::Create(_) => unreachable!("only takeovers execute at the gate"),
+        DeferredChildAction::Move { resource, from, .. } => {
+            // Live and saved-plan planning project moved rows to their target.
+            // Core callers can also supply the unprojected source row.
+            let Some(crate::resource::Current::Present(present)) = current
+                .get(&resource.id)
+                .or_else(|| current.get(from.as_inner()))
+            else {
+                return Err(EffectFailureKind::message(format!(
+                    "move from {from} to {} was not applied: source state is unavailable",
+                    resource.id
+                )));
+            };
+            let mut state = present.state().clone();
+            state.id = resource.id.clone();
+            Ok(Some(state))
+        }
+        DeferredChildAction::Import {
+            resource,
+            identifier,
+        } => {
+            let identifier =
+                match crate::resolver::resolve_ref_value_status(identifier, bindings, type_checks)
+                    .map_err(|error| {
+                    EffectFailureKind::execution_with_context(
+                        "Import identifier resolution failed",
+                        error,
+                    )
+                })? {
+                    crate::resolver::ValueResolution::Present(value) => value,
+                    crate::resolver::ValueResolution::Absent(_)
+                    | crate::resolver::ValueResolution::Unknown(_) => {
+                        return Err(EffectFailureKind::message(format!(
+                            "Import failed for {}: identifier is not known",
+                            resource.id
+                        )));
+                    }
+                };
+            let proof = identifier
+                .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
+                .map(|proof| proof.into_classification())
+                .map_err(crate::effect::ImportIdentifierError::knowledge_failure)
+                .and_then(crate::effect::require_import_value)
+                .and_then(|known| crate::effect::resolve_import_identifier(&known))
+                .map_err(|error| {
+                    EffectFailureKind::execution_with_context(
+                        format!("Import failed for {}", resource.id),
+                        error,
+                    )
+                })?;
+            let proof = crate::effect::applied_import_identifier(&proof).map_err(|error| {
+                EffectFailureKind::execution_with_context(
+                    format!("Import failed for {}", resource.id),
+                    error,
+                )
+            })?;
+            let cleanup_loop = shutdown.cleanup_aware_loop();
+            let cleanup_wait = match cleanup_loop.step() {
+                LoopStep::Continue(wait) if matches!(wait.phase(), LoopShutdownPhase::Running) => {
+                    wait
+                }
+                LoopStep::Continue(_) | LoopStep::Abandon => return Ok(None),
+            };
+            let id = resource.resolved_id();
+            let read = provider.read(&id, &proof, crate::provider::ReadRequest);
+            let outcome = match cleanup_wait.until_cleanup_priority(read).await {
+                CleanupInterrupted::Completed(outcome) => outcome,
+                CleanupInterrupted::Abandoned => return Ok(None),
+            };
+            let state = outcome
+                .map_err(|error| {
+                    EffectFailureKind::provider_with_context(
+                        format!("Import failed for {id}"),
+                        error,
+                    )
+                })?
+                .into_state();
+            if !state.exists {
+                return Err(EffectFailureKind::message(format!(
+                    "Import failed for {id}: resource not found"
+                )));
+            }
+            Ok(Some(state.to_snapshot()))
+        }
+    }
+}
+
+pub(super) struct DeferredMaterialization<S> {
+    pub(super) admitted: crate::replacement::AdmittedReplacementEffects<S>,
+    pub(super) takeovers: Vec<DeferredChildAction<S>>,
+    pub(super) missing: Vec<DeferredCreateFailure>,
+}
+
+pub(super) fn pair_deferred_children<S: Clone>(
+    children: Vec<crate::resource::ResolvedResource<S>>,
+    owner: &crate::resource::ResolvedResourceId,
+    effects: &[Effect<S>],
+) -> (Vec<DeferredChildAction<S>>, Vec<DeferredCreateFailure>) {
+    let mut pending = effects
+        .iter()
+        .filter(|effect| effect.deferred_child_owner(effects) == Some(owner))
+        .collect::<Vec<_>>();
+    let actions = children
+        .into_iter()
+        .map(|resource| {
+            let Some(index) = pending
+                .iter()
+                .position(|effect| effect.resource_id() == &resource.id)
+            else {
+                return DeferredChildAction::Create(resource);
+            };
+            match pending.remove(index) {
+                Effect::Move { from, origin, .. } => DeferredChildAction::Move {
+                    resource: Box::new(resource),
+                    from: from.clone(),
+                    origin: origin.clone(),
+                },
+                Effect::Import { identifier, .. } => DeferredChildAction::Import {
+                    resource,
+                    identifier: identifier.clone(),
+                },
+                _ => unreachable!("only moves/imports have deferred child owners"),
+            }
+        })
+        .collect();
+    let missing = pending
+        .into_iter()
+        .map(|effect| DeferredCreateFailure::MissingTarget {
+            id: effect.resource_id().clone(),
+            operation: match effect {
+                Effect::Move { .. } => DeferredChildOperation::Move,
+                Effect::Import { .. } => DeferredChildOperation::Import,
+                _ => unreachable!("only moves/imports have deferred child owners"),
+            },
+        })
+        .collect();
+    (actions, missing)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +405,10 @@ impl DeferredAnonymousIdentityGuard {
 impl std::fmt::Display for DeferredCreateFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::MissingTarget { id, operation } => write!(
+                formatter,
+                "deferred-for expansion did not produce child {id}; {operation} was not applied"
+            ),
             DeferredCreateFailure::Replacement { error } => match &error.required_by {
                 Some(dependents) => write!(formatter, "{}", dependents.diagnostic("")),
                 None => formatter.write_str("replacement admission failed"),
@@ -361,6 +585,7 @@ fn source_location(file: Option<&str>, line: usize) -> String {
 impl std::error::Error for DeferredCreateFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::MissingTarget { .. } => None,
             Self::Replacement { error } => Some(error),
             Self::ValueAccess { error } => Some(error),
             Self::Directives { error } => Some(error),
@@ -464,9 +689,9 @@ fn require_deferred_iterable<'a, S, D>(
     }
 }
 
-/// Materialize `Effect::Create` children for a deferred-for template using the
+/// Materialize resources for a deferred-for template using the
 /// runtime values published under every binding referenced by the iterable.
-/// Each create resource retains its authored attribute slots through
+/// Each resource retains its authored attribute slots through
 /// anonymous identity computation and dependency materialization.
 pub(super) fn materialize_deferred_create<
     S: Clone + crate::resource::AnonymousIdentityModuleSource,
@@ -475,7 +700,7 @@ pub(super) fn materialize_deferred_create<
     dependencies: &crate::resource::DeferredDependencyTemplate,
     bindings: &ResolvedBindings,
     identity_inputs: &DeferredIdentityInputs<'_>,
-) -> Result<Vec<Effect<S>>, DeferredCreateFailure> {
+) -> Result<Vec<crate::resource::ResolvedResource<S>>, DeferredCreateFailure> {
     let expression = template.header.split_once(" in ").map_or_else(
         || crate::value::format_value(&template.iterable),
         |(_, iterable)| iterable.to_owned(),
@@ -698,7 +923,6 @@ pub(super) fn materialize_deferred_create<
         .map(|resource| {
             dependencies
                 .materialize(resource, identity_inputs.schemas)
-                .map(Effect::Create)
                 .map_err(|error| DeferredCreateFailure::ResolveResource { error })
         })
         .collect()
@@ -778,13 +1002,17 @@ fn admit_materialized<S: Clone>(
 /// Shared inputs required to materialize deferred scheduler-meta effects.
 pub(super) struct PureMetaCtx<'a, S> {
     pub(super) existing: &'a crate::replacement::AdmittedReplacementEffects<S>,
+    /// Display/wire declarations, including child operations removed from the
+    /// executable schedule and owned by their deferred template.
+    pub(super) declarations: &'a [Effect<S>],
     pub(super) identity_inputs: DeferredIdentityInputs<'a>,
     pub(super) ordinary_old: &'a [crate::effect::DeferredReplaceDelete],
     pub(super) requirements: &'a crate::replacement::CreateFirstRequirements,
 }
 
-/// Dispatch a DeferredCreate meta-effect by materializing its runtime
-/// `Effect::Create` children or returning the typed materialization failure.
+/// Pair materialized children with their owned state operations, then admit
+/// only the children selected for creation. Missing targets accompany the
+/// remaining work so their failure does not discard successful sibling writes.
 pub(super) fn dispatch_deferred_create<
     S: Clone + crate::resource::AnonymousIdentityModuleSource,
 >(
@@ -793,17 +1021,32 @@ pub(super) fn dispatch_deferred_create<
     dependencies: &crate::resource::DeferredDependencyTemplate,
     bindings: &ResolvedBindings,
     ctx: &PureMetaCtx<'_, S>,
-) -> Result<crate::replacement::AdmittedReplacementEffects<S>, DeferredCreateFailure> {
+) -> Result<DeferredMaterialization<S>, DeferredCreateFailure> {
     let children =
         materialize_deferred_create(template, dependencies, bindings, &ctx.identity_inputs)?;
-    admit_materialized(
+    let (actions, missing) =
+        pair_deferred_children(children, template.deferred_effect_id(), ctx.declarations);
+    let mut creates = Vec::new();
+    let mut takeovers = Vec::new();
+    for action in actions {
+        match action {
+            DeferredChildAction::Create(resource) => creates.push(Effect::Create(resource)),
+            takeover => takeovers.push(takeover),
+        }
+    }
+    let admitted = admit_materialized(
         effect,
-        children,
+        creates,
         ctx.identity_inputs.schemas,
         ctx.ordinary_old,
         ctx.requirements,
         ctx.existing,
-    )
+    )?;
+    Ok(DeferredMaterialization {
+        admitted,
+        takeovers,
+        missing,
+    })
 }
 
 #[cfg(test)]
@@ -842,6 +1085,7 @@ mod tests {
             .compile_deferred_for(template.clone())
             .expect("fixture loop dependencies");
         materialize_deferred_create(&template, &descriptor, bindings, identity)
+            .map(|resources| resources.into_iter().map(Effect::Create).collect())
     }
 
     fn coalesced_template() -> ExpandedDeferredForExpression {

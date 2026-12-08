@@ -1692,8 +1692,25 @@ fn decompose_with_moved_origins<'a, S>(
             wb.add_remove_deposed(id.clone(), key.clone());
         }
 
-        if let Effect::Move { from, .. } = effect {
-            wb.add_moved_from_row(from.clone())?;
+        if let Effect::Move { from, to, .. } = effect {
+            // A deferred move owns no state-row change until its expansion
+            // actually produces and takes over the target. Checkpoints before
+            // expansion (and a missing target) must retain the source row.
+            let deferred = effect.deferred_child_owner(plan.effects()).is_some();
+            let child = runtime_synthesized_resources
+                .iter()
+                .find(|resource| resource.id == **to);
+            if !deferred || child.is_some() {
+                // A move carries its existing state without a provider write,
+                // so its runtime child has no entry in `applied_states`.
+                if deferred
+                    && let Some(child) = child
+                    && let Some(Current::Present(present)) = managed_current.get(&child.id)
+                {
+                    wb.add_upsert(child, UpsertSource::CurrentPresent(present.state()))?;
+                }
+                wb.add_moved_from_row(from.clone())?;
+            }
         } else {
             for id in effect.writeback_cleanup_ids(successfully_deleted) {
                 wb.add_cleanup(id)?;
@@ -1991,7 +2008,10 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
     }
 
     for effect in plan.effects() {
-        if let Some(authority) = effect.move_authority() {
+        if let Effect::Move { from, .. } = effect
+            && writeback.moved_from_rows.contains(from)
+            && let Some(authority) = effect.move_authority()
+        {
             state.complete_resource_move(authority)?;
         }
     }

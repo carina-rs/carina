@@ -89,8 +89,7 @@ pub(crate) async fn execute_import_effects<S: Clone>(
         + result.skip_count
         + result.interrupted_count;
     let imports = || {
-        plan.effects()
-            .iter()
+        plan.independent_effects()
             .filter(|effect| matches!(effect, Effect::Import { .. }))
     };
     let total = completed_before_imports + imports().count();
@@ -275,7 +274,7 @@ pub(crate) fn execute_state_only_effects<S>(
     plan: &carina_core::plan::AdmittedPlan<S>,
 ) -> usize {
     let mut completed = 0;
-    for effect in plan.effects() {
+    for effect in plan.independent_effects() {
         if let Some(line) = format_state_only_effect_line(color_mode, effect) {
             println!("{}", line);
             completed += 1;

@@ -1429,6 +1429,15 @@ impl<S, V: PlanValueKind> Plan<S, V> {
         &self.effects
     }
 
+    /// Effects executable independently of deferred child expansion. Owned
+    /// move/import declarations are retained by `effects()` for plan display
+    /// and serialization, and consumed by the core materialization seam.
+    pub fn independent_effects(&self) -> impl Iterator<Item = &Effect<S, V>> {
+        self.effects
+            .iter()
+            .filter(|effect| effect.deferred_child_owner(&self.effects).is_none())
+    }
+
     pub fn move_effects(&self) -> crate::effect::SavedMoveEffects<'_, S, V> {
         crate::effect::SavedMoveEffects::from_effects(&self.effects)
     }

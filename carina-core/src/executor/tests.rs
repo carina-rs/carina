@@ -2,6 +2,8 @@ use super::*;
 use crate::provider::Provider;
 #[path = "admission_resolution_tests.rs"]
 mod admission_resolution_tests;
+#[path = "deferred_child_tests.rs"]
+mod deferred_child_tests;
 #[path = "input_discharge_tests.rs"]
 mod input_discharge_tests;
 use crate::schema::{
@@ -376,8 +378,8 @@ fn anonymous_deferred_collision_fixture() -> (
                 },
             )
             .expect("fixture child materializes");
-            let [Effect::Create(child)] = children.as_slice() else {
-                panic!("fixture must produce one create");
+            let [child] = children.as_slice() else {
+                panic!("fixture must produce one child");
             };
             let mut unresolved_child = Resource::from_id(child.id.clone());
             unresolved_child.attributes = child.attributes.clone();
@@ -14423,6 +14425,7 @@ fn review_4283_deferred_requirements_apply_to_one_concrete_sibling() {
             .expand_deferred_replacements();
             let ctx = deferred_dispatch::PureMetaCtx {
                 existing: &existing,
+                declarations: &saved_effects,
                 ordinary_old: &[],
                 requirements: &HashMap::new(),
                 identity_inputs: deferred_dispatch::DeferredIdentityInputs {
@@ -14441,6 +14444,7 @@ fn review_4283_deferred_requirements_apply_to_one_concrete_sibling() {
                 else {
                     panic!("children must materialize");
                 };
+                let materialized = materialized.admitted;
                 let children = &materialized.effects()[existing.effects().len()..];
                 assert_eq!(children.len(), 2);
                 let graph = materialized
