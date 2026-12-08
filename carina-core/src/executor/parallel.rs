@@ -20,7 +20,10 @@ use super::basic::{
     count_actionable_effects, execute_basic_effect, prepare_basic_request, process_basic_result,
     refresh_pending_states, resolve_data_source,
 };
-use super::deferred_dispatch::{DeferredAnonymousIdentityGuard, PureMetaCtx};
+use super::deferred_dispatch::{
+    DeferredAnonymousIdentityGuard, DeferredChildAction, DeferredMaterialization, PureMetaCtx,
+    execute_deferred_takeover,
+};
 use super::input_discharge::ExecutionInputChecks;
 use super::provider_ready::ProviderPreparationContext;
 use super::replace::SingleEffectResult;
@@ -409,6 +412,9 @@ pub(super) async fn execute_effects_sequential<
     let mut prepared_requests: HashMap<usize, PreparedBasicRequest> = HashMap::new();
     let mut prepared_cohorts: HashMap<usize, super::input_discharge::PreparedCohort<S>> =
         HashMap::new();
+    let mut pending_missing_targets = HashMap::new();
+    let mut attempted_takeovers = HashSet::new();
+    let mut failed_takeover_gates = HashSet::new();
     let completed = AtomicUsize::new(0);
 
     let empty_resource_origins = HashMap::new();
@@ -420,6 +426,8 @@ pub(super) async fn execute_effects_sequential<
         .keys()
         .map(|id| id.as_inner().clone())
         .collect::<HashSet<_>>();
+    // Include desired identities from the executable schedule when checking
+    // anonymous deferred children for collisions.
     for effect in &effects {
         if matches!(
             effect,
@@ -697,7 +705,15 @@ pub(super) async fn execute_effects_sequential<
             };
             let (meta, prepared) = if let Some(cohort) = prepared_cohorts.remove(&idx) {
                 let (children, requests, _) = cohort.into_parts();
-                (PureMetaOutcome::Materialized(children), Some(requests))
+                let missing = pending_missing_targets.remove(&idx).unwrap_or_default();
+                (
+                    PureMetaOutcome::Materialized(DeferredMaterialization {
+                        admitted: children,
+                        takeovers: Vec::new(),
+                        missing,
+                    }),
+                    Some(requests),
+                )
             } else {
                 (
                     try_dispatch_pure_meta(&effect, &accumulated.result().bindings, &dispatch_ctx),
@@ -727,7 +743,12 @@ pub(super) async fn execute_effects_sequential<
                     completed_synchronous_dispatch = true;
                     break;
                 }
-                PureMetaOutcome::Materialized(combined) => {
+                PureMetaOutcome::Materialized(materialized) => {
+                    let DeferredMaterialization {
+                        admitted: combined,
+                        takeovers,
+                        missing,
+                    } = materialized;
                     let child_offset = admitted.effects().len();
                     let template = match &effect {
                         Effect::DeferredCreate(payload) => payload.template.as_ref(),
@@ -757,7 +778,49 @@ pub(super) async fn execute_effects_sequential<
                         completed_synchronous_dispatch = true;
                         break;
                     }
+                    if let Some(takeover) = takeovers
+                        .into_iter()
+                        .find(|action| !attempted_takeovers.contains(&action.resource().id))
+                    {
+                        // Run reads through the ordinary in-flight queue. Re-enter
+                        // expansion afterwards against the current admitted schedule,
+                        // rather than retaining a stale copy while other gates expand.
+                        let bindings = accumulated.result().bindings.clone();
+                        let current = accumulated.result().managed_current.clone();
+                        let completed = &completed;
+                        total += 1;
+                        in_flight.push_non_wait(idx, move |start| async move {
+                            let progress = ProgressInfo {
+                                completed: completed.fetch_add(1, Ordering::Relaxed) + 1,
+                                total,
+                            };
+                            let mut started =
+                                start.emit_started(observer, &takeover.effect(), progress);
+                            let now = Instant::now();
+                            let outcome = execute_deferred_takeover(
+                                &takeover,
+                                &bindings,
+                                &current,
+                                provider,
+                                shutdown,
+                                type_checks,
+                                |identifier| started.import_reading(identifier),
+                            )
+                            .await;
+                            (
+                                idx,
+                                SingleEffectResult::Takeover {
+                                    started,
+                                    action: Box::new(takeover),
+                                    outcome,
+                                    duration: now.elapsed(),
+                                },
+                            )
+                        });
+                        continue;
+                    }
                     if input_checks.needs_cohort_preparation(idx) {
+                        pending_missing_targets.insert(idx, missing);
                         let deletes = combined
                             .input_replacement_sites()
                             .into_iter()
@@ -797,6 +860,26 @@ pub(super) async fn execute_effects_sequential<
                         continue;
                     }
                     drop(failure_view);
+                    for failure in missing {
+                        record_effect_failure(
+                            &mut accumulated,
+                            observer,
+                            &effect,
+                            EffectFailureKind::deferred(failure),
+                            FailureEventContext {
+                                recovery: None,
+                                duration: std::time::Duration::ZERO,
+                                progress: ProgressInfo {
+                                    completed: completed.load(Ordering::Relaxed),
+                                    total,
+                                },
+                            },
+                        );
+                        failed_indices.insert(idx);
+                    }
+                    if failed_takeover_gates.remove(&idx) {
+                        failed_indices.insert(idx);
+                    }
                     accumulated.record_replacement_metadata(&combined);
                     if combined.effects().len() > child_offset {
                         total += count_actionable_effects(&combined.effects()[child_offset..]);
@@ -1270,6 +1353,65 @@ pub(super) async fn execute_effects_sequential<
                 }
                 Err(failure) => fail_preparation(finished_idx, finished_idx, failure),
             },
+            SingleEffectResult::Takeover {
+                started,
+                action,
+                outcome,
+                duration,
+            } => {
+                let resource = action.resource();
+                attempted_takeovers.insert(resource.id.clone());
+                match outcome {
+                    Ok(Some(state)) => {
+                        let attributes =
+                            crate::binding_index::SecretPreservingAttributes::from_provider_values(
+                                &resource.attributes,
+                                &state.attributes,
+                            );
+                        accumulated.mutate(|result| {
+                            result.success_count += 1;
+                            result.bindings.record_applied(
+                                resource.binding.as_ref().map(|binding| binding.as_str()),
+                                &attributes,
+                                &state,
+                                crate::binding_index::BindingCompleteness::Complete,
+                            );
+                            if let DeferredChildAction::Move { from, .. } = action.as_ref() {
+                                result.managed_current.remove(from.as_inner());
+                            }
+                            result.managed_current.insert(
+                                resource.id.clone(),
+                                crate::resource::Current::from_snapshot(state.clone()),
+                            );
+                            result.runtime_synthesized_resources.push(resource.clone());
+                        });
+                        let applied = match action.as_ref() {
+                            DeferredChildAction::Import { .. } => Applied::Imported(state.clone()),
+                            DeferredChildAction::Move { from, .. } => Applied::Moved {
+                                state: state.clone(),
+                                from: from.clone(),
+                            },
+                            DeferredChildAction::Create(_) => {
+                                unreachable!("gate executes only takeovers")
+                            }
+                        };
+                        accumulated.insert_published(resource.id.clone(), applied, &state);
+                        started.succeeded(Some(&state), duration);
+                    }
+                    Err(failure) => {
+                        started.failed(&mut accumulated, failure, duration);
+                        failed_takeover_gates.insert(finished_idx);
+                    }
+                    Ok(None) => {
+                        started.skipped(SKIP_REASON_CANCELLED);
+                        accumulated.mutate(|result| result.skip_count += 1);
+                        cancelled = true;
+                    }
+                }
+                // The gate still owns its remaining actions and create children.
+                dispatched.remove(&finished_idx);
+                completed_indices.remove(&finished_idx);
+            }
             SingleEffectResult::Basic(basic) => {
                 let completion = process_basic_result(
                     *basic,
@@ -1848,6 +1990,7 @@ mod tests {
                     ));
                 }
                 ExecutionEvent::Waiting { .. }
+                | ExecutionEvent::ImportReading { .. }
                 | ExecutionEvent::EffectStarted {
                     effect: _,
                     start: _,

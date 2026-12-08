@@ -721,7 +721,7 @@ impl<'a, S> PureMetaStep<'a, S> {
 
 pub(super) enum PureMetaOutcome<S> {
     NotPureMeta,
-    Materialized(crate::replacement::AdmittedReplacementEffects<S>),
+    Materialized(super::deferred_dispatch::DeferredMaterialization<S>),
     Failed(super::DeferredCreateFailure),
 }
 

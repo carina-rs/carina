@@ -884,3 +884,150 @@ fn pure_move_not_suppressed() {
         app.nodes[0].effect_label,
     );
 }
+
+fn deferred_child_takeover_plan() -> Plan {
+    let template = DeferredForExpression::new(
+        None, 1, "for (_, opt) in cert.records".into(),
+        carina_core::parser::DeferredForTarget::bound(absolute("rs")).unwrap(),
+        root_ref("cert", "records"), ForBinding::Indexed("_".into(), "opt".into()),
+        Resource::<carina_core::resource::ModuleSource, carina_core::resource::LoopSlot>::with_provider("aws", "route53.Record", "rs", None).with_absolute_binding(absolute("rs")),
+    );
+    let mut plan = Plan::new();
+    plan.add(Effect::DeferredCreate(crate::compiled_loop_fixture(
+        Box::new(template),
+    )));
+    let id = |address| {
+        carina_core::resource::ResolvedResourceId::with_provider_identity(
+            "aws",
+            "route53.Record",
+            address,
+            None,
+        )
+    };
+    plan.add(Effect::Move {
+        from: id("old"),
+        to: id("rs[0]"),
+        origin: None,
+    });
+    plan.add(Effect::Import {
+        id: id("rs[1]"),
+        identifier: Value::Concrete(ConcreteValue::String("existing-id".into())),
+    });
+    plan
+}
+
+#[test]
+fn deferred_child_moves_and_imports_remain_visible() {
+    let schemas = SchemaRegistry::new();
+    let plan = deferred_child_takeover_plan().admit(&schemas).unwrap();
+    assert_eq!(plan.effects().len(), 1);
+    let app = App::for_plan(&plan, &schemas);
+    assert_eq!(app.nodes.len(), 3);
+    assert!(
+        app.nodes
+            .iter()
+            .any(|node| node.name_part == "rs[0]" && node.symbol == "->")
+    );
+    assert!(
+        app.nodes
+            .iter()
+            .any(|node| node.name_part == "rs[1]" && node.symbol == "<-")
+    );
+    assert!(app.summary.contains("1 to import"), "{}", app.summary);
+    assert!(app.summary.contains("1 to move"), "{}", app.summary);
+}
+
+#[test]
+fn completed_reads_and_deferred_child_takeovers_select_their_own_details() {
+    use carina_core::data_source_value::{DataSourceValue, DataSourceValues};
+    use carina_core::resource::{DataSource, ResolvedDataSource, SnapshotState};
+    use carina_core::value::{ObservationInputs, ObservationState};
+    use crossterm::event::KeyCode;
+
+    let source = DataSource::with_provider("mock", "iam.Roles", "q", None);
+    let mut plan = Plan::new();
+    plan.add(Effect::Read {
+        resource: ResolvedDataSource::collect_resolved(vec![source.clone()])
+            .unwrap()
+            .pop()
+            .unwrap(),
+    });
+    for effect in deferred_child_takeover_plan().effects().iter().cloned() {
+        plan.add(effect);
+    }
+    let schemas = SchemaRegistry::new();
+    let plan = plan.admit(&schemas).unwrap();
+    assert_eq!(plan.effects().len(), 2);
+    let values = DataSourceValues::from_data_sources(&[source], |source| {
+        DataSourceValue::read(SnapshotState::existing(
+            source.id.clone(),
+            BTreeMap::from([(
+                "result".to_string(),
+                Value::Concrete(ConcreteValue::String("read-result".into())).to_snapshot(),
+            )]),
+        ))
+    });
+    let observations = ObservationState::empty_for_test()
+        .protect(ObservationInputs::Plan {
+            plan: &plan,
+            current: &HashMap::new(),
+            deleted: &HashMap::new(),
+            reads: values.observed_reads(),
+        })
+        .unwrap();
+    let historical = HistoricalDisplayAttributes::from_observations(&plan, &observations).unwrap();
+    let classified =
+        ClassifiedPlan::new(&plan, &values.into_executable().unwrap(), &historical).unwrap();
+    assert_eq!(classified.completed_reads()[0].index(), 0);
+    let (schemas, provider) = carina_core::provider::comparison_fixture_for_test(
+        &schemas,
+        plan.effects().iter().map(Effect::resource_id),
+    );
+    let mut app = App::new(
+        &classified,
+        &schemas,
+        &historical,
+        None,
+        &provider,
+        carina_core::detail_rows::DetailComparisons::RecordedEffects,
+        OtherChanges::Present,
+    )
+    .unwrap();
+    assert_eq!(app.nodes.len(), 5);
+    assert_eq!(app.visible_count(), 5);
+    assert_eq!(app.plan_summary.read, 0);
+
+    crate::handle_key(&mut app, KeyCode::Down);
+    let moved = app.selected_node().unwrap();
+    assert_eq!(moved.name_part, "rs[0]");
+    assert_eq!(moved.symbol, "->");
+    assert!(moved.detail_rows.is_empty());
+
+    crate::handle_key(&mut app, KeyCode::Down);
+    let imported = app.selected_node().unwrap();
+    assert_eq!(imported.name_part, "rs[1]");
+    assert_eq!(imported.symbol, "<-");
+    assert!(matches!(
+        imported.detail_rows.as_slice(),
+        [DetailRow::Attribute { key, value, .. }]
+            if key == "id" && value.plain() == "existing-id"
+    ));
+
+    crate::handle_key(&mut app, KeyCode::Down);
+    let group_index = app.selected_node_idx().unwrap();
+    let group = app.selected_node().unwrap();
+    assert_eq!(group.effect_label, "Data sources read during plan:");
+    assert!(group.detail_rows.is_empty());
+    assert_eq!(group.children.len(), 1);
+
+    crate::handle_key(&mut app, KeyCode::Down);
+    let read = app.selected_node().unwrap();
+    assert_eq!(read.name_part, "q");
+    assert_eq!(read.symbol, "<=");
+    assert_eq!(read.parent, Some(group_index));
+    assert!(matches!(
+        read.detail_rows.as_slice(),
+        [DetailRow::Attribute { key, value, .. }]
+            if key == "result" && value.plain() == "'read-result'"
+    ));
+}

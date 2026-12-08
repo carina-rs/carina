@@ -19,6 +19,37 @@ use crate::value::{
     RenderedValue, is_deferred_loop_marker_value, render_value_with_deferred_loop_label,
 };
 
+/// A presentation-only expansion of a plan. Child operations become visible
+/// rows here without entering the plan's independently executable effects.
+#[derive(Debug)]
+pub struct DisplayEffects<S, V: crate::resource::PlanValueKind = crate::resource::NoPlaceholder> {
+    actions: PlanActions<S, V>,
+    index_bound: usize,
+}
+
+impl<S: Clone, V: crate::resource::PlanValueKind> DisplayEffects<S, V> {
+    pub fn for_plan(plan: &ClassifiedPlan<S, V>) -> Self {
+        let deferred_child_ops = plan.deferred_child_display_ops();
+        let actions = plan.display_actions(&deferred_child_ops);
+        let index_bound = deferred_child_ops.index_bound();
+        Self {
+            actions,
+            index_bound,
+        }
+    }
+}
+
+impl<S, V: crate::resource::PlanValueKind> DisplayEffects<S, V> {
+    pub fn actions(&self) -> &PlanActions<S, V> {
+        &self.actions
+    }
+
+    /// Original effect storage plus payload rows, including completed-read gaps.
+    pub fn index_bound(&self) -> usize {
+        self.index_bound
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildRenderItem {
     Normal(usize),
@@ -318,24 +349,6 @@ impl DependencyGraph {
     }
 }
 
-/// Build the dependency graph from classified pending actions only.
-pub fn build_dependency_graph<S, V: crate::resource::PlanValueKind>(
-    plan: &ClassifiedPlan<S, V>,
-) -> DependencyGraph {
-    let effects = plan
-        .actions()
-        .indices()
-        .map(|index| {
-            (
-                index,
-                plan.protected_display_action_effect(index)
-                    .expect("classified action"),
-            )
-        })
-        .collect();
-    build_dependency_graph_from_indexed_effects(&effects, plan.replace_display_info())
-}
-
 pub(crate) fn build_raw_dependency_graph<S, V: crate::resource::PlanValueKind>(
     plan: &Plan<S, V>,
 ) -> DependencyGraph {
@@ -360,7 +373,7 @@ pub fn build_dependency_graph_from_actions<
 
 /// Build dependency graph maps from borrowed effect-like values.
 ///
-/// This is the same analysis as [`build_dependency_graph`], but permits
+/// This is the same analysis as [`build_dependency_graph_from_actions`], but permits
 /// display-only callers to append lightweight synthetic effects without
 /// cloning the plan or the values carried by its real effects.
 pub(crate) fn build_dependency_graph_from_effects<'a, E, S, V: crate::resource::PlanValueKind>(

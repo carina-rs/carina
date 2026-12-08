@@ -17,7 +17,9 @@ use carina_core::config_loader::load_configuration_with_config;
 use carina_core::data_source_value::DataSourceValue;
 use carina_core::detail_rows::HistoricalDisplayAttributes;
 use carina_core::differ::rebind_current_for_move;
-use carina_core::effect::{Effect, EffectGeneration, UnresolvedSavedEffect};
+#[cfg(any(test, feature = "test-utils"))]
+use carina_core::effect::Effect;
+use carina_core::effect::{EffectGeneration, UnresolvedSavedEffect};
 use carina_core::parser::{
     ExpandedBackendConfig as BackendConfig, ProviderConfig, ProviderContext,
     ResolvedProviderConfigs, SavedProviderConfigs, UpstreamState,
@@ -1841,6 +1843,13 @@ impl<S, V: PlanValueKind> PlanFileContents<S, Plan<S, V>, V> {
             .map(|config| ProviderInstanceKey::from(&config.loading_projection()))
             .collect::<BTreeSet<_>>();
         for effect in self.plan.effects() {
+            for id in effect
+                .deferred_child_ops()
+                .iter()
+                .flat_map(|operation| operation.resource_ids())
+            {
+                insert(&mut instances, id);
+            }
             match effect {
                 Effect::Read { resource } => insert(&mut instances, &resource.id),
                 Effect::Create(resource) => insert(&mut instances, &resource.id),
@@ -1942,6 +1951,13 @@ impl UnresolvedPlanFileContents {
 
         let mut references = BTreeSet::new();
         for effect in self.plan.effects() {
+            for id in effect
+                .deferred_child_ops()
+                .iter()
+                .flat_map(|operation| operation.resource_ids())
+            {
+                insert(&mut references, id, SchemaKind::Resource);
+            }
             match effect {
                 UnresolvedSavedEffect::Read { resource } => {
                     insert(&mut references, &resource.id, SchemaKind::DataSource);
@@ -2025,6 +2041,13 @@ impl UnresolvedPlanFileContents {
             .map(|config| ProviderInstanceKey::from(&config.loading_projection()))
             .collect::<BTreeSet<_>>();
         for effect in self.plan.effects() {
+            for id in effect
+                .deferred_child_ops()
+                .iter()
+                .flat_map(|operation| operation.resource_ids())
+            {
+                insert(&mut instances, id);
+            }
             match effect {
                 UnresolvedSavedEffect::Read { resource } => insert(&mut instances, &resource.id),
                 UnresolvedSavedEffect::Create(resource)
@@ -2087,7 +2110,7 @@ impl UnresolvedPlanFileContents {
 }
 
 impl PlanFile {
-    pub const CURRENT_VERSION: u32 = 48;
+    pub const CURRENT_VERSION: u32 = 49;
 
     #[cfg(test)]
     pub(crate) fn decode_for_test(self) -> DecodedPlanFile {
@@ -2561,6 +2584,11 @@ impl PlanFile {
 
         for (index, effect) in self.plan.effects().iter().enumerate() {
             let location = format!("plan.effects[{index}]");
+            for (child_index, operation) in effect.deferred_child_ops().iter().enumerate() {
+                for id in operation.resource_ids() {
+                    require_identity(id, &format!("{location}.takeovers[{child_index}]"))?;
+                }
+            }
             match effect {
                 UnresolvedSavedEffect::Read { resource } => {
                     require_identity(&resource.id, &location)?
@@ -3081,24 +3109,8 @@ pub(crate) struct MovedOrigins {
 impl MovedOrigins {
     pub(crate) fn from_plan<S, V: PlanValueKind>(plan: &Plan<S, V>) -> Self {
         let by_destination = plan
-            .effects()
-            .iter()
-            .filter_map(|effect| match effect {
-                Effect::Move { from, to, .. } => {
-                    Some((to.as_inner().clone(), from.as_inner().clone()))
-                }
-                Effect::Read { .. }
-                | Effect::Create(_)
-                | Effect::ResumeCreate { .. }
-                | Effect::Update { .. }
-                | Effect::Delete { .. }
-                | Effect::Import { .. }
-                | Effect::Remove { .. }
-                | Effect::ReleaseListKeys { .. }
-                | Effect::Wait { .. }
-                | Effect::DeferredCreate(_)
-                | Effect::DeferredReplace(_) => None,
-            })
+            .move_authorities()
+            .map(|movement| (movement.to().clone(), movement.from().clone()))
             .collect();
         Self { by_destination }
     }
@@ -3107,22 +3119,8 @@ impl MovedOrigins {
         let by_destination = plan
             .effects()
             .iter()
-            .filter_map(|effect| match effect {
-                UnresolvedSavedEffect::Move { from, to, .. } => {
-                    Some((to.as_inner().clone(), from.as_inner().clone()))
-                }
-                UnresolvedSavedEffect::Read { .. }
-                | UnresolvedSavedEffect::Create(_)
-                | UnresolvedSavedEffect::ResumeCreate { .. }
-                | UnresolvedSavedEffect::Update { .. }
-                | UnresolvedSavedEffect::Delete { .. }
-                | UnresolvedSavedEffect::Import { .. }
-                | UnresolvedSavedEffect::Remove { .. }
-                | UnresolvedSavedEffect::ReleaseListKeys { .. }
-                | UnresolvedSavedEffect::Wait { .. }
-                | UnresolvedSavedEffect::DeferredCreate(_)
-                | UnresolvedSavedEffect::DeferredReplace(_) => None,
-            })
+            .flat_map(UnresolvedSavedEffect::move_authorities)
+            .map(|movement| (movement.to().clone(), movement.from().clone()))
             .collect();
         Self { by_destination }
     }

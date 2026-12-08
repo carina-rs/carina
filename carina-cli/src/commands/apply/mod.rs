@@ -3402,10 +3402,7 @@ fn import_identifiers_from_current_config<S, V: PlanValueKind>(
 ) -> Result<HashMap<ResourceId, Value>, carina_core::resolver::ResolutionError> {
     let mut identifiers = HashMap::new();
     let bindings = bootstrap_resolved_bindings(parsed);
-    for effect in plan.effects() {
-        let carina_core::effect::Effect::Import { id, .. } = effect else {
-            continue;
-        };
+    for (id, _) in plan.import_identifiers() {
         if let Some(value) = parsed.state_blocks.iter().find_map(|block| match block {
             carina_core::parser::StateBlock::Import {
                 to,

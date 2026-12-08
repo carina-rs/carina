@@ -7069,8 +7069,12 @@ fn bucket_resource(name: &str) -> Resource {
     Resource::with_provider("awscc", "s3.Bucket", test_identity(name), None)
 }
 
-fn resolved_desired_ids(resources: &[Resource]) -> ResolvedDesiredIds {
-    ResolvedDesiredIds::from_resources(resources).expect("test desired identities must be resolved")
+fn resolved_desired_addresses<'a>(
+    resources: &[Resource],
+    deferred_for: &'a carina_core::parser::ResolvedDeferredForExpressions,
+) -> ResolvedDesiredAddresses<'a> {
+    ResolvedDesiredAddresses::from_resources(resources, deferred_for)
+        .expect("test desired identities must be resolved")
 }
 
 fn bucket_state_file(names: &[&str]) -> carina_state::state::StateFile {
@@ -7649,7 +7653,10 @@ fn test_plan_fails_on_two_moves_to_same_target() {
 
     assert_collision_contains(
         validate_plan_time_state_block_collisions(
-            &resolved_desired_ids(&desired),
+            &resolved_desired_addresses(
+                &desired,
+                &carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]),
+            ),
             &moved_pairs,
             &crate::test_support::empty_state_block_targets(),
             &state_file,
@@ -7669,7 +7676,10 @@ fn test_plan_fails_on_two_moves_from_same_source() {
 
     assert_collision_contains(
         validate_plan_time_state_block_collisions(
-            &resolved_desired_ids(&desired),
+            &resolved_desired_addresses(
+                &desired,
+                &carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]),
+            ),
             &moved_pairs,
             &crate::test_support::empty_state_block_targets(),
             &state_file,
@@ -7736,13 +7746,87 @@ fn test_plan_fails_on_removed_from_colliding_with_desired() {
 
     assert_collision_contains(
         validate_plan_time_state_block_collisions(
-            &resolved_desired_ids(&desired),
+            &resolved_desired_addresses(
+                &desired,
+                &carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]),
+            ),
             &[],
             &resolution.targets,
             &state_file,
         ),
         "removed block from awscc.ec2.SubnetRouteTableAssociation awscc_ec2_subnet_route_table_association_aaaaaaaa collides with desired resource awscc.ec2.SubnetRouteTableAssociation awscc_ec2_subnet_route_table_association_aaaaaaaa",
     );
+}
+
+#[test]
+fn test_plan_removed_deferred_child_collision_matches_binding_and_route() {
+    for (binding, address, collision) in [
+        ("rs", "rs[0]", true),
+        ("rs", "rs.a", true),
+        ("rs", "rs['a.b']", true),
+        ("r.rs", "r.rs[0]", true),
+        ("r.rs", "r.rs.a", true),
+        ("rs", "rs", false),
+        ("rs", "rs_other[0]", false),
+        ("rs", "rs[0][1]", false),
+        ("rs", "rs.a.value", false),
+        ("rs", "r.rs[0]", false),
+        ("r.rs", "rs[0]", false),
+    ] {
+        let deferred_for =
+            carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([
+                carina_core::parser::DeferredForExpression::new(
+                    None,
+                    1,
+                    "for (_, item) in producer.strings".to_string(),
+                    carina_core::parser::DeferredForTarget::bound(absolute_binding(binding))
+                        .expect("fixture binding is valid"),
+                    root_resource_ref("producer", "strings"),
+                    carina_core::parser::ForBinding::Indexed("_".into(), "item".to_string()),
+                    Resource::with_provider(
+                        "mock",
+                        "test.resource",
+                        "pending",
+                        Some("primary".to_string()),
+                    ),
+                ),
+            ]);
+        let desired = resolved_desired_addresses(&[], &deferred_for);
+        for (provider, resource_type, instance, same_route) in [
+            ("mock", "test.resource", Some("primary"), true),
+            ("other", "test.resource", Some("primary"), false),
+            ("mock", "other.resource", Some("primary"), false),
+            ("mock", "test.resource", Some("secondary"), false),
+            ("mock", "test.resource", None, false),
+        ] {
+            let blocks = vec![StateBlock::Removed {
+                from: StateBlockAddress::new(provider, resource_type, address),
+            }];
+            let mut state = StateFile::new();
+            let mut row = ResourceState::new(resource_type, address, provider);
+            row.directives.provider_instance = instance.map(str::to_string);
+            state.upsert_resource(row).expect("valid fixture state");
+            let state_file = Some(state);
+            let targets =
+                resolve_state_blocks(&blocks, &state_file, &[], &SchemaRegistry::new()).targets;
+            let result =
+                validate_plan_time_state_block_collisions(&desired, &[], &targets, &state_file);
+            if collision && same_route {
+                let error = result.expect_err("a deferred child cannot also be removed");
+                let AppError::Validation(message) = error else {
+                    panic!("expected a validation error, got {error:?}");
+                };
+                assert_eq!(
+                    message,
+                    format!(
+                        "removed block from mock.test.resource {address} collides with desired resource mock.test.resource {address}: applying this plan would both upsert and clean up the same resource id"
+                    ),
+                );
+            } else {
+                result.expect("an unrelated address or provider route must not collide");
+            }
+        }
+    }
 }
 
 #[test]
@@ -7753,7 +7837,10 @@ fn test_plan_fails_on_move_onto_occupied_state_entry() {
 
     assert_collision_contains(
         validate_plan_time_state_block_collisions(
-            &resolved_desired_ids(&desired),
+            &resolved_desired_addresses(
+                &desired,
+                &carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]),
+            ),
             &moved_pairs,
             &crate::test_support::empty_state_block_targets(),
             &state_file,
@@ -7791,7 +7878,10 @@ fn test_plan_allows_from_absent_to_present_idempotent_noop() {
     );
 
     validate_plan_time_state_block_collisions(
-        &resolved_desired_ids(&desired),
+        &resolved_desired_addresses(
+            &desired,
+            &carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]),
+        ),
         &moved_pairs,
         &crate::test_support::empty_state_block_targets(),
         &state_file,
@@ -7809,7 +7899,10 @@ fn test_plan_fails_on_synthesized_rename_colliding_with_moved_to() {
 
     assert_collision_contains(
         validate_plan_time_state_block_collisions(
-            &resolved_desired_ids(&desired),
+            &resolved_desired_addresses(
+                &desired,
+                &carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]),
+            ),
             &moved_pairs,
             &crate::test_support::empty_state_block_targets(),
             &state_file,
@@ -7826,7 +7919,10 @@ fn test_plan_fails_on_orphan_self_move() {
 
     assert_collision_contains(
         validate_plan_time_state_block_collisions(
-            &resolved_desired_ids(&desired),
+            &resolved_desired_addresses(
+                &desired,
+                &carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]),
+            ),
             &moved_pairs,
             &crate::test_support::empty_state_block_targets(),
             &state_file,
@@ -7846,7 +7942,10 @@ fn test_plan_fails_on_rotation_shape() {
 
     assert_collision_contains(
         validate_plan_time_state_block_collisions(
-            &resolved_desired_ids(&desired),
+            &resolved_desired_addresses(
+                &desired,
+                &carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]),
+            ),
             &moved_pairs,
             &crate::test_support::empty_state_block_targets(),
             &state_file,
@@ -12155,11 +12254,14 @@ fn late_anonymous_identity_resolution_reports_all_typed_identity_errors() {
     };
     let comparison_provider =
         comparison_provider_for_resources(ctx.schemas(), resources.resources());
+    let deferred_for =
+        carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]);
 
     let result = reconcile_late_anonymous_identities(
         &ctx,
         LateAnonymousIdentityInputs {
             resources: &mut resources,
+            deferred_for: &deferred_for,
             addressed: &mut addressed,
             data_sources: &[],
             state_file: None,
@@ -12211,11 +12313,14 @@ fn late_anonymous_identity_resolution_reports_all_unavailable_provider_schemas()
     };
     let comparison_provider =
         comparison_provider_for_resources(ctx.schemas(), resources.resources());
+    let deferred_for =
+        carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]);
 
     let result = reconcile_late_anonymous_identities(
         &ctx,
         LateAnonymousIdentityInputs {
             resources: &mut resources,
+            deferred_for: &deferred_for,
             addressed: &mut addressed,
             data_sources: &[],
             state_file: None,
@@ -12354,11 +12459,14 @@ fn late_anonymous_reconciliation_sees_early_move_target_and_leaves_other_orphan(
     assert!(addressed.orphans.contains_key(other_orphan_id.as_inner()));
     let comparison_provider =
         comparison_provider_for_resources(ctx.schemas(), resources.resources());
+    let deferred_for =
+        carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]);
 
     reconcile_late_anonymous_identities(
         &ctx,
         LateAnonymousIdentityInputs {
             resources: &mut resources,
+            deferred_for: &deferred_for,
             addressed: &mut addressed,
             data_sources: &[],
             state_file: Some(&state_file),
@@ -12472,11 +12580,14 @@ fn late_anonymous_reconciliation_composes_from_projected_source_to_new_hash() {
     let late_id = ResolvedResourceId::new(resources.resources()[0].id.clone());
     let comparison_provider =
         comparison_provider_for_resources(ctx.schemas(), resources.resources());
+    let deferred_for =
+        carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]);
 
     reconcile_late_anonymous_identities(
         &ctx,
         LateAnonymousIdentityInputs {
             resources: &mut resources,
+            deferred_for: &deferred_for,
             addressed: &mut addressed,
             data_sources: &[],
             state_file: Some(&state_file),
@@ -12586,11 +12697,14 @@ fn late_anonymous_identity_reconciliation_moves_deferred_legacy_row() {
     let claims = StateBlockClaims::empty();
     let comparison_provider =
         comparison_provider_for_resources(ctx.schemas(), resources.resources());
+    let deferred_for =
+        carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]);
 
     reconcile_late_anonymous_identities(
         &ctx,
         LateAnonymousIdentityInputs {
             resources: &mut resources,
+            deferred_for: &deferred_for,
             addressed: &mut addressed,
             data_sources: &[],
             state_file: Some(&state_file),
@@ -12992,7 +13106,10 @@ fn deferred_template_binding_match_requires_single_numeric_index() {
     ));
 }
 
-async fn plan_deferred_for_with_state_block(state_block: &str, keep_other_child: bool) -> Plan {
+async fn plan_deferred_for_with_state_block(
+    state_block: &str,
+    keep_other_child: bool,
+) -> Result<Plan, AppError> {
     use carina_core::parser::ProviderContext;
 
     let source = format!(
@@ -13075,8 +13192,7 @@ let records = for (_, opt) in cert.domain_validation_options {{
         &targets,
         crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
     )
-    .await
-    .expect("state blocks and the retained loop must plan together");
+    .await?;
     let plan = planned.into_context_for_test().plan;
     assert!(plan.errors().is_empty(), "{:#?}", plan.errors());
     assert_eq!(plan.effects().len(), 3, "{:#?}", plan.effects());
@@ -13138,27 +13254,28 @@ let records = for (_, opt) in cert.domain_validation_options {{
         "deferred effects must follow state-block effects: {:#?}",
         plan.effects()
     );
-    plan.as_plan().clone()
+    Ok(plan.as_plan().clone())
 }
 
 #[tokio::test]
-async fn removed_block_suppresses_child_delete_before_deferred_emission() {
+async fn removed_block_deferred_child_collision_is_rejected_before_deferred_emission() {
     for keep_other_child in [false, true] {
-        let plan = plan_deferred_for_with_state_block(
+        let result = plan_deferred_for_with_state_block(
             r#"removed { from = aws.route53.RecordSet "records[0]" }"#,
             keep_other_child,
         )
         .await;
-        assert!(
-            matches!(&plan.effects()[1], Effect::Remove { id } if id.identity().as_str() == "records[0]")
+        assert_collision_contains(
+            result.map(|_| ()),
+            "removed block from aws.route53.RecordSet records[0] collides with desired resource aws.route53.RecordSet records[0]: applying this plan would both upsert and clean up the same resource id",
         );
     }
 }
 
 #[tokio::test]
-async fn moved_block_suppresses_child_delete_before_deferred_emission() {
+async fn moved_source_deferred_child_collision_is_rejected_before_deferred_emission() {
     for keep_other_child in [false, true] {
-        let plan = plan_deferred_for_with_state_block(
+        let result = plan_deferred_for_with_state_block(
             r#"moved {
                 from = aws.route53.RecordSet "records[0]"
                 to = aws.route53.RecordSet "retired"
@@ -13166,8 +13283,10 @@ async fn moved_block_suppresses_child_delete_before_deferred_emission() {
             keep_other_child,
         )
         .await;
-        assert!(matches!(&plan.effects()[1], Effect::Move { from, to, .. }
-            if from.identity().as_str() == "records[0]" && to.identity().as_str() == "retired"));
+        assert_collision_contains(
+            result.map(|_| ()),
+            "moved/rename pair from aws.route53.RecordSet records[0] collides with a desired resource: applying this plan would both upsert and clean up the same resource id",
+        );
     }
 }
 

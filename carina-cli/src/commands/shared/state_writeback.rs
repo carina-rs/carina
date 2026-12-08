@@ -1252,6 +1252,7 @@ fn replacement_create_result<'upsert, 'resource, S>(
             | Applied::CreateInFlight(_)
             | Applied::CreateOutcomeUnknown(_)
             | Applied::Imported(_)
+            | Applied::Moved { .. }
             | Applied::DataSource(_)
             | Applied::WaitSnapshot(_),
         ) => ReplacementCreateResult::Absent,
@@ -1544,6 +1545,10 @@ fn decompose_with_moved_origins<'a, S>(
             }
             Applied::CreateEnded => wb.add_clear_current(resource.resolved_id()),
             Applied::Imported(state) => wb.add_upsert(resource, UpsertSource::Imported(state)),
+            Applied::Moved { state, from } => {
+                wb.add_upsert(resource, UpsertSource::CurrentPresent(state))?;
+                wb.add_moved_from_row(from.clone())
+            }
             Applied::DataSource(_state) | Applied::WaitSnapshot(_state) => Ok(()),
         }
     }
@@ -1990,8 +1995,8 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         state.release_list_keys(release, keyed.key_field())?;
     }
 
-    for effect in plan.effects() {
-        if let Some(authority) = effect.move_authority() {
+    for authority in plan.move_authorities() {
+        if writeback.moved_from_rows.contains(authority.from()) {
             state.complete_resource_move(authority)?;
         }
     }

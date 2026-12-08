@@ -17,6 +17,12 @@ pub(super) enum SingleEffectResult<'a, S> {
     Materialized {
         outcome: Result<super::input_discharge::PreparedCohort<S>, super::EffectFailureKind>,
     },
+    Takeover {
+        started: StartedEffect<'a, S>,
+        action: Box<super::deferred_dispatch::DeferredChildAction<S>>,
+        outcome: Result<Option<SnapshotState>, super::EffectFailureKind>,
+        duration: Duration,
+    },
     /// Create/Update/Delete completed (wraps BasicEffectResult)
     Basic(Box<StartedBasicEffectResult<'a, S>>),
     ReadNoOp,

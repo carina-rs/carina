@@ -28,6 +28,19 @@ pub(super) struct DeferredIdentityInputs<'a> {
 /// upstream state.
 #[derive(Debug)]
 pub enum DeferredCreateFailure {
+    /// Multiple state operations address one child. The last operation keeps
+    /// ownership; each earlier operation is reported without being applied.
+    ConflictingTakeover {
+        id: ResourceId,
+        kept: DeferredChildOperation,
+        dropped: DeferredChildOperation,
+    },
+    /// Expansion completed without producing the addressed child. Other
+    /// materialized children may still apply and must be checkpointed.
+    MissingTarget {
+        id: ResourceId,
+        operation: DeferredChildOperation,
+    },
     Replacement {
         error: crate::replacement::ReplacementAdmissionError,
     },
@@ -102,6 +115,194 @@ pub enum DeferredCreateFailure {
         id: ResourceId,
         occupied_by: AnonymousIdentityCollisionSource,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredChildOperation {
+    Move,
+    Import,
+}
+
+impl std::fmt::Display for DeferredChildOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Move => "move",
+            Self::Import => "import",
+        })
+    }
+}
+
+/// Exactly one action is chosen for each materialized child. In particular,
+/// takeover children never enter replacement admission as Creates.
+pub(super) enum DeferredChildAction<S> {
+    Create(crate::resource::ResolvedResource<S>),
+    Move {
+        resource: Box<crate::resource::ResolvedResource<S>>,
+        from: crate::resource::ResolvedResourceId,
+        origin: Option<crate::resource::LoopElementOrigin>,
+    },
+    Import {
+        resource: crate::resource::ResolvedResource<S>,
+        identifier: Value,
+    },
+}
+
+impl<S: Clone> DeferredChildAction<S> {
+    pub(super) fn resource(&self) -> &crate::resource::ResolvedResource<S> {
+        match self {
+            Self::Create(resource) | Self::Import { resource, .. } => resource,
+            Self::Move { resource, .. } => resource,
+        }
+    }
+
+    pub(super) fn effect(&self) -> Effect<S> {
+        match self {
+            Self::Create(resource) => Effect::Create(resource.clone()),
+            Self::Move {
+                resource,
+                from,
+                origin,
+            } => Effect::Move {
+                from: from.clone(),
+                to: resource.resolved_id(),
+                origin: origin.clone(),
+            },
+            Self::Import {
+                resource,
+                identifier,
+            } => Effect::Import {
+                id: resource.resolved_id(),
+                identifier: identifier.clone(),
+            },
+        }
+    }
+}
+
+/// The gate executes takeovers before releasing its remaining create children.
+/// `None` means shutdown interrupted the read, so no ownership was transferred.
+pub(super) async fn execute_deferred_takeover<S: Clone>(
+    action: &DeferredChildAction<S>,
+    bindings: &ResolvedBindings,
+    current: &std::collections::HashMap<ResourceId, crate::resource::Current>,
+    provider: &dyn crate::provider::HostProvider,
+    shutdown: &crate::shutdown::ShutdownToken,
+    type_checks: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+    on_read: impl FnOnce(&str),
+) -> Result<Option<crate::resource::SnapshotState>, super::EffectFailureKind> {
+    use super::{EffectFailureKind, ImportOutcome, execute_import};
+
+    match action {
+        DeferredChildAction::Create(_) => unreachable!("only takeovers execute at the gate"),
+        DeferredChildAction::Move { resource, from, .. } => {
+            // Live and saved-plan planning project moved rows to their target.
+            // Core callers can also supply the unprojected source row.
+            let Some(crate::resource::Current::Present(present)) = current
+                .get(&resource.id)
+                .or_else(|| current.get(from.as_inner()))
+            else {
+                return Err(EffectFailureKind::message(format!(
+                    "move from {from} to {} was not applied: source state is unavailable",
+                    resource.id
+                )));
+            };
+            let mut state = present.state().clone();
+            state.id = resource.id.clone();
+            Ok(Some(state))
+        }
+        DeferredChildAction::Import {
+            resource,
+            identifier,
+        } => {
+            let identifier =
+                match crate::resolver::resolve_ref_value_status(identifier, bindings, type_checks)
+                    .map_err(|error| {
+                    EffectFailureKind::execution_with_context(
+                        "Import identifier resolution failed",
+                        error,
+                    )
+                })? {
+                    crate::resolver::ValueResolution::Present(value)
+                    | crate::resolver::ValueResolution::Unknown(value) => value,
+                    // Let the shared import boundary diagnose an unresolved
+                    // identifier, including an absent reference.
+                    crate::resolver::ValueResolution::Absent(_) => identifier.clone(),
+                };
+            match execute_import(
+                &resource.resolved_id(),
+                &identifier,
+                provider,
+                shutdown,
+                on_read,
+            )
+            .await
+            {
+                ImportOutcome::Imported(state) => Ok(Some(state)),
+                ImportOutcome::Failed(failure) => Err(failure),
+                ImportOutcome::Interrupted => Ok(None),
+            }
+        }
+    }
+}
+
+pub(super) struct DeferredMaterialization<S> {
+    pub(super) admitted: crate::replacement::AdmittedReplacementEffects<S>,
+    pub(super) takeovers: Vec<DeferredChildAction<S>>,
+    pub(super) missing: Vec<DeferredCreateFailure>,
+}
+
+pub(super) fn pair_deferred_children<S: Clone>(
+    children: Vec<crate::resource::ResolvedResource<S>>,
+    takeovers: &[crate::effect::DeferredChildOp],
+) -> (Vec<DeferredChildAction<S>>, Vec<DeferredCreateFailure>) {
+    use crate::effect::DeferredChildOp;
+    let mut pending = takeovers.iter().map(Some).collect::<Vec<_>>();
+    let mut by_target = takeovers
+        .iter()
+        .enumerate()
+        .map(|(index, operation)| (operation.target(), index))
+        .collect::<std::collections::HashMap<_, _>>();
+    let operation_kind = |operation: &DeferredChildOp| match operation {
+        DeferredChildOp::Move { .. } => DeferredChildOperation::Move,
+        DeferredChildOp::Import { .. } => DeferredChildOperation::Import,
+    };
+    let mut failures = Vec::new();
+    for (index, operation) in takeovers.iter().enumerate() {
+        let kept = by_target[operation.target()];
+        if index != kept {
+            pending[index] = None;
+            failures.push(DeferredCreateFailure::ConflictingTakeover {
+                id: operation.target().as_inner().clone(),
+                kept: operation_kind(&takeovers[kept]),
+                dropped: operation_kind(operation),
+            });
+        }
+    }
+    let actions = children
+        .into_iter()
+        .map(|resource| {
+            let Some(index) = by_target.remove(&resource.resolved_id()) else {
+                return DeferredChildAction::Create(resource);
+            };
+            match pending[index].take().expect("one operation per child") {
+                DeferredChildOp::Move { from, origin, .. } => DeferredChildAction::Move {
+                    resource: Box::new(resource),
+                    from: from.clone(),
+                    origin: origin.as_deref().cloned(),
+                },
+                DeferredChildOp::Import { identifier, .. } => DeferredChildAction::Import {
+                    resource,
+                    identifier: identifier.clone(),
+                },
+            }
+        })
+        .collect();
+    failures.extend(pending.into_iter().flatten().map(|operation| {
+        DeferredCreateFailure::MissingTarget {
+            id: operation.target().as_inner().clone(),
+            operation: operation_kind(operation),
+        }
+    }));
+    (actions, failures)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +386,20 @@ impl DeferredAnonymousIdentityGuard {
 impl std::fmt::Display for DeferredCreateFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ConflictingTakeover { id, kept, dropped } => {
+                let article = match kept {
+                    DeferredChildOperation::Move => "a",
+                    DeferredChildOperation::Import => "an",
+                };
+                write!(
+                    formatter,
+                    "deferred-for child {id} already has {article} {kept}; conflicting {dropped} was not applied"
+                )
+            }
+            Self::MissingTarget { id, operation } => write!(
+                formatter,
+                "deferred-for expansion did not produce child {id}; {operation} was not applied"
+            ),
             DeferredCreateFailure::Replacement { error } => match &error.required_by {
                 Some(dependents) => write!(formatter, "{}", dependents.diagnostic("")),
                 None => formatter.write_str("replacement admission failed"),
@@ -361,6 +576,7 @@ fn source_location(file: Option<&str>, line: usize) -> String {
 impl std::error::Error for DeferredCreateFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::ConflictingTakeover { .. } | Self::MissingTarget { .. } => None,
             Self::Replacement { error } => Some(error),
             Self::ValueAccess { error } => Some(error),
             Self::Directives { error } => Some(error),
@@ -464,9 +680,9 @@ fn require_deferred_iterable<'a, S, D>(
     }
 }
 
-/// Materialize `Effect::Create` children for a deferred-for template using the
+/// Materialize resources for a deferred-for template using the
 /// runtime values published under every binding referenced by the iterable.
-/// Each create resource retains its authored attribute slots through
+/// Each resource retains its authored attribute slots through
 /// anonymous identity computation and dependency materialization.
 pub(super) fn materialize_deferred_create<
     S: Clone + crate::resource::AnonymousIdentityModuleSource,
@@ -475,7 +691,7 @@ pub(super) fn materialize_deferred_create<
     dependencies: &crate::resource::DeferredDependencyTemplate,
     bindings: &ResolvedBindings,
     identity_inputs: &DeferredIdentityInputs<'_>,
-) -> Result<Vec<Effect<S>>, DeferredCreateFailure> {
+) -> Result<Vec<crate::resource::ResolvedResource<S>>, DeferredCreateFailure> {
     let expression = template.header.split_once(" in ").map_or_else(
         || crate::value::format_value(&template.iterable),
         |(_, iterable)| iterable.to_owned(),
@@ -698,7 +914,6 @@ pub(super) fn materialize_deferred_create<
         .map(|resource| {
             dependencies
                 .materialize(resource, identity_inputs.schemas)
-                .map(Effect::Create)
                 .map_err(|error| DeferredCreateFailure::ResolveResource { error })
         })
         .collect()
@@ -783,8 +998,9 @@ pub(super) struct PureMetaCtx<'a, S> {
     pub(super) requirements: &'a crate::replacement::CreateFirstRequirements,
 }
 
-/// Dispatch a DeferredCreate meta-effect by materializing its runtime
-/// `Effect::Create` children or returning the typed materialization failure.
+/// Pair materialized children with their owned state operations, then admit
+/// only the children selected for creation. Pairing failures accompany the
+/// remaining work so their failure does not discard successful sibling writes.
 pub(super) fn dispatch_deferred_create<
     S: Clone + crate::resource::AnonymousIdentityModuleSource,
 >(
@@ -793,17 +1009,31 @@ pub(super) fn dispatch_deferred_create<
     dependencies: &crate::resource::DeferredDependencyTemplate,
     bindings: &ResolvedBindings,
     ctx: &PureMetaCtx<'_, S>,
-) -> Result<crate::replacement::AdmittedReplacementEffects<S>, DeferredCreateFailure> {
+) -> Result<DeferredMaterialization<S>, DeferredCreateFailure> {
     let children =
         materialize_deferred_create(template, dependencies, bindings, &ctx.identity_inputs)?;
-    admit_materialized(
+    let (actions, missing) = pair_deferred_children(children, effect.deferred_child_ops());
+    let mut creates = Vec::new();
+    let mut takeovers = Vec::new();
+    for action in actions {
+        match action {
+            DeferredChildAction::Create(resource) => creates.push(Effect::Create(resource)),
+            takeover => takeovers.push(takeover),
+        }
+    }
+    let admitted = admit_materialized(
         effect,
-        children,
+        creates,
         ctx.identity_inputs.schemas,
         ctx.ordinary_old,
         ctx.requirements,
         ctx.existing,
-    )
+    )?;
+    Ok(DeferredMaterialization {
+        admitted,
+        takeovers,
+        missing,
+    })
 }
 
 #[cfg(test)]
@@ -842,6 +1072,7 @@ mod tests {
             .compile_deferred_for(template.clone())
             .expect("fixture loop dependencies");
         materialize_deferred_create(&template, &descriptor, bindings, identity)
+            .map(|resources| resources.into_iter().map(Effect::Create).collect())
     }
 
     fn coalesced_template() -> ExpandedDeferredForExpression {

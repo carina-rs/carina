@@ -138,10 +138,15 @@ impl<S: Clone, P: PlanValueKind> EffectWithSource<S, P> {
                 interval: *interval,
                 explicit_dependencies: explicit_dependencies.clone(),
             },
-            Effect::DeferredCreate(payload) => Effect::DeferredCreate(DeferredCreatePayload::new(
-                Box::new(template(&payload.template)?),
-                payload.dependency_template.clone(),
-            )),
+            Effect::DeferredCreate(payload) => Effect::DeferredCreate(DeferredCreatePayload {
+                template: Box::new(template(&payload.template)?),
+                dependency_template: payload.dependency_template.clone(),
+                takeovers: payload
+                    .takeovers
+                    .iter()
+                    .map(|operation| operation.try_map_value_stage(&mut import))
+                    .collect::<Result<_, _>>()?,
+            }),
             Effect::DeferredReplace(payload) => {
                 let mapped = Box::new(template(&payload.template)?);
                 Effect::DeferredReplace(Box::new(DeferredReplacePayload {
@@ -149,6 +154,11 @@ impl<S: Clone, P: PlanValueKind> EffectWithSource<S, P> {
                     preview: None,
                     required_children: payload.required_children.clone(),
                     dependency_template: payload.dependency_template.clone(),
+                    takeovers: payload
+                        .takeovers
+                        .iter()
+                        .map(|operation| operation.try_map_value_stage(&mut import))
+                        .collect::<Result<_, _>>()?,
                 }))
             }
         })

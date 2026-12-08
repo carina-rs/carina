@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::data_source_value::{ExecutableDataSourceValue, ExecutableDataSourceValues};
 use crate::detail_rows::{DetailLevel, DetailRow, HistoricalDisplayAttributes};
+use crate::effect::DeferredChildOp;
 use crate::input_rules::InputCheckedPlan;
 use crate::plan::{AdmittedPlan, Plan, PlanSummary, ReplaceDisplayInfo};
 use crate::provider::{HostError, HostResult};
@@ -97,6 +98,33 @@ impl<S, V: PlanValueKind> Index<usize> for PlanActions<S, V> {
     type Output = PlanAction<S, V>;
     fn index(&self, index: usize) -> &Self::Output {
         &self.0[&index]
+    }
+}
+
+/// Shared display indices for payload takeovers, after all execution effects
+/// (including completed-read gaps).
+pub(crate) struct DeferredChildDisplayOps<'a, V: PlanValueKind> {
+    operations: BTreeMap<usize, &'a DeferredChildOp<V>>,
+    effect_index_bound: usize,
+}
+
+impl<'a, V: PlanValueKind> DeferredChildDisplayOps<'a, V> {
+    pub(crate) fn indexed(&self) -> impl Iterator<Item = (usize, &'a DeferredChildOp<V>)> + '_ {
+        self.operations
+            .iter()
+            .map(|(index, operation)| (*index, *operation))
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<&'a DeferredChildOp<V>> {
+        self.operations.get(&index).copied()
+    }
+
+    pub(crate) fn takeover_count(&self) -> usize {
+        self.operations.len()
+    }
+
+    pub(crate) fn index_bound(&self) -> usize {
+        self.effect_index_bound + self.takeover_count()
     }
 }
 
@@ -227,6 +255,24 @@ impl<S: Clone, V: PlanValueKind> ClassifiedPlan<S, V> {
         })
     }
 
+    /// Expand payload takeovers only for display, preserving execution indices
+    /// and leaving completed reads outside the action collection.
+    pub(crate) fn display_actions(
+        &self,
+        deferred_child_ops: &DeferredChildDisplayOps<'_, V>,
+    ) -> PlanActions<S, V> {
+        let mut actions = self.actions.0.clone();
+        for (index, operation) in deferred_child_ops.indexed() {
+            let action::Projection::Action(action) =
+                PlanAction::project(operation.display_effect())
+            else {
+                unreachable!("deferred child takeovers are actions");
+            };
+            actions.insert(index, *action);
+        }
+        PlanActions(actions)
+    }
+
     /// Protected historical products can be replaced without reclassifying
     /// timing. This is used by saved display and existing fixture history.
     pub(crate) fn with_history(&self, historical: &HistoricalDisplayAttributes) -> Self {
@@ -333,6 +379,18 @@ impl<S, V: PlanValueKind> ClassifiedPlan<S, V> {
     pub fn effect_index_bound(&self) -> usize {
         self.plan.effects().len()
     }
+    pub(crate) fn deferred_child_display_ops(&self) -> DeferredChildDisplayOps<'_, V> {
+        let effect_index_bound = self.effect_index_bound();
+        DeferredChildDisplayOps {
+            operations: self
+                .plan
+                .deferred_child_ops()
+                .enumerate()
+                .map(|(offset, operation)| (effect_index_bound + offset, operation))
+                .collect(),
+            effect_index_bound,
+        }
+    }
     pub fn historical(&self) -> &HistoricalDisplayAttributes {
         &self.historical
     }
@@ -434,14 +492,6 @@ impl<S, V: PlanValueKind> ClassifiedPlan<S, V> {
         self.actions
             .get(index)
             .map(|_action| &self.execution.effects()[index])
-    }
-    pub(crate) fn protected_display_action_effect(
-        &self,
-        index: usize,
-    ) -> Option<&crate::effect::Effect<S, V>> {
-        self.actions
-            .get(index)
-            .map(|_action| &self.plan.effects()[index])
     }
     pub(crate) fn pending_rows(&self, index: usize) -> &[DetailRow] {
         self.pending_rows

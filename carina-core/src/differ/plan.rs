@@ -267,6 +267,7 @@ impl PendingCascadePlan {
         } = self;
         complete(&mut crate::planning_state::PlanFinalization { plan: &mut plan });
         add_deferred_create_effects(&mut plan, deferred);
+        plan.own_deferred_child_ops();
         prepare_plan_replacements(&mut plan, &registry);
         let analysis = plan.dependency_analysis(desired_ids);
         let analysis = match analysis {
