@@ -5823,15 +5823,16 @@ fn test_merge_default_tags_prevents_false_diff() {
         HashMap::new();
     prev_explicit.insert(
         resource.id.clone(),
-        carina_core::explicit::ExplicitFieldsView::new(
-            &carina_core::explicit::ExplicitFields::Struct {
+        carina_core::explicit::StoredExplicit::from_records_for_test(
+            carina_core::explicit::ExplicitFields::Struct {
                 children: std::collections::HashMap::from([(
                     "tags".to_string(),
                     carina_core::explicit::ExplicitFields::Leaf,
                 )]),
             },
             None,
-        ),
+        )
+        .view(),
     );
 
     // Without host merging, the desired resource has no tags,

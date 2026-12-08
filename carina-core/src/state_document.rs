@@ -1,5 +1,5 @@
 //! The shared state-document decoder used by state loading and observation authority.
-use crate::explicit::{ExplicitFields, PendingPaths, PendingRemovals};
+use crate::explicit::{ExplicitFields, PendingPaths, PendingRemovals, StoredExplicit};
 use crate::name_override::NameOverride;
 use crate::provider::{
     AppliedIdentifier, InFlightCreate, NestedWriteOnlyRecord, PersistedAttributes,
@@ -326,16 +326,8 @@ pub struct DecodedResourceState {
     /// Permanent name overrides from create_before_destroy with non-renameable attributes.
     /// Maps attribute name to the temporary cloud-side name and the DSL value recorded with it.
     pub name_overrides: HashMap<String, NameOverride>,
-    /// Tree of fields the user explicitly wrote in their `.crn` for
-    /// this resource. Used by the differ both to detect attribute
-    /// removals and to project actual-state through the authoring
-    /// shape so server-side default fields the user never wrote stop
-    /// appearing as spurious removals (refs awscc#206).
-    ///
-    /// Writes rebuild this tree from authored values using an aligned builder.
-    pub explicit: ExplicitFields,
-    /// Unconfirmed removal paths, rooted at the resource attributes.
-    pub pending_removals: Option<PendingRemovals>,
+    /// Authored fields and unconfirmed removals decoded as one record.
+    pub stored_explicit: StoredExplicit,
     /// The binding name for this resource (from `let` bindings in DSL).
     /// Stored so orphan Delete effects can have tree structure.
     pub binding: Option<AbsoluteBindingAddress>,
@@ -481,8 +473,10 @@ impl<'de> Deserialize<'de> for DecodedResourceState {
             directives: encoded.directives,
             prefixes: encoded.prefixes,
             name_overrides: encoded.name_overrides,
-            explicit: encoded.explicit,
-            pending_removals: encoded.pending_removals,
+            stored_explicit: StoredExplicit::from_decoded_records(
+                encoded.explicit,
+                encoded.pending_removals,
+            ),
             binding: encoded.binding,
             dependency_bindings,
         })

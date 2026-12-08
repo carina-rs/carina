@@ -7,8 +7,8 @@ use carina_core::differ::{ComparisonContext, Orphan, ReferenceEquality};
 use carina_core::effect::{MoveAuthority, ReleaseListKeysEffect};
 use carina_core::executor::{AcceptedRequest, AcceptedRequestKind};
 use carina_core::explicit::{
-    self, DesiredAuthoringBasis, ExplicitFields, ExplicitFieldsView, PendingRemovals,
-    PriorStoredAuthoring, StoredExplicit,
+    self, DesiredAuthoringBasis, ExplicitFields, ExplicitFieldsView, PriorStoredAuthoring,
+    StoredExplicit,
 };
 use carina_core::name_override::NameOverrideSource;
 pub use carina_core::name_override::{ApplyDecision, NameOverride, should_apply_override};
@@ -1495,7 +1495,9 @@ impl StateFile {
     pub fn build_explicit(&self) -> HashMap<ResourceId, ExplicitFieldsView> {
         let mut result = HashMap::new();
         for rs in &self.resources {
-            if !is_empty_explicit(&rs.explicit) || rs.pending_removals.is_some() {
+            if !is_empty_explicit(rs.stored_explicit.explicit())
+                || rs.stored_explicit.pending_removals().is_some()
+            {
                 let id = Self::id_for_resource_state(rs);
                 result.insert(id, rs.explicit_view());
             }
@@ -1849,56 +1851,10 @@ impl StateFile {
             )));
         };
 
-        let mut authoring_record = StoredExplicit {
-            explicit: row.explicit.clone(),
-            pending_removals: row.pending_removals.clone(),
-        };
-        let ExplicitFields::Struct { children } = &mut authoring_record.explicit else {
-            unreachable!("the reader view has a struct root");
-        };
-        let Some(authoring) = children.get_mut(attribute) else {
-            return Ok(());
-        };
-
-        if !matches!(authoring, ExplicitFields::ListElements { .. }) {
-            let element_authoring = match authoring.clone() {
-                ExplicitFields::List { element } => *element,
-                ExplicitFields::Unrecorded => ExplicitFields::Unrecorded,
-                ExplicitFields::Leaf | ExplicitFields::Struct { .. } => authoring.clone(),
-                ExplicitFields::ListElements { .. } => unreachable!("matched above"),
-            };
-            *authoring = ExplicitFields::ListElements {
-                elements: vec![element_authoring; stored_elements.len()],
-            };
-        }
-        let ExplicitFields::ListElements { elements } = authoring else {
-            unreachable!("normalized to ListElements")
-        };
-        if elements.len() != stored_elements.len() {
-            return Err(BackendError::InvalidState(format!(
-                "cannot release keyed list entries for {id}.{attribute}: authoring record has {} elements but stored list has {}",
-                elements.len(),
-                stored_elements.len(),
-            )));
-        }
-
-        let released = release
-            .keys()
-            .iter()
-            .map(|key| key.key())
-            .collect::<HashSet<_>>();
-        for (stored, explicit) in stored_elements.iter().zip(elements.iter_mut()) {
-            let Value::Concrete(ConcreteValue::Map(fields)) = stored else {
-                continue;
-            };
-            let Some(Value::Concrete(ConcreteValue::String(key))) = fields.get(key_field.as_str())
-            else {
-                continue;
-            };
-            if released.contains(key.expose_plaintext()) {
-                *explicit = ExplicitFields::Unrecorded;
-            }
-        }
+        let mut authoring_record = row.stored_explicit.clone();
+        authoring_record
+            .release_list_keys(release, key_field, &stored_elements)
+            .map_err(BackendError::InvalidState)?;
         self.resources[position].set_stored_explicit(authoring_record);
         Ok(())
     }
@@ -2207,13 +2163,13 @@ impl DeposedInstance {
 /// ```compile_fail,E0616
 /// use carina_state::state::ResourceState;
 /// let state = ResourceState::new("mock.test.resource", "example", "mock");
-/// let _ = &state.explicit;
+/// let _ = &state.stored_explicit.explicit;
 /// ```
 ///
 /// ```compile_fail,E0616
 /// use carina_state::state::ResourceState;
 /// let state = ResourceState::new("mock.test.resource", "example", "mock");
-/// let _ = &state.pending_removals;
+/// let _ = &state.stored_explicit.pending_removals;
 /// ```
 #[derive(Debug, Clone, Serialize)]
 pub struct ResourceState {
@@ -2242,18 +2198,10 @@ pub struct ResourceState {
     /// Maps attribute name to the temporary cloud-side name and the DSL value recorded with it.
     #[serde(default)]
     pub name_overrides: HashMap<String, NameOverride>,
-    /// Tree of fields the user explicitly wrote in their `.crn` for
-    /// this resource. Used by the differ both to detect attribute
-    /// removals and to project actual-state through the authoring
-    /// shape so server-side default fields the user never wrote stop
-    /// appearing as spurious removals (refs awscc#206).
-    ///
-    /// Writes rebuild the tree from authored values using an aligned builder.
-    #[serde(default, skip_serializing_if = "is_empty_explicit")]
-    explicit: ExplicitFields,
-    /// Unconfirmed removals, without list indices.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending_removals: Option<PendingRemovals>,
+    /// Authored fields and pending removals are always installed together.
+    /// Flattening preserves the v22 `explicit` and `pending_removals` fields.
+    #[serde(flatten)]
+    stored_explicit: StoredExplicit,
     /// The binding name for this resource (from `let` bindings in DSL).
     /// Stored so orphan Delete effects can have tree structure.
     #[serde(default)]
@@ -2302,23 +2250,19 @@ impl<'de> Deserialize<'de> for ResourceState {
 impl ResourceState {
     /// Read authored fields and pending removals as one comparison view.
     pub fn explicit_view(&self) -> ExplicitFieldsView {
-        ExplicitFieldsView::new(&self.explicit, self.pending_removals.as_ref())
+        self.stored_explicit.view()
     }
 
     /// Install both records produced by the authoring writer.
     fn set_stored_explicit(&mut self, authoring: StoredExplicit) {
-        self.explicit = authoring.explicit;
-        self.pending_removals = authoring.pending_removals;
+        self.stored_explicit = authoring;
     }
 
     /// Inspect the raw persisted records in tests.
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
     pub fn stored_explicit_for_test(&self) -> StoredExplicit {
-        StoredExplicit {
-            explicit: self.explicit.clone(),
-            pending_removals: self.pending_removals.clone(),
-        }
+        self.stored_explicit.clone()
     }
 
     /// Install fixture authoring records without exposing a production writer.
@@ -2342,8 +2286,7 @@ impl ResourceState {
             directives: row.directives,
             prefixes: row.prefixes,
             name_overrides: row.name_overrides,
-            explicit: row.explicit,
-            pending_removals: row.pending_removals,
+            stored_explicit: row.stored_explicit,
             binding: row.binding,
             dependency_bindings: row.dependency_bindings,
             deposed: row
@@ -2446,10 +2389,7 @@ impl RefreshableResourceState<'_> {
         // An orphan has no desired resource from which to rebuild authoring
         // metadata. Preserve the prior record, conservatively discarding only
         // stored-index alignment that a provider refresh may have invalidated.
-        refreshed.set_stored_explicit(StoredExplicit {
-            explicit: explicit::demote_list_elements_to_union(&source.explicit),
-            pending_removals: source.pending_removals.clone(),
-        });
+        refreshed.stored_explicit.demote_list_elements_to_union();
         Ok(refreshed)
     }
 }
@@ -2574,7 +2514,7 @@ impl ResourceState {
             && self.directives.depends_on.is_empty()
             && self.prefixes.is_empty()
             && self.name_overrides.is_empty()
-            && is_empty_explicit(&self.explicit)
+            && is_empty_explicit(self.stored_explicit.explicit())
             && self.binding.is_none()
             && self.dependency_bindings.is_empty()
     }
@@ -2749,8 +2689,7 @@ impl ResourceState {
             directives: PersistedDirectives::default(),
             prefixes: Default::default(),
             name_overrides: HashMap::new(),
-            explicit: ExplicitFields::default(),
-            pending_removals: None,
+            stored_explicit: StoredExplicit::for_new_row(),
             binding: None,
             dependency_bindings: PersistedDestroyDependencies::default(),
         }
@@ -3033,8 +2972,8 @@ impl ResourceState {
                 .zip(prior_stored_attributes.as_ref())
                 .map(|(existing, attributes)| PriorStoredAuthoring {
                     attributes,
-                    explicit: &existing.explicit,
-                    pending_removals: existing.pending_removals.as_ref(),
+                    explicit: existing.stored_explicit.explicit(),
+                    pending_removals: existing.stored_explicit.pending_removals(),
                 });
         let authoring = explicit::build_from_resource_for_stored_values(
             resource,
@@ -3293,17 +3232,13 @@ impl ResourceState {
                     // pending removals, so preserve every known prior field.
                     // Only a legacy unknown record can be safely seeded from
                     // the desired resource.
-                    if matches!(row.explicit, ExplicitFields::Unrecorded) {
-                        row.set_stored_explicit(StoredExplicit {
-                            explicit: explicit::build_from_read_resource_for_stored_values(
-                                resource,
-                                &BTreeMap::<String, SnapshotValue>::new(),
-                                schema,
-                                comparison,
-                            ),
-                            pending_removals: row.pending_removals.clone(),
-                        });
-                    }
+                    row.stored_explicit
+                        .seed_unrecorded_from_read_resource_for_stored_values(
+                            resource,
+                            &BTreeMap::<String, SnapshotValue>::new(),
+                            schema,
+                            comparison,
+                        );
                     return Ok(row);
                 }
                 (pending.clone(), None)

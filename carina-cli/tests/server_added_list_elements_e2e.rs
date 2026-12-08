@@ -197,7 +197,8 @@ fn server_added_list_elements_converge_after_apply_and_managed_refresh() {
         .first()
         .expect("applied state row")
         .clone();
-    let ExplicitFields::Struct { children } = &row.stored_explicit_for_test().explicit else {
+    let ExplicitFields::Struct { children } = &row.stored_explicit_for_test().explicit().clone()
+    else {
         panic!("expected resource Struct authoring record");
     };
     let ExplicitFields::ListElements { elements } = &children["target_group_attributes"] else {
@@ -214,8 +215,10 @@ fn server_added_list_elements_converge_after_apply_and_managed_refresh() {
 
     scenario.refresh();
     let refreshed = scenario.state();
-    let ExplicitFields::Struct { children } =
-        &refreshed.resources()[0].stored_explicit_for_test().explicit
+    let ExplicitFields::Struct { children } = &refreshed.resources()[0]
+        .stored_explicit_for_test()
+        .explicit()
+        .clone()
     else {
         panic!("expected refreshed resource Struct authoring record");
     };
@@ -255,8 +258,10 @@ fn server_added_list_elements_show_authored_removal() {
     scenario.refresh();
 
     let refreshed = scenario.state();
-    let ExplicitFields::Struct { children } =
-        &refreshed.resources()[0].stored_explicit_for_test().explicit
+    let ExplicitFields::Struct { children } = &refreshed.resources()[0]
+        .stored_explicit_for_test()
+        .explicit()
+        .clone()
     else {
         panic!("expected refreshed resource Struct authoring record");
     };
@@ -294,7 +299,8 @@ fn server_added_list_elements_keep_unmatched_out_of_band_addition_visible() {
 
     let refreshed = scenario.state();
     let row = &refreshed.resources()[0];
-    let ExplicitFields::Struct { children } = &row.stored_explicit_for_test().explicit else {
+    let ExplicitFields::Struct { children } = &row.stored_explicit_for_test().explicit().clone()
+    else {
         panic!("expected refreshed resource Struct authoring record");
     };
     let ExplicitFields::ListElements { elements } = &children["target_group_attributes"] else {
@@ -336,7 +342,8 @@ fn server_added_list_elements_saved_plan_update_carries_unsent_list_authoring() 
 
     let refreshed = scenario.state();
     let row = &refreshed.resources()[0];
-    let ExplicitFields::Struct { children } = &row.stored_explicit_for_test().explicit else {
+    let ExplicitFields::Struct { children } = &row.stored_explicit_for_test().explicit().clone()
+    else {
         panic!("expected refreshed resource Struct authoring record");
     };
     let ExplicitFields::ListElements { elements } = &children["target_group_attributes"] else {

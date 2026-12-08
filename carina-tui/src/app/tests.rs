@@ -262,7 +262,8 @@ fn whole_value_list_uses_whole_value_detail_row() {
     .unwrap();
     let prev_explicit = HashMap::from([(
         id.clone(),
-        carina_core::explicit::ExplicitFieldsView::new(&authored, Some(&pending)),
+        carina_core::explicit::StoredExplicit::from_records_for_test(authored, Some(pending))
+            .view(),
     )]);
 
     let rule_type = AttributeType::list(AttributeType::struct_(

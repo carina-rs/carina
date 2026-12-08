@@ -2437,7 +2437,7 @@ async fn apply_concrete_plan_reference_reresolves_without_widening_equivalent_pa
 
 #[tokio::test]
 async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn() {
-    use crate::explicit::{ExplicitFieldsView, ExplicitFieldsViewNode};
+    use crate::explicit::ExplicitFieldsViewNode;
     use crate::schema::{AttributeType, StructField};
     let mut fixture = Fixture::new(
         string("unused"),
@@ -2511,7 +2511,7 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
             )
         })
         .expect("authoring comparison must succeed");
-    let carried = ExplicitFieldsView::new(&carried.explicit, carried.pending_removals.as_ref());
+    let carried = carried.view();
     let ExplicitFieldsViewNode::Struct { children } = carried.node else {
         panic!("resource authoring")
     };
@@ -2545,7 +2545,7 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
             )
         })
         .expect("authoring comparison must succeed");
-    let fallback = ExplicitFieldsView::new(&fallback.explicit, fallback.pending_removals.as_ref());
+    let fallback = fallback.view();
     let ExplicitFieldsViewNode::Struct { children } = fallback.node else {
         panic!("resource authoring")
     };

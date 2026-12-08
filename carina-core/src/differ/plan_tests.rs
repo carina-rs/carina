@@ -2524,7 +2524,7 @@ fn unchanged_dsl_after_writeback_pairs_raw_saved_list_without_phantom_removal() 
         None,
         &super::exact_comparison_context_for_tests(),
     );
-    let prior = ExplicitFieldsView::new(&prior.explicit, prior.pending_removals.as_ref());
+    let prior = prior.view();
     let ExplicitFieldsViewNode::Struct { children } = &prior.node else {
         panic!("expected resource-root Struct");
     };

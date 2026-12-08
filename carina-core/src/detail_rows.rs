@@ -5987,13 +5987,13 @@ mod tests {
         let carried = crate::explicit::build_carried_from_resource_for_stored_values(
             &desired,
             &stored,
-            &prior.explicit,
-            prior.pending_removals.as_ref(),
+            prior.explicit(),
+            prior.pending_removals(),
             &stored,
             None,
             &crate::differ::exact_comparison_context_for_tests(),
         );
-        let carried = ExplicitFieldsView::new(&carried.explicit, carried.pending_removals.as_ref());
+        let carried = carried.view();
         let ExplicitFieldsViewNode::Struct { children } = &carried.node else {
             panic!("expected carried root Struct");
         };
