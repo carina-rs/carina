@@ -205,6 +205,77 @@ fn missing_deferred_child_preserves_sibling_actions_and_reports_unapplied_operat
 }
 
 #[test]
+fn takeover_conflicts_keep_the_last_operation() {
+    for (dropped, kept) in [
+        (DeferredChildOperation::Import, DeferredChildOperation::Move),
+        (DeferredChildOperation::Move, DeferredChildOperation::Import),
+    ] {
+        for produced in [true, false] {
+            let mut plan = Plan::new();
+            plan.add(fixture_gate());
+            plan.add(state_operation(dropped, child(0).resolved_id()));
+            plan.add(state_operation(kept, child(0).resolved_id()));
+            let admitted = plan.admit(&managed_schemas()).unwrap();
+            let operations = admitted.deferred_child_ops().cloned().collect::<Vec<_>>();
+            let children = if produced { vec![child(0)] } else { vec![] };
+            let (actions, failures) = pair_deferred_children(children, &operations);
+            if produced {
+                assert_eq!(actions.len(), 1);
+                assert!(matches!(
+                    (kept, &actions[0]),
+                    (
+                        DeferredChildOperation::Move,
+                        DeferredChildAction::Move { .. }
+                    ) | (
+                        DeferredChildOperation::Import,
+                        DeferredChildAction::Import { .. }
+                    )
+                ));
+            } else {
+                assert!(actions.is_empty());
+            }
+            let conflict = failures
+                .iter()
+                .find(|failure| !matches!(failure, DeferredCreateFailure::MissingTarget { .. }))
+                .unwrap_or_else(|| {
+                    panic!("duplicate takeovers must be a distinct typed failure: {failures:?}")
+                });
+            assert!(matches!(
+                conflict,
+                DeferredCreateFailure::ConflictingTakeover { id, kept: actual_kept, dropped: actual_dropped }
+                    if id == &child(0).id && *actual_kept == kept && *actual_dropped == dropped
+            ));
+            let message = conflict.to_string();
+            let article = match kept {
+                DeferredChildOperation::Move => "a",
+                DeferredChildOperation::Import => "an",
+            };
+            assert!(
+                message.contains(&format!(
+                    "child {} already has {article} {kept}",
+                    child(0).id
+                )),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("{dropped} was not applied")),
+                "{message}"
+            );
+            assert_eq!(failures.len(), if produced { 1 } else { 2 });
+            assert_eq!(
+                failures
+                    .iter()
+                    .filter(|failure| matches!(failure,
+                        DeferredCreateFailure::MissingTarget { operation, .. } if *operation == kept
+                    ))
+                    .count(),
+                usize::from(!produced),
+            );
+        }
+    }
+}
+
+#[test]
 fn deferred_child_plan_takeovers_round_trip_in_both_payloads() {
     use crate::effect::{DeferredReplaceDelete, DeferredReplacePayload, NonEmptyDeletes};
     for replace in [false, true] {
@@ -681,4 +752,138 @@ async fn import_in_flight_read_drains_until_cleanup_priority() {
     assert!(futures::poll!(&mut read).is_pending());
     trigger.prioritize_cleanup();
     assert!(matches!(read.await, ImportOutcome::Interrupted));
+}
+
+#[tokio::test]
+async fn deferred_takeover_import_shutdown_preserves_ownership_and_checkpoints() {
+    let mut cert = cert_state_for_deferred_replace_deadlock(managed_id("cert").as_inner());
+    let Some(crate::resource::Value::Concrete(crate::resource::ConcreteValue::List(options))) =
+        cert.attributes.get_mut("domain_validation_options")
+    else {
+        panic!("certificate fixture must have iterable options");
+    };
+    options.push(options[0].clone());
+    let mut bindings = ResolvedBindings::default();
+    bindings.set_with_completeness(
+        "cert",
+        cert.attributes
+            .iter()
+            .map(|(key, value)| (key.clone(), value.to_value_at("fixture").unwrap()))
+            .collect::<HashMap<_, _>>(),
+        BindingValueSource::Upstream,
+        BindingCompleteness::Complete,
+    );
+    let old = State::existing(managed_id("old").into_inner(), HashMap::new())
+        .with_identifier("moved-from-id");
+    let imported = State::existing(managed_id("already_imported").into_inner(), HashMap::new())
+        .with_identifier("managed-import-id");
+    let current = [cert, old, imported]
+        .into_iter()
+        .map(|state| {
+            (
+                state.id.clone(),
+                crate::resource::Current::from_snapshot(state),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    // The producer has completed before this execution; only the takeovers run.
+    let graph = crate::resolved_graph::resolve_expanded_graph(
+        crate::parser::ExpandedParsedFile {
+            upstream_states: vec![crate::parser::UpstreamState {
+                binding: absolute_binding("cert"),
+                source: "upstream".into(),
+            }],
+            ..Default::default()
+        }
+        .into(),
+    )
+    .unwrap();
+    let (template, dependencies) = graph
+        .compile_deferred_for(takeover_template("validation_records"))
+        .unwrap();
+    let mut plan = Plan::new();
+    plan.add(Effect::DeferredCreate(
+        crate::effect::DeferredCreatePayload::new(Box::new(template), dependencies),
+    ));
+    plan.add(state_operation(
+        DeferredChildOperation::Import,
+        child(0).resolved_id(),
+    ));
+    plan.add(state_operation(
+        DeferredChildOperation::Move,
+        child(1).resolved_id(),
+    ));
+    let schemas = managed_schemas();
+    let checked = crate::input_rules::FinalizedPlan::new(plan)
+        .check_inputs(&schemas, &current)
+        .expect("pending takeover fixture plan");
+    let checkpoints = Arc::new(Mutex::new(Vec::new()));
+    let observer = MockObserver::new();
+    let input = ExecutionInput {
+        provider_context: crate::parser::ProviderContext::clone(
+            &crate::parser::LoadedProviderContext::empty_for_test(),
+        ),
+        plan: &checked,
+        provider_check_inputs: ProviderCheckInputs::Authored,
+        compositions: &[],
+        bindings,
+        managed_current: current.clone(),
+        data_source_values: ExecutableDataSourceValues::empty(),
+        normalizer: &NoopNormalizer,
+        provider_configs: &crate::test_utils::resolved_provider_configs(&[]),
+        factories: &[],
+        schemas: &schemas,
+        parallelism: NonZeroUsize::new(1).unwrap(),
+        precompleted_success_count: 0,
+        checkpoint_sink: ExecutionCheckpointSink::new({
+            let checkpoints = Arc::clone(&checkpoints);
+            move |snapshot| checkpoints.lock().unwrap().push(snapshot)
+        }),
+    };
+    let (trigger, shutdown) = shutdown_channel();
+    let mut execution = Box::pin(execute_plan(
+        &PendingRefreshProvider,
+        input,
+        &observer,
+        shutdown,
+    ));
+    assert!(
+        futures::poll!(&mut execution).is_pending(),
+        "{:?}",
+        observer.events()
+    );
+    assert!(
+        observer
+            .events()
+            .iter()
+            .any(|event| event == &format!("import_reading:{}:existing-id", child(0).id)),
+        "{:?}",
+        observer.events()
+    );
+    trigger.request_graceful_shutdown();
+    assert!(futures::poll!(&mut execution).is_pending());
+    trigger.prioritize_cleanup();
+    let ExecutionOutcome::Cancelled(result) = execution.await else {
+        panic!("cleanup-priority takeover must be cancelled");
+    };
+    assert_eq!(result.failure_count(), 0, "{:?}", observer.events());
+    assert_eq!(result.success_count, 0);
+    assert!(result.applied_states.is_empty());
+    assert!(result.runtime_synthesized_resources.is_empty());
+    assert_eq!(result.managed_current, current);
+    assert!(
+        observer
+            .events()
+            .iter()
+            .any(|event| event.starts_with(&format!("skipped:{}:", child(0).id))),
+        "the interrupted read must return Ok(None): {:?}",
+        observer.events()
+    );
+    let checkpoints = checkpoints.lock().unwrap();
+    assert!(!checkpoints.is_empty());
+    for checkpoint in checkpoints.iter() {
+        assert!(checkpoint.applied_states.is_empty());
+        assert!(checkpoint.runtime_synthesized_resources.is_empty());
+        assert_eq!(checkpoint.managed_current, current);
+    }
 }

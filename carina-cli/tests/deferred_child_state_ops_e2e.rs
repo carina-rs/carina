@@ -154,25 +154,27 @@ impl Scenario {
                 );
                 identifier(row(&self.state(), "old")).to_owned()
             }
-            Operation::Import => {
-                // Create a real external object with the same mock store, then
-                // discard its managing state without deleting the object.
-                let mut seed = Self::new();
-                seed.mock_state = self.mock_state.clone();
-                seed.write(
-                    "main.crn",
-                    "let external = mock.test.resource { name = 'a' }\n",
-                );
-                assert_success(
-                    "create external object to import",
-                    &seed.carina(&["apply", ".", "--auto-approve"]),
-                );
-                let identifier = identifier(row(&seed.state(), "external")).to_owned();
-                fs::remove_file(seed.project.join("carina.state.json"))
-                    .expect("discard external object's managing state");
-                identifier
-            }
+            Operation::Import => self.prepare_external_object("a"),
         }
+    }
+
+    fn prepare_external_object(&self, name: &str) -> String {
+        // Create a real external object with the same mock store, then
+        // discard its managing state without deleting the object.
+        let mut seed = Self::new();
+        seed.mock_state = self.mock_state.clone();
+        seed.write(
+            "main.crn",
+            &format!("let external = mock.test.resource {{ name = '{name}' }}\n"),
+        );
+        assert_success(
+            "create external object to import",
+            &seed.carina(&["apply", ".", "--auto-approve"]),
+        );
+        let identifier = identifier(row(&seed.state(), "external")).to_owned();
+        fs::remove_file(seed.project.join("carina.state.json"))
+            .expect("discard external object's managing state");
+        identifier
     }
 
     fn state_op(&self, operation: Operation, target: &str, identifier: &str) {
@@ -728,6 +730,178 @@ fn saved_plan_import_takes_over_deferred_child() {
 }
 
 #[test]
+fn saved_plan_moved_takes_over_module_deferred_child() {
+    assert_takeover(LoopShape::Module, Operation::Move, ApplyMode::SavedPlan);
+}
+
+#[test]
+fn saved_plan_import_takes_over_module_deferred_child() {
+    assert_takeover(LoopShape::Module, Operation::Import, ApplyMode::SavedPlan);
+}
+
+#[test]
+fn conflicting_move_and_import_keep_move_and_report_unapplied_import() {
+    let scenario = Scenario::new();
+    let moved_identifier = scenario.prepare_object(Operation::Move);
+    let imported_identifier = scenario.prepare_object(Operation::Import);
+    scenario.deferred_loop(LoopShape::Positional);
+    scenario.state_op(Operation::Move, "rs[0]", &moved_identifier);
+    scenario.state_op(Operation::Import, "rs[0]", &imported_identifier);
+    let plan = assert_success(
+        "plan conflicting child takeovers",
+        &scenario.plan(ApplyMode::Live, GENERATED_STRINGS),
+    );
+    assert_pending(&plan, LoopShape::Positional);
+    scenario.clear_operations();
+
+    let apply = scenario.apply(ApplyMode::Live, GENERATED_STRINGS);
+    let text = output_text(&apply);
+    assert!(!apply.status.success(), "{text}");
+    let state = scenario.state();
+    assert_eq!(rows(&state).len(), 3, "{state:#}\n{text}");
+    assert_eq!(identifier(row(&state, "rs[0]")), moved_identifier);
+    assert_eq!(row(&state, "rs[1]")["current"]["attributes"]["name"], "b");
+    assert!(find_row(&state, "old").is_none(), "{state:#}");
+    let objects = scenario.objects();
+    assert_eq!(objects.len(), 4, "{objects:#?}");
+    assert_eq!(objects[&imported_identifier]["name"], "a");
+    let mut owned = rows(&state).iter().map(identifier).collect::<BTreeSet<_>>();
+    owned.insert(&imported_identifier);
+    assert_eq!(owned, objects.keys().map(String::as_str).collect());
+    let operations = scenario.operations();
+    assert!(
+        !operations.contains(&"create test.resource.rs[0]".into()),
+        "{operations:?}"
+    );
+    assert!(
+        !operations.contains(&"read test.resource.rs[0]".into()),
+        "{operations:?}"
+    );
+    assert_line_ends_with(&text, &Operation::Move.applied_line("rs[0]"));
+    assert!(
+        text.contains("child mock.test.resource.rs[0] already has a move")
+            && text.contains("import was not applied")
+            && !text.contains("did not produce child"),
+        "the produced child has conflicting takeovers:\n{text}",
+    );
+}
+
+#[test]
+fn failed_takeover_import_reports_interpolated_identifier() {
+    let scenario = Scenario::new();
+    scenario.deferred_loop(LoopShape::Positional);
+    scenario.write(
+        "import.crn",
+        r#"import {
+  to = mock.test.resource 'rs[0]'
+  id = "${producer.generated_strings[0]}-id"
+}
+"#,
+    );
+    let plan = assert_success(
+        "plan interpolated child import",
+        &scenario.plan(ApplyMode::Live, GENERATED_STRINGS),
+    );
+    assert_pending(&plan, LoopShape::Positional);
+    scenario.clear_operations();
+
+    let apply = scenario.apply(ApplyMode::Live, GENERATED_STRINGS);
+    let text = output_text(&apply);
+    assert!(!apply.status.success(), "{text}");
+    assert_line_ends_with(&text, "<- Importing mock.test.resource.rs[0] (id: a-id)...");
+    assert!(
+        scenario
+            .operations()
+            .contains(&"read test.resource.rs[0]".into())
+    );
+    assert!(
+        !scenario
+            .operations()
+            .contains(&"create test.resource.rs[0]".into())
+    );
+    let state = scenario.state();
+    row(&state, "producer");
+    assert!(find_row(&state, "rs[0]").is_none(), "{state:#}");
+    assert_eq!(
+        rows(&state).iter().map(identifier).collect::<BTreeSet<_>>(),
+        scenario.objects().keys().map(String::as_str).collect(),
+        "partial failure must persist every created object",
+    );
+    let failure = text
+        .lines()
+        .find(|line| line.trim_start().starts_with("✗ Import "))
+        .expect(&text);
+    assert!(
+        failure
+            .trim_start()
+            .starts_with("✗ Import mock.test.resource rs[0] (id: a-id) took ")
+            && !failure.contains("producer.generated_strings"),
+        "the failure must use the ordinary import format with the resolved identifier:\n{text}",
+    );
+}
+
+#[test]
+fn saved_plan_import_takes_over_deferred_replacement_child() {
+    let scenario = Scenario::new();
+    scenario.deferred_loop(LoopShape::Positional);
+    assert_success(
+        "initial deferred-loop apply",
+        &scenario.apply(ApplyMode::Live, GENERATED_STRINGS),
+    );
+    let imported_identifier = scenario.prepare_external_object("c");
+    scenario.producer("producer2");
+    scenario.state_op(Operation::Import, "rs[2]", &imported_identifier);
+    let strings = r#"["a","b","c"]"#;
+    let plan = assert_success(
+        "plan deferred replacement takeover",
+        &scenario.plan(ApplyMode::SavedPlan, strings),
+    );
+    assert_pending(&plan, LoopShape::Positional);
+    let serialized = read_json(&scenario.project.join("p.json"));
+    assert_serialized_takeover(&serialized, Operation::Import, "rs[2]");
+    assert!(
+        serialized["plan"]["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|effect| effect.get("DeferredReplace").is_some()),
+        "the existing loop must be deferred for replacement: {serialized:#}",
+    );
+    scenario.clear_operations();
+
+    let apply = assert_success(
+        "apply deferred replacement takeover",
+        &scenario.apply(ApplyMode::SavedPlan, strings),
+    );
+    let operations = scenario.operations();
+    assert!(
+        !operations.contains(&"create test.resource.rs[2]".into()),
+        "{operations:?}\n{apply}"
+    );
+    assert_line_ends_with(&apply, &Operation::Import.applied_line("rs[2]"));
+    let state = scenario.state();
+    assert_eq!(rows(&state).len(), 4, "{state:#}");
+    assert_eq!(identifier(row(&state, "rs[2]")), imported_identifier);
+    assert_eq!(
+        row(&state, "producer")["current"]["attributes"]["name"],
+        "producer2"
+    );
+    for (index, name) in ["a", "b", "c"].into_iter().enumerate() {
+        assert_eq!(
+            row(&state, &format!("rs[{index}]"))["current"]["attributes"]["name"],
+            name
+        );
+    }
+    let objects = scenario.objects();
+    assert_eq!(objects.len(), 4, "{objects:#?}");
+    assert_eq!(
+        rows(&state).iter().map(identifier).collect::<BTreeSet<_>>(),
+        objects.keys().map(String::as_str).collect()
+    );
+    assert_no_changes(&scenario);
+}
+
+#[test]
 fn missing_positional_child_leaves_move_unapplied() {
     assert_missing_target(LoopShape::Positional, Operation::Move, ApplyMode::Live);
 }
@@ -735,6 +909,26 @@ fn missing_positional_child_leaves_move_unapplied() {
 #[test]
 fn missing_positional_child_leaves_import_unapplied() {
     assert_missing_target(LoopShape::Positional, Operation::Import, ApplyMode::Live);
+}
+
+#[test]
+fn missing_module_child_leaves_move_unapplied() {
+    assert_missing_target(LoopShape::Module, Operation::Move, ApplyMode::Live);
+}
+
+#[test]
+fn missing_module_child_leaves_import_unapplied() {
+    assert_missing_target(LoopShape::Module, Operation::Import, ApplyMode::Live);
+}
+
+#[test]
+fn saved_plan_missing_module_child_leaves_move_unapplied() {
+    assert_missing_target(LoopShape::Module, Operation::Move, ApplyMode::SavedPlan);
+}
+
+#[test]
+fn saved_plan_missing_module_child_leaves_import_unapplied() {
+    assert_missing_target(LoopShape::Module, Operation::Import, ApplyMode::SavedPlan);
 }
 
 #[test]

@@ -28,6 +28,13 @@ pub(super) struct DeferredIdentityInputs<'a> {
 /// upstream state.
 #[derive(Debug)]
 pub enum DeferredCreateFailure {
+    /// Multiple state operations address one child. The last operation keeps
+    /// ownership; each earlier operation is reported without being applied.
+    ConflictingTakeover {
+        id: ResourceId,
+        kept: DeferredChildOperation,
+        dropped: DeferredChildOperation,
+    },
     /// Expansion completed without producing the addressed child. Other
     /// materialized children may still apply and must be checkpointed.
     MissingTarget {
@@ -254,6 +261,22 @@ pub(super) fn pair_deferred_children<S: Clone>(
         .enumerate()
         .map(|(index, operation)| (operation.target(), index))
         .collect::<std::collections::HashMap<_, _>>();
+    let operation_kind = |operation: &DeferredChildOp| match operation {
+        DeferredChildOp::Move { .. } => DeferredChildOperation::Move,
+        DeferredChildOp::Import { .. } => DeferredChildOperation::Import,
+    };
+    let mut failures = Vec::new();
+    for (index, operation) in takeovers.iter().enumerate() {
+        let kept = by_target[operation.target()];
+        if index != kept {
+            pending[index] = None;
+            failures.push(DeferredCreateFailure::ConflictingTakeover {
+                id: operation.target().as_inner().clone(),
+                kept: operation_kind(&takeovers[kept]),
+                dropped: operation_kind(operation),
+            });
+        }
+    }
     let actions = children
         .into_iter()
         .map(|resource| {
@@ -273,18 +296,13 @@ pub(super) fn pair_deferred_children<S: Clone>(
             }
         })
         .collect();
-    let missing = pending
-        .into_iter()
-        .flatten()
-        .map(|operation| DeferredCreateFailure::MissingTarget {
+    failures.extend(pending.into_iter().flatten().map(|operation| {
+        DeferredCreateFailure::MissingTarget {
             id: operation.target().as_inner().clone(),
-            operation: match operation {
-                DeferredChildOp::Move { .. } => DeferredChildOperation::Move,
-                DeferredChildOp::Import { .. } => DeferredChildOperation::Import,
-            },
-        })
-        .collect();
-    (actions, missing)
+            operation: operation_kind(operation),
+        }
+    }));
+    (actions, failures)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,6 +386,16 @@ impl DeferredAnonymousIdentityGuard {
 impl std::fmt::Display for DeferredCreateFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ConflictingTakeover { id, kept, dropped } => {
+                let article = match kept {
+                    DeferredChildOperation::Move => "a",
+                    DeferredChildOperation::Import => "an",
+                };
+                write!(
+                    formatter,
+                    "deferred-for child {id} already has {article} {kept}; conflicting {dropped} was not applied"
+                )
+            }
             Self::MissingTarget { id, operation } => write!(
                 formatter,
                 "deferred-for expansion did not produce child {id}; {operation} was not applied"
@@ -548,7 +576,7 @@ fn source_location(file: Option<&str>, line: usize) -> String {
 impl std::error::Error for DeferredCreateFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::MissingTarget { .. } => None,
+            Self::ConflictingTakeover { .. } | Self::MissingTarget { .. } => None,
             Self::Replacement { error } => Some(error),
             Self::ValueAccess { error } => Some(error),
             Self::Directives { error } => Some(error),
@@ -971,7 +999,7 @@ pub(super) struct PureMetaCtx<'a, S> {
 }
 
 /// Pair materialized children with their owned state operations, then admit
-/// only the children selected for creation. Missing targets accompany the
+/// only the children selected for creation. Pairing failures accompany the
 /// remaining work so their failure does not discard successful sibling writes.
 pub(super) fn dispatch_deferred_create<
     S: Clone + crate::resource::AnonymousIdentityModuleSource,

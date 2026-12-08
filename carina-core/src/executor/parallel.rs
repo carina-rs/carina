@@ -426,9 +426,9 @@ pub(super) async fn execute_effects_sequential<
         .keys()
         .map(|id| id.as_inner().clone())
         .collect::<HashSet<_>>();
-    // Owned child declarations still reserve their desired identities even
-    // though they have no independent executable endpoint.
-    for effect in input.plan.effects() {
+    // Include desired identities from the executable schedule when checking
+    // anonymous deferred children for collisions.
+    for effect in &effects {
         if matches!(
             effect,
             Effect::Read { .. }
@@ -794,7 +794,7 @@ pub(super) async fn execute_effects_sequential<
                                 completed: completed.fetch_add(1, Ordering::Relaxed) + 1,
                                 total,
                             };
-                            let started =
+                            let mut started =
                                 start.emit_started(observer, &takeover.effect(), progress);
                             let now = Instant::now();
                             let outcome = execute_deferred_takeover(
@@ -804,12 +804,7 @@ pub(super) async fn execute_effects_sequential<
                                 provider,
                                 shutdown,
                                 type_checks,
-                                |identifier| {
-                                    observer.on_event(&ExecutionEvent::ImportReading {
-                                        id: &takeover.resource().resolved_id(),
-                                        identifier,
-                                    })
-                                },
+                                |identifier| started.import_reading(identifier),
                             )
                             .await;
                             (
