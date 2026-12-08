@@ -92,6 +92,11 @@ pub fn embedded_docs() -> Vec<EmbeddedDoc> {
             content: include_str!("../../../site/src/content/reference/cli/validate.md"),
         },
         EmbeddedDoc {
+            name: "reference/cli/deps",
+            title: "CLI: deps",
+            content: include_str!("../../../site/src/content/reference/cli/deps.md"),
+        },
+        EmbeddedDoc {
             name: "reference/cli/plan",
             title: "CLI: plan",
             content: include_str!("../../../site/src/content/reference/cli/plan.md"),
