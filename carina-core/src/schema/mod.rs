@@ -193,6 +193,7 @@
 //! ```
 
 mod indexed_struct_fields;
+pub use crate::resource::BindingShadowsEnumMemberError;
 pub use indexed_struct_fields::IndexedStructFields;
 
 mod compile_schema;
@@ -8019,19 +8020,6 @@ fn contains_union_alternatives_mismatch(error: &TypeError) -> bool {
         | TypeError::UnionStructMismatch { .. }
         | TypeError::BlockSyntaxNotAllowed { .. } => false,
     }
-}
-
-/// A lexical binding that shadows an enum member with the same bare spelling.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-#[error(
-        "`{}` was interpreted as the `{binding_kind}` binding; if you meant the enum `{}` value, write `{qualified}`",
-        DiagnosticText::new(name), DiagnosticText::new(&r#enum.kind)
-    )]
-pub struct BindingShadowsEnumMemberError {
-    pub name: String,
-    pub binding_kind: BindingKind,
-    pub r#enum: TypeIdentity,
-    pub qualified: ExpectedEnumVariant,
 }
 
 fn format_field_group_violation(path: &FieldPath, group: &FieldGroup) -> String {

@@ -94,7 +94,7 @@ pub(crate) fn enum_diagnostic_data_for_error(error: &TypeError) -> Option<EnumDi
         TypeError::AttributePrefix(_error) => None,
         TypeError::BindingShadowsEnumMember(error) => Some(EnumDiagnosticData::new(
             EnumDiagnosticKind::BareInvalid,
-            vec![error.qualified.clone()],
+            vec![error.qualified().clone()],
         )),
         TypeError::InvalidEnumVariant { expected, .. } => Some(EnumDiagnosticData::new(
             EnumDiagnosticKind::BareInvalid,
