@@ -10,8 +10,8 @@ use carina_core::effect::Effect;
 use carina_core::explicit::ExplicitFields;
 use carina_core::plan::{Plan, PlanSummary, ReplaceDisplayInfo};
 use carina_core::plan_tree::{
-    build_dependency_graph, build_single_parent_tree, deferred_for_detail_rows,
-    deferred_for_display_name, deferred_for_verb, extract_compact_hint,
+    build_dependency_graph_from_effects, build_single_parent_tree_from_effects,
+    deferred_for_detail_rows, deferred_for_display_name, deferred_for_verb, extract_compact_hint,
 };
 use carina_core::provider::{HostResult, ProviderRouter};
 use carina_core::resource::ResourceId;
@@ -148,8 +148,8 @@ impl App {
             .iter()
             .map(|metadata| (metadata.create_idx, *metadata))
             .collect();
-        let nodes = plan
-            .effects()
+        let effects = display.effects();
+        let nodes = effects
             .iter()
             .enumerate()
             .map(|(idx, _effect)| {
@@ -163,11 +163,12 @@ impl App {
                 )
             })
             .collect::<HostResult<Vec<_>>>()?;
-        Ok(Self::from_nodes(plan, nodes, replacement_display))
+        Ok(Self::from_nodes(plan, effects, nodes, replacement_display))
     }
 
     fn from_nodes<S, V: carina_core::resource::PlanValueKind>(
         plan: &Plan<S, V>,
+        effects: &[Effect<S, V>],
         mut nodes: Vec<TreeNode>,
         replacement_display: Vec<ReplaceDisplayInfo<'_>>,
     ) -> Self {
@@ -183,17 +184,16 @@ impl App {
         let summary = format!("{}", plan_summary);
 
         // Build tree structure from dependency analysis
-        build_tree_structure(plan, &mut nodes);
+        build_tree_structure(plan, effects, &mut nodes);
 
         // Shorten effect labels: strip provider prefix, use binding or compact hint
-        shorten_effect_labels(plan, &mut nodes);
+        shorten_effect_labels(effects, &mut nodes);
 
         let mut suppressed: HashSet<usize> = HashSet::new();
 
         // Suppress Move nodes when an Update exists for the same target,
         // matching CLI behavior (the move info is shown as annotation on Update).
-        let update_or_replace_targets: HashSet<ResourceId> = plan
-            .effects()
+        let update_or_replace_targets: HashSet<ResourceId> = effects
             .iter()
             .enumerate()
             .filter_map(|(idx, e)| match e {
@@ -218,7 +218,7 @@ impl App {
         suppressed.extend(replacement_delete_indices.iter().copied());
 
         suppressed.extend(
-            plan.effects()
+            effects
                 .iter()
                 .enumerate()
                 .filter_map(|(i, e)| {
@@ -689,6 +689,7 @@ impl App {
 /// - Sorts siblings by `(resource_type, binding_name, effect_index)`
 fn build_tree_structure<S, V: carina_core::resource::PlanValueKind>(
     plan: &Plan<S, V>,
+    effects: &[Effect<S, V>],
     nodes: &mut [TreeNode],
 ) {
     if nodes.is_empty() {
@@ -696,8 +697,8 @@ fn build_tree_structure<S, V: carina_core::resource::PlanValueKind>(
     }
 
     // Build dependency graph and single-parent tree using shared logic
-    let graph = build_dependency_graph(plan);
-    let (roots, dependents) = build_single_parent_tree(plan, &graph);
+    let graph = build_dependency_graph_from_effects(effects, plan.replace_display_info());
+    let (roots, dependents) = build_single_parent_tree_from_effects(effects, &graph);
 
     // Step 3: Compute depth and parent/children relationships via DFS
     fn assign_tree(
@@ -726,10 +727,10 @@ fn build_tree_structure<S, V: carina_core::resource::PlanValueKind>(
 
 /// Shorten effect labels: strip provider prefix and use binding name or compact hint.
 fn shorten_effect_labels<S, V: carina_core::resource::PlanValueKind>(
-    plan: &Plan<S, V>,
+    effects: &[Effect<S, V>],
     nodes: &mut [TreeNode],
 ) {
-    for (idx, effect) in plan.effects().iter().enumerate() {
+    for (idx, effect) in effects.iter().enumerate() {
         // carina#3181 PR D: `Effect` payloads are typestate structs;
         // reach them through the shared `ResourceLike` view.
         let resource = effect.as_resource_ref();
@@ -746,7 +747,7 @@ fn shorten_effect_labels<S, V: carina_core::resource::PlanValueKind>(
             } else {
                 // For anonymous resources, try to extract a compact hint
                 let parent_binding = nodes[idx].parent.and_then(|p_idx| {
-                    let p_effect = &plan.effects()[p_idx];
+                    let p_effect = &effects[p_idx];
                     if let Effect::Delete { binding, .. } = p_effect {
                         return binding.as_ref().map(ToString::to_string);
                     }
@@ -821,7 +822,7 @@ fn effect_to_node<S, V: carina_core::resource::PlanValueKind>(
         )?
         .into_owned();
     let plan = display.plan();
-    let effect = &plan.effects()[index];
+    let effect = &display.effects()[index];
     if let Effect::Remove { id } = effect {
         detail_rows.extend(
             plan.abandoned_deposed_generations()

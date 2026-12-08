@@ -28,7 +28,7 @@ use crate::resource::Directives;
 pub use crate::resource::PreventDestroySource;
 use crate::resource::{
     DeposedKey, NoPlaceholder, PlanValueKind, ResolvedResource, ResolvedResourceId, ResourceId,
-    SnapshotLeaf, SnapshotValue,
+    SnapshotLeaf, SnapshotValue, Value,
 };
 pub use crate::resource::{ModuleSource, SavedModuleSource};
 
@@ -981,10 +981,10 @@ impl UnresolvedSavedPlan {
     }
 
     pub fn move_authority(&self, from: &ResourceId, to: &ResourceId) -> Option<MoveAuthority<'_>> {
-        self.effects.iter().find_map(|effect| {
-            let authority = effect.move_authority()?;
-            (authority.from() == from && authority.to() == to).then_some(authority)
-        })
+        self.effects
+            .iter()
+            .flat_map(|effect| effect.move_authorities())
+            .find(|authority| authority.from() == from && authority.to() == to)
     }
 
     pub fn contains_redacted_secret_placeholders(&self) -> bool {
@@ -1306,6 +1306,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
     where
         S: Clone,
     {
+        self.own_deferred_child_ops();
         let admitted = self.admit_replacement_effects(schemas)?;
         self.install_admission(admitted);
         Ok(())
@@ -1319,6 +1320,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
     where
         S: Clone,
     {
+        self.own_deferred_child_ops();
         let admitted = self.admit_replacement_effects(schemas)?;
         let writeback = admitted.writeback().to_vec();
         self.install_admission(admitted);
@@ -1429,13 +1431,129 @@ impl<S, V: PlanValueKind> Plan<S, V> {
         &self.effects
     }
 
-    /// Effects executable independently of deferred child expansion. Owned
-    /// move/import declarations are retained by `effects()` for plan display
-    /// and serialization, and consumed by the core materialization seam.
-    pub fn independent_effects(&self) -> impl Iterator<Item = &Effect<S, V>> {
-        self.effects
+    pub fn deferred_child_ops(&self) -> impl Iterator<Item = &crate::effect::DeferredChildOp<V>> {
+        self.effects.iter().flat_map(Effect::deferred_child_ops)
+    }
+
+    pub fn import_identifiers(&self) -> impl Iterator<Item = (&ResolvedResourceId, &Value<V>)> {
+        self.effects.iter().flat_map(|effect| {
+            let ordinary = match effect {
+                Effect::Import { id, identifier } => Some((id, identifier)),
+                _ => None,
+            };
+            ordinary
+                .into_iter()
+                .chain(
+                    effect
+                        .deferred_child_ops()
+                        .iter()
+                        .filter_map(|operation| match operation {
+                            crate::effect::DeferredChildOp::Import { id, identifier } => {
+                                Some((id, identifier))
+                            }
+                            crate::effect::DeferredChildOp::Move { .. } => None,
+                        }),
+                )
+        })
+    }
+
+    pub fn move_authorities(&self) -> impl Iterator<Item = crate::effect::MoveAuthority<'_>> {
+        self.effects.iter().flat_map(Effect::move_authorities)
+    }
+
+    /// Seal child state operations into their template once all declarations
+    /// are known. The address index avoids searching the plan for each operation.
+    pub(crate) fn own_deferred_child_ops(&mut self) {
+        use crate::effect::DeferredChildOp;
+        let owners = self
+            .effects
             .iter()
-            .filter(|effect| effect.deferred_child_owner(&self.effects).is_none())
+            .filter_map(|effect| {
+                let template = match effect {
+                    Effect::DeferredCreate(payload) => payload.template.as_ref(),
+                    Effect::DeferredReplace(payload) => payload.template.as_ref(),
+                    _ => return None,
+                };
+                let binding = template.target().bound_binding_address()?;
+                let id = template.template_resource_id();
+                Some((
+                    (
+                        id.provider.clone(),
+                        id.resource_type.clone(),
+                        id.provider_instance.clone(),
+                        binding.to_string(),
+                    ),
+                    template,
+                ))
+            })
+            .collect::<HashMap<_, _>>();
+        let mut owned = HashMap::<_, Vec<DeferredChildOp<V>>>::new();
+        let mut remove = HashSet::new();
+        for (index, effect) in self.effects.iter().enumerate() {
+            let target = match effect {
+                Effect::Move { to, .. } => to,
+                Effect::Import { id, .. } => id,
+                _ => continue,
+            };
+            let binding = target.binding_address();
+            let Some(address) = crate::resource::decompose_binding_address(binding.as_str()) else {
+                continue;
+            };
+            let Some(parent) = address.candidate_ancestors().last() else {
+                continue;
+            };
+            let key = (
+                target.provider.clone(),
+                target.resource_type.clone(),
+                target.provider_instance.clone(),
+                parent.to_owned(),
+            );
+            let Some(template) = owners
+                .get(&key)
+                .filter(|template| template.contains_managed_member(target))
+            else {
+                continue;
+            };
+            let operation = match effect {
+                Effect::Move { from, to, origin } => DeferredChildOp::Move {
+                    from: from.clone(),
+                    to: to.clone(),
+                    origin: origin.as_ref().map(|origin| Box::new(origin.clone())),
+                },
+                Effect::Import { id, identifier } => DeferredChildOp::Import {
+                    id: id.clone(),
+                    identifier: identifier.clone(),
+                },
+                _ => unreachable!("only state operations were selected"),
+            };
+            owned
+                .entry(template.deferred_effect_id().clone())
+                .or_default()
+                .push(operation);
+            remove.insert(index);
+        }
+        if remove.is_empty() {
+            return;
+        }
+        let mut index = 0;
+        self.retain(|_| {
+            let keep = !remove.contains(&index);
+            index += 1;
+            keep
+        });
+        for effect in &mut self.effects {
+            match effect {
+                Effect::DeferredCreate(payload) => {
+                    let takeovers = owned.remove(payload.id()).unwrap_or_default();
+                    payload.takeovers.extend(takeovers);
+                }
+                Effect::DeferredReplace(payload) => {
+                    let takeovers = owned.remove(payload.id()).unwrap_or_default();
+                    payload.takeovers.extend(takeovers);
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn move_effects(&self) -> crate::effect::SavedMoveEffects<'_, S, V> {
@@ -1537,10 +1655,10 @@ impl<S, V: PlanValueKind> Plan<S, V> {
     /// Return the move capability for an exact route pair present in this
     /// plan.
     pub fn move_authority(&self, from: &ResourceId, to: &ResourceId) -> Option<MoveAuthority<'_>> {
-        self.effects.iter().find_map(|effect| {
-            let authority = effect.move_authority()?;
-            (authority.from() == from && authority.to() == to).then_some(authority)
-        })
+        self.effects
+            .iter()
+            .flat_map(|effect| effect.move_authorities())
+            .find(|authority| authority.from() == from && authority.to() == to)
     }
 
     /// Whether any typed value-bearing field contains a saved-plan secret
@@ -1766,7 +1884,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
 
     /// Number of mutating Effects
     pub fn mutation_count(&self) -> usize {
-        self.effects.iter().filter(|e| e.is_mutating()).count()
+        self.effects.iter().filter(|e| e.is_mutating()).count() + self.deferred_child_ops().count()
     }
 
     /// True iff the plan contains at least one mutating effect.
@@ -1823,6 +1941,12 @@ impl<S, V: PlanValueKind> Plan<S, V> {
                 Effect::ReleaseListKeys { keys, .. } => summary.release += keys.len(),
                 Effect::Wait { .. } => summary.wait += 1,
                 Effect::DeferredCreate(_) => {}
+            }
+        }
+        for operation in self.deferred_child_ops() {
+            match operation {
+                crate::effect::DeferredChildOp::Move { .. } => summary.moved += 1,
+                crate::effect::DeferredChildOp::Import { .. } => summary.import += 1,
             }
         }
         summary.deferred = deferred_summary.entries;

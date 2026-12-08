@@ -611,14 +611,9 @@ fn observation_origin_for_plan<'a, S, V: crate::resource::PlanValueKind>(
     plan: &'a Plan<S, V>,
     id: &'a ResourceId,
 ) -> &'a ResourceId {
-    plan.effects()
-        .iter()
-        .find_map(|effect| match effect {
-            crate::effect::Effect::Move { from, to, .. } if to.as_inner() == id => plan
-                .move_authority(from.as_inner(), to.as_inner())
-                .map(|_| from.as_inner()),
-            _ => None,
-        })
+    plan.move_authorities()
+        .find(|movement| movement.to() == id)
+        .map(|movement| movement.from())
         .unwrap_or(id)
 }
 

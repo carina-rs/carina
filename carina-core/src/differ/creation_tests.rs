@@ -318,6 +318,7 @@ fn creation_admission_deferred_replace_retains_all_absorbed_delete_slots() {
     let DeferredCreatePayload {
         template,
         dependency_template,
+        takeovers: _,
     } = deferred_payload();
     let mut plan = Plan::new();
     let deletes = ["old-a", "old-b"].map(|identity| DeferredReplaceDelete {
@@ -581,6 +582,7 @@ fn input_scope_classification_table_covers_every_effect_variant() {
     let DeferredCreatePayload {
         template,
         dependency_template,
+        takeovers: _,
     } = deferred_payload();
     let mut cases = vec![
         ("create", Effect::Create(resource.clone()), None, 1, 1),

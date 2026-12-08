@@ -180,6 +180,7 @@ pub(super) async fn execute_deferred_takeover<S: Clone>(
     provider: &dyn crate::provider::HostProvider,
     shutdown: &crate::shutdown::ShutdownToken,
     type_checks: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+    on_read: impl FnOnce(&str),
 ) -> Result<Option<crate::resource::SnapshotState>, super::EffectFailureKind> {
     use super::{EffectFailureKind, ImportOutcome, execute_import};
 
@@ -224,7 +225,7 @@ pub(super) async fn execute_deferred_takeover<S: Clone>(
                 &identifier,
                 provider,
                 shutdown,
-                |_| {},
+                on_read,
             )
             .await
             {
@@ -244,44 +245,42 @@ pub(super) struct DeferredMaterialization<S> {
 
 pub(super) fn pair_deferred_children<S: Clone>(
     children: Vec<crate::resource::ResolvedResource<S>>,
-    owner: &crate::resource::ResolvedResourceId,
-    effects: &[Effect<S>],
+    takeovers: &[crate::effect::DeferredChildOp],
 ) -> (Vec<DeferredChildAction<S>>, Vec<DeferredCreateFailure>) {
-    let mut pending = effects
+    use crate::effect::DeferredChildOp;
+    let mut pending = takeovers.iter().map(Some).collect::<Vec<_>>();
+    let mut by_target = takeovers
         .iter()
-        .filter(|effect| effect.deferred_child_owner(effects) == Some(owner))
-        .collect::<Vec<_>>();
+        .enumerate()
+        .map(|(index, operation)| (operation.target(), index))
+        .collect::<std::collections::HashMap<_, _>>();
     let actions = children
         .into_iter()
         .map(|resource| {
-            let Some(index) = pending
-                .iter()
-                .position(|effect| effect.resource_id() == &resource.id)
-            else {
+            let Some(index) = by_target.remove(&resource.resolved_id()) else {
                 return DeferredChildAction::Create(resource);
             };
-            match pending.remove(index) {
-                Effect::Move { from, origin, .. } => DeferredChildAction::Move {
+            match pending[index].take().expect("one operation per child") {
+                DeferredChildOp::Move { from, origin, .. } => DeferredChildAction::Move {
                     resource: Box::new(resource),
                     from: from.clone(),
-                    origin: origin.clone(),
+                    origin: origin.as_deref().cloned(),
                 },
-                Effect::Import { identifier, .. } => DeferredChildAction::Import {
+                DeferredChildOp::Import { identifier, .. } => DeferredChildAction::Import {
                     resource,
                     identifier: identifier.clone(),
                 },
-                _ => unreachable!("only moves/imports have deferred child owners"),
             }
         })
         .collect();
     let missing = pending
         .into_iter()
-        .map(|effect| DeferredCreateFailure::MissingTarget {
-            id: effect.resource_id().clone(),
-            operation: match effect {
-                Effect::Move { .. } => DeferredChildOperation::Move,
-                Effect::Import { .. } => DeferredChildOperation::Import,
-                _ => unreachable!("only moves/imports have deferred child owners"),
+        .flatten()
+        .map(|operation| DeferredCreateFailure::MissingTarget {
+            id: operation.target().as_inner().clone(),
+            operation: match operation {
+                DeferredChildOp::Move { .. } => DeferredChildOperation::Move,
+                DeferredChildOp::Import { .. } => DeferredChildOperation::Import,
             },
         })
         .collect();
@@ -966,9 +965,6 @@ fn admit_materialized<S: Clone>(
 /// Shared inputs required to materialize deferred scheduler-meta effects.
 pub(super) struct PureMetaCtx<'a, S> {
     pub(super) existing: &'a crate::replacement::AdmittedReplacementEffects<S>,
-    /// Display/wire declarations, including child operations removed from the
-    /// executable schedule and owned by their deferred template.
-    pub(super) declarations: &'a [Effect<S>],
     pub(super) identity_inputs: DeferredIdentityInputs<'a>,
     pub(super) ordinary_old: &'a [crate::effect::DeferredReplaceDelete],
     pub(super) requirements: &'a crate::replacement::CreateFirstRequirements,
@@ -988,8 +984,7 @@ pub(super) fn dispatch_deferred_create<
 ) -> Result<DeferredMaterialization<S>, DeferredCreateFailure> {
     let children =
         materialize_deferred_create(template, dependencies, bindings, &ctx.identity_inputs)?;
-    let (actions, missing) =
-        pair_deferred_children(children, template.deferred_effect_id(), ctx.declarations);
+    let (actions, missing) = pair_deferred_children(children, effect.deferred_child_ops());
     let mut creates = Vec::new();
     let mut takeovers = Vec::new();
     for action in actions {

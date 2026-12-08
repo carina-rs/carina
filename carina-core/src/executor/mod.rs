@@ -588,6 +588,10 @@ pub enum Applied {
     CreateOutcomeUnknown(UnknownCreateOutcome),
     CreateEnded,
     Imported(State),
+    Moved {
+        state: State,
+        from: ResolvedResourceId,
+    },
     DataSource(State),
     WaitSnapshot(State),
 }
@@ -1874,6 +1878,7 @@ impl<S: Clone> ExecutionAccumulator<S> {
             | Applied::CreateOutcomeUnknown(_)
             | Applied::CreateEnded
             | Applied::Imported(_)
+            | Applied::Moved { .. }
             | Applied::WaitSnapshot(_) => {
                 self.wait_identifiers
                     .lock()
@@ -1965,6 +1970,11 @@ pub enum ExecutionEvent<'a, S = ModuleSource> {
         effect: &'a Effect<S>,
         /// Binding names of the dependencies that have not yet completed.
         pending_dependencies: Vec<String>,
+    },
+    /// An import has a resolved, redacted identifier and is about to read it.
+    ImportReading {
+        id: &'a ResolvedResourceId,
+        identifier: &'a str,
     },
     EffectStarted {
         effect: &'a Effect<S>,

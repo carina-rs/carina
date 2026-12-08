@@ -694,7 +694,6 @@ pub(super) async fn execute_effects_sequential<
                 .collect::<Vec<_>>();
             let dispatch_ctx = PureMetaCtx {
                 existing: &admitted,
-                declarations: input.plan.effects(),
                 ordinary_old: &ordinary_old,
                 requirements: &materialization_requirements,
                 identity_inputs: super::deferred_dispatch::DeferredIdentityInputs {
@@ -805,6 +804,12 @@ pub(super) async fn execute_effects_sequential<
                                 provider,
                                 shutdown,
                                 type_checks,
+                                |identifier| {
+                                    observer.on_event(&ExecutionEvent::ImportReading {
+                                        id: &takeover.resource().resolved_id(),
+                                        identifier,
+                                    })
+                                },
                             )
                             .await;
                             (
@@ -1385,24 +1390,17 @@ pub(super) async fn execute_effects_sequential<
                             );
                             result.runtime_synthesized_resources.push(resource.clone());
                         });
-                        if matches!(action.as_ref(), DeferredChildAction::Import { .. }) {
-                            accumulated.insert_published(
-                                resource.id.clone(),
-                                Applied::Imported(state.clone()),
-                                &state,
-                            );
-                        } else {
-                            wait_identifiers
-                                .lock()
-                                .expect("wait identifier map poisoned")
-                                .insert(
-                                    resource.id.clone(),
-                                    state
-                                        .identifier
-                                        .as_deref()
-                                        .and_then(|id| AppliedIdentifier::new(id).ok()),
-                                );
-                        }
+                        let applied = match action.as_ref() {
+                            DeferredChildAction::Import { .. } => Applied::Imported(state.clone()),
+                            DeferredChildAction::Move { from, .. } => Applied::Moved {
+                                state: state.clone(),
+                                from: from.clone(),
+                            },
+                            DeferredChildAction::Create(_) => {
+                                unreachable!("gate executes only takeovers")
+                            }
+                        };
+                        accumulated.insert_published(resource.id.clone(), applied, &state);
                         started.succeeded(Some(&state), duration);
                     }
                     Err(failure) => {
@@ -1997,6 +1995,7 @@ mod tests {
                     ));
                 }
                 ExecutionEvent::Waiting { .. }
+                | ExecutionEvent::ImportReading { .. }
                 | ExecutionEvent::EffectStarted {
                     effect: _,
                     start: _,

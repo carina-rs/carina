@@ -80,16 +80,18 @@ fn handle_event<S>(
             // Dynamic display: don't show waiting resources.
             // They will appear when they start executing.
         }
+        ExecutionEvent::ImportReading { id, identifier } => {
+            progress_backend.info_line(format!(
+                "{} Importing {id} (id: {identifier})...",
+                "<-".cyan(color_mode)
+            ));
+        }
         ExecutionEvent::EffectStarted { effect, start: _ } => {
-            if let carina_core::effect::Effect::Import { id, identifier } = effect {
-                let identifier = carina_core::effect::format_import_identifier(identifier);
-                progress_backend.info_line(format!(
-                    "{} Importing {id} (id: {identifier})...",
-                    "<-".cyan(color_mode)
-                ));
-                return;
-            }
-            if matches!(effect, carina_core::effect::Effect::Move { .. }) {
+            if matches!(
+                effect,
+                carina_core::effect::Effect::Import { .. }
+                    | carina_core::effect::Effect::Move { .. }
+            ) {
                 return;
             }
             progress_backend.start_effect(EffectProgressKey::new(effect), format_effect(effect));
@@ -372,6 +374,54 @@ mod tests {
 
     fn absolute_binding(name: &str) -> carina_core::resource::AbsoluteBindingAddress {
         carina_core::resource::absolute_binding_address_for_test(name)
+    }
+
+    #[test]
+    fn deferred_child_import_progress_waits_for_the_read_identifier() {
+        let color_mode = crate::output_style::ColorMode::Plain;
+        let output = SharedWriter::default();
+        let backend = ProgressBackend::plain_with_interval(
+            color_mode,
+            output.clone(),
+            Duration::from_secs(3_600),
+        );
+        let id = carina_core::resource::ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "rs[0]",
+            None,
+        );
+        let effect: Effect = Effect::Import {
+            id: id.clone(),
+            identifier: carina_core::resource::AuthoredValue::resource_ref(
+                "producer",
+                "identifier",
+                vec![],
+            )
+            .resolve_root_for_test()
+            .into_expanded()
+            .expect("observer fixture contains no parser placeholder"),
+        };
+        handle_event(
+            color_mode,
+            &backend,
+            &ExecutionEvent::effect_started_for_test(&effect),
+            Path::new("test-project"),
+        );
+        assert!(output.0.lock().unwrap().is_empty());
+        handle_event(
+            color_mode,
+            &backend,
+            &ExecutionEvent::ImportReading {
+                id: &id,
+                identifier: "resolved-id",
+            },
+            Path::new("test-project"),
+        );
+        assert_eq!(
+            String::from_utf8(output.0.lock().unwrap().clone()).unwrap(),
+            "  <- Importing mock.test.resource.rs[0] (id: resolved-id)...\n"
+        );
     }
 
     fn dummy_create_effect() -> Effect {

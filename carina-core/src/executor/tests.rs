@@ -1280,6 +1280,9 @@ fn format_execution_event(event: &ExecutionEvent<'_>) -> String {
                 pending_dependencies.join(",")
             )
         }
+        ExecutionEvent::ImportReading { id, identifier } => {
+            format!("import_reading:{id}:{identifier}")
+        }
         ExecutionEvent::EffectStarted { effect, start: _ } => {
             format!("started:{}", effect.resource_id())
         }
@@ -14425,7 +14428,6 @@ fn review_4283_deferred_requirements_apply_to_one_concrete_sibling() {
             .expand_deferred_replacements();
             let ctx = deferred_dispatch::PureMetaCtx {
                 existing: &existing,
-                declarations: &saved_effects,
                 ordinary_old: &[],
                 requirements: &HashMap::new(),
                 identity_inputs: deferred_dispatch::DeferredIdentityInputs {

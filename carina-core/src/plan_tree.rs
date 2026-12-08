@@ -18,6 +18,35 @@ use crate::value::{
     RenderedValue, is_deferred_loop_marker_value, render_value_with_deferred_loop_label,
 };
 
+/// A presentation-only expansion of a plan. Child operations become visible
+/// rows here without entering the plan's independently executable effects.
+#[derive(Debug)]
+pub struct DisplayEffects<S, V: crate::resource::PlanValueKind = crate::resource::NoPlaceholder> {
+    effects: Vec<Effect<S, V>>,
+}
+
+impl<S: Clone, V: crate::resource::PlanValueKind> DisplayEffects<S, V> {
+    pub fn for_plan(plan: &Plan<S, V>) -> Self {
+        Self {
+            effects: plan
+                .effects()
+                .iter()
+                .cloned()
+                .chain(
+                    plan.deferred_child_ops()
+                        .map(crate::effect::DeferredChildOp::display_effect),
+                )
+                .collect(),
+        }
+    }
+}
+
+impl<S, V: crate::resource::PlanValueKind> DisplayEffects<S, V> {
+    pub fn as_slice(&self) -> &[Effect<S, V>] {
+        &self.effects
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildRenderItem {
     Normal(usize),
@@ -403,6 +432,13 @@ pub fn build_single_parent_tree<S, V: crate::resource::PlanValueKind>(
     plan: &Plan<S, V>,
     graph: &DependencyGraph,
 ) -> (Vec<usize>, HashMap<usize, Vec<usize>>) {
+    build_single_parent_tree_from_effects(plan.effects(), graph)
+}
+
+pub fn build_single_parent_tree_from_effects<S, V: crate::resource::PlanValueKind>(
+    effects: &[Effect<S, V>],
+    graph: &DependencyGraph,
+) -> (Vec<usize>, HashMap<usize, Vec<usize>>) {
     let id_to_effect = &graph.id_to_effect;
     let effect_deps = &graph.effect_deps;
     let effect_bindings = &graph.effect_bindings;
@@ -427,7 +463,7 @@ pub fn build_single_parent_tree<S, V: crate::resource::PlanValueKind>(
 
     // Step 1: Build the full reverse dependency map (all parents)
     let mut all_dependents: HashMap<usize, Vec<usize>> = HashMap::new();
-    for idx in 0..plan.effects().len() {
+    for idx in 0..effects.len() {
         all_dependents.insert(idx, Vec::new());
     }
     for (idx, deps) in effect_deps {
@@ -503,7 +539,7 @@ pub fn build_single_parent_tree<S, V: crate::resource::PlanValueKind>(
     // For nested-under-dependent resources, their parent is the first
     // dependent (by sort order).
     let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
-    for idx in 0..plan.effects().len() {
+    for idx in 0..effects.len() {
         dependents.insert(idx, Vec::new());
     }
 

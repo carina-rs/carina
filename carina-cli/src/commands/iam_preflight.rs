@@ -295,7 +295,7 @@ pub(crate) fn collect_required_actions(
 }
 
 fn effect_required_ops(effect: &Effect, _schemas: &SchemaRegistry) -> Vec<(ResourceId, PlanOp)> {
-    match effect {
+    let mut operations = match effect {
         Effect::Read { resource } => vec![(resource.id.clone(), PlanOp::Read)],
         Effect::Create(resource) => vec![(resource.id.clone(), PlanOp::Create)],
         Effect::ResumeCreate { resource, .. } => vec![(resource.id.clone(), PlanOp::Create)],
@@ -324,11 +324,23 @@ fn effect_required_ops(effect: &Effect, _schemas: &SchemaRegistry) -> Vec<(Resou
         | Effect::Move { .. }
         | Effect::ReleaseListKeys { .. }
         | Effect::Wait { .. } => Vec::new(),
-    }
+    };
+    operations.extend(
+        effect
+            .deferred_child_ops()
+            .iter()
+            .filter_map(|operation| match operation {
+                carina_core::effect::DeferredChildOp::Import { id, .. } => {
+                    Some((id.as_inner().clone(), PlanOp::Read))
+                }
+                carina_core::effect::DeferredChildOp::Move { .. } => None,
+            }),
+    );
+    operations
 }
 
 fn effect_resource_ids(effect: &Effect) -> Vec<&ResourceId> {
-    match effect {
+    let mut ids = match effect {
         Effect::Read { resource } => vec![&resource.id],
         Effect::Create(resource) => vec![&resource.id],
         Effect::ResumeCreate { resource, .. } => vec![&resource.id],
@@ -345,7 +357,15 @@ fn effect_resource_ids(effect: &Effect) -> Vec<&ResourceId> {
             ids.extend(payload.deletes.iter().map(|delete| delete.id.as_inner()));
             ids
         }
-    }
+    };
+    ids.extend(
+        effect
+            .deferred_child_ops()
+            .iter()
+            .flat_map(|operation| operation.resource_ids())
+            .map(|id| id.as_inner()),
+    );
+    ids
 }
 
 fn plan_provider_names(plan: &Plan) -> Vec<String> {

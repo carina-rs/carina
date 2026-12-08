@@ -753,6 +753,7 @@ pub enum ListOfMapsDiffField {
 #[derive(Debug)]
 pub struct PreparedPlanDisplay {
     plan: Plan,
+    effects: crate::plan_tree::DisplayEffects<crate::resource::ModuleSource>,
     historical: HistoricalDisplayAttributes,
     detail: DetailLevel,
     rows: Vec<Vec<DetailRow>>,
@@ -773,7 +774,7 @@ impl PreparedPlanDisplay {
             .replace_display_info()
             .map(|info| (info.create_idx, info))
             .collect::<HashMap<_, _>>();
-        let rows = {
+        let mut rows = {
             plan.effects()
                 .iter()
                 .enumerate()
@@ -808,8 +809,21 @@ impl PreparedPlanDisplay {
                 })
                 .collect::<HostResult<Vec<_>>>()?
         };
+        for operation in plan.deferred_child_ops() {
+            rows.push(build_detail_rows_by_instance(
+                &operation.display_effect::<crate::resource::ModuleSource>(),
+                Some(registry),
+                detail,
+                &historical,
+                Some(explicit),
+                provider,
+                DetailComparisons::Planning(references),
+            )?);
+        }
         let protected_plan = historical.protected_plan(plan.plan());
+        let effects = crate::plan_tree::DisplayEffects::for_plan(&protected_plan);
         Ok(Self {
+            effects,
             plan: protected_plan,
             historical,
             detail,
@@ -829,6 +843,7 @@ impl PreparedPlanDisplay {
         PlanDisplay {
             plan: &self.plan,
             protected_plan: DisplayPlan::Borrowed(&self.plan),
+            effects: DisplayEffectList::Borrowed(&self.effects),
             historical: &self.historical,
             rows: DisplayRows::Prepared {
                 detail: self.detail,
@@ -856,6 +871,7 @@ pub struct PlanDisplay<
 > {
     plan: &'a Plan<S, V>,
     protected_plan: DisplayPlan<'a, S, V>,
+    effects: DisplayEffectList<'a, S, V>,
     historical: &'a HistoricalDisplayAttributes,
     rows: DisplayRows<'a>,
 }
@@ -863,6 +879,11 @@ pub struct PlanDisplay<
 enum DisplayPlan<'a, S, V: crate::resource::PlanValueKind> {
     Borrowed(&'a Plan<S, V>),
     Owned(Box<Plan<S, V>>),
+}
+
+enum DisplayEffectList<'a, S, V: crate::resource::PlanValueKind> {
+    Borrowed(&'a crate::plan_tree::DisplayEffects<S, V>),
+    Owned(crate::plan_tree::DisplayEffects<S, V>),
 }
 
 enum DisplayRows<'a> {
@@ -884,9 +905,12 @@ impl<'a, S, V: crate::resource::PlanValueKind> PlanDisplay<'a, S, V> {
     where
         S: Clone,
     {
+        let protected_plan = historical.protected_plan(plan);
+        let effects = crate::plan_tree::DisplayEffects::for_plan(&protected_plan);
         Self {
             plan,
-            protected_plan: DisplayPlan::Owned(Box::new(historical.protected_plan(plan))),
+            protected_plan: DisplayPlan::Owned(Box::new(protected_plan)),
+            effects: DisplayEffectList::Owned(effects),
             historical,
             rows: DisplayRows::Build(comparisons),
         }
@@ -896,6 +920,13 @@ impl<'a, S, V: crate::resource::PlanValueKind> PlanDisplay<'a, S, V> {
         match &self.protected_plan {
             DisplayPlan::Borrowed(plan) => plan,
             DisplayPlan::Owned(plan) => plan,
+        }
+    }
+
+    pub fn effects(&self) -> &[Effect<S, V>] {
+        match &self.effects {
+            DisplayEffectList::Borrowed(effects) => effects.as_slice(),
+            DisplayEffectList::Owned(effects) => effects.as_slice(),
         }
     }
 
@@ -931,9 +962,14 @@ impl<'a, S, V: crate::resource::PlanValueKind> PlanDisplay<'a, S, V> {
             }
             DisplayRows::Build(comparisons) => *comparisons,
         };
-        let effect = self.plan.effects().get(index).ok_or_else(|| {
-            crate::provider::HostError::invalid_input("plan has no effect at this index")
-        })?;
+        let effect = self
+            .plan
+            .effects()
+            .get(index)
+            .or_else(|| self.effects().get(index))
+            .ok_or_else(|| {
+                crate::provider::HostError::invalid_input("plan has no effect at this index")
+            })?;
         let replacement = self
             .plan
             .replace_display_info()

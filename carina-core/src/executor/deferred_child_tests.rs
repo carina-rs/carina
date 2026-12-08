@@ -1,4 +1,5 @@
 use super::*;
+use crate::binding_index::{BindingCompleteness, BindingValueSource};
 use crate::executor::deferred_dispatch::{DeferredChildAction, pair_deferred_children};
 
 fn managed_id(address: &str) -> ResolvedResourceId {
@@ -54,9 +55,10 @@ fn managed_schemas() -> SchemaRegistry {
 }
 
 fn fixture_gate() -> Effect {
-    Effect::DeferredCreate(crate::test_support::compiled_loop(Box::new(
-        takeover_template("validation_records"),
-    )))
+    Effect::DeferredCreate(crate::test_support::compiled_loop_with_producers(
+        Box::new(takeover_template("validation_records")),
+        vec![Resource::with_provider("mock", "test", "cert", None).with_root_binding("cert")],
+    ))
 }
 
 fn child(index: usize) -> ResolvedResource {
@@ -85,37 +87,31 @@ fn state_operation(operation: DeferredChildOperation, target: ResolvedResourceId
 #[test]
 fn deferred_child_pairing_selects_exactly_one_action_per_child() {
     let gate = fixture_gate();
-    let owner = match &gate {
-        Effect::DeferredCreate(payload) => payload.id(),
-        _ => unreachable!(),
-    };
     let effects = vec![
-        gate.clone(),
+        gate,
         state_operation(DeferredChildOperation::Move, child(0).resolved_id()),
         state_operation(DeferredChildOperation::Import, child(1).resolved_id()),
         state_operation(DeferredChildOperation::Import, managed_id("unrelated")),
     ];
-    let (actions, missing) = pair_deferred_children((0..3).map(child).collect(), owner, &effects);
+    let mut plan = Plan::new();
+    for effect in effects {
+        plan.add(effect);
+    }
+    let admitted = plan.admit(&managed_schemas()).unwrap();
+    assert_eq!(
+        admitted.effects().len(),
+        2,
+        "owned operations must already be absent from the finished plan"
+    );
+    assert_eq!(admitted.summary().import, 2);
+    assert_eq!(admitted.summary().moved, 1);
+    let operations = admitted.deferred_child_ops().cloned().collect::<Vec<_>>();
+    let (actions, missing) = pair_deferred_children((0..3).map(child).collect(), &operations);
     assert!(missing.is_empty());
     assert!(
         matches!(&actions[..], [DeferredChildAction::Move { resource: moved, .. }, DeferredChildAction::Import { resource: imported, .. }, DeferredChildAction::Create(created)]
         if moved.id == child(0).id && imported.id == child(1).id && created.id == child(2).id)
     );
-    let mut plan = Plan::new();
-    for effect in effects {
-        plan.add(effect);
-    }
-    assert_eq!(
-        plan.effects().len(),
-        4,
-        "display and wire retain declarations"
-    );
-    assert_eq!(
-        plan.independent_effects().count(),
-        2,
-        "owned operations cannot execute independently"
-    );
-    let admitted = plan.admit(&managed_schemas()).unwrap();
     let (scheduled, _, _) = admitted.admitted_effects().expand_deferred_replacements();
     assert_eq!(
         scheduled.effects().len(),
@@ -130,19 +126,24 @@ fn deferred_child_pairing_selects_exactly_one_action_per_child() {
 
 #[test]
 fn deferred_child_ownership_handles_value_keys_and_module_addresses() {
-    for (binding, address) in [("rs", "rs[0]"), ("rs", "rs.a"), ("r.rs", "r.rs[0]")] {
+    for (binding, address) in [
+        ("rs", "rs[0]"),
+        ("rs", "rs.a"),
+        ("rs", "rs['a.b']"),
+        ("r.rs", "r.rs[0]"),
+        ("r.rs", "r.rs.a"),
+        ("r.rs", "r.rs['a.b']"),
+    ] {
         let gate = Effect::DeferredCreate(crate::test_support::compiled_loop(Box::new(
             takeover_template(binding),
         )));
         let target = managed_id(address);
-        let effects = vec![
-            gate,
-            state_operation(DeferredChildOperation::Import, target.clone()),
-        ];
-        assert!(
-            effects[1].deferred_child_owner(&effects).is_some(),
-            "{address}"
-        );
+        let mut plan = Plan::new();
+        plan.add(gate);
+        plan.add(state_operation(
+            DeferredChildOperation::Import,
+            target.clone(),
+        ));
         let different_kind = state_operation(
             DeferredChildOperation::Import,
             ResolvedResourceId::with_provider_identity(
@@ -152,7 +153,7 @@ fn deferred_child_ownership_handles_value_keys_and_module_addresses() {
                 None,
             ),
         );
-        assert!(different_kind.deferred_child_owner(&effects).is_none());
+        plan.add(different_kind);
         let different_instance = state_operation(
             DeferredChildOperation::Import,
             ResolvedResourceId::with_provider_identity(
@@ -162,9 +163,14 @@ fn deferred_child_ownership_handles_value_keys_and_module_addresses() {
                 Some("other".into()),
             ),
         );
-        assert!(different_instance.deferred_child_owner(&effects).is_none());
+        plan.add(different_instance);
         let unrelated = state_operation(DeferredChildOperation::Move, managed_id("other[0]"));
-        assert!(unrelated.deferred_child_owner(&effects).is_none());
+        plan.add(unrelated);
+        let admitted = plan.admit(&managed_schemas()).unwrap();
+        assert_eq!(admitted.effects().len(), 4, "{address}");
+        assert!(
+            matches!(admitted.deferred_child_ops().collect::<Vec<_>>().as_slice(), [crate::effect::DeferredChildOp::Import { id, .. }] if id == &target)
+        );
     }
 }
 
@@ -175,8 +181,13 @@ fn missing_deferred_child_preserves_sibling_actions_and_reports_unapplied_operat
             fixture_gate(),
             state_operation(operation, child(1).resolved_id()),
         ];
-        let owner = effects[1].deferred_child_owner(&effects).unwrap();
-        let (actions, missing) = pair_deferred_children(vec![child(0)], owner, &effects);
+        let mut plan = Plan::new();
+        for effect in effects {
+            plan.add(effect);
+        }
+        let admitted = plan.admit(&managed_schemas()).unwrap();
+        let operations = admitted.deferred_child_ops().cloned().collect::<Vec<_>>();
+        let (actions, missing) = pair_deferred_children(vec![child(0)], &operations);
         assert!(
             matches!(&actions[..], [DeferredChildAction::Create(resource)] if resource.id == child(0).id)
         );
@@ -191,6 +202,161 @@ fn missing_deferred_child_preserves_sibling_actions_and_reports_unapplied_operat
             "{message}"
         );
     }
+}
+
+#[test]
+fn deferred_child_plan_takeovers_round_trip_in_both_payloads() {
+    use crate::effect::{DeferredReplaceDelete, DeferredReplacePayload, NonEmptyDeletes};
+    for replace in [false, true] {
+        let Effect::DeferredCreate(payload) = fixture_gate() else {
+            unreachable!()
+        };
+        let gate = if replace {
+            Effect::DeferredReplace(Box::new(DeferredReplacePayload::new(
+                NonEmptyDeletes::try_new(vec![DeferredReplaceDelete {
+                    id: child(2).resolved_id(),
+                    identifier: AppliedIdentifier::new("old-child").unwrap(),
+                    generation: crate::effect::EffectGeneration::Current,
+                    previous_attributes: Default::default(),
+                    directives: Default::default(),
+                    binding: Some(absolute_binding("validation_records[2]")),
+                    dependencies: Default::default(),
+                    explicit_dependencies: Default::default(),
+                    blocked_by_updates: Default::default(),
+                }])
+                .unwrap(),
+                payload.template,
+                payload.dependency_template,
+            )))
+        } else {
+            Effect::DeferredCreate(payload)
+        };
+        let mut plan = Plan::new();
+        plan.add(state_operation(
+            DeferredChildOperation::Move,
+            child(0).resolved_id(),
+        ));
+        plan.add(state_operation(
+            DeferredChildOperation::Import,
+            child(1).resolved_id(),
+        ));
+        plan.add(gate);
+        let plan = plan.admit(&managed_schemas()).unwrap();
+        assert_eq!(plan.effects().len(), 1);
+        assert_eq!(plan.deferred_child_ops().count(), 2);
+        assert_eq!(plan.mutation_count(), 3);
+        let saved = crate::plan::SavedPlan::from(plan.to_snapshot());
+        let wire = serde_json::to_value(&saved).unwrap();
+        let variant = if replace {
+            "DeferredReplace"
+        } else {
+            "DeferredCreate"
+        };
+        assert_eq!(
+            wire["effects"][0][variant]["takeovers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let decoded: crate::plan::UnresolvedSavedPlan =
+            serde_json::from_value(wire.clone()).unwrap();
+        assert!(
+            decoded
+                .move_authority(&managed_id("old"), &child(0).id)
+                .is_some()
+        );
+        let loaded = decoded.resolve_with_schemas(&managed_schemas()).unwrap();
+        assert_eq!(loaded.effects().len(), 1);
+        assert_eq!(loaded.summary().moved, 1);
+        assert_eq!(loaded.summary().import, 1);
+        assert!(
+            loaded
+                .move_authority(&managed_id("old"), &child(0).id)
+                .is_some()
+        );
+        assert_eq!(serde_json::to_value(&loaded).unwrap(), wire);
+    }
+}
+
+#[test]
+fn deferred_child_saved_plan_import_identifiers_are_redacted() {
+    let mut plan = Plan::new();
+    plan.add(fixture_gate());
+    plan.add(Effect::Import {
+        id: child(0).resolved_id(),
+        identifier: Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("private-import-identifier".into()),
+            )),
+        )),
+    });
+    let plan = plan.admit(&managed_schemas()).unwrap();
+    let redacted = crate::value::redact_secrets_in_plan(&plan).unwrap();
+    assert!(redacted.contains_redacted_secret_placeholders());
+    let wire = serde_json::to_string(&crate::plan::SavedPlan::from(redacted)).unwrap();
+    assert!(!wire.contains("private-import-identifier"));
+    let decoded: crate::plan::UnresolvedSavedPlan = serde_json::from_str(&wire).unwrap();
+    assert!(decoded.contains_redacted_secret_placeholders());
+}
+
+#[tokio::test]
+async fn deferred_child_import_reports_resolved_redacted_identifier_before_read() {
+    crate::validation::deferred_types::with_session_for_test_async(
+        &crate::parser::LoadedProviderContext::empty_for_test(),
+        async |type_checks| {
+            for secret in [false, true] {
+                let provider = MockProvider::new();
+                let resource = child(0);
+                provider.push_read(Ok(State::existing(resource.id.clone(), HashMap::new())
+                    .with_identifier("private-id")));
+                let value = Value::Concrete(ConcreteValue::String("private-id".into()));
+                let value = if secret {
+                    Value::Deferred(DeferredValue::Secret(
+                        crate::resource::SecretPayload::from_observation(value),
+                    ))
+                } else {
+                    value
+                };
+                let identifier = if secret {
+                    value.clone()
+                } else {
+                    Value::root_resource_ref("producer", "identifier", vec![])
+                };
+                let mut bindings = ResolvedBindings::default();
+                bindings.set_with_completeness(
+                    "producer",
+                    HashMap::from([("identifier".into(), value)]),
+                    BindingValueSource::Local,
+                    BindingCompleteness::Complete,
+                );
+                let mut display = None;
+                let result = deferred_dispatch::execute_deferred_takeover(
+                    &DeferredChildAction::Import {
+                        resource,
+                        identifier,
+                    },
+                    &bindings,
+                    &HashMap::new(),
+                    &crate::provider::ProviderBoundary::fixture(&provider),
+                    &ShutdownToken::running(),
+                    type_checks,
+                    |identifier| {
+                        assert!(provider.calls().is_empty());
+                        display = Some(identifier.to_owned());
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(result.identifier.as_deref(), Some("private-id"));
+                let display = display.unwrap();
+                assert!(!display.contains("producer"));
+                assert_eq!(display.contains("private-id"), !secret, "{display}");
+            }
+        },
+    )
+    .await;
 }
 
 async fn execute_takeover_case(operation: DeferredChildOperation, missing: bool) {
@@ -384,6 +550,7 @@ async fn deferred_child_import_failures_match_ordinary_import_diagnostics() {
                     &boundary,
                     &ShutdownToken::running(),
                     type_checks,
+                    |_| {},
                 )
                 .await
                 .unwrap_err();
@@ -434,6 +601,7 @@ async fn deferred_child_import_provider_failure_matches_ordinary_and_keeps_cause
                 &boundary,
                 &ShutdownToken::running(),
                 type_checks,
+                |_| {},
             )
             .await
             .unwrap_err()

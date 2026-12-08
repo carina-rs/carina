@@ -293,6 +293,34 @@ fn assert_no_changes(scenario: &Scenario) {
     assert_line_ends_with(&plan, "No changes. Infrastructure is up-to-date.");
 }
 
+fn assert_serialized_takeover(plan: &Value, operation: Operation, target: &str) {
+    assert_eq!(plan["version"], 49);
+    let effects = plan["plan"]["effects"].as_array().expect("saved effects");
+    assert!(
+        effects
+            .iter()
+            .all(|effect| effect.get("Move").is_none() && effect.get("Import").is_none()),
+        "owned operations must not be top-level: {plan:#}"
+    );
+    let payload = effects
+        .iter()
+        .find_map(|effect| {
+            effect
+                .get("DeferredCreate")
+                .or_else(|| effect.get("DeferredReplace"))
+        })
+        .expect("deferred owner");
+    let takeovers = payload["takeovers"]
+        .as_array()
+        .expect("serialized takeovers");
+    assert_eq!(takeovers.len(), 1);
+    let (variant, id) = match operation {
+        Operation::Move => ("Move", "to"),
+        Operation::Import => ("Import", "id"),
+    };
+    assert_eq!(takeovers[0][variant][id]["identity"], target);
+}
+
 fn assert_takeover(shape: LoopShape, operation: Operation, mode: ApplyMode) {
     let scenario = Scenario::new();
     let original_identifier = scenario.prepare_object(operation);
@@ -307,10 +335,13 @@ fn assert_takeover(shape: LoopShape, operation: Operation, mode: ApplyMode) {
     );
     assert_pending(&plan, shape);
     match operation {
-        Operation::Move => assert_line_ends_with(
-            &plan,
-            &format!("-> mock.test.resource {target} (moved from: old)"),
-        ),
+        Operation::Move => {
+            assert!(plan.contains("1 to move"), "{plan}");
+            assert_line_ends_with(
+                &plan,
+                &format!("-> mock.test.resource {target} (moved from: old)"),
+            );
+        }
         Operation::Import => {
             assert!(plan.contains("1 to import"), "{plan}");
             assert_line_ends_with(
@@ -319,6 +350,16 @@ fn assert_takeover(shape: LoopShape, operation: Operation, mode: ApplyMode) {
             );
         }
     }
+
+    let serialized = match mode {
+        ApplyMode::SavedPlan => read_json(&scenario.project.join("p.json")),
+        ApplyMode::Live => {
+            let output = scenario.carina(&["plan", ".", "--json"]);
+            assert_success("JSON plan child takeover", &output);
+            serde_json::from_slice(&output.stdout).expect("JSON plan document")
+        }
+    };
+    assert_serialized_takeover(&serialized, operation, &target);
 
     scenario.clear_operations();
     let apply = assert_success(
@@ -360,6 +401,7 @@ fn assert_takeover(shape: LoopShape, operation: Operation, mode: ApplyMode) {
         "the taken-over object must be the only a: {objects:#?}",
     );
 
+    assert_line_ends_with(&apply, "Apply complete! 3 changes applied.");
     let applied_line = operation.applied_line(&target);
     assert_line_ends_with(&apply, &applied_line);
     let producer = apply
@@ -375,6 +417,11 @@ fn assert_takeover(shape: LoopShape, operation: Operation, mode: ApplyMode) {
         );
     }
     let takeover = apply.find(&applied_line).expect(&apply);
+    let sibling_progress = apply
+        .lines()
+        .find(|line| line.contains(&format!("✓ Create mock.test.resource {sibling}")))
+        .expect(&apply);
+    assert!(sibling_progress.contains("3/3"), "{apply}");
     let remaining = apply
         .find(&format!("✓ Create mock.test.resource {sibling}"))
         .expect(&apply);
@@ -421,6 +468,21 @@ fn assert_missing_target(shape: LoopShape, operation: Operation, mode: ApplyMode
     let apply = scenario.apply(mode, strings);
     let text = output_text(&apply);
     let state = scenario.state();
+    let sibling = match shape {
+        LoopShape::Positional | LoopShape::Module => shape.child(0),
+        LoopShape::ValueKeyed => shape.child(1),
+    };
+    assert!(
+        find_row(&state, &sibling).is_some(),
+        "successful sibling must be persisted: {state:#}\n{text}"
+    );
+    assert!(
+        scenario
+            .operations()
+            .contains(&format!("create test.resource.{sibling}")),
+        "successful sibling must be created: {:?}\n{text}",
+        scenario.operations()
+    );
     assert!(
         find_row(&state, &target).is_none(),
         "{} must not be applied to non-existent child {target}; state: {state:#}\n{text}",

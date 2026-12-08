@@ -348,6 +348,78 @@ impl From<NonEmptyDeletes> for Vec<DeferredReplaceDelete> {
     }
 }
 
+/// A state operation owned by one deferred template's expansion.
+/// It has no independently schedulable endpoint in the plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(bound(serialize = "V: PlanValueKind", deserialize = "V: PlanValueKind"))]
+pub enum DeferredChildOp<V: PlanValueKind = NoPlaceholder> {
+    Move {
+        from: ResolvedResourceId,
+        to: ResolvedResourceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<Box<LoopElementOrigin>>,
+    },
+    Import {
+        id: ResolvedResourceId,
+        identifier: Value<V>,
+    },
+}
+
+impl<V: PlanValueKind> DeferredChildOp<V> {
+    pub fn resource_ids(&self) -> impl Iterator<Item = &ResolvedResourceId> {
+        let source = match self {
+            Self::Move { from, .. } => Some(from),
+            Self::Import { .. } => None,
+        };
+        std::iter::once(self.target()).chain(source)
+    }
+
+    pub fn target(&self) -> &ResolvedResourceId {
+        match self {
+            Self::Move { to, .. } => to,
+            Self::Import { id, .. } => id,
+        }
+    }
+
+    pub fn move_authority(&self) -> Option<MoveAuthority<'_>> {
+        match self {
+            Self::Move { from, to, .. } => Some(MoveAuthority { from, to }),
+            Self::Import { .. } => None,
+        }
+    }
+
+    pub(crate) fn display_effect<S>(&self) -> Effect<S, V> {
+        match self {
+            Self::Move { from, to, origin } => Effect::Move {
+                from: from.clone(),
+                to: to.clone(),
+                origin: origin.as_deref().cloned(),
+            },
+            Self::Import { id, identifier } => Effect::Import {
+                id: id.clone(),
+                identifier: identifier.clone(),
+            },
+        }
+    }
+
+    pub(crate) fn try_map_value_stage<Q: PlanValueKind, E>(
+        &self,
+        import: &mut impl FnMut(&ResourceId, &Value<V>) -> Result<Value<Q>, E>,
+    ) -> Result<DeferredChildOp<Q>, E> {
+        Ok(match self {
+            Self::Move { from, to, origin } => DeferredChildOp::Move {
+                from: from.clone(),
+                to: to.clone(),
+                origin: origin.clone(),
+            },
+            Self::Import { id, identifier } => DeferredChildOp::Import {
+                id: id.clone(),
+                identifier: import(id, identifier)?,
+            },
+        })
+    }
+}
+
 /// Payload for [`Effect::DeferredCreate`].
 ///
 /// The scheduler id is projected from `template` and exists only on the wire,
@@ -357,6 +429,7 @@ pub struct DeferredCreatePayload<S = ModuleSource, V: PlanValueKind = NoPlacehol
     pub dependency_template: crate::resource::DeferredDependencyTemplate,
     /// The for-expression body, replayed against the upstream state.
     pub template: Box<DeferredForExpression<S, V, V::Template>>,
+    pub takeovers: Vec<DeferredChildOp<V>>,
 }
 
 impl<S, V: PlanValueKind> DeferredCreatePayload<S, V> {
@@ -367,6 +440,7 @@ impl<S, V: PlanValueKind> DeferredCreatePayload<S, V> {
         Self {
             template,
             dependency_template,
+            takeovers: Vec::new(),
         }
     }
 
@@ -380,10 +454,16 @@ impl<S: Serialize + Clone, V: PlanValueKind> Serialize for DeferredCreatePayload
     where
         Ser: serde::Serializer,
     {
-        let mut state = serializer.serialize_struct("DeferredCreatePayload", 3)?;
+        let mut state = serializer.serialize_struct(
+            "DeferredCreatePayload",
+            3 + usize::from(!self.takeovers.is_empty()),
+        )?;
         state.serialize_field("id", &self.template.deferred_effect_wire_id())?;
         state.serialize_field("template", &self.template)?;
         state.serialize_field("dependency_template", &self.dependency_template)?;
+        if !self.takeovers.is_empty() {
+            state.serialize_field("takeovers", &self.takeovers)?;
+        }
         state.end()
     }
 }
@@ -401,17 +481,29 @@ impl<'de, S: serde::de::DeserializeOwned, V: PlanValueKind> Deserialize<'de>
             id: ResolvedResourceId,
             template: Box<DeferredForExpression<S, V, V::Template>>,
             dependency_template: crate::resource::DeferredDependencyTemplate,
+            #[serde(default)]
+            takeovers: Vec<DeferredChildOp<V>>,
         }
 
         let Wire {
             id,
             template,
             dependency_template,
+            takeovers,
         } = Wire::deserialize(deserializer)?;
         validate_deferred_effect_id::<De::Error, S, V>(&id, &template)?;
+        if takeovers
+            .iter()
+            .any(|operation| !template.contains_managed_member(operation.target()))
+        {
+            return Err(serde::de::Error::custom(
+                "Invalid saved plan: deferred takeover target is not a managed member of its template",
+            ));
+        }
         Ok(Self {
             template,
             dependency_template,
+            takeovers,
         })
     }
 }
@@ -441,12 +533,14 @@ pub struct DeferredReplacePayload<S = ModuleSource, V: PlanValueKind = NoPlaceho
     request: crate::replacement::ReplacementRequest<Box<DeferredForExpression<S, V, V::Template>>>,
     preview: Option<crate::replacement::ReplacementOrder>,
     required_children: Vec<(ResolvedResourceId, crate::replacement::Dependents)>,
+    pub takeovers: Vec<DeferredChildOp<V>>,
 }
 impl<S: PartialEq, V: PlanValueKind> PartialEq for DeferredReplacePayload<S, V> {
     fn eq(&self, other: &Self) -> bool {
         self.request == other.request
             && self.dependency_template == other.dependency_template
             && self.required_children == other.required_children
+            && self.takeovers == other.takeovers
     }
 }
 impl<S, V: PlanValueKind> DeferredReplacePayload<S, V> {
@@ -463,6 +557,7 @@ impl<S, V: PlanValueKind> DeferredReplacePayload<S, V> {
             request: crate::replacement::ReplacementRequest::new(template, deletes),
             preview: None,
             required_children: Vec::new(),
+            takeovers: Vec::new(),
         };
         // A schema-free default can admit delete-first; a CBD request remains
         // unchosen until the caller supplies its provider registry.
@@ -676,7 +771,8 @@ impl<S: Serialize + Clone, V: PlanValueKind> Serialize for DeferredReplacePayloa
         let mut state = serializer.serialize_struct(
             "DeferredReplacePayload",
             4 + usize::from(self.request.required_by().is_some())
-                + usize::from(!self.required_children.is_empty()),
+                + usize::from(!self.required_children.is_empty())
+                + usize::from(!self.takeovers.is_empty()),
         )?;
         state.serialize_field("deletes", &self.deletes)?;
         if !self.required_children.is_empty() {
@@ -688,6 +784,9 @@ impl<S: Serialize + Clone, V: PlanValueKind> Serialize for DeferredReplacePayloa
         state.serialize_field("id", &self.template.deferred_effect_wire_id())?;
         state.serialize_field("template", &self.template)?;
         state.serialize_field("dependency_template", &self.dependency_template)?;
+        if !self.takeovers.is_empty() {
+            state.serialize_field("takeovers", &self.takeovers)?;
+        }
         state.end()
     }
 }
@@ -710,6 +809,8 @@ impl<'de, S: serde::de::DeserializeOwned, V: PlanValueKind> Deserialize<'de>
             id: ResolvedResourceId,
             template: Box<DeferredForExpression<S, V, V::Template>>,
             dependency_template: crate::resource::DeferredDependencyTemplate,
+            #[serde(default)]
+            takeovers: Vec<DeferredChildOp<V>>,
         }
 
         let Wire {
@@ -719,8 +820,17 @@ impl<'de, S: serde::de::DeserializeOwned, V: PlanValueKind> Deserialize<'de>
             id,
             template,
             dependency_template,
+            takeovers,
         } = Wire::deserialize(deserializer)?;
         validate_deferred_effect_id::<De::Error, S, V>(&id, &template)?;
+        if takeovers
+            .iter()
+            .any(|operation| !template.contains_managed_member(operation.target()))
+        {
+            return Err(serde::de::Error::custom(
+                "Invalid saved plan: deferred takeover target is not a managed member of its template",
+            ));
+        }
         let mut request = crate::replacement::ReplacementRequest::new(template, deletes);
         if let Some(dependent) = required_by {
             request = request.require_create_first(dependent);
@@ -730,6 +840,7 @@ impl<'de, S: serde::de::DeserializeOwned, V: PlanValueKind> Deserialize<'de>
             dependency_template,
             required_children,
             preview: None,
+            takeovers,
         })
     }
 }
@@ -926,12 +1037,12 @@ pub struct MoveAuthority<'a> {
     to: &'a ResolvedResourceId,
 }
 
-impl MoveAuthority<'_> {
-    pub fn from(&self) -> &ResourceId {
+impl<'a> MoveAuthority<'a> {
+    pub fn from(&self) -> &'a ResourceId {
         self.from.as_inner()
     }
 
-    pub fn to(&self) -> &ResourceId {
+    pub fn to(&self) -> &'a ResourceId {
         self.to.as_inner()
     }
 
@@ -1249,10 +1360,8 @@ impl ResolvedMovePairs {
             moves
                 .effects
                 .iter()
-                .filter_map(|effect| match effect {
-                    EffectWithSource::Move { from, to, .. } => Some((from.clone(), to.clone())),
-                    _ => None,
-                })
+                .flat_map(EffectWithSource::move_authorities)
+                .map(|movement| (movement.from.clone(), movement.to.clone()))
                 .collect(),
         )
     }
@@ -1673,6 +1782,22 @@ impl From<SavedEffect> for UnresolvedSavedEffect {
 }
 
 impl UnresolvedSavedEffect {
+    pub fn deferred_child_ops(&self) -> &[DeferredChildOp<SnapshotLeaf>] {
+        match self {
+            Self::DeferredCreate(payload) => &payload.takeovers,
+            Self::DeferredReplace(payload) => &payload.takeovers,
+            _ => &[],
+        }
+    }
+
+    pub fn move_authorities(&self) -> impl Iterator<Item = MoveAuthority<'_>> {
+        self.move_authority().into_iter().chain(
+            self.deferred_child_ops()
+                .iter()
+                .filter_map(DeferredChildOp::move_authority),
+        )
+    }
+
     pub fn move_authority(&self) -> Option<MoveAuthority<'_>> {
         match self {
             Self::Move { from, to, .. } => Some(MoveAuthority { from, to }),
@@ -1898,6 +2023,7 @@ impl<V: PlanValueKind> From<Effect<ModuleSource, V>> for Effect<SavedModuleSourc
             Effect::DeferredCreate(payload) => Self::DeferredCreate(DeferredCreatePayload {
                 dependency_template: payload.dependency_template,
                 template: Box::new((*payload.template).into()),
+                takeovers: payload.takeovers,
             }),
             Effect::DeferredReplace(payload) => {
                 let DeferredReplacePayload {
@@ -1905,12 +2031,14 @@ impl<V: PlanValueKind> From<Effect<ModuleSource, V>> for Effect<SavedModuleSourc
                     dependency_template,
                     preview: _,
                     required_children,
+                    takeovers,
                 } = *payload;
                 Self::DeferredReplace(Box::new(DeferredReplacePayload {
                     request: request.map_target(|template| Box::new((*template).into())),
                     dependency_template,
                     preview: None,
                     required_children,
+                    takeovers,
                 }))
             }
         }
@@ -2236,25 +2364,20 @@ impl EffectWithSource<ModuleSource> {
 }
 
 impl<S, V: PlanValueKind> EffectWithSource<S, V> {
-    /// A move/import declaration addressed to a deferred child belongs to that
-    /// expansion. The flat declarations remain available for display and saved
-    /// plans; only the expansion may turn an owned declaration into an action.
-    pub fn deferred_child_owner<'a>(&self, effects: &'a [Self]) -> Option<&'a ResolvedResourceId> {
-        let target = match self {
-            Self::Move { to, .. } => to,
-            Self::Import { id, .. } => id,
-            _ => return None,
-        };
-        effects.iter().find_map(|effect| {
-            let template = match effect {
-                Self::DeferredCreate(payload) => payload.template.as_ref(),
-                Self::DeferredReplace(payload) => payload.template.as_ref(),
-                _ => return None,
-            };
-            template
-                .contains_managed_member(target)
-                .then(|| template.deferred_effect_id())
-        })
+    pub fn deferred_child_ops(&self) -> &[DeferredChildOp<V>] {
+        match self {
+            Self::DeferredCreate(payload) => &payload.takeovers,
+            Self::DeferredReplace(payload) => &payload.takeovers,
+            _ => &[],
+        }
+    }
+
+    pub fn move_authorities(&self) -> impl Iterator<Item = MoveAuthority<'_>> {
+        self.move_authority().into_iter().chain(
+            self.deferred_child_ops()
+                .iter()
+                .filter_map(DeferredChildOp::move_authority),
+        )
     }
 
     /// Plain display glyph for this effect.

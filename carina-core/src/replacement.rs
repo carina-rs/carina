@@ -713,8 +713,11 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         // A move transfers ownership of all source generations, but each
         // provider delete must retain the route that issued that generation.
         for effect in &effects {
-            if let Effect::Move { from, to, .. } = effect {
-                lineage.associate(to, from);
+            for movement in effect.move_authorities() {
+                lineage.associate(
+                    &ResolvedResourceId::new(movement.to().clone()),
+                    &ResolvedResourceId::new(movement.from().clone()),
+                );
             }
         }
         let mut requirements = create_first_requirements(&effects);
@@ -1086,23 +1089,11 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         self.graph().dependency_analysis(unresolved)
     }
     pub(crate) fn expand_deferred_replacements(self) -> (Self, HashSet<usize>, Vec<usize>) {
-        // Child state-operation declarations remain in the source plan for
-        // display and saved-plan replay. Their expansion owns them: they must
-        // never become independently completed scheduler endpoints.
-        let owned_children = self
-            .effects
-            .iter()
-            .enumerate()
-            .filter_map(|(index, effect)| effect.deferred_child_owner(&self.effects).map(|_| index))
-            .collect::<HashSet<_>>();
         let mut effects = Vec::with_capacity(self.effects.len());
         let mut deferred_replace_teardowns = HashSet::new();
         let mut source_effect_indices = Vec::with_capacity(self.effects.len());
         let mut remap = vec![None; self.effects.len()];
         for (source, effect) in self.effects.into_iter().enumerate() {
-            if owned_children.contains(&source) {
-                continue;
-            }
             if let Effect::DeferredReplace(payload) = &effect {
                 let first_delete = effects.len();
                 for old in payload.deletes.iter() {

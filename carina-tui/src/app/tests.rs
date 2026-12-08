@@ -882,3 +882,51 @@ fn pure_move_not_suppressed() {
         app.nodes[0].effect_label,
     );
 }
+
+#[test]
+fn deferred_child_moves_and_imports_remain_visible() {
+    let template = DeferredForExpression::new(
+        None, 1, "for (_, opt) in cert.records".into(),
+        carina_core::parser::DeferredForTarget::bound(absolute("rs")).unwrap(),
+        root_ref("cert", "records"), ForBinding::Indexed("_".into(), "opt".into()),
+        Resource::<carina_core::resource::ModuleSource, carina_core::resource::LoopSlot>::with_provider("aws", "route53.Record", "rs", None).with_absolute_binding(absolute("rs")),
+    );
+    let mut plan = Plan::new();
+    plan.add(Effect::DeferredCreate(crate::compiled_loop_fixture(
+        Box::new(template),
+    )));
+    let id = |address| {
+        carina_core::resource::ResolvedResourceId::with_provider_identity(
+            "aws",
+            "route53.Record",
+            address,
+            None,
+        )
+    };
+    plan.add(Effect::Move {
+        from: id("old"),
+        to: id("rs[0]"),
+        origin: None,
+    });
+    plan.add(Effect::Import {
+        id: id("rs[1]"),
+        identifier: Value::Concrete(ConcreteValue::String("existing-id".into())),
+    });
+    let schemas = SchemaRegistry::new();
+    let plan = plan.admit(&schemas).unwrap();
+    assert_eq!(plan.effects().len(), 1);
+    let app = App::for_plan(&plan, &schemas);
+    assert_eq!(app.nodes.len(), 3);
+    assert!(
+        app.nodes
+            .iter()
+            .any(|node| node.name_part == "rs[0]" && node.symbol == "->")
+    );
+    assert!(
+        app.nodes
+            .iter()
+            .any(|node| node.name_part == "rs[1]" && node.symbol == "<-")
+    );
+    assert!(app.summary.contains("1 to import"), "{}", app.summary);
+    assert!(app.summary.contains("1 to move"), "{}", app.summary);
+}

@@ -13263,19 +13263,20 @@ async fn removed_block_deferred_child_collision_is_rejected_before_deferred_emis
 }
 
 #[tokio::test]
-async fn moved_block_suppresses_child_delete_before_deferred_emission() {
+async fn moved_source_deferred_child_collision_is_rejected_before_deferred_emission() {
     for keep_other_child in [false, true] {
-        let plan = plan_deferred_for_with_state_block(
+        let result = plan_deferred_for_with_state_block(
             r#"moved {
                 from = aws.route53.RecordSet "records[0]"
                 to = aws.route53.RecordSet "retired"
             }"#,
             keep_other_child,
         )
-        .await
-        .expect("the moved block and the retained loop must plan together");
-        assert!(matches!(&plan.effects()[1], Effect::Move { from, to, .. }
-            if from.identity().as_str() == "records[0]" && to.identity().as_str() == "retired"));
+        .await;
+        assert_collision_contains(
+            result.map(|_| ()),
+            "moved/rename pair from aws.route53.RecordSet records[0] collides with a desired resource: applying this plan would both upsert and clean up the same resource id",
+        );
     }
 }
 
