@@ -2437,7 +2437,7 @@ async fn apply_concrete_plan_reference_reresolves_without_widening_equivalent_pa
 
 #[tokio::test]
 async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn() {
-    use crate::explicit::ExplicitFieldsView;
+    use crate::explicit::{ExplicitFieldsView, ExplicitFieldsViewNode};
     use crate::schema::{AttributeType, StructField};
     let mut fixture = Fixture::new(
         string("unused"),
@@ -2512,14 +2512,14 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
         })
         .expect("authoring comparison must succeed");
     let carried = ExplicitFieldsView::new(&carried.explicit, carried.pending_removals.as_ref());
-    let ExplicitFieldsView::Struct { children } = carried else {
+    let ExplicitFieldsViewNode::Struct { children } = carried.node else {
         panic!("resource authoring")
     };
-    let ExplicitFieldsView::ListElements { elements } = &children["key"] else {
+    let ExplicitFieldsViewNode::ListElements { elements } = &children["key"] else {
         panic!("list authoring")
     };
     assert!(
-        matches!(&elements[0], ExplicitFieldsView::Struct { children }
+        matches!(&elements[0], ExplicitFieldsViewNode::Struct { children }
         if children.contains_key("reference") && !children.contains_key("provider_default")),
         "{elements:?}"
     );
@@ -2546,14 +2546,14 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
         })
         .expect("authoring comparison must succeed");
     let fallback = ExplicitFieldsView::new(&fallback.explicit, fallback.pending_removals.as_ref());
-    let ExplicitFieldsView::Struct { children } = fallback else {
+    let ExplicitFieldsViewNode::Struct { children } = fallback.node else {
         panic!("resource authoring")
     };
-    let ExplicitFieldsView::List { element } = &children["key"] else {
+    let ExplicitFieldsViewNode::List { element } = &children["key"] else {
         panic!("missing evidence requires field union")
     };
     assert!(
-        matches!(element.as_ref(), ExplicitFieldsView::Struct { children } if children.contains_key("reference") && !children.contains_key("provider_default"))
+        matches!(element.as_ref(), ExplicitFieldsViewNode::Struct { children } if children.contains_key("reference") && !children.contains_key("provider_default"))
     );
     assert_eq!(
         fixture.calls.lock().unwrap().len(),
@@ -3765,22 +3765,24 @@ async fn round5_projected_list_notes_keep_the_current_operand_origin() {
     reset_values(&mut fixture, desired, current.clone(), current);
     let explicit = HashMap::from([(
         fixture.desired[0].id.clone(),
-        crate::explicit::ExplicitFieldsView::Struct {
-            children: HashMap::from([(
-                "key".into(),
-                crate::explicit::ExplicitFieldsView::ListElements {
-                    elements: vec![
-                        crate::explicit::ExplicitFieldsView::Unrecorded,
-                        crate::explicit::ExplicitFieldsView::from_desired(
-                            crate::explicit::build_from_value(&round5_entry(
-                                "alias/deleted",
-                                "user",
-                                string("same"),
-                            )),
-                        ),
-                    ],
-                },
-            )]),
+        crate::explicit::ExplicitFieldsView {
+            node: crate::explicit::ExplicitFieldsViewNode::Struct {
+                children: HashMap::from([(
+                    "key".into(),
+                    crate::explicit::ExplicitFieldsViewNode::ListElements {
+                        elements: vec![
+                            crate::explicit::ExplicitFieldsViewNode::Unrecorded,
+                            crate::explicit::ExplicitFieldsViewNode::from_desired(
+                                crate::explicit::build_from_value(&round5_entry(
+                                    "alias/deleted",
+                                    "user",
+                                    string("same"),
+                                )),
+                            ),
+                        ],
+                    },
+                )]),
+            },
         },
     )]);
     let prepared = ReferencePreparation::default()

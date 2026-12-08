@@ -3438,7 +3438,7 @@ mod tests {
 
     use super::*;
     use crate::effect::{ChangedCreateOnly, EffectGeneration};
-    use crate::explicit::ExplicitFieldsView;
+    use crate::explicit::{ExplicitFieldsView, ExplicitFieldsViewNode};
     use crate::parser::ProviderConfig;
     use crate::plan::{ReplaceDisplayMetadata, SavedPlan, UnresolvedSavedPlan};
     use crate::resource::{
@@ -3642,14 +3642,16 @@ mod tests {
         );
         let explicit = HashMap::from([(
             to.id.clone(),
-            ExplicitFieldsView::Struct {
-                children: HashMap::from([
-                    ("name".into(), ExplicitFieldsView::Leaf),
-                    (
-                        "hosted_zone_tags".into(),
-                        ExplicitFieldsView::ListElements { elements: vec![] },
-                    ),
-                ]),
+            ExplicitFieldsView {
+                node: ExplicitFieldsViewNode::Struct {
+                    children: HashMap::from([
+                        ("name".into(), ExplicitFieldsViewNode::Leaf),
+                        (
+                            "hosted_zone_tags".into(),
+                            ExplicitFieldsViewNode::ListElements { elements: vec![] },
+                        ),
+                    ]),
+                },
             },
         )]);
         let effect = Effect::Update {
@@ -3719,31 +3721,33 @@ mod tests {
             );
             let explicit = HashMap::from([(
                 to.id.clone(),
-                ExplicitFieldsView::Struct {
-                    children: HashMap::from([(
-                        "rules".into(),
-                        ExplicitFieldsView::ListElements {
-                            elements: vec![ExplicitFieldsView::Struct {
-                                children: HashMap::from([
-                                    ("port".into(), ExplicitFieldsView::Leaf),
-                                    (
-                                        "nested".into(),
-                                        ExplicitFieldsView::ListElements {
-                                            elements: vec![
-                                                ExplicitFieldsView::Struct {
-                                                    children: HashMap::from([(
-                                                        "port".into(),
-                                                        ExplicitFieldsView::Leaf,
-                                                    )]),
-                                                },
-                                                ExplicitFieldsView::Unrecorded,
-                                            ],
-                                        },
-                                    ),
-                                ]),
-                            }],
-                        },
-                    )]),
+                ExplicitFieldsView {
+                    node: ExplicitFieldsViewNode::Struct {
+                        children: HashMap::from([(
+                            "rules".into(),
+                            ExplicitFieldsViewNode::ListElements {
+                                elements: vec![ExplicitFieldsViewNode::Struct {
+                                    children: HashMap::from([
+                                        ("port".into(), ExplicitFieldsViewNode::Leaf),
+                                        (
+                                            "nested".into(),
+                                            ExplicitFieldsViewNode::ListElements {
+                                                elements: vec![
+                                                    ExplicitFieldsViewNode::Struct {
+                                                        children: HashMap::from([(
+                                                            "port".into(),
+                                                            ExplicitFieldsViewNode::Leaf,
+                                                        )]),
+                                                    },
+                                                    ExplicitFieldsViewNode::Unrecorded,
+                                                ],
+                                            },
+                                        ),
+                                    ]),
+                                }],
+                            },
+                        )]),
+                    },
                 },
             )]);
             let effect = Effect::Update {
@@ -3789,18 +3793,20 @@ mod tests {
                     ])),
                 )]),
             );
-            let element = ExplicitFieldsView::Struct {
-                children: HashMap::from([("port".into(), ExplicitFieldsView::Leaf)]),
+            let element = ExplicitFieldsViewNode::Struct {
+                children: HashMap::from([("port".into(), ExplicitFieldsViewNode::Leaf)]),
             };
             let explicit = HashMap::from([(
                 to.id.clone(),
-                ExplicitFieldsView::Struct {
-                    children: HashMap::from([(
-                        "rules".into(),
-                        ExplicitFieldsView::ListElements {
-                            elements: vec![element.clone(), element],
-                        },
-                    )]),
+                ExplicitFieldsView {
+                    node: ExplicitFieldsViewNode::Struct {
+                        children: HashMap::from([(
+                            "rules".into(),
+                            ExplicitFieldsViewNode::ListElements {
+                                elements: vec![element.clone(), element],
+                            },
+                        )]),
+                    },
                 },
             )]);
             let effect = Effect::Update {
@@ -3894,24 +3900,29 @@ mod tests {
                 ),
             ]),
         );
-        let explicit = ExplicitFieldsView::Struct {
-            children: HashMap::from([
-                (
-                    "tags".into(),
-                    ExplicitFieldsView::Struct {
-                        children: HashMap::from([
-                            ("env".into(), ExplicitFieldsView::Leaf),
-                            ("stable".into(), ExplicitFieldsView::Leaf),
-                        ]),
-                    },
-                ),
-                (
-                    "config".into(),
-                    ExplicitFieldsView::Struct {
-                        children: HashMap::from([("mode".into(), ExplicitFieldsView::Leaf)]),
-                    },
-                ),
-            ]),
+        let explicit = ExplicitFieldsView {
+            node: ExplicitFieldsViewNode::Struct {
+                children: HashMap::from([
+                    (
+                        "tags".into(),
+                        ExplicitFieldsViewNode::Struct {
+                            children: HashMap::from([
+                                ("env".into(), ExplicitFieldsViewNode::Leaf),
+                                ("stable".into(), ExplicitFieldsViewNode::Leaf),
+                            ]),
+                        },
+                    ),
+                    (
+                        "config".into(),
+                        ExplicitFieldsViewNode::Struct {
+                            children: HashMap::from([(
+                                "mode".into(),
+                                ExplicitFieldsViewNode::Leaf,
+                            )]),
+                        },
+                    ),
+                ]),
+            },
         };
         let explicit = HashMap::from([(to.id.clone(), explicit)]);
         let effect = Effect::Update {
@@ -4660,26 +4671,28 @@ mod tests {
         );
         let explicit = HashMap::from([(
             id,
-            ExplicitFieldsView::Struct {
-                children: HashMap::from([
-                    ("name".to_string(), ExplicitFieldsView::Leaf),
-                    (
-                        "rules".to_string(),
-                        ExplicitFieldsView::ListElements {
-                            elements: vec![ExplicitFieldsView::Struct {
-                                children: HashMap::from([
-                                    ("port".to_string(), ExplicitFieldsView::Leaf),
-                                    (
-                                        "opts".to_string(),
-                                        ExplicitFieldsView::Struct {
-                                            children: HashMap::new(),
-                                        },
-                                    ),
-                                ]),
-                            }],
-                        },
-                    ),
-                ]),
+            ExplicitFieldsView {
+                node: ExplicitFieldsViewNode::Struct {
+                    children: HashMap::from([
+                        ("name".to_string(), ExplicitFieldsViewNode::Leaf),
+                        (
+                            "rules".to_string(),
+                            ExplicitFieldsViewNode::ListElements {
+                                elements: vec![ExplicitFieldsViewNode::Struct {
+                                    children: HashMap::from([
+                                        ("port".to_string(), ExplicitFieldsViewNode::Leaf),
+                                        (
+                                            "opts".to_string(),
+                                            ExplicitFieldsViewNode::Struct {
+                                                children: HashMap::new(),
+                                            },
+                                        ),
+                                    ]),
+                                }],
+                            },
+                        ),
+                    ]),
+                },
             },
         )]);
         let (registry, provider) = crate::provider::comparison_fixture_for_test(
@@ -5264,8 +5277,10 @@ mod tests {
             .with_attribute("trigger_diff", text("new-value"));
         let explicit = HashMap::from([(
             to.id.clone(),
-            ExplicitFieldsView::Struct {
-                children: HashMap::from([("authored".into(), ExplicitFieldsView::Leaf)]),
+            ExplicitFieldsView {
+                node: ExplicitFieldsViewNode::Struct {
+                    children: HashMap::from([("authored".into(), ExplicitFieldsViewNode::Leaf)]),
+                },
             },
         )]);
         let effect = Effect::Update {
@@ -5350,11 +5365,13 @@ mod tests {
         let mut explicit_map = HashMap::new();
         explicit_map.insert(
             ResourceId::with_identity("s3.Bucket", "my-bucket"),
-            ExplicitFieldsView::Struct {
-                children: HashMap::from([
-                    ("authored".to_string(), ExplicitFieldsView::Leaf),
-                    ("trigger_diff".to_string(), ExplicitFieldsView::Leaf),
-                ]),
+            ExplicitFieldsView {
+                node: ExplicitFieldsViewNode::Struct {
+                    children: HashMap::from([
+                        ("authored".to_string(), ExplicitFieldsViewNode::Leaf),
+                        ("trigger_diff".to_string(), ExplicitFieldsViewNode::Leaf),
+                    ]),
+                },
             },
         );
         let rows = build_detail_rows(&effect, None, DetailLevel::Full, None, Some(&explicit_map));
@@ -5708,11 +5725,10 @@ mod tests {
         };
         let explicit = HashMap::from([(
             id,
-            crate::explicit::ExplicitFieldsView::Struct {
-                children: HashMap::from([(
-                    "rules".to_string(),
-                    crate::explicit::ExplicitFieldsView::Leaf,
-                )]),
+            ExplicitFieldsView {
+                node: ExplicitFieldsViewNode::Struct {
+                    children: HashMap::from([("rules".to_string(), ExplicitFieldsViewNode::Leaf)]),
+                },
             },
         )]);
 
@@ -5978,12 +5994,12 @@ mod tests {
             &crate::differ::exact_comparison_context_for_tests(),
         );
         let carried = ExplicitFieldsView::new(&carried.explicit, carried.pending_removals.as_ref());
-        let ExplicitFieldsView::Struct { children } = &carried else {
+        let ExplicitFieldsViewNode::Struct { children } = &carried.node else {
             panic!("expected carried root Struct");
         };
         assert!(matches!(
             children["rules"],
-            ExplicitFieldsView::ListElements { .. }
+            ExplicitFieldsViewNode::ListElements { .. }
         ));
 
         let id = desired.id.clone();
@@ -6697,8 +6713,13 @@ mod tests {
             );
         let explicit = HashMap::from([(
             id,
-            ExplicitFieldsView::Struct {
-                children: HashMap::from([("authored".to_string(), ExplicitFieldsView::Leaf)]),
+            ExplicitFieldsView {
+                node: ExplicitFieldsViewNode::Struct {
+                    children: HashMap::from([(
+                        "authored".to_string(),
+                        ExplicitFieldsViewNode::Leaf,
+                    )]),
+                },
             },
         )]);
 
@@ -6752,21 +6773,23 @@ mod tests {
             "attributes",
             Value::Concrete(ConcreteValue::List(vec![keyed("authored", "new")])),
         );
-        let authored_element = ExplicitFieldsView::Struct {
+        let authored_element = ExplicitFieldsViewNode::Struct {
             children: HashMap::from([
-                ("key".to_string(), ExplicitFieldsView::Leaf),
-                ("value".to_string(), ExplicitFieldsView::Leaf),
+                ("key".to_string(), ExplicitFieldsViewNode::Leaf),
+                ("value".to_string(), ExplicitFieldsViewNode::Leaf),
             ]),
         };
         let explicit = HashMap::from([(
             id,
-            ExplicitFieldsView::Struct {
-                children: HashMap::from([(
-                    "attributes".to_string(),
-                    ExplicitFieldsView::ListElements {
-                        elements: vec![authored_element, ExplicitFieldsView::Unrecorded],
-                    },
-                )]),
+            ExplicitFieldsView {
+                node: ExplicitFieldsViewNode::Struct {
+                    children: HashMap::from([(
+                        "attributes".to_string(),
+                        ExplicitFieldsViewNode::ListElements {
+                            elements: vec![authored_element, ExplicitFieldsViewNode::Unrecorded],
+                        },
+                    )]),
+                },
             },
         )]);
 

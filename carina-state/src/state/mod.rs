@@ -1825,14 +1825,14 @@ impl StateFile {
         let attribute = release.attribute();
         let row = &self.resources[position];
         let view = row.explicit_view();
-        let ExplicitFieldsView::Struct { children, .. } = &view else {
+        let Some(has_attribute) = view.has_root_child(attribute) else {
             return Err(BackendError::InvalidState(format!(
                 "cannot release keyed list entries for {id}.{attribute}: root authoring record is not a struct"
             )));
         };
         // Desired-backed writeback may already have released the whole
         // attribute. The provider's retained values do not restore authoring.
-        if !children.contains_key(attribute) {
+        if !has_attribute {
             return Ok(());
         }
         let stored = row

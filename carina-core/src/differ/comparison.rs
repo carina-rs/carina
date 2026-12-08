@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use indexmap::IndexMap;
 
-use crate::explicit::{ExplicitFieldsView, ExplicitProjection};
+use crate::explicit::{ExplicitFieldsView, ExplicitFieldsViewNode, ExplicitProjection};
 use crate::numeric::compare_int_float;
 use crate::provider::{InitializedProvider, NestedWriteOnlyRecord, ReferenceScope};
 use crate::references::{ReferenceOperand, ReferenceSide};
@@ -1555,7 +1555,7 @@ pub(crate) struct TypedAttr<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct SavedAttr<'a> {
     pub(crate) views: SavedValueViews<'a>,
-    pub(crate) authoring: &'a ExplicitFieldsView,
+    pub(crate) authoring: &'a ExplicitFieldsViewNode,
     pub(crate) origins: Option<&'a OperandOrigins>,
 }
 
@@ -2033,20 +2033,21 @@ pub(super) fn project_authored_attribute_views<'a, R: ReferenceEquality>(
 ) -> AuthoredAttributeViews<'a> {
     let current = masked.current();
     let saved = masked.saved();
-    let (removal_evidence, previously_authored_top_level_attributes) = match prev_explicit {
-        Some(ExplicitFieldsView::Struct { children }) => (
-            AuthoredRemovalEvidence::Recorded,
-            children.keys().cloned().collect(),
-        ),
-        Some(
-            ExplicitFieldsView::Leaf
-            | ExplicitFieldsView::List { .. }
-            | ExplicitFieldsView::ListElements { .. }
-            | ExplicitFieldsView::WholeList { .. }
-            | ExplicitFieldsView::Unrecorded,
-        )
-        | None => (AuthoredRemovalEvidence::Unrecorded, Vec::new()),
-    };
+    let (removal_evidence, previously_authored_top_level_attributes) =
+        match prev_explicit.map(|view| &view.node) {
+            Some(ExplicitFieldsViewNode::Struct { children }) => (
+                AuthoredRemovalEvidence::Recorded,
+                children.keys().cloned().collect(),
+            ),
+            Some(
+                ExplicitFieldsViewNode::Leaf
+                | ExplicitFieldsViewNode::List { .. }
+                | ExplicitFieldsViewNode::ListElements { .. }
+                | ExplicitFieldsViewNode::WholeList { .. }
+                | ExplicitFieldsViewNode::Unrecorded,
+            )
+            | None => (AuthoredRemovalEvidence::Unrecorded, Vec::new()),
+        };
     let projection = prev_explicit
         .map(|explicit| ExplicitProjection::for_desired(masked, explicit, schema, context));
     let (current, current_origins) = projection.as_ref().map_or_else(
@@ -2198,18 +2199,18 @@ pub(super) fn find_changed_attributes_with_ignores(
                         .map(|raw_value| SavedValueViews::new(projected_value, raw_value))
                         .unwrap_or_else(|| SavedValueViews::same(projected_value)),
                     origins: Some(&projected.saved_origins),
-                    authoring: match prev_explicit {
-                        Some(ExplicitFieldsView::Struct { children }) => {
-                            children.get(key).unwrap_or(&ExplicitFieldsView::Unrecorded)
-                        }
-                        Some(authoring @ ExplicitFieldsView::Unrecorded) => authoring,
+                    authoring: match prev_explicit.map(|view| &view.node) {
+                        Some(ExplicitFieldsViewNode::Struct { children }) => children
+                            .get(key)
+                            .unwrap_or(&ExplicitFieldsViewNode::Unrecorded),
+                        Some(authoring @ ExplicitFieldsViewNode::Unrecorded) => authoring,
                         Some(
-                            ExplicitFieldsView::Leaf
-                            | ExplicitFieldsView::List { .. }
-                            | ExplicitFieldsView::ListElements { .. }
-                            | ExplicitFieldsView::WholeList { .. },
+                            ExplicitFieldsViewNode::Leaf
+                            | ExplicitFieldsViewNode::List { .. }
+                            | ExplicitFieldsViewNode::ListElements { .. }
+                            | ExplicitFieldsViewNode::WholeList { .. },
                         )
-                        | None => &ExplicitFieldsView::Unrecorded,
+                        | None => &ExplicitFieldsViewNode::Unrecorded,
                     },
                 })
             }),

@@ -172,42 +172,105 @@ pub enum DesiredAuthoringBasis<'a> {
 ///
 /// Views cannot be persisted as authoring records.
 ///
-/// ```compile_fail,E0624
+/// ```compile_fail,E0599
 /// use carina_core::explicit::ExplicitFieldsView;
 /// fn persist(view: &ExplicitFieldsView) {
 ///     let _ = view.to_stored();
 /// }
 /// ```
 ///
-/// Variants are readable but cannot be constructed outside this crate.
+/// A view has no public variants or constructor from raw authoring alone.
 ///
-/// ```compile_fail,E0639
+/// ```compile_fail,E0599
+/// use carina_core::explicit::ExplicitFieldsView;
+/// let view = ExplicitFieldsView::Leaf;
+/// ```
+///
+/// ```compile_fail,E0223
 /// use carina_core::explicit::ExplicitFieldsView;
 /// let view = ExplicitFieldsView::Struct { children: Default::default() };
 /// ```
+///
+/// ```compile_fail,E0599
+/// use carina_core::explicit::{ExplicitFields, ExplicitFieldsView};
+/// let view = ExplicitFieldsView::from_desired(ExplicitFields::Leaf);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExplicitFieldsView {
-    #[non_exhaustive]
-    Leaf,
-    #[non_exhaustive]
-    Struct {
-        children: HashMap<String, ExplicitFieldsView>,
-    },
-    #[non_exhaustive]
-    List { element: Box<ExplicitFieldsView> },
-    #[non_exhaustive]
-    ListElements { elements: Vec<ExplicitFieldsView> },
-    #[non_exhaustive]
-    WholeList {
-        authored: Box<ExplicitFields>,
-        pending: PendingPaths,
-    },
-    #[non_exhaustive]
-    Unrecorded,
+pub struct ExplicitFieldsView {
+    pub(crate) node: ExplicitFieldsViewNode,
 }
 
 impl ExplicitFieldsView {
     pub fn new(explicit: &ExplicitFields, pending: Option<&PendingRemovals>) -> Self {
+        Self {
+            node: ExplicitFieldsViewNode::new(explicit, pending),
+        }
+    }
+
+    /// Whether a struct root contains `name`, including pending removals.
+    /// Returns `None` when the root is not a struct.
+    ///
+    /// ```
+    /// use carina_core::explicit::{ExplicitFields, ExplicitFieldsView, PendingRemovals};
+    /// use std::collections::HashMap;
+    ///
+    /// let explicit = ExplicitFields::Struct {
+    ///     children: HashMap::from([("name".into(), ExplicitFields::Leaf)]),
+    /// };
+    /// let pending = PendingRemovals::try_new([vec!["tags".into()]]).unwrap();
+    /// let view = ExplicitFieldsView::new(&explicit, Some(&pending));
+    /// assert_eq!(view.has_root_child("name"), Some(true));
+    /// assert_eq!(view.has_root_child("tags"), Some(true));
+    /// assert_eq!(view.has_root_child("id"), Some(false));
+    /// for explicit in [
+    ///     ExplicitFields::Leaf,
+    ///     ExplicitFields::Unrecorded,
+    ///     ExplicitFields::List { element: Box::new(ExplicitFields::Leaf) },
+    ///     ExplicitFields::ListElements { elements: vec![] },
+    /// ] {
+    ///     assert_eq!(ExplicitFieldsView::new(&explicit, None).has_root_child("name"), None);
+    /// }
+    /// ```
+    pub fn has_root_child(&self, name: &str) -> Option<bool> {
+        match &self.node {
+            ExplicitFieldsViewNode::Struct { children } => Some(children.contains_key(name)),
+            ExplicitFieldsViewNode::Leaf
+            | ExplicitFieldsViewNode::List { .. }
+            | ExplicitFieldsViewNode::ListElements { .. }
+            | ExplicitFieldsViewNode::WholeList { .. }
+            | ExplicitFieldsViewNode::Unrecorded => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_desired(explicit: ExplicitFields) -> Self {
+        Self {
+            node: ExplicitFieldsViewNode::from_desired(explicit),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExplicitFieldsViewNode {
+    Leaf,
+    Struct {
+        children: HashMap<String, ExplicitFieldsViewNode>,
+    },
+    List {
+        element: Box<ExplicitFieldsViewNode>,
+    },
+    ListElements {
+        elements: Vec<ExplicitFieldsViewNode>,
+    },
+    WholeList {
+        authored: Box<ExplicitFields>,
+        pending: PendingPaths,
+    },
+    Unrecorded,
+}
+
+impl ExplicitFieldsViewNode {
+    pub(crate) fn new(explicit: &ExplicitFields, pending: Option<&PendingRemovals>) -> Self {
         let mut view = match explicit {
             ExplicitFields::Leaf => Self::Leaf,
             ExplicitFields::Unrecorded => Self::Unrecorded,
@@ -293,14 +356,14 @@ impl ExplicitFieldsView {
 
     fn to_stored(&self) -> StoredExplicit {
         fn split(
-            view: &ExplicitFieldsView,
+            view: &ExplicitFieldsViewNode,
             prefix: &mut Vec<String>,
             pending: &mut BTreeSet<Vec<String>>,
         ) -> ExplicitFields {
             match view {
-                ExplicitFieldsView::Leaf => ExplicitFields::Leaf,
-                ExplicitFieldsView::Unrecorded => ExplicitFields::Unrecorded,
-                ExplicitFieldsView::Struct { children } => ExplicitFields::Struct {
+                ExplicitFieldsViewNode::Leaf => ExplicitFields::Leaf,
+                ExplicitFieldsViewNode::Unrecorded => ExplicitFields::Unrecorded,
+                ExplicitFieldsViewNode::Struct { children } => ExplicitFields::Struct {
                     children: children
                         .iter()
                         .map(|(key, child)| {
@@ -311,16 +374,16 @@ impl ExplicitFieldsView {
                         })
                         .collect(),
                 },
-                ExplicitFieldsView::List { element } => ExplicitFields::List {
+                ExplicitFieldsViewNode::List { element } => ExplicitFields::List {
                     element: Box::new(split(element, prefix, pending)),
                 },
-                ExplicitFieldsView::ListElements { elements } => ExplicitFields::ListElements {
+                ExplicitFieldsViewNode::ListElements { elements } => ExplicitFields::ListElements {
                     elements: elements
                         .iter()
                         .map(|element| split(element, prefix, pending))
                         .collect(),
                 },
-                ExplicitFieldsView::WholeList {
+                ExplicitFieldsViewNode::WholeList {
                     authored,
                     pending: paths,
                 } => {
@@ -346,7 +409,7 @@ impl ExplicitFieldsView {
     }
 }
 
-fn merge_views(a: ExplicitFieldsView, b: ExplicitFieldsView) -> ExplicitFieldsView {
+fn merge_views(a: ExplicitFieldsViewNode, b: ExplicitFieldsViewNode) -> ExplicitFieldsViewNode {
     let a = a.to_stored();
     let b = b.to_stored();
     let pending = PendingRemovals::try_new(
@@ -355,15 +418,15 @@ fn merge_views(a: ExplicitFieldsView, b: ExplicitFieldsView) -> ExplicitFieldsVi
             .chain(b.pending_removals.iter())
             .flat_map(|pending| pending.iter().map(<[String]>::to_vec)),
     );
-    ExplicitFieldsView::new(&merge(a.explicit, b.explicit), pending.as_ref())
+    ExplicitFieldsViewNode::new(&merge(a.explicit, b.explicit), pending.as_ref())
 }
 
 fn union_view_elements(
-    elements: impl IntoIterator<Item = ExplicitFieldsView>,
-) -> ExplicitFieldsView {
+    elements: impl IntoIterator<Item = ExplicitFieldsViewNode>,
+) -> ExplicitFieldsViewNode {
     elements
         .into_iter()
-        .fold(ExplicitFieldsView::Leaf, merge_views)
+        .fold(ExplicitFieldsViewNode::Leaf, merge_views)
 }
 
 /// Build an `ExplicitFields::Struct` rooted at a resource's top-level
@@ -1667,10 +1730,10 @@ pub fn merge(a: ExplicitFields, b: ExplicitFields) -> ExplicitFields {
 /// A projection bound to the stored values that index an [`ExplicitFieldsView`]
 /// tree.
 ///
-/// The stored attribute map anchors [`ExplicitFieldsView::ListElements`] records
+/// The stored attribute map anchors per-element authoring records
 /// when the corresponding list is available. Desired attributes distinguish
 /// authored elements from server additions even when legacy state recorded an
-/// authored element as [`ExplicitFieldsView::Unrecorded`]. Missing or mismatched
+/// authored element as unrecorded. Missing or mismatched
 /// stored lists use the legacy union projection. Schema-aware list pairing
 /// uses the same equality as state writeback.
 /// Struct paths authored in desired are retained even without prior evidence;
@@ -1678,7 +1741,7 @@ pub fn merge(a: ExplicitFields, b: ExplicitFields) -> ExplicitFields {
 pub struct ExplicitProjection<'a, R: ReferenceEquality> {
     stored_attributes: Option<&'a CanonicalComparisonAttributes>,
     desired: ProjectionDesired<'a>,
-    explicit: &'a ExplicitFieldsView,
+    explicit: &'a ExplicitFieldsViewNode,
     schema: Option<&'a ResourceSchema>,
     comparison: ComparisonContext<'a, R>,
 }
@@ -1722,39 +1785,42 @@ enum ProjectionNode<'a> {
     WholeList,
     Struct(ProjectionChildren<'a>),
     LegacyList(ProjectionList<'a>),
-    ListElements(&'a [ExplicitFieldsView]),
+    ListElements(&'a [ExplicitFieldsViewNode]),
 }
 
-impl<'a> From<&'a ExplicitFieldsView> for ProjectionNode<'a> {
-    fn from(explicit: &'a ExplicitFieldsView) -> Self {
+impl<'a> From<&'a ExplicitFieldsViewNode> for ProjectionNode<'a> {
+    fn from(explicit: &'a ExplicitFieldsViewNode) -> Self {
         match explicit {
-            ExplicitFieldsView::Leaf | ExplicitFieldsView::Unrecorded => Self::Opaque,
-            ExplicitFieldsView::WholeList { .. } => Self::WholeList,
-            ExplicitFieldsView::Struct { children } => {
+            ExplicitFieldsViewNode::Leaf | ExplicitFieldsViewNode::Unrecorded => Self::Opaque,
+            ExplicitFieldsViewNode::WholeList { .. } => Self::WholeList,
+            ExplicitFieldsViewNode::Struct { children } => {
                 Self::Struct(ProjectionChildren { prior: children })
             }
-            ExplicitFieldsView::List { element } => Self::LegacyList(ProjectionList {
+            ExplicitFieldsViewNode::List { element } => Self::LegacyList(ProjectionList {
                 prior_element: element,
             }),
-            ExplicitFieldsView::ListElements { elements } => Self::ListElements(elements),
+            ExplicitFieldsViewNode::ListElements { elements } => Self::ListElements(elements),
         }
     }
 }
 
 struct ProjectionChildren<'a> {
-    prior: &'a HashMap<String, ExplicitFieldsView>,
+    prior: &'a HashMap<String, ExplicitFieldsViewNode>,
 }
 
 /// Add desired paths while preserving prior visibility and node shapes.
 fn widen_authoring(
-    prior: Option<&ExplicitFieldsView>,
-    desired: Option<ExplicitFieldsView>,
-) -> Option<Cow<'_, ExplicitFieldsView>> {
-    fn widen(prior: &ExplicitFieldsView, desired: ExplicitFieldsView) -> ExplicitFieldsView {
+    prior: Option<&ExplicitFieldsViewNode>,
+    desired: Option<ExplicitFieldsViewNode>,
+) -> Option<Cow<'_, ExplicitFieldsViewNode>> {
+    fn widen(
+        prior: &ExplicitFieldsViewNode,
+        desired: ExplicitFieldsViewNode,
+    ) -> ExplicitFieldsViewNode {
         match (prior, desired) {
             (
-                ExplicitFieldsView::Struct { children },
-                ExplicitFieldsView::Struct { children: desired },
+                ExplicitFieldsViewNode::Struct { children },
+                ExplicitFieldsViewNode::Struct { children: desired },
             ) => {
                 let mut children = children.clone();
                 #[allow(clippy::iter_over_hash_type)]
@@ -1766,30 +1832,30 @@ fn widen_authoring(
                     };
                     children.insert(key, effective);
                 }
-                ExplicitFieldsView::Struct { children }
+                ExplicitFieldsViewNode::Struct { children }
             }
             (
-                ExplicitFieldsView::List { element },
-                ExplicitFieldsView::List { element: desired },
-            ) => ExplicitFieldsView::List {
+                ExplicitFieldsViewNode::List { element },
+                ExplicitFieldsViewNode::List { element: desired },
+            ) => ExplicitFieldsViewNode::List {
                 element: Box::new(widen(element, *desired)),
             },
             (
-                ExplicitFieldsView::ListElements { elements },
-                ExplicitFieldsView::List { element: desired },
-            ) => ExplicitFieldsView::ListElements {
+                ExplicitFieldsViewNode::ListElements { elements },
+                ExplicitFieldsViewNode::List { element: desired },
+            ) => ExplicitFieldsViewNode::ListElements {
                 elements: elements
                     .iter()
                     .map(|prior| widen(prior, (*desired).clone()))
                     .collect(),
             },
             (
-                prior @ (ExplicitFieldsView::Leaf
-                | ExplicitFieldsView::Unrecorded
-                | ExplicitFieldsView::WholeList { .. }
-                | ExplicitFieldsView::Struct { .. }
-                | ExplicitFieldsView::List { .. }
-                | ExplicitFieldsView::ListElements { .. }),
+                prior @ (ExplicitFieldsViewNode::Leaf
+                | ExplicitFieldsViewNode::Unrecorded
+                | ExplicitFieldsViewNode::WholeList { .. }
+                | ExplicitFieldsViewNode::Struct { .. }
+                | ExplicitFieldsViewNode::List { .. }
+                | ExplicitFieldsViewNode::ListElements { .. }),
                 _,
             ) => prior.clone(),
         }
@@ -1807,16 +1873,16 @@ impl<'a> ProjectionChildren<'a> {
         &self,
         key: &str,
         desired: &ProjectionDesiredValue<'_>,
-    ) -> Option<Cow<'a, ExplicitFieldsView>> {
+    ) -> Option<Cow<'a, ExplicitFieldsViewNode>> {
         if let Some(prior) = self.prior.get(key) {
             // Preserve stored alignment here; descendants widen as projection visits them.
             return widen_authoring(Some(prior), None);
         }
         let desired = match desired {
             // Desired positions do not establish stored list alignment.
-            ProjectionDesiredValue::Present(value, _) => Some(ExplicitFieldsView::from_desired(
-                build_from_value_conservatively(value),
-            )),
+            ProjectionDesiredValue::Present(value, _) => Some(
+                ExplicitFieldsViewNode::from_desired(build_from_value_conservatively(value)),
+            ),
             ProjectionDesiredValue::Absent | ProjectionDesiredValue::Conservative => None,
         };
         widen_authoring(None, desired)
@@ -1824,14 +1890,14 @@ impl<'a> ProjectionChildren<'a> {
 }
 
 struct ProjectionList<'a> {
-    prior_element: &'a ExplicitFieldsView,
+    prior_element: &'a ExplicitFieldsViewNode,
 }
 
-struct EffectiveListElement(ExplicitFieldsView);
+struct EffectiveListElement(ExplicitFieldsViewNode);
 
 struct AlignedListAuthoring<'a> {
-    prior_elements: &'a [ExplicitFieldsView],
-    prior_union: &'a ExplicitFieldsView,
+    prior_elements: &'a [ExplicitFieldsViewNode],
+    prior_union: &'a ExplicitFieldsViewNode,
     widened_union: &'a EffectiveListElement,
 }
 
@@ -1840,14 +1906,14 @@ impl AlignedListAuthoring<'_> {
         &self,
         desired: &ProjectionDesiredValue<'_>,
         stored_pairing: ListElementPairing,
-    ) -> Option<&ExplicitFieldsView> {
+    ) -> Option<&ExplicitFieldsViewNode> {
         match (desired, stored_pairing) {
             // A paired desired value supplies only its own newly authored paths.
             (ProjectionDesiredValue::Present(_, _), _) => Some(self.prior_union),
             (ProjectionDesiredValue::Conservative, _) => Some(&self.widened_union.0),
             (ProjectionDesiredValue::Absent, ListElementPairing::Unique(index)) => {
                 match &self.prior_elements[index] {
-                    ExplicitFieldsView::Unrecorded => None,
+                    ExplicitFieldsViewNode::Unrecorded => None,
                     element => Some(element),
                 }
             }
@@ -1868,7 +1934,9 @@ impl ProjectionList<'_> {
                         .iter()
                         .filter(|item| matches!(item, Value::Concrete(_)))
                         .map(|value| {
-                            ExplicitFieldsView::from_desired(build_from_value_conservatively(value))
+                            ExplicitFieldsViewNode::from_desired(build_from_value_conservatively(
+                                value,
+                            ))
                         }),
                 ))
             }
@@ -1931,7 +1999,7 @@ impl<'a, R: ReferenceEquality> ExplicitProjection<'a, R> {
                         .map(|(key, value)| (key.as_str(), value))
                         .collect(),
                 ),
-                explicit,
+                explicit: &explicit.node,
                 schema,
                 comparison: *comparison,
             },
@@ -1951,7 +2019,7 @@ impl<'a, R: ReferenceEquality> ExplicitProjection<'a, R> {
         Self {
             stored_attributes: Some(stored_attributes),
             desired: ProjectionDesired::Conservative,
-            explicit,
+            explicit: &explicit.node,
             schema,
             comparison: *comparison,
         }
@@ -2061,7 +2129,7 @@ impl ProjectedAttributes {
 
     pub(crate) fn unprojected(
         attributes: CanonicalComparisonAttributes,
-        explicit: Option<&ExplicitFieldsView>,
+        explicit: Option<&ExplicitFieldsViewNode>,
     ) -> Self {
         Self {
             origins: crate::differ::OperandOrigins::new(),
@@ -2106,20 +2174,20 @@ pub(crate) enum ProjectedAuthoring {
 }
 
 impl ProjectedAuthoring {
-    pub(crate) fn from_unprojected(explicit: &ExplicitFieldsView) -> Self {
+    pub(crate) fn from_unprojected(explicit: &ExplicitFieldsViewNode) -> Self {
         match explicit {
-            ExplicitFieldsView::Leaf | ExplicitFieldsView::Unrecorded => Self::Opaque,
-            ExplicitFieldsView::WholeList { .. } => Self::WholeList,
-            ExplicitFieldsView::Struct { children } => Self::Struct {
+            ExplicitFieldsViewNode::Leaf | ExplicitFieldsViewNode::Unrecorded => Self::Opaque,
+            ExplicitFieldsViewNode::WholeList { .. } => Self::WholeList,
+            ExplicitFieldsViewNode::Struct { children } => Self::Struct {
                 children: children
                     .iter()
                     .map(|(key, child)| (key.clone(), Self::from_unprojected(child)))
                     .collect(),
             },
-            ExplicitFieldsView::List { element } => Self::LegacyList {
+            ExplicitFieldsViewNode::List { element } => Self::LegacyList {
                 element: Box::new(Self::from_unprojected(element)),
             },
-            ExplicitFieldsView::ListElements { .. } => Self::UnalignedList,
+            ExplicitFieldsViewNode::ListElements { .. } => Self::UnalignedList,
         }
     }
 }
@@ -2134,7 +2202,7 @@ fn project_value<R: ReferenceEquality>(
     value: crate::resource::SnapshotValue,
     stored: Option<&crate::resource::SnapshotValue>,
     desired: ProjectionDesiredValue<'_>,
-    explicit: &ExplicitFieldsView,
+    explicit: &ExplicitFieldsViewNode,
     attr_type: Option<&AttributeType>,
     defs: &BTreeMap<String, AttributeType>,
     comparison: &ComparisonContext<'_, R>,
@@ -3363,7 +3431,7 @@ mod tests {
         desired: &Resource,
         current: &HashMap<String, Value>,
         saved: &HashMap<String, Value>,
-        view: &ExplicitFieldsView,
+        view: &ExplicitFieldsViewNode,
     ) -> crate::differ::Diff {
         let current = crate::resource::State::existing(desired.id.clone(), current.clone())
             .with_identifier("listener-id");
@@ -3375,7 +3443,7 @@ mod tests {
             desired,
             &current,
             Some(&saved),
-            Some(view),
+            Some(&ExplicitFieldsView { node: view.clone() }),
             None,
             &crate::differ::exact_comparison_schema_for_tests(),
         )
@@ -3395,12 +3463,12 @@ mod tests {
                 &desired,
                 &current,
                 &current,
-                &ExplicitFieldsView::new(&authored, None),
+                &ExplicitFieldsViewNode::new(&authored, None),
             ),
             crate::differ::Diff::NoChange(_)
         ));
 
-        let view = ExplicitFieldsView::new(&authored, Some(&pending));
+        let view = ExplicitFieldsViewNode::new(&authored, Some(&pending));
         let diff = pending_removal_view_diff(&desired, &current, &current, &view);
         assert!(
             matches!(
@@ -3421,7 +3489,7 @@ mod tests {
         let pending =
             PendingRemovals::try_new([vec!["settings".to_string(), "description".to_string()]])
                 .unwrap();
-        let view = ExplicitFieldsView::new(&authored, Some(&pending));
+        let view = ExplicitFieldsViewNode::new(&authored, Some(&pending));
         let diff = pending_removal_view_diff(&desired, &current, &current, &view);
         assert!(
             matches!(
@@ -3447,7 +3515,7 @@ mod tests {
             "description".to_string(),
         ]])
         .unwrap();
-        let view = ExplicitFieldsView::new(&build_from_resource(&desired), Some(&pending));
+        let view = ExplicitFieldsViewNode::new(&build_from_resource(&desired), Some(&pending));
         let expected: Resource = Resource::new("example.Listener", "listener").with_attribute(
             "settings",
             Value::Concrete(ConcreteValue::Map(IndexMap::from([(
@@ -3460,7 +3528,7 @@ mod tests {
         );
         assert_eq!(
             view,
-            ExplicitFieldsView::new(&build_from_resource(&expected), None)
+            ExplicitFieldsViewNode::new(&build_from_resource(&expected), None)
         );
         let diff = pending_removal_view_diff(&desired, &current, &current, &view);
         assert!(matches!(
@@ -3484,7 +3552,7 @@ mod tests {
             vec!["settings".to_string(), "description".to_string()],
         ])
         .unwrap();
-        let view = ExplicitFieldsView::new(&authored, Some(&pending));
+        let view = ExplicitFieldsViewNode::new(&authored, Some(&pending));
         let current = desired.attributes.clone().into_iter().collect();
         let diff = pending_removal_view_diff(&desired, &current, &saved, &view);
         assert!(
@@ -3505,8 +3573,8 @@ mod tests {
             let authored = ExplicitFields::Struct {
                 children: HashMap::from([("settings".to_string(), opaque)]),
             };
-            let original = ExplicitFieldsView::new(&authored, None);
-            let view = ExplicitFieldsView::new(&authored, Some(&pending));
+            let original = ExplicitFieldsViewNode::new(&authored, None);
+            let view = ExplicitFieldsViewNode::new(&authored, Some(&pending));
             assert_eq!(view.to_stored().explicit, authored);
             assert_eq!(
                 pending_removal_view_diff(&desired, &current, &current, &view),
@@ -3530,13 +3598,13 @@ mod tests {
             "description".to_string(),
         ]])
         .unwrap();
-        let view = ExplicitFieldsView::new(&authored, Some(&pending));
-        let ExplicitFieldsView::Struct { children } = &view else {
+        let view = ExplicitFieldsViewNode::new(&authored, Some(&pending));
+        let ExplicitFieldsViewNode::Struct { children } = &view else {
             panic!("resource view");
         };
         assert!(matches!(
             children["rules"],
-            ExplicitFieldsView::WholeList { .. }
+            ExplicitFieldsViewNode::WholeList { .. }
         ));
         assert_eq!(
             view.to_stored(),
@@ -3565,13 +3633,13 @@ mod tests {
         let pending =
             PendingRemovals::try_new([vec!["rules".to_string(), "description".to_string()]])
                 .unwrap();
-        let view = ExplicitFieldsView::new(&authored, Some(&pending));
-        let ExplicitFieldsView::Struct { children } = &view else {
+        let view = ExplicitFieldsViewNode::new(&authored, Some(&pending));
+        let ExplicitFieldsViewNode::Struct { children } = &view else {
             panic!("resource view");
         };
         assert!(matches!(
             children["rules"],
-            ExplicitFieldsView::WholeList { .. }
+            ExplicitFieldsViewNode::WholeList { .. }
         ));
         assert_eq!(
             view.to_stored(),
@@ -3605,19 +3673,19 @@ mod tests {
             "description".to_string(),
         ]])
         .unwrap();
-        let view = ExplicitFieldsView::new(&authored, Some(&pending));
-        let ExplicitFieldsView::Struct { children } = &view else {
+        let view = ExplicitFieldsViewNode::new(&authored, Some(&pending));
+        let ExplicitFieldsViewNode::Struct { children } = &view else {
             panic!("resource view");
         };
-        let ExplicitFieldsView::ListElements { elements } = &children["listeners"] else {
+        let ExplicitFieldsViewNode::ListElements { elements } = &children["listeners"] else {
             panic!("outer list must keep element display");
         };
-        let ExplicitFieldsView::Struct { children } = &elements[0] else {
+        let ExplicitFieldsViewNode::Struct { children } = &elements[0] else {
             panic!("outer element view");
         };
         assert!(matches!(
             children["rules"],
-            ExplicitFieldsView::WholeList { .. }
+            ExplicitFieldsViewNode::WholeList { .. }
         ));
         assert_eq!(
             view.to_stored(),
@@ -4041,8 +4109,8 @@ mod tests {
         let a = pending_prior(&[&["description"]]);
         let b = pending_prior(&[&["nested", "tag"]]);
         let merged = merge_views(
-            ExplicitFieldsView::new(&a.explicit, a.pending_removals.as_ref()),
-            ExplicitFieldsView::new(&b.explicit, b.pending_removals.as_ref()),
+            ExplicitFieldsViewNode::new(&a.explicit, a.pending_removals.as_ref()),
+            ExplicitFieldsViewNode::new(&b.explicit, b.pending_removals.as_ref()),
         )
         .to_stored();
         assert_eq!(
@@ -4976,7 +5044,7 @@ mod tests {
             current.to_snapshot(),
             Some(&current.to_snapshot()),
             ProjectionDesiredValue::Present(&desired.to_snapshot(), "config".into()),
-            &ExplicitFieldsView::Struct {
+            &ExplicitFieldsViewNode::Struct {
                 children: HashMap::new(),
             },
             None,
@@ -5002,13 +5070,13 @@ mod tests {
         let desired = current.to_snapshot();
         let stored = Value::Concrete(ConcreteValue::List(vec![rule(80, None), rule(443, None)]))
             .to_snapshot();
-        let element = ExplicitFieldsView::Struct {
-            children: HashMap::from([("port".into(), ExplicitFieldsView::Leaf)]),
+        let element = ExplicitFieldsViewNode::Struct {
+            children: HashMap::from([("port".into(), ExplicitFieldsViewNode::Leaf)]),
         };
-        let legacy = ExplicitFieldsView::List {
+        let legacy = ExplicitFieldsViewNode::List {
             element: Box::new(element.clone()),
         };
-        let unaligned = ExplicitFieldsView::ListElements {
+        let unaligned = ExplicitFieldsViewNode::ListElements {
             elements: vec![element],
         };
 
@@ -5082,18 +5150,18 @@ mod tests {
             ))),
         ]))
         .to_snapshot();
-        let port = ExplicitFieldsView::Struct {
-            children: HashMap::from([("port".into(), ExplicitFieldsView::Leaf)]),
+        let port = ExplicitFieldsViewNode::Struct {
+            children: HashMap::from([("port".into(), ExplicitFieldsViewNode::Leaf)]),
         };
-        let explicit = ExplicitFieldsView::ListElements {
+        let explicit = ExplicitFieldsViewNode::ListElements {
             elements: vec![
-                ExplicitFieldsView::Struct {
+                ExplicitFieldsViewNode::Struct {
                     children: HashMap::from([
-                        ("port".into(), ExplicitFieldsView::Leaf),
+                        ("port".into(), ExplicitFieldsViewNode::Leaf),
                         (
                             "nested".into(),
-                            ExplicitFieldsView::ListElements {
-                                elements: vec![port.clone(), ExplicitFieldsView::Unrecorded],
+                            ExplicitFieldsViewNode::ListElements {
+                                elements: vec![port.clone(), ExplicitFieldsViewNode::Unrecorded],
                             },
                         ),
                     ]),
@@ -5126,19 +5194,19 @@ mod tests {
 
     #[test]
     fn widening_preserves_nested_list_element_records() {
-        let port = ExplicitFieldsView::Struct {
-            children: HashMap::from([("port".into(), ExplicitFieldsView::Leaf)]),
+        let port = ExplicitFieldsViewNode::Struct {
+            children: HashMap::from([("port".into(), ExplicitFieldsViewNode::Leaf)]),
         };
-        let prior = ExplicitFieldsView::ListElements {
-            elements: vec![port, ExplicitFieldsView::Unrecorded],
+        let prior = ExplicitFieldsViewNode::ListElements {
+            elements: vec![port, ExplicitFieldsViewNode::Unrecorded],
         };
-        let widened_port = ExplicitFieldsView::Struct {
+        let widened_port = ExplicitFieldsViewNode::Struct {
             children: HashMap::from([
-                ("port".into(), ExplicitFieldsView::Leaf),
-                ("description".into(), ExplicitFieldsView::Leaf),
+                ("port".into(), ExplicitFieldsViewNode::Leaf),
+                ("description".into(), ExplicitFieldsViewNode::Leaf),
             ]),
         };
-        let desired = ExplicitFieldsView::List {
+        let desired = ExplicitFieldsViewNode::List {
             element: Box::new(widened_port.clone()),
         };
 
@@ -5146,13 +5214,13 @@ mod tests {
             widen_authoring(Some(&prior), Some(desired))
                 .unwrap()
                 .into_owned(),
-            ExplicitFieldsView::ListElements {
-                elements: vec![widened_port, ExplicitFieldsView::Unrecorded]
+            ExplicitFieldsViewNode::ListElements {
+                elements: vec![widened_port, ExplicitFieldsViewNode::Unrecorded]
             }
         );
         for desired in [
-            ExplicitFieldsView::Leaf,
-            ExplicitFieldsView::Struct {
+            ExplicitFieldsViewNode::Leaf,
+            ExplicitFieldsViewNode::Struct {
                 children: HashMap::new(),
             },
         ] {
@@ -5174,10 +5242,10 @@ mod tests {
         .to_snapshot();
         let stored = Value::Concrete(ConcreteValue::List(vec![rule(80, None), rule(443, None)]))
             .to_snapshot();
-        let element = ExplicitFieldsView::Struct {
-            children: HashMap::from([("port".into(), ExplicitFieldsView::Leaf)]),
+        let element = ExplicitFieldsViewNode::Struct {
+            children: HashMap::from([("port".into(), ExplicitFieldsViewNode::Leaf)]),
         };
-        let explicit = ExplicitFieldsView::ListElements {
+        let explicit = ExplicitFieldsViewNode::ListElements {
             elements: vec![element.clone(), element],
         };
 
@@ -5217,9 +5285,9 @@ mod tests {
         let item = rule(80, None).to_snapshot();
         let desired = Value::Concrete(ConcreteValue::List(vec![rule(80, None)])).to_snapshot();
         for prior in [
-            ExplicitFieldsView::Leaf,
-            ExplicitFieldsView::Unrecorded,
-            ExplicitFieldsView::WholeList {
+            ExplicitFieldsViewNode::Leaf,
+            ExplicitFieldsViewNode::Unrecorded,
+            ExplicitFieldsViewNode::WholeList {
                 authored: Box::new(ExplicitFields::Leaf),
                 pending: PendingPaths::try_new([vec!["description".into()]]).unwrap(),
             },
@@ -5308,7 +5376,7 @@ mod tests {
             ))),
         )])))
         .to_snapshot();
-        let explicit = ExplicitFieldsView::Struct {
+        let explicit = ExplicitFieldsViewNode::Struct {
             children: HashMap::new(),
         };
         let ProjectionNode::Struct(children) = ProjectionNode::from(&explicit) else {
@@ -5323,7 +5391,7 @@ mod tests {
             children
                 .effective_child("new_map", &desired_child)
                 .as_deref(),
-            Some(ExplicitFieldsView::Leaf)
+            Some(ExplicitFieldsViewNode::Leaf)
         ));
         let projected = project_value(
             current.to_snapshot(),
@@ -5351,10 +5419,10 @@ mod tests {
             union_projection_item("first", false),
             union_projection_item("second", false),
         ]));
-        let explicit = ExplicitFieldsView::ListElements {
+        let explicit = ExplicitFieldsViewNode::ListElements {
             elements: vec![
-                ExplicitFieldsView::from_desired(union_projection_element("authored_a")),
-                ExplicitFieldsView::from_desired(union_projection_element("authored_b")),
+                ExplicitFieldsViewNode::from_desired(union_projection_element("authored_a")),
+                ExplicitFieldsViewNode::from_desired(union_projection_element("authored_b")),
             ],
         };
         let stored_cases = [
@@ -5396,10 +5464,10 @@ mod tests {
             duplicate.clone(),
         ]));
         let current = Value::Concrete(ConcreteValue::List(vec![duplicate, unmatched]));
-        let explicit = ExplicitFieldsView::ListElements {
+        let explicit = ExplicitFieldsViewNode::ListElements {
             elements: vec![
-                ExplicitFieldsView::from_desired(union_projection_element("authored_a")),
-                ExplicitFieldsView::from_desired(union_projection_element("authored_b")),
+                ExplicitFieldsViewNode::from_desired(union_projection_element("authored_a")),
+                ExplicitFieldsViewNode::from_desired(union_projection_element("authored_b")),
             ],
         };
 
@@ -5589,13 +5657,13 @@ mod tests {
         let current = canonicalize(observed);
         let stored = canonicalize(stored);
         let desired = canonicalize(desired);
-        let explicit = ExplicitFieldsView::Struct {
+        let explicit = ExplicitFieldsViewNode::Struct {
             children: HashMap::from([(
                 "items".into(),
-                ExplicitFieldsView::ListElements {
+                ExplicitFieldsViewNode::ListElements {
                     elements: vec![
-                        ExplicitFieldsView::from_desired(authored_keyed_value()),
-                        ExplicitFieldsView::Unrecorded,
+                        ExplicitFieldsViewNode::from_desired(authored_keyed_value()),
+                        ExplicitFieldsViewNode::Unrecorded,
                     ],
                 },
             )]),
@@ -5609,9 +5677,16 @@ mod tests {
         let schema = crate::differ::exact_comparison_schema_for_tests();
         let projected = schema
             .with_observation(|comparison| {
-                ExplicitProjection::for_desired(&masked, &explicit, None, comparison)
-                    .current()
-                    .into_attributes()
+                ExplicitProjection::for_desired(
+                    &masked,
+                    &ExplicitFieldsView {
+                        node: explicit.clone(),
+                    },
+                    None,
+                    comparison,
+                )
+                .current()
+                .into_attributes()
             })
             .unwrap();
         assert_eq!(

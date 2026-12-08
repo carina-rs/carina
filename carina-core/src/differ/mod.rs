@@ -1148,62 +1148,67 @@ fn unique_elements_by_key<'a, P: crate::resource::ValueKind>(
 
 fn authored_saved_keys<P: crate::resource::ValueKind>(
     saved_value: &Value<P>,
-    authoring: &crate::explicit::ExplicitFieldsView,
+    authoring: &crate::explicit::ExplicitFieldsViewNode,
     key_field: &str,
 ) -> std::collections::BTreeSet<String> {
     let Some(elements) = concrete_list(saved_value) else {
         return std::collections::BTreeSet::new();
     };
     match authoring {
-        crate::explicit::ExplicitFieldsView::Unrecorded => std::collections::BTreeSet::new(),
-        crate::explicit::ExplicitFieldsView::ListElements { elements: records }
+        crate::explicit::ExplicitFieldsViewNode::Unrecorded => std::collections::BTreeSet::new(),
+        crate::explicit::ExplicitFieldsViewNode::ListElements { elements: records }
             if records.len() != elements.len() =>
         {
             std::collections::BTreeSet::new()
         }
-        crate::explicit::ExplicitFieldsView::ListElements { elements: records } => records
+        crate::explicit::ExplicitFieldsViewNode::ListElements { elements: records } => records
             .iter()
             .zip(elements)
             .filter(|(record, _)| key_field_was_authored(record, key_field))
             .filter_map(|(_, element)| keyed_element_key(element, key_field).map(str::to_owned))
             .collect(),
-        crate::explicit::ExplicitFieldsView::List { element }
+        crate::explicit::ExplicitFieldsViewNode::List { element }
             if !key_field_was_authored(element, key_field) =>
         {
             std::collections::BTreeSet::new()
         }
-        crate::explicit::ExplicitFieldsView::Struct { .. }
+        crate::explicit::ExplicitFieldsViewNode::Struct { .. }
             if !key_field_was_authored(authoring, key_field) =>
         {
             std::collections::BTreeSet::new()
         }
-        crate::explicit::ExplicitFieldsView::Leaf
-        | crate::explicit::ExplicitFieldsView::Struct { .. }
-        | crate::explicit::ExplicitFieldsView::List { .. }
-        | crate::explicit::ExplicitFieldsView::WholeList { .. } => elements
+        crate::explicit::ExplicitFieldsViewNode::Leaf
+        | crate::explicit::ExplicitFieldsViewNode::Struct { .. }
+        | crate::explicit::ExplicitFieldsViewNode::List { .. }
+        | crate::explicit::ExplicitFieldsViewNode::WholeList { .. } => elements
             .iter()
             .filter_map(|element| keyed_element_key(element, key_field).map(str::to_owned))
             .collect(),
     }
 }
 
-fn key_field_was_authored(record: &crate::explicit::ExplicitFieldsView, key_field: &str) -> bool {
+fn key_field_was_authored(
+    record: &crate::explicit::ExplicitFieldsViewNode,
+    key_field: &str,
+) -> bool {
     match record {
-        crate::explicit::ExplicitFieldsView::Unrecorded => false,
-        crate::explicit::ExplicitFieldsView::Struct { children } => children
-            .get(key_field)
-            .is_some_and(|field| !matches!(field, crate::explicit::ExplicitFieldsView::Unrecorded)),
-        crate::explicit::ExplicitFieldsView::List { element } => {
+        crate::explicit::ExplicitFieldsViewNode::Unrecorded => false,
+        crate::explicit::ExplicitFieldsViewNode::Struct { children } => {
+            children.get(key_field).is_some_and(|field| {
+                !matches!(field, crate::explicit::ExplicitFieldsViewNode::Unrecorded)
+            })
+        }
+        crate::explicit::ExplicitFieldsViewNode::List { element } => {
             key_field_was_authored(element, key_field)
         }
         // Leaf is the legacy whole-value record. WholeList deliberately
         // retains whole-list authoring when identity could not be transferred.
-        crate::explicit::ExplicitFieldsView::Leaf
-        | crate::explicit::ExplicitFieldsView::WholeList { .. } => true,
+        crate::explicit::ExplicitFieldsViewNode::Leaf
+        | crate::explicit::ExplicitFieldsViewNode::WholeList { .. } => true,
         // A nested list cannot be the scalar string key proven by schema
         // validation. Treat malformed legacy metadata as no evidence rather
         // than releasing a key on a guess.
-        crate::explicit::ExplicitFieldsView::ListElements { .. } => false,
+        crate::explicit::ExplicitFieldsViewNode::ListElements { .. } => false,
     }
 }
 
@@ -1214,8 +1219,8 @@ fn find_keyed_partial_update_releases(
     prev_explicit: Option<&crate::explicit::ExplicitFieldsView>,
     schema: &ValidatedResourceSchema,
 ) -> Vec<PlannedListKeyRelease> {
-    let (Some(saved), Some(crate::explicit::ExplicitFieldsView::Struct { children })) =
-        (saved, prev_explicit)
+    let (Some(saved), Some(crate::explicit::ExplicitFieldsViewNode::Struct { children })) =
+        (saved, prev_explicit.map(|view| &view.node))
     else {
         return Vec::new();
     };
@@ -1275,12 +1280,13 @@ fn remove_keys_from_list<P: crate::resource::ValueKind>(
 }
 
 fn filter_explicit_list_elements<P: crate::resource::ValueKind>(
-    explicit: &mut crate::explicit::ExplicitFieldsView,
+    explicit: &mut crate::explicit::ExplicitFieldsViewNode,
     saved_value: &Value<P>,
     key_field: &str,
     released: &HashSet<&str>,
 ) {
-    let crate::explicit::ExplicitFieldsView::ListElements { elements: records } = explicit else {
+    let crate::explicit::ExplicitFieldsViewNode::ListElements { elements: records } = explicit
+    else {
         return;
     };
     let Some(saved_elements) = concrete_list(saved_value) else {
@@ -1372,13 +1378,13 @@ fn diff_present_resource_with_releases<D: Clone>(
         if let Some(value) = filtered_current.get_mut(&release.attribute) {
             remove_keys_from_list(value, key_field, &released);
         }
-        if let (Some(saved), Some(crate::explicit::ExplicitFieldsView::Struct { children })) =
-            (filtered_saved.as_mut(), filtered_explicit.as_mut())
-            && let (Some(saved_value), Some(explicit)) = (
-                saved.get(&release.attribute),
-                children.get_mut(&release.attribute),
-            )
-        {
+        if let (Some(saved), Some(crate::explicit::ExplicitFieldsViewNode::Struct { children })) = (
+            filtered_saved.as_mut(),
+            filtered_explicit.as_mut().map(|view| &mut view.node),
+        ) && let (Some(saved_value), Some(explicit)) = (
+            saved.get(&release.attribute),
+            children.get_mut(&release.attribute),
+        ) {
             filter_explicit_list_elements(explicit, saved_value, key_field, &released);
         }
         if let Some(value) = filtered_saved

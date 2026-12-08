@@ -126,7 +126,7 @@ pub(crate) fn comparison_list_items<P: ValueKind>(
 pub(crate) fn merge_with_saved<R: ReferenceEquality>(
     desired: &Value,
     saved: SavedValueViews<'_>,
-    prior_explicit: &ExplicitFieldsView,
+    prior_explicit: &ExplicitFieldsViewNode,
     attr_type: Option<&AttributeType>,
     defs: &BTreeMap<String, AttributeType>,
     context: &ComparisonContext<'_, R>,
@@ -176,18 +176,18 @@ fn merge_maps<R: ReferenceEquality>(
     desired: &IndexMap<String, Value>,
     projected_saved: &IndexMap<String, Value>,
     raw_saved: &IndexMap<String, Value>,
-    prior_explicit: &ExplicitFieldsView,
+    prior_explicit: &ExplicitFieldsViewNode,
     attr_type: Option<&AttributeType>,
     defs: &BTreeMap<String, AttributeType>,
     context: &ComparisonContext<'_, R>,
 ) -> Value {
     let prior_children = match prior_explicit {
-        ExplicitFieldsView::Struct { children } => Some(children),
-        ExplicitFieldsView::Unrecorded
-        | ExplicitFieldsView::Leaf
-        | ExplicitFieldsView::List { .. }
-        | ExplicitFieldsView::ListElements { .. }
-        | ExplicitFieldsView::WholeList { .. } => None,
+        ExplicitFieldsViewNode::Struct { children } => Some(children),
+        ExplicitFieldsViewNode::Unrecorded
+        | ExplicitFieldsViewNode::Leaf
+        | ExplicitFieldsViewNode::List { .. }
+        | ExplicitFieldsViewNode::ListElements { .. }
+        | ExplicitFieldsViewNode::WholeList { .. } => None,
     };
 
     let mut merged = projected_saved.clone();
@@ -195,7 +195,7 @@ fn merge_maps<R: ReferenceEquality>(
         merged.retain(|key, _| {
             let was_authored = children
                 .get(key)
-                .is_some_and(|child| !matches!(child, ExplicitFieldsView::Unrecorded));
+                .is_some_and(|child| !matches!(child, ExplicitFieldsViewNode::Unrecorded));
             desired.contains_key(key) || !was_authored
         });
     }
@@ -219,7 +219,7 @@ fn merge_maps<R: ReferenceEquality>(
                     child_views,
                     prior_children
                         .and_then(|children| children.get(key))
-                        .unwrap_or(&ExplicitFieldsView::Unrecorded),
+                        .unwrap_or(&ExplicitFieldsViewNode::Unrecorded),
                     map_entry_subtype(attr_type, key, defs),
                     defs,
                     &context.at_paths(&context.entry_paths(key, attr_type, defs)),
@@ -1062,7 +1062,7 @@ pub(super) fn merge_lists<R: ReferenceEquality>(
     desired: &[Value],
     projected_saved: &[Value],
     raw_saved: &[Value],
-    prior_explicit: &ExplicitFieldsView,
+    prior_explicit: &ExplicitFieldsViewNode,
     attr_type: Option<&AttributeType>,
     defs: &BTreeMap<String, AttributeType>,
     context: &ComparisonContext<'_, R>,
@@ -1072,15 +1072,15 @@ pub(super) fn merge_lists<R: ReferenceEquality>(
     // element. Merging individual saved elements here would fill the removed
     // child back in and hide the very diff the fallback represents.
     let stored_elements = match prior_explicit {
-        ExplicitFieldsView::WholeList { .. } => return desired.to_vec(),
-        ExplicitFieldsView::ListElements { elements } if elements.len() == raw_saved.len() => {
+        ExplicitFieldsViewNode::WholeList { .. } => return desired.to_vec(),
+        ExplicitFieldsViewNode::ListElements { elements } if elements.len() == raw_saved.len() => {
             Some(elements)
         }
-        ExplicitFieldsView::Leaf
-        | ExplicitFieldsView::Struct { .. }
-        | ExplicitFieldsView::List { .. }
-        | ExplicitFieldsView::ListElements { .. }
-        | ExplicitFieldsView::Unrecorded => None,
+        ExplicitFieldsViewNode::Leaf
+        | ExplicitFieldsViewNode::Struct { .. }
+        | ExplicitFieldsViewNode::List { .. }
+        | ExplicitFieldsViewNode::ListElements { .. }
+        | ExplicitFieldsViewNode::Unrecorded => None,
     };
 
     let item_type = list_element_type(attr_type, defs);
@@ -1134,7 +1134,7 @@ pub(super) fn merge_lists<R: ReferenceEquality>(
                         .and_then(|stored_index| {
                             stored_elements.map(|elements| &elements[stored_index])
                         })
-                        .unwrap_or(&ExplicitFieldsView::Unrecorded);
+                        .unwrap_or(&ExplicitFieldsViewNode::Unrecorded);
                     let projected_value = &projected_saved[projected_index];
                     let saved_views = stored_index
                         .and_then(|stored_index| raw_saved.get(stored_index))

@@ -11470,7 +11470,8 @@ fn build_explicit_yields_per_resource_trees() {
     let map = state.build_explicit();
     let id = ResourceId::with_provider_identity("aws", "s3.Bucket", "my-bucket", None);
     assert!(map.contains_key(&id));
-    assert!(matches!(map[&id], ExplicitFieldsView::Struct { .. }));
+    assert_eq!(map[&id].has_root_child("region"), Some(true));
+    assert_eq!(map[&id].has_root_child("missing"), Some(false));
 }
 
 #[test]
