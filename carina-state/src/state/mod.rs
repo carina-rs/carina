@@ -7,7 +7,8 @@ use carina_core::differ::{ComparisonContext, Orphan, ReferenceEquality};
 use carina_core::effect::{MoveAuthority, ReleaseListKeysEffect};
 use carina_core::executor::{AcceptedRequest, AcceptedRequestKind};
 use carina_core::explicit::{
-    self, ExplicitFields, ExplicitFieldsView, PendingRemovals, PriorStoredAuthoring, StoredExplicit,
+    self, DesiredAuthoringBasis, ExplicitFields, ExplicitFieldsView, PendingRemovals,
+    PriorStoredAuthoring,
 };
 use carina_core::name_override::NameOverrideSource;
 pub use carina_core::name_override::{ApplyDecision, NameOverride, should_apply_override};
@@ -16,9 +17,8 @@ use carina_core::plan::ReplacementPreviousAttributesForStateWriteback;
 use carina_core::provider::{
     AppliedIdentifier, EmptyAppliedIdentifier, HostCreateObservation, HostIdentifiedCreate,
     InFlightCreate, InFlightPersistence, NestedWriteOnlyRecord, PersistedAttributes,
-    PersistedAttributesError, RawSavedAttrs, Sent, SentAttributes, SentDesiredAttributes,
-    SentRecord, StateTransformMap, UnknownCreateOutcome,
-    merge_previous_secret_hashes_into_provider_value, previous_hash,
+    PersistedAttributesError, RawSavedAttrs, Sent, SentAttributes, SentRecord, StateTransformMap,
+    UnknownCreateOutcome, merge_previous_secret_hashes_into_provider_value, previous_hash,
     restrict_previous_secret_hashes_to_leaves,
 };
 pub use carina_core::resource::DeposedKey;
@@ -573,13 +573,6 @@ pub enum ResourceStateWrite<'a> {
         basis: RowBasis<'a>,
     },
     Observation(&'a HostIdentifiedCreate),
-}
-
-#[derive(Debug, Clone)]
-enum DesiredAuthoringBasis<'a> {
-    Sent(SentDesiredAttributes<'a>),
-    DesiredRead,
-    CarriedRead,
 }
 
 /// Published values retained until source-key selection and admission.
@@ -2974,83 +2967,32 @@ impl ResourceState {
         }
         self.directives = PersistedDirectives::desired_for(resource);
         self.prefixes = resource.prefixes.clone();
-        let authoring = match authoring_basis {
-            DesiredAuthoringBasis::Sent(sent_desired) => {
-                let prior_stored_attributes = existing.map(|existing| {
-                    existing
-                        .persisted_attributes()
-                        .map(PersistedAttributes::to_values)
-                        .unwrap_or_default()
+        let prior_stored_attributes = existing.map(|existing| {
+            existing
+                .persisted_attributes()
+                .map(PersistedAttributes::to_values)
+                .unwrap_or_default()
+        });
+        let prior_stored_authoring =
+            existing
+                .zip(prior_stored_attributes.as_ref())
+                .map(|(existing, attributes)| PriorStoredAuthoring {
+                    attributes,
+                    explicit: &existing.explicit,
+                    pending_removals: existing.pending_removals.as_ref(),
                 });
-                let prior_stored_authoring =
-                    existing
-                        .zip(prior_stored_attributes.as_ref())
-                        .map(|(existing, attributes)| PriorStoredAuthoring {
-                            attributes,
-                            explicit: &existing.explicit,
-                            pending_removals: existing.pending_removals.as_ref(),
-                        });
-                explicit::build_from_resource_for_stored_values_after_send(
-                    resource,
-                    prior_stored_authoring,
-                    stored_attributes,
-                    &sent_desired,
-                    schema,
-                    comparison,
-                )
-            }
-            DesiredAuthoringBasis::DesiredRead => {
-                explicit::build_from_read_resource_for_stored_values(
-                    resource,
-                    stored_attributes,
-                    schema,
-                    comparison,
-                )
-                .into()
-            }
-            DesiredAuthoringBasis::CarriedRead => Self::carried_explicit_for_stored_values(
-                resource,
-                existing,
-                stored_attributes,
-                schema,
-                comparison,
-            ),
-        };
+        let authoring = explicit::build_from_resource_for_stored_values(
+            resource,
+            prior_stored_authoring,
+            stored_attributes,
+            authoring_basis,
+            schema,
+            comparison,
+        );
         self.explicit = authoring.explicit;
         self.pending_removals = authoring.pending_removals;
         self.binding = resource.binding.clone();
         self.dependency_bindings = resource.persisted_value_destroy_dependencies().clone();
-    }
-
-    fn carried_explicit_for_stored_values<S, R: ReferenceEquality>(
-        resource: &ResolvedResource<S>,
-        existing: Option<&ResourceState>,
-        stored_attributes: &BTreeMap<String, SnapshotValue>,
-        schema: Option<&ResourceSchema>,
-        comparison: &ComparisonContext<'_, R>,
-    ) -> StoredExplicit {
-        let Some(existing) = existing else {
-            return explicit::build_from_read_resource_for_stored_values(
-                resource,
-                stored_attributes,
-                schema,
-                comparison,
-            )
-            .into();
-        };
-        let prior_stored_attributes = existing
-            .persisted_attributes()
-            .map(PersistedAttributes::to_values)
-            .unwrap_or_default();
-        explicit::build_carried_from_resource_for_stored_values(
-            resource,
-            &prior_stored_attributes,
-            &existing.explicit,
-            existing.pending_removals.as_ref(),
-            stored_attributes,
-            schema,
-            comparison,
-        )
     }
 
     /// Build an applied row for a create whose provider reported an identifier

@@ -3493,11 +3493,6 @@ mod apply_state_save_tests {
             HashMap::from([("name".to_string(), name), ("tags".to_string(), tags)]),
             &schemas,
         );
-        let prior_explicit = existing
-            .find_resource_for_id(&id)
-            .expect("created IGW row")
-            .explicit
-            .clone();
         let failed_plan = plan_after_writeback(&desired, &existing, &schemas);
         assert!(
             failed_plan.effects().iter().any(|effect| matches!(
@@ -3527,13 +3522,18 @@ mod apply_state_save_tests {
         )
         .expect("failed update should write refreshed current state");
 
+        let row = saved.find_resource_for_id(&id).expect("saved IGW row");
         assert_eq!(
-            saved
-                .find_resource_for_id(&id)
-                .expect("saved IGW row")
-                .explicit,
-            prior_explicit,
-            "an unapplied update must rebuild desired authoring and retain the live pending tags removal"
+            row.explicit,
+            ExplicitFields::Struct {
+                children: HashMap::from([("name".to_string(), ExplicitFields::Leaf)]),
+            },
+            "an unapplied update must rebuild explicit from current desired fields"
+        );
+        assert_eq!(
+            serde_json::to_value(&row.pending_removals).unwrap(),
+            serde_json::json!([["tags"]]),
+            "the still-live tags removal must be recorded separately"
         );
         let retry_plan = plan_after_writeback(&desired, &saved, &schemas);
         assert!(
@@ -3607,6 +3607,23 @@ mod apply_state_save_tests {
         let row = saved
             .find_resource_for_id(&id)
             .expect("carried row must exist");
+        assert_eq!(
+            row.explicit,
+            ExplicitFields::Struct {
+                children: HashMap::from([(
+                    "settings".to_string(),
+                    ExplicitFields::Struct {
+                        children: HashMap::from([("enabled".to_string(), ExplicitFields::Leaf)]),
+                    },
+                )]),
+            },
+            "explicit must omit the removed description child"
+        );
+        assert_eq!(
+            serde_json::to_value(&row.pending_removals).unwrap(),
+            serde_json::json!([["settings", "description"]]),
+            "the still-live struct child must be recorded as its exact pending path"
+        );
         let retry_plan = plan_after_writeback(&desired, &saved, &schemas);
         assert!(
             retry_plan.effects().iter().any(|effect| matches!(

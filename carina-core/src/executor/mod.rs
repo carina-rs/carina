@@ -544,11 +544,16 @@ impl AcceptedRequest {
         &self.sent_attributes
     }
 
-    /// Desired values and sent-attribute membership retained by the prepared write.
+    /// Desired values, sent membership, and removals from the same accepted write.
     pub fn sent_desired_attributes(&self) -> SentDesiredAttributes<'_> {
+        let removed = match &self.kind {
+            AcceptedRequestKind::Create => BTreeSet::new(),
+            AcceptedRequestKind::Update { removed, .. } => removed.clone(),
+        };
         SentDesiredAttributes::new(
             self.resolved_desired_attributes.values().iter(),
             self.sent_attributes.clone(),
+            removed,
         )
     }
 

@@ -1017,7 +1017,7 @@ impl SentAttributes {
     }
 }
 
-/// Desired values paired with the send evidence from the same provider
+/// Desired values paired with sent and removed keys from the same provider
 /// operation.
 ///
 /// Keeping these together prevents state writeback from combining checked
@@ -1027,12 +1027,14 @@ impl SentAttributes {
 pub struct SentDesiredAttributes<'a> {
     attributes: Vec<(&'a String, SnapshotValue)>,
     sent: SentAttributes,
+    removed: BTreeSet<String>,
 }
 
 impl<'a> SentDesiredAttributes<'a> {
     pub(crate) fn new<P: StateValueLeaf + 'a>(
         attributes: impl IntoIterator<Item = (&'a String, &'a Value<P>)>,
         sent: SentAttributes,
+        removed: BTreeSet<String>,
     ) -> Self {
         Self {
             attributes: attributes
@@ -1040,6 +1042,7 @@ impl<'a> SentDesiredAttributes<'a> {
                 .map(|(key, value)| (key, crate::resource::state_value_snapshot(value)))
                 .collect(),
             sent,
+            removed,
         }
     }
 
@@ -1051,6 +1054,11 @@ impl<'a> SentDesiredAttributes<'a> {
     /// Whether this operation sent `attribute` with a desired value.
     pub fn contains(&self, attribute: &str) -> bool {
         self.sent.contains(attribute)
+    }
+
+    /// Attribute removals accepted by the same provider operation.
+    pub fn removed(&self) -> &BTreeSet<String> {
+        &self.removed
     }
 }
 
@@ -2979,6 +2987,7 @@ impl FreshPendingCreate {
         SentDesiredAttributes::new(
             self.writeback.attributes().values().iter(),
             SentAttributes::from_create_sent(&self.sent, self.writeback.sent_attributes()),
+            BTreeSet::new(),
         )
     }
 
@@ -3423,6 +3432,7 @@ impl<S: TextState> IdentifiedCreate<S, PreparedCreateWriteback> {
         Some(SentDesiredAttributes::new(
             self.writeback.attributes().values().iter(),
             SentAttributes::from_create_sent(sent, self.writeback.sent_attributes()),
+            BTreeSet::new(),
         ))
     }
 

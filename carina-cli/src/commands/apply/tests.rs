@@ -6619,9 +6619,15 @@ let igw = mock.ec2.InternetGateway {{{tags}
             .expect("failed update must retain the IGW row"),
     )
     .expect("IGW row must serialize");
-    assert!(
-        row["explicit"]["children"].get("tags").is_some(),
-        "failed update must retain the still-live pending tags removal: {row:#?}"
+    assert_eq!(
+        row["explicit"],
+        serde_json::json!({"kind": "struct", "children": {"name": {"kind": "leaf"}}}),
+        "failed update must rebuild explicit without the removed tags: {row:#?}"
+    );
+    assert_eq!(
+        row["pending_removals"],
+        serde_json::json!([["tags"]]),
+        "failed update must retain the still-live tags removal separately: {row:#?}"
     );
 
     let (parsed, unresolved_parsed) = load();
@@ -6827,11 +6833,25 @@ async fn assert_failed_nested_pending_removal_is_replanned(
     )
     .expect("IGW row must serialize");
     match case {
-        NestedPendingRemovalCase::StructAttribute => assert_eq!(
-            row["current"]["attributes"]["settings"]["description"],
-            serde_json::json!("web"),
-            "the failed provider update must leave the nested struct field live"
-        ),
+        NestedPendingRemovalCase::StructAttribute => {
+            assert_eq!(
+                row["current"]["attributes"]["settings"]["description"],
+                serde_json::json!("web"),
+                "the failed provider update must leave the nested struct field live"
+            );
+            assert_eq!(
+                row["explicit"]["children"]["settings"],
+                serde_json::json!({
+                    "kind": "struct", "children": {"enabled": {"kind": "leaf"}}
+                }),
+                "the removed struct child must be omitted from explicit"
+            );
+            assert_eq!(
+                row["pending_removals"],
+                serde_json::json!([["settings", "description"]]),
+                "the failed nested removal must retain its exact pending path"
+            );
+        }
         NestedPendingRemovalCase::ListElement | NestedPendingRemovalCase::DuplicateListElement => {
             assert_eq!(
                 row["current"]["attributes"]["rules"][0]["description"],
