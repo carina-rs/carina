@@ -1741,14 +1741,6 @@ fn cascade_dependent_updates(
     references: &crate::references::ResolvedReferences,
 ) -> super::PlanComparisonResult<()> {
     loop {
-        if let std::ops::ControlFlow::Break(()) =
-            promote_referenced_replaces_to_cbd(plan, pending_replaces, dependents, registry)
-        {
-            // A rejected promotion is terminal. Continuing the fixed point
-            // would recreate that child from its still-replaced parent.
-            return Ok(());
-        }
-
         if pending_replaces.is_empty() {
             return Ok(());
         }
@@ -1771,6 +1763,12 @@ fn cascade_dependent_updates(
         if !promoted {
             break;
         }
+    }
+
+    // Settle cascade replacements and their protection errors before order
+    // admission. Admission preserves targets, so it cannot change this closure.
+    if !plan.has_errors() {
+        let _ = promote_referenced_replaces_to_cbd(plan, pending_replaces, dependents, registry);
     }
     Ok(())
 }

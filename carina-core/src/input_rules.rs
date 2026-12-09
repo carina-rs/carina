@@ -860,8 +860,8 @@ impl<S> FinalizedPlan<S> {
     where
         S: Clone,
     {
-        // Replacement admission may install prepared temporary names. Classify
-        // the resulting exact effects, never the draft that preceded that seam.
+        // Classify the exact effects and order from replacement admission,
+        // never the draft that preceded that seam.
         let admitted = match self.plan.clone().admit(schemas) {
             Ok(plan) => plan,
             Err(error) => {

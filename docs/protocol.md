@@ -166,7 +166,7 @@ rule: all alternatives must infer identical `TypeExpr`s. Slot reads differing
 only in member layers therefore compare equal. An explicit compatible annotation
 accepts otherwise mixed declarations; inference does not widen their types.
 
-Schema fingerprint encoding is v13. Saved-plan format 50 supersedes 49.
+Schema fingerprint encoding is v13. Saved-plan format 51 supersedes 50.
 Replacement `required_by` and `required_children` values are non-empty ordered
 sets of resource or deferred-effect identities. Decoding rejects empty lists.
 The format retains quoted validation string literals, checked for interpolation on decode.
@@ -179,7 +179,10 @@ deferred. Format 50 records consumer attributes and their reference hints under
 replacement cascades. Empty reference maps are omitted. It also stores child
 moves and imports in their deferred template’s `takeovers` payload, rather than
 as independently executable effects.
-Format-49 and older plans must be regenerated; their version gate fails
+Format 51 removes generated replacement names from display metadata and saved
+replacement inputs. Create-first replacements retain their authored names and
+are rejected when an unchanged unique name would collide with the old instance.
+Format-50 and older plans must be regenerated; their version gate fails
 before payload decoding or fingerprint verification.
 
 Every typed destination uses one String/Int identity rule: same identity
@@ -434,7 +437,7 @@ request, rejecting any obligation that remains unresolved.
 
 Finalized plans expose only classified desired write sites. Predicate evaluation
 requires an applicable rule bound to such a site; arbitrary strings and state
-values cannot invoke it. Replacement checks see the generated temporary name.
+values cannot invoke it. Replacement checks see the authored replacement name.
 Plan normalization and dispatch share the host default-tag merge, and authored
 validation reuses that same merge before checking desired inputs. Diagnostics
 name only the attribute, code and reason, including for secret values.
@@ -954,8 +957,9 @@ Saved-plan format 42 introduced replacement history (`previous_attributes`) and
 create-first dependency requirements (`required_by`, `required_children`). These
 are requests: loading a plan revalidates replacement order against the target's
 schema. `replacement_inputs` retains each old instance's snapshot by full resource
-address, generation and provider identifier, and retains prepared names
-independently of replacement display metadata. Format 42 and older plans fail the
+address, generation and provider identifier. At that version, it also retained
+prepared replacement names independently of display metadata; format 51 removes
+that naming metadata. Format 42 and older plans fail the
 version gate before payload decoding and must be regenerated with `carina plan --out`.
 
 State format 21 stores current and deposed dependencies and persisted

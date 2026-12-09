@@ -1266,7 +1266,7 @@ fn replacement_metadata<'a>(
 }
 
 #[test]
-fn create_before_destroy_generates_temporary_name_for_unique_name_attribute() {
+fn create_before_destroy_rejects_unchanged_plain_unique_name() {
     let mut resource = Resource::new("s3.Bucket", "my-bucket")
         .with_attribute(
             "bucket_name",
@@ -1334,36 +1334,14 @@ fn create_before_destroy_generates_temporary_name_for_unique_name_attribute() {
         &[],
     );
 
-    assert_eq!(plan.effects().len(), 2);
-    let metadata =
-        replacement_metadata(&plan, &ResourceId::with_identity("s3.Bucket", "my-bucket"));
-    let temp = metadata
-        .temporary_name
-        .as_ref()
-        .expect("Should have temporary_name for create_before_destroy with unique_name_attribute");
-    assert_eq!(temp.attribute, "bucket_name");
-    assert_eq!(temp.original_value, "my-bucket");
-    assert!(
-        temp.temporary_value.starts_with("my-bucket-"),
-        "Temporary value '{}' should start with 'my-bucket-'",
-        temp.temporary_value
-    );
-    assert_eq!(temp.temporary_value.len(), "my-bucket-".len() + 8);
-    // bucket_name is create-only, so can_rename should be false
-    assert!(!temp.can_rename);
-    match &plan.effects()[metadata.create_idx] {
-        Effect::Create(to) => assert_eq!(
-            to.get_attr("bucket_name"),
-            Some(&Value::Concrete(ConcreteValue::String(
-                temp.temporary_value.clone().into()
-            )))
-        ),
-        other => panic!("Expected replacement Create, got {:?}", other),
-    }
+    assert!(plan.effects().is_empty());
+    assert_eq!(plan.errors().len(), 1);
+    assert!(matches!(&plan.errors()[0].kind,
+        PlanErrorKind::UnchangedUniqueName(cause) if cause.attribute == "bucket_name" && cause.value == "my-bucket"));
 }
 
 #[test]
-fn create_before_destroy_generates_temporary_name_with_can_rename() {
+fn create_before_destroy_rejects_unchanged_updateable_unique_name() {
     let mut resource = Resource::new("logs.LogGroup", "my-log-group")
         .with_attribute(
             "log_group_name".to_string(),
@@ -1431,22 +1409,14 @@ fn create_before_destroy_generates_temporary_name_with_can_rename() {
         &[],
     );
 
-    assert_eq!(plan.effects().len(), 2);
-    let temp = replacement_metadata(
-        &plan,
-        &ResourceId::with_identity("logs.LogGroup", "my-log-group"),
-    )
-    .temporary_name
-    .as_ref()
-    .expect("Should have temporary_name");
-    assert_eq!(temp.attribute, "log_group_name");
-    assert_eq!(temp.original_value, "my-log-group");
-    // log_group_name is not create-only, so can_rename should be true
-    assert!(temp.can_rename);
+    assert!(plan.effects().is_empty());
+    assert_eq!(plan.errors().len(), 1);
+    assert!(matches!(&plan.errors()[0].kind,
+        PlanErrorKind::UnchangedUniqueName(cause) if cause.attribute == "log_group_name" && cause.value == "my-log-group"));
 }
 
 #[test]
-fn no_temporary_name_without_create_before_destroy() {
+fn delete_first_preserves_plain_unique_name() {
     // Default directives (create_before_destroy = false)
     let resources = vec![
         Resource::new("s3.Bucket", "my-bucket")
@@ -1514,17 +1484,22 @@ fn no_temporary_name_without_create_before_destroy() {
         &[],
     );
 
+    assert!(!plan.has_errors(), "{:?}", plan.errors());
     assert_eq!(plan.effects().len(), 2);
-    assert!(
-        replacement_metadata(&plan, &ResourceId::with_identity("s3.Bucket", "my-bucket"))
-            .temporary_name
-            .is_none(),
-        "Should not have temporary_name without create_before_destroy"
+    let metadata =
+        replacement_metadata(&plan, &ResourceId::with_identity("s3.Bucket", "my-bucket"));
+    let Effect::Create(target) = &plan.effects()[metadata.create_idx] else {
+        panic!("expected create");
+    };
+    assert_eq!(
+        target.get_attr("bucket_name"),
+        Some(&Value::Concrete(ConcreteValue::String("my-bucket".into())))
     );
+    assert!(!metadata.create_before_destroy);
 }
 
 #[test]
-fn no_temporary_name_when_name_prefix_is_used() {
+fn create_before_destroy_admits_prefix_backed_unique_name() {
     let mut resource = Resource::new("s3.Bucket", "my-bucket")
         .with_attribute(
             "bucket_name",
@@ -1596,13 +1571,20 @@ fn no_temporary_name_when_name_prefix_is_used() {
         &[],
     );
 
+    assert!(!plan.has_errors(), "{:?}", plan.errors());
     assert_eq!(plan.effects().len(), 2);
-    assert!(
-        replacement_metadata(&plan, &ResourceId::with_identity("s3.Bucket", "my-bucket"))
-            .temporary_name
-            .is_none(),
-        "Should not generate temporary_name when name_prefix is used"
+    let metadata =
+        replacement_metadata(&plan, &ResourceId::with_identity("s3.Bucket", "my-bucket"));
+    let Effect::Create(target) = &plan.effects()[metadata.create_idx] else {
+        panic!("expected create");
+    };
+    assert_eq!(
+        target.get_attr("bucket_name"),
+        Some(&Value::Concrete(ConcreteValue::String(
+            "my-app-abc12345".into()
+        )))
     );
+    assert!(metadata.create_before_destroy);
 }
 
 #[test]
@@ -1680,7 +1662,7 @@ fn create_before_destroy_without_unique_name_attribute_emits_plan_error() {
 }
 
 #[test]
-fn create_before_destroy_with_coexisting_replacement_uses_no_temporary_name() {
+fn create_before_destroy_with_coexisting_replacement_preserves_authored_target() {
     let mut resource = Resource::new("ec2.Vpc", "my-vpc").with_attribute(
         "cidr_block",
         Value::Concrete(ConcreteValue::String("10.1.0.0/16".into())),
@@ -1738,10 +1720,6 @@ fn create_before_destroy_with_coexisting_replacement_uses_no_temporary_name() {
     assert!(
         metadata.create_idx < metadata.delete_idx,
         "create effect must be ordered before delete for CBD"
-    );
-    assert!(
-        metadata.temporary_name.is_none(),
-        "coexisting replacements must not generate a temporary name"
     );
     match &plan.effects()[metadata.create_idx] {
         Effect::Create(to) => assert_eq!(
@@ -1801,9 +1779,8 @@ fn create_before_destroy_with_missing_schema_reports_schema_not_registered() {
 }
 
 #[test]
-fn no_temporary_name_when_unique_name_attribute_changes() {
+fn create_before_destroy_preserves_changed_plain_unique_name() {
     // unique_name_attribute itself changed: old-bucket → new-bucket
-    // No temporary name needed since names are already different
     let mut resource = Resource::new("s3.Bucket", "my-bucket")
         .with_attribute(
             "bucket_name",
@@ -1871,13 +1848,18 @@ fn no_temporary_name_when_unique_name_attribute_changes() {
         &[],
     );
 
+    assert!(!plan.has_errors(), "{:?}", plan.errors());
     assert_eq!(plan.effects().len(), 2);
-    assert!(
-        replacement_metadata(&plan, &ResourceId::with_identity("s3.Bucket", "my-bucket"))
-            .temporary_name
-            .is_none(),
-        "Should not generate temporary_name when unique_name_attribute value changes"
+    let metadata =
+        replacement_metadata(&plan, &ResourceId::with_identity("s3.Bucket", "my-bucket"));
+    let Effect::Create(target) = &plan.effects()[metadata.create_idx] else {
+        panic!("expected create");
+    };
+    assert_eq!(
+        target.get_attr("bucket_name"),
+        Some(&Value::Concrete(ConcreteValue::String("new-bucket".into())))
     );
+    assert!(metadata.create_before_destroy);
 }
 
 #[test]

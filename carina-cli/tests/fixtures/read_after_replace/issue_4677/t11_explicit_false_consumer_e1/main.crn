@@ -1,0 +1,6 @@
+let r = mock.test.resource {
+  name            = "a"
+  replacement_key = "k1"
+  directives { create_before_destroy = false }
+}
+let d = mock.test.resource { name = "d" comment = r.name }

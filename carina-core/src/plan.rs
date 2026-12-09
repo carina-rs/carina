@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::effect::{
     ChangedCreateOnly, DeferredReplaceDelete, DeletedInstanceKey, Effect, EffectGeneration,
-    EffectWithSource, MoveAuthority, TemporaryName, UnresolvedSavedEffect,
+    EffectWithSource, MoveAuthority, UnresolvedSavedEffect,
 };
 use crate::hint::ProjectCommand;
 use crate::module_resolver::ModuleConstraintDiagnostic;
@@ -90,17 +90,53 @@ pub struct ReplacementCannotCoexistError {
     pub resource_identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
-#[error("prepared replacement name for '{resource_type}.{attribute}' does not match the target")]
-pub struct InvalidPreparedReplacementNameError {
-    pub resource_type: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnchangedUniqueNameError {
     pub attribute: String,
+    pub value: String,
+}
+
+impl std::fmt::Display for UnchangedUniqueNameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut text = crate::provider_text::DiagnosticTextBuilder::default();
+        self.push_conflict(&mut text);
+        write!(f, "{}", text.finish())
+    }
+}
+
+impl std::error::Error for UnchangedUniqueNameError {}
+
+impl UnchangedUniqueNameError {
+    fn push_conflict(&self, text: &mut crate::provider_text::DiagnosticTextBuilder) {
+        let prefix = format!("{}-", self.value);
+        text.push_str(&format!(
+            "its {attribute:?} = {value:?} is unique and the new\n  resource cannot be created with the same name while the old one still exists.\n  Write the name as a prefix so that each replacement gets a new name:\n      {attribute}_prefix = {prefix:?}\n  or change {attribute:?} in this same change.",
+            attribute = self.attribute,
+            value = self.value,
+        ));
+    }
+
+    fn fmt_replacement(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+        dependents: Option<&crate::replacement::Dependents>,
+    ) -> std::fmt::Result {
+        let mut text = crate::provider_text::DiagnosticTextBuilder::default();
+        text.push_str("must be replaced before it is deleted (create before destroy),\n  because ");
+        match dependents {
+            Some(dependents) => dependents.push_references(&mut text),
+            None => text.push_str("create_before_destroy = true is set"),
+        }
+        text.push_str("; but ");
+        self.push_conflict(&mut text);
+        write!(f, "{}", text.finish())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 pub enum CreateBeforeDestroyError {
     #[error(transparent)]
-    InvalidPreparedReplacementName(#[from] InvalidPreparedReplacementNameError),
+    UnchangedUniqueName(#[from] UnchangedUniqueNameError),
     #[error(transparent)]
     SchemaNotRegistered(#[from] SchemaNotRegisteredError),
     #[error(transparent)]
@@ -122,7 +158,7 @@ pub enum PlanErrorKind {
     },
     SchemaNotRegistered(SchemaNotRegisteredError),
     ReplacementCannotCoexist(ReplacementCannotCoexistError),
-    InvalidPreparedReplacementName(InvalidPreparedReplacementNameError),
+    UnchangedUniqueName(UnchangedUniqueNameError),
     /// A referenced producer cannot coexist with its old generation, but a
     /// managed or deferred dependent requires its replacement first.
     CreateBeforeDestroyRequiredByDependent {
@@ -282,9 +318,7 @@ impl PlanError {
 impl From<CreateBeforeDestroyError> for PlanErrorKind {
     fn from(err: CreateBeforeDestroyError) -> Self {
         match err {
-            CreateBeforeDestroyError::InvalidPreparedReplacementName(err) => {
-                Self::InvalidPreparedReplacementName(err)
-            }
+            CreateBeforeDestroyError::UnchangedUniqueName(err) => Self::UnchangedUniqueName(err),
             CreateBeforeDestroyError::SchemaNotRegistered(err) => Self::SchemaNotRegistered(err),
             CreateBeforeDestroyError::ReplacementCannotCoexist(err) => {
                 Self::ReplacementCannotCoexist(err)
@@ -357,11 +391,13 @@ impl PlanErrorKind {
         f: &mut std::fmt::Formatter<'_>,
         project_dir: &Path,
     ) -> std::fmt::Result {
-        // Input-rule and dependent-list diagnostics already own their budget.
+        // Input-rule, unique-name and dependent-list diagnostics own their budget.
         // Preserve their complete truncation marker rather than budgeting twice.
         if matches!(
             self,
-            Self::InputRule { .. } | Self::CreateBeforeDestroyRequiredByDependent { .. }
+            Self::InputRule { .. }
+                | Self::UnchangedUniqueName(_)
+                | Self::CreateBeforeDestroyRequiredByDependent { .. }
         ) {
             return self.fmt_context(f, project_dir);
         }
@@ -413,10 +449,16 @@ impl PlanErrorKind {
             },
             Self::SchemaNotRegistered(err) => write!(f, "{err}"),
             Self::ReplacementCannotCoexist(err) => write!(f, "{err}"),
-            Self::InvalidPreparedReplacementName(err) => write!(f, "{err}"),
-            Self::CreateBeforeDestroyRequiredByDependent { dependents, cause } => {
-                write!(f, "{}", dependents.diagnostic(&format!("{cause}; ")))
-            }
+            Self::UnchangedUniqueName(err) => err.fmt_replacement(f, None),
+            Self::CreateBeforeDestroyRequiredByDependent { dependents, cause } => match cause {
+                CreateBeforeDestroyError::UnchangedUniqueName(err) => {
+                    err.fmt_replacement(f, Some(dependents))
+                }
+                CreateBeforeDestroyError::SchemaNotRegistered(_)
+                | CreateBeforeDestroyError::ReplacementCannotCoexist(_) => {
+                    write!(f, "{}", dependents.diagnostic(&format!("{cause}; ")))
+                }
+            },
             Self::MissingProviderIdentifier => f.write_str(
                 "saved state has no provider identifier; add a `removed` block for this resource and apply it, then add an `import` block with the provider identifier to restore management",
             ),
@@ -540,12 +582,23 @@ impl PlanError {
             PlanErrorKind::ValueResolution { attribute, error } => {
                 write!(f, "{}.{attribute}: {error}", self.resource_id)
             }
+            kind @ PlanErrorKind::UnchangedUniqueName(_) => {
+                write!(f, "{} ", self.resource_id)?;
+                kind.fmt_with_project_dir(f, project_dir)
+            }
+            kind @ PlanErrorKind::CreateBeforeDestroyRequiredByDependent { cause, .. } => {
+                let separator = match cause {
+                    CreateBeforeDestroyError::UnchangedUniqueName(_) => " ",
+                    CreateBeforeDestroyError::SchemaNotRegistered(_)
+                    | CreateBeforeDestroyError::ReplacementCannotCoexist(_) => ": ",
+                };
+                write!(f, "{}{separator}", self.resource_id)?;
+                kind.fmt_with_project_dir(f, project_dir)
+            }
             kind @ (PlanErrorKind::PreventDestroy { .. }
             | PlanErrorKind::InputRule { .. }
             | PlanErrorKind::SchemaNotRegistered(_)
             | PlanErrorKind::ReplacementCannotCoexist(_)
-            | PlanErrorKind::InvalidPreparedReplacementName(_)
-            | PlanErrorKind::CreateBeforeDestroyRequiredByDependent { .. }
             | PlanErrorKind::MissingProviderIdentifier
             | PlanErrorKind::CreateInFlightOrphan
             | PlanErrorKind::DestroyCreateInFlight
@@ -617,8 +670,6 @@ pub(crate) struct ReplaceDisplayMetadata {
     /// to show the binding reference instead of the resolved value
     /// for cascade-triggered replacements.
     pub cascade_ref_hints: Vec<(String, String)>,
-    /// Temporary name when CBD used a name swap. `None` for DBC.
-    pub temporary_name: Option<TemporaryName>,
     /// Pre-replace state values. Used by display and snapshot tests;
     /// may contain secrets (the redaction walker visits this field
     /// in Phase 7).
@@ -642,8 +693,6 @@ pub struct ReplaceDisplayInfo<'a> {
     pub changed_create_only: &'a [String],
     /// Hints mapping attribute names to their original ResourceRef expressions.
     pub cascade_ref_hints: &'a [(String, String)],
-    /// Temporary name when CBD used a name swap. `None` for DBC.
-    pub temporary_name: Option<&'a TemporaryName>,
     /// Pre-replace state values used as the "from" side of display diffs.
     pub(crate) previous_attributes: &'a BTreeMap<String, SnapshotValue>,
 }
@@ -671,7 +720,6 @@ impl<'a> ReplaceDisplayInfo<'a> {
             create_before_destroy: metadata.create_before_destroy,
             changed_create_only: &metadata.changed_create_only,
             cascade_ref_hints: &metadata.cascade_ref_hints,
-            temporary_name: metadata.temporary_name.as_ref(),
             previous_attributes: &metadata.previous_attributes,
         }
     }
@@ -893,7 +941,6 @@ impl<S: Clone, V: PlanValueKind> AdmittedPlan<S, V> {
         crate::replacement::AdmittedReplacementEffects::from_compiled_parts(
             self.effects.clone(),
             self.replacements.clone(),
-            self.replacement_inputs.prepared_names.clone(),
             self.writeback.clone(),
         )
     }
@@ -1104,17 +1151,11 @@ impl Plan {
     pub(crate) fn add_replacement(&mut self, group: ReplacementGroup) {
         self.observation_identity = std::sync::Arc::new(());
         let create_before_destroy = group.replacement.is_create_first();
-        let temporary_name = group.replacement.temporary_name().cloned();
         let previous_attributes = group.replacement.old_instances()[0]
             .previous_attributes
             .clone();
         for old in group.replacement.old_instances() {
             self.replacement_inputs.record_old(old);
-        }
-        if let Some(name) = &temporary_name {
-            self.replacement_inputs
-                .prepared_names
-                .push((group.replacement.target().id.clone(), name.clone()));
         }
         let offset = self.effects.len();
         let (create_idx, delete_idx) = if create_before_destroy {
@@ -1133,7 +1174,6 @@ impl Plan {
             create_before_destroy,
             changed_create_only: group.changed_create_only,
             cascade_ref_hints: group.cascade_ref_hints,
-            temporary_name,
             previous_attributes,
         });
         self.capture_all_effect_observation_desired();
@@ -1334,30 +1374,9 @@ impl<S, V: PlanValueKind> Plan<S, V> {
     where
         S: Clone,
     {
-        let (effects, replacements, temporary_names) = admitted.into_parts();
+        let (effects, replacements) = admitted.into_parts();
         self.effects = effects;
         self.replacements = replacements;
-        self.replacement_inputs.prepared_names = temporary_names.clone();
-        for (id, name) in temporary_names {
-            for display in &mut self.replace_display {
-                if self
-                    .effects
-                    .get(display.create_idx)
-                    .is_some_and(|effect| effect.resource_id() == &id)
-                {
-                    display.temporary_name = Some(name.clone());
-                }
-            }
-            self.permanent_name_overrides.retain(|previous| {
-                previous.resource_id.as_inner() != &id || previous.attribute != name.attribute
-            });
-            self.permanent_name_overrides.push(PermanentNameOverride {
-                resource_id: ResolvedResourceId::new(id),
-                attribute: name.attribute,
-                temp_value: name.temporary_value,
-                original_value: Some(name.original_value),
-            });
-        }
         for display in &mut self.replace_display {
             display.create_before_destroy = self
                 .effects
@@ -1408,13 +1427,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
                 }
             }
         }
-        let prepared_names = self
-            .replacement_inputs
-            .prepared_names
-            .iter()
-            .map(|(id, name)| (ResolvedResourceId::new(id.clone()), name.clone()))
-            .collect();
-        crate::replacement::AdmittedReplacementEffects::resolve_with_prepared_names(
+        crate::replacement::AdmittedReplacementEffects::resolve_with_associations(
             &effects,
             registry,
             |instance| {
@@ -1423,7 +1436,6 @@ impl<S, V: PlanValueKind> Plan<S, V> {
                     .unwrap_or_default()
             },
             &associations,
-            &prepared_names,
         )
     }
 
@@ -1692,7 +1704,6 @@ impl<S, V: PlanValueKind> Plan<S, V> {
                     create_before_destroy: _create_before_destroy,
                     changed_create_only: _changed_create_only,
                     cascade_ref_hints: _cascade_ref_hints,
-                    temporary_name: _temporary_name,
                     previous_attributes,
                 } = metadata;
                 previous_attributes
@@ -1846,12 +1857,6 @@ impl<S, V: PlanValueKind> Plan<S, V> {
         self.replacement_inputs
             .old_instances
             .retain(|old| old_instances.contains(&old.instance));
-        self.replacement_inputs.prepared_names.retain(|(id, _)| {
-            self.effects.iter().any(|effect| {
-                matches!(effect, Effect::Create(_) | Effect::ResumeCreate { .. })
-                    && effect.resource_id() == id
-            })
-        });
         self.replace_display = self
             .replace_display
             .drain(..)
@@ -2299,10 +2304,6 @@ mod tests {
         vec![("vpc_id".to_string(), "vpc.vpc_id".to_string())]
     }
 
-    fn temporary_name() -> TemporaryName {
-        admitted_fixture().temporary_name().unwrap().clone()
-    }
-
     fn admitted_fixture() -> &'static CheckedReplacement<ResolvedResource> {
         static FIXTURE: std::sync::LazyLock<CheckedReplacement<ResolvedResource>> =
             std::sync::LazyLock::new(|| {
@@ -2350,15 +2351,6 @@ mod tests {
             "cidr_block".to_string(),
             Value::Concrete(crate::resource::ConcreteValue::String("10.0.0.0/16".into())),
         )])
-    }
-
-    fn permanent_name_override() -> PermanentNameOverride {
-        PermanentNameOverride {
-            resource_id: ResolvedResourceId::new(ResourceId::with_identity("ec2.Vpc", "vpc")),
-            attribute: "name".to_string(),
-            temp_value: temporary_name().temporary_value,
-            original_value: Some("main".to_string()),
-        }
     }
 
     fn replacement_group(consumer_updates: ResolvedDependencies) -> ReplacementGroup {
@@ -2589,7 +2581,6 @@ mod tests {
         let group = replacement_group(consumer_updates.clone());
         let expected_changed_create_only = group.changed_create_only.clone();
         let expected_cascade_ref_hints = group.cascade_ref_hints.clone();
-        let expected_temporary_name = group.replacement.temporary_name().cloned();
         let expected_previous_attributes = group.replacement.old_instances()[0]
             .previous_attributes
             .clone();
@@ -2613,7 +2604,6 @@ mod tests {
         assert!(metadata.create_before_destroy);
         assert_eq!(metadata.changed_create_only, expected_changed_create_only);
         assert_eq!(metadata.cascade_ref_hints, expected_cascade_ref_hints);
-        assert_eq!(metadata.temporary_name, expected_temporary_name);
         assert_eq!(metadata.previous_attributes, expected_previous_attributes);
     }
 
@@ -2628,7 +2618,6 @@ mod tests {
             .expect("replacement display info");
         let expected_changed = changed_create_only();
         let expected_hints = cascade_ref_hints();
-        let expected_temporary_name = temporary_name();
         let expected_previous_attributes = previous_attributes();
 
         assert_eq!(info.create_idx, 0);
@@ -2636,7 +2625,6 @@ mod tests {
         assert!(info.create_before_destroy);
         assert_eq!(info.changed_create_only, &*expected_changed);
         assert_eq!(info.cascade_ref_hints, expected_hints.as_slice());
-        assert_eq!(info.temporary_name, Some(&expected_temporary_name));
         assert_eq!(info.previous_attributes, &expected_previous_attributes);
     }
 
@@ -2716,15 +2704,20 @@ mod tests {
     }
 
     #[test]
-    fn plan_admission_builds_permanent_name_override_on_cbd() {
-        let override_ = permanent_name_override();
-        let group = replacement_group(Default::default());
+    fn plan_admission_rejects_unchanged_plain_unique_name_on_cbd() {
         let mut plan = Plan::new();
-        plan.add_replacement(group);
-        plan.prepare_replacements(&replacement_fixture_registry())
-            .unwrap();
-
-        assert_eq!(plan.permanent_name_overrides, vec![override_]);
+        plan.add_replacement(replacement_group(Default::default()));
+        plan.replacement_inputs.old_instances[0].attributes.insert(
+            "name".into(),
+            Value::Concrete(crate::resource::ConcreteValue::String("main".into())),
+        );
+        let error = plan
+            .prepare_replacements(&replacement_fixture_registry())
+            .unwrap_err();
+        assert!(
+            matches!(error.cause, CreateBeforeDestroyError::UnchangedUniqueName(ref cause) if cause.attribute == "name" && cause.value == "main")
+        );
+        assert!(plan.permanent_name_overrides.is_empty());
     }
 
     #[test]

@@ -6168,7 +6168,6 @@ mod apply_state_save_tests {
                 "create_before_destroy": false,
                 "changed_create_only": ["cidr_block"],
                 "cascade_ref_hints": [],
-                "temporary_name": null,
                 "previous_attributes": previous_attributes,
             }
         ]);
@@ -6359,7 +6358,6 @@ mod apply_state_save_tests {
                 "create_before_destroy": false,
                 "changed_create_only": ["name"],
                 "cascade_ref_hints": [],
-                "temporary_name": null,
                 "previous_attributes": previous_attributes,
             }
         ]);
@@ -6496,7 +6494,6 @@ mod apply_state_save_tests {
                 "create_before_destroy": false,
                 "changed_create_only": ["name"],
                 "cascade_ref_hints": [],
-                "temporary_name": null,
                 "previous_attributes": previous_attributes,
             }
         ]);

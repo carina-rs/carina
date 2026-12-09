@@ -82,6 +82,20 @@ impl Dependents {
         }
         text.finish()
     }
+
+    pub(crate) fn push_references(&self, text: &mut DiagnosticTextBuilder) {
+        for (index, dependent) in self.iter().enumerate() {
+            if index != 0 {
+                text.push_str(", ");
+            }
+            text.push_inline_str(&dependent.render());
+        }
+        text.push_str(if self.iter().len() == 1 {
+            " refers to it"
+        } else {
+            " refer to it"
+        });
+    }
 }
 
 impl From<Dependent> for Dependents {

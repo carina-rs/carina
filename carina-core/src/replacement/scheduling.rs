@@ -441,13 +441,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initial_create_release_preserves_prepared_name_and_waits_for_deletes() {
+    async fn initial_create_release_preserves_authored_name_and_waits_for_deletes() {
         use crate::resource::{ConcreteValue, Resource, Value};
         use crate::schema::{PatternAttributeSchema, PatternAttributeType};
         for create_first in [false, true] {
             let string = |value: &str| Value::Concrete(ConcreteValue::String(value.into()));
-            let mut resource =
-                Resource::new("Record", "target").with_attribute("name", string("stable"));
+            let mut resource = Resource::new("Record", "target").with_attribute(
+                "name",
+                string(if create_first { "new-name" } else { "stable" }),
+            );
             resource.directives.create_before_destroy = create_first;
             let target = ResolvedResource::collect_resolved([resource])
                 .unwrap()
@@ -527,7 +529,7 @@ mod tests {
                         let Effect::Create(prepared) = &scheduled.effects()[0] else {
                             unreachable!()
                         };
-                        assert_ne!(prepared.get_attr("name"), target.get_attr("name"));
+                        assert_eq!(prepared.get_attr("name"), target.get_attr("name"));
                         assert_eq!(
                             permit.request().resource().as_resource().get_attr("name"),
                             prepared.get_attr("name")

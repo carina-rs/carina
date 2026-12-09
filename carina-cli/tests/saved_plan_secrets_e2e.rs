@@ -2030,7 +2030,7 @@ let item = mock.test.resource {
 }
 
 #[test]
-fn saved_plan_cbd_secret_replacement_keeps_temporary_name_and_applies() {
+fn saved_plan_cbd_secret_replacement_rejects_unchanged_name_and_applies_authored_change() {
     let scenario = Scenario::new(
         r#"backend local { path = "carina.state.json" }
 provider mock {}
@@ -2064,7 +2064,37 @@ let item = mock.test.resource {
 "#,
     );
 
+    let before = fs::read(scenario.project.join("carina.state.json")).unwrap();
+    let rejected = scenario.plan();
+    assert!(!rejected.status.success(), "{}", output_text(&rejected));
+    assert!(
+        output_text(&rejected).contains("must be replaced before it is deleted"),
+        "{}",
+        output_text(&rejected)
+    );
+    assert_output_has_no_plaintext(
+        "rejected CBD saved plan",
+        &rejected,
+        &["CBD_SECRET_PLAIN_3863"],
+    );
+    assert!(!scenario.project.join("plan.json").exists());
+    assert_eq!(
+        fs::read(scenario.project.join("carina.state.json")).unwrap(),
+        before
+    );
+    scenario.write_main(
+        r#"backend local { path = "carina.state.json" }
+provider mock {}
+let item = mock.test.resource {
+  name            = "cbd-secret-new"
+  replacement_key = "after"
+  comment         = secret("CBD_SECRET_PLAIN_3863")
+  directives { create_before_destroy = true }
+}
+"#,
+    );
     assert_success("CBD saved plan", &scenario.plan());
+    assert_plan_is_redacted(&scenario, &["CBD_SECRET_PLAIN_3863"]);
     let plan = read_json(&scenario.project.join("plan.json"));
     let create = plan["plan"]["effects"]
         .as_array()
@@ -2076,16 +2106,12 @@ let item = mock.test.resource {
         .pointer("/attributes/name/String")
         .and_then(Value::as_str)
         .expect("CBD create name");
-    assert!(
-        create_name.starts_with("cbd-secret-") && create_name != "cbd-secret",
-        "saved Create effect lost its temporary name: {create_name}"
-    );
+    assert_eq!(create_name, "cbd-secret-new");
     assert_eq!(
-        plan_resource_by_name(&plan, "cbd-secret")
+        plan_resource_by_name(&plan, "cbd-secret-new")
             .pointer("/attributes/name/String")
             .and_then(Value::as_str),
-        Some("cbd-secret"),
-        "the planned resource remains the permanent desired value",
+        Some(create_name)
     );
 
     let apply = scenario.apply_plan();
@@ -2097,6 +2123,7 @@ let item = mock.test.resource {
         .and_then(|resources| resources.first())
         .expect("CBD state row");
     assert_eq!(row["identity"], "item");
+    assert_eq!(row["current"]["attributes"]["name"], "cbd-secret-new");
     assert_secret_hash(&row["current"]["attributes"]["comment"]);
 }
 
@@ -2151,6 +2178,23 @@ let consumer = mock.test.resource {
 "#,
     );
 
+    let rejected = scenario.plan();
+    assert!(!rejected.status.success(), "{}", output_text(&rejected));
+    assert!(
+        output_text(&rejected).contains("must be replaced before it is deleted"),
+        "{}",
+        output_text(&rejected)
+    );
+    assert_output_has_no_plaintext(
+        "rejected cascade plan",
+        &rejected,
+        &["CASCADE_SECRET_PLAIN_3863"],
+    );
+    assert!(!scenario.project.join("plan.json").exists());
+    let changed = fs::read_to_string(scenario.project.join("main.crn"))
+        .unwrap()
+        .replace("\"cascade-producer\"", "\"cascade-producer-new\"");
+    scenario.write_main(&changed);
     let saved_plan = scenario.plan();
     assert_success("cascade saved plan", &saved_plan);
     assert_output_has_no_plaintext(
@@ -3194,8 +3238,8 @@ fn current_saved_plan_root_and_nested_hashes_round_trip_byte_for_byte() {
     use carina_core::resource::{
         ConcreteValue, DeferredValue, SnapshotLeaf, Value as SnapshotTree,
     };
-    assert_eq!(PlanFile::CURRENT_VERSION, 50);
-    let fixture = include_str!("fixtures/module_binding_wire_compat/carina.v50.plan.json");
+    assert_eq!(PlanFile::CURRENT_VERSION, 51);
+    let fixture = include_str!("fixtures/module_binding_wire_compat/carina.v51.plan.json");
     let plan: PlanFile = serde_json::from_str(fixture).unwrap();
     assert_eq!(
         carina_core::utils::pretty_with_newline(&plan).unwrap(),

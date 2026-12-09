@@ -1,0 +1,5 @@
+let r = mock.test.creation_conflicting {
+  name = "a"
+  generation = 1
+  directives { create_before_destroy = true }
+}

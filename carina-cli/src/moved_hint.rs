@@ -940,7 +940,6 @@ mod tests {
             "create_before_destroy": false,
             "changed_create_only": [CREATE_ONLY_ATTRIBUTE],
             "cascade_ref_hints": [],
-            "temporary_name": null,
             "previous_attributes": previous_attributes,
         }]);
         let saved: carina_core::plan::SavedPlan =

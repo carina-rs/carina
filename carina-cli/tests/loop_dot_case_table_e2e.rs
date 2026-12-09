@@ -1133,5 +1133,5 @@ fn fn_body_dot_6_saved_plan_format_and_unrelated_errors_keep_main() {
     );
     let plan: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(root.join("plan.json")).unwrap()).unwrap();
-    assert_eq!(plan["version"], 50);
+    assert_eq!(plan["version"], 51);
 }

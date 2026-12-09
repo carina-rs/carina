@@ -767,7 +767,7 @@ async fn attribute_child_with_deposed_name(saved: bool) {
     let path = fixture.config_path().join("main.crn");
     let source = std::fs::read_to_string(&path).unwrap().replace(
         "name = opt.name",
-        "directives { create_before_destroy = true }\n    name = opt.name",
+        "directives { create_before_destroy = true }\n    name = \"_validation.example-new\"",
     );
     std::fs::write(path, source).unwrap();
     cloud.0.lock().unwrap().operations.clear();
@@ -790,16 +790,18 @@ async fn attribute_child_with_deposed_name(saved: bool) {
     );
     assert_ne!(identifier, "dns:current-B");
     assert!(child.deposed.is_empty());
-    assert_eq!(
-        child.name_overrides["name"].original_value.as_deref(),
-        Some("_validation.example")
-    );
+    assert!(child.name_overrides.is_empty());
+    assert_eq!(identifier, "dns:_validation.example-new");
     {
         let cloud = cloud.0.lock().unwrap();
         assert!(
             cloud.live.contains_key(identifier),
             "old deletion removed the new physical record: {:?}",
             cloud.operations
+        );
+        assert_eq!(
+            value_string(&cloud.live[identifier]["name"]).as_deref(),
+            Some("_validation.example-new")
         );
         let position = |op: &str| {
             cloud

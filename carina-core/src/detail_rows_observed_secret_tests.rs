@@ -384,7 +384,6 @@ fn observed_secret_nested_replace_rows_keep_changed_and_unchanged_marks() {
                     &desired,
                     &to,
                     &["config".into()],
-                    None,
                     &[],
                     None,
                     DetailLevel::Full,

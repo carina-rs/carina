@@ -744,6 +744,412 @@ fn replace_plain() {
     changed_input_case("replace_plain");
 }
 
+struct Issue4677Scenario {
+    _temp: TempDir,
+    project: PathBuf,
+    mock_state: PathBuf,
+    operation_log: PathBuf,
+}
+
+impl Issue4677Scenario {
+    fn new(case: &str) -> Self {
+        let temp = tempfile::tempdir().expect("create E1 project");
+        let project = temp.path().to_path_buf();
+        copy_fixture(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/read_after_replace/issue_4677")
+                .join(case),
+            &project,
+        );
+        Self {
+            mock_state: project.join("mock-provider-state.json"),
+            operation_log: project.join("mock-operations.log"),
+            project,
+            _temp: temp,
+        }
+    }
+
+    fn carina(&self, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_carina"));
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("CARINA_MOCK_") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .current_dir(&self.project)
+            .env("NO_COLOR", "1")
+            .env_remove("CLICOLOR_FORCE")
+            .env("CARINA_MOCK_STATE_FILE", &self.mock_state)
+            .env("CARINA_MOCK_OP_LOG", &self.operation_log)
+            .args(args)
+            .output()
+            .expect("run E1 carina")
+    }
+
+    fn seed(&self) {
+        assert_success("E1 init", &self.carina(&["init", "."]));
+        assert_success(
+            "E1 initial apply",
+            &self.carina(&["apply", "--auto-approve", "--lock=false", "."]),
+        );
+        fs::copy(
+            self.project.join("main.crn.v2"),
+            self.project.join("main.crn"),
+        )
+        .expect("switch E1 fixture to v2");
+        self.clear_operations();
+    }
+
+    fn clear_operations(&self) {
+        fs::write(&self.operation_log, "").expect("clear E1 operations");
+    }
+
+    fn operations(&self) -> String {
+        fs::read_to_string(&self.operation_log).expect("read E1 operations")
+    }
+
+    fn attributes(&self, identity: &str) -> Value {
+        read_json_file(&self.project.join("carina.state.json"))["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["identity"] == identity)
+            .unwrap_or_else(|| panic!("missing state row {identity}"))["current"]["attributes"]
+            .clone()
+    }
+
+    fn check_rejection(&self, checks: &mut Checks, expected: &[&str], forbidden: &[&str]) {
+        let state = fs::read(self.project.join("carina.state.json")).unwrap();
+        let provider = fs::read(&self.mock_state).unwrap();
+        for args in [
+            vec!["plan", "."],
+            vec!["plan", "--json", "."],
+            vec!["plan", "--out", "rejected.plan.json", "."],
+            vec!["apply", "--auto-approve", "--lock=false", "."],
+        ] {
+            self.clear_operations();
+            let output = self.carina(&args);
+            let rendered = output_text(&output);
+            checks.check(
+                !output.status.success(),
+                format!("{args:?} must reject the plan:\n{rendered}"),
+            );
+            for fragment in expected {
+                checks.check(
+                    rendered.contains(fragment),
+                    format!("{args:?} must explain {fragment:?}:\n{rendered}"),
+                );
+            }
+            for fragment in forbidden {
+                checks.check(
+                    !rendered.contains(fragment),
+                    format!("{args:?} must preserve the existing error without {fragment:?}:\n{rendered}"),
+                );
+            }
+            checks.check(
+                !self.project.join("rejected.plan.json").exists(),
+                format!("{args:?} must not save an executable rejected plan"),
+            );
+            let operations = self.operations();
+            checks.check(
+                !operations.lines().any(|line| {
+                    line.starts_with("create ")
+                        || line.starts_with("update ")
+                        || line.starts_with("delete ")
+                }),
+                format!("{args:?} must not mutate provider resources:\n{operations}"),
+            );
+            checks.check(
+                fs::read(self.project.join("carina.state.json")).unwrap() == state
+                    && fs::read(&self.mock_state).unwrap() == provider,
+                format!("{args:?} must preserve backend and provider state"),
+            );
+        }
+    }
+}
+
+fn issue_4677_e1(case: &str, reason: &str) {
+    let scenario = Issue4677Scenario::new(case);
+    scenario.seed();
+    let mut checks = Checks::default();
+    scenario.check_rejection(
+        &mut checks,
+        &[
+            "mock.test.resource.r",
+            "must be replaced before it is deleted (create before destroy)",
+            reason,
+            "\"name\" = \"a\" is unique",
+            "name_prefix = \"a-\"",
+            "or change \"name\" in this same change",
+        ],
+        &[],
+    );
+    checks.finish(case);
+}
+
+#[test]
+fn issue_4677_t1_plain_updateable_consumer_e1() {
+    issue_4677_e1(
+        "t1_plain_updateable_consumer_e1",
+        "mock.test.resource.d refers to it",
+    );
+}
+
+#[test]
+fn issue_4677_t2_plain_create_only_consumer_e1() {
+    issue_4677_e1(
+        "t2_plain_create_only_consumer_e1",
+        "mock.test.resource.d refers to it",
+    );
+}
+
+#[test]
+fn issue_4677_t3_plain_read_consumer_e1() {
+    issue_4677_e1(
+        "t3_plain_read_consumer_e1",
+        "mock.test.resource.d refers to it",
+    );
+}
+
+#[test]
+fn issue_4677_t8_identifier_only_consumer_e1() {
+    issue_4677_e1(
+        "t8_identifier_only_consumer_e1",
+        "mock.test.resource.d refers to it",
+    );
+}
+
+#[test]
+fn issue_4677_t11_explicit_false_consumer_e1() {
+    issue_4677_e1(
+        "t11_explicit_false_consumer_e1",
+        "mock.test.resource.d refers to it",
+    );
+}
+
+#[test]
+fn issue_4677_t12_explicit_true_without_consumer_e1() {
+    issue_4677_e1(
+        "t12_explicit_true_without_consumer_e1",
+        "create_before_destroy = true",
+    );
+}
+
+fn issue_4677_valid_replacement(case: &str, create_first: bool, name: &str) {
+    for saved in [false, true] {
+        let scenario = Issue4677Scenario::new(case);
+        scenario.seed();
+        let plan = scenario.carina(&["plan", "--out", "change.plan.json", "."]);
+        assert_success("valid E1 control plan", &plan);
+        let rendered = output_text(&plan);
+        assert!(
+            rendered.contains(if create_first {
+                "+/- mock.test.resource r"
+            } else {
+                "-/+ mock.test.resource r"
+            }),
+            "{rendered}"
+        );
+        scenario.clear_operations();
+        let apply = scenario.carina(&[
+            "apply",
+            "--auto-approve",
+            "--lock=false",
+            if saved { "change.plan.json" } else { "." },
+        ]);
+        assert_success("valid E1 control apply", &apply);
+        let operations = scenario.operations();
+        let lines: Vec<_> = operations.lines().collect();
+        let create = lines
+            .iter()
+            .position(|line| *line == "create test.resource.r")
+            .unwrap();
+        let delete = lines
+            .iter()
+            .position(|line| *line == "delete test.resource.r")
+            .unwrap();
+        assert_eq!(create < delete, create_first, "{operations}");
+        assert_eq!(scenario.attributes("r")["name"], name);
+        let state = read_json_file(&scenario.project.join("carina.state.json"));
+        for row in state["resources"].as_array().unwrap() {
+            assert!(
+                row["name_overrides"]
+                    .as_object()
+                    .is_none_or(|map| map.is_empty()),
+                "{row:#}"
+            );
+        }
+        if case.starts_with("t6_") {
+            assert_eq!(scenario.attributes("d")["comment"], name);
+            let update_d = lines
+                .iter()
+                .position(|line| *line == "update test.resource.d")
+                .expect("update d with the new name");
+            assert!(create < update_d && update_d < delete, "{operations}");
+            assert!(!lines.contains(&"create test.resource.d"), "{operations}");
+        } else if case.starts_with("t7_") {
+            assert_eq!(scenario.attributes("d")["name"], format!("d-{name}"));
+            let delete_d = lines
+                .iter()
+                .position(|line| *line == "delete test.resource.d")
+                .unwrap();
+            let create_d = lines
+                .iter()
+                .position(|line| *line == "create test.resource.d")
+                .unwrap();
+            assert!(
+                create < delete_d && delete_d < create_d && create_d < delete,
+                "{operations}"
+            );
+        }
+        let clean = scenario.carina(&["plan", "."]);
+        assert_success("valid E1 control convergence", &clean);
+        assert!(
+            output_text(&clean).contains("No changes."),
+            "{}",
+            output_text(&clean)
+        );
+    }
+}
+
+#[test]
+fn issue_4677_t5_plain_delete_first_keeps_name() {
+    issue_4677_valid_replacement("t5_plain_delete_first_keeps_name", false, "a");
+}
+
+#[test]
+fn issue_4677_t6_changed_name_updateable_consumer() {
+    issue_4677_valid_replacement("t6_changed_name_updateable_consumer", true, "a2");
+}
+
+#[test]
+fn issue_4677_t7_changed_name_create_only_consumer() {
+    issue_4677_valid_replacement("t7_changed_name_create_only_consumer", true, "a2");
+}
+
+fn issue_4677_protected(case: &str, identity: &str) {
+    let scenario = Issue4677Scenario::new(case);
+    scenario.seed();
+    let mut checks = Checks::default();
+    scenario.check_rejection(
+        &mut checks,
+        &[identity, "prevent_destroy"],
+        &["must be replaced before it is deleted"],
+    );
+    checks.finish(case);
+}
+
+#[test]
+fn issue_4677_t9_producer_prevent_destroy() {
+    issue_4677_protected("t9_producer_prevent_destroy", "mock.test.resource.r");
+}
+
+#[test]
+fn issue_4677_t10_consumer_prevent_destroy() {
+    issue_4677_protected("t10_consumer_prevent_destroy", "mock.test.resource.d");
+}
+
+#[test]
+fn issue_4677_n1_plain_existing_unchanged() {
+    let scenario = Issue4677Scenario::new("n1_plain_existing_unchanged");
+    scenario.seed();
+    for args in [
+        vec!["plan", "."],
+        vec!["plan", "--out", "unchanged.plan.json", "."],
+    ] {
+        let plan = scenario.carina(&args);
+        assert_success("unchanged plain-name plan", &plan);
+        assert!(
+            output_text(&plan).contains("No changes."),
+            "{}",
+            output_text(&plan)
+        );
+    }
+    let json = scenario.carina(&["plan", "--json", "."]);
+    assert_success("unchanged plain-name JSON plan", &json);
+    assert_eq!(parse_json(&json)["plan"]["effects"], json!([]));
+    assert!(
+        !scenario
+            .operations()
+            .lines()
+            .any(|line| line.starts_with("create ")
+                || line.starts_with("delete ")
+                || line.starts_with("update "))
+    );
+}
+
+#[test]
+fn issue_4677_n2_other_unique_name_classes() {
+    for (class, resource_type) in [
+        ("coexisting", "creation_constrained"),
+        ("conflicting", "creation_conflicting"),
+    ] {
+        for create_first in [false, true] {
+            for saved in [false, true] {
+                let scenario = Issue4677Scenario::new(&format!("n2_{class}"));
+                if !create_first {
+                    for file in ["main.crn", "main.crn.v2"] {
+                        let path = scenario.project.join(file);
+                        fs::write(
+                            &path,
+                            fs::read_to_string(&path).unwrap().replace(
+                                "create_before_destroy = true",
+                                "create_before_destroy = false",
+                            ),
+                        )
+                        .unwrap();
+                    }
+                }
+                scenario.seed();
+                if class == "conflicting" && create_first {
+                    let mut checks = Checks::default();
+                    scenario.check_rejection(
+                        &mut checks,
+                        &[
+                            "does not support create_before_destroy",
+                            "replacement cannot coexist with the original",
+                        ],
+                        &[],
+                    );
+                    checks.finish("N2 conflicting");
+                    continue;
+                }
+                let plan = scenario.carina(&["plan", "--out", "change.plan.json", "."]);
+                assert_success("N2 plan", &plan);
+                scenario.clear_operations();
+                let apply = scenario.carina(&[
+                    "apply",
+                    "--auto-approve",
+                    "--lock=false",
+                    if saved { "change.plan.json" } else { "." },
+                ]);
+                assert_success("N2 apply", &apply);
+                let operations = scenario.operations();
+                let lines: Vec<_> = operations.lines().collect();
+                let create = lines
+                    .iter()
+                    .position(|line| *line == format!("create test.{resource_type}.r"))
+                    .unwrap();
+                let delete = lines
+                    .iter()
+                    .position(|line| *line == format!("delete test.{resource_type}.r"))
+                    .unwrap();
+                assert_eq!(create < delete, create_first, "{operations}");
+                assert_eq!(scenario.attributes("r")["name"], "a");
+                assert_eq!(scenario.attributes("r")["generation"], 2);
+                let clean = scenario.carina(&["plan", "."]);
+                assert_success("N2 convergence", &clean);
+                assert!(
+                    output_text(&clean).contains("No changes."),
+                    "{}",
+                    output_text(&clean)
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn replace_read_without_create_only_consumer() {
     changed_input_case("replace_read_without_create_only_consumer");

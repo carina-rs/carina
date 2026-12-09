@@ -565,13 +565,6 @@ pub enum DetailRow {
         old: RenderedValue,
         new: RenderedValue,
     },
-    /// Temporary name note for create-before-destroy replacement.
-    TemporaryNameNote {
-        can_rename: bool,
-        temporary_value: RenderedValue,
-        original_value: RenderedValue,
-        attribute: String,
-    },
 }
 
 /// A single entry in an expanded map (e.g., tags with default_tags annotation).
@@ -2215,7 +2208,6 @@ pub(crate) fn build_replace_detail_rows_from_display<S, D, V: crate::resource::P
                         to,
                         &comparison_attributes,
                         replacement.changed_create_only,
-                        replacement.temporary_name,
                         replacement.cascade_ref_hints,
                         Some(schema),
                         detail,
@@ -2234,7 +2226,6 @@ pub(crate) fn build_replace_detail_rows_from_display<S, D, V: crate::resource::P
                     to,
                     &comparison_attributes,
                     replacement.changed_create_only,
-                    replacement.temporary_name,
                     replacement.cascade_ref_hints,
                     Some(schema),
                     detail,
@@ -2269,7 +2260,6 @@ fn build_replace_rows_from_attributes<
     to: &crate::resource::Resource<S, V, crate::resource::AbsoluteBindingAddress, D>,
     comparison_attributes: &CanonicalComparisonAttributes,
     changed_create_only: &[String],
-    temporary_name: Option<&crate::effect::TemporaryName>,
     cascade_ref_hints: &[(String, String)],
     schema: Option<&ResourceSchema>,
     detail: DetailLevel,
@@ -2371,16 +2361,6 @@ fn build_replace_rows_from_attributes<
                 key, old_value, attr_type, defs, detail, comparison,
             ));
         }
-    }
-
-    // Temporary name note
-    if let Some(temp) = temporary_name {
-        rows.push(DetailRow::TemporaryNameNote {
-            can_rename: temp.can_rename,
-            temporary_value: render_string_text(&temp.temporary_value),
-            original_value: render_string_text(&temp.original_value),
-            attribute: temp.attribute.clone(),
-        });
     }
 
     // In Full mode, show count of unchanged attributes hidden.
@@ -4039,7 +4019,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_replacement_retains_cascade_hints_payload_and_temporary_name() {
+    fn saved_replacement_retains_cascade_hints_payload_and_authored_name() {
         let to = Resource::new("test.Widget", "example")
             .with_attribute(
                 "key",
@@ -4047,7 +4027,7 @@ mod tests {
             )
             .with_attribute(
                 "name",
-                Value::Concrete(ConcreteValue::String("example-temp".into())),
+                Value::Concrete(ConcreteValue::String("example-new".into())),
             );
         let mut plan = Plan::new();
         plan.add(Effect::Create(resolved(to.clone())));
@@ -4067,12 +4047,6 @@ mod tests {
             create_before_destroy: true,
             changed_create_only: ChangedCreateOnly::try_from(vec!["key".to_string()]).unwrap(),
             cascade_ref_hints: vec![("key".into(), "(known after apply)".into())],
-            temporary_name: Some(crate::effect::TemporaryName {
-                attribute: "name".into(),
-                original_value: "example".into(),
-                temporary_value: "example-temp".into(),
-                can_rename: true,
-            }),
             previous_attributes: crate::test_support::snapshot_attributes(HashMap::from([(
                 "key".into(),
                 Value::Concrete(ConcreteValue::String("key/old".into())),
@@ -4088,11 +4062,10 @@ mod tests {
             None,
             DetailComparisons::RecordedEffects,
         );
-        assert!(rows.iter().any(|row| matches!(row, DetailRow::TemporaryNameNote { attribute, .. } if attribute == "name")), "{rows:?}");
         assert!(rows.iter().any(|row| matches!(row, DetailRow::ReplaceCascade { key, new, .. } if key == "key" && new.plain() == "(known after apply)")), "{rows:?}");
         assert!(
             rows.iter()
-                .any(|row| matches!(row, DetailRow::Changed { key, new, .. } if key == "name" && new.plain() == "'example-temp'")),
+                .any(|row| matches!(row, DetailRow::Changed { key, new, .. } if key == "name" && new.plain() == "'example-new'")),
             "{rows:?}"
         );
     }
@@ -4168,7 +4141,6 @@ mod tests {
                     changed_create_only: ChangedCreateOnly::try_from(vec!["password".to_string()])
                         .unwrap(),
                     cascade_ref_hints: Vec::new(),
-                    temporary_name: None,
                     previous_attributes: previous,
                 });
             } else {
@@ -4367,7 +4339,6 @@ mod tests {
                         &to,
                         &comparison_attributes,
                         &changed_create_only,
-                        None,
                         &cascade_ref_hints,
                         None,
                         detail,
@@ -5135,7 +5106,6 @@ mod tests {
             changed_create_only: ChangedCreateOnly::try_from(vec!["replacement_key".to_string()])
                 .unwrap(),
             cascade_ref_hints: Vec::new(),
-            temporary_name: None,
             previous_attributes,
         });
 
@@ -5491,7 +5461,6 @@ mod tests {
             changed_create_only: ChangedCreateOnly::try_from(vec!["cidr_block".to_string()])
                 .unwrap(),
             cascade_ref_hints: Vec::new(),
-            temporary_name: None,
             previous_attributes: crate::test_support::snapshot_attributes(previous_attributes),
         });
         let replacement = plan.replace_display_info().next().unwrap();
@@ -5547,7 +5516,6 @@ mod tests {
             create_before_destroy: false,
             changed_create_only: ChangedCreateOnly::try_from(vec!["comment".to_string()]).unwrap(),
             cascade_ref_hints: Vec::new(),
-            temporary_name: None,
             previous_attributes: crate::test_support::snapshot_attributes(HashMap::from([(
                 "comment".to_string(),
                 Value::Concrete(ConcreteValue::String(PLAINTEXT.into())),

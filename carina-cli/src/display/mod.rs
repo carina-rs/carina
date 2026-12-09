@@ -1970,7 +1970,6 @@ enum AnsiValueStyle {
     Dimmed,
     RedStrikethrough,
     Green,
-    Magenta,
 }
 
 fn style_value_span(
@@ -2009,7 +2008,6 @@ fn style_value_span(
             text.red(color_mode).strikethrough(color_mode).to_string()
         }
         AnsiValueStyle::Green => text.green(color_mode).to_string(),
-        AnsiValueStyle::Magenta => text.magenta(color_mode).to_string(),
     }
 }
 
@@ -2419,34 +2417,6 @@ fn render_detail_row_value(
                 "(forces replacement, known after apply)".magenta(color_mode)
             )
             .unwrap();
-        }
-        DetailRow::TemporaryNameNote {
-            can_rename,
-            temporary_value,
-            original_value,
-            attribute,
-        } => {
-            if *can_rename {
-                writeln!(
-                    out,
-                    "{}  {} via temporary name {}, will rename back to {} after old resource is deleted",
-                    attr_prefix,
-                    "note:".magenta(color_mode).bold(color_mode),
-                    render_value_ansi(color_mode, temporary_value, AnsiValueStyle::Magenta, None),
-                    render_value_ansi(color_mode, original_value, AnsiValueStyle::Green, None)
-                )
-                .unwrap();
-            } else {
-                writeln!(
-                    out,
-                    "{}  {} name will be {} (cannot rename create-only attribute \"{}\")",
-                    attr_prefix,
-                    "note:".magenta(color_mode).bold(color_mode),
-                    render_value_ansi(color_mode, temporary_value, AnsiValueStyle::Magenta, None),
-                    attribute.magenta(color_mode)
-                )
-                .unwrap();
-            }
         }
     }
 }

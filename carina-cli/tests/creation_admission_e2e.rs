@@ -383,7 +383,7 @@ fn save_pending_input_plan(fixture: &Fixture, producer_name: &str, replacement: 
     );
     let saved = fs::read_to_string(fixture.0.path().join("plan.json")).unwrap();
     let json: serde_json::Value = serde_json::from_str(&saved).unwrap();
-    assert_eq!(json["version"], 50);
+    assert_eq!(json["version"], 51);
     for field in [
         "pending_inputs",
         "PendingInputObligation",
