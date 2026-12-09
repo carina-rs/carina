@@ -6,7 +6,10 @@ Prior design doc: `notes/specs/2026-06-27-issue-3625-cbd-decompose-plan.md` (on 
 
 Historical design: #4677 supersedes the automatic replacement naming described
 below. Create-first replacements retain their authored names; an unchanged unique
-name is rejected. Legacy state name-override readers remain for later phases.
+name is rejected. Names generated from `X_prefix` are chosen once at apply.
+State still decodes `name_overrides` records written by older versions; plan and
+apply admit or reject each one against the configuration and drop admitted
+records at the next apply. The `--accept-legacy-name-overrides` flag is removed.
 
 ## Goal
 
