@@ -838,8 +838,9 @@ fn build_for_stored_values<S, D, P: StateValueLeaf, R: ReferenceEquality>(
 /// Rebuild a carried row's authoring tree against fresh provider values while
 /// preserving nested removals that have not taken effect yet.
 ///
-/// Struct children have stable key identity: only prior-authored keys still in
-/// config are transferred, recursively. Unknown (`Unrecorded`) positions seed
+/// Struct children have stable key identity: prior-authored keys still in
+/// config are transferred, and configured positions equal to the read are
+/// adopted recursively. Unknown (`Unrecorded`) positions seed
 /// from desired keys; whole-value (`Leaf`) positions remain wholly authored.
 /// Per-element list authoring follows the shared stored-list pairing; removal
 /// transfers require mutually unique prior/fresh and desired/fresh pairs.
@@ -1048,18 +1049,20 @@ fn carry_node<R: ReferenceEquality>(
     fresh: &SnapshotValue,
     context: CarryContext<'_, R>,
 ) -> CarriedNode {
-    let rebuilt = intersect_carried_authoring(prior_explicit, rebuilt);
     match prior_explicit {
-        ExplicitFields::Leaf | ExplicitFields::Unrecorded => CarriedNode {
-            explicit: rebuilt,
-            pending_removals: BTreeSet::new(),
-        },
-        ExplicitFields::List { element } => {
-            carry_legacy_list(element, rebuilt, desired, fresh, context)
+        ExplicitFields::Leaf => CarriedNode::from(ExplicitFields::Leaf),
+        ExplicitFields::Unrecorded => CarriedNode::from(rebuilt),
+        ExplicitFields::List { .. } => {
+            carry_legacy_list(prior_explicit, rebuilt, desired, fresh, context)
         }
-        ExplicitFields::Struct { children } => {
-            carry_struct(children, rebuilt, prior_stored, desired, fresh, context)
-        }
+        ExplicitFields::Struct { .. } => carry_struct(
+            prior_explicit,
+            rebuilt,
+            prior_stored,
+            desired,
+            fresh,
+            context,
+        ),
         ExplicitFields::ListElements { elements } => {
             carry_list(elements, rebuilt, prior_stored, desired, fresh, context)
         }
@@ -1103,18 +1106,58 @@ fn intersect_carried_authoring(prior: &ExplicitFields, rebuilt: ExplicitFields) 
 }
 
 fn carry_legacy_list<R: ReferenceEquality>(
-    element: &ExplicitFields,
+    prior_explicit: &ExplicitFields,
     rebuilt: ExplicitFields,
     desired: &SnapshotValue,
     fresh: &SnapshotValue,
     context: CarryContext<'_, R>,
 ) -> CarriedNode {
+    let ExplicitFields::List { element } = prior_explicit else {
+        unreachable!("legacy list authoring required");
+    };
     let (Some(desired_items), Some(fresh_items)) = (concrete_list(desired), concrete_list(fresh))
     else {
-        return CarriedNode {
-            explicit: rebuilt,
-            pending_removals: BTreeSet::new(),
-        };
+        return CarriedNode::from(intersect_carried_authoring(prior_explicit, rebuilt));
+    };
+    let rebuilt = match rebuilt {
+        ExplicitFields::ListElements { elements } => {
+            let mut carried_elements = elements
+                .iter()
+                .cloned()
+                .map(|child| intersect_carried_authoring(element, child))
+                .collect::<Vec<_>>();
+            let item_context = context.list_element();
+            for (desired_index, fresh_index) in pair_list_elements(
+                desired_items,
+                fresh_items,
+                item_context.attr_type(),
+                context.defs,
+                &context.comparison,
+            )
+            .into_iter()
+            .enumerate()
+            {
+                if let Some(fresh_index) = fresh_index {
+                    let paths = context.comparison.index_paths(fresh_index, desired_index);
+                    carried_elements[fresh_index] = carry_node(
+                        element,
+                        elements[fresh_index].clone(),
+                        None,
+                        &desired_items[desired_index],
+                        &fresh_items[fresh_index],
+                        CarryContext {
+                            comparison: context.comparison.at_paths(&paths),
+                            ..item_context
+                        },
+                    )
+                    .explicit;
+                }
+            }
+            ExplicitFields::ListElements {
+                elements: carried_elements,
+            }
+        }
+        other => intersect_carried_authoring(prior_explicit, other),
     };
     let (pending_by_element, _) = pending_paths_by_element(
         std::slice::from_ref(element),
@@ -1129,19 +1172,22 @@ fn carry_legacy_list<R: ReferenceEquality>(
 }
 
 fn carry_struct<R: ReferenceEquality>(
-    prior_children: &HashMap<String, ExplicitFields>,
+    prior_explicit: &ExplicitFields,
     rebuilt: ExplicitFields,
     prior_stored: Option<&SnapshotValue>,
     desired: &SnapshotValue,
     fresh: &SnapshotValue,
     context: CarryContext<'_, R>,
 ) -> CarriedNode {
+    let ExplicitFields::Struct {
+        children: prior_children,
+    } = prior_explicit
+    else {
+        unreachable!("struct authoring required");
+    };
     let (Some(desired_fields), Some(fresh_fields)) = (concrete_map(desired), concrete_map(fresh))
     else {
-        return CarriedNode {
-            explicit: rebuilt,
-            pending_removals: BTreeSet::new(),
-        };
+        return CarriedNode::from(intersect_carried_authoring(prior_explicit, rebuilt));
     };
     carry_struct_fields(
         prior_children,
@@ -1173,9 +1219,32 @@ fn carry_struct_fields<R: ReferenceEquality>(
             };
         }
     };
-    // The initial read builder records every configured key. A carried write
-    // cannot establish authoring for keys absent from the prior record.
-    rebuilt_children.retain(|key, _| prior_children.contains_key(key));
+    // Prior authoring survives intersected with config. New configured keys
+    // require equality at each position; an absent or differing read cannot
+    // establish that an unapplied addition was authored.
+    rebuilt_children.retain(|key, child| {
+        if prior_children.contains_key(key) {
+            return true;
+        }
+        let (Some(desired), Some(fresh)) = (desired_fields.get(key), fresh_fields.get(key)) else {
+            return false;
+        };
+        let paths = context
+            .comparison
+            .entry_paths(key, context.attr_type(), context.defs);
+        let Some(adopted) = adopt_equal_carried_authoring(
+            desired,
+            fresh,
+            CarryContext {
+                comparison: context.comparison.at_paths(&paths),
+                ..context.child(key)
+            },
+        ) else {
+            return false;
+        };
+        *child = adopted;
+        true
+    });
     let mut pending_removals = BTreeSet::new();
 
     #[allow(clippy::iter_over_hash_type)] // order reaches output; migration tracked in #4414
@@ -1185,6 +1254,9 @@ fn carry_struct_fields<R: ReferenceEquality>(
                 let Some(rebuilt_child) = rebuilt_children.remove(key) else {
                     continue;
                 };
+                let paths = context
+                    .comparison
+                    .entry_paths(key, context.attr_type(), context.defs);
                 let carried = match fresh_child {
                     Some(fresh_child) => carry_node(
                         prior_child,
@@ -1192,7 +1264,10 @@ fn carry_struct_fields<R: ReferenceEquality>(
                         prior_fields.and_then(|fields| fields.get(key)),
                         desired_child,
                         fresh_child,
-                        context.child(key),
+                        CarryContext {
+                            comparison: context.comparison.at_paths(&paths),
+                            ..context.child(key)
+                        },
                     ),
                     None => {
                         CarriedNode::from(intersect_carried_authoring(prior_child, rebuilt_child))
@@ -1219,6 +1294,106 @@ fn carry_struct_fields<R: ReferenceEquality>(
         },
         pending_removals,
     }
+}
+
+/// Adopt configured positions with read evidence, retaining stored list indices
+/// only when the shared pairing establishes an equal configured element.
+fn adopt_equal_carried_authoring<R: ReferenceEquality>(
+    desired: &SnapshotValue,
+    fresh: &SnapshotValue,
+    context: CarryContext<'_, R>,
+) -> Option<ExplicitFields> {
+    match (desired, fresh) {
+        (
+            Value::Concrete(ConcreteValue::Map(desired_fields)),
+            Value::Concrete(ConcreteValue::Map(fresh_fields)),
+        ) => {
+            let children: HashMap<_, _> = desired_fields
+                .iter()
+                .filter_map(|(key, desired)| {
+                    let paths =
+                        context
+                            .comparison
+                            .entry_paths(key, context.attr_type(), context.defs);
+                    adopt_equal_carried_authoring(
+                        desired,
+                        fresh_fields.get(key)?,
+                        CarryContext {
+                            comparison: context.comparison.at_paths(&paths),
+                            ..context.child(key)
+                        },
+                    )
+                    .map(|child| (key.clone(), child))
+                })
+                .collect();
+            (!children.is_empty()
+                || (desired_fields.is_empty() && carried_values_equal(desired, fresh, context)))
+            .then_some(ExplicitFields::Struct { children })
+        }
+        (
+            Value::Concrete(ConcreteValue::List(desired_items)),
+            Value::Concrete(ConcreteValue::List(fresh_items)),
+        ) => {
+            let item_context = context.list_element();
+            let mut elements = vec![ExplicitFields::Unrecorded; fresh_items.len()];
+            let mut adopted = desired_items.is_empty() && fresh_items.is_empty();
+            for (desired_index, fresh_index) in pair_list_elements(
+                desired_items,
+                fresh_items,
+                item_context.attr_type(),
+                context.defs,
+                &context.comparison.swapped(),
+            )
+            .into_iter()
+            .enumerate()
+            {
+                let Some(fresh_index) = fresh_index else {
+                    continue;
+                };
+                let paths = context.comparison.index_paths(fresh_index, desired_index);
+                let comparison = context.comparison.at_paths(&paths);
+                if carried_values_equal(
+                    &desired_items[desired_index],
+                    &fresh_items[fresh_index],
+                    CarryContext {
+                        comparison,
+                        ..item_context
+                    },
+                ) {
+                    elements[fresh_index] = build_from_value_for_stored_value(
+                        &desired_items[desired_index],
+                        Some(&fresh_items[fresh_index]),
+                        item_context.attr_type(),
+                        context.defs,
+                        StoredValueAuthoringBasis::CarriedRead,
+                        &comparison,
+                    );
+                    adopted = true;
+                }
+            }
+            adopted.then_some(ExplicitFields::ListElements { elements })
+        }
+        _ => carried_values_equal(desired, fresh, context).then_some(ExplicitFields::Leaf),
+    }
+}
+
+fn carried_values_equal<R: ReferenceEquality>(
+    desired: &SnapshotValue,
+    fresh: &SnapshotValue,
+    context: CarryContext<'_, R>,
+) -> bool {
+    // Historical placeholders and deferred expressions grant no new authoring,
+    // even when their stored representation happens to compare equal.
+    desired
+        .to_value_at("authoring")
+        .is_ok_and(|value| crate::resource::knowledge::is_known_public(&value))
+        && crate::differ::type_aware_equal(
+            fresh,
+            desired,
+            context.attr_type(),
+            context.defs,
+            &context.comparison,
+        )
 }
 
 fn carry_list<R: ReferenceEquality>(
@@ -1339,9 +1514,6 @@ fn carry_list<R: ReferenceEquality>(
             };
         }
     };
-    // Pending removals use the same carried intersection for paired elements.
-    // Keep the existing fallback for unmatched whole-element removals.
-    let mut rebuilt_authored_elements = rebuilt_elements.clone();
     // Authoring uses #3946's deterministic pairing even for duplicate peers.
     // Uniqueness remains necessary for transferring pending removals below.
     let paired_prior_to_fresh = pair_list_elements(
@@ -1366,6 +1538,35 @@ fn carry_list<R: ReferenceEquality>(
             authored_desired_by_fresh[fresh_index] = Some(desired_index);
         }
     }
+    let mut prior_by_fresh = vec![None; fresh_items.len()];
+    for (prior_index, fresh_index) in paired_prior_to_fresh.iter().enumerate() {
+        if let Some(fresh_index) = fresh_index {
+            prior_by_fresh[*fresh_index] = Some(&prior_elements[prior_index]);
+        }
+    }
+    for (fresh_index, desired_index) in authored_desired_by_fresh.iter().enumerate() {
+        let Some(desired_index) = *desired_index else {
+            continue;
+        };
+        if prior_by_fresh[fresh_index]
+            .is_none_or(|prior| matches!(prior, ExplicitFields::Unrecorded))
+        {
+            let paths = context.comparison.index_paths(fresh_index, desired_index);
+            if !carried_values_equal(
+                &desired_items[desired_index],
+                &fresh_items[fresh_index],
+                CarryContext {
+                    comparison: context.comparison.at_paths(&paths),
+                    ..item_context
+                },
+            ) {
+                rebuilt_elements[fresh_index] = ExplicitFields::Unrecorded;
+            }
+        }
+    }
+    // Pending removals use the same carried intersection for paired elements.
+    // Keep the existing fallback for unmatched whole-element removals.
+    let mut rebuilt_authored_elements = rebuilt_elements.clone();
     let mut pending_removals = BTreeSet::new();
     let mut unresolved_pending = BTreeSet::new();
 
@@ -1374,17 +1575,20 @@ fn carry_list<R: ReferenceEquality>(
             desired_by_fresh[fresh_index].map(|desired_index| (desired_index, fresh_index))
         });
         if let Some((desired_index, fresh_index)) = uniquely_aligned {
+            let paths = context.comparison.index_paths(fresh_index, desired_index);
             let carried = carry_node(
                 prior_element,
                 rebuilt_elements[fresh_index].clone(),
                 Some(&prior_items[prior_index]),
                 &desired_items[desired_index],
                 &fresh_items[fresh_index],
-                item_context,
+                CarryContext {
+                    comparison: context.comparison.at_paths(&paths),
+                    ..item_context
+                },
             );
-            // Intersect with this paired prior element. An unknown prior
-            // record still seeds from desired keys; only the unmatched branch
-            // below preserves Unrecorded for a provider-added element.
+            // Intersect with this paired prior element and adopt equal new
+            // fields. Unknown elements require equality before seeding above.
             pending_removals.extend(carried.pending_removals);
             rebuilt_authored_elements[fresh_index] = carried.explicit.clone();
             rebuilt_elements[fresh_index] = carried.explicit;
@@ -1410,13 +1614,17 @@ fn carry_list<R: ReferenceEquality>(
             && let Some(fresh_index) = paired_prior_to_fresh[prior_index]
             && let Some(desired_index) = authored_desired_by_fresh[fresh_index]
         {
+            let paths = context.comparison.index_paths(fresh_index, desired_index);
             let carried = carry_node(
                 prior_element,
                 rebuilt_elements[fresh_index].clone(),
                 Some(&prior_items[prior_index]),
                 &desired_items[desired_index],
                 &fresh_items[fresh_index],
-                item_context,
+                CarryContext {
+                    comparison: context.comparison.at_paths(&paths),
+                    ..item_context
+                },
             );
             // A deterministic pairing establishes which prior authoring to
             // intersect, but contributes no new pending-removal evidence.
@@ -3309,7 +3517,7 @@ mod tests {
     }
 
     #[test]
-    fn stored_writer_carried_intersects_nested_fields_even_without_fresh_values() {
+    fn stored_writer_carried_adopts_equal_nested_struct_fields_and_intersects_without_reads() {
         let settings = |description| {
             Value::Concrete(ConcreteValue::Map(IndexMap::from([(
                 "details".to_string(),
@@ -3323,17 +3531,205 @@ mod tests {
             .with_attribute("settings", settings(Some("unapplied")));
         let prior_values = authored.attributes.clone().into_iter().collect();
         let prior = StoredExplicit::from_authored(build_from_resource(&authored));
-        for fresh in [
-            desired.attributes.clone().into_iter().collect(),
-            BTreeMap::new(),
-            BTreeMap::from([(
-                "settings".to_string(),
-                Value::Concrete(ConcreteValue::Map(IndexMap::new())),
-            )]),
+        for (fresh, expected) in [
+            (
+                desired.attributes.clone().into_iter().collect(),
+                build_from_resource(&desired),
+            ),
+            (BTreeMap::new(), prior.explicit.clone()),
+            (
+                BTreeMap::from([(
+                    "settings".to_string(),
+                    Value::Concrete(ConcreteValue::Map(IndexMap::new())),
+                )]),
+                prior.explicit.clone(),
+            ),
         ] {
             let rebuilt = stored_writer(
                 &desired,
                 &prior_values,
+                &prior,
+                &fresh,
+                DesiredAuthoringBasis::CarriedRead,
+            );
+            assert_eq!(rebuilt.explicit, expected);
+            assert!(rebuilt.pending_removals.is_none());
+        }
+    }
+
+    #[test]
+    fn stored_writer_carried_adopts_equal_map_keys_independently() {
+        let tags = |entries: &[(&str, &str)]| {
+            Value::Concrete(ConcreteValue::Map(
+                entries
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            (*key).to_string(),
+                            Value::Concrete(ConcreteValue::String((*value).into())),
+                        )
+                    })
+                    .collect(),
+            ))
+        };
+        let authored: Resource = Resource::new("example.Listener", "listener")
+            .with_attribute("tags", tags(&[("Name", "old")]));
+        let desired = authored.clone().with_attribute(
+            "tags",
+            tags(&[
+                ("Name", "changed"),
+                ("Owner", "a"),
+                ("different", "desired"),
+                ("missing", "desired"),
+            ]),
+        );
+        let prior_values = authored.attributes.clone().into_iter().collect();
+        let prior = StoredExplicit::from_authored(build_from_resource(&authored));
+        let fresh = BTreeMap::from([(
+            "tags".into(),
+            tags(&[
+                ("Name", "old"),
+                ("Owner", "a"),
+                ("different", "provider"),
+                ("server_only", "provider"),
+            ]),
+        )]);
+        let rebuilt = stored_writer(
+            &desired,
+            &prior_values,
+            &prior,
+            &fresh,
+            DesiredAuthoringBasis::CarriedRead,
+        );
+        let expected =
+            authored.with_attribute("tags", tags(&[("Name", "changed"), ("Owner", "a")]));
+        assert_eq!(rebuilt.explicit, build_from_resource(&expected));
+        assert!(rebuilt.pending_removals.is_none());
+    }
+
+    #[test]
+    fn stored_writer_carried_adopts_only_equal_paired_list_elements() {
+        let authored: Resource = Resource::new("example.Listener", "listener");
+        let desired = authored.clone().with_attribute(
+            "items",
+            Value::Concrete(ConcreteValue::List(vec![
+                rule(443, Some("equal")),
+                rule(80, Some("unapplied")),
+                rule(22, None),
+            ])),
+        );
+        let fresh = BTreeMap::from([(
+            "items".into(),
+            Value::Concrete(ConcreteValue::List(vec![
+                rule(80, Some("provider")),
+                rule(443, Some("equal")),
+                rule(9000, Some("server_only")),
+            ])),
+        )]);
+        let prior = StoredExplicit::from_authored(build_from_resource(&authored));
+        let rebuilt = stored_writer(
+            &desired,
+            &fresh,
+            &prior,
+            &fresh,
+            DesiredAuthoringBasis::CarriedRead,
+        );
+        assert_eq!(
+            root_items_child(&rebuilt),
+            &ExplicitFields::ListElements {
+                elements: vec![
+                    ExplicitFields::Unrecorded,
+                    build_from_value(&rule(443, Some("equal"))),
+                    ExplicitFields::Unrecorded,
+                ],
+            }
+        );
+        assert!(rebuilt.pending_removals.is_none());
+    }
+
+    #[test]
+    fn stored_writer_carried_new_list_element_requires_equality_even_with_a_partial_pair() {
+        let authored: Resource = Resource::new("example.Listener", "listener").with_attribute(
+            "items",
+            Value::Concrete(ConcreteValue::List(vec![rule(443, None)])),
+        );
+        let desired = authored.clone().with_attribute(
+            "items",
+            Value::Concrete(ConcreteValue::List(vec![
+                rule(443, None),
+                rule(80, Some("desired")),
+            ])),
+        );
+        let prior_values = authored.attributes.clone().into_iter().collect();
+        let prior = StoredExplicit::from_authored(build_from_resource(&authored));
+        for (description, adopted) in [("provider", false), ("desired", true)] {
+            let fresh = BTreeMap::from([(
+                "items".into(),
+                Value::Concrete(ConcreteValue::List(vec![
+                    rule(80, Some(description)),
+                    rule(443, None),
+                ])),
+            )]);
+            let rebuilt = stored_writer(
+                &desired,
+                &prior_values,
+                &prior,
+                &fresh,
+                DesiredAuthoringBasis::CarriedRead,
+            );
+            assert_eq!(
+                root_items_child(&rebuilt),
+                &ExplicitFields::ListElements {
+                    elements: vec![
+                        if adopted {
+                            build_from_value(&rule(80, Some(description)))
+                        } else {
+                            ExplicitFields::Unrecorded
+                        },
+                        build_from_value(&rule(443, None)),
+                    ],
+                }
+            );
+            assert!(rebuilt.pending_removals.is_none());
+        }
+    }
+
+    #[test]
+    fn stored_writer_carried_does_not_adopt_unknown_or_deferred_desired_values() {
+        let authored: Resource = Resource::new("example.Listener", "listener");
+        let prior = StoredExplicit::from_authored(build_from_resource(&authored));
+        for deferred in [
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ))),
+            Value::Deferred(DeferredValue::Interpolation(vec![
+                crate::resource::InterpolationPart::Literal("same".into()),
+            ])),
+        ] {
+            let desired = authored
+                .clone()
+                .with_attribute("opaque", deferred.clone())
+                .with_attribute(
+                    "nested",
+                    Value::Concrete(ConcreteValue::Map(IndexMap::from([(
+                        "unknown".into(),
+                        deferred.clone(),
+                    )]))),
+                )
+                .with_attribute(
+                    "items",
+                    Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
+                        ConcreteValue::Map(IndexMap::from([
+                            ("port".into(), Value::Concrete(ConcreteValue::Int(80))),
+                            ("unknown".into(), deferred),
+                        ])),
+                    )])),
+                );
+            // Identical deferred representations still grant no authoring.
+            let fresh = desired.attributes.clone().into_iter().collect();
+            let rebuilt = stored_writer(
+                &desired,
+                &BTreeMap::new(),
                 &prior,
                 &fresh,
                 DesiredAuthoringBasis::CarriedRead,
@@ -3343,7 +3739,183 @@ mod tests {
     }
 
     #[test]
-    fn stored_writer_update_authors_only_sent_additions() {
+    fn stored_writer_carried_adopts_schema_equal_enum_aliases_at_nested_positions() {
+        use crate::schema::{
+            PatternAttributeSchema as AttributeSchema, PatternAttributeType as AttributeType,
+            PatternResourceSchema as ResourceSchema, PatternStructField as StructField,
+        };
+        let effect_type = AttributeType::enum_(
+            crate::schema::TypeIdentity::bare("Effect"),
+            Some(vec!["Allow".into()]),
+            vec![("Allow".into(), "allow".into())],
+            None,
+            None,
+        );
+        let item_type = AttributeType::struct_(
+            "Statement",
+            vec![StructField::optional("effect", effect_type.clone()).build()],
+        );
+        let schema = ResourceSchema::new("example.Listener")
+            .attribute(AttributeSchema::optional("effect", effect_type.clone()).build())
+            .attribute(AttributeSchema::optional("settings", item_type.clone()).build())
+            .attribute(AttributeSchema::optional("labels", AttributeType::map(effect_type)).build())
+            .attribute(
+                AttributeSchema::optional("items", AttributeType::unordered_list(item_type))
+                    .build(),
+            )
+            .validate()
+            .unwrap();
+        let resource = |effect: Value| -> Resource {
+            let item = Value::Concrete(ConcreteValue::Map(IndexMap::from([(
+                "effect".into(),
+                effect.clone(),
+            )])));
+            Resource::new("example.Listener", "listener")
+                .with_attribute("effect", effect)
+                .with_attribute("settings", item.clone())
+                .with_attribute("labels", item.clone())
+                .with_attribute("items", Value::Concrete(ConcreteValue::List(vec![item])))
+        };
+        let desired = resource(Value::Concrete(ConcreteValue::enum_identifier("allow")));
+        let fresh = resource(Value::Concrete(ConcreteValue::String("Allow".into())))
+            .attributes
+            .into_iter()
+            .collect();
+        let prior = build_from_resource(&Resource::new("example.Listener", "listener"));
+        let rebuilt = build_from_resource_for_stored_values(
+            &desired,
+            Some(PriorStoredAuthoring {
+                attributes: &fresh,
+                explicit: &prior,
+                pending_removals: None,
+            }),
+            &fresh,
+            DesiredAuthoringBasis::CarriedRead,
+            Some(schema.as_schema()),
+            &crate::differ::exact_comparison_context_for_tests(),
+        );
+        assert_eq!(rebuilt.explicit, build_from_resource(&desired));
+        assert!(rebuilt.pending_removals.is_none());
+    }
+
+    #[test]
+    fn stored_writer_carried_adopts_equal_keyed_element_then_omission_releases_it() {
+        use crate::schema::{
+            PatternAttributeSchema as AttributeSchema, PatternAttributeType as AttributeType,
+            PatternResourceSchema as ResourceSchema, PatternStructField as StructField,
+        };
+        let schema = ResourceSchema::new("example.Listener")
+            .attribute(
+                AttributeSchema::optional(
+                    "settings",
+                    AttributeType::list(AttributeType::struct_(
+                        "Setting",
+                        vec![
+                            StructField::required("key", AttributeType::string()).build(),
+                            StructField::required("value", AttributeType::string()).build(),
+                        ],
+                    )),
+                )
+                .keyed_partial_update("key")
+                .build(),
+            )
+            .validate()
+            .unwrap();
+        let authored: Resource = Resource::new("example.Listener", "listener").with_attribute(
+            "settings",
+            Value::Concrete(ConcreteValue::List(vec![keyed_value("a", "one")])),
+        );
+        let desired = authored.clone().with_attribute(
+            "settings",
+            Value::Concrete(ConcreteValue::List(vec![
+                keyed_value("a", "one"),
+                keyed_value("server", "default"),
+            ])),
+        );
+        let fresh_elements = vec![keyed_value("server", "default"), keyed_value("a", "one")];
+        let fresh = BTreeMap::from([(
+            "settings".into(),
+            Value::Concrete(ConcreteValue::List(fresh_elements.clone())),
+        )]);
+        let prior = ExplicitFields::Struct {
+            children: HashMap::from([(
+                "settings".into(),
+                ExplicitFields::ListElements {
+                    elements: vec![ExplicitFields::Unrecorded, authored_keyed_value()],
+                },
+            )]),
+        };
+        let mut adopted = build_from_resource_for_stored_values(
+            &desired,
+            Some(PriorStoredAuthoring {
+                attributes: &fresh,
+                explicit: &prior,
+                pending_removals: None,
+            }),
+            &fresh,
+            DesiredAuthoringBasis::CarriedRead,
+            Some(schema.as_schema()),
+            &crate::differ::exact_comparison_context_for_tests(),
+        );
+        let ExplicitFields::Struct { children } = &adopted.explicit else {
+            panic!("expected resource-root Struct");
+        };
+        assert_eq!(
+            children["settings"],
+            ExplicitFields::ListElements {
+                elements: vec![authored_keyed_value(), authored_keyed_value()],
+            }
+        );
+
+        let mut registry = crate::schema::SchemaRegistry::new();
+        registry.insert(&authored.id.provider, schema.clone());
+        let current = crate::resource::into_plan_input_current_map_from_states(
+            HashMap::from([(
+                authored.id.clone(),
+                crate::resource::State::existing(authored.id.clone(), fresh.clone())
+                    .with_identifier("listener-id"),
+            )]),
+            &registry,
+            std::slice::from_ref(&authored),
+        );
+        let saved = crate::test_support::raw_saved_attrs(HashMap::from([(
+            authored.id.clone(),
+            fresh
+                .iter()
+                .map(|(key, value)| (key.clone(), value.to_snapshot()))
+                .collect(),
+        )]))
+        .lift(&registry);
+        let plan = crate::differ::create_plan_for_test(
+            &[crate::resource::ResolvedResource::new(
+                authored.clone().into_value_snapshot(),
+            )],
+            &[],
+            &crate::provider::ProviderRouter::new(),
+            crate::differ::PlanPriorStates::new(&current, &crate::differ::Orphans::new()),
+            &HashMap::new(),
+            &registry,
+            &saved,
+            &HashMap::from([(authored.id.clone(), adopted.view())]),
+            &[],
+        )
+        .unwrap();
+        let [effect] = plan.effects() else {
+            panic!("omitting the adopted key must plan exactly one release: {plan:?}");
+        };
+        let release = effect
+            .as_release_list_keys()
+            .expect("omitting an adopted keyed element must release it");
+        assert_eq!(release.keys()[0].key(), "server");
+        adopted
+            .release_list_keys(release, release.key_field(), &fresh_elements)
+            .unwrap();
+        assert_eq!(adopted.explicit, prior);
+        assert!(adopted.pending_removals.is_none());
+    }
+
+    #[test]
+    fn stored_writer_update_authors_sent_or_equal_unsent_additions() {
         let authored: Resource = Resource::new("example.Listener", "listener")
             .with_attribute("name", Value::Concrete(ConcreteValue::String("x".into())))
             .with_attribute("settings", rule(80, None));
@@ -3357,7 +3929,6 @@ mod tests {
             );
         let prior_values = authored.attributes.clone().into_iter().collect();
         let prior = StoredExplicit::from_authored(build_from_resource(&authored));
-        let fresh = desired.attributes.clone().into_iter().collect();
         for changed in [vec!["name"], vec!["name", "settings", "description"]] {
             let accepted = crate::executor::AcceptedRequest::from_update_permit_for_test(
                 &crate::test_utils::prepared_write::update_permit(
@@ -3372,22 +3943,32 @@ mod tests {
                     &changed,
                 ),
             );
-            let rebuilt = stored_writer(
-                &desired,
-                &prior_values,
-                &prior,
-                &fresh,
-                DesiredAuthoringBasis::Sent(accepted.sent_desired_attributes()),
-            );
-            assert_eq!(
-                rebuilt.explicit,
-                if changed.len() == 1 {
-                    prior.explicit.clone()
-                } else {
+            for read_description in ["unapplied", "provider-default"] {
+                let fresh = desired
+                    .clone()
+                    .with_attribute("settings", rule(80, Some(read_description)))
+                    .with_attribute(
+                        "description",
+                        Value::Concrete(ConcreteValue::String(read_description.into())),
+                    )
+                    .attributes
+                    .into_iter()
+                    .collect();
+                let rebuilt = stored_writer(
+                    &desired,
+                    &prior_values,
+                    &prior,
+                    &fresh,
+                    DesiredAuthoringBasis::Sent(accepted.sent_desired_attributes()),
+                );
+                let expected = if changed.len() > 1 || read_description == "unapplied" {
                     build_from_resource(&desired)
-                }
-            );
-            assert!(rebuilt.pending_removals.is_none());
+                } else {
+                    prior.explicit.clone()
+                };
+                assert_eq!(rebuilt.explicit, expected);
+                assert!(rebuilt.pending_removals.is_none());
+            }
         }
     }
 
@@ -3675,12 +4256,13 @@ mod tests {
                 DesiredAuthoringBasis::Sent(accepted.sent_desired_attributes()),
                 DesiredAuthoringBasis::CarriedRead,
             ] {
-                let expected =
-                    if matches!(&basis, DesiredAuthoringBasis::Sent(_)) && !changed.is_empty() {
-                        build_from_resource(&desired)
-                    } else {
-                        prior.explicit.clone()
-                    };
+                let expected = if matches!(&basis, DesiredAuthoringBasis::Sent(_))
+                    && !changed.is_empty()
+                {
+                    build_from_resource(&desired)
+                } else {
+                    build_from_resource(&desired.clone().with_attribute("settings", rule(80, None)))
+                };
                 let rebuilt = stored_writer(&desired, &fresh, &prior, &fresh, basis);
                 assert_eq!(rebuilt.explicit, expected);
                 assert!(rebuilt.pending_removals.is_none());
@@ -4330,7 +4912,7 @@ mod tests {
                         &["port", "description"]
                     },
                 );
-                assert_struct_keys(&elements[1], &["port"]);
+                assert_struct_keys(&elements[1], &["port", "description"]);
                 assert_eq!(
                     prior.pending_removals,
                     if remove {
@@ -4357,10 +4939,25 @@ mod tests {
                 },
             )]),
         };
-        let items = vec![rule(80, Some("default")), rule(80, Some("default"))];
-        let carried = carried_items_explicit(items.clone(), items.clone(), &prior_explicit, items);
-        assert_eq!(carried.explicit, prior_explicit);
-        assert!(carried.pending_removals.is_none());
+        let desired = vec![rule(80, Some("default")), rule(80, Some("default"))];
+        for description in ["default", "different"] {
+            let read = vec![rule(80, Some(description)), rule(80, Some(description))];
+            let carried =
+                carried_items_explicit(desired.clone(), read.clone(), &prior_explicit, read);
+            let ExplicitFields::ListElements { elements } = root_items_child(&carried) else {
+                panic!("expected stored-index authoring for duplicate elements");
+            };
+            assert_struct_keys(
+                &elements[0],
+                if description == "default" {
+                    &["port", "description"]
+                } else {
+                    &["port"]
+                },
+            );
+            assert_struct_keys(&elements[1], &["port", "description"]);
+            assert!(carried.pending_removals.is_none());
+        }
     }
 
     #[test]
@@ -4375,17 +4972,26 @@ mod tests {
                 },
             )]),
         };
-        let carried = carried_items_explicit(
-            vec![rule(80, Some("unapplied"))],
-            vec![rule(80, Some("default"))],
-            &prior,
-            vec![rule(80, Some("unapplied"))],
-        );
-        let ExplicitFields::ListElements { elements } = root_items_child(&carried) else {
-            panic!("expected stored-index authoring rebuilt from the legacy list");
-        };
-        assert_struct_keys(&elements[0], &["port"]);
-        assert!(carried.pending_removals.is_none());
+        for description in ["unapplied", "default"] {
+            let carried = carried_items_explicit(
+                vec![rule(80, Some("unapplied"))],
+                vec![rule(80, Some("default"))],
+                &prior,
+                vec![rule(80, Some(description))],
+            );
+            let ExplicitFields::ListElements { elements } = root_items_child(&carried) else {
+                panic!("expected stored-index authoring rebuilt from the legacy list");
+            };
+            assert_struct_keys(
+                &elements[0],
+                if description == "unapplied" {
+                    &["port", "description"]
+                } else {
+                    &["port"]
+                },
+            );
+            assert!(carried.pending_removals.is_none());
+        }
     }
 
     #[test]

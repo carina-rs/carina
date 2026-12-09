@@ -3161,29 +3161,41 @@ fn state_writer_reauthored_paths_clear_pending_on_applied_and_carried_rows() {
         fresh.to_snapshot(),
         &["tags"],
     ));
-    for basis in [RowBasis::Applied(&accepted), RowBasis::Carried] {
-        let sent_tags = matches!(basis, RowBasis::Applied(_));
-        let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
-            &resolved(&desired),
-            &fresh,
-            Some(&prior),
-            None,
-            basis,
-            None,
-        )
-        .unwrap();
-        assert!(row.stored_explicit.pending_removals().is_none());
-        let json = serde_json::to_value(&row).unwrap();
-        assert_eq!(
-            json["explicit"],
-            if sent_tags {
-                serde_json::json!({"kind": "struct", "children": {
-                    "tags": {"kind": "struct", "children": {}}
-                }})
-            } else {
-                serde_json::json!({"kind": "struct", "children": {}})
-            }
-        );
+    // Decision B authors settings.port when read and config are both 80, but
+    // not when the read is 81. The matching empty tags map is authored on both
+    // bases; description stays unauthored because "old" differs from "rewritten".
+    for read_port in [80, 81] {
+        let mut read = fresh.clone();
+        read.attributes
+            .insert("settings".to_string(), list_rule(read_port, Some("old")));
+        for basis in [RowBasis::Applied(&accepted), RowBasis::Carried] {
+            let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
+                &resolved(&desired),
+                &read,
+                Some(&prior),
+                None,
+                basis,
+                None,
+            )
+            .unwrap();
+            assert!(row.stored_explicit.pending_removals().is_none());
+            let json = serde_json::to_value(&row).unwrap();
+            assert_eq!(
+                json["explicit"],
+                if read_port == 80 {
+                    serde_json::json!({"kind": "struct", "children": {
+                        "settings": {"kind": "struct", "children": {
+                            "port": {"kind": "leaf"}
+                        }},
+                        "tags": {"kind": "struct", "children": {}}
+                    }})
+                } else {
+                    serde_json::json!({"kind": "struct", "children": {
+                        "tags": {"kind": "struct", "children": {}}
+                    }})
+                }
+            );
+        }
     }
 }
 
@@ -3899,8 +3911,8 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
     );
 
     // The fresh element that still has description now pairs uniquely to the
-    // desired element that re-adds it. A carried refresh clears the marker,
-    // but cannot author a field absent from the prior explicit record.
+    // desired element that re-adds it. Decision B authors description on element
+    // 0 because read and config are both "web", and clears the pending marker.
     let refreshed = resource_state_from_provider_state_for_resource_and_schema_for_test(
         &resolved(&applied),
         &provider,
@@ -3918,12 +3930,42 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
         serde_json::json!({
             "kind": "list-elements",
             "elements": [
-                {"kind": "struct", "children": {"port": {"kind": "leaf"}}},
+                {"kind": "struct", "children": {
+                    "port": {"kind": "leaf"},
+                    "description": {"kind": "leaf"}
+                }},
                 {"kind": "struct", "children": {"port": {"kind": "leaf"}}}
             ]
         })
     );
     assert!(refreshed.stored_explicit.pending_removals().is_none());
+
+    // Decision B must not author description when the read differs from "web".
+    let mut differing_read = provider.clone();
+    differing_read.attributes.insert(
+        "rules".to_string(),
+        Value::Concrete(ConcreteValue::List(vec![
+            with_provider_status(list_rule(80, Some("different"))),
+            with_provider_status(list_rule(80, None)),
+        ])),
+    );
+    let differing = resource_state_from_provider_state_for_resource_and_schema_for_test(
+        &resolved(&applied),
+        &differing_read,
+        Some(&marker),
+        Some(&schema),
+        RowBasis::Carried,
+        None,
+    )
+    .expect("a differing read should remain carryable");
+    let ExplicitFields::Struct { children } = differing.stored_explicit.explicit() else {
+        panic!("expected differing read root Struct");
+    };
+    let ExplicitFields::ListElements { elements } = &children["rules"] else {
+        panic!("expected differing read list elements");
+    };
+    assert_explicit_struct_keys(&elements[0], &["port"]);
+    assert_explicit_struct_keys(&elements[1], &["port"]);
 
     let explicit = row_view(&refreshed);
     let mut state = StateFile::new();
