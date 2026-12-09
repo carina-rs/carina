@@ -7,8 +7,7 @@ use carina_core::differ::{ComparisonContext, Orphan, ReferenceEquality};
 use carina_core::effect::{MoveAuthority, ReleaseListKeysEffect};
 use carina_core::executor::{AcceptedRequest, AcceptedRequestKind};
 use carina_core::explicit::{
-    self, DesiredAuthoringBasis, ExplicitFields, ExplicitFieldsView, PriorStoredAuthoring,
-    StoredExplicit,
+    self, DesiredAuthoringBasis, ExplicitFieldsView, PriorStoredAuthoring, StoredExplicit,
 };
 use carina_core::name_override::NameOverrideSource;
 pub use carina_core::name_override::{ApplyDecision, NameOverride, should_apply_override};
@@ -1495,9 +1494,7 @@ impl StateFile {
     pub fn build_explicit(&self) -> HashMap<ResourceId, ExplicitFieldsView> {
         let mut result = HashMap::new();
         for rs in &self.resources {
-            if !is_empty_explicit(rs.stored_explicit.explicit())
-                || rs.stored_explicit.pending_removals().is_some()
-            {
+            if !rs.stored_explicit.is_empty() {
                 let id = Self::id_for_resource_state(rs);
                 result.insert(id, rs.explicit_view());
             }
@@ -2258,7 +2255,7 @@ impl ResourceState {
         self.stored_explicit = authoring;
     }
 
-    /// Inspect the raw persisted records in tests.
+    /// Clone both persisted authoring records together in tests.
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
     pub fn stored_explicit_for_test(&self) -> StoredExplicit {
@@ -2514,7 +2511,7 @@ impl ResourceState {
             && self.directives.depends_on.is_empty()
             && self.prefixes.is_empty()
             && self.name_overrides.is_empty()
-            && is_empty_explicit(self.stored_explicit.explicit())
+            && self.stored_explicit.has_default_authoring()
             && self.binding.is_none()
             && self.dependency_bindings.is_empty()
     }
@@ -2972,8 +2969,7 @@ impl ResourceState {
                 .zip(prior_stored_attributes.as_ref())
                 .map(|(existing, attributes)| PriorStoredAuthoring {
                     attributes,
-                    explicit: existing.stored_explicit.explicit(),
-                    pending_removals: existing.stored_explicit.pending_removals(),
+                    stored_explicit: &existing.stored_explicit,
                 });
         let authoring = explicit::build_from_resource_for_stored_values(
             resource,
@@ -3588,15 +3584,6 @@ impl ResourceState {
         );
         Ok(rs)
     }
-}
-
-/// Returns true if the `ExplicitFields` is the default (`Leaf`) — used
-/// as a `skip_serializing_if` predicate so resources that have not yet
-/// been touched by a state constructor don't emit a verbose
-/// `"explicit": {"kind": "leaf"}` line. A recorded empty `Struct` is not
-/// skipped: it records that a desired-backed write saw no authored attributes.
-fn is_empty_explicit(e: &ExplicitFields) -> bool {
-    matches!(e, ExplicitFields::Leaf)
 }
 
 #[cfg(test)]

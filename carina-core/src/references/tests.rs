@@ -2498,8 +2498,7 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
                 &crate::test_support::available_attributes(
                     fixture.saved.get(&fixture.desired[0].id).unwrap().clone(),
                 ),
-                &prior,
-                None,
+                &crate::explicit::StoredExplicit::from_decoded_records(prior.clone(), None),
                 &match fixture.current[&fixture.desired[0].id].current() {
                     Current::Present(current) => crate::test_support::available_attributes(
                         current.state().attributes.clone(),
@@ -2532,8 +2531,7 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
                 &crate::test_support::available_attributes(
                     fixture.saved.get(&fixture.desired[0].id).unwrap().clone(),
                 ),
-                &prior,
-                None,
+                &crate::explicit::StoredExplicit::from_decoded_records(prior.clone(), None),
                 &match fixture.current[&fixture.desired[0].id].current() {
                     Current::Present(current) => crate::test_support::available_attributes(
                         current.state().attributes.clone(),

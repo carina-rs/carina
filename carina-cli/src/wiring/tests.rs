@@ -5823,7 +5823,7 @@ fn test_merge_default_tags_prevents_false_diff() {
         HashMap::new();
     prev_explicit.insert(
         resource.id.clone(),
-        carina_core::explicit::StoredExplicit::from_records_for_test(
+        crate::test_support::stored_authoring_fixture(
             carina_core::explicit::ExplicitFields::Struct {
                 children: std::collections::HashMap::from([(
                     "tags".to_string(),

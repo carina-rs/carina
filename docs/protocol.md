@@ -932,7 +932,7 @@ Saved-plan format 39 supersedes main format 38 and retains its resolved
 lifecycle directives and per-element loop expressions. It stores complete
 resolved dependency addresses and
 graph-projected managed-row destroy dependencies. State v21 converts to v22 on
-read without changing lineage or serial. Saved-plan format remains 48, so a
+read without changing lineage or serial. Saved-plan format remains 49, so a
 current-format plan made against v21 state can still apply after conversion.
 Deferred effects carry compiled dependency templates; live module handles are
 consumed before saved compositions are encoded. Older plans must be regenerated

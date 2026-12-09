@@ -140,6 +140,111 @@ impl PendingRemovals {
 /// use carina_core::explicit::{ExplicitFields, StoredExplicit};
 /// let stored: StoredExplicit = ExplicitFields::Leaf.into();
 /// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::explicit::StoredExplicit;
+/// let _ = StoredExplicit::for_new_row().explicit;
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::explicit::StoredExplicit;
+/// let _ = StoredExplicit::for_new_row().pending_removals;
+/// ```
+///
+/// Neither record can be extracted independently, including from a clone.
+///
+/// ```compile_fail,E0624
+/// use carina_core::explicit::StoredExplicit;
+/// let stored = StoredExplicit::for_new_row();
+/// let _ = stored.clone().explicit();
+/// ```
+///
+/// ```compile_fail,E0624
+/// use carina_core::explicit::StoredExplicit;
+/// let stored = StoredExplicit::for_new_row();
+/// let _ = stored.clone().pending_removals();
+/// ```
+///
+/// Raw constructors are confined to core, including test-support builds.
+///
+/// ```compile_fail,E0624
+/// use carina_core::explicit::{ExplicitFields, StoredExplicit};
+/// let _ = StoredExplicit::from_authored(ExplicitFields::Leaf);
+/// ```
+///
+/// ```compile_fail,E0624
+/// use carina_core::explicit::{ExplicitFields, StoredExplicit};
+/// let _ = StoredExplicit::from_decoded_records(ExplicitFields::Leaf, None);
+/// ```
+///
+/// ```compile_fail,E0599
+/// use carina_core::explicit::{ExplicitFields, StoredExplicit};
+/// let _ = StoredExplicit::from_records_for_test(ExplicitFields::Leaf, None);
+/// ```
+///
+/// There are no reference conversions or deserialization shortcuts to one record.
+///
+/// ```compile_fail,E0277
+/// use carina_core::explicit::{ExplicitFields, StoredExplicit};
+/// fn raw(stored: &StoredExplicit) -> &ExplicitFields {
+///     AsRef::<ExplicitFields>::as_ref(stored)
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use carina_core::explicit::{ExplicitFields, StoredExplicit};
+/// fn raw(stored: &StoredExplicit) -> &ExplicitFields {
+///     std::borrow::Borrow::<ExplicitFields>::borrow(stored)
+/// }
+/// ```
+///
+/// ```compile_fail,E0614
+/// use carina_core::explicit::StoredExplicit;
+/// let raw = *StoredExplicit::for_new_row();
+/// ```
+///
+/// ```compile_fail,E0277
+/// use carina_core::explicit::{ExplicitFields, StoredExplicit};
+/// let raw: ExplicitFields = StoredExplicit::for_new_row().into();
+/// ```
+///
+/// ```compile_fail,E0277
+/// use carina_core::explicit::StoredExplicit;
+/// let stored: StoredExplicit = serde_json::from_str("{}").unwrap();
+/// ```
+///
+/// Complete-row decoding and serialization retain the pair, including after
+/// cloning and mutating list authoring. The state JSON keys stay unchanged.
+///
+/// ```
+/// use carina_core::{explicit::StoredExplicit, state_document::DecodedResourceState};
+/// use serde_json::json;
+/// assert!(StoredExplicit::for_new_row().is_empty());
+/// assert_eq!(serde_json::to_value(StoredExplicit::for_new_row()).unwrap(), json!({}));
+/// let row: DecodedResourceState = serde_json::from_value(json!({
+///     "resource_type": "test.Resource", "identity": "example", "provider": "mock",
+///     "current": {"kind": "none"},
+///     "explicit": {"kind": "struct", "children": {
+///         "rules": {"kind": "list-elements", "elements": [{"kind": "leaf"}]}
+///     }},
+///     "pending_removals": [["rules", "description"]]
+/// })).unwrap();
+/// let mut cloned = row.stored_explicit.clone();
+/// cloned.demote_list_elements_to_union();
+/// assert!(!cloned.is_empty());
+/// assert_eq!(cloned.view().has_root_child("rules"), Some(true));
+/// assert_eq!(serde_json::to_value(&cloned).unwrap(), json!({
+///     "explicit": {"kind": "struct", "children": {
+///         "rules": {"kind": "list", "element": {"kind": "leaf"}}
+///     }},
+///     "pending_removals": [["rules", "description"]]
+/// }));
+/// let pending_only: DecodedResourceState = serde_json::from_value(json!({
+///     "resource_type": "test.Resource", "identity": "example", "provider": "mock",
+///     "current": {"kind": "none"}, "pending_removals": [["tags"]]
+/// })).unwrap();
+/// assert!(!pending_only.stored_explicit.is_empty());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StoredExplicit {
     #[serde(skip_serializing_if = "is_default_explicit")]
@@ -176,13 +281,25 @@ impl StoredExplicit {
         ExplicitFieldsView::new(&self.explicit, self.pending_removals.as_ref())
     }
 
-    /// Borrow the authored record for persistence and writer reconciliation.
-    pub fn explicit(&self) -> &ExplicitFields {
+    /// Whether neither authoring metadata nor pending removals are recorded.
+    /// A recorded empty struct is not empty: it records a desired-backed write.
+    pub fn is_empty(&self) -> bool {
+        self.has_default_authoring() && self.pending_removals().is_none()
+    }
+
+    /// Whether authoring is the default opaque leaf, independently of removals.
+    /// Used when identifying the minimal shell that retains deposed instances.
+    pub fn has_default_authoring(&self) -> bool {
+        is_default_explicit(self.explicit())
+    }
+
+    /// Borrow the authored record for core-owned writer reconciliation.
+    pub(crate) fn explicit(&self) -> &ExplicitFields {
         &self.explicit
     }
 
-    /// Borrow unconfirmed removals for persistence and writer reconciliation.
-    pub fn pending_removals(&self) -> Option<&PendingRemovals> {
+    /// Borrow unconfirmed removals for core-owned writer reconciliation.
+    pub(crate) fn pending_removals(&self) -> Option<&PendingRemovals> {
         self.pending_removals.as_ref()
     }
 
@@ -282,20 +399,6 @@ impl StoredExplicit {
         }
         Ok(())
     }
-
-    /// Construct fixture records, including desired-only fixtures with no
-    /// pending removals, without exposing a production authoring constructor.
-    #[cfg(any(test, feature = "test-utils"))]
-    #[doc(hidden)]
-    pub fn from_records_for_test(
-        explicit: ExplicitFields,
-        pending_removals: Option<PendingRemovals>,
-    ) -> Self {
-        Self {
-            explicit,
-            pending_removals,
-        }
-    }
 }
 
 fn is_default_explicit(explicit: &ExplicitFields) -> bool {
@@ -303,10 +406,45 @@ fn is_default_explicit(explicit: &ExplicitFields) -> bool {
 }
 
 /// Prior stored values and authoring records carried into state writeback.
+/// The authoring pair cannot be supplied as separately replaceable records.
+///
+/// ```compile_fail,E0560
+/// use carina_core::explicit::{ExplicitFields, PriorStoredAuthoring};
+/// use carina_core::resource::Value;
+/// use std::collections::BTreeMap;
+/// let attributes = BTreeMap::<String, Value>::new();
+/// let _ = PriorStoredAuthoring {
+///     attributes: &attributes,
+///     explicit: &ExplicitFields::Leaf,
+///     pending_removals: None,
+/// };
+/// ```
+///
+/// ```compile_fail,E0609
+/// use carina_core::explicit::{ExplicitFields, PriorStoredAuthoring};
+/// use carina_core::resource::StateValueLeaf;
+/// fn replace<P: StateValueLeaf>(prior: &mut PriorStoredAuthoring<'_, P>) {
+///     prior.explicit = &ExplicitFields::Leaf;
+/// }
+/// ```
+///
+/// ```compile_fail,E0609
+/// use carina_core::explicit::PriorStoredAuthoring;
+/// use carina_core::resource::StateValueLeaf;
+/// fn replace<P: StateValueLeaf>(prior: &mut PriorStoredAuthoring<'_, P>) {
+///     prior.pending_removals = None;
+/// }
+/// ```
+///
+/// The carried-read implementation is also confined to core; public writeback
+/// builders take this complete prior record.
+///
+/// ```compile_fail,E0603
+/// use carina_core::explicit::build_carried_from_resource_for_stored_values;
+/// ```
 pub struct PriorStoredAuthoring<'a, P: StateValueLeaf> {
     pub attributes: &'a BTreeMap<String, Value<P>>,
-    pub explicit: &'a ExplicitFields,
-    pub pending_removals: Option<&'a PendingRemovals>,
+    pub stored_explicit: &'a StoredExplicit,
 }
 
 /// Evidence establishing the authoring records for a desired-backed row write.
@@ -327,6 +465,31 @@ pub enum DesiredAuthoringBasis<'a> {
 /// ```compile_fail,E0277
 /// use carina_core::explicit::{ExplicitFields, ExplicitFieldsView};
 /// let view: ExplicitFieldsView = ExplicitFields::Leaf.into();
+/// ```
+///
+/// ```compile_fail,E0277
+/// use carina_core::explicit::{ExplicitFields, ExplicitFieldsView};
+/// let view: ExplicitFieldsView = (&ExplicitFields::Leaf).into();
+/// ```
+///
+/// ```compile_fail,E0308
+/// use carina_core::explicit::{ExplicitFields, ExplicitFieldsView};
+/// let view = ExplicitFieldsView::from(ExplicitFields::Leaf);
+/// ```
+///
+/// ```compile_fail,E0308
+/// use carina_core::explicit::{ExplicitFields, ExplicitFieldsView};
+/// let view = ExplicitFieldsView::from(&ExplicitFields::Leaf);
+/// ```
+///
+/// ```compile_fail,E0277
+/// use carina_core::explicit::{ExplicitFields, ExplicitFieldsView};
+/// let view = ExplicitFieldsView::try_from(ExplicitFields::Leaf);
+/// ```
+///
+/// ```compile_fail,E0277
+/// use carina_core::explicit::{ExplicitFields, ExplicitFieldsView};
+/// let view: ExplicitFieldsView = (&ExplicitFields::Leaf).try_into().unwrap();
 /// ```
 ///
 /// ```compile_fail,E0624
@@ -359,6 +522,42 @@ pub enum DesiredAuthoringBasis<'a> {
 /// ```compile_fail,E0599
 /// use carina_core::explicit::{ExplicitFields, ExplicitFieldsView};
 /// let view = ExplicitFieldsView::from_desired(ExplicitFields::Leaf);
+/// ```
+///
+/// ```compile_fail,E0599
+/// use carina_core::explicit::ExplicitFields;
+/// let view = ExplicitFields::Leaf.view();
+/// ```
+///
+/// ```compile_fail,E0451
+/// use carina_core::explicit::ExplicitFieldsView;
+/// let view = ExplicitFieldsView { node: unreachable!() };
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::explicit::StoredExplicit;
+/// let mut view = StoredExplicit::for_new_row().view().clone();
+/// view.node = unreachable!();
+/// ```
+///
+/// ```compile_fail,E0599
+/// use carina_core::explicit::ExplicitFieldsView;
+/// let view = ExplicitFieldsView::default();
+/// ```
+///
+/// ```compile_fail,E0277
+/// use carina_core::explicit::ExplicitFieldsView;
+/// let view: ExplicitFieldsView = serde_json::from_str(r#"{"kind":"leaf"}"#).unwrap();
+/// ```
+///
+/// ```compile_fail,E0277
+/// use carina_core::explicit::StoredExplicit;
+/// let encoded = serde_json::to_value(StoredExplicit::for_new_row().view()).unwrap();
+/// ```
+///
+/// ```compile_fail,E0277
+/// use carina_core::explicit::{ExplicitFields, StoredExplicit};
+/// let raw: ExplicitFields = StoredExplicit::for_new_row().view().into();
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExplicitFieldsView {
@@ -690,8 +889,7 @@ pub fn build_from_resource_for_stored_values<S, D, P: StateValueLeaf, R: Referen
         Some(prior) => build_carried_from_resource_for_stored_values(
             resource,
             prior.attributes,
-            prior.explicit,
-            prior.pending_removals,
+            prior.stored_explicit,
             stored_attributes,
             schema,
             comparison,
@@ -847,7 +1045,7 @@ fn build_for_stored_values<S, D, P: StateValueLeaf, R: ReferenceEquality>(
 /// Live removals are recorded
 /// separately in `pending_removals`; list paths never include an element
 /// index. Readers compare a pending list as a whole.
-pub fn build_carried_from_resource_for_stored_values<
+pub(crate) fn build_carried_from_resource_for_stored_values<
     S,
     D,
     P: StateValueLeaf,
@@ -860,8 +1058,7 @@ pub fn build_carried_from_resource_for_stored_values<
         D,
     >,
     prior_stored_attributes: &BTreeMap<String, Value<P>>,
-    prior_explicit: &ExplicitFields,
-    prior_pending_removals: Option<&PendingRemovals>,
+    prior_stored_authoring: &StoredExplicit,
     fresh_stored_attributes: &BTreeMap<String, Value<P>>,
     schema: Option<&ResourceSchema>,
     comparison: &ComparisonContext<'_, R>,
@@ -891,7 +1088,7 @@ pub fn build_carried_from_resource_for_stored_values<
         .map(|(key, value)| (key.clone(), value.to_snapshot()))
         .collect();
     let context = CarryContext::resource(schema, defs, *comparison);
-    let mut carried = match prior_explicit {
+    let mut carried = match prior_stored_authoring.explicit() {
         ExplicitFields::Struct { children } => carry_struct_fields(
             children,
             rebuilt,
@@ -917,7 +1114,7 @@ pub fn build_carried_from_resource_for_stored_values<
     };
     // Pending removals are a record in their own right. In particular, a
     // removed top-level or struct key no longer appears in `explicit`.
-    if let Some(pending) = prior_pending_removals {
+    if let Some(pending) = prior_stored_authoring.pending_removals() {
         for path in pending.iter() {
             let (key, tail) = path.split_first().expect("pending paths are non-empty");
             if !desired_snapshot.contains_key(key) && context.omission_is_release(key) {
@@ -2999,8 +3196,7 @@ mod tests {
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
-            &prior.explicit,
-            prior.pending_removals.as_ref(),
+            &prior,
             &fresh_stored_attributes
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone()))
@@ -3244,8 +3440,7 @@ mod tests {
             &resource,
             Some(PriorStoredAuthoring {
                 attributes: &prior_stored,
-                explicit: &prior_explicit.explicit,
-                pending_removals: prior_explicit.pending_removals.as_ref(),
+                stored_explicit: &prior_explicit,
             }),
             &fresh_stored,
             &update_desired,
@@ -3273,8 +3468,7 @@ mod tests {
             desired,
             Some(PriorStoredAuthoring {
                 attributes: prior_values,
-                explicit: &prior.explicit,
-                pending_removals: prior.pending_removals.as_ref(),
+                stored_explicit: prior,
             }),
             fresh,
             basis,
@@ -3382,8 +3576,7 @@ mod tests {
                     &desired,
                     Some(PriorStoredAuthoring {
                         attributes: &stored,
-                        explicit: &prior.explicit,
-                        pending_removals: prior.pending_removals.as_ref(),
+                        stored_explicit: &prior,
                     }),
                     &stored,
                     DesiredAuthoringBasis::CarriedRead,
@@ -3786,8 +3979,7 @@ mod tests {
             &desired,
             Some(PriorStoredAuthoring {
                 attributes: &fresh,
-                explicit: &prior,
-                pending_removals: None,
+                stored_explicit: &StoredExplicit::from_authored(prior.clone()),
             }),
             &fresh,
             DesiredAuthoringBasis::CarriedRead,
@@ -3849,8 +4041,7 @@ mod tests {
             &desired,
             Some(PriorStoredAuthoring {
                 attributes: &fresh,
-                explicit: &prior,
-                pending_removals: None,
+                stored_explicit: &StoredExplicit::from_authored(prior.clone()),
             }),
             &fresh,
             DesiredAuthoringBasis::CarriedRead,

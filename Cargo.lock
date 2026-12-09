@@ -1398,6 +1398,7 @@ dependencies = [
  "indexmap 2.13.0",
  "insta",
  "ratatui",
+ "serde_json",
 ]
 
 [[package]]

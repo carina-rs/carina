@@ -2926,6 +2926,7 @@ fn diff_display_update_resource(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::StoredAuthoringAssertions;
     mod retained_secret_measurements;
 
     use carina_core::provider::{Provider, ProviderNormalizer};
@@ -6559,17 +6560,15 @@ mod tests {
             crate::test_support::persisted([ResolvedResourceId::with_provider_identity(
                 "awscc", "ec2.Vpc", "vpc", None,
             )]);
-        row.set_stored_explicit_for_test(
-            carina_core::explicit::StoredExplicit::from_records_for_test(
-                carina_core::explicit::ExplicitFields::Struct {
-                    children: HashMap::from([(
-                        "cidr_block".to_string(),
-                        carina_core::explicit::ExplicitFields::Leaf,
-                    )]),
-                },
-                None,
-            ),
-        );
+        row.set_stored_explicit_for_test(crate::test_support::stored_authoring_fixture(
+            carina_core::explicit::ExplicitFields::Struct {
+                children: HashMap::from([(
+                    "cidr_block".to_string(),
+                    carina_core::explicit::ExplicitFields::Leaf,
+                )]),
+            },
+            None,
+        ));
         row = crate::fixture_resource_state_metadata(row, Some(vec!["token".to_string()]), None);
         let deposed_key = deposed_key("prior-generation");
         row.deposed.push(deposed_instance(
@@ -6650,7 +6649,7 @@ mod tests {
             std::collections::BTreeMap::from([("name".to_string(), "prod-".to_string())])
         );
         assert!(matches!(
-            &refreshed.stored_explicit_for_test().explicit().clone(),
+            &refreshed.stored_explicit_for_test().authored_for_assertion(),
             carina_core::explicit::ExplicitFields::Struct { children }
                 if children.contains_key("cidr_block")
         ));
@@ -6821,12 +6820,10 @@ mod tests {
         ));
         let mut prior = ResourceState::try_applied("ec2.InternetGateway", "igw", "mock", "igw-id")
             .expect("fixture identifier is non-empty");
-        prior.set_stored_explicit_for_test(
-            carina_core::explicit::StoredExplicit::from_records_for_test(
-                ExplicitFields::Unrecorded,
-                None,
-            ),
-        );
+        prior.set_stored_explicit_for_test(crate::test_support::stored_authoring_fixture(
+            ExplicitFields::Unrecorded,
+            None,
+        ));
         let mut state = StateFile::new();
         state
             .upsert_resource(prior)
@@ -6868,7 +6865,7 @@ mod tests {
             .find_resource_for_id(&id)
             .expect("refreshed IGW row must remain");
         assert_eq!(
-            row.stored_explicit_for_test().explicit().clone(),
+            row.stored_explicit_for_test().authored_for_assertion(),
             ExplicitFields::Struct {
                 children: HashMap::new()
             },
@@ -6921,12 +6918,10 @@ mod tests {
                 ),
             ]),
         };
-        prior.set_stored_explicit_for_test(
-            carina_core::explicit::StoredExplicit::from_records_for_test(
-                prior_explicit.clone(),
-                None,
-            ),
-        );
+        prior.set_stored_explicit_for_test(crate::test_support::stored_authoring_fixture(
+            prior_explicit.clone(),
+            None,
+        ));
         let mut state = StateFile::new();
         state
             .upsert_resource(prior)
@@ -6977,14 +6972,14 @@ mod tests {
             .expect("refreshed IGW row must remain");
         let stored = row.stored_explicit_for_test();
         assert_eq!(
-            stored.explicit().clone(),
+            stored.authored_for_assertion(),
             ExplicitFields::Struct {
                 children: HashMap::from([("name".to_string(), ExplicitFields::Leaf)]),
             },
             "refresh must retain only prior-authored fields still in config"
         );
         assert_eq!(
-            serde_json::to_value(stored.pending_removals()).unwrap(),
+            serde_json::to_value(stored.pending_for_assertion()).unwrap(),
             json!([["tags"]]),
             "refresh must record the removed tags path as a pending removal"
         );
@@ -7100,7 +7095,9 @@ mod tests {
         let refreshed = refreshed_state
             .find_resource_for_id(&id)
             .expect("refreshed row should remain");
-        let explicit = refreshed.stored_explicit_for_test().explicit().clone();
+        let explicit = refreshed
+            .stored_explicit_for_test()
+            .authored_for_assertion();
         let view = refreshed.explicit_view();
         let saved = refreshed_state
             .build_saved_attrs()

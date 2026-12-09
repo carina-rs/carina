@@ -1,3 +1,4 @@
+use crate::test_support::StoredAuthoringAssertions;
 #[path = "tests/bootstrap_writeback.rs"]
 mod bootstrap_writeback;
 
@@ -8839,11 +8840,11 @@ fn build_state_after_apply_preserves_block_unique_name_attribute() {
     // Verify explicit tree includes "policies" (canonical name, not "policy")
     let carina_core::explicit::ExplicitFields::Struct {
         children: explicit_children,
-    } = &saved.stored_explicit_for_test().explicit().clone()
+    } = &saved.stored_explicit_for_test().authored_for_assertion()
     else {
         panic!(
             "saved.explicit must be Struct, got: {:?}",
-            saved.stored_explicit_for_test().explicit().clone()
+            saved.stored_explicit_for_test().authored_for_assertion()
         );
     };
     assert!(
@@ -8981,13 +8982,7 @@ fn block_unique_name_attribute_no_diff_when_hydrated() {
         &resolved(resource),
         &current,
         &saved,
-        Some(
-            &carina_core::explicit::StoredExplicit::from_records_for_test(
-                prev_explicit.clone(),
-                None,
-            )
-            .view(),
-        ),
+        Some(&crate::test_support::stored_authoring_fixture(prev_explicit.clone(), None).view()),
         Some(schema.as_schema()),
         &carina_core::differ::exact_comparison_schema_for_tests(),
         &carina_core::references::prepare_empty_for_tests(),
@@ -9115,11 +9110,11 @@ fn block_unique_name_attribute_state_roundtrip() {
     );
     let carina_core::explicit::ExplicitFields::Struct {
         children: explicit_children,
-    } = &saved_rs.stored_explicit_for_test().explicit().clone()
+    } = &saved_rs.stored_explicit_for_test().authored_for_assertion()
     else {
         panic!(
             "saved_rs.explicit must be Struct, got: {:?}",
-            saved_rs.stored_explicit_for_test().explicit().clone()
+            saved_rs.stored_explicit_for_test().authored_for_assertion()
         );
     };
     assert!(

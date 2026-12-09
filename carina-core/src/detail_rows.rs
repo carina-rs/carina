@@ -5987,8 +5987,7 @@ mod tests {
         let carried = crate::explicit::build_carried_from_resource_for_stored_values(
             &desired,
             &stored,
-            prior.explicit(),
-            prior.pending_removals(),
+            &prior,
             &stored,
             None,
             &crate::differ::exact_comparison_context_for_tests(),

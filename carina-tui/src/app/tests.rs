@@ -262,8 +262,7 @@ fn whole_value_list_uses_whole_value_detail_row() {
     .unwrap();
     let prev_explicit = HashMap::from([(
         id.clone(),
-        carina_core::explicit::StoredExplicit::from_records_for_test(authored, Some(pending))
-            .view(),
+        stored_authoring_fixture(authored, Some(pending)).view(),
     )]);
 
     let rule_type = AttributeType::list(AttributeType::struct_(
@@ -1033,4 +1032,21 @@ fn completed_reads_and_deferred_child_takeovers_select_their_own_details() {
         [DetailRow::Attribute { key, value, .. }]
             if key == "result" && value.plain() == "'read-result'"
     ));
+}
+
+fn stored_authoring_fixture(
+    explicit: carina_core::explicit::ExplicitFields,
+    pending_removals: Option<carina_core::explicit::PendingRemovals>,
+) -> carina_core::explicit::StoredExplicit {
+    let row: carina_core::state_document::DecodedResourceState =
+        serde_json::from_value(serde_json::json!({
+            "resource_type": "test.Resource",
+            "identity": "fixture",
+            "provider": "mock",
+            "current": { "kind": "none" },
+            "explicit": explicit,
+            "pending_removals": pending_removals,
+        }))
+        .unwrap();
+    row.stored_explicit
 }
