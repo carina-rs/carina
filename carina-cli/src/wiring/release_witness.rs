@@ -121,11 +121,9 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                     context.schemas(),
                     &sorted_resources,
                 );
-                let projected_state = addressed.projected_state(state_file.as_ref());
-                let (mut override_aware_resources, unresolved_override_aware_resources) =
-                    OverrideAwareResources::build_pair_with_stability(
+                let (mut resolved_views, authored_views) =
+                    ResolvedResourceViews::build_pair_with_stability(
                         expanded_resources.as_pair(),
-                        &projected_state,
                         LivePreApplyInputs {
                             managed: &[],
                             compositions: &expanded_resources.parsed().compositions,
@@ -137,32 +135,15 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                         &managed_stability,
                         session,
                     )?;
-                if let Some(warnings) = warnings.as_mut() {
-                    let _ = crate::legacy_name_overrides::write_legacy_override_warnings(
-                        &override_aware_resources,
-                        &projected_state,
-                        &mut warnings.legacy,
-                    );
-                } else {
-                    M::warning_policy().publish(|| {
-                        crate::legacy_name_overrides::emit_legacy_override_warnings(
-                            &override_aware_resources,
-                            &projected_state,
-                        );
-                    });
-                }
-
                 // Resolve completed read inputs while retaining structural inputs for
                 // deferred and blocked reads in the plan and saved plan.
                 let mut data_sources_for_plan = prepare_data_sources_for_plan(
                     &data_source_values,
-                    override_aware_resources.bindings(),
+                    resolved_views.bindings(),
                     session,
                 )?;
-                let constraint_origin_resources = override_aware_resources
-                    .paired_unresolved_resources_with_binding_sources(
-                        &unresolved_override_aware_resources,
-                    );
+                let constraint_origin_resources = resolved_views
+                    .paired_unresolved_resources_with_binding_sources(&authored_views);
                 let mut compositions = expanded_resources.parsed().compositions.clone();
                 let module_gate =
                     carina_core::executor::ModuleConstraintGate::from_live_compositions(
@@ -174,7 +155,7 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                 } else {
                     PlanPreprocessor::new(normalizer, context)
                         .prepare(
-                            &mut override_aware_resources,
+                            &mut resolved_views,
                             &constraint_origin_resources,
                             &module_gate,
                             &mut addressed.managed_current,
@@ -238,7 +219,7 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                 let resolved_desired_addresses = reconcile_late_anonymous_identities(
                     context,
                     LateAnonymousIdentityInputs {
-                        resources: &mut override_aware_resources,
+                        resources: &mut resolved_views,
                         deferred_for: expanded_resources.parsed().deferred_for_expressions(),
                         addressed: &mut addressed,
                         data_sources: &data_sources_for_plan,
@@ -257,7 +238,7 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                 let resolved_desired_ids = resolved_desired_addresses.into_concrete_ids();
 
                 let configuration = expanded_resources
-                    .into_plan_configuration(&override_aware_resources, &data_source_values);
+                    .into_plan_configuration(&resolved_views, &data_source_values);
                 let graph = resolve_post_expansion_graph(configuration, state_file.as_ref())?;
                 let (expanded_resources, expanded_graph) = graph.into_parts();
                 compositions = expanded_resources.parsed().compositions.clone();
@@ -267,14 +248,14 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                 let reconciled_provider_states = provider_states_for(
                     &addressed.managed_current,
                     &addressed.orphans,
-                    override_aware_resources.resources(),
+                    resolved_views.resources(),
                 );
                 let reconciled_input_current = carina_core::resource::into_plan_input_current_map(
                     reconciled_provider_states,
                     context.schemas(),
-                    override_aware_resources.resources(),
+                    resolved_views.resources(),
                 );
-                let stability_resources = override_aware_resources
+                let stability_resources = resolved_views
                     .resources()
                     .iter()
                     .cloned()
@@ -291,28 +272,25 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                     )
                     .await?
                     .value;
-                override_aware_resources
-                    .rebuild_bindings_after_identity_reconciliation_with_stability(
-                        RebuildBindingsInputs {
-                            compositions: &compositions,
-                            managed_current: &reconciled_input_current,
-                            data_source_values: &data_source_values,
-                            remote_bindings,
-                            wait_aliases: &wait_aliases,
-                        },
-                        &managed_stability,
-                    );
+                resolved_views.rebuild_bindings_after_identity_reconciliation_with_stability(
+                    RebuildBindingsInputs {
+                        compositions: &compositions,
+                        managed_current: &reconciled_input_current,
+                        data_source_values: &data_source_values,
+                        remote_bindings,
+                        wait_aliases: &wait_aliases,
+                    },
+                    &managed_stability,
+                );
 
                 // Update ordering looks directives up only for Update effects. Orphan
                 // directives stay paired with their typed orphan state for Delete effects.
                 let directives_map = addressed
                     .projected_state(state_file.as_ref())
                     .build_directives();
-                let paired_unresolved_resources = override_aware_resources
-                    .paired_unresolved_resources_with_binding_sources(
-                        &unresolved_override_aware_resources,
-                    );
-                let resolved_resources = override_aware_resources
+                let paired_unresolved_resources = resolved_views
+                    .paired_unresolved_resources_with_binding_sources(&authored_views);
+                let resolved_resources = resolved_views
                     .resources()
                     .iter()
                     .cloned()
@@ -358,21 +336,27 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                 let plan_input_current = carina_core::resource::into_plan_input_current_map(
                     addressed.managed_current.clone(),
                     context.schemas(),
-                    override_aware_resources.resources(),
+                    resolved_views.resources(),
                 );
                 let outcome_unknown_import_replacements = outcome_unknown_import_replacements(
                     &parsed.state_blocks,
                     state_file,
-                    override_aware_resources.resources(),
+                    resolved_views.resources(),
                 );
                 let final_inputs =
                     carina_core::validation::admission::final_input::FinalPlanInputs::admit(
                         resolved_resources,
                         resolved_data_sources_for_plan,
                         context.schemas(),
-                        override_aware_resources.bindings(),
+                        resolved_views.bindings(),
                         session,
                     )?;
+                let (final_inputs, name_override_cleanup) =
+                    carina_core::name_override::NameOverrideAdmitted::admit(
+                        final_inputs,
+                        &addressed.projected_state(state_file.as_ref()),
+                    )
+                    .map_err(AppError::from)?;
                 let dependents = CascadeDependents::new(
                     &resolved_unresolved_resources,
                     deferred_create_targets,
@@ -396,7 +380,7 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                 let plan = prepared.value.finish(resolved_desired_ids.iter(), |plan| {
                     add_deposed_delete_effects(plan, state_file, &addressed.moved_pairs);
                     plan.block_deletes_on_prior_consumer_updates(&directives_map);
-                    override_aware_resources.apply_plan_stability(
+                    resolved_views.apply_plan_stability(
                         &plan_input_current,
                         plan,
                         context.schemas(),
@@ -409,10 +393,10 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                         &parsed.state_blocks,
                         state_file,
                         &addressed.moved_pairs,
-                        override_aware_resources.resources(),
+                        resolved_views.resources(),
                         StateBlockEvaluationContext {
                             removed: &resolved_state_block_targets.removed_from,
-                            bindings: override_aware_resources.bindings(),
+                            bindings: resolved_views.bindings(),
                             session,
                         },
                     );
@@ -443,7 +427,7 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                 )?
                 .with_provider_context(context.provider_context());
                 let final_desired = ReleaseWitness {
-                    release_values: final_inputs.desired_values(&prepared.references),
+                    release_values: final_inputs.inputs().desired_values(&prepared.references),
                 };
                 let outcome = prepare_plan_outcome(
                     plan,
@@ -479,9 +463,10 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                     }
                 };
                 let resources = M::build_resources(PostExpansionResourceInputs {
-                    override_aware: &override_aware_resources,
-                    unresolved_override_aware: &unresolved_override_aware_resources,
-                    resolved: final_inputs.into_resources(),
+                    resource_views: &resolved_views,
+                    unresolved_resource_views: &authored_views,
+                    resolved: final_inputs.into_inputs().into_resources(),
+                    name_override_cleanup,
                     final_desired,
                     paired_unresolved: paired_unresolved_resources,
                 });

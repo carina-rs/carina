@@ -20,7 +20,6 @@ pub mod wiring;
 #[doc(hidden)]
 pub use wiring::identity_probe;
 
-pub(crate) mod legacy_name_overrides;
 pub(crate) mod module_walk;
 #[cfg(test)]
 pub(crate) mod provider_upstream_test_support;

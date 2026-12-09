@@ -1854,7 +1854,6 @@ fn empty_execution_result() -> ExecutionResult {
         runtime_synthesized_resources: Vec::new(),
         replacement_writeback: Vec::new(),
         successfully_deleted: HashSet::new(),
-        permanent_name_overrides: HashMap::new(),
         managed_current: HashMap::new(),
         data_source_states: HashMap::new(),
         bindings: ResolvedBindings::default(),
@@ -14627,7 +14626,6 @@ async fn review_4283_runtime_authored_name_reaches_checkpoints() {
     let result =
         completed_result(execute_plan(&provider, input, &observer, uncancelled_shutdown()).await);
     assert_eq!(result.failure_count(), 0, "events: {:?}", observer.events());
-    assert!(result.permanent_name_overrides.is_empty());
     let creates = provider.captured_create_resources();
     let Some(Value::Concrete(ConcreteValue::String(created_name))) =
         creates[0].get_attr("identity_input")
@@ -14642,7 +14640,6 @@ async fn review_4283_runtime_authored_name_reaches_checkpoints() {
         .find(|snapshot| snapshot.applied_states.contains_key(&child_id))
         .expect("created child must be checkpointed");
     for saved in [&result, checkpoint] {
-        assert!(saved.permanent_name_overrides.is_empty());
         let Applied::Complete { request, .. } = &saved.applied_states[&child_id] else {
             panic!("created child must retain accepted request provenance");
         };

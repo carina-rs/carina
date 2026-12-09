@@ -305,7 +305,6 @@ async fn apply(fixture: &ApplyCancellationFixture, cloud: &Cloud) {
         fixture.cancel_token(),
         &fixture.observer_factory(),
         NonZeroUsize::new(2).unwrap(),
-        false,
     )
     .await
     .unwrap();
@@ -399,7 +398,6 @@ async fn apply_saved(fixture: &ApplyCancellationFixture, cloud: &Cloud, saved_pl
         fixture.cancel_token(),
         &fixture.observer_factory(),
         NonZeroUsize::new(2).unwrap(),
-        false,
     )
     .await;
     finish_lock_command(
@@ -533,7 +531,6 @@ async fn review2_4283_unbound_create_first_delete_failure_preserves_old() {
         fixture.cancel_token(),
         &fixture.observer_factory(),
         NonZeroUsize::new(2).unwrap(),
-        false,
     )
     .await;
     assert!(outcome.is_err(), "injected deletion must fail");

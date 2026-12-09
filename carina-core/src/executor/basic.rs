@@ -1441,7 +1441,6 @@ mod process_basic_result_tests {
             runtime_synthesized_resources: Vec::new(),
             replacement_writeback: Vec::new(),
             successfully_deleted: HashSet::new(),
-            permanent_name_overrides: HashMap::new(),
             managed_current: HashMap::new(),
             data_source_states: HashMap::new(),
             bindings: ResolvedBindings::default(),

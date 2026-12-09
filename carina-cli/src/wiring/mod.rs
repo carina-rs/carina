@@ -168,12 +168,12 @@ use crate::commands::split_validation_message;
 use crate::error::AppError;
 use crate::module_walk::ModuleWalk;
 
-mod override_aware;
+mod resource_views;
 
-pub(crate) use override_aware::ParserCanonicalResourcePair;
-pub use override_aware::{
-    CanonicalResourceIdentityError, CanonicalResourcePair, OverrideAwareResources,
-    RebuildBindingsInputs, ResolvedResourceOriginIndexError,
+pub(crate) use resource_views::ParserCanonicalResourcePair;
+pub use resource_views::{
+    CanonicalResourceIdentityError, CanonicalResourcePair, RebuildBindingsInputs,
+    ResolvedResourceOriginIndexError, ResolvedResourceViews,
 };
 
 #[derive(Debug)]
@@ -2854,10 +2854,6 @@ impl ValidatedConfig<ExpandedInferredFile> {
                 &state_blocks.claims,
             );
         }
-        crate::commands::shared::state_writeback::apply_name_overrides(
-            &mut resources.resources,
-            state_file,
-        );
         state_blocks
     }
 }
@@ -4595,7 +4591,7 @@ fn detect_anonymous_to_named_moves_to_fixed_point(
 }
 
 pub(crate) struct LateAnonymousIdentityInputs<'a, 'd> {
-    pub resources: &'a mut OverrideAwareResources,
+    pub resources: &'a mut ResolvedResourceViews,
     pub deferred_for: &'d carina_core::parser::ResolvedDeferredForExpressions,
     pub addressed: &'a mut AddressedState,
     pub data_sources: &'a [DataSource],
@@ -5278,7 +5274,7 @@ impl<'a> PlanPreprocessor<'a> {
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare(
         &self,
-        resources: &mut OverrideAwareResources,
+        resources: &mut ResolvedResourceViews,
         resource_origins: &[Resource],
         module_gate: &carina_core::executor::ModuleConstraintGate,
         managed_current: &mut HashMap<ResourceId, Current>,
@@ -6117,8 +6113,6 @@ pub(crate) struct ProjectedStateRead<'state> {
     state_file: Option<&'state StateFile>,
     source_by_target: HashMap<ResourceId, ResolvedResourceId>,
     target_by_source: HashMap<ResourceId, ResolvedResourceId>,
-    #[cfg(test)]
-    name_override_source: Option<&'state dyn NameOverrideSource>,
 }
 
 impl<'state> ProjectedStateRead<'state> {
@@ -6131,7 +6125,7 @@ impl<'state> ProjectedStateRead<'state> {
         )
     }
 
-    fn from_pairs(
+    pub(crate) fn from_pairs(
         state_file: Option<&'state StateFile>,
         moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
     ) -> Self {
@@ -6162,24 +6156,12 @@ impl<'state> ProjectedStateRead<'state> {
             state_file,
             source_by_target,
             target_by_source,
-            #[cfg(test)]
-            name_override_source: None,
         }
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn for_test_unmoved(state_file: Option<&'state StateFile>) -> Self {
-        Self::from_pairs(state_file, &[])
     }
 
     #[cfg(test)]
-    fn for_test_name_overrides(source: &'state dyn NameOverrideSource) -> Self {
-        Self {
-            state_file: None,
-            source_by_target: HashMap::new(),
-            target_by_source: HashMap::new(),
-            name_override_source: Some(source),
-        }
+    pub(crate) fn for_test_unmoved(state_file: Option<&'state StateFile>) -> Self {
+        Self::from_pairs(state_file, &[])
     }
 
     fn source_for<'a>(&'a self, desired: &'a ResourceId) -> &'a ResourceId {
@@ -6260,14 +6242,14 @@ impl<'state> ProjectedStateRead<'state> {
 }
 
 impl NameOverrideSource for ProjectedStateRead<'_> {
+    fn name_override_origin(&self, resource_id: &ResourceId) -> ResourceId {
+        self.source_for(resource_id).clone()
+    }
+
     fn name_overrides_for(
         &self,
         resource_id: &ResourceId,
     ) -> Option<&HashMap<String, NameOverride>> {
-        #[cfg(test)]
-        if let Some(source) = self.name_override_source {
-            return source.name_overrides_for(resource_id);
-        }
         self.state_file?
             .name_overrides_for(self.source_for(resource_id))
     }
@@ -7200,7 +7182,7 @@ impl<E> ExpandedCanonicalResources<E> {
 
     fn into_plan_configuration(
         self,
-        configured: &OverrideAwareResources,
+        configured: &ResolvedResourceViews,
         data_source_values: &DataSourceValues,
     ) -> ExpandedFile<E> {
         let Self { resources } = self;
@@ -7593,11 +7575,12 @@ impl post_expansion_mode::Sealed for ApplyMode {}
 impl post_expansion_mode::Sealed for RefreshDesiredMode {}
 
 pub(crate) struct PostExpansionResourceInputs<'a> {
-    override_aware: &'a OverrideAwareResources,
-    unresolved_override_aware: &'a OverrideAwareResources,
+    resource_views: &'a ResolvedResourceViews,
+    unresolved_resource_views: &'a ResolvedResourceViews,
     resolved: Vec<ResolvedResource>,
     final_desired: ReleaseWitness,
     paired_unresolved: Vec<Resource>,
+    name_override_cleanup: carina_core::name_override::NameOverrideCleanup,
 }
 
 /// Consumer-specific semantics for the shared post-expansion seam.
@@ -7684,6 +7667,7 @@ pub(crate) struct PostExpansionResolvedResources {
 
 /// Apply-time execution inputs derived by the same seam that built the plan.
 pub(crate) struct PostExpansionApplyResources {
+    pub name_override_cleanup: carina_core::name_override::NameOverrideCleanup,
     pub resolved: Vec<ResolvedResource>,
     pub final_desired: ReleaseWitness,
     pub paired_unresolved: Vec<Resource>,
@@ -7716,14 +7700,15 @@ impl PostExpansionMode for ApplyMode {
 
     fn build_resources(inputs: PostExpansionResourceInputs<'_>) -> Self::Resources {
         let unresolved_by_resolved_id = inputs
-            .override_aware
-            .unresolved_by_resolved_id_with_binding_sources(inputs.unresolved_override_aware);
+            .resource_views
+            .unresolved_by_resolved_id_with_binding_sources(inputs.unresolved_resource_views);
         PostExpansionApplyResources {
+            name_override_cleanup: inputs.name_override_cleanup,
             resolved: inputs.resolved,
             final_desired: inputs.final_desired,
             paired_unresolved: inputs.paired_unresolved,
             unresolved_by_resolved_id,
-            bindings: inputs.override_aware.bindings().clone(),
+            bindings: inputs.resource_views.bindings().clone(),
         }
     }
 }

@@ -1342,6 +1342,9 @@ pub enum AppError {
     #[error(transparent)]
     ReplacementAdmission(Box<carina_core::replacement::ReplacementAdmissionError>),
 
+    #[error(transparent)]
+    NameOverrideAdmission(Box<carina_core::name_override::NameOverrideAdmissionError>),
+
     /// Persisted current state did not agree with the validated move source.
     #[error(transparent)]
     CurrentMoveRouting(#[from] carina_core::differ::CurrentMoveRoutingMismatch),
@@ -2061,6 +2064,7 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::ExpandedGraphResolution(_)
         | AppError::ResolvedResource(_)
         | AppError::ReplacementAdmission(_)
+        | AppError::NameOverrideAdmission(_)
         | AppError::CurrentMoveRouting(_)
         | AppError::MoveSourceNotLoaded { .. }
         | AppError::DetectedMoveConflict { .. }
@@ -2148,6 +2152,12 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
 impl From<carina_core::resource::ResolvedResourceError> for AppError {
     fn from(error: carina_core::resource::ResolvedResourceError) -> Self {
         Self::ResolvedResource(Box::new(error))
+    }
+}
+
+impl From<Box<carina_core::name_override::NameOverrideAdmissionError>> for AppError {
+    fn from(error: Box<carina_core::name_override::NameOverrideAdmissionError>) -> Self {
+        Self::NameOverrideAdmission(error)
     }
 }
 

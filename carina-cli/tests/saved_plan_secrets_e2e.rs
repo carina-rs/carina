@@ -2599,7 +2599,10 @@ let item = mock.test.resource {
         row["current"]["attributes"]["name"],
         "approved-distinct-name",
     );
-    assert!(row["name_overrides"].as_object().unwrap().is_empty());
+    assert!(
+        row.get("name_overrides").is_none(),
+        "empty records must be omitted: {row:#}"
+    );
 }
 
 #[test]

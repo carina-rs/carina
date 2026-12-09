@@ -718,6 +718,7 @@ fn can_use_export_only_fast_path<S: Clone>(
 
 #[derive(Clone, Copy)]
 pub(crate) enum ApplyTarget<'a> {
+    #[cfg(test)]
     Project(&'a Path),
     SavedPlan {
         plan_file: &'a Path,
@@ -728,6 +729,7 @@ pub(crate) enum ApplyTarget<'a> {
 impl<'a> ApplyTarget<'a> {
     fn source_dir(self) -> &'a Path {
         match self {
+            #[cfg(test)]
             Self::Project(dir) => dir,
             Self::SavedPlan { source_dir, .. } => source_dir,
         }
@@ -735,6 +737,7 @@ impl<'a> ApplyTarget<'a> {
 
     fn replan_command(self) -> ProjectCommand<'a> {
         match self {
+            #[cfg(test)]
             Self::Project(dir) => ProjectCommand::new("plan", dir),
             Self::SavedPlan {
                 plan_file,
@@ -742,45 +745,6 @@ impl<'a> ApplyTarget<'a> {
             } => ProjectCommand::new("plan --out", source_dir).with_path_argument(plan_file),
         }
     }
-
-    fn apply_path(self) -> &'a Path {
-        match self {
-            Self::Project(dir) => dir,
-            Self::SavedPlan { plan_file, .. } => plan_file,
-        }
-    }
-}
-
-fn check_legacy_name_overrides(
-    state_file: &StateFile,
-    accept: bool,
-    apply_target: ApplyTarget<'_>,
-) -> Result<(), AppError> {
-    if !state_file.has_legacy_name_overrides() || accept {
-        return Ok(());
-    }
-
-    let mut affected: Vec<String> = state_file
-        .legacy_name_override_resources()
-        .into_iter()
-        .map(|resource| {
-            format!(
-                "{}.{}.{}",
-                resource.provider, resource.resource_type, resource.identity
-            )
-        })
-        .collect();
-    affected.sort();
-    affected.dedup();
-
-    Err(AppError::Validation(format!(
-        "State file contains pre-Phase-5 legacy name overrides without recorded original DSL values for: {}.\n\
-         Run `{}` first to inspect the drift, or re-run \
-         `{} --accept-legacy-name-overrides` to proceed.",
-        affected.join(", "),
-        apply_target.replan_command(),
-        ProjectCommand::new("apply", apply_target.apply_path())
-    )))
 }
 
 /// Recover the project directory recorded by plan versions that stored a
@@ -1556,11 +1520,13 @@ async fn persist_directives_only(
         "✓".green(color_mode),
         state.serial
     );
-    println!(
-        "  {} {} resource directive change(s) persisted",
-        "✓".green(color_mode),
-        directive_change_count
-    );
+    if directive_change_count > 0 {
+        println!(
+            "  {} {} resource directive change(s) persisted",
+            "✓".green(color_mode),
+            directive_change_count
+        );
+    }
     Ok(())
 }
 
@@ -1929,7 +1895,6 @@ pub async fn run_apply(
     auto_approve: bool,
     lock: bool,
     parallelism: NonZeroUsize,
-    accept_legacy_name_overrides: bool,
     provider_context: &ProviderContext,
     cancel: ShutdownToken,
 ) -> Result<(), AppError> {
@@ -1940,7 +1905,6 @@ pub async fn run_apply(
         auto_approve,
         lock,
         parallelism,
-        accept_legacy_name_overrides,
         provider_context,
         cancel.clone(),
         &cli_observer_factory,
@@ -1957,7 +1921,6 @@ async fn run_apply_with_observer_factory(
     auto_approve: bool,
     lock: bool,
     parallelism: NonZeroUsize,
-    accept_legacy_name_overrides: bool,
     provider_context: &ProviderContext,
     cancel: ShutdownToken,
     observer_factory: &ObserverFactory<'_>,
@@ -1970,7 +1933,6 @@ async fn run_apply_with_observer_factory(
             auto_approve,
             lock,
             parallelism,
-            accept_legacy_name_overrides,
             provider_context,
             cancel,
             observer_factory,
@@ -2005,7 +1967,6 @@ pub async fn run_apply_with_factories_for_test(
             auto_approve: true,
             lock: true,
             parallelism: crate::DEFAULT_PARALLELISM,
-            accept_legacy_name_overrides: false,
             provider_context: &context,
             cancel: ShutdownToken::running(),
             observer_factory: &cli_observer_factory,
@@ -2026,7 +1987,6 @@ struct ApplyInvocation<'a, 'observer> {
     auto_approve: bool,
     lock: bool,
     parallelism: NonZeroUsize,
-    accept_legacy_name_overrides: bool,
     provider_context: &'a ProviderContext,
     cancel: ShutdownToken,
     observer_factory: &'a ObserverFactory<'observer>,
@@ -2048,7 +2008,6 @@ async fn run_apply_using(
         auto_approve,
         lock,
         parallelism,
-        accept_legacy_name_overrides,
         provider_context,
         cancel,
         observer_factory,
@@ -2137,7 +2096,6 @@ async fn run_apply_using(
         cancel.clone(),
         observer_factory,
         parallelism,
-        accept_legacy_name_overrides,
     )
     .await;
     let timing = finish_lock_command(
@@ -2497,7 +2455,6 @@ async fn run_apply_locked_owned(
     cancel: ShutdownToken,
     observer_factory: &ObserverFactory<'_>,
     parallelism: NonZeroUsize,
-    accept_legacy_name_overrides: bool,
 ) -> LockCommandOutcome<Result<Option<Duration>, AppError>> {
     let project_label = project_dir.source_label();
     let project_display = project_label.as_path();
@@ -2527,14 +2484,6 @@ async fn run_apply_locked_owned(
         lock,
         cancel,
         async |cancel, mid_run_writer| {
-            if let Some(state) = state_file.as_ref() {
-                check_legacy_name_overrides(
-                    state,
-                    accept_legacy_name_overrides,
-                    ApplyTarget::Project(project_display),
-                )?;
-            }
-
             let crate::wiring::StateBlockResolution {
                 claims: state_block_claims,
                 targets: resolved_state_block_targets,
@@ -2552,9 +2501,6 @@ async fn run_apply_locked_owned(
                 validated_config.context().schemas(),
             )
             .await?;
-            if removed_legacy_data_source_rows && let Some(state) = state_file.as_mut() {
-                mid_run_writer.write_state(state).await?;
-            }
             let provider_configs = provider_inputs.configs();
             let raw_provider_configs = provider_configs.as_provider_configs();
             let remote_bindings = provider_inputs.remote_bindings();
@@ -2739,6 +2685,7 @@ async fn run_apply_locked_owned(
             #[cfg(any(test, feature = "test-utils"))]
             capture_live_apply_plan_for_test(&runtime, execution_plan)?;
             let crate::wiring::PostExpansionApplyResources {
+                name_override_cleanup,
                 resolved: resolved_resources,
                 final_desired,
                 paired_unresolved: paired_unresolved_resources,
@@ -2746,6 +2693,9 @@ async fn run_apply_locked_owned(
                 bindings,
             } = resources;
             let mut bindings = bindings;
+            if removed_legacy_data_source_rows && let Some(state) = state_file.as_mut() {
+                mid_run_writer.write_state(state).await?;
+            }
             let (ctx, expanded_canonical_resources) = validated_expansion.context_and_resources();
             let parsed = expanded_canonical_resources.parsed();
             let executable_data_source_values = data_source_values
@@ -2799,7 +2749,10 @@ async fn run_apply_locked_owned(
                 );
                 let directive_change_count = directive_changes.len();
 
-                if export_changes.is_empty() && directive_change_count == 0 {
+                if export_changes.is_empty()
+                    && directive_change_count == 0
+                    && name_override_cleanup.is_empty()
+                {
                     println!("{}", "No changes needed.".green(color_mode));
                     return Ok(SourceApplyAfterHeartbeat::Done(None));
                 }
@@ -2851,8 +2804,10 @@ async fn run_apply_locked_owned(
                         .cyan(color_mode)
                     );
                 }
-                let state_file = if directive_change_count > 0 {
+                let state_file = if directive_change_count > 0 || !name_override_cleanup.is_empty()
+                {
                     let mut state = state_file.into_file().unwrap_or_default();
+                    state.apply_name_override_cleanup(&name_override_cleanup);
                     apply_persisted_directive_changes(
                         &mut state,
                         &resolved_resources,
@@ -2970,7 +2925,8 @@ async fn run_apply_locked_owned(
                     provider.as_ref(),
                 )?
                 .with_reference_evidence(Some(plan.references().clone()))
-                .with_final_desired(final_desired),
+                .with_final_desired(final_desired)
+                .with_name_override_cleanup(name_override_cleanup),
             );
             let saver = start_apply_state_saver(
                 state_file.into_file(),
@@ -3136,7 +3092,7 @@ async fn run_apply_locked_owned(
                     .iter()
                     .map(|resource| resource.as_resource().clone())
                     .collect();
-                // Use override-aware resources (post-default_tags merge, post-canonicalize)
+                // Use normalized resources (post-default_tags merge, post-canonicalize)
                 // for state writeback so the per-resource `explicit` tree includes
                 // provider-level default tags. Otherwise the next plan projects the
                 // tags out of `current` and surfaces a spurious `tags: (none) → ...`
@@ -3217,7 +3173,6 @@ async fn run_apply_locked(
     cancel: ShutdownToken,
     observer_factory: &ObserverFactory<'_>,
     parallelism: NonZeroUsize,
-    accept_legacy_name_overrides: bool,
 ) -> Result<Option<Duration>, AppError> {
     run_apply_locked_canonical(
         validated_config,
@@ -3229,7 +3184,6 @@ async fn run_apply_locked(
         cancel,
         observer_factory,
         parallelism,
-        accept_legacy_name_overrides,
     )
     .await
 }
@@ -3246,7 +3200,6 @@ async fn run_apply_locked_canonical(
     cancel: ShutdownToken,
     observer_factory: &ObserverFactory<'_>,
     parallelism: NonZeroUsize,
-    accept_legacy_name_overrides: bool,
 ) -> Result<Option<Duration>, AppError> {
     let backend = carina_state::PublishedBackend::for_test(backend, &cancel);
     let project =
@@ -3262,7 +3215,6 @@ async fn run_apply_locked_canonical(
         cancel.clone(),
         observer_factory,
         parallelism,
-        accept_legacy_name_overrides,
     )
     .await;
     finish_lock_command(
@@ -3701,7 +3653,6 @@ pub async fn run_apply_from_plan(
     auto_approve: bool,
     lock: bool,
     parallelism: NonZeroUsize,
-    accept_legacy_name_overrides: bool,
     provider_context: &ProviderContext,
     cancel: ShutdownToken,
 ) -> Result<(), AppError> {
@@ -3712,7 +3663,6 @@ pub async fn run_apply_from_plan(
         auto_approve,
         lock,
         parallelism,
-        accept_legacy_name_overrides,
         provider_context,
         cancel.clone(),
         &cli_observer_factory,
@@ -3729,7 +3679,6 @@ async fn run_apply_from_plan_with_observer_factory(
     auto_approve: bool,
     lock: bool,
     parallelism: NonZeroUsize,
-    accept_legacy_name_overrides: bool,
     provider_context: &ProviderContext,
     cancel: ShutdownToken,
     observer_factory: &ObserverFactory<'_, SavedModuleSource>,
@@ -3741,7 +3690,6 @@ async fn run_apply_from_plan_with_observer_factory(
         auto_approve,
         lock,
         parallelism,
-        accept_legacy_name_overrides,
         provider_context,
         cancel,
         observer_factory,
@@ -3773,7 +3721,6 @@ pub async fn run_saved_apply_with_factories_for_test(
         true,
         true,
         crate::DEFAULT_PARALLELISM,
-        false,
         &context,
         ShutdownToken::running(),
         &cli_observer_factory,
@@ -3794,7 +3741,6 @@ async fn run_apply_from_plan_using(
     auto_approve: bool,
     lock: bool,
     parallelism: NonZeroUsize,
-    accept_legacy_name_overrides: bool,
     provider_context: &ProviderContext,
     cancel: ShutdownToken,
     observer_factory: &ObserverFactory<'_, SavedModuleSource>,
@@ -4042,7 +3988,6 @@ async fn run_apply_from_plan_using(
         cancel.clone(),
         observer_factory,
         parallelism,
-        accept_legacy_name_overrides,
     )
     .await;
     let timing = finish_lock_command(
@@ -4072,7 +4017,6 @@ async fn run_apply_from_plan_locked_owned(
     cancel: ShutdownToken,
     observer_factory: &ObserverFactory<'_, SavedModuleSource>,
     parallelism: NonZeroUsize,
-    accept_legacy_name_overrides: bool,
 ) -> LockCommandOutcome<Result<Option<Duration>, AppError>> {
     macro_rules! try_with_lock {
         ($expression:expr) => {
@@ -4096,17 +4040,12 @@ async fn run_apply_from_plan_locked_owned(
             .await
             .map_err(AppError::Backend)
     );
-    if let Some(state) = state_file.as_ref() {
-        try_with_lock!(check_legacy_name_overrides(
-            state,
-            accept_legacy_name_overrides,
-            apply_target,
-        ));
-    }
+    let (inspected_plan, name_override_cleanup) =
+        try_with_lock!(inspected_plan.admit_names(state_file.as_ref()));
 
     if let Some(ref state) = state_file {
         // Validate state lineage
-        if let Some(plan_lineage) = inspected_plan.state_lineage()
+        if let Some(plan_lineage) = inspected_plan.inputs().state_lineage()
             && state.lineage != plan_lineage
         {
             return LockCommandOutcome::Kept {
@@ -4119,7 +4058,7 @@ async fn run_apply_from_plan_locked_owned(
         }
 
         // Warn on serial mismatch (state may have drifted)
-        if let Some(plan_serial) = inspected_plan.state_serial()
+        if let Some(plan_serial) = inspected_plan.inputs().state_serial()
             && state.serial != plan_serial
         {
             println!(
@@ -4134,9 +4073,11 @@ async fn run_apply_from_plan_locked_owned(
         }
     }
 
-    let inspected_plan = try_with_lock!(
-        inspected_plan.reload_in_flight_from_locked_state(state_file.as_ref(), source)
-    );
+    let inspected_plan = try_with_lock!(ProviderBoundPlanFile::reload_in_flight_from_locked_state(
+        inspected_plan,
+        state_file.as_ref(),
+        source
+    ));
 
     // A typed `read` address plus an identifier-less row shape distinguishes
     // historical pre-#3181 data-source rows without erasing an identifier-
@@ -4407,7 +4348,7 @@ async fn run_apply_from_plan_locked_owned(
                     wiring.provider_context(),
                 )?;
                 let directive_change_count = directive_changes.len();
-                if directive_change_count == 0 {
+                if directive_change_count == 0 && name_override_cleanup.is_empty() {
                     println!("{}", "No changes needed.".green(color_mode));
                     return Ok(SavedPlanApplyAfterHeartbeat::Done(None));
                 }
@@ -4435,6 +4376,7 @@ async fn run_apply_from_plan_locked_owned(
                 {
                     return Ok(SavedPlanApplyAfterHeartbeat::Done(None));
                 }
+                if directive_change_count > 0 {
                 println!(
                     "{}",
                     format!(
@@ -4443,7 +4385,9 @@ async fn run_apply_from_plan_locked_owned(
                     )
                     .cyan(color_mode)
                 );
+                }
                 let mut state = state_file.take().unwrap_or_default();
+                state.apply_name_override_cleanup(&name_override_cleanup);
                 apply_persisted_directive_changes(
                     &mut state,
                     &resolved_sorted_resources,
@@ -4523,7 +4467,7 @@ async fn run_apply_from_plan_locked_owned(
                 wiring.schemas().clone(),
                 Some(rehydrated_plan_file.planned_secret_hashes().clone()),
                 provider.as_ref(),
-            )?);
+            )?.with_name_override_cleanup(name_override_cleanup));
             let saver =
                 start_apply_state_saver(state_file, mid_run_writer, Arc::clone(&state_save_inputs));
             let publisher = saver.publisher();
@@ -4692,7 +4636,6 @@ async fn run_apply_from_plan_locked(
     cancel: ShutdownToken,
     observer_factory: &ObserverFactory<'_, SavedModuleSource>,
     parallelism: NonZeroUsize,
-    accept_legacy_name_overrides: bool,
 ) -> Result<Option<Duration>, AppError> {
     let backend = carina_state::PublishedBackend::for_test(backend, &cancel);
     let source = ResolvedPath::new(apply_target.source_dir())
@@ -4738,7 +4681,6 @@ async fn run_apply_from_plan_locked(
         cancel.clone(),
         observer_factory,
         parallelism,
-        accept_legacy_name_overrides,
     )
     .await;
     finish_lock_command(

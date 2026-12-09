@@ -1,4 +1,4 @@
-//! Canonical resource pairs and resolved resources with permanent name overrides applied.
+//! Canonical resource pairs and reference-resolved authored resource views.
 
 use carina_core::resource::{PendingResourceIdentityError, ResolvedResourceId};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -9,24 +9,19 @@ use carina_core::data_source_value::DataSourceValues;
 use carina_core::deps::sort_resources_by_dependencies;
 use carina_core::differ::DeferredCreateTargets;
 use carina_core::effect::deps::UnresolvedResource;
-use carina_core::name_override::{
-    ApplyDecision, NameOverride, NameOverrideSource, should_apply_override,
-};
 use carina_core::parser::{File, ResolvedDeferredForPhase};
 use carina_core::resource::{
-    AbsoluteBindingAddress, ConcreteValue, LoopSlot, ModuleSource, NoPlaceholder,
-    ParserPlaceholder, PlaceholderKind, Resource, ResourceId, Value,
+    AbsoluteBindingAddress, LoopSlot, ModuleSource, NoPlaceholder, ParserPlaceholder,
+    PlaceholderKind, Resource, ResourceId, Value,
 };
 use carina_core::schema::{BlockNameConflict, SchemaRegistry};
-
-use super::ProjectedStateRead;
 
 /// Evaluated and pre-value-resolution resources whose provider-schema block
 /// aliases have been folded into canonical attribute names together.
 ///
 /// The owned file and unresolved resource snapshot are deliberately private.
 /// Production construction is limited to the paired schema block-name
-/// resolver, and [`OverrideAwareResources`] consumes this type instead of a
+/// resolver, and [`ResolvedResourceViews`] consumes this type instead of a
 /// raw `Vec<Resource>` so neither parser snapshot can bypass that resolver.
 ///
 /// An arbitrary evaluated resource vector cannot replace the resolver-owned
@@ -273,7 +268,7 @@ impl<E, P: PlaceholderKind, T: PlaceholderKind> CanonicalResourcePair<E, P, T> {
 
     /// The canonical evaluated configuration. Callers borrow every non-resource
     /// input from this file so it cannot drift from the resources consumed by
-    /// [`OverrideAwareResources`].
+    /// [`ResolvedResourceViews`].
     pub fn parsed(
         &self,
     ) -> &File<
@@ -513,7 +508,7 @@ impl<E> CanonicalResourcePair<E> {
 pub enum ResolvedResourceOriginIndexError {
     #[error(transparent)]
     PendingIdentity(#[from] PendingResourceIdentityError),
-    #[error("override-aware resources contain duplicate resolved id {id}")]
+    #[error("resolved resource resources contain duplicate resolved id {id}")]
     Duplicate { id: ResolvedResourceId },
 }
 
@@ -525,10 +520,10 @@ pub enum ResolvedResourceOriginIndexError {
 /// ```compile_fail,E0308
 /// # use std::collections::HashMap;
 /// # use carina_core::binding_index::LivePreApplyInputs;
-/// # use carina_cli::wiring::OverrideAwareResources;
+/// # use carina_cli::wiring::ResolvedResourceViews;
 /// # use carina_core::resource::Resource;
 /// # fn bypass(raw: Vec<Resource>, inputs: LivePreApplyInputs<'_>) {
-/// let _ = OverrideAwareResources::build_pair_with_stability(
+/// let _ = ResolvedResourceViews::build_pair_with_stability(
 ///     &raw,
 ///     todo!(),
 ///     inputs,
@@ -536,19 +531,13 @@ pub enum ResolvedResourceOriginIndexError {
 /// );
 /// # }
 /// ```
-pub struct OverrideAwareResources {
+pub struct ResolvedResourceViews {
     resources: Vec<Resource>,
     unresolved_resources: Vec<Resource>,
     bindings: ResolvedBindings,
-    /// Resources whose override was applied from a v7 state (no
-    /// recorded original_value). Sub-PR C surfaces this through a warning.
-    legacy_overrides_applied: Vec<ResourceId>,
-    /// Resources where the DSL value diverged from recorded original_value.
-    /// Sub-PR C / plan summary can surface this through the getter.
-    skipped_overrides: Vec<ResourceId>,
 }
 
-/// Binding sources that remain external to [`OverrideAwareResources`] after
+/// Binding sources that remain external to [`ResolvedResourceViews`] after
 /// late identity reconciliation. The managed set is deliberately absent: the
 /// rebuilt view always uses the resource set owned by the receiver.
 pub struct RebuildBindingsInputs<'a> {
@@ -559,19 +548,18 @@ pub struct RebuildBindingsInputs<'a> {
     pub wait_aliases: &'a [carina_core::binding_index::WaitAliasSpec],
 }
 
-impl OverrideAwareResources {
+impl ResolvedResourceViews {
     /// Build evaluated and authored views from the opaque pair returned by the
     /// schema block-name resolver.
     pub(crate) fn build_pair_with_stability<E>(
         resources: &CanonicalResourcePair<E>,
-        state: &ProjectedStateRead<'_>,
         inputs: LivePreApplyInputs<'_>,
         managed_stability: &HashMap<ResourceId, ManagedBindingStability>,
         session: &super::ValidationProviderCatalog,
     ) -> Result<(Self, Self), carina_core::resolver::ResolutionError> {
         let (evaluated, unresolved) = resources.resources_for_build()?;
-        let evaluated = Self::build_inner(evaluated, state, &inputs, managed_stability, session)?;
-        let unresolved = Self::build_inner(unresolved, state, &inputs, managed_stability, session)?;
+        let evaluated = Self::build_inner(evaluated, &inputs, managed_stability, session)?;
+        let unresolved = Self::build_inner(unresolved, &inputs, managed_stability, session)?;
         Ok((evaluated, unresolved))
     }
 
@@ -581,82 +569,22 @@ impl OverrideAwareResources {
         inputs: LivePreApplyInputs<'_>,
         managed_stability: &HashMap<ResourceId, ManagedBindingStability>,
     ) -> Result<(Self, Self), carina_core::resolver::ResolutionError> {
-        let state = ProjectedStateRead::for_test_unmoved(None);
         carina_core::validation::deferred_types::with_session_for_test(
             &carina_core::parser::LoadedProviderContext::empty_for_test(),
             |session| {
-                Self::build_pair_with_stability(
-                    resources,
-                    &state,
-                    inputs,
-                    managed_stability,
-                    session,
-                )
+                Self::build_pair_with_stability(resources, inputs, managed_stability, session)
             },
         )
     }
 
     fn build_inner(
         unresolved: Vec<Resource>,
-        state: &ProjectedStateRead<'_>,
         inputs: &LivePreApplyInputs<'_>,
         managed_stability: &HashMap<ResourceId, ManagedBindingStability>,
         session: &super::ValidationProviderCatalog,
     ) -> Result<Self, carina_core::resolver::ResolutionError> {
         let mut resources = unresolved.clone();
-        let mut bindings = ResolvedBindings::pre_apply_live_with_stability(
-            LivePreApplyInputs {
-                managed: &resources,
-                compositions: inputs.compositions,
-                managed_current: inputs.managed_current,
-                data_source_values: inputs.data_source_values,
-                remote_bindings: inputs.remote_bindings,
-                wait_aliases: inputs.wait_aliases,
-            },
-            managed_stability,
-        );
-        carina_core::resolver::resolve_refs_with_state_and_remote(
-            &mut resources,
-            &bindings,
-            session,
-        )?;
-
-        let snapshot = resources.clone();
-        let mut unresolved_resources = unresolved;
-        let mut legacy_overrides_applied = Vec::new();
-        let mut skipped_overrides = Vec::new();
-
-        for ((resource, snapshot_resource), unresolved_resource) in resources
-            .iter_mut()
-            .zip(snapshot.iter())
-            .zip(unresolved_resources.iter_mut())
-        {
-            let Some(name_overrides) = state.name_overrides_for(&resource.id) else {
-                continue;
-            };
-            #[allow(clippy::iter_over_hash_type)]
-            // order reaches output; migration tracked in #4414
-            for (attribute, override_) in name_overrides {
-                let snapshot_value = snapshot_resource
-                    .attributes
-                    .get(attribute)
-                    .and_then(concrete_string);
-                match should_apply_override(snapshot_value, override_) {
-                    ApplyDecision::Apply | ApplyDecision::ApplyWithUnknownDsl => {
-                        apply_override(resource, unresolved_resource, attribute, override_);
-                    }
-                    ApplyDecision::ApplyLegacy => {
-                        apply_override(resource, unresolved_resource, attribute, override_);
-                        push_unique(&mut legacy_overrides_applied, resource.id.clone());
-                    }
-                    ApplyDecision::Skip => {
-                        push_unique(&mut skipped_overrides, resource.id.clone());
-                    }
-                }
-            }
-        }
-
-        bindings = ResolvedBindings::pre_apply_live_with_stability(
+        let bindings = ResolvedBindings::pre_apply_live_with_stability(
             LivePreApplyInputs {
                 managed: &resources,
                 compositions: inputs.compositions,
@@ -675,10 +603,8 @@ impl OverrideAwareResources {
 
         Ok(Self {
             resources,
-            unresolved_resources,
+            unresolved_resources: unresolved,
             bindings,
-            legacy_overrides_applied,
-            skipped_overrides,
         })
     }
 
@@ -693,7 +619,7 @@ impl OverrideAwareResources {
     /// Return pre-resolution snapshots with IDs copied from their paired
     /// resolved resources.
     ///
-    /// [`OverrideAwareResources`] constructs both vectors from the same input
+    /// [`ResolvedResourceViews`] constructs both vectors from the same input
     /// list and only mutates the resolved side during later identity passes.
     /// Zipping here preserves that construction pairing instead of trusting the
     /// unresolved snapshot's own identity.
@@ -701,7 +627,7 @@ impl OverrideAwareResources {
         assert_eq!(
             self.resources.len(),
             self.unresolved_resources.len(),
-            "override-aware resources keep resolved and unresolved snapshots paired"
+            "resolved resource resources keep resolved and unresolved snapshots paired"
         );
         self.resources
             .iter()
@@ -730,7 +656,7 @@ impl OverrideAwareResources {
     /// same module source.
     pub fn paired_unresolved_resources_with_binding_sources(
         &self,
-        binding_sources: &OverrideAwareResources,
+        binding_sources: &ResolvedResourceViews,
     ) -> Vec<Resource> {
         let mut by_binding: HashMap<&AbsoluteBindingAddress, &Resource> = HashMap::new();
         let mut duplicate_bindings: HashSet<&AbsoluteBindingAddress> = HashSet::new();
@@ -767,7 +693,7 @@ impl OverrideAwareResources {
 
     pub fn unresolved_by_resolved_id_with_binding_sources(
         &self,
-        binding_sources: &OverrideAwareResources,
+        binding_sources: &ResolvedResourceViews,
     ) -> Result<HashMap<ResolvedResourceId, UnresolvedResource>, ResolvedResourceOriginIndexError>
     {
         let paired_unresolved =
@@ -826,28 +752,20 @@ impl OverrideAwareResources {
             managed_stability,
         );
     }
-
-    pub fn legacy_overrides_applied(&self) -> &[ResourceId] {
-        &self.legacy_overrides_applied
-    }
-
-    pub fn skipped_overrides(&self) -> &[ResourceId] {
-        &self.skipped_overrides
-    }
 }
 
 fn paired_unresolved_resource(resource: &Resource, unresolved: &Resource) -> Resource {
     assert_eq!(
         resource.id.provider, unresolved.id.provider,
-        "paired override-aware resources must keep provider order stable"
+        "paired resolved resource resources must keep provider order stable"
     );
     assert_eq!(
         resource.id.resource_type, unresolved.id.resource_type,
-        "paired override-aware resources must keep type order stable"
+        "paired resolved resource resources must keep type order stable"
     );
     assert_eq!(
         resource.id.provider_instance, unresolved.id.provider_instance,
-        "paired override-aware resources must keep provider instance order stable"
+        "paired resolved resource resources must keep provider instance order stable"
     );
     let mut unresolved = unresolved.clone();
     unresolved.id = resource.id.clone();
@@ -884,39 +802,12 @@ fn unresolved_map_from_paired(
     Ok(by_id)
 }
 
-fn concrete_string(value: &Value) -> Option<&str> {
-    match value {
-        Value::Concrete(ConcreteValue::String(value)) => Some(value.expose_plaintext()),
-        _ => None,
-    }
-}
-
-fn apply_override(
-    resource: &mut Resource,
-    unresolved_resource: &mut Resource,
-    attribute: &str,
-    override_: &NameOverride,
-) {
-    let value = Value::Concrete(ConcreteValue::String(override_.temp_value.clone().into()));
-    resource
-        .attributes
-        .insert(attribute.to_string(), value.clone());
-    unresolved_resource
-        .attributes
-        .insert(attribute.to_string(), value);
-}
-
-fn push_unique(resources: &mut Vec<ResourceId>, id: ResourceId) {
-    if !resources.contains(&id) {
-        resources.push(id);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use carina_core::binding_index::WaitAliasSpec;
-    use carina_core::resource::{AccessPath, DeferredValue, PlanInputCurrent};
+    use carina_core::name_override::{NameOverride, NameOverrideAdmitted};
+    use carina_core::resource::{AccessPath, ConcreteValue, DeferredValue, PlanInputCurrent};
 
     fn absolute_binding(name: impl Into<String>) -> carina_core::resource::AbsoluteBindingAddress {
         carina_core::resource::absolute_binding_address_for_test(name)
@@ -952,10 +843,7 @@ mod tests {
         overrides
     }
 
-    fn build(
-        resources: Vec<Resource>,
-        overrides: &HashMap<ResourceId, HashMap<String, NameOverride>>,
-    ) -> OverrideAwareResources {
+    fn build(resources: Vec<Resource>) -> ResolvedResourceViews {
         let compositions = [];
         let data_source_values = DataSourceValues::empty();
         let managed_current: HashMap<ResourceId, PlanInputCurrent> = HashMap::new();
@@ -965,13 +853,11 @@ mod tests {
         let mut parsed = carina_core::parser::ExpandedParsedFile::default();
         parsed.resources = resources.clone();
         let canonical = CanonicalResourcePair::new(parsed, resources);
-        let state = ProjectedStateRead::for_test_name_overrides(overrides);
         carina_core::validation::deferred_types::with_session_for_test(
             &carina_core::parser::LoadedProviderContext::empty_for_test(),
             |session| {
-                OverrideAwareResources::build_pair_with_stability(
+                ResolvedResourceViews::build_pair_with_stability(
                     &canonical,
-                    &state,
                     LivePreApplyInputs {
                         managed: &[],
                         compositions: &compositions,
@@ -988,10 +874,10 @@ mod tests {
             },
         )
         .map(|(evaluated, _)| evaluated)
-        .expect("override-aware resources should build")
+        .expect("resolved resource resources should build")
     }
 
-    fn resolved_name(resources: &OverrideAwareResources, binding: &str) -> Option<String> {
+    fn resolved_name(resources: &ResolvedResourceViews, binding: &str) -> Option<String> {
         resources
             .resources()
             .iter()
@@ -999,11 +885,16 @@ mod tests {
                 resource.binding.as_ref().map(|binding| binding.as_str()) == Some(binding)
             })
             .and_then(|resource| resource.attributes.get("name"))
-            .and_then(|value| concrete_string(value).map(ToOwned::to_owned))
+            .and_then(|value| match value {
+                Value::Concrete(ConcreteValue::String(value)) => {
+                    Some(value.expose_plaintext().to_owned())
+                }
+                _ => None,
+            })
     }
 
     #[test]
-    fn chained_cbd_consumer_reading_b_dot_name_resolves_to_b_override() {
+    fn chained_consumer_keeps_authored_values_and_original_names_reject() {
         let upstream = resource("a", string("shared-name"));
         let consumer = resource("b", resource_ref("a", "name"));
         let overrides = overrides(vec![
@@ -1025,15 +916,21 @@ mod tests {
             ),
         ]);
 
-        let resources = build(vec![upstream, consumer], &overrides);
+        let resources = build(vec![upstream, consumer]);
 
-        assert_eq!(resolved_name(&resources, "a").as_deref(), Some("a-cbd"));
-        assert_eq!(resolved_name(&resources, "b").as_deref(), Some("b-cbd"));
-        assert!(resources.skipped_overrides().is_empty());
+        assert_eq!(
+            resolved_name(&resources, "a").as_deref(),
+            Some("shared-name")
+        );
+        assert_eq!(
+            resolved_name(&resources, "b").as_deref(),
+            Some("shared-name")
+        );
+        assert!(NameOverrideAdmitted::admit(resources.resources(), &overrides).is_err());
     }
 
     #[test]
-    fn apply_name_overrides_applies_for_var_substituted_dsl_name() {
+    fn resolved_var_name_equal_to_original_rejects_without_substitution() {
         let source = resource("var_foo", string("from-var"));
         let target = resource("target", resource_ref("var_foo", "name"));
         let overrides = overrides(vec![(
@@ -1045,17 +942,17 @@ mod tests {
             },
         )]);
 
-        let resources = build(vec![source, target], &overrides);
+        let resources = build(vec![source, target]);
 
         assert_eq!(
             resolved_name(&resources, "target").as_deref(),
-            Some("target-cbd")
+            Some("from-var")
         );
-        assert!(resources.skipped_overrides().is_empty());
+        assert!(NameOverrideAdmitted::admit(resources.resources(), &overrides).is_err());
     }
 
     #[test]
-    fn apply_name_overrides_skips_for_ref_substituted_dsl_name_rename() {
+    fn resolved_ref_name_change_is_admitted_without_substitution() {
         let source = resource("source", string("renamed"));
         let target = resource("target", resource_ref("source", "name"));
         let overrides = overrides(vec![(
@@ -1067,17 +964,18 @@ mod tests {
             },
         )]);
 
-        let resources = build(vec![source, target.clone()], &overrides);
+        let resources = build(vec![source, target.clone()]);
 
         assert_eq!(
             resolved_name(&resources, "target").as_deref(),
             Some("renamed")
         );
-        assert_eq!(resources.skipped_overrides(), &[target.id]);
+        let (_, cleanup) = NameOverrideAdmitted::admit(resources.resources(), &overrides).unwrap();
+        assert!(!cleanup.is_empty());
     }
 
     #[test]
-    fn override_aware_resources_records_legacy_and_skipped() {
+    fn legacy_record_rejects_without_changing_either_resource_view() {
         let legacy = resource("legacy", string("legacy-current"));
         let skipped = resource("skipped", string("skipped-current"));
         let overrides = overrides(vec![
@@ -1099,13 +997,12 @@ mod tests {
             ),
         ]);
 
-        let resources = build(vec![legacy.clone(), skipped.clone()], &overrides);
+        let resources = build(vec![legacy.clone(), skipped.clone()]);
 
-        assert_eq!(resources.legacy_overrides_applied(), &[legacy.id]);
-        assert_eq!(resources.skipped_overrides(), &[skipped.id]);
+        assert!(NameOverrideAdmitted::admit(resources.resources(), &overrides).is_err());
         assert_eq!(
             resolved_name(&resources, "legacy").as_deref(),
-            Some("legacy-cbd")
+            Some("legacy-current")
         );
         assert_eq!(
             resolved_name(&resources, "skipped").as_deref(),

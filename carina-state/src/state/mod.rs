@@ -7,8 +7,8 @@ use carina_core::differ::{ComparisonContext, Orphan, ReferenceEquality};
 use carina_core::effect::{MoveAuthority, ReleaseListKeysEffect};
 use carina_core::executor::{AcceptedRequest, AcceptedRequestKind};
 use carina_core::explicit::{self, ExplicitFields};
+pub use carina_core::name_override::NameOverride;
 use carina_core::name_override::NameOverrideSource;
-pub use carina_core::name_override::{ApplyDecision, NameOverride, should_apply_override};
 use carina_core::parser::StateBlockAddress;
 use carina_core::plan::ReplacementPreviousAttributesForStateWriteback;
 use carina_core::provider::{
@@ -1090,6 +1090,18 @@ impl StateFile {
     ///
     /// Mutation is intentionally routed through the identity-preserving state
     /// APIs rather than exposing the backing vector.
+    /// Remove records admitted by the configuration-plus-state transition.
+    /// Reapply after reconstruction as metadata copies may originate in older rows.
+    pub fn apply_name_override_cleanup(
+        &mut self,
+        cleanup: &carina_core::name_override::NameOverrideCleanup,
+    ) {
+        for row in &mut self.resources {
+            let id = Self::id_for_resource_state(row);
+            cleanup.remove_from(&id, &mut row.name_overrides);
+        }
+    }
+
     pub fn resources(&self) -> &[ResourceState] {
         &self.resources
     }
@@ -1611,24 +1623,6 @@ impl StateFile {
             loaded.insert(id, orphan);
         }
         loaded
-    }
-
-    /// Build a map of ResourceId -> name overrides from this state file.
-    /// Name overrides come from create_before_destroy with non-renameable attributes.
-    pub fn build_name_overrides(&self) -> HashMap<ResourceId, HashMap<String, String>> {
-        let mut result = HashMap::new();
-        for rs in &self.resources {
-            if !rs.name_overrides.is_empty() {
-                let id = Self::id_for_resource_state(rs);
-                let overrides = rs
-                    .name_overrides
-                    .iter()
-                    .map(|(attribute, override_)| (attribute.clone(), override_.temp_value.clone()))
-                    .collect();
-                result.insert(id, overrides);
-            }
-        }
-        result
     }
 
     pub fn has_legacy_name_overrides(&self) -> bool {
@@ -2221,7 +2215,7 @@ pub struct ResourceState {
     pub prefixes: std::collections::BTreeMap<String, String>,
     /// Permanent name overrides from create_before_destroy with non-renameable attributes.
     /// Maps attribute name to the temporary cloud-side name and the DSL value recorded with it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub name_overrides: HashMap<String, NameOverride>,
     /// Tree of fields the user explicitly wrote in their `.crn` for
     /// this resource. Used by the differ both to detect attribute
