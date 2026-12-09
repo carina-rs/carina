@@ -773,6 +773,194 @@ async fn removed_key_writeback_state_refresh_does_not_author_unapplied_attribute
     assert_carried_write_does_not_author_unapplied_attribute(true).await;
 }
 
+async fn assert_carried_leaf_refresh_narrows_to_config(v21_whole_value: bool) {
+    let fixture = ApplyCancellationFixture::new().with_raw_config(
+        r#"let igw = mock.ec2.InternetGateway {
+  policy_document = {
+    version = "2012-10-17"
+    statement = [{ effect = "Allow" }]
+  }
+}
+"#,
+    );
+    std::fs::write(
+        fixture.config_path().join("providers.crn"),
+        "provider mock {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.config_path().join("backend.crn"),
+        format!(
+            "backend local {{ path = \"{}\" }}\n",
+            fixture.state_path().display()
+        ),
+    )
+    .unwrap();
+
+    let mut resource = ResourceState::try_applied("ec2.InternetGateway", "igw", "mock", "mock-id")
+        .unwrap()
+        .with_attribute(
+            "policy_document",
+            serde_json::json!({
+                "version": "2012-10-17",
+                "statement": [{"effect": "Allow", "principal": "old-principal"}]
+            }),
+        );
+    resource.binding = Some(absolute_binding("igw"));
+    let mut state = carina_state::StateFile::new();
+    state.upsert_resource(resource).unwrap();
+    let mut document = serde_json::to_value(state).unwrap();
+    if v21_whole_value {
+        document["version"] = serde_json::json!(21);
+        document["resources"][0]["explicit"] = serde_json::json!({
+            "kind": "struct", "children": {
+                "policy_document": {"kind": "struct", "children": {
+                    "version": {"kind": "leaf"},
+                    "statement": {"kind": "whole-value", "pending": [["principal"]]}
+                }}
+            }
+        });
+    } else {
+        document["resources"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("explicit");
+    }
+    // Write the legacy wire form directly so the backend performs conversion
+    // on read, before the real carried state-refresh writeback.
+    std::fs::write(
+        fixture.state_path(),
+        serde_json::to_vec_pretty(&document).unwrap(),
+    )
+    .unwrap();
+    let prior_state = fixture
+        .backend_handle()
+        .read_state()
+        .await
+        .unwrap()
+        .expect("fixture state must exist before carried refresh");
+    let prior = prior_state
+        .find_resource("mock", "ec2.InternetGateway", "igw")
+        .unwrap();
+    if v21_whole_value {
+        let prior = serde_json::to_value(prior).unwrap();
+        assert_eq!(
+            prior["explicit"]["children"]["policy_document"]["children"]["statement"],
+            serde_json::json!({"kind": "leaf"}),
+            "v21 whole-value must reach writeback as Leaf"
+        );
+        assert_eq!(
+            prior["pending_removals"],
+            serde_json::json!([["policy_document", "statement", "principal"]])
+        );
+    } else {
+        // Root Leaf is the default authoring record and is omitted on the wire.
+        let prior = prior.stored_explicit_for_test();
+        assert!(
+            prior.has_default_authoring(),
+            "missing explicit must decode to root Leaf before writeback"
+        );
+        assert!(prior.is_empty(), "root Leaf must have no pending removals");
+    }
+
+    // The provider has already removed principal. The resource field is a
+    // server-populated value that the config has never authored.
+    let fresh_policy = serde_json::json!({
+        "version": "2012-10-17",
+        "statement": [{"effect": "Allow", "resource": ["arn:aws:s3:::server-default/*"]}]
+    });
+    let shared = ApplyTimeReadShared::default();
+    shared
+        .created_roles
+        .lock()
+        .unwrap()
+        .insert("igw".to_string(), HashMap::new());
+    shared.read_response_defaults.lock().unwrap().insert(
+        "policy_document".to_string(),
+        carina_core::value::json_to_dsl_value(&fresh_policy)
+            .unwrap()
+            .unwrap(),
+    );
+    let wiring = ValidatedWiring::from_factories_for_test(
+        fixture.runtime(),
+        vec![Box::new(ApplyTimeReadFactory {
+            shared: shared.clone(),
+        })],
+        &[],
+    );
+    let loaded = load(&fixture);
+    let errors = validate_with_test_factories(
+        &loaded.parsed,
+        get_base_dir(fixture.config_path()),
+        false,
+        vec![Box::new(ApplyTimeReadFactory {
+            shared: shared.clone(),
+        })],
+        HashMap::new(),
+        &loaded.duplicate_declarations,
+    );
+    assert!(
+        errors.is_empty(),
+        "carried Leaf fixture must validate: {errors:?}"
+    );
+    let config =
+        validated_apply_config_for_test(&wiring, &loaded.parsed, &loaded.unresolved_parsed);
+    let refresh_config =
+        ValidatedConfig::from_wiring_ref_for_test(&wiring, config.resources().parsed().clone());
+    let base_dir = carina_core::paths::ResolvedPath::new(fixture.config_path()).unwrap();
+    crate::commands::state::run_state_refresh_locked(
+        refresh_config,
+        fixture.backend_handle().as_ref(),
+        StateLock::disabled_for_test().as_ref(),
+        &base_dir,
+        fixture.provider_context(),
+        fixture.cancel_token(),
+    )
+    .await
+    .expect("carried refresh must succeed without sending policy_document");
+
+    let row = saved_row(&fixture).await;
+    let (output, has_changes) = plan(&fixture, &wiring).await;
+    assert!(shared.operations.lock().unwrap().is_empty());
+    assert!(shared.update_patches.lock().unwrap().is_empty());
+    assert_eq!(
+        row["current"]["attributes"]["policy_document"],
+        fresh_policy
+    );
+    assert!(
+        row.get("pending_removals").is_none(),
+        "the removed principal is absent from the read, so pending must clear: {row:#}"
+    );
+    assert!(
+        !has_changes && output.contains("No changes."),
+        "carried Leaf must narrow to config so provider-populated resource is projected away (v21_whole_value={v21_whole_value}):\n{output}\nSAVED ROW:\n{row:#}"
+    );
+    assert_eq!(
+        row["explicit"],
+        serde_json::json!({
+            "kind": "struct", "children": {
+                "policy_document": {"kind": "struct", "children": {
+                    "version": {"kind": "leaf"},
+                    "statement": {"kind": "list-elements", "elements": [
+                        {"kind": "struct", "children": {"effect": {"kind": "leaf"}}}
+                    ]}
+                }}
+            }
+        }),
+        "carried write must persist the config tree, with no opaque Leaf at policy_document or statement"
+    );
+}
+
+#[tokio::test]
+async fn removed_key_writeback_v21_whole_value_refresh_narrows_leaf_to_config() {
+    assert_carried_leaf_refresh_narrows_to_config(true).await;
+}
+
+#[tokio::test]
+async fn removed_key_writeback_missing_explicit_refresh_narrows_root_leaf_to_config() {
+    assert_carried_leaf_refresh_narrows_to_config(false).await;
+}
+
 #[tokio::test]
 async fn removed_key_writeback_nested_default_after_success_converges() {
     let measured = measure(

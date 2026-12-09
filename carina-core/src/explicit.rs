@@ -1038,8 +1038,8 @@ fn build_for_stored_values<S, D, P: StateValueLeaf, R: ReferenceEquality>(
 ///
 /// Struct children have stable key identity: prior-authored keys still in
 /// config are transferred, and configured positions equal to the read are
-/// adopted recursively. Unknown (`Unrecorded`) positions seed
-/// from desired keys; whole-value (`Leaf`) positions remain wholly authored.
+/// adopted recursively. Unknown (`Unrecorded`) and whole-value (`Leaf`)
+/// positions narrow to the configured authoring tree.
 /// Per-element list authoring follows the shared stored-list pairing; removal
 /// transfers require mutually unique prior/fresh and desired/fresh pairs.
 /// Live removals are recorded
@@ -1097,18 +1097,8 @@ pub(crate) fn build_carried_from_resource_for_stored_values<
             CarryMap::Stored(&fresh_snapshot),
             context,
         ),
-        ExplicitFields::Leaf => {
-            // Keep the resource-root Struct required by accepted-update
-            // writeback while preserving whole-value authoring below it.
-            let ExplicitFields::Struct { mut children } = rebuilt else {
-                unreachable!("resource-root stored authoring is always a Struct");
-            };
-            children
-                .values_mut()
-                .for_each(|child| *child = ExplicitFields::Leaf);
-            CarriedNode::from(ExplicitFields::Struct { children })
-        }
-        ExplicitFields::List { .. }
+        ExplicitFields::Leaf
+        | ExplicitFields::List { .. }
         | ExplicitFields::ListElements { .. }
         | ExplicitFields::Unrecorded => CarriedNode::from(rebuilt),
     };
@@ -1247,8 +1237,9 @@ fn carry_node<R: ReferenceEquality>(
     context: CarryContext<'_, R>,
 ) -> CarriedNode {
     match prior_explicit {
-        ExplicitFields::Leaf => CarriedNode::from(ExplicitFields::Leaf),
-        ExplicitFields::Unrecorded => CarriedNode::from(rebuilt),
+        // A prior Leaf authors every configured descendant, so its
+        // intersection with config is the rebuilt config tree.
+        ExplicitFields::Leaf | ExplicitFields::Unrecorded => CarriedNode::from(rebuilt),
         ExplicitFields::List { .. } => {
             carry_legacy_list(prior_explicit, rebuilt, desired, fresh, context)
         }
@@ -1272,7 +1263,7 @@ fn carry_node<R: ReferenceEquality>(
 /// that applies to every element instead.
 fn intersect_carried_authoring(prior: &ExplicitFields, rebuilt: ExplicitFields) -> ExplicitFields {
     match (prior, rebuilt) {
-        (ExplicitFields::Leaf, _) => ExplicitFields::Leaf,
+        (ExplicitFields::Leaf, rebuilt) => rebuilt,
         (ExplicitFields::Struct { children: prior }, ExplicitFields::Struct { children }) => {
             ExplicitFields::Struct {
                 children: children
@@ -4199,64 +4190,113 @@ mod tests {
         }
     }
 
+    fn assert_carried_leaf_matches_create_authoring(
+        desired: &Resource,
+        prior_explicit: ExplicitFields,
+        prior_values: &BTreeMap<String, Value>,
+    ) {
+        let prior = StoredExplicit::from_authored(prior_explicit);
+        assert!(prior.pending_removals.is_none());
+        let accepted = crate::executor::AcceptedRequest::from_create_permit_for_test(
+            &crate::test_utils::prepared_write::create_permit(desired),
+        );
+        // Cover both carry_node with a read and intersect_carried_authoring
+        // without one. Prior Leaf authors every configured descendant even
+        // when the read cannot supply equality evidence for that descendant.
+        for fresh in [prior_values, &BTreeMap::new()] {
+            let created = stored_writer(
+                desired,
+                prior_values,
+                &prior,
+                fresh,
+                DesiredAuthoringBasis::Sent(accepted.sent_desired_attributes()),
+            );
+            let ExplicitFields::Struct { children } = &created.explicit else {
+                panic!("Create must author a resource-root Struct");
+            };
+            assert!(children.values().all(|child| matches!(
+                child,
+                ExplicitFields::Struct { .. }
+                    | ExplicitFields::List { .. }
+                    | ExplicitFields::ListElements { .. }
+            )));
+            let carried = stored_writer(
+                desired,
+                prior_values,
+                &prior,
+                fresh,
+                DesiredAuthoringBasis::CarriedRead,
+            );
+            assert_eq!(
+                carried.explicit, created.explicit,
+                "prior Leaf intersected with config must narrow to Create authoring (prior={prior:?}, fresh={fresh:?})"
+            );
+            assert!(carried.pending_removals.is_none());
+        }
+    }
+
     #[test]
-    fn stored_writer_carried_leaf_preserves_whole_struct_list_and_paired_element() {
+    fn stored_writer_carried_leaf_struct_narrows_to_create_authoring() {
+        let settings = |description| {
+            Value::Concrete(ConcreteValue::Map(IndexMap::from([(
+                "details".to_string(),
+                rule(80, description),
+            )])))
+        };
+        let desired: Resource = Resource::new("example.Listener", "listener")
+            .with_attribute("settings", settings(None));
+        let fresh = BTreeMap::from([("settings".to_string(), settings(Some("server-default")))]);
+        let prior = ExplicitFields::Struct {
+            children: HashMap::from([("settings".into(), ExplicitFields::Leaf)]),
+        };
+
+        assert_carried_leaf_matches_create_authoring(&desired, prior, &fresh);
+    }
+
+    #[test]
+    fn stored_writer_carried_leaf_list_narrows_to_create_authoring() {
+        let desired: Resource = Resource::new("example.Listener", "listener").with_attribute(
+            "items",
+            Value::Concrete(ConcreteValue::List(vec![rule(443, None)])),
+        );
+        let fresh = BTreeMap::from([(
+            "items".to_string(),
+            Value::Concrete(ConcreteValue::List(vec![rule(443, Some("server-default"))])),
+        )]);
+        for items_prior in [
+            ExplicitFields::Leaf,
+            ExplicitFields::List {
+                element: Box::new(ExplicitFields::Leaf),
+            },
+            ExplicitFields::ListElements {
+                elements: vec![ExplicitFields::Leaf],
+            },
+        ] {
+            let prior = ExplicitFields::Struct {
+                children: HashMap::from([("items".into(), items_prior)]),
+            };
+            assert_carried_leaf_matches_create_authoring(&desired, prior, &fresh);
+        }
+    }
+
+    #[test]
+    fn stored_writer_carried_root_leaf_narrows_to_create_authoring() {
         let desired: Resource = Resource::new("example.Listener", "listener")
             .with_attribute("settings", rule(80, None))
             .with_attribute(
                 "items",
                 Value::Concrete(ConcreteValue::List(vec![rule(443, None)])),
-            )
-            .with_attribute(
-                "groups",
-                Value::Concrete(ConcreteValue::List(vec![rule(22, None)])),
             );
         let fresh = BTreeMap::from([
-            ("settings".to_string(), rule(80, Some("default"))),
+            ("settings".to_string(), rule(80, Some("server-default"))),
             (
                 "items".to_string(),
-                Value::Concrete(ConcreteValue::List(vec![rule(443, Some("default"))])),
+                Value::Concrete(ConcreteValue::List(vec![rule(443, Some("server-default"))])),
             ),
-            (
-                "groups".to_string(),
-                Value::Concrete(ConcreteValue::List(vec![rule(22, Some("default"))])),
-            ),
+            ("provider_only".to_string(), rule(22, None)),
         ]);
-        let explicit = ExplicitFields::Struct {
-            children: HashMap::from([
-                ("settings".into(), ExplicitFields::Leaf),
-                ("items".into(), ExplicitFields::Leaf),
-                (
-                    "groups".into(),
-                    ExplicitFields::ListElements {
-                        elements: vec![ExplicitFields::Leaf],
-                    },
-                ),
-            ]),
-        };
-        for prior_explicit in [explicit.clone(), ExplicitFields::Leaf] {
-            let root_leaf = prior_explicit == ExplicitFields::Leaf;
-            let rebuilt = stored_writer(
-                &desired,
-                &fresh,
-                &StoredExplicit::from_authored(prior_explicit),
-                &fresh,
-                DesiredAuthoringBasis::CarriedRead,
-            );
-            let expected = if root_leaf {
-                ExplicitFields::Struct {
-                    children: desired
-                        .attributes
-                        .keys()
-                        .map(|key| (key.clone(), ExplicitFields::Leaf))
-                        .collect(),
-                }
-            } else {
-                explicit.clone()
-            };
-            assert_eq!(rebuilt.explicit, expected);
-            assert!(rebuilt.pending_removals.is_none());
-        }
+
+        assert_carried_leaf_matches_create_authoring(&desired, ExplicitFields::Leaf, &fresh);
     }
 
     #[test]
@@ -5673,7 +5713,10 @@ mod tests {
             Some(&schema),
         );
         assert_eq!(carried.pending_removals, pending_items(&[&["description"]]));
-        assert!(matches!(root_items_child(&carried), ExplicitFields::Leaf));
+        let expected = ExplicitFields::ListElements {
+            elements: vec![build_from_value(&rule(80, None)); 2],
+        };
+        assert_eq!(root_items_child(&carried), &expected);
 
         let out_of_band = vec![
             with_provider_status(rule(80, None)),
@@ -5687,7 +5730,7 @@ mod tests {
             Some(&schema),
         );
         assert!(converged.pending_removals.is_none());
-        assert!(matches!(root_items_child(&converged), ExplicitFields::Leaf));
+        assert_eq!(root_items_child(&converged), &expected);
     }
 
     #[test]
@@ -5698,7 +5741,12 @@ mod tests {
             carried_items_explicit(desired.clone(), desired.clone(), &prior_explicit, desired);
 
         assert!(carried.pending_removals.is_none());
-        assert!(matches!(root_items_child(&carried), ExplicitFields::Leaf));
+        let ExplicitFields::ListElements { elements } = root_items_child(&carried) else {
+            panic!("a carried Leaf must narrow to configured element authoring");
+        };
+        assert_eq!(elements.len(), 2);
+        assert_struct_keys(&elements[0], &["port", "description"]);
+        assert_struct_keys(&elements[1], &["port"]);
     }
 
     #[test]

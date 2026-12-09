@@ -2501,6 +2501,8 @@ impl ResourceState {
     /// Whether this row is the minimal shell produced solely to retain
     /// deposed generations. This controls removal of an empty shell only; it
     /// must not be used to classify [`CurrentInstance::None`] while loading.
+    /// Pending removals are intentionally ignored because a row with no
+    /// current object has nothing left to remove.
     fn is_deposed_only_shell(&self) -> bool {
         matches!(self.current, CurrentInstance::None)
             && !self.deposed.is_empty()
