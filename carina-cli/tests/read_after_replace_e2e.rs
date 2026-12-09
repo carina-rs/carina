@@ -913,6 +913,7 @@ mock.test.resource {{ name = "c-${{q.names[0]}}" }}
                 "apply exited before updating r: {}",
                 fs::read_to_string(&stderr).unwrap()
             );
+            // wall-clock-ok: hang guard for a real child-process apply reaching its update.
             assert!(started.elapsed().as_secs() < 60, "r update did not start");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
