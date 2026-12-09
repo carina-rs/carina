@@ -357,8 +357,12 @@ where
     if let Some(report) = supplied {
         crate::parser::retained::attach_report(&mut parsed, report.clone());
     }
-    let configuration =
-        crate::test_utils::load_canonical_buffer_configuration(&parsed, schemas, catalog);
+    let configuration = crate::test_utils::load_canonical_buffer_configuration(
+        &parsed,
+        schemas,
+        catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let judged = configuration.judged();
     let _tree =
         crate::parser::AnalysisTree::try_from_file(judged.file()).map_err(|e| e.to_string())?;
@@ -367,7 +371,7 @@ where
     with_session_for_test(catalog, |session| {
         let mut findings = judged
             .report()
-            .findings()
+            .inference_findings()
             .iter()
             .map(|e| finding(e))
             .collect::<Vec<_>>();
@@ -1138,6 +1142,7 @@ fn conversion_review_cached_placement_does_not_replace_original_source_checks() 
         &parsed,
         &initial.schemas,
         &initial.catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let previously_judged = configuration.judged().file().clone();
     let changed = Fixture::new(AttributeType::int(), named());
@@ -1169,6 +1174,7 @@ fn conversion_changed_bindings_are_rejudged_before_admission() -> TestResult {
         &initial,
         &fixture.schemas,
         &fixture.catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let source = "let raw = 42\nlet sink = mock.Sink { target = raw as mock.Name }";
     let changed = crate::parser::parse_file(source, Path::new("conversion.crn"), &fixture.catalog)
@@ -1222,6 +1228,7 @@ fn conversion_source_snapshot_rejects_a_detached_report() -> TestResult {
         &other,
         &detached_fixture.schemas,
         &fixture.catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     check_with_supplied_report(
         &parsed,
@@ -1375,6 +1382,7 @@ fn r11_reported_schema_validation_requires_a_recorded_static_source_verdict() {
         &parsed,
         &fixture.schemas,
         &fixture.catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     for (judged, file) in [(false, &parsed), (true, configuration.judged().file())] {
         let result = crate::test_utils::legacy_validate_resources(

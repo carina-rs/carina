@@ -168,7 +168,7 @@ impl<B: BindingAddress> ResourceAttributeInputs<B> {
     }
     pub fn for_resource<X, D>(
         owner: &CanonicalResource<'_, X, D, B>,
-        report: &crate::parser::retained::ExpressionReport<B>,
+        report: &crate::parser::retained::SlotAdmissionReport<'_, B>,
     ) -> Result<Self, MissingEvidence>
     where
         D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
@@ -180,7 +180,7 @@ impl<B: BindingAddress> ResourceAttributeInputs<B> {
     pub fn from_resolved<X, D>(
         owner: &CanonicalResource<'_, X, D, B>,
         values: &CanonicalAttributeValues<ParserPlaceholder, B>,
-        report: &crate::parser::retained::ExpressionReport<B>,
+        report: &crate::parser::retained::SlotAdmissionReport<'_, B>,
     ) -> Result<Self, MissingEvidence>
     where
         D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
@@ -192,7 +192,7 @@ impl<B: BindingAddress> ResourceAttributeInputs<B> {
     pub fn from_report<X, D>(
         owner: &CanonicalResource<'_, X, D, B>,
         values: &CanonicalAttributeValues<ParserPlaceholder, B>,
-        report: &crate::parser::retained::ExpressionReport<B>,
+        report: &crate::parser::retained::SlotAdmissionReport<'_, B>,
     ) -> Self
     where
         D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
@@ -204,7 +204,7 @@ impl<B: BindingAddress> ResourceAttributeInputs<B> {
     pub fn from_report_with_evidence<X, D>(
         owner: &CanonicalResource<'_, X, D, B>,
         values: &CanonicalAttributeValues<ParserPlaceholder, B>,
-        report: &crate::parser::retained::ExpressionReport<B>,
+        report: &crate::parser::retained::SlotAdmissionReport<'_, B>,
         unchecked: crate::parser::retained::NoAuthoredEvidence,
     ) -> Self
     where
@@ -961,8 +961,12 @@ mod tests {
         .unwrap()
         .resolve_root_for_test();
         let schemas = SchemaRegistry::new();
-        let configuration =
-            crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+        let configuration = crate::config_loader::load_buffer_configuration(
+            &parsed,
+            &schemas,
+            &catalog,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let judged = configuration.judged();
         let tree = crate::parser::AnalysisTree::try_from_file(judged.file()).unwrap();
         let resource = tree.resources().next().unwrap();
@@ -998,8 +1002,12 @@ mod tests {
         .unwrap()
         .resolve_root_for_test();
         let schemas = SchemaRegistry::new();
-        let configuration =
-            crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+        let configuration = crate::config_loader::load_buffer_configuration(
+            &parsed,
+            &schemas,
+            &catalog,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let judged = configuration.judged();
         let tree = crate::parser::AnalysisTree::try_from_file(judged.file()).unwrap();
         let resource = tree.resources().next().unwrap();

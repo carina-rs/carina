@@ -150,7 +150,12 @@ fn function_arithmetic_findings_keep_sibling_declaration_order() {
     let parsed = directory("functions/arithmetic");
     let config = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
     let schemas = schemas();
-    let loaded = load_buffer_configuration(&parsed, &schemas, &config);
+    let loaded = load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &config,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let bindings = loaded.parsed().binding_index(&config);
     let findings = loaded.integer_arithmetic_findings(&bindings);
     assert_eq!(findings.len(), 4, "{findings:?}");
@@ -177,7 +182,12 @@ fn function_reference_and_call_findings_keep_sibling_declaration_order() {
     let parsed = directory("functions/references");
     let config = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
     let schemas = schemas();
-    let loaded = load_buffer_configuration(&parsed, &schemas, &config);
+    let loaded = load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &config,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let bindings = loaded.parsed().binding_index(&config);
     let errors =
         carina_core::validation::validate_user_function_ref_types_with_bindings(&parsed, &bindings)
@@ -359,11 +369,18 @@ fn canonical_attribute_wins_an_equal_distance_block_alias() {
             .unwrap(),
     );
     let config = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
-    let loaded = load_buffer_configuration(&parsed, &schemas, &config);
+    let loaded = load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &config,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let judged = loaded.judged();
     let tree = judged.analysis_tree().unwrap();
     let resource = tree.resources().next().unwrap();
-    let inputs = ResourceAttributeInputs::for_resource(resource, judged.report()).unwrap();
+    let inputs =
+        ResourceAttributeInputs::for_resource(resource, &judged.report().slot_admission().unwrap())
+            .unwrap();
     let bindings = judged.parsed().binding_index(&config);
     with_session_for_test(&config, |session| {
         let report = {
@@ -587,9 +604,19 @@ fn tp18_authored_function_mismatches_keep_sibling_declaration_order() {
     let parsed = directory("functions/references");
     let config = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
     let schemas = schemas();
-    let loaded = load_buffer_configuration(&parsed, &schemas, &config);
+    let loaded = load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &config,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let bindings = loaded.parsed().binding_index(&config);
-    let findings = loaded.report().findings().to_vec();
+    let findings = loaded
+        .report()
+        .slot_admission()
+        .unwrap()
+        .findings()
+        .to_vec();
     assert!(
         loaded.function_type_promise_findings(&bindings).is_empty(),
         "definite mismatches belong entirely to the authored judgement"

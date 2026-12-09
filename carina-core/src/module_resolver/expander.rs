@@ -1066,7 +1066,12 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
             .syntax
             .expressions_mut()
             .substitute_projections(module_scope_resolver.arguments);
-        crate::parser::retained::judge_configuration(&mut instance, self.schemas, self.config());
+        crate::parser::retained::judge_configuration(
+            &mut instance,
+            self.schemas,
+            self.config(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
 
         let ModuleScopeResolver {
             argument_placeholders,

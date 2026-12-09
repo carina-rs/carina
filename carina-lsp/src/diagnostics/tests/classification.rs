@@ -28,16 +28,24 @@ fn resolved_input_fallback_counter_only_records_swallowed_errors() {
         &catalog,
     )
     .unwrap();
-    let sealed =
-        carina_core::test_utils::load_canonical_buffer_configuration(&previous, &schemas, &catalog);
+    let sealed = carina_core::test_utils::load_canonical_buffer_configuration(
+        &previous,
+        &schemas,
+        &catalog,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let current = carina_core::parser::parse_file(
         "mock.Test { input = 'bad' }",
         Path::new("buffer.crn"),
         &catalog,
     )
     .unwrap();
-    let configuration =
-        carina_core::test_utils::load_canonical_buffer_configuration(&current, &schemas, &catalog);
+    let configuration = carina_core::test_utils::load_canonical_buffer_configuration(
+        &current,
+        &schemas,
+        &catalog,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let tree = configuration.analysis_tree().unwrap();
     let resource = tree.resources().next().unwrap();
     let values = resource.values();
@@ -45,7 +53,7 @@ fn resolved_input_fallback_counter_only_records_swallowed_errors() {
         select_admission_inputs(
             resource,
             &values,
-            sealed.judged().report(),
+            &sealed.judged().report().slot_admission().unwrap(),
             carina_core::validation::admission::attributes::SlotPrechecks::Unreported,
         )
     });
@@ -54,7 +62,7 @@ fn resolved_input_fallback_counter_only_records_swallowed_errors() {
         select_admission_inputs(
             resource,
             &values,
-            configuration.report(),
+            &configuration.report().slot_admission().unwrap(),
             carina_core::validation::admission::attributes::SlotPrechecks::Unreported,
         )
     });

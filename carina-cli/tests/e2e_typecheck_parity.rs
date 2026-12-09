@@ -2124,6 +2124,7 @@ fn assert_module_resolution_expands(base_dir: &std::path::Path, schemas: &Schema
             &directory.parsed,
             schemas,
             context.as_provider_context(),
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         let binding_use_report = carina_core::validation::check_bare_binding_uses(
             &carina_core::validation::ValidationTypeContext::new(

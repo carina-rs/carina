@@ -751,6 +751,7 @@ mod diagnostic_status_tests {
                             &parsed,
                             &schemas,
                             provider_context.catalog(),
+                            crate::upstream_exports::UpstreamTypeSource::Unavailable,
                         )
                         .judged(),
                         provider_context.catalog(),
@@ -1167,8 +1168,18 @@ impl<'cfg, P: TypeResolutionPolicy> ModuleResolver<'cfg, P> {
     ) -> Result<RefCheckWitness, ModuleError> {
         let imported_modules = self.resolved_module_signatures();
         lift_module_attribute_handles(parsed, &imported_modules);
-        crate::parser::retained::judge_configuration(parsed, self.schemas, self.config());
-        if let Some(error) = parsed.expression_report().first_error() {
+        crate::parser::retained::judge_configuration(
+            parsed,
+            self.schemas,
+            self.config(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
+        let report = parsed.expression_report();
+        let first_error = match report.slot_admission() {
+            Ok(report) => report.first_error(),
+            Err(_) => report.first_inference_error(),
+        };
+        if let Some(error) = first_error {
             return Err(ModuleError::Parse(error));
         }
         let bindings = crate::binding_index::BindingIndex::from_parsed_with_upstream_exports_and_module_signatures_in_session(
@@ -1234,7 +1245,12 @@ impl<'cfg, P: TypeResolutionPolicy> ModuleResolver<'cfg, P> {
         name: String,
         mut file: ParsedFile,
     ) -> Option<ParsedFile> {
-        crate::parser::retained::judge_configuration(&mut file, self.schemas, self.config());
+        crate::parser::retained::judge_configuration(
+            &mut file,
+            self.schemas,
+            self.config(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         self.imported_modules.insert(name, file)
     }
 
@@ -1435,6 +1451,7 @@ impl<'cfg, P: TypeResolutionPolicy> ModuleResolver<'cfg, P> {
             &mut merged,
             self.schemas,
             self.session.catalog(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         if let Some(error) = crate::parser::check_function_body_reference_scope(&merged)
             .into_iter()
@@ -1442,7 +1459,12 @@ impl<'cfg, P: TypeResolutionPolicy> ModuleResolver<'cfg, P> {
         {
             return Err(ModuleError::Parse(error));
         }
-        if let Some(error) = merged.expression_report().first_error() {
+        let report = merged.expression_report();
+        let first_error = match report.slot_admission() {
+            Ok(report) => report.first_error(),
+            Err(_) => report.first_inference_error(),
+        };
+        if let Some(error) = first_error {
             return Err(ModuleError::Parse(error));
         }
         Ok(merged)
@@ -1714,7 +1736,12 @@ impl<'parsed, 'cfg, E: crate::parser::ExportParamLike<ParserPlaceholder, Relativ
         mut resolver: ModuleResolver<'cfg, StrictTypeResolution>,
     ) -> Result<Self, ModuleError> {
         StrictTypeResolution::resolve_file_type_exprs(parsed, resolver.session)?;
-        if let Some(error) = parsed.expression_report().first_error() {
+        let report = parsed.expression_report();
+        let first_error = match report.slot_admission() {
+            Ok(report) => report.first_error(),
+            Err(_) => report.first_inference_error(),
+        };
+        if let Some(error) = first_error {
             return Err(ModuleError::Parse(error));
         }
         resolver
@@ -1753,6 +1780,7 @@ impl<'parsed, 'cfg, E: crate::parser::ExportParamLike<ParserPlaceholder, Relativ
             &mut expanded,
             self.resolver.schemas,
             self.resolver.config(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         Ok(expanded)
     }
@@ -1826,6 +1854,7 @@ impl<'parsed, 'cfg, E: crate::parser::ExportParamLike<ParserPlaceholder, Relativ
             &mut expanded,
             self.resolver.schemas,
             self.resolver.config(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         Ok(expanded)
     }
@@ -2246,7 +2275,12 @@ fn resolve_modules_with_diagnostics_and_resolver<
             );
         }
     }
-    crate::parser::retained::judge_configuration(&mut graph, resolver.schemas, resolver.config());
+    crate::parser::retained::judge_configuration(
+        &mut graph,
+        resolver.schemas,
+        resolver.config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let (graph, deferred_for_errors) = finalize_deferred_for_bodies_collecting(graph);
     errors.extend(deferred_for_errors);
     let constraint_reports = resolver

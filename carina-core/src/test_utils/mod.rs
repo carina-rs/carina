@@ -29,6 +29,7 @@ pub fn load_canonical_buffer_configuration<'a, E, D, B: crate::resource::Binding
     >,
     schemas: &'a crate::schema::SchemaRegistry,
     context: &crate::parser::ProviderContext,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_, B>,
 ) -> crate::identifier::PrefixCanonicalized<'a, crate::parser::retained::JudgedFile<'a, E, D, B>>
 where
     E: Clone + crate::parser::ExportParamLike<crate::resource::ParserPlaceholder, B>,
@@ -44,7 +45,7 @@ where
         schemas,
         crate::identifier::SuffixSource::Preview,
     )
-    .judge(context)
+    .judge(context, upstream)
 }
 
 /// Observe authored coverage using the same witnessed request as production.
@@ -536,8 +537,12 @@ pub fn no_conversion_proof() -> crate::parser::retained::NoConversion {
             crate::parser::parse_file("let proof = 0", std::path::Path::new("proof.crn"), &catalog)
                 .expect("plain proof fixture");
         let schemas = crate::schema::SchemaRegistry::new();
-        let configuration =
-            crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+        let configuration = crate::config_loader::load_buffer_configuration(
+            &parsed,
+            &schemas,
+            &catalog,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         configuration
             .judged()
             .report()

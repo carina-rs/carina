@@ -1145,6 +1145,7 @@ fn call_findings(
         &parsed,
         schemas,
         context.as_provider_context(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let report = check_bare_binding_uses(
         &configuration
@@ -1366,6 +1367,7 @@ fn computed_access_keeps_only_identity_constraints() {
         &parsed,
         snapshot.schema_registry(),
         snapshot.provider_context().as_provider_context(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let base = list(vec![Value::resource_ref("source", "value0", Vec::new())]);
     let access = crate::resource::apply_value_path_segment(
@@ -1433,6 +1435,7 @@ fn computed_access_rejects_heterogeneous_collection_in_validation() {
                 &parsed,
                 snapshot.schema_registry(),
                 context,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .judged(),
             &HashSet::new(),
@@ -1482,6 +1485,7 @@ fn computed_access_rejects_heterogeneous_collection_in_typecheck() {
             &parsed,
             snapshot.schema_registry(),
             snapshot.provider_context().as_provider_context(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         let access = crate::resource::apply_value_path_segment(
             Value::Deferred(crate::resource::DeferredValue::Coalesce {
@@ -1551,6 +1555,7 @@ fn coalesce_and_collection_inference_share_the_identity_layer() {
             &parsed,
             snapshot.schema_registry(),
             context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         let inferred = report
             .binding(&crate::resource::RelativeBindingName::new("result"))
@@ -1623,6 +1628,7 @@ fn enum_resource_binding_mismatch_keeps_the_exact_enum_name() {
         &parsed,
         snapshot.schema_registry(),
         snapshot.provider_context().as_provider_context(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let report = check_bare_binding_uses(
         &configuration
@@ -1752,6 +1758,7 @@ fn every_boundary_admits_same_identity_member_restrictions() {
             &parsed,
             snapshot.schema_registry(),
             context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .judged(),
         &HashSet::new(),
@@ -1799,8 +1806,12 @@ fn function_reads_ignore_slot_members_and_coalesce_keeps_destination_checks() {
         context,
     )
     .unwrap();
-    let report =
-        crate::parser::retained::judge_expressions(&evidence, snapshot.schema_registry(), context);
+    let report = crate::parser::retained::judge_expressions(
+        &evidence,
+        snapshot.schema_registry(),
+        context,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     check_deferred_access_type(
         &value,
         declaration(&snapshot, "p", 1)
@@ -1875,6 +1886,7 @@ fn integer_result_mismatches_share_names_in_value_and_resource_checkers() {
             &parsed,
             snapshot.schema_registry(),
             context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .judged(),
         &HashSet::new(),
@@ -1886,8 +1898,12 @@ fn integer_result_mismatches_share_names_in_value_and_resource_checkers() {
 
     let evidence =
         crate::parser::parse("arguments { x: Int }\nlet result = x + 1", context).unwrap();
-    let report =
-        crate::parser::retained::judge_expressions(&evidence, snapshot.schema_registry(), context);
+    let report = crate::parser::retained::judge_expressions(
+        &evidence,
+        snapshot.schema_registry(),
+        context,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let error = typecheck::check_type_expr_value(
         &inference::attribute_type_to_type_expr(declaration(&snapshot, "p", 0), "p"),
         &parsed.resources[0].attributes["value0"],
@@ -1920,8 +1936,12 @@ fn integer_operand_mismatches_do_not_hide_a_named_strings_constraints() {
         context,
     )
     .unwrap();
-    let report =
-        crate::parser::retained::judge_expressions(&parsed, snapshot.schema_registry(), context);
+    let report = crate::parser::retained::judge_expressions(
+        &parsed,
+        snapshot.schema_registry(),
+        context,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let error = report
         .binding(&crate::resource::RelativeBindingName::new("result"))
         .unwrap()
@@ -1957,6 +1977,7 @@ fn integer_operand_mismatches_do_not_hide_a_named_strings_constraints() {
             &parsed,
             snapshot.schema_registry(),
             context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .judged(),
         &HashSet::new(),
@@ -2042,6 +2063,7 @@ fn constructed_builtin_at_named_field(expression: &str, sink: DraftType) -> Resu
         &parsed,
         loaded.schema_registry(),
         context.as_provider_context(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let signatures = HashMap::new();
     let uses = check_bare_binding_uses(
@@ -2161,6 +2183,7 @@ fn issue_4282_external_strings_and_keys_keep_named_sink_rejection() {
             &parsed,
             loaded.schema_registry(),
             loaded.provider_context().as_provider_context(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         let error = crate::test_utils::ordinary_sink_result_for_test(
             crate::parser::retained::admit_expression(
@@ -2208,6 +2231,7 @@ fn issue_4282_review_split_coalesce_checks_literal_alternative() {
         &parsed,
         loaded.schema_registry(),
         context.as_provider_context(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let expected = inference::attribute_type_to_type_expr(declaration(&loaded, "p", 1), "p");
     let checked = typecheck::check_type_expr_value(
@@ -2466,6 +2490,7 @@ fn retained_read_types_do_not_claim_slot_member_bounds() {
         &parsed,
         snapshot.schema_registry(),
         context,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let expression = configuration
         .judged()

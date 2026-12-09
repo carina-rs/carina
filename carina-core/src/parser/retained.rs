@@ -1426,11 +1426,13 @@ where
         file: super::File<E, ParserPlaceholder, ParserPlaceholder, D, B>,
         schemas: &'a crate::schema::SchemaRegistry,
         config: &super::ProviderContext,
+        upstream: crate::upstream_exports::UpstreamTypeSource<'_, B>,
     ) -> Self {
         Self::with_type_context(
             file,
             schemas,
             crate::validation::inference::JudgementTypeContext::Authored(config),
+            upstream,
         )
     }
 
@@ -1438,8 +1440,9 @@ where
         mut file: super::File<E, ParserPlaceholder, ParserPlaceholder, D, B>,
         schemas: &'a crate::schema::SchemaRegistry,
         types: crate::validation::inference::JudgementTypeContext<'_>,
+        upstream: crate::upstream_exports::UpstreamTypeSource<'_, B>,
     ) -> Self {
-        judge_configuration_with_type_context(&mut file, schemas, types);
+        judge_configuration_with_type_context(&mut file, schemas, types, upstream);
         Self {
             file,
             schemas,
@@ -1466,6 +1469,7 @@ pub(crate) fn judge_configuration<
     file: &mut super::File<E, ParserPlaceholder, ParserPlaceholder, D, B>,
     schemas: &crate::schema::SchemaRegistry,
     config: &super::ProviderContext,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_, B>,
 ) where
     D: super::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
@@ -1473,6 +1477,7 @@ pub(crate) fn judge_configuration<
         file,
         schemas,
         crate::validation::inference::JudgementTypeContext::Authored(config),
+        upstream,
     );
 }
 
@@ -1484,6 +1489,7 @@ fn judge_configuration_with_type_context<
     file: &mut super::File<E, ParserPlaceholder, ParserPlaceholder, D, B>,
     schemas: &crate::schema::SchemaRegistry,
     types: crate::validation::inference::JudgementTypeContext<'_>,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_, B>,
 ) where
     D: super::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
@@ -1498,7 +1504,7 @@ fn judge_configuration_with_type_context<
         file,
         schemas,
         types,
-        None,
+        upstream,
         &inferred_exports,
     );
     for parameter in &file.export_params {
@@ -1923,7 +1929,9 @@ fn lower_blocks(children: Vec<ExprValue>) -> Vec<ExprValue> {
                         id: NodeId::fresh(),
                         definition_use: UseId::fresh(),
                         location: ExpressionLocation::new(ExpressionInstance::Root, header),
-                        kind: ExprKind::Sink { name: name.clone() },
+                        kind: ExprKind::Sink {
+                            name: name.as_block_name(),
+                        },
                         roles: AuthoredChildRoles::Sink {
                             value: groups[name].node_id(),
                             key: None,
@@ -3269,6 +3277,9 @@ fn access_step(pair: Pair<'_, Rule>) -> Option<PathSegment> {
 }
 
 use judgement::ConversionEvidence;
+/// One authored loop's iterable evidence, independent of expansion timing.
+pub(crate) use judgement::IterableShapeOwner;
+pub(crate) use judgement::judge_expressions;
 pub(in crate::parser) use judgement::unjudged as missing_judgement;
 pub(crate) use judgement::{
     AdmissionContext, OrdinarySinkJudgedExpr, admit_ordinary_with_context, admit_with_context,
@@ -3276,11 +3287,9 @@ pub(crate) use judgement::{
 pub use judgement::{
     CollectionKind, ExpressionAdmission, ExpressionCheckOwner, ExpressionReport,
     FunctionBodyLoopScopeFinding, JudgedExpr, JudgedExprData, NoConversion, NoTypeProjection,
-    OrdinaryJudgedExpr, ProviderAuthorityUnavailable, SinkJudgedExpr, TypeProjection,
-    admit_expression,
+    OrdinaryJudgedExpr, ProviderAuthorityUnavailable, SinkJudgedExpr, SlotAdmissionReport,
+    TypeProjection, admit_expression,
 };
-pub(crate) use judgement::{judge_expressions, judge_expressions_with_upstream};
-/// One authored loop's iterable evidence, independent of expansion timing.
 pub(crate) struct AuthoredForIterable<'a> {
     pub binding: &'a super::ForBinding,
     pub bound: bool,
@@ -3460,6 +3469,7 @@ mod judgement {
         BindingIndex,
         BindingScope,
         Reported,
+        ResourceAdmission,
     }
 
     #[derive(Debug, Clone, PartialEq)]
@@ -3749,9 +3759,25 @@ mod judgement {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum IterableShapeOwner {
+        Expression,
+        UpstreamOccurrence,
+    }
+
+    /// Only element evidence introduced by upstream discovery transfers a
+    /// resource rejection from main's source diagnostics to slot admission.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SlotTypeOrigin {
+        Ordinary,
+        UpstreamElement,
+    }
+
     #[doc(hidden)]
     #[derive(Clone)]
     pub struct JudgedExprData {
+        iterable_shape_owner: IterableShapeOwner,
+        slot_type_origin: SlotTypeOrigin,
         diagnostic_scope: DiagnosticScope,
         origin: Option<ExpressionLocation>,
         boundary_owner: Option<Arc<DeclarationLocation>>,
@@ -3791,7 +3817,9 @@ mod judgement {
 
     impl PartialEq for JudgedExprData {
         fn eq(&self, other: &Self) -> bool {
-            self.diagnostic_scope == other.diagnostic_scope
+            self.iterable_shape_owner == other.iterable_shape_owner
+                && self.slot_type_origin == other.slot_type_origin
+                && self.diagnostic_scope == other.diagnostic_scope
                 && self.origin == other.origin
                 && self.boundary_owner == other.boundary_owner
                 && self.judgement == other.judgement
@@ -3960,6 +3988,7 @@ mod judgement {
                 ExpressionCheckOwner::BindingIndex => FailureOwner::BindingIndex,
                 ExpressionCheckOwner::BindingScope => FailureOwner::BindingScope,
                 ExpressionCheckOwner::Reported => FailureOwner::Reported,
+                ExpressionCheckOwner::ResourceAdmission => FailureOwner::ResourceAdmission,
                 ExpressionCheckOwner::Expression if self.concrete() => FailureOwner::Boundary,
                 ExpressionCheckOwner::Expression => FailureOwner::Expression,
             }
@@ -4151,6 +4180,14 @@ mod judgement {
         }
     }
     impl JudgedExprData {
+        pub(crate) fn resource_slot_rejection(&self) -> Option<&InferenceError> {
+            self.failure().and_then(|(error, owner)| {
+                (owner == FailureOwner::ResourceAdmission).then_some(error)
+            })
+        }
+        pub(crate) fn iterable_shape_owner(&self) -> IterableShapeOwner {
+            self.iterable_shape_owner
+        }
         pub(crate) fn origin(&self) -> Option<&ExpressionLocation> {
             self.origin.as_ref()
         }
@@ -4318,6 +4355,7 @@ mod judgement {
                     FailureOwner::BindingIndex => ExpressionCheckOwner::BindingIndex,
                     FailureOwner::BindingScope => ExpressionCheckOwner::BindingScope,
                     FailureOwner::Reported => ExpressionCheckOwner::Reported,
+                    FailureOwner::ResourceAdmission => ExpressionCheckOwner::ResourceAdmission,
                 },
                 ExprJudgement::AuthorityUnavailable(_) | ExprJudgement::Declaration => {
                     ExpressionCheckOwner::Expression
@@ -4440,6 +4478,9 @@ mod judgement {
             fallback: &TypeExpr,
             config: &crate::parser::ProviderContext,
         ) -> BindingDiagnosticOwner<'_> {
+            if self.check_owner() == ExpressionCheckOwner::ResourceAdmission {
+                return BindingDiagnosticOwner::AuthoredExpression;
+            }
             let Some(proof) = self.no_conversion() else {
                 return match self.static_source.as_deref() {
                     Some(receipt) => {
@@ -4586,6 +4627,7 @@ mod judgement {
         BindingIndex,
         BindingScope,
         Reported,
+        ResourceAdmission,
     }
 
     /// Opaque proof that a provider schema is unavailable. Missing authored
@@ -4716,7 +4758,10 @@ mod judgement {
         admit_ordinary_data(source.data, source.proof, sink, context, config)
     }
     mod static_admission;
-    use static_admission::{OrdinarySourceMode, StaticChild, StaticSourceMode};
+    use static_admission::{
+        CanonicalFields, OrdinarySourceMode, ResourceDestination, SourceFields, StaticChild,
+        StaticSourceMode, StructFieldMatching,
+    };
     fn admit_ordinary_data(
         expression: &JudgedExprData,
         no_conversion: NoConversion,
@@ -4729,7 +4774,7 @@ mod judgement {
             sink,
             context,
             config,
-            &mut OrdinarySourceMode(no_conversion),
+            &mut OrdinarySourceMode(no_conversion, CanonicalFields),
             None,
         )
     }
@@ -4739,25 +4784,41 @@ mod judgement {
         context: AdmissionContext,
         config: &super::super::ProviderContext,
         mode: &mut M,
-        declaration: Option<&'d crate::schema::CompiledAttributeType>,
+        declaration: Option<ResourceDestination<'d>>,
     ) -> Result<ExpressionAdmission, M::Error> {
         use ExpressionAdmission::{
             DeferredInterpolation, ProviderPending, UnprovenInterpolation, UnprovenValueCheck,
             ValueCheck,
         };
-        let checked_source = mode.enter(expression, sink, context, declaration, config)?;
+        let checked_source = mode.enter(
+            expression,
+            sink,
+            context,
+            declaration.as_ref().map(ResourceDestination::declaration),
+            config,
+        )?;
         let Some(expression) = checked_source.data() else {
             return Ok(mode.value_check());
         };
         let expression = expression.for_sink(sink, config);
         let (ty, kind, concrete) = match &expression.judgement {
-            ExprJudgement::Failed { error, .. } | ExprJudgement::Rejected { error, .. } => {
+            ExprJudgement::Failed { error, .. } => {
+                return Err(mode.inference_failure(
+                    &expression,
+                    error,
+                    sink,
+                    context,
+                    config,
+                    declaration.clone(),
+                ));
+            }
+            ExprJudgement::Rejected { error, .. } => {
                 return Err(error.clone().into());
             }
             ExprJudgement::AuthorityUnavailable(authority) => {
                 return Ok(ProviderPending(authority.clone()));
             }
-            ExprJudgement::Declaration => return Err(assignment_error(&expression, sink).into()),
+            ExprJudgement::Declaration => return Err(mode.assignment_error(&expression, sink)),
             ExprJudgement::Typed { ty, kind, .. } => (
                 Some(ty),
                 Some(kind),
@@ -4772,7 +4833,14 @@ mod judgement {
                 .try_fold(ValueCheck, |admission, branch| {
                     Ok(combine_admission(
                         admission,
-                        admit_source_data(branch, sink, context, config, mode, declaration)?,
+                        admit_source_data(
+                            branch,
+                            sink,
+                            context,
+                            config,
+                            mode,
+                            declaration.clone(),
+                        )?,
                     ))
                 });
         }
@@ -4837,7 +4905,7 @@ mod judgement {
             let mut unproven = None;
             for (index, member) in members.iter().enumerate() {
                 let mut probe = mode.probe();
-                let child = probe.child(declaration, StaticChild::Union(index))?;
+                let child = probe.child(declaration.clone(), StaticChild::Union(index))?;
                 match admit_source_data(&expression, member, context, config, &mut probe, child) {
                     Ok(admission @ (UnprovenValueCheck | UnprovenInterpolation)) => {
                         if !matches!(
@@ -4892,18 +4960,59 @@ mod judgement {
             } else {
                 context
             };
-            let pairs: Vec<_> = match (shape, sink) {
-                (CollectionKind::List, TypeExpr::List(inner)) => expression
+            let mut coverage = ValueCheck;
+            let field_matching = if context == AdmissionContext::Resource
+                && shape == CollectionKind::Map
+                && matches!(sink, TypeExpr::Struct { .. })
+            {
+                M::Fields::select(declaration.as_ref())?
+            } else {
+                StructFieldMatching::Canonical
+            };
+            let pairs: Vec<_> = match (shape, sink, field_matching) {
+                (CollectionKind::List, TypeExpr::List(inner), _) => expression
                     .elements()
                     .map(|child| (child, inner.as_ref(), StaticChild::List))
                     .collect(),
-                (CollectionKind::Map, TypeExpr::Map(inner)) => expression
+                (CollectionKind::Map, TypeExpr::Map(inner), _) => expression
                     .fields()
                     .map(|(_, child)| child)
                     .chain(expression.member.iter().map(Arc::as_ref))
                     .map(|child| (child, inner.as_ref(), StaticChild::Map))
                     .collect(),
-                (CollectionKind::Map, TypeExpr::Struct { fields }) => fields
+                (
+                    CollectionKind::Map,
+                    TypeExpr::Struct { fields },
+                    StructFieldMatching::Authored(destination),
+                ) if context == AdmissionContext::Resource => {
+                    let mut pairs = Vec::new();
+                    for (name, child) in expression.fields() {
+                        let matched =
+                            name.effective_field(destination.effective_type())
+                                .and_then(|field| {
+                                    fields
+                                        .iter()
+                                        .find(|(name, _)| name == field.name())
+                                        .map(|(_, sink)| (sink, StaticChild::Field(field.name())))
+                                });
+                        if let Some((sink, route)) = matched {
+                            pairs.push((child, sink, route));
+                        } else {
+                            coverage = combine_admission(
+                                coverage,
+                                mode.unmatched_struct(&expression, sink)?,
+                            );
+                        }
+                    }
+                    // An empty intersection is no proof of struct admission,
+                    // in particular while probing another arm of a union.
+                    if pairs.is_empty() && !fields.is_empty() {
+                        coverage =
+                            combine_admission(coverage, mode.unmatched_struct(&expression, sink)?);
+                    }
+                    pairs
+                }
+                (CollectionKind::Map, TypeExpr::Struct { fields }, _) => fields
                     .iter()
                     .filter(|(name, _)| {
                         context != AdmissionContext::Resource || expression.field(name).is_ok()
@@ -4917,14 +5026,14 @@ mod judgement {
                             })
                     })
                     .collect::<Result<_, _>>()?,
-                (CollectionKind::KeyedGroup, _)
-                | (CollectionKind::List | CollectionKind::Map, _) => {
-                    return Err(assignment_error(&expression, sink).into());
+                (CollectionKind::KeyedGroup, _, _)
+                | (CollectionKind::List | CollectionKind::Map, _, _) => {
+                    return Err(mode.assignment_error(&expression, sink));
                 }
             };
             return pairs
                 .into_iter()
-                .try_fold(ValueCheck, |admission, (child, sink, route)| {
+                .try_fold(coverage, |admission, (child, sink, route)| {
                     Ok(combine_admission(
                         admission,
                         admit_source_data(
@@ -4933,7 +5042,7 @@ mod judgement {
                             child_context,
                             config,
                             mode,
-                            mode.child(declaration, route)?,
+                            mode.child(declaration.clone(), route)?,
                         )?,
                     ))
                 });
@@ -4947,7 +5056,7 @@ mod judgement {
             return if actual == expected {
                 Ok(mode.value_check())
             } else {
-                Err(assignment_error(&expression, sink).into())
+                Err(mode.assignment_error(&expression, sink))
             };
         }
         if let Some(authority) = unavailable_type(actual) {
@@ -4958,28 +5067,14 @@ mod judgement {
             {
                 Ok(ProviderPending(authority))
             } else {
-                Err(assignment_error(&expression, sink).into())
+                Err(mode.assignment_error(&expression, sink))
             };
         }
         if expression.requires_declared_assignment() {
             if *actual == TypeExpr::String && !matches!(sink, TypeExpr::String) {
-                return Err(assignment_error(&expression, sink).into());
+                return Err(mode.assignment_error(&expression, sink));
             }
-            return match crate::validation::typecheck::inferred_type_assignment(
-                sink,
-                actual,
-                &config.custom_types,
-            ) {
-                crate::schema::TypeAssignability::Assignable => Ok(mode.value_check()),
-                crate::schema::TypeAssignability::Mismatch => {
-                    Err(assignment_error(&expression, sink).into())
-                }
-                crate::schema::TypeAssignability::Unchecked(evidence) => evidence
-                    .into_types()
-                    .find_map(|ty| pending_type(&ty))
-                    .map(ProviderPending)
-                    .ok_or_else(|| assignment_error(&expression, sink).into()),
-            };
+            return admit_inferred_assignment(&expression, actual, sink, config, mode);
         }
         if matches!(
             context,
@@ -4995,7 +5090,7 @@ mod judgement {
             ) {
                 Ok(ProviderPending(authority))
             } else {
-                Err(assignment_error(&expression, sink).into())
+                Err(mode.assignment_error(&expression, sink))
             };
         }
         if matches!(
@@ -5048,12 +5143,40 @@ mod judgement {
             | TypeExpr::Simple(_)
             | TypeExpr::Union(_)
             | TypeExpr::DottedUnresolved(_)
-            | TypeExpr::UnloadedSchemaType(_) => false,
+            | TypeExpr::UnloadedSchemaType(_) => {
+                // Extra element declarations need not have authored children.
+                // Only the body probe extends main's scalar-shape admission.
+                return mode.typed_shape(&expression, actual, sink, config);
+            }
         };
         if shaped {
             Ok(mode.value_check())
         } else {
-            Err(assignment_error(&expression, sink).into())
+            Err(mode.assignment_error(&expression, sink))
+        }
+    }
+
+    fn admit_inferred_assignment<'d, M: StaticSourceMode<'d>>(
+        expression: &JudgedExprData,
+        actual: &TypeExpr,
+        sink: &TypeExpr,
+        config: &super::super::ProviderContext,
+        mode: &M,
+    ) -> Result<ExpressionAdmission, M::Error> {
+        match crate::validation::typecheck::inferred_type_assignment(
+            sink,
+            actual,
+            &config.custom_types,
+        ) {
+            crate::schema::TypeAssignability::Assignable => Ok(mode.value_check()),
+            crate::schema::TypeAssignability::Mismatch => {
+                Err(mode.assignment_error(expression, sink))
+            }
+            crate::schema::TypeAssignability::Unchecked(evidence) => evidence
+                .into_types()
+                .find_map(|ty| pending_type(&ty))
+                .map(ExpressionAdmission::ProviderPending)
+                .ok_or_else(|| mode.assignment_error(expression, sink)),
         }
     }
 
@@ -5111,9 +5234,11 @@ mod judgement {
 
     #[derive(Clone)]
     pub struct ExpressionReport<B: BindingAddress = RelativeBindingName> {
+        upstream_admission: UpstreamAdmission,
         bindings: Arc<IndexMap<B, JudgedExpr>>,
         expressions: Arc<IndexMap<ExpressionLocation, JudgedExpr>>,
         pub(super) nodes: Arc<HashMap<(ExpressionInstance, NodeId), JudgedExpr>>,
+        iterable_nodes: Arc<HashMap<(ExpressionInstance, NodeId), JudgedExpr>>,
         pub(crate) placements: Arc<crate::ConversionChannel>,
         pub(super) syntax_nodes: Arc<AuthoredNodes<B>>,
         pub(super) use_roots: Arc<Vec<cursor::UseRoot<B>>>,
@@ -5123,6 +5248,9 @@ mod judgement {
             Arc<IndexMap<(ExpressionInstance, NodeId), Value<ParserPlaceholder, B>>>,
         findings: Arc<Vec<Located<InferenceError>>>,
         source_findings: Arc<Vec<Located<InferenceError>>>,
+        inference_findings: Arc<Vec<Located<InferenceError>>>,
+        inference_source_findings: Arc<Vec<Located<InferenceError>>>,
+        resource_slot_findings: Arc<IndexMap<ExpressionLocation, Located<InferenceError>>>,
         demanded_body_references: Arc<Vec<Located<DemandedBodyReference<B>>>>,
         function_errors: Arc<Vec<Located<InferenceError>>>,
         operands: Arc<HashMap<ExpressionLocation, [JudgedExpr; 2]>>,
@@ -5133,6 +5261,70 @@ mod judgement {
         authored: bool,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum UpstreamAdmission {
+        Undiscovered,
+        Discovered,
+        DiscoveryUnavailable,
+        NotApplicable,
+    }
+
+    /// A report whose upstream discovery has settled. Inference-only reports
+    /// cannot construct resource admission requests or schema input authority.
+    ///
+    /// ```compile_fail,E0599
+    /// use carina_core::parser::retained::ExpressionReport;
+    /// fn read_slots(report: &ExpressionReport) { report.findings(); }
+    /// ```
+    ///
+    /// ```compile_fail,E0308
+    /// use carina_core::parser::retained::{ExpressionReport, SlotAdmissionReport};
+    /// fn admit(report: &ExpressionReport) {
+    ///     let _: SlotAdmissionReport<'_> = report;
+    /// }
+    /// ```
+    pub struct SlotAdmissionReport<'a, B: BindingAddress = RelativeBindingName> {
+        report: &'a ExpressionReport<B>,
+    }
+    impl<B: BindingAddress> Copy for SlotAdmissionReport<'_, B> {}
+    impl<B: BindingAddress> Clone for SlotAdmissionReport<'_, B> {
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
+    impl<B: BindingAddress> std::fmt::Debug for SlotAdmissionReport<'_, B> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("SlotAdmissionReport")
+                .field("findings", &self.report.findings)
+                .finish_non_exhaustive()
+        }
+    }
+    impl<B: BindingAddress> std::ops::Deref for SlotAdmissionReport<'_, B> {
+        type Target = ExpressionReport<B>;
+        fn deref(&self) -> &Self::Target {
+            self.report
+        }
+    }
+    impl<'a, B: BindingAddress> SlotAdmissionReport<'a, B> {
+        pub(crate) fn inference_report(self) -> &'a ExpressionReport<B> {
+            self.report
+        }
+        pub(crate) fn resource_slot_findings(
+            &self,
+        ) -> impl Iterator<Item = (&ExpressionLocation, &Located<InferenceError>)> {
+            self.report.resource_slot_findings.iter()
+        }
+        pub fn findings(&self) -> &'a [Located<InferenceError>] {
+            &self.report.findings
+        }
+        pub fn diagnostic_findings(&self) -> impl Iterator<Item = &Located<InferenceError>> {
+            self.report.source_findings.iter()
+        }
+        pub fn first_error(&self) -> Option<super::super::ParseError> {
+            first_error(&self.report.findings)
+        }
+    }
+
     // Node/use identities and projection caches are transient authority, not
     // part of the pre-existing syntax/report equality contract.
     impl<B: BindingAddress> PartialEq for ExpressionReport<B> {
@@ -5141,6 +5333,9 @@ mod judgement {
                 && self.expressions == other.expressions
                 && self.findings == other.findings
                 && self.source_findings == other.source_findings
+                && self.inference_findings == other.inference_findings
+                && self.inference_source_findings == other.inference_source_findings
+                && self.resource_slot_findings == other.resource_slot_findings
                 && self.demanded_body_references == other.demanded_body_references
                 && self.function_errors == other.function_errors
                 && self.operands == other.operands
@@ -5149,18 +5344,31 @@ mod judgement {
                 && self.parameters == other.parameters
                 && self.instance == other.instance
                 && self.authored == other.authored
+                && self.upstream_admission == other.upstream_admission
         }
     }
 
     impl<B: BindingAddress> std::fmt::Debug for ExpressionReport<B> {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("ExpressionReport")
-                .field("findings", &self.findings)
+                .field("inference_findings", &self.inference_findings)
+                .field("upstream_admission", &self.upstream_admission)
                 .finish_non_exhaustive()
         }
     }
 
     impl<B: BindingAddress> ExpressionReport<B> {
+        pub fn slot_admission(&self) -> Result<SlotAdmissionReport<'_, B>, MissingEvidence> {
+            match self.upstream_admission {
+                UpstreamAdmission::Discovered
+                | UpstreamAdmission::DiscoveryUnavailable
+                | UpstreamAdmission::NotApplicable => Ok(SlotAdmissionReport { report: self }),
+                UpstreamAdmission::Undiscovered => Err(MissingEvidence::new(
+                    "upstream export discovery before slot admission",
+                )),
+            }
+        }
+
         /// Collection evidence for authored payloads, including every expanded
         /// module instance. Unresolved or missing inference supplies no evidence.
         pub(crate) fn collection_node_ids(&self) -> std::collections::HashSet<NodeId> {
@@ -5201,9 +5409,11 @@ mod judgement {
         }
         pub(super) fn empty() -> Self {
             Self {
+                upstream_admission: UpstreamAdmission::Undiscovered,
                 bindings: Arc::default(),
                 expressions: Arc::default(),
                 nodes: Arc::default(),
+                iterable_nodes: Arc::default(),
                 placements: Arc::default(),
                 syntax_nodes: Arc::default(),
                 use_roots: Arc::default(),
@@ -5212,6 +5422,9 @@ mod judgement {
                 projections: Arc::default(),
                 findings: Arc::default(),
                 source_findings: Arc::default(),
+                inference_findings: Arc::default(),
+                inference_source_findings: Arc::default(),
+                resource_slot_findings: Arc::default(),
                 demanded_body_references: Arc::default(),
                 function_errors: Arc::default(),
                 operands: Arc::default(),
@@ -5223,14 +5436,37 @@ mod judgement {
             }
         }
         pub(super) fn extend(&mut self, other: Self) {
+            self.upstream_admission = match (self.upstream_admission, other.upstream_admission) {
+                (UpstreamAdmission::Undiscovered, _) | (_, UpstreamAdmission::Undiscovered) => {
+                    UpstreamAdmission::Undiscovered
+                }
+                (UpstreamAdmission::Discovered, _) | (_, UpstreamAdmission::Discovered) => {
+                    UpstreamAdmission::Discovered
+                }
+                (UpstreamAdmission::DiscoveryUnavailable, _)
+                | (_, UpstreamAdmission::DiscoveryUnavailable) => {
+                    UpstreamAdmission::DiscoveryUnavailable
+                }
+                (UpstreamAdmission::NotApplicable, UpstreamAdmission::NotApplicable) => {
+                    UpstreamAdmission::NotApplicable
+                }
+            };
+            Arc::make_mut(&mut self.resource_slot_findings)
+                .extend(Arc::unwrap_or_clone(other.resource_slot_findings));
             Arc::make_mut(&mut self.bindings).extend(Arc::unwrap_or_clone(other.bindings));
             Arc::make_mut(&mut self.expressions).extend(Arc::unwrap_or_clone(other.expressions));
             Arc::make_mut(&mut self.nodes).extend(Arc::unwrap_or_clone(other.nodes));
+            Arc::make_mut(&mut self.iterable_nodes)
+                .extend(Arc::unwrap_or_clone(other.iterable_nodes));
             Arc::make_mut(&mut self.placements).append(Arc::unwrap_or_clone(other.placements));
             Arc::make_mut(&mut self.syntax_nodes).extend(Arc::unwrap_or_clone(other.syntax_nodes));
             Arc::make_mut(&mut self.use_roots).extend(Arc::unwrap_or_clone(other.use_roots));
             Arc::make_mut(&mut self.definitions).extend(Arc::unwrap_or_clone(other.definitions));
             Arc::make_mut(&mut self.projections).extend(Arc::unwrap_or_clone(other.projections));
+            Arc::make_mut(&mut self.inference_findings)
+                .extend(Arc::unwrap_or_clone(other.inference_findings));
+            Arc::make_mut(&mut self.inference_source_findings)
+                .extend(Arc::unwrap_or_clone(other.inference_source_findings));
             Arc::make_mut(&mut self.findings).extend(Arc::unwrap_or_clone(other.findings));
             Arc::make_mut(&mut self.source_findings)
                 .extend(Arc::unwrap_or_clone(other.source_findings));
@@ -5263,6 +5499,7 @@ mod judgement {
                 .collect::<IndexMap<_, _>>()
                 .into();
             ExpressionReport {
+                upstream_admission: self.upstream_admission,
                 instance: self.instance.clone(),
                 authored: self.authored,
                 bindings: self
@@ -5273,6 +5510,7 @@ mod judgement {
                     .into(),
                 expressions: self.expressions.clone(),
                 nodes: self.nodes.clone(),
+                iterable_nodes: self.iterable_nodes.clone(),
                 placements: self.placements.clone(),
                 use_roots: {
                     let mut memo = HashMap::new();
@@ -5323,6 +5561,9 @@ mod judgement {
                         .map(|(id, value)| (id.clone(), value.clone().map_bindings(map)))
                         .collect(),
                 ),
+                inference_findings: self.inference_findings.clone(),
+                inference_source_findings: self.inference_source_findings.clone(),
+                resource_slot_findings: self.resource_slot_findings.clone(),
                 findings: self.findings.clone(),
                 source_findings: self.source_findings.clone(),
                 demanded_body_references: Arc::new(
@@ -5370,16 +5611,7 @@ mod judgement {
             &self,
             expression: &ExprValue<ParserPlaceholder, B>,
         ) -> Option<bool> {
-            let value = self
-                .projections
-                .get(&(expression.authored_instance().clone(), expression.node_id()))?;
-            let proof = value
-                .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
-                .ok()?
-                .into_classification()
-                .into_known()
-                .ok()?;
-            crate::resource::knowledge::known_bool(&proof)
+            known_boolean(&self.projections, expression)
         }
 
         pub(crate) fn has_authored_judgement(&self) -> bool {
@@ -5468,10 +5700,9 @@ mod judgement {
                 Ok(instances)
             }
         }
-        pub(crate) fn authored_for_iterables<'a>(
-            &'a self,
-            key_report: &'a Self,
-        ) -> impl Iterator<Item = AuthoredForIterable<'a>> {
+        pub(crate) fn authored_for_iterables(
+            &self,
+        ) -> impl Iterator<Item = AuthoredForIterable<'_>> {
             self.syntax_nodes
                 .iter()
                 .filter_map(move |((instance, _), syntax)| {
@@ -5493,18 +5724,20 @@ mod judgement {
                         .get(&(instance.clone(), operand.node_id()))
                         .map(crate::value::format_value)
                         .unwrap_or_else(|| iterable.as_str().trim().to_string());
-                    let judgement = |report: &'a Self| {
-                        report.node(instance, operand.node_id()).ok_or_else(|| {
-                            MissingEvidence::new(format!("for iterable at {location:?}"))
-                        })
-                    };
                     Some(AuthoredForIterable {
                         binding,
                         bound: *bound,
                         location,
                         expression,
-                        judged: judgement(self),
-                        key_judged: judgement(key_report),
+                        judged: self.node(instance, operand.node_id()).ok_or_else(|| {
+                            MissingEvidence::new(format!("for iterable at {location:?}"))
+                        }),
+                        key_judged: self
+                            .iterable_nodes
+                            .get(&(instance.clone(), operand.node_id()))
+                            .ok_or_else(|| {
+                                MissingEvidence::new(format!("for key iterable at {location:?}"))
+                            }),
                     })
                 })
         }
@@ -5692,19 +5925,21 @@ mod judgement {
             &self.demanded_body_references
         }
 
-        pub fn findings(&self) -> &[Located<InferenceError>] {
-            &self.findings
+        pub fn inference_findings(&self) -> &[Located<InferenceError>] {
+            &self.inference_findings
         }
         /// Source diagnostics also inspect dormant function bodies. Runtime
         /// admission instead demands their selectors through a called value.
-        pub fn diagnostic_findings(&self) -> impl Iterator<Item = &Located<InferenceError>> {
-            self.source_findings.iter()
+        pub fn inference_diagnostic_findings(
+            &self,
+        ) -> impl Iterator<Item = &Located<InferenceError>> {
+            self.inference_source_findings.iter()
         }
         pub(crate) fn first_function_error(&self) -> Option<super::super::ParseError> {
             first_error(&self.function_errors)
         }
-        pub fn first_error(&self) -> Option<super::super::ParseError> {
-            first_error(&self.findings)
+        pub fn first_inference_error(&self) -> Option<super::super::ParseError> {
+            first_error(&self.inference_findings)
         }
     }
 
@@ -5718,6 +5953,21 @@ mod judgement {
         })
     }
 
+    fn known_boolean<B: BindingAddress>(
+        projections: &IndexMap<(ExpressionInstance, NodeId), Value<ParserPlaceholder, B>>,
+        expression: &ExprValue<ParserPlaceholder, B>,
+    ) -> Option<bool> {
+        let value =
+            projections.get(&(expression.authored_instance().clone(), expression.node_id()))?;
+        let proof = value
+            .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
+            .ok()?
+            .into_classification()
+            .into_known()
+            .ok()?;
+        crate::resource::knowledge::known_bool(&proof)
+    }
+
     pub fn judge_expressions<
         E,
         P: crate::resource::PlaceholderKind,
@@ -5728,24 +5978,7 @@ mod judgement {
         file: &super::super::File<E, P, T, D, B>,
         schemas: &crate::schema::SchemaRegistry,
         config: &super::super::ProviderContext,
-    ) -> ExpressionReport<B>
-    where
-        D: super::super::DeferredForPhaseTraversal<P, T, B>,
-    {
-        judge_expressions_with_upstream(file, schemas, config, None)
-    }
-
-    pub fn judge_expressions_with_upstream<
-        E,
-        P: crate::resource::PlaceholderKind,
-        T: crate::resource::PlaceholderKind,
-        D,
-        B: BindingAddress,
-    >(
-        file: &super::super::File<E, P, T, D, B>,
-        schemas: &crate::schema::SchemaRegistry,
-        config: &super::super::ProviderContext,
-        upstream: Option<&crate::upstream_exports::UpstreamExports<B>>,
+        upstream: crate::upstream_exports::UpstreamTypeSource<'_, B>,
     ) -> ExpressionReport<B>
     where
         D: super::super::DeferredForPhaseTraversal<P, T, B>,
@@ -5769,13 +6002,30 @@ mod judgement {
         file: &super::super::File<E, P, T, D, B>,
         schemas: &crate::schema::SchemaRegistry,
         types: inference::JudgementTypeContext<'_>,
-        upstream: Option<&crate::upstream_exports::UpstreamExports<B>>,
+        upstream: crate::upstream_exports::UpstreamTypeSource<'_, B>,
         inferred_exports: &[DeclarationLocation],
     ) -> ExpressionReport<B>
     where
         D: super::super::DeferredForPhaseTraversal<P, T, B>,
     {
         let config = types.provider_context();
+        let upstream_admission = match &upstream {
+            crate::upstream_exports::UpstreamTypeSource::Available(_) => {
+                UpstreamAdmission::Discovered
+            }
+            crate::upstream_exports::UpstreamTypeSource::Unavailable
+                if file.upstream_states.is_empty()
+                    || file.iter_all_resources().next().is_none() =>
+            {
+                UpstreamAdmission::NotApplicable
+            }
+            crate::upstream_exports::UpstreamTypeSource::Unavailable => {
+                UpstreamAdmission::Undiscovered
+            }
+            crate::upstream_exports::UpstreamTypeSource::DiscoveryUnavailable(_) => {
+                UpstreamAdmission::DiscoveryUnavailable
+            }
+        };
         let expressions = file.parser_binding_metadata.syntax().expressions();
         let mut bindings = inference::bindings_from_parsed(file);
         for wait in &file.wait_bindings {
@@ -5788,11 +6038,19 @@ mod judgement {
             authored: &mut IndexMap<ExpressionLocation, &'a ExprValue<ParserPlaceholder, B>>,
             visited: &mut std::collections::HashSet<usize>,
             pending: &mut Vec<&'a ExprValue<ParserPlaceholder, B>>,
+            for_bodies: &mut Vec<&'a ExprValue<ParserPlaceholder, B>>,
         ) {
             pending.push(expression);
             while let Some(expression) = pending.pop() {
                 if !visited.insert(Arc::as_ptr(&expression.authored) as usize) {
                     continue;
+                }
+                // Grammar wrappers can share a location with the For node.
+                // Keep body authority before projecting nodes into locations.
+                if matches!(expression.authored.kind, ExprKind::For { .. })
+                    && let Some(body) = expression.authored.children.last()
+                {
+                    for_bodies.push(body);
                 }
                 authored
                     .entry(expression.authored.location.clone())
@@ -5803,12 +6061,31 @@ mod judgement {
         let mut authored = IndexMap::new();
         let mut visited = std::collections::HashSet::new();
         let mut pending = Vec::new();
+        let mut for_bodies = Vec::new();
         for expression in expressions
             .roots
             .iter()
             .chain(expressions.definitions.values())
         {
-            index_authored(expression, &mut authored, &mut visited, &mut pending);
+            index_authored(
+                expression,
+                &mut authored,
+                &mut visited,
+                &mut pending,
+                &mut for_bodies,
+            );
+        }
+        // Body ownership exists before upstream discovery. Index it from the
+        // authored [iterable, body] structure, independently of element types.
+        let mut for_body_sources = HashSet::new();
+        pending.extend(for_bodies);
+        while let Some(expression) = pending.pop() {
+            if for_body_sources.insert((
+                expression.authored.location.instance.clone(),
+                expression.node_id(),
+            )) {
+                pending.extend(expression.authored.children.iter());
+            }
         }
         // An unannotated export owns failures of its inline loop selectors,
         // just as it owns subscript inference failures. Follow authored nodes
@@ -5940,11 +6217,14 @@ mod judgement {
             placement_owner: None,
             by_location: IndexMap::new(),
             by_node: HashMap::new(),
+            iterable_nodes: HashMap::new(),
             syntax_nodes: IndexMap::new(),
             visiting: Vec::new(),
             findings: Vec::new(),
             body_selector_findings: Vec::new(),
             source_findings: Vec::new(),
+            resource_slot_findings: IndexMap::new(),
+            for_body_sources,
             demanded_body_references: Vec::new(),
             placements: conversion::flow::PlacementFindings::new(
                 expressions.template_placements.clone(),
@@ -5952,6 +6232,18 @@ mod judgement {
             function_errors: Vec::new(),
             operands: HashMap::new(),
             module_attributes: Some(&expressions.report.module_attributes),
+            resource_source_demand: match &upstream {
+                crate::upstream_exports::UpstreamTypeSource::Available(exports)
+                    if !exports.is_empty() =>
+                {
+                    ResourceSourceDemand::UpstreamElements
+                }
+                crate::upstream_exports::UpstreamTypeSource::Available(_)
+                | crate::upstream_exports::UpstreamTypeSource::Unavailable
+                | crate::upstream_exports::UpstreamTypeSource::DiscoveryUnavailable(_) => {
+                    ResourceSourceDemand::Ordinary
+                }
+            },
             upstream,
         };
         let mut judged_bindings = IndexMap::new();
@@ -5961,6 +6253,19 @@ mod judgement {
         for expression in &expressions.roots {
             judge.judge(expression);
         }
+        // Upstream declarations supply element/key evidence only. Ordinary
+        // expressions keep main's value-dependent upstream judgements.
+        let iterables = judge
+            .syntax_nodes
+            .values()
+            .filter(|syntax| matches!(syntax.kind, ExprKind::For { .. }))
+            .filter_map(|syntax| syntax.children.first().cloned())
+            .collect::<Vec<_>>();
+        judge.demand = JudgementDemand::IterableType;
+        for iterable in &iterables {
+            judge.judge(iterable);
+        }
+        judge.demand = JudgementDemand::Value;
         judge.collect_body_selector_findings();
         judge.demand_called_body_selectors();
         let module_attributes = expressions
@@ -5972,20 +6277,27 @@ mod judgement {
                 (key.clone(), refreshed)
             })
             .collect();
+        let inference_findings = Arc::new(judge.findings);
+        let inference_source_findings = Arc::new(judge.source_findings);
         let mut report = ExpressionReport {
+            upstream_admission,
             instance: expressions.instance.clone(),
             authored: true,
             bindings: Arc::new(judged_bindings),
             expressions: Arc::new(judge.by_location),
             nodes: Arc::new(judge.by_node),
+            iterable_nodes: Arc::new(judge.iterable_nodes),
             placements: Arc::new(judge.placements.into_findings()),
             syntax_nodes: Arc::new(judge.syntax_nodes),
             use_roots: Arc::default(),
             use_interner: Arc::default(),
             definitions: Arc::new(expressions.definitions.clone()),
             projections: expressions.projections.clone(),
-            findings: Arc::new(judge.findings),
-            source_findings: Arc::new(judge.source_findings),
+            findings: inference_findings.clone(),
+            source_findings: inference_source_findings.clone(),
+            inference_findings,
+            inference_source_findings,
+            resource_slot_findings: Arc::new(judge.resource_slot_findings),
             demanded_body_references: Arc::new(judge.demanded_body_references),
             function_errors: Arc::new(judge.function_errors),
             operands: Arc::new(judge.operands),
@@ -6082,6 +6394,56 @@ mod judgement {
     enum JudgementDemand {
         Value,
         PlacementSyntax,
+        /// Extra type evidence for for elements and keys, never an ordinary
+        /// source-diagnostic or resource-admission demand.
+        IterableType,
+        /// Only ordinary resource assignment can consume the extra element
+        /// evidence. Conversion operands and function arguments keep Value.
+        ResourceSlot,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ResourceSourceDemand {
+        Ordinary,
+        UpstreamElements,
+    }
+    impl ResourceSourceDemand {
+        fn judgement_demand(self) -> JudgementDemand {
+            match self {
+                Self::Ordinary => JudgementDemand::Value,
+                Self::UpstreamElements => JudgementDemand::ResourceSlot,
+            }
+        }
+    }
+
+    impl JudgementDemand {
+        fn child<B: BindingAddress>(
+            self,
+            parent: &AuthoredExpr<ParserPlaceholder, B>,
+            child: NodeId,
+        ) -> Self {
+            if parent.key_node() == Some(child) {
+                return Self::PlacementSyntax;
+            }
+            match (self, &parent.kind) {
+                (Self::ResourceSlot | Self::IterableType, ExprKind::Element) => Self::IterableType,
+                (
+                    Self::ResourceSlot,
+                    ExprKind::Convert { .. } | ExprKind::Call(_) | ExprKind::Boolean,
+                ) => Self::Value,
+                (Self::ResourceSlot, ExprKind::If)
+                    if parent
+                        .condition()
+                        .is_some_and(|condition| condition.node_id() == child) =>
+                {
+                    Self::Value
+                }
+                (
+                    Self::Value | Self::PlacementSyntax | Self::IterableType | Self::ResourceSlot,
+                    _,
+                ) => self,
+            }
+        }
     }
 
     struct JudgeWork<B: BindingAddress> {
@@ -6155,17 +6517,21 @@ mod judgement {
         placement_owner: Option<Arc<ConversionSite>>,
         by_location: IndexMap<ExpressionLocation, JudgedExpr>,
         by_node: HashMap<(ExpressionInstance, NodeId), JudgedExpr>,
+        iterable_nodes: HashMap<(ExpressionInstance, NodeId), JudgedExpr>,
         syntax_nodes: AuthoredNodes<B>,
         visiting: Vec<usize>,
         findings: Vec<Located<InferenceError>>,
         body_selector_findings: Vec<BodySelectorFinding<B>>,
         source_findings: Vec<Located<InferenceError>>,
+        resource_slot_findings: IndexMap<ExpressionLocation, Located<InferenceError>>,
+        for_body_sources: HashSet<(ExpressionInstance, NodeId)>,
         demanded_body_references: Vec<Located<DemandedBodyReference<B>>>,
         placements: conversion::flow::PlacementFindings,
         function_errors: Vec<Located<InferenceError>>,
         operands: HashMap<ExpressionLocation, [JudgedExpr; 2]>,
         module_attributes: Option<&'a IndexMap<(B, String), JudgedExpr>>,
-        upstream: Option<&'a crate::upstream_exports::UpstreamExports<B>>,
+        upstream: crate::upstream_exports::UpstreamTypeSource<'a, B>,
+        resource_source_demand: ResourceSourceDemand,
     }
 
     impl<'a, B: BindingAddress> Judge<'a, B> {
@@ -6269,7 +6635,7 @@ mod judgement {
                         .result_index()
                         .and_then(|index| syntax.authored.children.get(index))
                         .map_or(syntax.location(), ExprValue::location),
-                    FailureOwner::Reported => continue,
+                    FailureOwner::Reported | FailureOwner::ResourceAdmission => continue,
                 };
                 let publication = match selector {
                     LoopSelectorFailure::Scope { source, scope, .. } => {
@@ -6507,7 +6873,6 @@ mod judgement {
                 }
                 let child_owner = Self::placement_owner(&item.node, &item.owner);
                 let child_demand = item.demand;
-                let key_node = item.node.key_node();
                 work.push(JudgeWork {
                     node: item.node.clone(),
                     scope: item.scope,
@@ -6515,6 +6880,28 @@ mod judgement {
                     owner: item.owner,
                     finish: true,
                 });
+                if item.demand == JudgementDemand::Value
+                    && matches!(
+                        item.node.roles,
+                        AuthoredChildRoles::Sink {
+                            placement: SinkPlacement::Value,
+                            ..
+                        }
+                    )
+                    && let Some(value) = item.node.sink_value()
+                {
+                    // Both source demands are dependencies of resource
+                    // admission. Schedule them on this same heap worklist so
+                    // richer element evidence cannot reintroduce recursion
+                    // through long sibling-binding chains.
+                    work.push(JudgeWork {
+                        node: value.authored.clone(),
+                        scope,
+                        demand: self.resource_source_demand.judgement_demand(),
+                        owner: child_owner.clone(),
+                        finish: false,
+                    });
+                }
                 for input in call_inputs {
                     work.push(JudgeWork {
                         node: input,
@@ -6571,11 +6958,7 @@ mod judgement {
                     work.push(JudgeWork {
                         node: child.authored.clone(),
                         scope,
-                        demand: if key_node == Some(child.node_id()) {
-                            JudgementDemand::PlacementSyntax
-                        } else {
-                            child_demand
-                        },
+                        demand: child_demand.child(&item.node, child.node_id()),
                         owner: child_owner.clone(),
                         finish: false,
                     });
@@ -6650,11 +7033,7 @@ mod judgement {
                 .children
                 .iter()
                 .map(|child| {
-                    self.demand = if key == Some(child.node_id()) {
-                        JudgementDemand::PlacementSyntax
-                    } else {
-                        demand
-                    };
+                    self.demand = demand.child(root, child.node_id());
                     self.judge(child)
                 })
                 .collect::<Vec<_>>();
@@ -6731,10 +7110,19 @@ mod judgement {
                 self.placement_owner.as_deref(),
                 &mut self.placements,
             );
+            let selected_if_branch = match demand {
+                JudgementDemand::ResourceSlot => root
+                    .condition()
+                    .and_then(|condition| known_boolean(&self.expressions.projections, condition))
+                    .map(|selected| if selected { 1 } else { 2 }),
+                JudgementDemand::Value
+                | JudgementDemand::PlacementSyntax
+                | JudgementDemand::IterableType => None,
+            };
             let mut result = if rejected {
                 value_dependent("conversion placement is rejected")
             } else {
-                self.infer(expression, &children)
+                self.infer(expression, &children, selected_if_branch)
             };
             // Upstream inference classifies named leaves with consumer authority;
             // authored judgements retain their declaration and sink owners.
@@ -6842,12 +7230,19 @@ mod judgement {
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| key != Some(root.children[*index].node_id()))
+                .filter(|(index, _)| {
+                    selected_if_branch.is_none_or(|selected| {
+                        root.condition_index() == Some(*index) || selected == *index
+                    })
+                })
                 .map(|(_, child)| child)
                 .find(|child| child.failed())
             {
                 let (error, owner) = failed.failure().expect("failed child");
                 let owner = match owner {
-                    FailureOwner::Reported | FailureOwner::BindingScope => owner,
+                    FailureOwner::Reported
+                    | FailureOwner::BindingScope
+                    | FailureOwner::ResourceAdmission => owner,
                     _ => match result.judgement {
                         ExprJudgement::Failed { owner, .. }
                         | ExprJudgement::Rejected { owner, .. }
@@ -6920,6 +7315,9 @@ mod judgement {
                     .insert((root.location.instance.clone(), root.id), result.clone());
                 self.syntax_nodes
                     .insert((root.location.instance.clone(), root.id), root.clone());
+            } else if demand == JudgementDemand::IterableType {
+                self.iterable_nodes
+                    .insert((root.location.instance.clone(), root.id), result.clone());
             }
             result
         }
@@ -7011,7 +7409,7 @@ mod judgement {
         }
 
         fn push_finding(&mut self, location: DeclarationLocation, error: InferenceError) {
-            if self.demand == JudgementDemand::PlacementSyntax {
+            if self.demand != JudgementDemand::Value {
                 return;
             }
             let error = if self.scope.is_secret() {
@@ -7183,6 +7581,8 @@ mod judgement {
                     .and_then(|ty| self.narrow_declared(&ty, std::slice::from_ref(step), binding)),
             };
             let mut result = declared(ty, base.concrete());
+            result.data_mut().iterable_shape_owner = base.iterable_shape_owner;
+            result.data_mut().slot_type_origin = base.slot_type_origin;
             result.report_at(
                 if base.check_owner() == ExpressionCheckOwner::BindingIndex {
                     FailureOwner::BindingIndex
@@ -7561,17 +7961,20 @@ mod judgement {
                     binding.as_str(),
                 );
             }
-            if let Some(ty) = self
-                .upstream
+            let upstream = match self.demand {
+                JudgementDemand::IterableType => self.upstream.exports(),
+                JudgementDemand::Value
+                | JudgementDemand::PlacementSyntax
+                | JudgementDemand::ResourceSlot => None,
+            };
+            if let Some(ty) = upstream
                 .and_then(|exports| exports.get(binding))
                 .and_then(|fields| fields.get(attribute))
                 .and_then(|entry| entry.static_type.declared_known())
             {
-                return self.access_path(
-                    declared(Ok(ty.clone()), false).owned_by_bindings(),
-                    segments,
-                    binding.as_str(),
-                );
+                let mut source = declared(Ok(ty.clone()), false).owned_by_bindings();
+                source.data_mut().iterable_shape_owner = IterableShapeOwner::UpstreamOccurrence;
+                return self.access_path(source, segments, binding.as_str());
             }
             if matches!(
                 self.bindings.get(binding.as_str()),
@@ -7625,6 +8028,7 @@ mod judgement {
             &mut self,
             expression: &ExprValue<ParserPlaceholder, B>,
             children: &[JudgedExpr],
+            selected_if_branch: Option<usize>,
         ) -> InferredExpr {
             let root = &expression.authored;
             let ordinary = declared;
@@ -8061,7 +8465,15 @@ mod judgement {
                     }
                     match child_type(0) {
                         Ok(TypeExpr::List(inner) | TypeExpr::Map(inner)) => {
-                            ordinary(Ok(*inner), false).with_kind(|_| InferredKind::LoopSlot)
+                            let mut element =
+                                ordinary(Ok(*inner), false).with_kind(|_| InferredKind::LoopSlot);
+                            if collection.iterable_shape_owner
+                                == IterableShapeOwner::UpstreamOccurrence
+                            {
+                                element.data_mut().slot_type_origin =
+                                    SlotTypeOrigin::UpstreamElement;
+                            }
+                            element
                         }
                         Ok(actual) => {
                             let mut failure = ordinary(
@@ -8101,6 +8513,9 @@ mod judgement {
                         false,
                     );
                     result.report_at(FailureOwner::Boundary);
+                    // The handle remains inadmissible, while the rejection's
+                    // source type and independent iterable evidence survive.
+                    // Only final resource admission reports slot findings.
                     if let Some(failure) = rejection {
                         let (error, owner) = failure.failure().expect("rejected resource sink");
                         result.reject(error.clone(), owner);
@@ -8111,6 +8526,9 @@ mod judgement {
                     let Some(condition) = root.condition_index() else {
                         return incomplete("named if condition");
                     };
+                    if let Some(selected) = selected_if_branch {
+                        return authored_child(children.get(selected));
+                    }
                     let branches = children
                         .iter()
                         .enumerate()
@@ -8245,6 +8663,68 @@ mod judgement {
             }
         }
 
+        fn record_resource_source(
+            &mut self,
+            source: &ExprValue<ParserPlaceholder, B>,
+            judged: &JudgedExpr,
+        ) {
+            // Grammar aliases denote the same use. Canonical cursors and
+            // location queries must retain the same destination receipt.
+            let mut source = source;
+            loop {
+                self.by_location
+                    .insert(source.authored.location.clone(), judged.clone());
+                self.by_node.insert(
+                    (source.authored.location.instance.clone(), source.node_id()),
+                    judged.clone(),
+                );
+                self.memo.insert(
+                    (
+                        Arc::as_ptr(&source.authored) as usize,
+                        self.scope,
+                        self.demand,
+                    ),
+                    judged.clone(),
+                );
+                match (&source.authored.kind, source.authored.children.as_slice()) {
+                    (ExprKind::Alias, [child]) => source = child,
+                    _ => break,
+                }
+            }
+        }
+
+        fn resource_sources(
+            &mut self,
+            value: &ExprValue<ParserPlaceholder, B>,
+        ) -> static_admission::ResourceSourceCandidates {
+            let ordinary = self.judge(value);
+            let slot = match (self.demand, self.resource_source_demand) {
+                (JudgementDemand::Value, ResourceSourceDemand::UpstreamElements) => {
+                    self.demand = JudgementDemand::ResourceSlot;
+                    let slot = self.judge(value);
+                    self.demand = JudgementDemand::Value;
+                    Some(slot)
+                }
+                (JudgementDemand::Value, ResourceSourceDemand::Ordinary)
+                | (
+                    JudgementDemand::PlacementSyntax
+                    | JudgementDemand::IterableType
+                    | JudgementDemand::ResourceSlot,
+                    ResourceSourceDemand::Ordinary | ResourceSourceDemand::UpstreamElements,
+                ) => None,
+            };
+            if self
+                .for_body_sources
+                .contains(&(value.authored.location.instance.clone(), value.node_id()))
+            {
+                static_admission::ResourceSourceCandidates::ForBody { ordinary, slot }
+            } else if let Some(slot) = slot {
+                static_admission::ResourceSourceCandidates::WithUpstreamElements { ordinary, slot }
+            } else {
+                static_admission::ResourceSourceCandidates::Ordinary(ordinary)
+            }
+        }
+
         fn admit_resource_children(
             &mut self,
             children: &[ExprValue<ParserPlaceholder, B>],
@@ -8264,21 +8744,42 @@ mod judgement {
                                 schema.schema().as_schema().defs(),
                             );
                             let value = child.authored.sink_value().expect("named sink value");
-                            let mut judged = self.judge(value);
-                            let admission = static_admission::admit_judged_resource_source(
-                                &judged,
+                            let candidates = self.resource_sources(value);
+                            let check = static_admission::admit_resource_sources(
+                                candidates,
                                 &expected,
-                                attribute.field_type(),
-                                schema.schema().as_schema().defs(),
+                                attribute.value_type(),
                                 self.config,
                                 &mut self.placements,
                                 value.authored.is_bare_source(),
                             );
-                            let admission = match admission {
-                                static_admission::ResourceSourceAdmission::Ordinary(result) => {
-                                    result
+                            let (mut judged, admission) = match check {
+                                static_admission::ResourceSourceCheck::Existing {
+                                    source,
+                                    admission,
+                                } => (source, admission),
+                                static_admission::ResourceSourceCheck::UpstreamBody(mismatch) => {
+                                    let (mut source, error) =
+                                        mismatch.at_attribute(name.transport_identity());
+                                    let diagnostic = if self.scope.is_secret() {
+                                        error.clone().inside_secret()
+                                    } else {
+                                        error.clone()
+                                    };
+                                    self.resource_slot_findings
+                                        .entry(value.authored.location.clone())
+                                        .or_insert_with(|| {
+                                            Located::new(value.location().clone(), diagnostic)
+                                        });
+                                    source.reject(error, FailureOwner::ResourceAdmission);
+                                    self.record_resource_source(value, &source);
+                                    failure.get_or_insert(source);
+                                    continue;
                                 }
-                                static_admission::ResourceSourceAdmission::WalkOwned(result) => {
+                            };
+                            let admission = match admission {
+                                static_admission::ResourceSourceAdmission::Ordinary(result)
+                                | static_admission::ResourceSourceAdmission::WalkOwned(result) => {
                                     result
                                 }
                                 static_admission::ResourceSourceAdmission::JudgedStatically(
@@ -8289,20 +8790,7 @@ mod judgement {
                                             expected: expected.clone(),
                                             result: result.clone(),
                                         }));
-                                    self.by_location
-                                        .insert(value.authored.location.clone(), judged.clone());
-                                    self.by_node.insert(
-                                        (value.authored.location.instance.clone(), value.node_id()),
-                                        judged.clone(),
-                                    );
-                                    self.memo.insert(
-                                        (
-                                            Arc::as_ptr(&value.authored) as usize,
-                                            self.scope,
-                                            self.demand,
-                                        ),
-                                        judged.clone(),
-                                    );
+                                    self.record_resource_source(value, &judged);
                                     match result {
                                         Ok(admission) => Ok(admission),
                                         Err(static_admission::JudgeSourceError::Ordinary(
@@ -8323,10 +8811,9 @@ mod judgement {
                                     | ExpressionAdmission::ProviderPending(_),
                                 ) => {}
                                 Err(error) => {
-                                    // Direct resource parameters retain the binding
-                                    // check's resource, argument, and source context.
-                                    // Folded branches and other boundaries still
-                                    // need the judge to report their rejection.
+                                    // Preserve main's diagnostic owner for existing
+                                    // source checks. Only newly discovered element
+                                    // types belong to deferred-body slot admission.
                                     let sink_judged = judged.for_sink(&expected, self.config);
                                     let owner = if sink_judged.requires_declared_assignment()
                                         && matches!(
@@ -8345,16 +8832,6 @@ mod judgement {
                                     }
                                     let mut rejected = judged;
                                     rejected.reject(error, owner);
-                                    self.by_location
-                                        .insert(value.authored.location.clone(), rejected.clone());
-                                    self.memo.insert(
-                                        (
-                                            Arc::as_ptr(&value.authored) as usize,
-                                            self.scope,
-                                            self.demand,
-                                        ),
-                                        rejected.clone(),
-                                    );
                                     failure.get_or_insert(rejected);
                                 }
                             }
@@ -8616,6 +9093,8 @@ mod judgement {
         };
         InferredExpr {
             data: Arc::new(JudgedExprData {
+                iterable_shape_owner: IterableShapeOwner::Expression,
+                slot_type_origin: SlotTypeOrigin::Ordinary,
                 diagnostic_scope: DiagnosticScope::Public,
                 origin: None,
                 boundary_owner: None,

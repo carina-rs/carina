@@ -1547,6 +1547,7 @@ fn parse_with_seeded_bindings_inner(
         &mut parsed,
         &crate::schema::SchemaRegistry::new(),
         config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     if let Some(error) = parsed.expression_report().first_function_error() {
         return Err((error).into());

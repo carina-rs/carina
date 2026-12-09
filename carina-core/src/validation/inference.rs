@@ -826,7 +826,12 @@ where
             B,
         >,
 {
-    let judged = crate::parser::retained::JudgedFile::new(parsed, schemas, provider_context);
+    let judged = crate::parser::retained::JudgedFile::new(
+        parsed,
+        schemas,
+        provider_context,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let inferred_exports = infer_export_params(&judged).into_parameters();
     // Single phase-axis surface (carina#3126): only `export_params`
     // changes phase; every other field moves through `map_export_params`
@@ -879,6 +884,7 @@ where
         parsed,
         schemas,
         JudgementTypeContext::UpstreamExport(provider_context),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     infer_export_params(&judged)
 }
@@ -1047,6 +1053,7 @@ where
             tree.file().clone(),
             schemas.schemas(),
             provider_context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )),
     }
 }
@@ -1131,7 +1138,12 @@ where
             B,
         >,
 {
-    crate::parser::retained::judge_configuration(parsed, schemas.schemas(), provider_context);
+    crate::parser::retained::judge_configuration(
+        parsed,
+        schemas.schemas(),
+        provider_context,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     drop(crate::parser::AnalysisTree::try_from_file(parsed)?);
     let report = parsed.expression_report().clone();
 
@@ -1325,7 +1337,12 @@ mod tests {
         let parsed =
             crate::parser::parse_file(source, std::path::Path::new("inference.crn"), context)
                 .unwrap();
-        let report = crate::parser::retained::judge_expressions(&parsed, schemas, context);
+        let report = crate::parser::retained::judge_expressions(
+            &parsed,
+            schemas,
+            context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         report
             .binding(&RelativeBindingName::new("result"))
             .unwrap()
@@ -1403,6 +1420,7 @@ mod tests {
             parsed,
             &schemas,
             JudgementTypeContext::UpstreamExport(context),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         judged
             .report()
@@ -1630,7 +1648,12 @@ mod tests {
             &context,
         )
         .unwrap();
-        let report = crate::parser::retained::judge_expressions(&parsed, &schemas, &context);
+        let report = crate::parser::retained::judge_expressions(
+            &parsed,
+            &schemas,
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
 
         assert_eq!(
             report
@@ -1639,7 +1662,7 @@ mod tests {
                 .static_type(),
             Ok(&TypeExpr::Int),
         );
-        assert!(report.findings().is_empty());
+        assert!(report.inference_findings().is_empty());
     }
 
     #[test]
@@ -1749,8 +1772,12 @@ mod tests {
             &context,
         )
         .unwrap();
-        let report =
-            crate::parser::retained::judge_expressions(&parsed, &SchemaRegistry::new(), &context);
+        let report = crate::parser::retained::judge_expressions(
+            &parsed,
+            &SchemaRegistry::new(),
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let location = parsed
             .parser_binding_metadata
             .syntax()

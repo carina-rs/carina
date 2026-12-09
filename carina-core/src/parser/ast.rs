@@ -10953,6 +10953,7 @@ mod substitute_placeholder_tests {
                     &crate::parser::RootBindingResolvedParsedFile::default(),
                     &crate::schema::SchemaRegistry::new(),
                     &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
                 ),
                 &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
             )

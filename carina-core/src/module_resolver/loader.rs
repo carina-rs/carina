@@ -19,8 +19,9 @@ pub struct LoadedModule {
     pub duplicate_declarations: Vec<crate::config_loader::DuplicateDeclaration>,
 }
 
-/// A preflight copy can originate only from a loader-produced module.
-/// Its mutable operations resolve declarations without replacing its syntax.
+/// A preflight copy can originate only from a loader-produced module without
+/// upstream declarations. Its mutable operations resolve declarations without
+/// replacing its syntax.
 pub struct ModuleTemplate {
     parsed: ParsedFile,
 }
@@ -46,10 +47,15 @@ impl LoadedModule {
         &self.parsed
     }
 
-    pub fn preflight(&self) -> ModuleTemplate {
-        ModuleTemplate {
-            parsed: self.parsed.clone(),
+    pub fn preflight(&self) -> Result<ModuleTemplate, ModuleError> {
+        // Illegal module upstreams belong to the loader's placement rejection,
+        // never to resource admission's missing root-discovery evidence.
+        if !self.parsed.upstream_states.is_empty() {
+            return Err(ModuleError::UpstreamStateInModule);
         }
+        Ok(ModuleTemplate {
+            parsed: self.parsed.clone(),
+        })
     }
 }
 
@@ -79,7 +85,10 @@ impl ModuleTemplate {
                 schemas,
                 crate::identifier::SuffixSource::Preview,
             )
-            .judge(context),
+            .judge(
+                context,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
+            ),
         }
     }
 }
@@ -232,7 +241,12 @@ fn load_directory_module_with_diagnostics_and_config(
         crate::config_loader::merge_parsed_file(&mut merged, parsed.into_inner());
     }
 
-    crate::parser::retained::judge_configuration(&mut merged, schemas, config);
+    crate::parser::retained::judge_configuration(
+        &mut merged,
+        schemas,
+        config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     if merged.arguments.is_empty() && merged.attribute_params.is_empty() {
         None
     } else {
@@ -315,6 +329,40 @@ pub fn load_module_from_directory(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn module_upstream_rejection_precedes_resource_preflight() {
+        let directory = tempdir().unwrap();
+        fs::write(
+            directory.path().join("arguments.crn"),
+            "arguments { x: String }\n",
+        )
+        .unwrap();
+        fs::write(
+            directory.path().join("main.crn"),
+            "mock.example.consumer { plain = x }\n",
+        )
+        .unwrap();
+        let upstream = directory.path().join("upstream.crn");
+        fs::write(&upstream, "let up = upstream_state { source = '../up' }\n").unwrap();
+        let path = ResolvedPath::new(directory.path()).unwrap();
+        let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let loaded = load_module_with_diagnostics(&path, &config).unwrap();
+        assert!(matches!(
+            loaded.preflight(),
+            Err(ModuleError::UpstreamStateInModule)
+        ));
+        // Retaining the parsed module lets placement diagnostics keep their
+        // import path while no rejected snapshot can become a preflight.
+        assert_eq!(loaded.parsed().upstream_states.len(), 1);
+        fs::remove_file(upstream).unwrap();
+        let valid = load_module_with_diagnostics(&path, &config).unwrap();
+        assert!(valid.preflight().is_ok());
+        assert!(matches!(
+            loaded.preflight(),
+            Err(ModuleError::UpstreamStateInModule)
+        ));
+    }
 
     #[test]
     fn load_module_from_directory_preserves_pest_syntax_diagnostic() {

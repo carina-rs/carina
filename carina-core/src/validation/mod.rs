@@ -1403,13 +1403,13 @@ fn deferred_value_mismatch<B: BindingAddress>(
 
 fn binding_use_expression<'a, B: BindingAddress>(
     use_site: &crate::parser::BareBindingUse,
-    context: &'a ValidationTypeContext<'_, B>,
+    report: &'a crate::parser::retained::ExpressionReport<B>,
 ) -> Result<&'a crate::parser::retained::JudgedExpr, crate::parser::retained::MissingEvidence> {
     let report = match &use_site.owner {
-        crate::parser::BindingUseOwner::Resource(address) => context
-            .expression_report
-            .for_resource(address.resource_id()),
-        crate::parser::BindingUseOwner::ModuleArgument { .. } => Ok(context.expression_report),
+        crate::parser::BindingUseOwner::Resource(address) => {
+            report.for_resource(address.resource_id())
+        }
+        crate::parser::BindingUseOwner::ModuleArgument { .. } => Ok(report),
     }?;
     match use_site.type_source {
         crate::parser::BindingTypeSource::Binding => {
@@ -1431,6 +1431,36 @@ enum OrdinaryUseSource<'a> {
     Missing(crate::parser::retained::MissingEvidence),
 }
 impl<'a> OrdinaryUseSource<'a> {
+    fn for_use<B: BindingAddress>(
+        use_site: &crate::parser::BareBindingUse,
+        expected: Option<&TypeExpr>,
+        context: &ValidationTypeContext<'_, B>,
+        report: crate::parser::retained::SlotAdmissionReport<'a, B>,
+    ) -> Option<Self> {
+        match binding_use_expression(use_site, report.inference_report()) {
+            Ok(expression) => {
+                let fallback = INTERPOLATION_REF_SINK.clone();
+                match expression.binding_diagnostic_owner(
+                    expected,
+                    &fallback,
+                    context.raw_provider_context(),
+                ) {
+                    crate::parser::retained::BindingDiagnosticOwner::JudgedConversion(receipt) => {
+                        Some(Self::Static(receipt))
+                    }
+                    crate::parser::retained::BindingDiagnosticOwner::WalkOwnedConversion => {
+                        Some(Self::WalkOwned)
+                    }
+                    crate::parser::retained::BindingDiagnosticOwner::AuthoredExpression => None,
+                    crate::parser::retained::BindingDiagnosticOwner::OrdinarySource(source) => {
+                        Some(Self::Judged(source))
+                    }
+                }
+            }
+            Err(error) => Some(Self::Missing(error)),
+        }
+    }
+
     fn read(
         &self,
     ) -> Result<
@@ -1582,11 +1612,12 @@ fn resolve_value_source_against_sink<B: BindingAddress>(
         OrdinaryUseSource::WalkOwned => return Ok(()),
         OrdinaryUseSource::Judged(_) | OrdinaryUseSource::Missing(_) => {}
     }
-    let builtin_members = binding_use_expression(use_site, context).is_ok_and(|expression| {
-        expression
-            .for_sink(&expected, context.raw_provider_context())
-            .has_builtin_constructed_members()
-    });
+    let builtin_members =
+        binding_use_expression(use_site, context.expression_report).is_ok_and(|expression| {
+            expression
+                .for_sink(&expected, context.raw_provider_context())
+                .has_builtin_constructed_members()
+        });
     // Builtin bootstrap types describe the result, not a nominal declaration.
     // Check its evaluated members through main's existing binding-value path.
     let evaluated = builtin_members
@@ -2029,7 +2060,7 @@ where
     // A buffer and its directory have separate resource owners. Ownership is
     // still a judgement query: use the directory's existing lexical judgement
     // when the buffer's resource id has no per-resource report in that context.
-    let source = binding_use_expression(use_site, context)
+    let source = binding_use_expression(use_site, context.expression_report)
         .or_else(|_| {
             context
                 .expression_report
@@ -2204,36 +2235,15 @@ where
         findings: Vec::new(),
         slot_findings: None,
     };
+    let slot_report = context.expression_report.slot_admission().ok();
 
     for record in file.bare_binding_uses().records() {
-        let evidence = binding_use_expression(&record.authored, context);
         let expected = file.expected_at_use(&record.authored, context);
-        let ordinary_source = match evidence {
-            Ok(expression) => {
-                let fallback = INTERPOLATION_REF_SINK.clone();
-                match expression.binding_diagnostic_owner(
-                    expected.as_ref(),
-                    &fallback,
-                    context.raw_provider_context(),
-                ) {
-                    crate::parser::retained::BindingDiagnosticOwner::JudgedConversion(receipt) => {
-                        Some(OrdinaryUseSource::Static(receipt))
-                    }
-                    crate::parser::retained::BindingDiagnosticOwner::WalkOwnedConversion => {
-                        Some(OrdinaryUseSource::WalkOwned)
-                    }
-                    crate::parser::retained::BindingDiagnosticOwner::AuthoredExpression => {
-                        // Delegate only type admission. Structural/pending uses
-                        // must still reach the ordinary bare-handle gate below.
-                        None
-                    }
-                    crate::parser::retained::BindingDiagnosticOwner::OrdinarySource(source) => {
-                        Some(OrdinaryUseSource::Judged(source))
-                    }
-                }
-            }
-            Err(error) => Some(OrdinaryUseSource::Missing(error)),
-        };
+        // Inference-only roots still check structural/pending uses below.
+        // Type admission can only construct a source from settled discovery.
+        let ordinary_source = slot_report.and_then(|report| {
+            OrdinaryUseSource::for_use(&record.authored, expected.as_ref(), context, report)
+        });
         let mut result = match &record.authored.owner {
             crate::parser::BindingUseOwner::Resource(address) => {
                 match resource_sink(file, address, &record.authored.path, context.schemas) {
@@ -2392,6 +2402,7 @@ pub fn resolve_bare_binding_uses<
         file,
         schemas,
         provider_context.as_provider_context(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let report = {
         let context = ValidationTypeContext::new(&judged, provider_context, module_signatures);
@@ -2414,8 +2425,12 @@ pub fn resolve_bare_binding_uses_in_session<
     if !file.expression_report().has_authored_judgement() {
         return Err(crate::parser::retained::UnjudgedConfiguration.into());
     }
-    let judged =
-        crate::parser::retained::JudgedFile::new(file, schemas, provider_context.catalog());
+    let judged = crate::parser::retained::JudgedFile::new(
+        file,
+        schemas,
+        provider_context.catalog(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let report = {
         let context =
             ValidationTypeContext::in_session(&judged, provider_context, module_signatures);
@@ -2444,7 +2459,12 @@ fn finish_binding_resolution<E: crate::parser::IntoExpandedExportParam<AbsoluteB
             finding.clone(),
         )));
     }
-    if let Some(finding) = file.expression_report().findings().first() {
+    let expression_report = file.expression_report();
+    let declaration_findings = match expression_report.slot_admission() {
+        Ok(report) => report.findings(),
+        Err(_) => expression_report.inference_findings(),
+    };
+    if let Some(finding) = declaration_findings.first() {
         return Err(ResolveFileError::Expression(Box::new(finding.clone())));
     }
     if !report.is_ready() {
@@ -5377,6 +5397,7 @@ enum ResourceAdmissionDetail {
         diagnostic: Box<crate::schema::SchemaDiagnostic>,
         mismatch: Option<Box<ReferenceMismatch>>,
     },
+    Expression(Box<crate::parser::Located<inference::InferenceError>>),
     Arithmetic(Box<crate::parser::Located<IntegerArithmeticTypeFinding>>),
     Iterable(Box<crate::parser::Located<DeferredForIterableTypeDiagnostic>>),
     UnavailableSchema(AnonymousResourceSchemaError),
@@ -5440,7 +5461,8 @@ impl ResourceAdmissionFinding {
     pub fn type_error(&self) -> Option<&TypeError> {
         match &self.detail {
             ResourceAdmissionDetail::Schema { diagnostic, .. } => Some(diagnostic.error()),
-            ResourceAdmissionDetail::Arithmetic(_)
+            ResourceAdmissionDetail::Expression(_)
+            | ResourceAdmissionDetail::Arithmetic(_)
             | ResourceAdmissionDetail::Iterable(_)
             | ResourceAdmissionDetail::UnavailableSchema(_)
             | ResourceAdmissionDetail::AnalysisInvariant(_)
@@ -5450,7 +5472,8 @@ impl ResourceAdmissionFinding {
     pub fn resource_id(&self) -> Option<&crate::resource::ResourceId> {
         match &self.detail {
             ResourceAdmissionDetail::Schema { resource, .. } => Some(resource),
-            ResourceAdmissionDetail::Arithmetic(_)
+            ResourceAdmissionDetail::Expression(_)
+            | ResourceAdmissionDetail::Arithmetic(_)
             | ResourceAdmissionDetail::Iterable(_)
             | ResourceAdmissionDetail::UnavailableSchema(_)
             | ResourceAdmissionDetail::AnalysisInvariant(_)
@@ -5460,6 +5483,7 @@ impl ResourceAdmissionFinding {
     pub fn code(&self) -> Option<&'static str> {
         match &self.detail {
             ResourceAdmissionDetail::Schema { .. }
+            | ResourceAdmissionDetail::Expression(_)
             | ResourceAdmissionDetail::Arithmetic(_)
             | ResourceAdmissionDetail::Iterable(_)
             | ResourceAdmissionDetail::UnavailableSchema(_)
@@ -5472,6 +5496,7 @@ impl ResourceAdmissionFinding {
     }
     pub fn message(&self) -> String {
         match &self.detail {
+            ResourceAdmissionDetail::Expression(finding) => finding.detail().to_string(),
             ResourceAdmissionDetail::Schema {
                 mismatch: Some(mismatch),
                 ..
@@ -5493,6 +5518,16 @@ impl ResourceAdmissionFinding {
         }
     }
 }
+impl From<crate::parser::Located<inference::InferenceError>> for ResourceAdmissionFinding {
+    fn from(finding: crate::parser::Located<inference::InferenceError>) -> Self {
+        Self {
+            human: finding.to_string(),
+            location: Some(finding.location().clone()),
+            detail: ResourceAdmissionDetail::Expression(Box::new(finding)),
+        }
+    }
+}
+
 impl From<String> for ResourceAdmissionFinding {
     fn from(human: String) -> Self {
         Self {
@@ -5534,6 +5569,7 @@ impl std::fmt::Display for ResourceAdmissionFinding {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.detail {
             ResourceAdmissionDetail::Schema { .. }
+            | ResourceAdmissionDetail::Expression(_)
             | ResourceAdmissionDetail::Arithmetic(_)
             | ResourceAdmissionDetail::Iterable(_)
             | ResourceAdmissionDetail::UnavailableSchema(_)
@@ -5555,7 +5591,7 @@ impl ResourceAdmissionFindings {
     }
 }
 
-struct ValueAdmission<'a, B: BindingAddress> {
+struct ValueDiagnosticInput<'a, B: BindingAddress> {
     report: &'a crate::parser::retained::ExpressionReport<B>,
     coverage: &'a mut crate::schema::value_validation::WalkCoverage,
 }
@@ -5593,31 +5629,28 @@ fn validate_resource_values<P: PlaceholderKind, B: BindingAddress>(
 ) {
     match input {
         Some((schema, attributes)) => {
-            let mut classification_errors = Vec::new();
-            let checked;
-            let values = if let Some(values) = context.admissions.and_then(|reports| {
+            let outcome = if let Some(values) = context.admissions.and_then(|reports| {
                 provenance
                     .location()
                     .and_then(|location| reports.get(&(id.clone(), location.clone())))
             }) {
+                let mut classification_errors = Vec::new();
                 let _ = crate::resource::knowledge::collect_classified_attributes(
                     attributes.iter().map(|(name, value)| (name.clone(), value)),
                     &crate::resource::knowledge::KnowledgeContext::validation(),
                     |name, error| classification_errors.push((name.to_owned(), error)),
                 );
-                values
+                admission::attributes::SchemaValueDiagnostics::from_values(
+                    values.as_parts().0,
+                    admission::attributes::ClassificationDiagnostics(classification_errors),
+                )
             } else {
-                let outcome = publish_admission_diagnostics(
+                publish_admission_diagnostics(
                     deferred_types::TypeCheckSession::run(context.provider_context, |session| {
-                        let authority = admission::attributes::SchemaInputAuthority::new(
-                            slots,
-                            attributes,
-                            context.report.for_resource(id).unwrap_or(context.report),
-                            context.coverage,
-                        );
+                        let report = context.report.for_resource(id).unwrap_or(context.report);
                         match kind {
                             ValidatableKind::Resource => {
-                                admission::attributes::admit_validation_attributes::<
+                                admission::attributes::diagnose_validation_attributes::<
                                     admission::kind::ResourceAttribute,
                                     _,
                                     _,
@@ -5625,15 +5658,15 @@ fn validate_resource_values<P: PlaceholderKind, B: BindingAddress>(
                                     schema,
                                     id,
                                     quoted_string_attrs,
-                                    None,
                                     session,
-                                    None,
-                                    None,
-                                    authority,
+                                    slots,
+                                    attributes,
+                                    report,
+                                    context.coverage,
                                 )
                             }
                             ValidatableKind::DataSource => {
-                                admission::attributes::admit_validation_attributes::<
+                                admission::attributes::diagnose_validation_attributes::<
                                     admission::kind::DataSourceAttribute,
                                     _,
                                     _,
@@ -5641,35 +5674,25 @@ fn validate_resource_values<P: PlaceholderKind, B: BindingAddress>(
                                     schema,
                                     id,
                                     quoted_string_attrs,
-                                    None,
                                     session,
-                                    None,
-                                    None,
-                                    authority,
+                                    slots,
+                                    attributes,
+                                    report,
+                                    context.coverage,
                                 )
                             }
                         }
                     }),
                     context.diagnostics,
-                );
-                classification_errors = outcome.classification_diagnostics.0;
-                checked = outcome.values;
-                &checked
+                )
             };
-            let (values, _prefixes_reported_by_file) = values.as_parts();
-            for (diagnostic, symbolic) in values.diagnostic_errors() {
-                if diagnostic
-                    .coverage_path()
-                    .is_some_and(|(root, _)| values.is_retained_failure(root))
-                {
-                    continue;
-                }
+            for (diagnostic, symbolic) in outcome.errors {
                 let rendered_symbolically = context.admissions.is_some() && symbolic.owns_path();
                 if !rendered_symbolically {
                     // The value-only validate_resources API keeps its existing
                     // unlocated projection. Full admission has the authored view.
                     let location = if context.admissions.is_some() {
-                        match provenance.schema_diagnostic_location(diagnostic) {
+                        match provenance.schema_diagnostic_location(&diagnostic) {
                             Ok(location) => location,
                             Err(error) => {
                                 context
@@ -5681,13 +5704,17 @@ fn validate_resource_values<P: PlaceholderKind, B: BindingAddress>(
                     } else {
                         None
                     };
-                    context
-                        .all_errors
-                        .push(ResourceAdmissionFinding::schema(id, diagnostic, location));
+                    context.all_errors.push(ResourceAdmissionFinding::schema(
+                        id,
+                        &diagnostic,
+                        location,
+                    ));
                 }
             }
             context.all_errors.extend(
-                classification_errors
+                outcome
+                    .classification_diagnostics
+                    .0
                     .into_iter()
                     .map(|(name, error)| format!("{id}.{name}: {error}")),
             );
@@ -5769,20 +5796,26 @@ pub fn validate_resources<
         .map(ResourceAdmissionFinding::prefix)
         .collect::<Vec<_>>();
     match canonical.schema_validation_resources() {
-        Ok(inputs) => findings.extend(run.walk_in(FindingSubject::Root, |coverage| {
-            resource_values_report(
-                inputs,
-                canonical.schemas(),
-                known_providers,
-                provider_context,
-                None,
-                diagnostics,
-                ValueAdmission {
-                    report: &report,
-                    coverage,
-                },
-            )
-        })),
+        Ok(inputs) => {
+            let slot_report = report.slot_admission();
+            if let Ok(slot_report) = &slot_report {
+                run.admit_configuration(*slot_report, FindingSubject::Root);
+            }
+            findings.extend(run.walk_in(FindingSubject::Root, |coverage| {
+                resource_values_report(
+                    inputs,
+                    canonical.schemas(),
+                    known_providers,
+                    provider_context,
+                    None,
+                    diagnostics,
+                    ValueDiagnosticInput {
+                        report: &report,
+                        coverage,
+                    },
+                )
+            }))
+        }
         Err(error) => findings.push(ResourceAdmissionFinding::analysis(error)),
     }
 
@@ -5802,10 +5835,10 @@ fn resource_values_report<P: PlaceholderKind, T: PlaceholderKind, B: BindingAddr
     provider_context: &ProviderContext,
     admissions: Option<&ResourceAdmissionValues>,
     diagnostics: &mut dyn deferred_types::ProviderTypeCheckSink,
-    admission: ValueAdmission<'_, B>,
+    input: ValueDiagnosticInput<'_, B>,
 ) -> Vec<ResourceAdmissionFinding> {
     use crate::identifier::CanonicalSchemaResource;
-    let ValueAdmission { report, coverage } = admission;
+    let ValueDiagnosticInput { report, coverage } = input;
     let mut all_errors = ResourceAdmissionFindings::default();
     // A standalone module receives its providers from the caller, so schema
     // availability cannot be decided until its resources are expanded into a
@@ -5972,7 +6005,7 @@ pub fn resource_reference_findings_in<
 /// let parsed = ParsedFile::default();
 /// let schemas = SchemaRegistry::new();
 /// let catalog = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
-/// let root = carina_core::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+/// let root = carina_core::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog, carina_core::upstream_exports::UpstreamTypeSource::Unavailable);
 /// let bindings = carina_core::binding_index::BindingIndex::from_parsed(root.parsed(), &schemas, &catalog);
 /// let mut run = ConversionValidation::<std::convert::Infallible>::new(root.judged().report());
 /// resource_reference_preflight_findings_in(&mut run, root.judged(), &bindings, &mut Vec::new(), FindingSubject::Root);
@@ -6079,6 +6112,10 @@ fn complete_resource_admission_report<
         presentation::AdmissionBoundary::Live,
     )?;
     let inputs = judged.schema_validation_resources()?;
+    let slot_report = judged
+        .report()
+        .slot_admission()
+        .map_err(crate::parser::AnalysisTreeError::from)?;
     let mut findings = run.walk_in(subject.clone(), |coverage| {
         resource_values_report(
             inputs,
@@ -6087,8 +6124,8 @@ fn complete_resource_admission_report<
             bindings.provider_context(),
             Some(&report.attributes),
             diagnostics,
-            ValueAdmission {
-                report: judged.report(),
+            ValueDiagnosticInput {
+                report: slot_report.inference_report(),
                 coverage,
             },
         )
@@ -6371,15 +6408,10 @@ fn resource_admission_report<
         diagnostics,
     )?;
 
-    all_errors.extend(match bindings.upstream_exports() {
-        Some(upstream) => validate_for_iterable_types_with_upstream(
-            &analysis,
-            bindings.provider_context(),
-            judged.schemas(),
-            upstream,
-        ),
-        None => validate_for_iterable_types(&analysis, bindings.provider_context()),
-    });
+    all_errors.extend(validate_for_iterable_types(
+        &analysis,
+        bindings.provider_context(),
+    ));
 
     Ok(ResourceAdmissionReport::new(judged, attributes, all_errors))
 }
@@ -6480,36 +6512,15 @@ where
     D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
     let report = tree.file().expression_report();
-    validate_authored_for_iterable_types(report, report, provider_context)
-}
-
-/// Supply upstream element types to the authored-node walk. Upstream iterable
-/// shape diagnostics retain their occurrence-aware upstream owner.
-pub fn validate_for_iterable_types_with_upstream<D, B: BindingAddress, E>(
-    tree: &crate::parser::AnalysisTree<'_, ParserPlaceholder, ParserPlaceholder, D, B, E>,
-    provider_context: &ProviderContext,
-    schemas: &crate::schema::SchemaRegistry,
-    upstream: &crate::upstream_exports::UpstreamExports<B>,
-) -> Vec<crate::parser::Located<DeferredForIterableTypeDiagnostic>>
-where
-    D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
-{
-    let report = crate::parser::retained::judge_expressions_with_upstream(
-        tree.file(),
-        schemas,
-        provider_context,
-        Some(upstream),
-    );
-    validate_authored_for_iterable_types(tree.file().expression_report(), &report, provider_context)
+    validate_authored_for_iterable_types(report, provider_context)
 }
 
 fn validate_authored_for_iterable_types<B: BindingAddress>(
     report: &crate::parser::retained::ExpressionReport<B>,
-    key_report: &crate::parser::retained::ExpressionReport<B>,
     provider_context: &ProviderContext,
 ) -> Vec<crate::parser::Located<DeferredForIterableTypeDiagnostic>> {
     let mut diagnostics = Vec::new();
-    for authored in report.authored_for_iterables(key_report) {
+    for authored in report.authored_for_iterables() {
         let expected = match authored.binding {
             ForBinding::Simple(_) | ForBinding::Indexed(_, _) => DeferredIterableKind::List,
             ForBinding::Map(_, _) => DeferredIterableKind::Map,
@@ -6642,7 +6653,7 @@ fn validate_for_iterable_operand(
         let key_operands = context
             .key_judged
             .coalesce_operands()
-            .expect("paired reports judge the same authored coalesce");
+            .expect("paired demands judge the same authored coalesce");
         for (operand, key_operand) in operands.iter().zip(key_operands) {
             let mut operand_context = context;
             operand_context.judged = operand;
@@ -6729,6 +6740,10 @@ fn validate_for_iterable_operand(
     let Some(inferred) = inferred else {
         return;
     };
+    match context.judged.iterable_shape_owner() {
+        crate::parser::retained::IterableShapeOwner::UpstreamOccurrence => return,
+        crate::parser::retained::IterableShapeOwner::Expression => {}
+    }
     match (context.expected, inferred) {
         (DeferredIterableKind::List, DeferredIterableShape::List(_)) => {}
         (DeferredIterableKind::Map, DeferredIterableShape::Map) => {}
@@ -9922,7 +9937,7 @@ impl ModuleCallChecker<'_> {
             ).any(|finding| finding.anchor.location() == location && finding.owners.contains(&owner))
                 && !inference.as_ref().is_ok_and(|expression| {
                     matches!(expression.static_type(), Err(crate::static_type::InferenceIssue::Failed(error))
-                        if authority_file.expression_report().findings().iter().any(|finding| finding.detail() == &error))
+                        if authority_file.expression_report().inference_findings().iter().any(|finding| finding.detail() == &error))
                 });
             let site = deferred_types::ProviderTypeCheckSite::new(
                 location.clone(),
@@ -10200,6 +10215,7 @@ impl ModuleCallChecker<'_> {
                 &module,
                 self.schemas,
                 self.provider_context.as_provider_context(),
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             );
             self.module_cache
                 .insert(guard.clone(), judged.parsed().clone());
@@ -10612,6 +10628,7 @@ pub fn check_module_calls_from_analysis(
         parsed,
         schemas,
         provider_context.catalog(),
+        crate::upstream_exports::UpstreamTypeSource::Available(upstream_exports),
     );
     let context = ValidationTypeContext::in_session(judged.judged(), provider_context, &signatures);
     let binding_use_report = check_bare_binding_uses(&context);
@@ -11789,7 +11806,10 @@ mod prefix_obligation_tests {
                 &schemas,
                 crate::identifier::SuffixSource::Preview,
             )
-            .judge(&context);
+            .judge(
+                &context,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
+            );
             let authored = canonical.parsed().resources[0]
                 .declaration
                 .attribute_key_finding_location("name_prefix");
@@ -11847,7 +11867,10 @@ mod prefix_obligation_tests {
             &schemas,
             crate::identifier::SuffixSource::Preview,
         )
-        .judge(&context);
+        .judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let report = ResourceAdmissionReport::new(
             &canonical,
             HashMap::new(),
