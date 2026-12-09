@@ -449,6 +449,20 @@ impl<S> StartedEffect<'_, S> {
             .expect("started effect must own its effect")
     }
 
+    /// Use the validated, redacted identifier for read progress and terminal events.
+    pub(super) fn import_reading(&mut self, identifier_display: &str) {
+        let Some(Effect::Import { id, identifier }) = self.effect.as_mut() else {
+            unreachable!("only an import can report import read progress")
+        };
+        *identifier = crate::resource::Value::Concrete(crate::resource::ConcreteValue::String(
+            identifier_display.into(),
+        ));
+        self.observer.on_event(&ExecutionEvent::ImportReading {
+            id,
+            identifier: identifier_display,
+        });
+    }
+
     pub(super) fn succeeded(mut self, state: Option<&State>, duration: Duration) {
         let progress = self.finish();
         self.observer.on_event(&ExecutionEvent::EffectSucceeded {

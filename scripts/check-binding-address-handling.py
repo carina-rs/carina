@@ -53,7 +53,7 @@ JSON_PATH_BASES = {
         "sorted_resources", "unresolved_resources", "compositions", "data_sources",
         "data_source_origins", "data_source_values", "deferred_for_expressions",
         "wait_bindings", "provider_configs", "plan.effects",
-        "current_states", "{location}.deletes", "plan.abandoned_deposed",
+        "current_states", "{location}.deletes", "{location}.takeovers", "plan.abandoned_deposed",
         "Invalid saved plan: {kind}", "Invalid saved plan: data_source_values",
         "Invalid saved plan: plan.effects", "Invalid saved plan: deferred_for_expressions",
         "Invalid saved plan replacement metadata: replace_display",

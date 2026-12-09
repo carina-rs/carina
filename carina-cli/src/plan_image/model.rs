@@ -210,6 +210,8 @@ struct ModuleInfo {
 
 pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
     let plan = input.scheduled.plan();
+    let display_effects = carina_core::plan_tree::DisplayEffects::for_plan(plan);
+    let effects = display_effects.actions();
     let replacements: HashMap<usize, ReplaceDisplayInfo<'_>> = plan
         .replace_display_info()
         .map(|replacement| (replacement.create_idx, replacement))
@@ -219,8 +221,7 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
         .map(|(create_idx, replacement)| (replacement.delete_idx, *create_idx))
         .collect();
 
-    let changed_resource_ids: HashSet<ResourceId> = plan
-        .actions()
+    let changed_resource_ids: HashSet<ResourceId> = effects
         .iter()
         .filter_map(effect_owned_resource_id)
         .cloned()
@@ -230,7 +231,7 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
     // dependency analysis. Real effects stay borrowed from the plan, while
     // the shells retain just identity, binding, dependency metadata, and
     // directives. Attribute values are never cloned into this analysis view.
-    let original_effect_count = plan.effect_index_bound();
+    let original_effect_count = display_effects.index_bound();
     let mut synthetic_effects = Vec::new();
     let mut synthetic_nodes = BTreeMap::new();
     for (resource_idx, resource) in input.desired_resources.iter().enumerate() {
@@ -242,8 +243,7 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
         synthetic_effects.push(dependency_only_create(resource));
         synthetic_nodes.insert(effect_idx, (GraphNodeId::Unchanged(id), resource_idx));
     }
-    let analysis_effects = plan
-        .actions()
+    let analysis_effects = effects
         .indexed()
         .chain(
             synthetic_effects
@@ -253,7 +253,7 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
         )
         .collect::<Vec<_>>();
     let mut effect_nodes = vec![None; original_effect_count + synthetic_effects.len()];
-    for idx in plan.actions().indices() {
+    for idx in effects.indices() {
         effect_nodes[idx] = Some(if let Some(create_idx) = replacement_deletes.get(&idx) {
             GraphNodeId::Effect(*create_idx)
         } else {
@@ -270,7 +270,7 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
         }
     }
     let mut nodes = Vec::new();
-    for (idx, effect) in plan.actions().indexed() {
+    for (idx, effect) in effects.indexed() {
         if replacement_deletes.contains_key(&idx) {
             continue;
         }

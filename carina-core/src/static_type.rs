@@ -232,18 +232,8 @@ pub type InferredStaticType = StaticType<InferredUncheckedReason>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConsumerInferredUncheckedReason {
-    InferenceFailed(InferenceError),
     NotInferable(NotInferableReason),
     UnnameableInConsumer(UnnameableInConsumer),
-}
-
-impl From<InferredUncheckedReason> for ConsumerInferredUncheckedReason {
-    fn from(reason: InferredUncheckedReason) -> Self {
-        match reason {
-            InferredUncheckedReason::InferenceFailed(error) => Self::InferenceFailed(error),
-            InferredUncheckedReason::NotInferable(reason) => Self::NotInferable(reason),
-        }
-    }
 }
 
 pub type ConsumerInferredStaticType =
@@ -299,9 +289,6 @@ impl ConsumerExportStaticType {
             Self::Declared(StaticType::Known(resolved)) => Some(resolved.type_expr()),
             Self::Declared(StaticType::Unchecked(_reason)) => None,
             Self::Inferred(StaticType::Known(_type_expr)) => None,
-            Self::Inferred(StaticType::Unchecked(
-                ConsumerInferredUncheckedReason::InferenceFailed(_error),
-            )) => None,
             Self::Inferred(StaticType::Unchecked(
                 ConsumerInferredUncheckedReason::NotInferable(_reason),
             )) => None,

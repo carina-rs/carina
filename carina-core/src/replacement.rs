@@ -713,8 +713,11 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         // A move transfers ownership of all source generations, but each
         // provider delete must retain the route that issued that generation.
         for effect in &effects {
-            if let Effect::Move { from, to, .. } = effect {
-                lineage.associate(to, from);
+            for movement in effect.move_authorities() {
+                lineage.associate(
+                    &ResolvedResourceId::new(movement.to().clone()),
+                    &ResolvedResourceId::new(movement.from().clone()),
+                );
             }
         }
         let mut requirements = create_first_requirements(&effects);

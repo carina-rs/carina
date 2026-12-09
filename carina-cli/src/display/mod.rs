@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use crate::output_style::{ColoredString, Colorize};
 
-use carina_core::classified_plan::{ClassifiedPlan, PlanAction};
+use carina_core::classified_plan::{ClassifiedPlan, PlanAction, PlanActions};
 use carina_core::detail_rows::{
     DetailRow, HistoricalDisplayAttributes, ListOfMapsDiffField, ListOfMapsDiffItem,
     ListOfMapsDiffItemKind, ListOfMapsDiffModified, MapDiffEntryIR, PlanDisplay,
@@ -19,9 +19,9 @@ use carina_core::plan::{
 #[cfg(test)]
 use carina_core::plan_tree::shorten_attr_name;
 use carina_core::plan_tree::{
-    ChildRenderItem, build_dependency_graph, build_single_parent_tree, child_render_items,
-    deferred_for_detail_rows, deferred_for_display_name, deferred_for_source, deferred_for_verb,
-    extract_compact_hint,
+    ChildRenderItem, build_dependency_graph_from_actions, build_single_parent_tree,
+    child_render_items, deferred_for_detail_rows, deferred_for_display_name, deferred_for_source,
+    deferred_for_verb, extract_compact_hint,
 };
 use carina_core::provider::{HostResult, ProviderRouter};
 #[cfg(test)]
@@ -601,7 +601,7 @@ pub fn format_plan_with_delete_instances<S: Clone, D: HistoricalDisplaySource<S>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn format_plan_display<S>(
+fn format_plan_display<S: Clone>(
     color_mode: crate::output_style::ColorMode,
     display: PlanDisplay<'_, S>,
     summary: &PlanChangeSummary,
@@ -961,7 +961,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
         }
         self.printed.insert(idx);
 
-        let effect = &self.display.plan().actions()[idx];
+        let effect = &self.display.actions()[idx];
         let replacement_info = self.replacement_create_info.get(&idx).copied();
         let sigil = replacement_info
             .map(|metadata| Sigil::replacement(color_mode, metadata.create_before_destroy))
@@ -1465,7 +1465,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
     }
 
     fn child_render_items(&self, child_indices: &[usize]) -> Vec<ChildRenderItem> {
-        child_render_items(self.display.plan().actions(), child_indices)
+        child_render_items(self.display.actions(), child_indices)
     }
 
     fn will_render(&self, item: &ChildRenderItem) -> bool {
@@ -1482,7 +1482,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
             return false;
         }
 
-        let Some(effect) = self.display.plan().actions().get(idx) else {
+        let Some(effect) = self.display.actions().get(idx) else {
             return false;
         };
 
@@ -1549,7 +1549,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
                 if !self.will_render_effect_tree(*idx)
                     && !self.printed.contains(idx)
                     && matches!(
-                        self.display.plan().actions().get(*idx),
+                        self.display.actions().get(*idx),
                         Some(PlanAction::Move { to, from: _, origin: _ })
                             if self.update_or_replace_targets.contains(to)
                     )
@@ -1641,7 +1641,7 @@ fn child_prefix_for_parent(
 /// `historical_display` provides display-safe historical values for Update,
 /// Replace, and Delete effects.
 #[allow(clippy::too_many_arguments)]
-fn format_plan_tree<'a, S>(
+fn format_plan_tree<'a, S: Clone>(
     color_mode: crate::output_style::ColorMode,
     display: &'a PlanDisplay<'a, S>,
     detail: DetailLevel,
@@ -1652,8 +1652,9 @@ fn format_plan_tree<'a, S>(
     provider: &'a ProviderRouter,
 ) -> HostResult<String> {
     let plan = display.plan();
-    // Build dependency graph from effects
-    let graph = build_dependency_graph(plan);
+    // Include payload takeovers while keeping completed reads outside the tree.
+    let effects = display.actions();
+    let graph = build_dependency_graph_from_actions(effects.indexed(), plan.replace_display_info());
 
     // Build the single-parent tree with sorted siblings
     let (roots, dependents) = build_single_parent_tree(&graph);
@@ -1667,8 +1668,7 @@ fn format_plan_tree<'a, S>(
         .map(|metadata| (metadata.create_idx, *metadata))
         .collect();
 
-    let update_or_replace_targets: HashSet<ResourceId> = plan
-        .actions()
+    let update_or_replace_targets: HashSet<ResourceId> = effects
         .indexed()
         .filter_map(|(idx, e)| match e {
             PlanAction::Update {
@@ -1750,7 +1750,7 @@ fn format_plan_tree<'a, S>(
     // grouping; carina#3322 renamed the user-facing label from
     // `LiveComposition "<binding>"` to the DSL-visible
     // `module "<binding>" (<source_path>)` shape.)
-    let composition_groups = group_roots_by_outermost_composition(plan, &roots, expansion_trace);
+    let composition_groups = group_roots_by_outermost_composition(effects, &roots, expansion_trace);
 
     if composition_groups.has_any_grouping() {
         // First: render ungrouped roots (declared at the DSL root).
@@ -1794,8 +1794,7 @@ fn format_plan_tree<'a, S>(
 
     // Print any remaining effects that weren't reachable from roots
     // (e.g., circular dependencies or isolated resources)
-    let remaining: Vec<_> = plan
-        .actions()
+    let remaining: Vec<_> = effects
         .indices()
         .filter(|idx| !ctx.printed.contains(idx))
         .filter(|idx| !ctx.replacement_delete_indices.contains(idx))
@@ -1812,7 +1811,7 @@ fn format_plan_tree<'a, S>(
         )?;
     }
 
-    let effected_ids: HashSet<_> = plan.actions().iter().map(PlanAction::resource_id).collect();
+    let effected_ids: HashSet<_> = effects.iter().map(PlanAction::resource_id).collect();
     for summary in plan
         .ignored_change_summaries()
         .iter()
@@ -1896,7 +1895,7 @@ struct CompositionGroup {
     /// fixtures, hand-built traces); the renderer drops the
     /// parenthesized suffix then.
     source_path: Option<String>,
-    /// Root indices in `plan.actions()` that belong to this group.
+    /// Root indices in the display actions that belong to this group.
     leaves: Vec<usize>,
 }
 
@@ -1905,7 +1904,7 @@ struct CompositionGroup {
 /// outermost composition in the trace lands in the grouped bucket
 /// under that call site; everything else stays ungrouped.
 fn group_roots_by_outermost_composition<S>(
-    plan: &ClassifiedPlan<S>,
+    effects: &PlanActions<S>,
     roots: &[usize],
     expansion_trace: Option<&carina_core::resource::ExpansionTrace>,
 ) -> CompositionGroups {
@@ -1928,7 +1927,7 @@ fn group_roots_by_outermost_composition<S>(
     let mut ungrouped: Vec<usize> = Vec::new();
 
     for &root_idx in roots {
-        let effect = &plan.actions()[root_idx];
+        let effect = &effects[root_idx];
         let outer = effect
             .as_resource_ref()
             .map(|rref| carina_core::resource::PersistentId::new(rref.id().clone()))

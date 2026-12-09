@@ -794,7 +794,8 @@ impl FinalizedPlan<crate::resource::SavedModuleSource> {
 }
 
 impl<S> FinalizedPlan<S> {
-    pub(crate) fn new(plan: Plan<S>) -> Self {
+    pub(crate) fn new(mut plan: Plan<S>) -> Self {
+        plan.own_deferred_child_ops();
         let replacement_creates = plan
             .replace_display_info()
             .map(|info| {

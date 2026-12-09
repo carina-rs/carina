@@ -2923,6 +2923,19 @@ pub(crate) fn unresolved_effect_contains_redacted_secret(
 ) -> bool {
     use crate::effect::UnresolvedSavedEffect;
 
+    if effect
+        .deferred_child_ops()
+        .iter()
+        .any(|operation| match operation {
+            crate::effect::DeferredChildOp::Import { identifier, .. } => {
+                contains_redacted_secret(identifier)
+            }
+            crate::effect::DeferredChildOp::Move { .. } => false,
+        })
+    {
+        return true;
+    }
+
     match effect {
         UnresolvedSavedEffect::Read { resource } => {
             attributes_contain_redacted_secret(resource.attributes.values())
@@ -2962,6 +2975,19 @@ pub(crate) fn effect_contains_redacted_secret<S, V: crate::resource::PlanValueKi
     effect: &crate::effect::Effect<S, V>,
 ) -> bool {
     use crate::effect::Effect;
+
+    if effect
+        .deferred_child_ops()
+        .iter()
+        .any(|operation| match operation {
+            crate::effect::DeferredChildOp::Import { identifier, .. } => {
+                contains_redacted_secret(identifier)
+            }
+            crate::effect::DeferredChildOp::Move { .. } => false,
+        })
+    {
+        return true;
+    }
 
     match effect {
         Effect::Read { resource } => {

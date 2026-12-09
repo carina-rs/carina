@@ -14,6 +14,7 @@
 pub(crate) mod basic;
 mod deferred_dispatch;
 mod delete;
+mod import;
 pub(crate) mod input_discharge;
 pub mod normalized;
 #[cfg(test)]
@@ -26,7 +27,9 @@ mod replace;
 pub(super) mod scheduler;
 pub(crate) mod wait;
 
-pub use deferred_dispatch::{AnonymousIdentityCollisionSource, DeferredCreateFailure};
+pub use deferred_dispatch::{
+    AnonymousIdentityCollisionSource, DeferredChildOperation, DeferredCreateFailure,
+};
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use delete::delete_permit_for_test;
@@ -34,6 +37,7 @@ pub use delete::{
     DeleteCompletion, DeleteRelease, DeleteScheduleError, DeleteScheduler, ScheduledDelete,
     dispatch_delete, prepare_initial_delete,
 };
+pub use import::{ImportOutcome, execute_import};
 pub use input_discharge::{DeletePermit, PreparedCreateWriteback, PreparedWrite};
 pub use parallel::classify_stalled_effects;
 pub use scheduler::prepare_initial_create;
@@ -584,6 +588,10 @@ pub enum Applied {
     CreateOutcomeUnknown(UnknownCreateOutcome),
     CreateEnded,
     Imported(State),
+    Moved {
+        state: State,
+        from: ResolvedResourceId,
+    },
     DataSource(State),
     WaitSnapshot(State),
 }
@@ -1870,6 +1878,7 @@ impl<S: Clone> ExecutionAccumulator<S> {
             | Applied::CreateOutcomeUnknown(_)
             | Applied::CreateEnded
             | Applied::Imported(_)
+            | Applied::Moved { .. }
             | Applied::WaitSnapshot(_) => {
                 self.wait_identifiers
                     .lock()
@@ -1961,6 +1970,11 @@ pub enum ExecutionEvent<'a, S = ModuleSource> {
         effect: &'a Effect<S>,
         /// Binding names of the dependencies that have not yet completed.
         pending_dependencies: Vec<String>,
+    },
+    /// An import has a resolved, redacted identifier and is about to read it.
+    ImportReading {
+        id: &'a ResolvedResourceId,
+        identifier: &'a str,
     },
     EffectStarted {
         effect: &'a Effect<S>,

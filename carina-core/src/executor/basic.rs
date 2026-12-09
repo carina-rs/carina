@@ -1570,6 +1570,7 @@ mod process_basic_result_tests {
             }
             Applied::CreateEnded => panic!("unexpected ended create"),
             Applied::Imported(_state) => panic!("unexpected import"),
+            Applied::Moved { .. } => panic!("unexpected move"),
             Applied::DataSource(_state) => panic!("unexpected data source"),
             Applied::WaitSnapshot(_state) => panic!("unexpected wait snapshot"),
         };

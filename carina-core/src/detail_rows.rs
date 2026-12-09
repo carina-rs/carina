@@ -767,6 +767,7 @@ pub enum ListOfMapsDiffField {
 #[derive(Debug)]
 pub struct PreparedPlanDisplay {
     plan: crate::classified_plan::ClassifiedPlan,
+    effects: crate::plan_tree::DisplayEffects<crate::resource::ModuleSource>,
     historical: HistoricalDisplayAttributes,
     detail: DetailLevel,
     rows: BTreeMap<usize, Vec<DetailRow>>,
@@ -788,7 +789,7 @@ impl PreparedPlanDisplay {
             .replace_display_info()
             .map(|info| (info.create_idx, info))
             .collect::<HashMap<_, _>>();
-        let rows = {
+        let mut rows = {
             plan.actions()
                 .indexed()
                 .map(|(index, _action)| {
@@ -825,8 +826,24 @@ impl PreparedPlanDisplay {
                 })
                 .collect::<HostResult<BTreeMap<_, _>>>()?
         };
+        for (index, operation) in plan.deferred_child_display_ops().indexed() {
+            rows.insert(
+                index,
+                build_detail_rows_by_instance(
+                    &operation.display_effect::<crate::resource::ModuleSource>(),
+                    Some(registry),
+                    detail,
+                    &historical,
+                    Some(explicit),
+                    provider,
+                    DetailComparisons::Planning(references),
+                )?,
+            );
+        }
         let protected_plan = plan.with_history(&historical);
+        let effects = crate::plan_tree::DisplayEffects::for_plan(&protected_plan);
         Ok(Self {
+            effects,
             plan: protected_plan,
             historical,
             detail,
@@ -846,6 +863,8 @@ impl PreparedPlanDisplay {
         PlanDisplay {
             plan: &self.plan,
             protected_plan: DisplayPlan::Borrowed(&self.plan),
+            effects: DisplayEffectList::Borrowed(&self.effects),
+            deferred_child_ops: self.plan.deferred_child_display_ops(),
             historical: &self.historical,
             other_changes,
             rows: DisplayRows::Prepared {
@@ -899,6 +918,8 @@ pub struct PlanDisplay<
 > {
     plan: &'a crate::classified_plan::ClassifiedPlan<S, V>,
     protected_plan: DisplayPlan<'a, S, V>,
+    effects: DisplayEffectList<'a, S, V>,
+    deferred_child_ops: crate::classified_plan::DeferredChildDisplayOps<'a, V>,
     historical: &'a HistoricalDisplayAttributes,
     other_changes: OtherChanges,
     rows: DisplayRows<'a>,
@@ -907,6 +928,11 @@ pub struct PlanDisplay<
 enum DisplayPlan<'a, S, V: crate::resource::PlanValueKind> {
     Borrowed(&'a crate::classified_plan::ClassifiedPlan<S, V>),
     Owned(Box<crate::classified_plan::ClassifiedPlan<S, V>>),
+}
+
+enum DisplayEffectList<'a, S, V: crate::resource::PlanValueKind> {
+    Borrowed(&'a crate::plan_tree::DisplayEffects<S, V>),
+    Owned(crate::plan_tree::DisplayEffects<S, V>),
 }
 
 enum DisplayRows<'a> {
@@ -1022,9 +1048,13 @@ impl<'a, S, V: crate::resource::PlanValueKind> PlanDisplay<'a, S, V> {
     where
         S: Clone,
     {
+        let protected_plan = plan.with_history(historical);
+        let effects = crate::plan_tree::DisplayEffects::for_plan(&protected_plan);
         Self {
             plan,
-            protected_plan: DisplayPlan::Owned(Box::new(plan.with_history(historical))),
+            protected_plan: DisplayPlan::Owned(Box::new(protected_plan)),
+            effects: DisplayEffectList::Owned(effects),
+            deferred_child_ops: plan.deferred_child_display_ops(),
             historical,
             other_changes,
             rows: DisplayRows::Build(comparisons),
@@ -1039,6 +1069,13 @@ impl<'a, S, V: crate::resource::PlanValueKind> PlanDisplay<'a, S, V> {
         match &self.protected_plan {
             DisplayPlan::Borrowed(plan) => plan,
             DisplayPlan::Owned(plan) => plan,
+        }
+    }
+
+    pub fn actions(&self) -> &crate::classified_plan::PlanActions<S, V> {
+        match &self.effects {
+            DisplayEffectList::Borrowed(effects) => effects.actions(),
+            DisplayEffectList::Owned(effects) => effects.actions(),
         }
     }
 
@@ -1074,9 +1111,17 @@ impl<'a, S, V: crate::resource::PlanValueKind> PlanDisplay<'a, S, V> {
             }
             DisplayRows::Build(comparisons) => *comparisons,
         };
-        let effect = self.plan.execution_action_effect(index).ok_or_else(|| {
-            crate::provider::HostError::invalid_input("plan has no effect at this index")
-        })?;
+        let child_effect = self
+            .deferred_child_ops
+            .get(index)
+            .map(crate::effect::DeferredChildOp::display_effect::<S>);
+        let effect = self
+            .plan
+            .execution_action_effect(index)
+            .or(child_effect.as_ref())
+            .ok_or_else(|| {
+                crate::provider::HostError::invalid_input("plan has no effect at this index")
+            })?;
         let replacement = self
             .plan
             .execution_plan()

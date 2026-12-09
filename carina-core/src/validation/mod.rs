@@ -8497,11 +8497,14 @@ pub fn resolve_file_type_exprs_best_effort<
     Ok(())
 }
 
+/// Resolve an export for a consumer without admitting a failed inference.
+/// Missing schema authority remains an explicit unchecked reason; inference
+/// errors belong to the upstream source and must be reported by discovery.
 pub fn resolve_export_static_type_for_consumer(
     static_type: ExportStaticType,
     config: &ProviderContext,
-) -> ConsumerExportStaticType {
-    match static_type {
+) -> Result<ConsumerExportStaticType, crate::static_type::InferenceError> {
+    let resolved = match static_type {
         ExportStaticType::Declared(type_expr) => {
             ConsumerExportStaticType::Declared(resolve_consumer_static_type(&type_expr, config))
         }
@@ -8514,10 +8517,18 @@ pub fn resolve_export_static_type_for_consumer(
             };
             ConsumerExportStaticType::Inferred(resolved)
         }
-        ExportStaticType::Inferred(StaticType::Unchecked(reason)) => {
-            ConsumerExportStaticType::Inferred(StaticType::Unchecked(reason.into()))
+        ExportStaticType::Inferred(StaticType::Unchecked(
+            crate::static_type::InferredUncheckedReason::NotInferable(reason),
+        )) => ConsumerExportStaticType::Inferred(StaticType::Unchecked(
+            ConsumerInferredUncheckedReason::NotInferable(reason),
+        )),
+        ExportStaticType::Inferred(StaticType::Unchecked(
+            crate::static_type::InferredUncheckedReason::InferenceFailed(error),
+        )) => {
+            return Err(error);
         }
-    }
+    };
+    Ok(resolved)
 }
 
 /// Return whether a merged configuration directory is a module definition.

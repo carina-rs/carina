@@ -1,13 +1,13 @@
 //! Helpers for executing import and state-only effects with user feedback.
 
 use crate::output_style::Colorize;
-use carina_core::effect::{Effect, resolve_import_identifier};
+use carina_core::effect::Effect;
 use carina_core::executor::{
     EffectFailureKind, ExecutionCheckpointSink, ExecutionObserver, ExecutionResult,
-    FailureEventContext, FailureReport, ProgressInfo,
+    FailureEventContext, FailureReport, ImportOutcome, ProgressInfo, execute_import,
 };
-use carina_core::provider::{HostProvider, ReadRequest};
-use carina_core::shutdown::{CleanupInterrupted, LoopShutdownPhase, LoopStep, ShutdownToken};
+use carina_core::provider::HostProvider;
+use carina_core::shutdown::ShutdownToken;
 
 /// Owns all result mutation for one import iteration and publishes at most one
 /// checkpoint when the iteration leaves scope, including through `continue`.
@@ -82,7 +82,6 @@ pub(crate) async fn execute_import_effects<S: Clone>(
     checkpoint_sink: &ExecutionCheckpointSink<S>,
     observer: &dyn ExecutionObserver<S>,
 ) {
-    let cleanup_loop = shutdown.cleanup_aware_loop();
     let completed_before_imports = result.success_count
         + result.failure_count()
         + result.partial_count
@@ -100,116 +99,32 @@ pub(crate) async fn execute_import_effects<S: Clone>(
             total,
         };
         if let Effect::Import { id, identifier } = effect {
-            let cleanup_wait = match cleanup_loop.step() {
-                LoopStep::Continue(wait) => wait,
-                LoopStep::Abandon => return,
-            };
-            match cleanup_wait.phase() {
-                LoopShutdownPhase::Running => {}
-                LoopShutdownPhase::Graceful => return,
-            }
             let mut iteration = ImportResultIteration::new(result, checkpoint_sink);
-
-            // carina#3329: retaining the identifier as a Value preserves every
-            // interpolation segment until resolution. Required upstream exports
-            // are checked at load; resolve_import_identifier requires the final
-            // concrete string before dispatching the import.
-            let identifier_proof = match identifier
-                .knowledge(&carina_core::resource::knowledge::KnowledgeContext::validation())
-                .map(|proof| proof.into_classification())
-                .map_err(carina_core::effect::ImportIdentifierError::knowledge_failure)
-                .and_then(carina_core::effect::require_import_value)
-                .and_then(|known| resolve_import_identifier(&known))
-            {
-                Ok(known) => known,
-                Err(e) => {
-                    record_import_failure(
-                        &mut iteration,
-                        observer,
-                        effect,
-                        EffectFailureKind::execution_with_context(
-                            format!("Import failed for {id}"),
-                            e,
-                        ),
-                        progress,
+            let outcome =
+                execute_import(id, identifier, provider, shutdown, |identifier_display| {
+                    println!(
+                        "  {} Importing {} (id: {})...",
+                        "<-".cyan(color_mode),
+                        id,
+                        identifier_display
                     );
-                    continue;
-                }
-            };
-            let applied_identifier = match carina_core::effect::applied_import_identifier(
-                &identifier_proof,
-            ) {
-                Ok(identifier) => identifier,
-                Err(error) => {
-                    record_import_failure(
-                        &mut iteration,
-                        observer,
-                        effect,
-                        EffectFailureKind::execution_with_context(
-                            format!(
-                                "Import failed for {id}: invalid provider identifier. Set import.id to the non-empty identifier used by the provider."
-                            ),
-                            error,
-                        ),
-                        progress,
-                    );
-                    continue;
-                }
-            };
-            let identifier_display = if carina_core::value::contains_secret(identifier) {
-                carina_core::resource::DiagnosticScope::Secret
-                    .path::<carina_core::resource::AbsoluteBindingAddress>(None)
-                    .to_dot_string()
-            } else {
-                applied_identifier.as_str().to_owned()
-            };
-            println!(
-                "  {} Importing {} (id: {})...",
-                "<-".cyan(color_mode),
-                id,
-                identifier_display
-            );
-            let read = provider.read(id, &applied_identifier, ReadRequest);
-            let read_result = match cleanup_wait.until_cleanup_priority(read).await {
-                CleanupInterrupted::Completed(result) => result,
-                CleanupInterrupted::Abandoned => return,
-            };
-            match read_result {
-                Ok(outcome) => {
-                    let state = outcome.into_state();
-                    if state.exists {
-                        println!("  {} Imported {}", "✓".green(color_mode), id);
-                        iteration.mutate(|result| {
-                            result.applied_states.insert(
-                                id.clone().into_inner(),
-                                carina_core::executor::Applied::Imported(state.to_snapshot()),
-                            );
-                            result.success_count += 1;
-                        });
-                    } else {
-                        record_import_failure(
-                            &mut iteration,
-                            observer,
-                            effect,
-                            EffectFailureKind::message(format!(
-                                "Import failed: resource {id} with id {identifier_display} not found"
-                            )),
-                            progress,
+                })
+                .await;
+            match outcome {
+                ImportOutcome::Imported(state) => {
+                    println!("  {} Imported {}", "✓".green(color_mode), id);
+                    iteration.mutate(|result| {
+                        result.applied_states.insert(
+                            id.clone().into_inner(),
+                            carina_core::executor::Applied::Imported(state),
                         );
-                    }
+                        result.success_count += 1;
+                    });
                 }
-                Err(e) => {
-                    record_import_failure(
-                        &mut iteration,
-                        observer,
-                        effect,
-                        EffectFailureKind::provider_with_context(
-                            format!("Import failed for {id}"),
-                            e,
-                        ),
-                        progress,
-                    );
+                ImportOutcome::Failed(failure) => {
+                    record_import_failure(&mut iteration, observer, effect, failure, progress);
                 }
+                ImportOutcome::Interrupted => return,
             }
         }
     }
@@ -275,7 +190,7 @@ pub(crate) fn execute_state_only_effects<S>(
     plan: &carina_core::plan::AdmittedPlan<S>,
 ) -> usize {
     let mut completed = 0;
-    for effect in plan.effects() {
+    for effect in plan.effects().iter() {
         if let Some(line) = format_state_only_effect_line(color_mode, effect) {
             println!("{}", line);
             completed += 1;

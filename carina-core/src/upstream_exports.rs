@@ -136,6 +136,7 @@ impl UpstreamDiscoveryContext<'_> {
 #[derive(Debug, Clone)]
 pub struct UpstreamSourceIdentity {
     binding: String,
+    source_path: std::path::PathBuf,
     source: ResolvedPath,
 }
 
@@ -146,6 +147,7 @@ impl UpstreamSourceIdentity {
     ) -> std::io::Result<Self> {
         Ok(Self {
             binding: upstream.binding.to_string(),
+            source_path: upstream.source.clone(),
             source: base.join_display(&base.persisted_path().display().join(&upstream.source))?,
         })
     }
@@ -171,7 +173,7 @@ impl UpstreamSourceIdentity {
                 message,
             }
         })?;
-        let surface = resolve_upstream_source_surface(&loaded, &self.source, context, schemas)?;
+        let surface = resolve_upstream_source_surface(&loaded, self, context, schemas)?;
         Ok(ResolvedUpstreamSource {
             identity: self.clone(),
             backend: loaded
@@ -190,10 +192,26 @@ impl UpstreamSourceIdentity {
 pub enum UpstreamSourceLoadError {
     #[error("upstream_state '{binding}': {message}")]
     Configuration { binding: String, message: String },
+    #[error("upstream_state `{binding}`: failed to parse source `{}`: {error}", source_path.display())]
+    Source {
+        binding: String,
+        source_path: std::path::PathBuf,
+        error: Box<UpstreamExportSourceError>,
+    },
     #[error(transparent)]
     Invariant(#[from] crate::parser::AnalysisTreeError),
     #[error(transparent)]
     Expansion(#[from] crate::resource::LeftoverPlaceholder),
+}
+
+impl UpstreamSourceLoadError {
+    /// The typed source error already included in this diagnostic's Display.
+    pub fn source_error(&self) -> Option<&UpstreamExportSourceError> {
+        match self {
+            Self::Source { error, .. } => Some(error),
+            Self::Configuration { .. } | Self::Invariant(_) | Self::Expansion(_) => None,
+        }
+    }
 }
 
 /// Identity, backend metadata, and admission surface from the same pinned source.
@@ -225,6 +243,7 @@ impl ResolvedUpstreamSource {
         Self {
             identity: UpstreamSourceIdentity {
                 binding: binding.into(),
+                source_path: std::path::PathBuf::from("."),
                 source: ResolvedPath::new(".").expect("fixture directory exists"),
             },
             backend: None,
@@ -242,25 +261,38 @@ struct SourceSurface {
 }
 
 /// Discover admission authority from an actual loader-owned source snapshot.
-/// Unavailable declarations preserve the unchecked policy without warnings.
+/// Failed inference rejects the source; unavailable declarations retain the
+/// existing unchecked policy without warnings.
 fn resolve_upstream_source_surface(
     loaded: &crate::config_loader::LoadedConfig,
-    source: &ResolvedPath,
+    identity: &UpstreamSourceIdentity,
     context: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &crate::schema::SchemaRegistry,
-) -> Result<SourceSurface, crate::parser::AnalysisTreeError> {
+) -> Result<SourceSurface, UpstreamSourceLoadError> {
     let Some(parsed) = loaded.upstream_export_source(context.catalog(), schemas) else {
         return Ok(SourceSurface { entries: None });
     };
     let entries = match resolve_upstream_exports_from_parsed(
         parsed,
-        source,
+        &identity.source,
         context,
         Some(schemas),
         &Default::default(),
     ) {
-        Err(UpstreamExportSourceError::Invariant(error)) => return Err(error),
-        result => result.ok(),
+        Ok(entries) => Some(entries),
+        Err(UpstreamExportSourceError::Invariant(error)) => return Err(error.into()),
+        Err(error @ UpstreamExportSourceError::Inference(_)) => {
+            return Err(UpstreamSourceLoadError::Source {
+                binding: identity.binding.clone(),
+                source_path: identity.source_path.clone(),
+                error: Box::new(error),
+            });
+        }
+        Err(
+            UpstreamExportSourceError::Unavailable(_)
+            | UpstreamExportSourceError::Boundaries(_)
+            | UpstreamExportSourceError::Module { .. },
+        ) => None,
     };
     Ok(SourceSurface { entries })
 }
@@ -493,6 +525,7 @@ pub struct UpstreamResolveFailure {
 enum UpstreamResolveCause {
     Message,
     Boundaries(Vec<crate::validation::ExportBoundaryError>),
+    Inference(Box<Located<crate::validation::inference::ExportInferenceFailure>>),
     Parse(std::sync::Arc<crate::config_loader::DirectoryParseFailure>),
     Module {
         base: std::path::PathBuf,
@@ -543,6 +576,20 @@ impl UpstreamResolveFailure {
             cause: UpstreamResolveCause::Parse(std::sync::Arc::new(error)),
         }
     }
+    fn inference(
+        binding: String,
+        source: std::path::PathBuf,
+        failure: Box<Located<crate::validation::inference::ExportInferenceFailure>>,
+    ) -> Self {
+        Self {
+            legacy: UpstreamResolveError {
+                binding,
+                source,
+                reason: String::new(),
+            },
+            cause: UpstreamResolveCause::Inference(failure),
+        }
+    }
     fn module(
         binding: String,
         source: std::path::PathBuf,
@@ -573,6 +620,14 @@ impl UpstreamResolveFailure {
             _ => None,
         }
     }
+    pub fn inference_failure(
+        &self,
+    ) -> Option<&Located<crate::validation::inference::ExportInferenceFailure>> {
+        match &self.cause {
+            UpstreamResolveCause::Inference(failure) => Some(failure),
+            _ => None,
+        }
+    }
     pub fn module_failure(
         &self,
     ) -> Option<(&std::path::Path, &crate::module_resolver::ModuleError)> {
@@ -588,9 +643,11 @@ impl UpstreamResolveFailure {
         let mut diagnostics = match &self.cause {
             UpstreamResolveCause::Parse(failure) => failure.diagnostics(),
             UpstreamResolveCause::Module { error, .. } => error.diagnostics(None),
-            UpstreamResolveCause::Message | UpstreamResolveCause::Boundaries(_) => {
+            UpstreamResolveCause::Message
+            | UpstreamResolveCause::Boundaries(_)
+            | UpstreamResolveCause::Inference(_) => {
                 return vec![ParseDiagnostic::Parser(ParserDiagnostic::new(
-                    self.legacy.to_string(),
+                    self.to_string(),
                     ParseDiagnosticLocation::Source {
                         file: None,
                         range: None,
@@ -618,6 +675,9 @@ impl UpstreamResolveFailure {
         if let UpstreamResolveCause::Module { error, .. } = &self.cause {
             self.legacy.reason = error.to_string();
         }
+        if let UpstreamResolveCause::Inference(failure) = &self.cause {
+            self.legacy.reason = failure.to_string();
+        }
         self.legacy
     }
 }
@@ -627,12 +687,15 @@ impl std::fmt::Display for UpstreamResolveFailure {
             UpstreamResolveCause::Module { error, .. } => {
                 self.legacy.fmt_reason(formatter, error.as_ref())
             }
+            UpstreamResolveCause::Inference(failure) => {
+                self.legacy.fmt_reason(formatter, failure.as_ref())
+            }
             _ => self.legacy.fmt(formatter),
         }
     }
 }
 // Display includes the complete cause with upstream context. Keep typed
-// causes in parse_failure/module_failure, not as duplicate rendered links.
+// causes in the failure accessors, not as duplicate rendered links.
 impl std::error::Error for UpstreamResolveFailure {}
 
 /// A reference in the downstream project whose field isn't declared by the
@@ -961,6 +1024,8 @@ pub enum UpstreamExportSourceError {
     },
     #[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))]
     Boundaries(Vec<crate::validation::ExportBoundaryError>),
+    #[error("{0}")]
+    Inference(Box<Located<crate::validation::inference::ExportInferenceFailure>>),
 }
 
 impl UpstreamExportSourceError {
@@ -975,6 +1040,7 @@ impl UpstreamExportSourceError {
                 UpstreamResolveFailure::module(binding, source, base, *error)
             }
             Self::Boundaries(errors) => UpstreamResolveFailure::boundaries(binding, source, errors),
+            Self::Inference(failure) => UpstreamResolveFailure::inference(binding, source, failure),
             Self::Invariant(_) => unreachable!("analysis invariants propagate separately"),
         }
     }
@@ -1069,31 +1135,43 @@ pub fn resolve_upstream_exports_from_parsed(
     }
     let entries: UpstreamExportEntries = match schemas {
         Some(s) => {
-            let inferred =
-                crate::validation::inference::apply_inference(parsed, s, config.catalog());
+            let inferred = crate::validation::inference::infer_upstream_export_params(
+                parsed,
+                s,
+                config.catalog(),
+            );
             if let Err(boundary_errors) =
-                crate::validation::validate_export_handle_boundaries(&inferred.export_params)
+                crate::validation::validate_export_handle_boundaries(inferred.parameters())
             {
                 return Err(UpstreamExportSourceError::Boundaries(boundary_errors));
             }
             inferred
-                .export_params
+                .into_parameters()
                 .into_iter()
                 .map(|e| {
-                    (
+                    let location = e.name_location().clone();
+                    let static_type = crate::validation::resolve_export_static_type_for_consumer(
+                        e.static_type,
+                        config.catalog(),
+                    )
+                    .map_err(|error| {
+                        UpstreamExportSourceError::Inference(Box::new(Located::new(
+                            location,
+                            crate::validation::inference::ExportInferenceFailure {
+                                name: e.name.clone(),
+                                error,
+                            },
+                        )))
+                    })?;
+                    Ok((
                         e.name,
                         UpstreamExportEntry {
-                            static_type: UpstreamExportType::Static(
-                                crate::validation::resolve_export_static_type_for_consumer(
-                                    e.static_type,
-                                    config.catalog(),
-                                ),
-                            ),
+                            static_type: UpstreamExportType::Static(static_type),
                             value: e.value.map(crate::resource::PublicValue::into_value),
                         },
-                    )
+                    ))
                 })
-                .collect()
+                .collect::<Result<_, UpstreamExportSourceError>>()?
         }
         // `schemas` is None (legacy entry point) — forward
         // the declared type unchanged. Note that without
@@ -2087,6 +2165,110 @@ mod tests {
     }
 
     #[test]
+    fn discovery_keeps_unavailable_consumer_schema_unchecked() {
+        let (context, _schemas) = round4_discovery_authority();
+        let (exports, errors) = round4_directory_discovery(
+            "let item = test.Item {}\nexports { out = item.identifier }\n",
+            &context,
+            &SchemaRegistry::new(),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(matches!(
+            &exports["ups"]["out"].static_type,
+            UpstreamExportType::Static(ExportStaticType::Inferred(StaticType::Unchecked(
+                crate::static_type::ConsumerInferredUncheckedReason::NotInferable(
+                    crate::static_type::NotInferableReason::SchemaUnavailable { binding }
+                )
+            ))) if binding == "item"
+        ));
+    }
+
+    #[test]
+    fn discovery_keeps_unavailable_function_return_schema_unchecked() {
+        let identity = crate::schema::TypeIdentity::from_schema_type("test", "types", "Count");
+        let owned = crate::parser::OwnedTypeIdentity::provider(
+            "test",
+            identity.clone(),
+            crate::schema::RefinedScalarKind::Int,
+        );
+        let mut catalog = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        catalog.custom_types = crate::parser::ProviderCustomTypes::loaded(
+            std::collections::HashSet::from([owned]),
+            Box::new(|_target, _value| Ok(())),
+        );
+        let upstream_context = LoadedProviderContext::for_test(catalog);
+        let mut upstream_schemas = SchemaRegistry::new();
+        upstream_schemas.insert(
+            "test",
+            PatternResourceSchema::new("Item")
+                .attribute(
+                    PatternAttributeSchema::optional(
+                        "count",
+                        PatternAttributeType::refined_int(Some(identity.clone()), None),
+                    )
+                    .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
+        let (directory, base) = round4_directory("exports {\n  from_function = typed(1)\n}\n");
+        let upstream = directory.path().join("upstream");
+        write_crn(&upstream, "providers.crn", "provider test {}\n");
+        write_crn(
+            &upstream,
+            "main.crn",
+            "fn typed(value: test.types.Count): test.types.Count { value }\n",
+        );
+        let consumer_context = ctx();
+        let consumer_schemas = SchemaRegistry::new();
+        for (context, schemas, has_provider) in [
+            (&upstream_context, &upstream_schemas, true),
+            (&consumer_context, &consumer_schemas, false),
+        ] {
+            let parsed = crate::config_loader::parse_directory_for_metadata(
+                &base,
+                context,
+                &Default::default(),
+                schemas,
+            )
+            .unwrap();
+            let tree = AnalysisTree::try_from_file(parsed.parsed()).unwrap();
+            let (exports, errors) =
+                crate::validation::deferred_types::with_session_for_test(context, |session| {
+                    resolve_upstream_exports_report(&base, &tree, session, Some(schemas)).unwrap()
+                });
+            assert!(errors.is_empty(), "has_provider={has_provider}: {errors:?}");
+            let static_type = &exports["ups"]["from_function"].static_type;
+            if has_provider {
+                assert_eq!(static_type.declared_known(), None);
+                let UpstreamExportType::Static(static_type) = static_type else {
+                    panic!("inference must run: {static_type:?}");
+                };
+                assert_eq!(
+                    static_type.known().map(ToString::to_string).as_deref(),
+                    Some("test.types.Count"),
+                );
+            } else {
+                assert!(
+                    matches!(
+                        static_type,
+                        UpstreamExportType::Static(ExportStaticType::Inferred(
+                            StaticType::Unchecked(
+                                crate::static_type::ConsumerInferredUncheckedReason::NotInferable(
+                                    crate::static_type::NotInferableReason::CustomTypeSchemaUnavailable {
+                                        identity: missing
+                                    }
+                                )
+                            )
+                        )) if missing == &identity
+                    ),
+                    "{static_type:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
     fn round4_discovery_reports_unknown_source_type_as_on_main() {
         let (context, schemas) = round4_discovery_authority();
         let (exports, errors) = round4_directory_discovery(
@@ -2388,33 +2570,110 @@ mod tests {
     }
 
     #[test]
-    fn resolve_upstream_exports_preserves_attached_inference_failure() {
+    fn upstream_source_load_error_displays_inference_failure_once() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("upstream");
         fs::create_dir(&source).unwrap();
-        fs::write(source.join("main.crn"), "exports {\n  x = [1, 'a']\n}\n").unwrap();
+        write_crn(&source, "main.crn", "let unused = 1\n");
+        write_crn(&source, "exports.crn", "exports {\n  x = [1, 'a']\n}\n");
+        let context = ctx();
+        let bootstrap = UpstreamBootstrapContext::from_runtime(&context);
+        let identity = UpstreamSourceIdentity::resolve(
+            &upstream("up", "upstream"),
+            &ResolvedPath::new(root.path()).unwrap(),
+        )
+        .unwrap();
+        let error = crate::validation::deferred_types::with_session_for_test(&context, |session| {
+            identity.load(&bootstrap, session, &SchemaRegistry::new())
+        })
+        .unwrap_err();
+        let rendered = error.to_string();
+        assert!(
+            rendered.starts_with("upstream_state `up`: failed to parse source `upstream`: "),
+            "{rendered}"
+        );
+        assert!(
+            rendered.ends_with(
+                "upstream/exports.crn:2:3: export 'x': type annotation required: collection element types disagree: `Int` vs `String`"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            std::error::Error::source(&error).is_none(),
+            "a chain renderer must not repeat the complete source diagnostic: {error:?}"
+        );
+        let UpstreamExportSourceError::Inference(failure) =
+            error.source_error().expect("typed source error")
+        else {
+            panic!("expected an inference failure: {error:?}");
+        };
+        assert_eq!(failure.name, "x");
+        assert!(matches!(
+            &failure.error,
+            crate::static_type::InferenceError::HeterogeneousCollection { .. }
+        ));
+    }
+
+    #[test]
+    fn resolve_upstream_exports_rejects_attached_inference_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("upstream");
+        fs::create_dir(&source).unwrap();
+        write_crn(&source, "main.crn", "let unused = 1\n");
+        write_crn(&source, "exports.crn", "exports {\n  x = [1, 'a']\n}\n");
 
         let (exports, errors) =
             crate::validation::deferred_types::with_session_for_test(&ctx(), |session| {
-                resolve_upstream_exports_with_schemas(
+                resolve_upstream_exports_context_report(
                     &crate::paths::ResolvedPath::new(root.path()).unwrap(),
                     &[upstream("up", "upstream")],
                     session,
                     Some(&SchemaRegistry::new()),
+                    &Default::default(),
                 )
                 .unwrap()
             });
 
-        assert!(errors.is_empty(), "unexpected resolve errors: {errors:?}");
-        let entry = &exports["up"]["x"];
+        assert!(!exports.contains_key("up"), "{exports:?}");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let failure = errors[0]
+            .inference_failure()
+            .expect("typed inference cause");
+        assert_eq!(failure.name, "x");
+        assert_eq!(failure.location().span().start_line(), 2);
+        assert_eq!(failure.location().span().start_column(), 3);
         assert!(matches!(
-            &entry.static_type,
-            UpstreamExportType::Static(ExportStaticType::Inferred(StaticType::Unchecked(
-                crate::static_type::ConsumerInferredUncheckedReason::InferenceFailed(
-                    crate::static_type::InferenceError::HeterogeneousCollection { .. }
-                )
-            )))
+            &failure.error,
+            crate::static_type::InferenceError::HeterogeneousCollection { .. }
         ));
+        // These displays already include their complete typed causes. A chain
+        // renderer must not append the export diagnostic or raw error again.
+        let source_error = UpstreamExportSourceError::Inference(Box::new(failure.clone()));
+        let mut rendered = source_error.to_string();
+        let mut source = std::error::Error::source(&source_error);
+        while let Some(cause) = source {
+            rendered.push_str(": ");
+            rendered.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        assert_eq!(rendered, source_error.to_string());
+        assert!(std::error::Error::source(failure.detail()).is_none());
+        let error = errors.into_iter().next().unwrap();
+        assert!(
+            error
+                .to_string()
+                .starts_with("upstream_state `up`: failed to parse source `upstream`: ")
+        );
+        let legacy = error.into_legacy();
+        assert_eq!(legacy.binding, "up");
+        assert_eq!(legacy.source, std::path::PathBuf::from("upstream"));
+        assert!(
+            legacy.reason.ends_with(
+                "upstream/exports.crn:2:3: export 'x': type annotation required: collection element types disagree: `Int` vs `String`"
+            ),
+            "{}",
+            legacy,
+        );
     }
 
     #[test]

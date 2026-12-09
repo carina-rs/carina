@@ -903,7 +903,8 @@ mod error_format_tests {
                             carina_core::parser::TypeExpr::Int,
                         ),
                         &context,
-                    ),
+                    )
+                    .unwrap(),
                 ),
                 value: None,
             },

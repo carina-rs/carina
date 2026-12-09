@@ -1020,7 +1020,7 @@ fn deferred_iterable_shape_preserves_non_iterable_scalar_type() {
 }
 
 #[test]
-fn consumer_resolution_is_distinct_from_parser_types_and_preserves_inference_failure() {
+fn consumer_resolution_is_distinct_from_parser_types_and_rejects_inference_failure() {
     use crate::parser::{
         ArgumentParameter, InferredExportParam, ResourceTypePath, ValidationBlock,
     };
@@ -1117,15 +1117,13 @@ fn consumer_resolution_is_distinct_from_parser_types_and_preserves_inference_fai
 
     assert!(matches!(
         resolved.next().expect("resolved inferred export"),
-        ConsumerExportStaticType::Inferred(StaticType::Unchecked(
+        Ok(ConsumerExportStaticType::Inferred(StaticType::Unchecked(
             ConsumerInferredUncheckedReason::UnnameableInConsumer(reason)
-        )) if reason.original() == &unknown
+        ))) if reason.original() == &unknown
     ));
     assert_eq!(
         resolved.next().expect("resolved failed export"),
-        ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::InferenceFailed(failure)
-        ))
+        Err(failure)
     );
 }
 
