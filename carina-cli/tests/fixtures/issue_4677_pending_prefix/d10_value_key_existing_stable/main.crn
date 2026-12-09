@@ -1,0 +1,5 @@
+let r = mock.test.resource {
+  name_prefix = "a-"
+  replacement_key = "k1"
+}
+let cs = for n in [r.name] { mock.test.resource { name = "c-${n}" } }

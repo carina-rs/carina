@@ -597,4 +597,19 @@ mod tests {
         let buffer = render_detail_row_to_buffer(&attribute, true);
         assert_row_background(&buffer, 0, "  name: 'plain'");
     }
+    #[test]
+    fn pending_prefix_detail_uses_shared_known_after_apply_rendering() {
+        let value: Value = serde_json::from_value(serde_json::json!({
+            "Unknown": { "PendingPrefixName": { "prefix": "a-" } }
+        }))
+        .unwrap();
+        let row = DetailRow::Attribute {
+            key: "name".to_owned(),
+            value: carina_core::value::render_fixture_value(&value),
+            ref_binding: None,
+            annotation: None,
+        };
+        let buffer = render_detail_row_to_buffer(&row, true);
+        assert_row_background(&buffer, 0, "  name: (known after apply)");
+    }
 }

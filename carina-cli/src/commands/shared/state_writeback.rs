@@ -8539,7 +8539,9 @@ mod stage4_unknown_err_tests {
                 reason,
                 context: SerializationContext::StateWriteback,
             } => {
-                let ApplyTimeUnknown::PendingReRead(pending) = *reason;
+                let ApplyTimeUnknown::PendingReRead(pending) = *reason else {
+                    panic!("expected reread unknown");
+                };
                 assert_eq!(pending, carina_core::resource::PendingReRead::not_found());
             }
             other => {

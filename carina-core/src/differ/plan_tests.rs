@@ -1578,12 +1578,9 @@ fn create_before_destroy_admits_prefix_backed_unique_name() {
     let Effect::Create(target) = &plan.effects()[metadata.create_idx] else {
         panic!("expected create");
     };
-    assert_eq!(
-        target.get_attr("bucket_name"),
-        Some(&Value::Concrete(ConcreteValue::String(
-            "my-app-abc12345".into()
-        )))
-    );
+    assert!(matches!(target.get_attr("bucket_name"),
+        Some(Value::Deferred(crate::resource::DeferredValue::Unknown(crate::resource::ApplyTimeUnknown::PendingPrefixName(pending))))
+            if pending.prefix() == "my-app-"));
     assert!(metadata.create_before_destroy);
 }
 

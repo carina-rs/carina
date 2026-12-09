@@ -310,7 +310,7 @@ pub fn resolve_replacement<S: Clone, P: PlanValueKind>(
     registry: &SchemaRegistry,
 ) -> Result<CheckedReplacement<ResolvedResource<S, P>>, CreateBeforeDestroyError> {
     let ReplacementRequest {
-        template: target,
+        template: mut target,
         deletes: old_instances,
         required_by,
         stage,
@@ -344,6 +344,19 @@ pub fn resolve_replacement<S: Clone, P: PlanValueKind>(
                 .into());
             }
             UniqueNameSpec::Attribute(attribute) => {
+                if stage != ReplacementStage::Continuation
+                    && let Some(prefix) = target.prefixes.get(attribute)
+                {
+                    let pending = crate::resource::PendingPrefixName::new(prefix.clone().into());
+                    let mut resource = target.as_inner().clone();
+                    resource.set_attr(
+                        attribute,
+                        Value::Deferred(crate::resource::DeferredValue::Unknown(
+                            crate::resource::ApplyTimeUnknown::PendingPrefixName(pending),
+                        )),
+                    );
+                    target = target.replace_inner(resource);
+                }
                 if stage != ReplacementStage::Continuation
                     && !target.prefixes.contains_key(attribute)
                     && let Some(Value::Concrete(ConcreteValue::String(value))) =
@@ -1376,6 +1389,32 @@ mod tests {
     }
 
     #[test]
+    fn pending_prefix_rotation_only_changes_the_unique_name_on_fresh_create_first() {
+        for create_first in [false, true] {
+            let mut request = fixture(create_first);
+            let mut raw = request.template.as_inner().clone();
+            raw.prefixes.insert("name".into(), "a-".into());
+            raw.prefixes.insert("comment".into(), "other-".into());
+            raw.set_attr("comment", string("other-fixed"));
+            request.template = request.template.replace_inner(raw);
+            let checked =
+                resolve_replacement(request, &registry(UniqueNameSpec::Attribute("name".into())))
+                    .unwrap();
+            let target = checked.into_request().template;
+            let name = serde_json::to_value(target.get_attr("name").unwrap()).unwrap();
+            assert_eq!(
+                name,
+                if create_first {
+                    serde_json::json!({"Unknown":{"PendingPrefixName":{"prefix":"a-"}}})
+                } else {
+                    serde_json::json!({"String":"stable"})
+                }
+            );
+            assert_eq!(target.get_attr("comment"), Some(&string("other-fixed")));
+        }
+    }
+
+    #[test]
     fn issue_4677_unchanged_plain_unique_name_is_a_typed_error() {
         let schemas = registry(UniqueNameSpec::Attribute("name".into()));
         let error: CreateBeforeDestroyError = resolve_replacement(fixture(true), &schemas)
@@ -1529,7 +1568,13 @@ mod tests {
             let target = request.target().clone();
             let checked = resolve_replacement(request, &schemas).unwrap();
             assert!(checked.is_create_first());
-            assert_eq!(checked.target(), &target);
+            let mut expected = serde_json::to_value(&target).unwrap();
+            if prefix {
+                expected["attributes"]["name"] = serde_json::json!({
+                    "Unknown": {"PendingPrefixName": {"prefix": "stable-"}}
+                });
+            }
+            assert_eq!(serde_json::to_value(checked.target()).unwrap(), expected);
         }
     }
 
@@ -2548,7 +2593,13 @@ mod tests {
             let target = request.target().clone();
             let checked = resolve_replacement(request, &schemas).unwrap();
             assert!(checked.is_create_first());
-            assert_eq!(checked.target(), &target);
+            let mut expected = serde_json::to_value(&target).unwrap();
+            if prefix {
+                expected["attributes"]["name"] = serde_json::json!({
+                    "Unknown": {"PendingPrefixName": {"prefix": "prefix-"}}
+                });
+            }
+            assert_eq!(serde_json::to_value(checked.target()).unwrap(), expected);
         }
     }
 

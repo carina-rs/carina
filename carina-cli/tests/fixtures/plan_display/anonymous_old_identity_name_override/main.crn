@@ -1,6 +1,6 @@
 provider test {}
 
 test.test.Widget {
-  external_name = "stable"
+  external_name = "stable-replacement"
   legacy_token  = "shared"
 }

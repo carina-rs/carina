@@ -23,7 +23,7 @@ use crate::document::DiagnosticDocument as Document;
 use crate::position;
 use carina_core::identifier::{
     CanonicalAttributeValues, CanonicalResource, PrefixCanonicalized, ResourceProjection,
-    SuffixSource, canonicalize_file_prefixes,
+    canonicalize_file_prefixes,
 };
 use carina_core::parser::{ParseError, ParseErrorLeaf, ProviderConfig, SourceSpan, WarningKind};
 use carina_core::paths::PathIdentity;
@@ -2458,8 +2458,7 @@ impl DiagnosticRun<'_> {
                     }
                 }
             }
-            let canonical_pre_expansion =
-                canonicalize_file_prefixes(admission_file, &self.schemas, SuffixSource::Preview);
+            let canonical_pre_expansion = canonicalize_file_prefixes(admission_file, &self.schemas);
             let pre_expansion_configuration =
                 canonical_pre_expansion.judge(self.provider_context.catalog());
             let expression_report = pre_expansion_configuration.judged().report();
@@ -2540,9 +2539,8 @@ impl DiagnosticRun<'_> {
                 (None, Some(_graph)) => Default::default(),
                 (None, None) => Default::default(),
             };
-            let expanded_canonical = expanded_graph.map(|graph| {
-                canonicalize_file_prefixes(graph.clone(), &self.schemas, SuffixSource::Preview)
-            });
+            let expanded_canonical = expanded_graph
+                .map(|graph| canonicalize_file_prefixes(graph.clone(), &self.schemas));
             let expanded_configuration = expanded_canonical
                 .as_ref()
                 .map(|graph| graph.judge(self.provider_context.catalog()));

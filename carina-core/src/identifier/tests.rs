@@ -2840,7 +2840,7 @@ fn test_generate_random_suffix_format() {
 }
 
 #[test]
-fn test_resolve_attr_prefixes_extracts_prefix_and_generates_name() {
+fn test_resolve_attr_prefixes_extracts_prefix_and_defers_name() {
     let mut resource = Resource::with_provider("awscc", "s3.Bucket", "test-bucket", None);
     resource.set_attr(
         "bucket_name_prefix".to_string(),
@@ -2858,13 +2858,10 @@ fn test_resolve_attr_prefixes_extracts_prefix_and_generates_name() {
     // bucket_name_prefix should be removed
     assert!(!resources[0].attributes.contains_key("bucket_name_prefix"));
 
-    // bucket_name should be generated with the prefix
-    let bucket_name = match resources[0].get_attr("bucket_name").unwrap() {
-        Value::Concrete(ConcreteValue::String(s)) => s.clone(),
-        _ => panic!("expected String"),
-    };
-    assert!(bucket_name.expose_plaintext().starts_with("my-app-"));
-    assert_eq!(bucket_name.expose_plaintext().len(), "my-app-".len() + 8); // prefix + 8 hex chars
+    // Canonicalization retains only the prefix, with no allocated suffix.
+    assert!(matches!(resources[0].get_attr("bucket_name"),
+        Some(Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(pending))))
+            if pending.prefix() == "my-app-"));
 
     // prefixes map should have the entry
     assert_eq!(
@@ -2946,7 +2943,9 @@ fn test_reconcile_prefixed_names_reuses_state_name_when_prefix_matches() {
         .insert("bucket_name".to_string(), "my-app-".to_string());
     resource.set_attr(
         "bucket_name".to_string(),
-        Value::Concrete(ConcreteValue::String("my-app-temporary".into())),
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+            crate::resource::PendingPrefixName::new("my-app-".into()),
+        ))),
     );
 
     let mut resources = vec![resource];
@@ -2972,14 +2971,16 @@ fn test_reconcile_prefixed_names_reuses_state_name_when_prefix_matches() {
 }
 
 #[test]
-fn test_reconcile_prefixed_names_generates_new_name_when_prefix_changes() {
+fn test_reconcile_prefixed_names_keeps_pending_when_prefix_changes() {
     let mut resource = Resource::with_provider("awscc", "s3.Bucket", "test-bucket", None);
     resource
         .prefixes
         .insert("bucket_name".to_string(), "new-prefix-".to_string());
     resource.set_attr(
         "bucket_name".to_string(),
-        Value::Concrete(ConcreteValue::String("new-prefix-abcd1234".into())),
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+            crate::resource::PendingPrefixName::new("new-prefix-".into()),
+        ))),
     );
 
     let mut resources = vec![resource];
@@ -2995,36 +2996,32 @@ fn test_reconcile_prefixed_names_generates_new_name_when_prefix_changes() {
         })
     });
 
-    // Should keep the newly generated name since prefix changed
-    assert_eq!(
-        resources[0].get_attr("bucket_name"),
-        Some(&Value::Concrete(ConcreteValue::String(
-            "new-prefix-abcd1234".into()
-        )))
-    );
+    // The pending creation intent survives reconciliation.
+    assert!(matches!(resources[0].get_attr("bucket_name"),
+        Some(Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(pending))))
+            if pending.prefix() == "new-prefix-"));
 }
 
 #[test]
-fn test_reconcile_prefixed_names_keeps_generated_name_when_no_state() {
+fn test_reconcile_prefixed_names_keeps_pending_when_no_state() {
     let mut resource = Resource::with_provider("awscc", "s3.Bucket", "test-bucket", None);
     resource
         .prefixes
         .insert("bucket_name".to_string(), "my-app-".to_string());
     resource.set_attr(
         "bucket_name".to_string(),
-        Value::Concrete(ConcreteValue::String("my-app-abcd1234".into())),
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+            crate::resource::PendingPrefixName::new("my-app-".into()),
+        ))),
     );
 
     let mut resources = vec![resource];
     reconcile_prefixed_names(&mut resources, &|_provider, _resource_type, _name| None);
 
-    // No state, so keep the generated name
-    assert_eq!(
-        resources[0].get_attr("bucket_name"),
-        Some(&Value::Concrete(ConcreteValue::String(
-            "my-app-abcd1234".into()
-        )))
-    );
+    // The pending creation intent survives reconciliation.
+    assert!(matches!(resources[0].get_attr("bucket_name"),
+        Some(Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(pending))))
+            if pending.prefix() == "my-app-"));
 }
 
 #[test]

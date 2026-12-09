@@ -12,7 +12,7 @@ pub use diagnostics::{
 pub use prefix::{
     AwaitingPrefixArguments, CanonicalAnalysisTree, CanonicalAttributeValues, CanonicalResource,
     DeferredPrefixPublication, MatchedResourceProjection, ModuleResolvedFileRead, PrefixAdmitted,
-    PrefixCanonicalized, PrefixFileRead, PrefixObligations, ResourceProjection, SuffixSource,
+    PrefixCanonicalized, PrefixFileRead, PrefixObligations, ResourceProjection,
     canonicalize_file_prefixes,
 };
 pub(crate) use prefix::{CanonicalSchemaInputs, CanonicalSchemaResource};
@@ -1848,7 +1848,7 @@ pub fn resolve_attr_prefix_findings<
     file: &mut crate::parser::File<X, P, T, D, B>,
     registry: &SchemaRegistry,
 ) -> PrefixFindings {
-    prefix::resolve_file(file, registry, SuffixSource::Random)
+    prefix::resolve_file(file, registry)
 }
 
 /// State information needed for prefix reconciliation.
@@ -1871,8 +1871,8 @@ pub enum PrefixStateValue {
 /// Reconcile prefixed names with existing state.
 ///
 /// For resources that have prefixes and a matching entry in state (same prefix),
-/// reuses the existing name from state instead of the temporarily generated one.
-/// If the prefix has changed or there's no state match, keeps the new generated name.
+/// reuses the existing name from state instead of pending creation intent.
+/// If the prefix has changed or there's no state match, keeps the pending name.
 pub fn reconcile_prefixed_names(
     resources: &mut [Resource],
     find_state: &dyn Fn(&str, &str, &str) -> Option<PrefixStateInfo>,
@@ -2042,6 +2042,9 @@ fn deterministic_value_string<P: crate::resource::ValueKind, B: BindingAddress>(
             use crate::resource::ApplyTimeUnknown;
             // Variant labels feed identity hashes; keep them stable across Rust renames.
             match reason {
+                ApplyTimeUnknown::PendingPrefixName(pending) => {
+                    format!("Unknown(PendingPrefixName({:?}))", pending.prefix())
+                }
                 ApplyTimeUnknown::PendingReRead(pending) => match pending.reason() {
                     crate::resource::ReReadReason::Incomplete { detail } => {
                         format!("Unknown(PendingReRead(Incomplete({:?})))", detail.as_str())

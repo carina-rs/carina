@@ -888,7 +888,7 @@ fn snapshot_anonymous_create_only_rekey() {
 }
 
 #[test]
-fn anonymous_old_identity_name_override_is_a_pure_move() {
+fn anonymous_old_identity_adopted_name_override_is_a_pure_move() {
     let runtime = crate::test_support::TestCommandRuntime::new();
 
     let fixture = build_plan_from_fixture_name(&runtime, "anonymous_old_identity_name_override")
@@ -3743,4 +3743,25 @@ fn issue_4418_error_snapshot(fixture: &str) {
     );
     println!("{fixture}: {output}");
     insta::assert_snapshot!(fixture, output);
+}
+
+#[test]
+fn snapshot_pending_prefix_name() {
+    let color_mode = crate::output_style::ColorMode::Plain;
+    let (plan, schemas, moved) = build_plan_from_fixture(color_mode, "pending_prefix_name");
+    let output = strip_ansi(&format_plan(
+        color_mode,
+        &plan,
+        DetailLevel::Full,
+        &HashMap::new(),
+        Some(&schemas),
+        &moved,
+        &[],
+        &[],
+        None,
+        None,
+    ));
+    assert!(output.contains("name: (known after apply)"), "{output}");
+    assert!(output.contains("comment: r.name"), "{output}");
+    insta::assert_snapshot!(output);
 }

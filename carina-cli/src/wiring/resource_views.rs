@@ -107,11 +107,7 @@ impl<'s, E> ParserCanonicalResourcePair<'s, E> {
     ) -> Self {
         let (parsed, unresolved) = pair.into_parts();
         Self {
-            parsed: carina_core::identifier::canonicalize_file_prefixes(
-                parsed,
-                schemas,
-                carina_core::identifier::SuffixSource::Random,
-            ),
+            parsed: carina_core::identifier::canonicalize_file_prefixes(parsed, schemas),
             unresolved,
         }
     }
@@ -183,11 +179,7 @@ impl<'s, E> ParserCanonicalResourcePair<'s, E> {
         schemas: &'s SchemaRegistry,
     ) -> Self {
         Self {
-            parsed: carina_core::identifier::canonicalize_file_prefixes(
-                parsed,
-                schemas,
-                carina_core::identifier::SuffixSource::Random,
-            ),
+            parsed: carina_core::identifier::canonicalize_file_prefixes(parsed, schemas),
             unresolved,
         }
     }
@@ -373,7 +365,7 @@ impl<E> CanonicalResourcePair<E> {
         sort_resources_by_dependencies(&self.parsed.resources)
     }
 
-    /// Reconcile generated prefix values against state while retaining the
+    /// Reconcile pending prefix values against state while retaining the
     /// resolver-owned evaluated file.
     pub fn reconcile_prefixed_names(
         &mut self,
@@ -404,7 +396,7 @@ impl<E> CanonicalResourcePair<E> {
     }
 
     /// Rebuild prefix-owned desired values from the post-hydration current
-    /// snapshot. Restoring the generated fallback before overlaying current
+    /// snapshot. Restoring the pending fallback before overlaying current
     /// or persisted state guarantees that clearing a marker cannot retain an
     /// unknown that came from the earlier identity pass, while an omitted
     /// readback still reuses the stored generated name.

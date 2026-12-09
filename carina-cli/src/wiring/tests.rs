@@ -10889,7 +10889,7 @@ async fn data_source_replacement_loop_monotone_cascade_needs_three_candidates() 
     let observed = replacement_read_plan(
         r#"
 provider mock {}
-let r = mock.test.resource { name = "a" replacement_key = "k2" comment = "1" }
+let r = mock.test.resource { name = "a2" replacement_key = "k2" comment = "1" }
 let q = read mock.iam.Roles { name_regex = r.identifier }
 let s = mock.test.resource { name = "s" replacement_key = q.names[0] }
 let q3 = read mock.iam.Roles { name_regex = s.identifier }
@@ -11004,7 +11004,7 @@ async fn data_source_replacement_loop_discards_expansion_children_and_retains_ap
     let observed = replacement_read_plan(
         r#"
 provider mock {}
-let r = mock.test.resource { name = "a" replacement_key = "k2" comment = "1" }
+let r = mock.test.resource { name = "a2" replacement_key = "k2" comment = "1" }
 let q = read mock.iam.Roles { name_regex = r.identifier }
 let children = for (_, item) in q.names {
   mock.test.resource { name = "child-${item}" }
@@ -11801,8 +11801,8 @@ fn paired_name_resolution_retains_post_alias_prefix_changes_in_owned_file() {
     assert!(!resource.attributes.contains_key("name_prefix"));
     assert!(matches!(
         resource.attributes.get("name"),
-        Some(Value::Concrete(ConcreteValue::String(name)))
-            if name.expose_plaintext().starts_with("owned-")
+        Some(Value::Deferred(DeferredValue::Unknown(carina_core::resource::ApplyTimeUnknown::PendingPrefixName(pending))))
+            if pending.prefix() == "owned-"
     ));
 }
 
@@ -16517,7 +16517,6 @@ fn settlement_loaded_validation_report_cannot_hide_pending_evidence() {
             result: Ok(carina_core::identifier::canonicalize_file_prefixes(
                 Default::default(),
                 &schemas,
-                carina_core::identifier::SuffixSource::Preview,
             )),
             authored_inputs: authored.authored_inputs().unwrap().clone(),
             warnings: Vec::new(),

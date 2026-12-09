@@ -29,8 +29,8 @@ use crate::resolver::resolve_ref_value;
 #[cfg(test)]
 use crate::resource::Resource;
 use crate::resource::{
-    AbsoluteBindingAddress, ConcreteValue, Current, DataSource, DeferredValue, DiagnosticPath,
-    DiagnosticScope, ReferencePath, ResourceId, SnapshotState as State, Value,
+    AbsoluteBindingAddress, ApplyTimeUnknown, ConcreteValue, Current, DataSource, DeferredValue,
+    DiagnosticPath, DiagnosticScope, ReferencePath, ResourceId, SnapshotState as State, Value,
 };
 use crate::value::{SerializationContext, SerializationError};
 
@@ -218,7 +218,7 @@ pub(super) async fn resolve_resource<S: Clone>(
             for (key, expr) in &source.attributes {
                 let resolved_value = resolve_ref_value(expr, bindings, context.type_checks())
                     .map_err(EffectFailureKind::execution)?;
-                assert_known_attribute(&resolved_value, key, bindings)
+                assert_resolved_write_attribute(&resolved_value, key, bindings)
                     .map_err(|error| EffectFailureKind::Execution { error })?;
                 resolved.attributes.insert(key.clone(), resolved_value);
             }
@@ -245,7 +245,7 @@ pub(super) async fn resolve_resource<S: Clone>(
                     .unwrap_or(target_expr);
                 let resolved_value = resolve_ref_value(expr, bindings, context.type_checks())
                     .map_err(EffectFailureKind::execution)?;
-                assert_known_attribute(&resolved_value, key, bindings)
+                assert_resolved_write_attribute(&resolved_value, key, bindings)
                     .map_err(|error| EffectFailureKind::Execution { error })?;
                 if resolves_at_apply {
                     validation_attributes.insert(key.clone(), resolved_value.clone());
@@ -266,7 +266,7 @@ pub(super) async fn resolve_resource<S: Clone>(
                 let resolved_value =
                     resolve_ref_value(source_expr, bindings, context.type_checks())
                         .map_err(EffectFailureKind::execution)?;
-                assert_known_attribute(&resolved_value, key, bindings)
+                assert_resolved_write_attribute(&resolved_value, key, bindings)
                     .map_err(|error| EffectFailureKind::Execution { error })?;
                 if authored_requires_resolution(
                     source_expr
@@ -408,6 +408,20 @@ fn knowledge_attribute_diagnostic(
         attribute: attribute.to_owned(),
         error,
     })
+}
+
+// Reference resolution must finish before resource preparation. A direct
+// producer intent waits for the mandatory materialization inside that boundary;
+// all other deferred inputs still fail the existing knowledge check here.
+fn assert_resolved_write_attribute(
+    value: &Value,
+    attribute_key: &str,
+    bindings: &ResolvedBindings,
+) -> Result<(), ReportedError> {
+    match value {
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(_))) => Ok(()),
+        _ => assert_known_attribute(value, attribute_key, bindings),
+    }
 }
 
 fn assert_known_attribute(

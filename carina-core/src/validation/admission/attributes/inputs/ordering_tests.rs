@@ -294,11 +294,7 @@ fn projected_attributes_take_resource_order_without_authored_authority() {
         "mock.test.resource { name_prefix = 'prefix-' zulu_knob = 'z' alpha_knob = 'a' }",
     );
     let schemas = schemas();
-    let parsed = carina_core::identifier::canonicalize_file_prefixes(
-        parsed,
-        &schemas,
-        carina_core::identifier::SuffixSource::Preview,
-    );
+    let parsed = carina_core::identifier::canonicalize_file_prefixes(parsed, &schemas);
     let config = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
     let loaded = parsed.judge(&config);
     let tree = loaded.analysis_tree().unwrap();
@@ -323,5 +319,12 @@ fn projected_attributes_take_resource_order_without_authored_authority() {
             .collect::<Vec<_>>(),
         resource.attributes().keys().cloned().collect::<Vec<_>>()
     );
-    assert_eq!(inputs.value("name"), resource.attributes().get("name"));
+    assert_eq!(
+        serde_json::to_value(inputs.value("name")).unwrap(),
+        serde_json::to_value(resource.attributes().get("name")).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(inputs.value("name").unwrap()).unwrap(),
+        serde_json::json!({"Unknown":{"PendingPrefixName":{"prefix":"prefix-"}}})
+    );
 }

@@ -10651,7 +10651,9 @@ mod plan_serialization_error_tests {
                 reason,
                 context: _context,
             } => {
-                let ApplyTimeUnknown::PendingReRead(pending) = *reason;
+                let ApplyTimeUnknown::PendingReRead(pending) = *reason else {
+                    panic!("expected PendingReRead");
+                };
                 assert_eq!(pending, carina_core::resource::PendingReRead::not_found());
             }
             other => panic!("expected UnknownNotAllowed/PendingReRead, got: {other:?}"),

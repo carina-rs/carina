@@ -3006,11 +3006,7 @@ fn round2_plain_reference_skips_expression_callback() {
         "let source = mock.Source {}\nlet sink = mock.Sink { input = source.output }",
     )
     .unwrap();
-    let canonical = crate::identifier::canonicalize_file_prefixes(
-        parsed,
-        &schemas,
-        crate::identifier::SuffixSource::Preview,
-    );
+    let canonical = crate::identifier::canonicalize_file_prefixes(parsed, &schemas);
     let judged = canonical.judge(&config);
     let tree = judged.analysis_tree().unwrap();
     let resource = tree

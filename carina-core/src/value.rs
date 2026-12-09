@@ -327,6 +327,7 @@ impl std::error::Error for SecretRehydrationSiteError {}
 impl std::fmt::Display for ApplyTimeUnknown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ApplyTimeUnknown::PendingPrefixName(_) => f.write_str("name is known after apply"),
             ApplyTimeUnknown::PendingReRead(pending) => pending.fmt(f),
         }
     }
@@ -351,6 +352,7 @@ impl std::fmt::Display for crate::resource::PendingReRead {
 /// Render an `ApplyTimeUnknown` to its plan-display string.
 pub fn render_unknown(reason: &ApplyTimeUnknown) -> String {
     match reason {
+        ApplyTimeUnknown::PendingPrefixName(_) => "(known after apply)".to_owned(),
         ApplyTimeUnknown::PendingReRead(pending) => match pending.reason() {
             crate::resource::ReReadReason::Incomplete { detail } => {
                 format!("(unknown until next refresh: read after apply was incomplete — {detail})")
@@ -3513,6 +3515,9 @@ pub fn rehydrate_secret_entry<P: PlaceholderKind>(
 
 pub fn redact_secrets_in_value(value: &Value) -> Result<SnapshotValue, SerializationError> {
     match value {
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(_))) => {
+            redact_secrets_only(value)
+        }
         Value::Deferred(DeferredValue::Unknown(reason)) => {
             Err(SerializationError::UnknownNotAllowed {
                 reason: Box::new(reason.clone()),
@@ -15306,5 +15311,62 @@ const RAW_OBSERVATION_MASKERS_API: () = ();
 impl From<crate::resource::SecretInPublicPosition> for SecretRehydrationSiteError {
     fn from(error: crate::resource::SecretInPublicPosition) -> Self {
         Self::new("public expression", error.into())
+    }
+}
+
+#[cfg(test)]
+mod pending_prefix_tests {
+    use super::*;
+    use crate::resource::knowledge::{KnowledgeContext, KnownValue};
+
+    #[test]
+    fn pending_prefix_saved_redaction_keeps_intent_without_allocation() {
+        let wire = serde_json::json!({
+            "Unknown": { "PendingPrefixName": { "prefix": "a-" } }
+        });
+        let value: Value = serde_json::from_value(wire.clone()).unwrap();
+        let saved = redact_secrets_in_value(&value).unwrap();
+        assert_eq!(serde_json::to_value(&saved).unwrap(), wire);
+        assert!(PersistedValue::encode_provider_value(&saved, None).is_err());
+    }
+
+    #[test]
+    fn pending_cannot_enter_crud_or_state_payload() {
+        let value: Value = serde_json::from_value(serde_json::json!({
+            "Unknown": { "PendingPrefixName": { "prefix": "a-" } }
+        }))
+        .expect("saved pending prefix leaf");
+        assert!(
+            KnownValue::from_apply(
+                value
+                    .knowledge(&KnowledgeContext::apply(
+                        &crate::binding_index::ResolvedBindings::default()
+                    ))
+                    .unwrap()
+            )
+            .is_err()
+        );
+        assert!(value_to_json(&value).is_err());
+        assert!(PersistedValue::encode_provider_value(&value, None).is_err());
+        assert_eq!(format_value(&value), "(known after apply)");
+        assert_eq!(
+            serde_json::to_value(&value).unwrap(),
+            serde_json::json!({
+                "Unknown": { "PendingPrefixName": { "prefix": "a-" } }
+            })
+        );
+    }
+}
+
+#[cfg(test)]
+mod pending_prefix_wire_tests {
+    #[test]
+    fn pending_prefix_decode_rejects_empty_or_extra_fields() {
+        for wire in [
+            serde_json::json!({"prefix":""}),
+            serde_json::json!({"prefix":"a-", "suffix":"already-issued"}),
+        ] {
+            assert!(serde_json::from_value::<crate::resource::PendingPrefixName>(wire).is_err());
+        }
     }
 }

@@ -1,0 +1,17 @@
+---
+source: carina-cli/src/plan_snapshot_tests.rs
+expression: output
+---
+Execution Plan:
+
+  + mock.test.resource r
+      name: (known after apply)
+      replacement_key: 'k1'
+      identifier: (known after apply)
+        │
+        └─ + mock.test.resource mock_test_resource_07e00db6
+              comment: r.name
+              name: 'd'
+              identifier: (known after apply)
+
+Plan: 2 to add, 0 to change, 0 to destroy.

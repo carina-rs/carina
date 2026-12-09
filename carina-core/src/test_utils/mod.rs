@@ -39,12 +39,7 @@ where
             B,
         >,
 {
-    crate::identifier::canonicalize_file_prefixes(
-        parsed.clone(),
-        schemas,
-        crate::identifier::SuffixSource::Preview,
-    )
-    .judge(context)
+    crate::identifier::canonicalize_file_prefixes(parsed.clone(), schemas).judge(context)
 }
 
 /// Observe authored coverage using the same witnessed request as production.
@@ -107,7 +102,6 @@ pub fn admit_resource_attribute_report<
         schema,
         &id,
         attributes.clone(),
-        crate::identifier::SuffixSource::Preview,
     ) {
         Ok(values) => values,
         Err(errors) => {

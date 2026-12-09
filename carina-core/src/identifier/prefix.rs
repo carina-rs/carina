@@ -5,7 +5,7 @@ use super::RejectedPrefixValues;
 use super::{
     AttributePrefixRejection, AttributePrefixRejectionReason, DeferredPrefixDependencies,
     DeferredPrefixFinding, PrefixDependency, PrefixDependencyKind, PrefixFindings,
-    ResourcePrefixSource, generate_random_suffix, prefix_companion_attribute,
+    ResourcePrefixSource, prefix_companion_attribute,
 };
 use crate::parser::retained::JudgedFile;
 use crate::parser::{
@@ -24,20 +24,6 @@ use indexmap::IndexMap;
 pub use read::{ModuleResolvedFileRead, PrefixFileRead};
 use std::ops::Deref;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SuffixSource {
-    Random,
-    Preview,
-}
-impl SuffixSource {
-    fn suffix(self) -> String {
-        match self {
-            Self::Random => generate_random_suffix(),
-            Self::Preview => "00000000".to_owned(),
-        }
-    }
-}
-
 /// An immutable file and the exact registered catalog that canonicalized it.
 /// Only the canonicalizer and its concrete phase transitions can produce this.
 /// A raw clone's tree cannot authorize admission:
@@ -51,10 +37,10 @@ impl SuffixSource {
 /// ```
 /// The witness cannot outlive the catalog that authorized its keys:
 /// ```compile_fail,E0515
-/// use carina_core::{identifier::{canonicalize_file_prefixes, PrefixCanonicalized, SuffixSource}, parser::ParsedFile, schema::SchemaRegistry};
+/// use carina_core::{identifier::{canonicalize_file_prefixes, PrefixCanonicalized}, parser::ParsedFile, schema::SchemaRegistry};
 /// fn escape(file: ParsedFile) -> PrefixCanonicalized<'static, ParsedFile> {
 ///     let schemas = SchemaRegistry::new();
-///     canonicalize_file_prefixes(file, &schemas, SuffixSource::Preview)
+///     canonicalize_file_prefixes(file, &schemas)
 /// }
 /// ```
 /// The inner judgement cannot be detached from its canonicalization witness:
@@ -76,10 +62,10 @@ impl SuffixSource {
 /// ```
 /// Read views cannot be cloned into a file and canonicalized against another catalog:
 /// ```compile_fail,E0308
-/// use carina_core::{identifier::{PrefixCanonicalized, canonicalize_file_prefixes, SuffixSource}, parser::{retained::JudgedFile, ParsedExportParam, ParsedDeferredForPhase}, resource::{ParserPlaceholder, RelativeBindingName}, schema::SchemaRegistry};
+/// use carina_core::{identifier::{PrefixCanonicalized, canonicalize_file_prefixes}, parser::{retained::JudgedFile, ParsedExportParam, ParsedDeferredForPhase}, resource::{ParserPlaceholder, RelativeBindingName}, schema::SchemaRegistry};
 /// type Judged<'s> = JudgedFile<'s, ParsedExportParam, ParsedDeferredForPhase<ParserPlaceholder, RelativeBindingName>>;
 /// fn reroute(wrapper: &PrefixCanonicalized<'_, Judged<'_>>, other: &SchemaRegistry) {
-///     let _ = canonicalize_file_prefixes(wrapper.parsed().clone(), other, SuffixSource::Preview);
+///     let _ = canonicalize_file_prefixes(wrapper.parsed().clone(), other);
 /// }
 /// ```
 #[derive(Clone)]
@@ -487,9 +473,9 @@ impl<F: std::fmt::Debug> std::fmt::Debug for PrefixCanonicalized<'_, F> {
 /// ```
 /// The publication cannot outlive its canonical analysis:
 /// ```compile_fail,E0515
-/// use carina_core::{identifier::{canonicalize_file_prefixes, DeferredPrefixPublication, SuffixSource}, parser::ParsedFile, schema::SchemaRegistry};
+/// use carina_core::{identifier::{canonicalize_file_prefixes, DeferredPrefixPublication}, parser::ParsedFile, schema::SchemaRegistry};
 /// fn leak<'s>(file: ParsedFile, schemas: &'s SchemaRegistry) -> DeferredPrefixPublication<'s> {
-///     let canonical = canonicalize_file_prefixes(file, schemas, SuffixSource::Preview);
+///     let canonical = canonicalize_file_prefixes(file, schemas);
 ///     canonical.deferred_prefix_publication()
 /// }
 /// ```
@@ -538,9 +524,8 @@ pub fn canonicalize_file_prefixes<
 >(
     mut file: File<X, P, T, D, B>,
     schemas: &'s SchemaRegistry,
-    suffix: SuffixSource,
 ) -> PrefixCanonicalized<'s, File<X, P, T, D, B>> {
-    let (judgements, visits) = canonicalize_in_place(&mut file, schemas, suffix);
+    let (judgements, visits) = canonicalize_in_place(&mut file, schemas);
     PrefixCanonicalized {
         file,
         schemas,
@@ -558,7 +543,6 @@ fn canonicalize_in_place<
 >(
     file: &mut File<X, P, T, D, B>,
     schemas: &SchemaRegistry,
-    suffix: SuffixSource,
 ) -> (PrefixJudgements, Vec<OwnerVisit>) {
     let mut judgements = PrefixJudgements::default();
     let mut visits = Vec::new();
@@ -607,14 +591,7 @@ fn canonicalize_in_place<
     for (index, resource) in file.resources.iter_mut().enumerate() {
         record(
             OwnerAddress::Resource(index),
-            resolve_resource(
-                resource,
-                schemas,
-                suffix,
-                expressions,
-                variables,
-                &references,
-            ),
+            resolve_resource(resource, schemas, expressions, variables, &references),
         );
     }
     // Reads never generate names. Deferred-for templates retain their existing
@@ -665,14 +642,9 @@ fn canonicalize_in_place<
     for (conditional, deferred) in file.deferred_module_ifs.iter_mut().enumerate() {
         for (branch, body) in deferred.branches_mut().enumerate() {
             let findings = match body {
-                crate::parser::DeferredIfBody::Resource(resource) => resolve_resource(
-                    resource,
-                    schemas,
-                    suffix,
-                    expressions,
-                    variables,
-                    &references,
-                ),
+                crate::parser::DeferredIfBody::Resource(resource) => {
+                    resolve_resource(resource, schemas, expressions, variables, &references)
+                }
                 crate::parser::DeferredIfBody::DataSource(_) => PrefixJudgements::default(),
                 crate::parser::DeferredIfBody::ModuleCall(_) => continue,
             };
@@ -969,7 +941,7 @@ where
         }
     }
     /// Project ordinary values onto this owner's canonical keys. Generated
-    /// values retain their producer's projection, including its prefix suffix.
+    /// values retain their producer's projection, including pending prefix intent.
     /// A projection cannot introduce keys or restore consumed companions.
     /// Exact same-phase instance addresses include their binding address. When
     /// only the merged view materialized a loop, its unique per-file deferred
@@ -1047,8 +1019,7 @@ where
         }
     }
     /// Test projections share the owner's recognizer and metadata.
-    /// This projection uses the deterministic preview suffix (`00000000`),
-    /// and must not supply the CLI's generated resource names.
+    /// This projection keeps the same pending intent without allocating a name.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn with_values(
         &self,
@@ -1080,7 +1051,6 @@ where
                 }),
             },
             values.clone(),
-            SuffixSource::Preview,
         )
     }
 }
@@ -1307,15 +1277,14 @@ pub(super) fn resolve_file<
 >(
     file: &mut File<X, P, T, D, B>,
     schemas: &SchemaRegistry,
-    suffix: SuffixSource,
 ) -> PrefixFindings {
-    canonicalize_in_place(file, schemas, suffix).0.findings
+    canonicalize_in_place(file, schemas).0.findings
 }
 
 fn resolve_resource<P: PlaceholderKind, B: BindingAddress>(
     resource: &mut Resource<ModuleSource, P, B>,
     schemas: &SchemaRegistry,
-    suffix: SuffixSource,
+
     expressions: &crate::parser::retained::Expressions<B>,
     variables: &IndexMap<String, crate::resource::PublicValue<P, B>>,
     references: &PrefixReferenceMetadata<B>,
@@ -1339,7 +1308,6 @@ fn resolve_resource<P: PlaceholderKind, B: BindingAddress>(
             loop_iterable: None,
             legacy_argument_loop: false,
         },
-        suffix,
     );
     for rewrite in rewrites {
         resource.declaration.rename_attribute_path(
@@ -1365,9 +1333,8 @@ fn canonicalize_prefix_values<P: PlaceholderKind, B: BindingAddress>(
     schema: OwnerBoundResourceSchema<'_>,
     source: PrefixSource<'_, P, B>,
     mut values: IndexMap<String, Value<P, B>>,
-    suffix: SuffixSource,
 ) -> Result<CanonicalAttributeValues<P, B>, RejectedPrefixValues> {
-    let (_rewrites, judgements) = rewrite_prefix_values(&mut values, schema, source, suffix);
+    let (_rewrites, judgements) = rewrite_prefix_values(&mut values, schema, source);
     let mut rejections = judgements.findings.rejections.into_iter();
     if let Some(first) = rejections.next() {
         return Err(RejectedPrefixValues {
@@ -1390,7 +1357,6 @@ pub(crate) fn canonicalize_fixture_prefix_values<P: PlaceholderKind, B: BindingA
     schema: OwnerBoundResourceSchema<'_>,
     id: &ResourceId,
     values: IndexMap<String, Value<P, B>>,
-    suffix: SuffixSource,
 ) -> Result<CanonicalAttributeValues<P, B>, RejectedPrefixValues> {
     canonicalize_prefix_values(
         schema,
@@ -1408,7 +1374,6 @@ pub(crate) fn canonicalize_fixture_prefix_values<P: PlaceholderKind, B: BindingA
             legacy_argument_loop: false,
         },
         values,
-        suffix,
     )
 }
 
@@ -1714,7 +1679,6 @@ fn rewrite_prefix_values<P: PlaceholderKind, V: PlaceholderKind, B: BindingAddre
     values: &mut IndexMap<String, Value<P, B>>,
     bound: OwnerBoundResourceSchema<'_>,
     source: PrefixSource<'_, V, B>,
-    suffix: SuffixSource,
 ) -> (Vec<PrefixRewrite>, PrefixJudgements) {
     let schema = bound.schema().as_schema();
     if schema.kind != SchemaKind::Resource {
@@ -1760,13 +1724,13 @@ fn rewrite_prefix_values<P: PlaceholderKind, V: PlaceholderKind, B: BindingAddre
             continue;
         }
         values.shift_remove(&authored);
-        let generated = ValueString::derived_from(
-            format!("{}{}", prefix.expose_plaintext(), suffix.suffix()),
-            [&prefix],
-        );
         values.insert(
             base.clone(),
-            Value::Concrete(ConcreteValue::String(generated)),
+            Value::Deferred(crate::resource::DeferredValue::Unknown(
+                crate::resource::ApplyTimeUnknown::PendingPrefixName(
+                    crate::resource::PendingPrefixName::new(prefix.clone()),
+                ),
+            )),
         );
         rewrites.push(PrefixRewrite {
             base,
@@ -2434,8 +2398,7 @@ mod tests {
             "let src = mock.Sink { name = 'source' }\nmock.Sink { name_prefix = src.identifier }",
         )
         .unwrap();
-        let canonical =
-            canonicalize_file_prefixes(parsed, &schemas, SuffixSource::Preview).judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(&context);
         let tree = canonical.analysis_tree().unwrap();
         let owner = tree.resources().last().unwrap();
         let values = owner.values();
@@ -2488,8 +2451,7 @@ mod tests {
             "let src = mock.Sink { name = 'source' }\nmock.Sink { name_prefix = src.identifier }",
         )
         .unwrap();
-        let canonical =
-            canonicalize_file_prefixes(parsed, &schemas, SuffixSource::Preview).judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(&context);
         let bindings = canonical.parsed().binding_index(&context);
         crate::validation::deferred_types::with_session_for_test(&context, |session| {
             let mut run = crate::validation::ConversionValidation::<std::convert::Infallible>::new(
@@ -2522,8 +2484,7 @@ mod tests {
             "arguments { prefix: String }\nmock.Sink { name_prefix = prefix }",
         )
         .unwrap();
-        let canonical =
-            canonicalize_file_prefixes(parsed, &schemas, SuffixSource::Preview).judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(&context);
         let tree = canonical.analysis_tree().unwrap();
         let values = tree.resources().next().unwrap().values();
         assert!(values.awaiting.awaits_base("name"));
@@ -2555,8 +2516,7 @@ mod tests {
             "let src = mock.Sink { name = 'source' }\nmock.Sink { name_prefix = src.identifier }",
         )
         .unwrap();
-        let canonical =
-            canonicalize_file_prefixes(parsed, &schemas, SuffixSource::Preview).judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(&context);
         let tree = canonical.analysis_tree().unwrap();
         let values = tree.resources().last().unwrap().values();
         assert!(values.awaiting.awaits_base("name"));
@@ -2572,8 +2532,7 @@ mod tests {
         )
         .unwrap();
         let source = AnalysisTree::try_from_file(&parsed).unwrap();
-        let canonical = canonicalize_file_prefixes(parsed.clone(), &schemas, SuffixSource::Preview)
-            .judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed.clone(), &schemas).judge(&context);
         let tree = canonical.analysis_tree().unwrap();
         let ResourceProjection::Matched(projected) =
             tree.resources().last().unwrap().project_values(&source)
@@ -2592,7 +2551,7 @@ mod tests {
             "let src = mock.Sink { name = 'source' }\nmock.Sink { name_prefix = src.identifier }",
         )
         .unwrap();
-        let canonical = canonicalize_file_prefixes(parsed, &schemas, SuffixSource::Preview);
+        let canonical = canonicalize_file_prefixes(parsed, &schemas);
         let mut inputs = canonical.schema_validation_resources().unwrap();
         let CanonicalSchemaResource::Resource(_, Some((_, values))) =
             inputs.resources.pop().unwrap()
@@ -2632,8 +2591,7 @@ mod tests {
             "let src = mock.Sink { name = 'source' }\nmock.Sink { name = 'sink' }\n",
         )
         .unwrap();
-        let canonical =
-            canonicalize_file_prefixes(file, &schemas, SuffixSource::Preview).judge(&context);
+        let canonical = canonicalize_file_prefixes(file, &schemas).judge(&context);
         let tree = canonical.analysis_tree().unwrap();
         let result = tree
             .resources()
@@ -2683,8 +2641,7 @@ mod tests {
             "let src = mock.Sink { name = 'source' }\nmock.Sink { name = 'sink' }\n",
         )
         .unwrap();
-        let canonical =
-            canonicalize_file_prefixes(file, &schemas, SuffixSource::Preview).judge(&context);
+        let canonical = canonicalize_file_prefixes(file, &schemas).judge(&context);
         let tree = canonical.analysis_tree().unwrap();
         let owner = tree.resources().last().unwrap();
         let rejected = owner
@@ -2722,8 +2679,7 @@ mod tests {
         let file = crate::parser::parse_and_resolve(
             "let src = mock.Sink { name = 'source' }\nlet p = src.identifier\nmock.Sink { name = 'sink' }\n",
         ).unwrap();
-        let canonical =
-            canonicalize_file_prefixes(file, &schemas, SuffixSource::Preview).judge(&context);
+        let canonical = canonicalize_file_prefixes(file, &schemas).judge(&context);
         let tree = canonical.analysis_tree().unwrap();
         let resource = tree.resources().last().unwrap();
         let values = resource
@@ -2755,8 +2711,7 @@ mod tests {
                 "let src = mock.Sink {{ name = 'source' }}\nlet p = src.generated\nmock.Sink {{ name_prefix = {value} }}\n"
             ))
             .unwrap();
-            let canonical =
-                canonicalize_file_prefixes(parsed, &schemas, SuffixSource::Preview).judge(&context);
+            let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(&context);
             assert_eq!(canonical.deferred_findings().len(), 1);
             let error = &canonical.deferred_findings()[0];
             assert!(canonical.rejections().is_empty());
@@ -2812,7 +2767,6 @@ mod tests {
                     binding: scope.resolve(crate::resource::RelativeBindingName::new("p")),
                 }),
             )]),
-            SuffixSource::Preview,
         )
         .unwrap();
         let errors = values.deferred_findings();
@@ -2828,8 +2782,7 @@ mod tests {
         let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
         let schemas = schemas();
         let file = crate::parser::parse_and_resolve("mock.Sink { name = 'sink' }\n").unwrap();
-        let canonical =
-            canonicalize_file_prefixes(file, &schemas, SuffixSource::Preview).judge(&context);
+        let canonical = canonicalize_file_prefixes(file, &schemas).judge(&context);
         let tree = canonical.analysis_tree().unwrap();
         let values = tree
             .resources()
@@ -2855,8 +2808,7 @@ mod tests {
         let schemas = schemas();
         let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
         let parsed = crate::parser::parse_and_resolve("mock.Sink { name_prefix = 'ok' }").unwrap();
-        let canonical =
-            canonicalize_file_prefixes(parsed, &schemas, SuffixSource::Preview).judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(&context);
         let read = canonical.parsed();
         assert!(read.resources[0].attributes.contains_key("name"));
         assert!(!read.resources[0].attributes.contains_key("name_prefix"));
@@ -2898,7 +2850,7 @@ mod tests {
         let unvisited = parsed.resources.pop().unwrap(); // allow: direct — fixture test inspection
         let location = unvisited.declaration.location().unwrap().clone();
         assert_eq!(location.span().start_line(), 2);
-        let mut canonical = canonicalize_file_prefixes(parsed, &schemas, SuffixSource::Preview);
+        let mut canonical = canonicalize_file_prefixes(parsed, &schemas);
         canonical.file.resources.push(unvisited);
         let judged = canonical.judge(&context);
         let error = match judged.analysis_tree() {
@@ -3012,7 +2964,7 @@ mod tests {
         let schemas = schemas();
         let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
         let parsed = crate::parser::parse_and_resolve("mock.Sink { name_prefix = 'ok' }").unwrap();
-        let canonical = canonicalize_file_prefixes(parsed, &schemas, SuffixSource::Preview);
+        let canonical = canonicalize_file_prefixes(parsed, &schemas);
         assert!(
             std::ptr::eq(canonical.schemas(), &schemas),
             "the witness must borrow the caller's catalog"
@@ -3050,8 +3002,7 @@ mod tests {
         let merged = crate::config_loader::parse_directory(&root, &context)
             .unwrap()
             .into_parsed();
-        let canonical =
-            canonicalize_file_prefixes(merged, &schemas, SuffixSource::Preview).judge(&context);
+        let canonical = canonicalize_file_prefixes(merged, &schemas).judge(&context);
         let owners = canonical.analysis_tree().unwrap();
         let owner = owners
             .resources()
@@ -3081,8 +3032,7 @@ mod tests {
             "let sinks = for item in ['a', 'b'] { mock.Sink { name = item } }\n",
         )
         .unwrap();
-        let canonical = canonicalize_file_prefixes(parsed.clone(), &schemas, SuffixSource::Preview)
-            .judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed.clone(), &schemas).judge(&context);
         let owners = canonical.analysis_tree().unwrap();
         let source = AnalysisTree::try_from_file(&parsed).unwrap();
         assert_eq!(owners.resources().count(), 2);
@@ -3106,8 +3056,7 @@ mod tests {
         let schemas = schemas();
         let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
         let parsed = crate::parser::parse_and_resolve("mock.Sink { name = 'folded' }").unwrap();
-        let canonical =
-            canonicalize_file_prefixes(parsed, &schemas, SuffixSource::Preview).judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(&context);
         let owners = canonical.analysis_tree().unwrap();
         let owner = owners.resources().next().unwrap();
         let source = crate::parser::parse_file(
@@ -3128,8 +3077,7 @@ mod tests {
         let schemas = schemas();
         let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
         let parsed = crate::parser::parse_and_resolve("mock.Sink { name = 'folded' }").unwrap();
-        let canonical = canonicalize_file_prefixes(parsed.clone(), &schemas, SuffixSource::Preview)
-            .judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed.clone(), &schemas).judge(&context);
         let owners = canonical.analysis_tree().unwrap();
         let owner = owners.resources().next().unwrap();
         let mut source = parsed;
@@ -3159,8 +3107,7 @@ mod tests {
         let merged = crate::config_loader::parse_directory(&root, &context)
             .unwrap()
             .into_parsed();
-        let canonical =
-            canonicalize_file_prefixes(merged, &schemas, SuffixSource::Preview).judge(&context);
+        let canonical = canonicalize_file_prefixes(merged, &schemas).judge(&context);
         let owners = canonical.analysis_tree().unwrap();
         assert_eq!(owners.resources().count(), 2);
         let source = crate::parser::parse_file(source, &path, &context).unwrap();
@@ -3183,7 +3130,7 @@ mod tests {
     }
 
     #[test]
-    fn prefix_canonicalization_preview_retains_authored_reference_slot() {
+    fn prefix_canonicalization_pending_retains_authored_reference_slot() {
         let schemas = schemas();
         let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
         let parsed = crate::parser::parse_and_resolve(
@@ -3198,16 +3145,15 @@ mod tests {
             .unwrap()
             .authored_slot("name_prefix")
             .unwrap();
-        let canonical = canonicalize_file_prefixes(parsed, &schemas, SuffixSource::Preview);
+        let canonical = canonicalize_file_prefixes(parsed, &schemas);
         assert!(canonical.rejections().is_empty());
         assert!(canonical.deferred_findings().is_empty());
         let judged = canonical.judge(&context);
         let tree = judged.analysis_tree().unwrap();
         let owner = tree.resources().next().unwrap();
-        assert_eq!(
-            owner.attributes()["name"],
-            Value::Concrete(ConcreteValue::String("lit00000000".into()))
-        );
+        assert!(matches!(&owner.attributes()["name"],
+            Value::Deferred(crate::resource::DeferredValue::Unknown(crate::resource::ApplyTimeUnknown::PendingPrefixName(pending)))
+                if pending.prefix() == "lit"));
         assert!(!owner.attributes().contains_key("name_prefix"));
         let slot = owner.authored_slot("name_prefix").unwrap();
         assert_eq!(slot.occurrence(), original_slot.occurrence());
@@ -3235,28 +3181,31 @@ mod tests {
                 panic!("per-file source must match")
             }
         };
-        assert_eq!(projected["name"], owner.attributes()["name"]);
+        assert_eq!(
+            serde_json::to_value(&projected["name"]).unwrap(),
+            serde_json::to_value(&owner.attributes()["name"]).unwrap()
+        );
         assert_eq!(projected["other"], reference);
         assert_eq!(projected.len(), 2);
         assert!(!projected.contains_key("name_prefix"));
         assert!(!projected.contains_key("foreign"));
         let again = canonical.judge(&context);
         assert_eq!(
-            again.file().resources[0].attributes,
-            judged.file().resources[0].attributes
+            serde_json::to_value(&again.file().resources[0].attributes).unwrap(),
+            serde_json::to_value(&judged.file().resources[0].attributes).unwrap()
         );
     }
 
     #[test]
-    fn prefix_canonicalization_random_and_preview_have_equivalent_provenance() {
+    fn prefix_canonicalization_repeated_calls_have_equivalent_pending_provenance() {
         let schemas = schemas();
         let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
         let parsed = crate::parser::parse_and_resolve(
             "let p = 'lit'\nlet sink = mock.Sink { name_prefix = p }\n",
         )
         .unwrap();
-        let cli = canonicalize_file_prefixes(parsed.clone(), &schemas, SuffixSource::Random);
-        let lsp = canonicalize_file_prefixes(parsed, &schemas, SuffixSource::Preview);
+        let cli = canonicalize_file_prefixes(parsed.clone(), &schemas);
+        let lsp = canonicalize_file_prefixes(parsed, &schemas);
         let cli = cli.judge(&context);
         let lsp = lsp.judge(&context);
         let cli_tree = cli.analysis_tree().unwrap();
@@ -3301,19 +3250,12 @@ mod tests {
             cli_owner.attribute_assignment_location("name"),
             lsp_owner.attribute_assignment_location("name")
         );
-        // The generated value alone differs: both suffix sources have eight lowercase hex characters.
+        // Both callers retain exactly the same pending source and allocate nothing.
         for owner in [cli_owner, lsp_owner] {
             let values = owner.attributes();
-            let Value::Concrete(ConcreteValue::String(generated)) = &values["name"] else {
-                panic!("generated string");
-            };
-            let suffix = generated.expose_plaintext().strip_prefix("lit").unwrap();
-            assert_eq!(suffix.len(), 8);
-            assert!(
-                suffix
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            );
+            assert!(matches!(&values["name"],
+                Value::Deferred(crate::resource::DeferredValue::Unknown(crate::resource::ApplyTimeUnknown::PendingPrefixName(pending)))
+                    if pending.prefix() == "lit"));
         }
         let inputs =
             crate::validation::admission::attributes::ResourceAttributeInputs::for_resource(
@@ -3355,17 +3297,16 @@ mod tests {
             "mock.Sink { name_prefix = '' }\nmock.Sink { name_prefix = 'ok' }\n",
         )
         .unwrap();
-        let canonical = canonicalize_file_prefixes(parsed, &schemas, SuffixSource::Preview);
+        let canonical = canonicalize_file_prefixes(parsed, &schemas);
         assert_eq!(canonical.rejections().len(), 1);
         let judged = canonical.judge(&context);
         let tree = judged.analysis_tree().unwrap();
         assert_eq!(tree.project_resource_refs().count(), 2);
         let owners = tree.resources().collect::<Vec<_>>();
         assert_eq!(owners.len(), 1);
-        assert_eq!(
-            owners[0].attributes()["name"],
-            Value::Concrete(ConcreteValue::String("ok00000000".into()))
-        );
+        assert!(matches!(&owners[0].attributes()["name"],
+            Value::Deferred(crate::resource::DeferredValue::Unknown(crate::resource::ApplyTimeUnknown::PendingPrefixName(pending)))
+                if pending.prefix() == "ok"));
     }
     #[test]
     fn prefix_canonicalization_keeps_raw_project_walk_scope() {
@@ -3421,7 +3362,7 @@ mod tests {
                 .validate()
                 .unwrap(),
         );
-        let canonical = canonicalize_file_prefixes(parsed.clone(), &schemas, SuffixSource::Preview);
+        let canonical = canonicalize_file_prefixes(parsed.clone(), &schemas);
         let judged = canonical.judge(&context);
         let tree = judged.analysis_tree().unwrap();
         assert_eq!(

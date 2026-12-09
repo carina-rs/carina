@@ -1734,3 +1734,11 @@ let r = mock.test.resource { name = "b" replacement_key = "k2" comment = "new" }
         checks.finish("replace_chained_read_errors_are_held");
     }
 }
+
+#[test]
+fn issue_4677_t4_plain_module_consumer_e1() {
+    issue_4677_e1(
+        "t4_plain_module_consumer_e1",
+        "mock.test.resource.d refers to it",
+    );
+}

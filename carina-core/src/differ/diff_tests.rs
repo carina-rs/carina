@@ -1347,6 +1347,8 @@ fn replace_carries_create_before_destroy_directives() {
             Value::Concrete(ConcreteValue::String("10.1.0.0/16".into())),
         );
     resource.directives.create_before_destroy = true;
+    // Settled E1 requires prefix provenance for an unchanged unique name.
+    resource.prefixes.insert("name".into(), "my-vpc-".into());
 
     let resources = vec![resource];
 
@@ -1401,9 +1403,16 @@ fn replace_carries_create_before_destroy_directives() {
         &[],
     );
 
+    assert!(!plan.has_errors(), "{:?}", plan.errors());
     assert_eq!(plan.effects().len(), 2);
     let metadata = replacement_metadata(&plan, &ResourceId::with_identity("ec2.Vpc", "my-vpc"));
     assert!(metadata.create_before_destroy);
+    let Effect::Create(target) = &plan.effects()[metadata.create_idx] else {
+        panic!("expected create")
+    };
+    assert!(matches!(target.get_attr("name"),
+        Some(Value::Deferred(crate::resource::DeferredValue::Unknown(crate::resource::ApplyTimeUnknown::PendingPrefixName(pending))))
+            if pending.prefix() == "my-vpc-"));
     assert_eq!(
         &metadata.changed_create_only[..],
         &["cidr_block".to_string()]

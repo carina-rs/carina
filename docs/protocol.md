@@ -180,8 +180,18 @@ replacement cascades. Empty reference maps are omitted. It also stores child
 moves and imports in their deferred template’s `takeovers` payload, rather than
 as independently executable effects.
 Format 51 removes generated replacement names from display metadata and saved
-replacement inputs. Create-first replacements retain their authored names and
-are rejected when an unchanged unique name would collide with the old instance.
+replacement inputs. An unfixed prefix name is encoded as
+`{"Unknown":{"PendingPrefixName":{"prefix":"a-"}}}` with its prefix provenance.
+Plans display `(known after apply)` and retain consumer references. Saving or
+decoding a plan allocates no name. Final write preparation generates the name
+once and retains the concrete request and writeback together. Create-first
+replacement rotates only the schema's unique-name attribute when it has prefix
+provenance; same-prefix delete-first replacement reuses the stored name.
+An unchanged plain unique name is rejected when it would collide with the old
+instance. An in-memory prepared request retains its issued name for retries and
+continuations. ID-less in-flight persistence does not retain ordinary public
+request attributes, so a resend after a process restart prepares a new prefix
+name; format 51 adds no durable name reservation.
 Format-50 and older plans must be regenerated; their version gate fails
 before payload decoding or fingerprint verification.
 
@@ -437,7 +447,8 @@ request, rejecting any obligation that remains unresolved.
 
 Finalized plans expose only classified desired write sites. Predicate evaluation
 requires an applicable rule bound to such a site; arbitrary strings and state
-values cannot invoke it. Replacement checks see the authored replacement name.
+values cannot invoke it. Replacement checks see authored name inputs, including
+pending prefix intent; final dispatch checks the generated concrete name.
 Plan normalization and dispatch share the host default-tag merge, and authored
 validation reuses that same merge before checking desired inputs. Diagnostics
 name only the attribute, code and reason, including for secret values.

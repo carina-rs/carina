@@ -4030,11 +4030,7 @@ pub(crate) fn resolve_file_names_with_ctx<
         .err()
         .map(block_name_errors)
         .unwrap_or_default();
-    let canonical = carina_core::identifier::canonicalize_file_prefixes(
-        parsed,
-        ctx.schemas(),
-        carina_core::identifier::SuffixSource::Random,
-    );
+    let canonical = carina_core::identifier::canonicalize_file_prefixes(parsed, ctx.schemas());
     errors.extend(
         canonical
             .rejections()

@@ -19,7 +19,7 @@ use crate::parser::{
     WaitBinding,
 };
 use crate::resource::{
-    AbsoluteBindingAddress, AccessMissPolicy, ApplyTimeUnknown, AuthoredDataSource as DataSource,
+    AbsoluteBindingAddress, AccessMissPolicy, AuthoredDataSource as DataSource,
     AuthoredDeferredValue as DeferredValue, AuthoredResource as Resource, AuthoredValue as Value,
     BindingAddress, ConcreteValue, LegacyLoopAddress, LoopSlot, ModuleInstanceScope, ModuleSource,
     ParserPlaceholder, PathSegment, PlaceholderKind, ResourceId, ResourceIdentity,
@@ -1741,7 +1741,7 @@ fn source_argument_name<B: BindingAddress, C: BindingAddress>(
                 }
                 | DeferredValue::Access(_)
                 | DeferredValue::Secret(_)
-                | DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(_))
+                | DeferredValue::Unknown(_)
                 | DeferredValue::Placeholder(
                     ParserPlaceholder::FnParam { name: _ }
                     | ParserPlaceholder::ModuleArgument {
@@ -2097,7 +2097,7 @@ fn authored_value_reference_path(value: &Value) -> Option<crate::resource::Autho
             }
             | DeferredValue::Access(_)
             | DeferredValue::Secret(_)
-            | DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(_))
+            | DeferredValue::Unknown(_)
             | DeferredValue::Placeholder(
                 ParserPlaceholder::FnParam { name: _ }
                 | ParserPlaceholder::ModuleArgument {
@@ -2237,7 +2237,7 @@ pub(crate) fn module_parameter_postfix<B: BindingAddress>(
                     source_line: _,
                 }
                 | DeferredValue::Secret(_)
-                | DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(_))
+                | DeferredValue::Unknown(_)
                 | DeferredValue::Placeholder(
                     ParserPlaceholder::FnParam { name: _ }
                     | ParserPlaceholder::ModuleArgument {
@@ -3672,7 +3672,7 @@ fn expand_module_composition(
                             }
                             | DeferredValue::Access(_)
                             | DeferredValue::Secret(_)
-                            | DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(_))
+                            | DeferredValue::Unknown(_)
                             | DeferredValue::Placeholder(
                                 ParserPlaceholder::FnParam { name: _ }
                                 | ParserPlaceholder::FnLocal { name: _ }

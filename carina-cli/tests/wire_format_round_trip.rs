@@ -338,6 +338,42 @@ fn current_saved_plan_dependency_addresses_keep_module_prefixes() {
     );
 }
 
+#[test]
+fn current_saved_plan_pending_prefix_and_consumer_reference_round_trip() {
+    let fixture = current_plan_fixture(include_str!(
+        "fixtures/issue_4677_pending_prefix/pending.v51.plan.json"
+    ));
+    let wire = assert_json_value_round_trip::<PlanFile>(&fixture);
+    assert_eq!(wire["version"], 51);
+    let marker = serde_json::json!({"Unknown":{"PendingPrefixName":{"prefix":"a-"}}});
+    let reference = serde_json::json!({"ResourceRef":{"path":{"binding":"r","attribute":"name"}}});
+    assert_eq!(
+        wire["plan"]["effects"][0]["Create"]["attributes"]["name"],
+        marker
+    );
+    assert_eq!(
+        wire["plan"]["effects"][0]["Create"]["prefixes"]["name"],
+        "a-"
+    );
+    assert_eq!(
+        wire["plan"]["effects"][1]["Create"]["attributes"]["comment"],
+        reference
+    );
+    assert_eq!(wire["sorted_resources"][0]["attributes"]["name"], marker);
+    assert_eq!(
+        wire["sorted_resources"][1]["attributes"]["comment"],
+        reference
+    );
+    assert_eq!(
+        wire["unresolved_resources"][0]["attributes"]["name_prefix"],
+        serde_json::json!({"String":"a-"})
+    );
+    assert_eq!(
+        wire["unresolved_resources"][1]["attributes"]["comment"],
+        reference
+    );
+}
+
 fn json_dependency_identities(value: &Value) -> BTreeSet<String> {
     value
         .as_array()

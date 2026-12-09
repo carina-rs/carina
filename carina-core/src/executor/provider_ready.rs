@@ -1190,12 +1190,29 @@ async fn prepare_provider_ready_resource_with_value_check<S: Clone, D: Clone + D
 ) -> Result<ProviderReadyResource, ProviderPreparationError> {
     let ResolvedCheckInput {
         mut value,
-        check: value_check,
+        check: mut value_check,
     } = input;
     let resource = &mut value;
     context
         .module_gate
         .check(context.bindings, context.type_checks)?;
+    // Every managed write, including initial and deferred creates, crosses
+    // this preparation frame. Allocate producer intent exactly once before
+    // concrete admission; reference resolution never allocates for consumers.
+    for (key, value) in &mut resource.attributes {
+        if let Value::Deferred(crate::resource::DeferredValue::Unknown(
+            crate::resource::ApplyTimeUnknown::PendingPrefixName(pending),
+        )) = value
+        {
+            *value = Value::Concrete(crate::resource::ConcreteValue::String(
+                pending.materialize(),
+            ));
+            if let ResourceValueCheck::ApplyResolved { attributes, names } = &mut value_check {
+                attributes.insert(key.clone(), value.clone());
+                names.insert(key.clone());
+            }
+        }
+    }
     let schema = context.schemas.get_for(resource).ok_or_else(|| {
         ProviderPreparationError::MissingManagedSchema {
             resource: resource.id.clone(),
