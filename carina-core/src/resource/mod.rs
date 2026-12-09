@@ -5510,6 +5510,18 @@ impl PendingPrefixName {
         self.prefix.expose_plaintext()
     }
 
+    /// A declaration-checking representative; this never selects the issued name.
+    pub(crate) fn admission_preview(&self) -> ValueString {
+        ValueString::derived_from(
+            format!(
+                "{}{}",
+                self.prefix(),
+                "0".repeat(crate::identifier::GENERATED_NAME_SUFFIX_LENGTH)
+            ),
+            [&self.prefix],
+        )
+    }
+
     pub(crate) fn materialize(&self) -> ValueString {
         ValueString::derived_from(
             format!(

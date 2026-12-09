@@ -19,6 +19,7 @@ pub(crate) use prefix::{CanonicalSchemaInputs, CanonicalSchemaResource};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) use prefix::canonicalize_fixture_prefix_values;
+pub(crate) use prefix::input_rule_prefix_resource;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -163,11 +164,13 @@ impl StateBlockClaims {
     }
 }
 
+pub(crate) const GENERATED_NAME_SUFFIX_LENGTH: usize = 8;
+
 /// Generate a random 8-character lowercase hex suffix using UUID v4.
 pub fn generate_random_suffix() -> String {
     let uuid = uuid::Uuid::new_v4();
     let hex = uuid.as_simple().to_string();
-    hex[..8].to_string()
+    hex[..GENERATED_NAME_SUFFIX_LENGTH].to_string()
 }
 
 /// Whether an anonymous resource's generated identity is anchored in schema

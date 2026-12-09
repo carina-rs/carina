@@ -479,6 +479,7 @@ pub(crate) async fn prepare_plan_outcome(
 /// ```
 pub struct PlanContext {
     pub(crate) plan: PlanOutcome,
+    pub(crate) name_override_cleanup: carina_core::name_override::NameOverrideCleanup,
     pub provider: ProviderRouter,
     /// Evaluated desired resources after the identity-resolution boundary.
     pub sorted_resources: Vec<ResolvedResource>,
@@ -7542,7 +7543,7 @@ pub(crate) async fn prepare_refreshed_desired(
             .settle_children_absent(context.schemas(), Some(refresh_phase))
             .into_plan_settled(),
     };
-    let outcome = plan_reads::prepare_refresh_desired(
+    plan_reads::prepare_refresh_desired(
         context,
         settled,
         PostExpansionPlanEnvironment {
@@ -7557,13 +7558,7 @@ pub(crate) async fn prepare_refreshed_desired(
             preparation_errors: None,
         },
     )
-    .await?;
-    match outcome {
-        PostExpansionOutcome::Planned(prepared) => Ok(prepared.resources),
-        PostExpansionOutcome::Diagnostics(_) => Err(AppError::Validation(
-            "Final desired inputs unavailable for state refresh".into(),
-        )),
-    }
+    .await
 }
 
 impl post_expansion_mode::Sealed for PlanMode {}
@@ -7579,16 +7574,25 @@ pub(crate) struct PostExpansionResourceInputs<'a> {
     name_override_cleanup: carina_core::name_override::NameOverrideCleanup,
 }
 
-/// Consumer-specific semantics for the shared post-expansion seam.
-///
-/// The trait is sealed so each marker has one statically selected resource
-/// output and one complete set of reference-resolution rules.
-pub(crate) trait PostExpansionMode: post_expansion_mode::Sealed + Sized {
-    type Resources;
-
+/// Consumer-specific warning policy for shared final-input preparation.
+/// Refresh participates in preparation; only plan/apply modes build plans.
+pub(crate) trait PostExpansionPreparationMode: post_expansion_mode::Sealed + Sized {
     fn warning_policy() -> DeferredForWarningPolicy {
         DeferredForWarningPolicy::Print
     }
+}
+
+impl PostExpansionPreparationMode for PlanMode {}
+impl PostExpansionPreparationMode for ApplyMode {}
+impl PostExpansionPreparationMode for RefreshDesiredMode {
+    fn warning_policy() -> DeferredForWarningPolicy {
+        DeferredForWarningPolicy::Suppress
+    }
+}
+
+/// Only plan and apply modes can construct planning/execution resources.
+pub(crate) trait PostExpansionMode: PostExpansionPreparationMode {
+    type Resources;
 
     fn build_resources(inputs: PostExpansionResourceInputs<'_>) -> Self::Resources;
 }
@@ -7597,7 +7601,7 @@ pub(crate) trait PostExpansionMode: post_expansion_mode::Sealed + Sized {
 ///
 /// The sealed implementations below are the only legal pairings: plan accepts
 /// all three transitions, while apply can receive only live or absent state.
-pub(crate) trait ChildrenSettledFor<M: PostExpansionMode>:
+pub(crate) trait ChildrenSettledFor<M: PostExpansionPreparationMode>:
     children_settlement::Sealed
 {
     fn consume(self);
@@ -7616,16 +7620,6 @@ impl ChildrenSettledFor<PlanMode> for PlanChildrenSettled {
 impl ChildrenSettledFor<RefreshDesiredMode> for PlanChildrenSettled {
     fn consume(self) {
         <Self as ChildrenSettledFor<PlanMode>>::consume(self);
-    }
-}
-
-impl PostExpansionMode for RefreshDesiredMode {
-    type Resources = ReleaseWitness;
-    fn warning_policy() -> DeferredForWarningPolicy {
-        DeferredForWarningPolicy::Suppress
-    }
-    fn build_resources(inputs: PostExpansionResourceInputs<'_>) -> Self::Resources {
-        inputs.final_desired
     }
 }
 
@@ -7657,6 +7651,7 @@ pub(crate) struct PostExpansionPlanEnvironment<'a> {
 
 /// Successfully resolved resource views retained for plan consumers.
 pub(crate) struct PostExpansionResolvedResources {
+    pub name_override_cleanup: carina_core::name_override::NameOverrideCleanup,
     pub resolved: Vec<ResolvedResource>,
     pub unresolved: Vec<UnresolvedResource>,
 }
@@ -7685,6 +7680,7 @@ impl PostExpansionMode for PlanMode {
             .map(UnresolvedResource::from_pre_resolve)
             .collect();
         PostExpansionResolvedResources {
+            name_override_cleanup: inputs.name_override_cleanup,
             resolved: inputs.resolved,
             unresolved,
         }
@@ -7830,7 +7826,7 @@ async fn build_post_expansion_plan<M: PostExpansionMode, E>(
     input: PostExpansionPlanInput<'_, E, impl ChildrenSettledFor<M>>,
     row_request: RowRequest,
 ) -> Result<PostExpansionOutcome<M, PostExpansionConfiguration<E>>, AppError> {
-    release_witness::prepare_post_expansion_inputs::<M, E>(input, row_request).await
+    release_witness::prepare_post_expansion_plan::<M, E>(input, row_request).await
 }
 
 impl<E> ValidatedConfig<PostExpansionPlanView<E, ChildrenPending>> {
@@ -9152,31 +9148,34 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
     .await?;
     drop(refresh_phase);
     let outcome = loop_plan.outcome;
-    let (artifacts, plan, sorted_resources, unresolved_resources) = match outcome {
-        PostExpansionOutcome::Planned(PostExpansionPlan {
-            plan,
-            artifacts,
-            resources,
-        }) => (
-            artifacts,
-            PlanOutcome::Planned(plan),
-            resources.resolved,
-            resources.unresolved,
-        ),
-        PostExpansionOutcome::Diagnostics(diagnostics) => {
-            let PostExpansionDiagnostics {
-                artifacts,
+    let (artifacts, plan, sorted_resources, unresolved_resources, name_override_cleanup) =
+        match outcome {
+            PostExpansionOutcome::Planned(PostExpansionPlan {
                 plan,
-                errors,
-            } = diagnostics;
-            (
                 artifacts,
-                PlanOutcome::Diagnostics(DiagnosticPlan { plan, errors }),
-                Vec::new(),
-                Vec::new(),
-            )
-        }
-    };
+                resources,
+            }) => (
+                artifacts,
+                PlanOutcome::Planned(plan),
+                resources.resolved,
+                resources.unresolved,
+                resources.name_override_cleanup,
+            ),
+            PostExpansionOutcome::Diagnostics(diagnostics) => {
+                let PostExpansionDiagnostics {
+                    artifacts,
+                    plan,
+                    errors,
+                } = diagnostics;
+                (
+                    artifacts,
+                    PlanOutcome::Diagnostics(DiagnosticPlan { plan, errors }),
+                    Vec::new(),
+                    Vec::new(),
+                    Default::default(),
+                )
+            }
+        };
     let PostExpansionArtifacts {
         expanded_resources,
         residual_deferred_for,
@@ -9192,6 +9191,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
     let result = ExpandedPlanContext::new(
         PlanContext {
             plan,
+            name_override_cleanup,
             provider,
             observation_authority: state_file.authority().clone(),
             // Keep the evaluated desired view distinct from the authored

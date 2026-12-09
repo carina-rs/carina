@@ -1086,10 +1086,6 @@ impl StateFile {
         self.planning_rows().with_current_observations(current)
     }
 
-    /// Borrow all managed resource rows.
-    ///
-    /// Mutation is intentionally routed through the identity-preserving state
-    /// APIs rather than exposing the backing vector.
     /// Remove records admitted by the configuration-plus-state transition.
     /// Reapply after reconstruction as metadata copies may originate in older rows.
     pub fn apply_name_override_cleanup(
@@ -1102,6 +1098,10 @@ impl StateFile {
         }
     }
 
+    /// Borrow all managed resource rows.
+    ///
+    /// Mutation is intentionally routed through the identity-preserving state
+    /// APIs rather than exposing the backing vector.
     pub fn resources(&self) -> &[ResourceState] {
         &self.resources
     }

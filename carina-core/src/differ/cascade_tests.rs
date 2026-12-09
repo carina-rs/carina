@@ -36,7 +36,7 @@ fn state(id: &ResourceId, attrs: &[(&str, Value)], identifier: &str) -> State {
     .with_identifier(identifier)
 }
 
-fn base_schemas(subnet_vpc_id_create_only: bool) -> SchemaRegistry {
+pub(super) fn base_schemas(subnet_vpc_id_create_only: bool) -> SchemaRegistry {
     let mut schemas = SchemaRegistry::new();
     schemas.insert(
         "",
@@ -103,7 +103,7 @@ fn subnet_schema(
     schema.validate().expect("schema fixture must be valid")
 }
 
-fn vpc_resources(create_before_destroy: bool) -> (Resource, Resource) {
+pub(super) fn vpc_resources(create_before_destroy: bool) -> (Resource, Resource) {
     let mut unresolved = Resource::new("ec2.Vpc", "my-vpc")
         .with_root_binding("vpc")
         .with_attribute("name", string("vpc-main"))
@@ -113,7 +113,10 @@ fn vpc_resources(create_before_destroy: bool) -> (Resource, Resource) {
     (unresolved.clone(), unresolved)
 }
 
-fn subnet_resources(_vpc_ref_create_only: bool, independent_update: bool) -> (Resource, Resource) {
+pub(super) fn subnet_resources(
+    _vpc_ref_create_only: bool,
+    independent_update: bool,
+) -> (Resource, Resource) {
     let mut unresolved = Resource::new("ec2.Subnet", "my-subnet")
         .with_root_binding("subnet")
         .with_attribute("name", string("subnet-main"))
@@ -197,7 +200,7 @@ fn plan_from_resolved_fixture(
     .clone()
 }
 
-fn standard_states() -> HashMap<ResourceId, State> {
+pub(super) fn standard_states() -> HashMap<ResourceId, State> {
     let vpc_id = ResourceId::with_identity("ec2.Vpc", "my-vpc");
     let subnet_id = ResourceId::with_identity("ec2.Subnet", "my-subnet");
     HashMap::from([

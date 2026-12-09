@@ -86,6 +86,7 @@ pub struct NameOverrideAdmitted<T> {
 #[derive(Debug, Clone, Default)]
 pub struct NameOverrideCleanup {
     removals: HashMap<ResourceId, std::collections::BTreeSet<String>>,
+    notes: Vec<String>,
 }
 
 impl NameOverrideCleanup {
@@ -97,6 +98,15 @@ impl NameOverrideCleanup {
         if let Some(attributes) = self.removals.get(id) {
             records.retain(|attribute, _| !attributes.contains(attribute));
         }
+    }
+}
+
+impl std::fmt::Display for NameOverrideCleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for note in &self.notes {
+            writeln!(f, "{note}")?;
+        }
+        Ok(())
     }
 }
 
@@ -219,7 +229,11 @@ impl<T> NameOverrideAdmitted<T> {
                     Some("")
                 } else if prefix_authored {
                     None
-                } else if written.is_none() {
+                } else if resource
+                    .attributes
+                    .get(attribute)
+                    .is_some_and(|value| !matches!(value, Value::Concrete(_)))
+                {
                     Some(
                         "\n  The configured value is not known before apply, so it cannot be compared with the recorded names.",
                     )
@@ -268,6 +282,10 @@ impl<T> NameOverrideAdmitted<T> {
                         reason,
                     }));
                 }
+                cleanup.notes.push(format!(
+                    "Note: {} no longer records the temporary name '{}' for \"{}\"; this apply removes the record.",
+                    resource.id, record.temp_value, attribute,
+                ));
                 for id in [
                     resource.id.clone(),
                     state.name_override_origin(&resource.id),
@@ -288,5 +306,49 @@ impl<T> NameOverrideAdmitted<T> {
     }
     pub fn into_inputs(self) -> T {
         self.inputs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::{ApplyTimeUnknown, DeferredValue, Resource, Value};
+
+    #[test]
+    fn fix1_absent_recorded_attribute_is_admitted_for_cleanup() {
+        let resource: Resource = Resource::with_provider("test", "Resource", "r", None);
+        let records = HashMap::from([(
+            resource.id.clone(),
+            HashMap::from([(
+                "name".into(),
+                NameOverride {
+                    temp_value: "a-9774f418".into(),
+                    original_value: Some("a".into()),
+                },
+            )]),
+        )]);
+        let (_, cleanup) = NameOverrideAdmitted::admit(vec![resource.clone()], &records)
+            .expect("absence is an ordinary configuration change");
+        let mut remaining = records[&resource.id].clone();
+        cleanup.remove_from(&resource.id, &mut remaining);
+        assert!(remaining.is_empty());
+
+        let known_non_string = resource.clone().with_attribute(
+            "name",
+            Value::Concrete(crate::resource::ConcreteValue::Int(42)),
+        );
+        assert!(NameOverrideAdmitted::admit(vec![known_non_string], &records).is_ok());
+
+        let unknown = resource.with_attribute(
+            "name",
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ))),
+        );
+        let error = NameOverrideAdmitted::admit(vec![unknown], &records).unwrap_err();
+        assert!(
+            error.to_string().contains("not known before apply"),
+            "{error}"
+        );
     }
 }

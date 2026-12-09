@@ -670,3 +670,27 @@ fn non_unique_changed_prefix_remains_update() {
         s.assert_clean(false);
     }
 }
+
+#[test]
+fn fix1_cli_validate_and_plan_reject_invalid_pending_prefix() {
+    let s = Scenario::new("d1_first_create_pending");
+    fs::write(
+        s.project.join("main.crn"),
+        format!(
+            "mock.test.pattern_modes {{ full_prefix = '{}' }}\n",
+            "a".repeat(30)
+        ),
+    )
+    .unwrap();
+    let mut failures = Vec::new();
+    for args in [vec!["validate", "."], vec!["plan", "."]] {
+        let output = s.run(&args);
+        if output.status.success() || !render(&output).contains("pattern") {
+            failures.push(format!(
+                "{args:?}: expected the name length error: {}",
+                render(&output)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

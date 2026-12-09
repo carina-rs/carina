@@ -118,16 +118,13 @@ pub(super) async fn prepare_refresh_desired<E>(
     context: &WiringContext,
     expansion: PostExpansionPlanView<E, PlanChildrenSettled>,
     environment: PostExpansionPlanEnvironment<'_>,
-) -> Result<PostExpansionOutcome<RefreshDesiredMode, PostExpansionConfiguration<E>>, AppError> {
-    release_witness::prepare_post_expansion_inputs::<RefreshDesiredMode, E>(
-        PostExpansionPlanInput {
-            context,
-            expansion,
-            environment,
-            warnings: None,
-        },
-        RowRequest::None,
-    )
+) -> Result<ReleaseWitness, AppError> {
+    release_witness::prepare_refresh_desired(PostExpansionPlanInput {
+        context,
+        expansion,
+        environment,
+        warnings: None,
+    })
     .await
 }
 
@@ -324,7 +321,7 @@ where
         {
             passes += 1;
         }
-        let outcome = release_witness::prepare_post_expansion_inputs::<M, E>(
+        let outcome = release_witness::prepare_post_expansion_plan::<M, E>(
             PostExpansionPlanInput {
                 context,
                 expansion: settled,

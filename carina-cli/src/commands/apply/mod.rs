@@ -2693,6 +2693,7 @@ async fn run_apply_locked_owned(
                 bindings,
             } = resources;
             let mut bindings = bindings;
+            print!("{name_override_cleanup}");
             if removed_legacy_data_source_rows && let Some(state) = state_file.as_mut() {
                 mid_run_writer.write_state(state).await?;
             }
@@ -4040,12 +4041,9 @@ async fn run_apply_from_plan_locked_owned(
             .await
             .map_err(AppError::Backend)
     );
-    let (inspected_plan, name_override_cleanup) =
-        try_with_lock!(inspected_plan.admit_names(state_file.as_ref()));
-
     if let Some(ref state) = state_file {
         // Validate state lineage
-        if let Some(plan_lineage) = inspected_plan.inputs().state_lineage()
+        if let Some(plan_lineage) = inspected_plan.state_lineage()
             && state.lineage != plan_lineage
         {
             return LockCommandOutcome::Kept {
@@ -4056,7 +4054,12 @@ async fn run_apply_from_plan_locked_owned(
                 lock,
             };
         }
+    }
 
+    let (inspected_plan, name_override_cleanup) =
+        try_with_lock!(inspected_plan.admit_names(state_file.as_ref()));
+
+    if let Some(ref state) = state_file {
         // Warn on serial mismatch (state may have drifted)
         if let Some(plan_serial) = inspected_plan.inputs().state_serial()
             && state.serial != plan_serial
@@ -4334,6 +4337,7 @@ async fn run_apply_from_plan_locked_owned(
                 )));
             }
 
+            print!("{name_override_cleanup}");
             if can_use_export_only_fast_path(plan, &executable_data_source_values) {
                 // Saved plans serialize every `Effect::Read` produced by the
                 // differ; gating on `is_empty()` would skip this branch for
@@ -4377,14 +4381,14 @@ async fn run_apply_from_plan_locked_owned(
                     return Ok(SavedPlanApplyAfterHeartbeat::Done(None));
                 }
                 if directive_change_count > 0 {
-                println!(
-                    "{}",
-                    format!(
-                        "Persisting {} resource directive change(s) to state.",
-                        directive_change_count
-                    )
-                    .cyan(color_mode)
-                );
+                    println!(
+                        "{}",
+                        format!(
+                            "Persisting {} resource directive change(s) to state.",
+                            directive_change_count
+                        )
+                        .cyan(color_mode)
+                    );
                 }
                 let mut state = state_file.take().unwrap_or_default();
                 state.apply_name_override_cleanup(&name_override_cleanup);

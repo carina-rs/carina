@@ -6094,6 +6094,7 @@ pub(crate) async fn run_plan_using(
                 format_persisted_directive_changes(color_mode, &directive_changes)
             );
         }
+        eprint!("{}", ctx.name_override_cleanup);
         moved_hints.eprint(color_mode);
         if let Some(result) = iam_preflight_result.as_ref() {
             crate::commands::iam_preflight::emit_warnings(color_mode, result);
@@ -6121,6 +6122,11 @@ pub(crate) async fn run_plan_using(
                     &ctx.provider,
                 )?;
             }
+        }
+        if tui {
+            eprint!("{}", ctx.name_override_cleanup);
+        } else {
+            print!("{}", ctx.name_override_cleanup);
         }
         if let Some(note) = drift_note.as_ref().filter(|_| !tui) {
             println!();
@@ -9225,6 +9231,7 @@ mod run_plan_out_tests {
         });
         let parsed = carina_core::parser::ExpandedParsedFile::default();
         let ctx = crate::wiring::PlanContext {
+            name_override_cleanup: Default::default(),
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
                 plan: Box::new(
                     crate::test_support::creation_fixture::checked_with_derived_schemas(plan),
@@ -9669,6 +9676,7 @@ mod run_plan_out_tests {
         parsed.data_sources = vec![parsed_data_source];
         let parsed = resolve_file_for_test(parsed, tmp.path());
         let ctx = crate::wiring::PlanContext {
+            name_override_cleanup: Default::default(),
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
                 plan: Box::new(crate::test_support::creation_fixture::checked(
                     Plan::new(),
@@ -9778,6 +9786,7 @@ mod run_plan_out_tests {
         parsed.data_sources = vec![parsed_data_source];
         let parsed = resolve_file_for_test(parsed, tmp.path());
         let ctx = crate::wiring::PlanContext {
+            name_override_cleanup: Default::default(),
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
                 plan: Box::new(crate::test_support::creation_fixture::checked(
                     Plan::new(),
@@ -9922,6 +9931,7 @@ mod run_plan_out_tests {
         plan.retain_observation_desired_for_test([(&desired.id, &desired.attributes)]);
         let parsed = carina_core::parser::ExpandedParsedFile::default();
         let ctx = crate::wiring::PlanContext {
+            name_override_cleanup: Default::default(),
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
                 plan: Box::new(
                     crate::test_support::creation_fixture::checked_with_derived_schemas(plan),
@@ -10012,6 +10022,7 @@ mod run_plan_out_tests {
         });
         let parsed = carina_core::parser::ExpandedParsedFile::default();
         let ctx = crate::wiring::PlanContext {
+            name_override_cleanup: Default::default(),
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
                 plan: Box::new(
                     crate::test_support::creation_fixture::checked_with_derived_schemas(plan),
@@ -10107,6 +10118,7 @@ mod run_plan_out_tests {
         };
         let parsed = carina_core::parser::ExpandedParsedFile::default();
         let ctx = crate::wiring::PlanContext {
+            name_override_cleanup: Default::default(),
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
                 plan: Box::new(crate::test_support::creation_fixture::checked(
                     Plan::new(),
@@ -10180,6 +10192,7 @@ mod run_plan_out_tests {
             )),
         ));
         let ctx = crate::wiring::PlanContext {
+            name_override_cleanup: Default::default(),
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
                 plan: Box::new(crate::test_support::creation_fixture::checked(
                     Plan::new(),
@@ -10271,6 +10284,7 @@ mod run_plan_out_tests {
         )
         .unwrap();
         let ctx = crate::wiring::PlanContext {
+            name_override_cleanup: Default::default(),
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
                 plan: Box::new(crate::test_support::creation_fixture::checked(
                     Plan::new(),

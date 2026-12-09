@@ -500,8 +500,9 @@ fn classify_write_site<'a, S>(
             let schema = schema.schema();
             let authored = AuthoredInputs::resource_for_test(resource);
             let source = authored.resources().next().unwrap();
-            let input = RuleInput::for_authored(&source, schema, Arc::new(TypeFacts::default()))
-                .expect("fixture canonicalization");
+            let input =
+                RuleInput::for_authored(&source, schema, Arc::new(TypeFacts::default()), schemas)
+                    .expect("fixture canonicalization");
             (
                 None,
                 resource.id.clone(),
@@ -1626,14 +1627,18 @@ pub fn check_authored_inputs(
         let Some(schema) = schemas.get_for(resource) else {
             continue;
         };
-        let input =
-            match RuleInput::for_authored(&source, schema.schema(), Arc::clone(&declarations)) {
-                Ok(input) => input,
-                Err(error) => {
-                    report.preparation_failed(&resource.id, &resource.declaration, error);
-                    continue;
-                }
-            };
+        let input = match RuleInput::for_authored(
+            &source,
+            schema.schema(),
+            Arc::clone(&declarations),
+            schemas,
+        ) {
+            Ok(input) => input,
+            Err(error) => {
+                report.preparation_failed(&resource.id, &resource.declaration, error);
+                continue;
+            }
+        };
         let site = match classify_write_site::<ModuleSource>(
             WriteSiteSource::Preview {
                 resource_id: resource.id.clone(),
@@ -1686,7 +1691,10 @@ fn project_attributes<P: crate::resource::PlaceholderKind, B: crate::resource::B
 fn project_known_value<P: crate::resource::PlaceholderKind, B: crate::resource::BindingAddress>(
     value: &Value<P, B>,
 ) -> InputValue {
-    value.input_preview()
+    crate::validation::admission::prefix_name_preview(value)
+        .as_ref()
+        .unwrap_or(value)
+        .input_preview()
 }
 
 /// Every desired write slot either passed or retains an explicit obligation.
@@ -1879,7 +1887,7 @@ fn authored_fixture_with_types<'a, S, P: crate::resource::PlaceholderKind>(
     let schema = schemas.get_for(resource).expect("fixture schema").schema();
     let authored = AuthoredInputs::resource_for_test(resource);
     let source = authored.resources().next().unwrap();
-    let input = RuleInput::for_authored(&source, schema, Arc::new(types.facts.clone()))
+    let input = RuleInput::for_authored(&source, schema, Arc::new(types.facts.clone()), schemas)
         .expect("fixture authored input");
     classify_write_site::<ModuleSource>(
         WriteSiteSource::Preview {

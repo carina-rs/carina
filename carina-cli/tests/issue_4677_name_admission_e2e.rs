@@ -570,3 +570,178 @@ fn issue_4677_anonymous_legacy_record_without_original_e2() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
+
+#[test]
+fn fix1_saved_apply_checks_lineage_before_name_admission() {
+    let s = Scenario::new("s_a_unchanged_original_e2");
+    s.save_without_records();
+    let mut state = s.state();
+    state["lineage"] = json!("recreated-state");
+    s.write_state(&state);
+    let before = fs::read(s.project.join("carina.state.json")).unwrap();
+    s.clear_operations();
+    let output = s.apply(true);
+    assert!(!output.status.success(), "{}", render(&output));
+    assert!(
+        render(&output).contains("State lineage mismatch"),
+        "{}",
+        render(&output)
+    );
+    assert!(
+        !render(&output).contains("Carina no longer renames resources automatically"),
+        "{}",
+        render(&output)
+    );
+    assert_eq!(
+        fs::read(s.project.join("carina.state.json")).unwrap(),
+        before
+    );
+    assert!(!s.operations().lines().any(is_mutation));
+}
+
+#[test]
+fn fix1_refresh_blocking_record_computes_secret_hashes() {
+    let s = Scenario::new("s_a_unchanged_original_e2");
+    let records = s.row("r")["name_overrides"].clone();
+    fs::write(s.project.join("main.crn"),
+        "let r = mock.test.resource { name = 'a-9774f418' replacement_key = 'k1' comment = secret('previous-secret') computed = secret('previous-computed') }\n"
+    ).unwrap();
+    success(&s.apply(false));
+    let previous_hash = s.attrs("r")["computed"].clone();
+    assert!(previous_hash["$secret"].as_str().is_some());
+    fs::write(s.project.join("main.crn"),
+        "let r = mock.test.resource { name = 'a' replacement_key = 'k1' comment = 'public' computed = secret('refresh-secret') }\n"
+    ).unwrap();
+    let mut state = s.state();
+    state["resources"][0]["name_overrides"] = records.clone();
+    s.write_state(&state);
+    let mut provider = read_json(&s.project.join("mock-provider-state.json"));
+    provider["states"]["legacy-r-id"]["comment"] = json!("public");
+    provider["states"]["legacy-r-id"]["computed"] = json!("refresh-secret");
+    write_json(&s.project.join("mock-provider-state.json"), &provider);
+    s.clear_operations();
+    let output = s.run(&["state", "refresh"]);
+    success(&output);
+    assert_eq!(s.row("r")["name_overrides"], records);
+    assert_eq!(
+        s.attrs("r")["comment"],
+        json!("public"),
+        "refresh must release the old hash of an equal public value even when E2 blocks apply: {}",
+        render(&output)
+    );
+    let computed = s.attrs("r")["computed"].clone();
+    assert!(
+        computed["$secret"]
+            .as_str()
+            .is_some_and(|hash| hash.starts_with("$argon2id$")),
+        "refresh must hash the configured secret normally: {computed:#}; {}",
+        render(&output)
+    );
+    assert_ne!(
+        computed, previous_hash,
+        "refresh must compute the changed secret hash"
+    );
+    let digest = carina_core::resource::RedactedSecretHash::from_encoded_digest(
+        computed["$secret"].as_str().unwrap(),
+    )
+    .unwrap();
+    let snapshot = carina_core::resource::SnapshotValue::redacted(digest);
+    let secret: carina_core::resource::Value = carina_core::resource::Value::Concrete(
+        carina_core::resource::ConcreteValue::String("refresh-secret".into()),
+    );
+    assert!(snapshot.verify_secret(&secret).unwrap());
+    assert!(
+        !render(&output).contains("refresh-secret"),
+        "{}",
+        render(&output)
+    );
+    assert!(!s.operations().lines().any(is_mutation));
+    let again = s.run(&["state", "refresh"]);
+    success(&again);
+    assert_eq!(
+        s.attrs("r")["computed"],
+        computed,
+        "refresh must reuse a matching hash"
+    );
+    assert_eq!(s.row("r")["name_overrides"], records);
+    let plan = s.run(&["plan", "."]);
+    assert!(
+        !plan.status.success() && render(&plan).contains(E2),
+        "{}",
+        render(&plan)
+    );
+}
+
+const CLEANUP_NOTE: &str = "Note: mock.test.resource.r no longer records the temporary name 'a-9774f418' for \"name\"; this apply removes the record.";
+
+#[test]
+fn fix1_plan_reports_name_record_cleanup() {
+    let s = Scenario::new("adoption_empty_live_apply");
+    let before = fs::read(s.project.join("carina.state.json")).unwrap();
+    let output = s.run(&["plan", "."]);
+    success(&output);
+    assert_eq!(
+        render(&output).matches(CLEANUP_NOTE).count(),
+        1,
+        "{}",
+        render(&output)
+    );
+    assert_eq!(
+        fs::read(s.project.join("carina.state.json")).unwrap(),
+        before
+    );
+}
+
+fn cleanup_preview_before_confirmation(saved: bool) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let s = Scenario::new("adoption_empty_live_apply");
+    if saved {
+        s.save();
+    }
+    let before = fs::read(s.project.join("carina.state.json")).unwrap();
+    let mut child = s
+        .command(&["apply", if saved { "admitted.plan.json" } else { "." }])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"no\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    success(&output);
+    let text = render(&output);
+    let note = text
+        .find(CLEANUP_NOTE)
+        .unwrap_or_else(|| panic!("missing cleanup note: {text}"));
+    assert_eq!(text.matches(CLEANUP_NOTE).count(), 1, "{text}");
+    let prompt = text
+        .find("Do you want to perform these actions?")
+        .expect("apply confirmation");
+    assert!(note < prompt, "{text}");
+    assert_eq!(
+        fs::read(s.project.join("carina.state.json")).unwrap(),
+        before
+    );
+    s.clear_operations();
+    let applied = s.apply(saved);
+    success(&applied);
+    assert_eq!(
+        render(&applied).matches(CLEANUP_NOTE).count(),
+        1,
+        "{}",
+        render(&applied)
+    );
+    s.assert_records_removed();
+    assert!(!s.operations().lines().any(is_mutation));
+}
+
+#[test]
+fn fix1_live_apply_reports_name_record_cleanup_before_confirmation() {
+    cleanup_preview_before_confirmation(false);
+}
+
+#[test]
+fn fix1_saved_apply_reports_name_record_cleanup_before_confirmation() {
+    cleanup_preview_before_confirmation(true);
+}

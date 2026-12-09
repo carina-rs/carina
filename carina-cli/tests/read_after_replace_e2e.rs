@@ -1742,3 +1742,30 @@ fn issue_4677_t4_plain_module_consumer_e1() {
         "mock.test.resource.d refers to it",
     );
 }
+
+#[test]
+fn fix1_unrelated_input_error_does_not_suppress_unique_name_e1() {
+    let s = Issue4677Scenario::new("t1_plain_updateable_consumer_e1");
+    s.seed();
+    let main = s.project.join("main.crn");
+    fs::write(
+        &main,
+        format!(
+            "{}\nmock.test.creation_constrained {{ name = '192.168.1.1' }}\n",
+            fs::read_to_string(&main).unwrap()
+        ),
+    )
+    .unwrap();
+    let mut checks = Checks::default();
+    s.check_rejection(
+        &mut checks,
+        &[
+            "mock.name.not_ipv4",
+            "mock.test.resource.r",
+            "mock.test.resource.d refers to it",
+            "\"name\" = \"a\" is unique",
+        ],
+        &[],
+    );
+    checks.finish("unrelated input-rule error plus E1");
+}

@@ -38,7 +38,8 @@ Save the plan to a JSON file for later use with `carina apply`. The saved plan i
 Saved-plan format 51 supersedes 50 and removes generated replacement naming
 metadata. A name generated from a prefix that is not yet fixed in state is
 stored as an apply-time unknown with its prefix, never as a generated string;
-the name is generated once when apply creates the resource. It retains module output reference hints for replacement cascades and
+the name is generated once when apply creates the resource.
+It retains module output reference hints for replacement cascades and
 child moves and imports in deferred templates. Every replacement dependent is
 stored in identity order. Required dependent lists cannot be empty. Diagnostics
 use the existing 8 KiB truncation limit; saved plans retain the full set.

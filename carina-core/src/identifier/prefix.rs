@@ -1328,6 +1328,31 @@ fn resolve_resource<P: PlaceholderKind, B: BindingAddress>(
     findings
 }
 
+/// A read-only rule snapshot may still carry authored companion keys. Reuse
+/// canonicalization before admission's representative projection; resource
+/// admission retains ownership of prefix errors and deferred obligations.
+pub(crate) fn input_rule_prefix_resource<'a>(
+    resource: &'a Resource<ModuleSource, crate::resource::ParserPlaceholder>,
+    schemas: &SchemaRegistry,
+) -> std::borrow::Cow<'a, Resource<ModuleSource, crate::resource::ParserPlaceholder>> {
+    if !resource
+        .attributes
+        .keys()
+        .any(|name| name.ends_with(super::PREFIX_COMPANION_SUFFIX))
+    {
+        return std::borrow::Cow::Borrowed(resource);
+    }
+    let mut preview = resource.clone();
+    let _ = resolve_resource(
+        &mut preview,
+        schemas,
+        &Default::default(),
+        &IndexMap::new(),
+        &PrefixReferenceMetadata::empty(),
+    );
+    std::borrow::Cow::Owned(preview)
+}
+
 #[cfg(any(test, feature = "test-utils"))]
 fn canonicalize_prefix_values<P: PlaceholderKind, B: BindingAddress>(
     schema: OwnerBoundResourceSchema<'_>,

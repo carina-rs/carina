@@ -1154,6 +1154,21 @@ pub(crate) fn seam_constraint(error: crate::parser::retained::MissingEvidence) -
     }])
 }
 
+/// Declaration and input-rule admission inspect the same representative string.
+/// The source remains pending: this projection grants no runtime name or knowledge.
+pub(crate) fn prefix_name_preview<P: PlaceholderKind, B: BindingAddress>(
+    value: &Value<P, B>,
+) -> Option<Value<P, B>> {
+    match value {
+        Value::Deferred(crate::resource::DeferredValue::Unknown(
+            crate::resource::ApplyTimeUnknown::PendingPrefixName(pending),
+        )) => Some(Value::Concrete(crate::resource::ConcreteValue::String(
+            pending.admission_preview(),
+        ))),
+        _ => None,
+    }
+}
+
 fn join(root: &LeafPath, relative: &LeafPath) -> LeafPath {
     LeafPath::from_segments(root.segments().iter().chain(relative.segments()).cloned())
 }

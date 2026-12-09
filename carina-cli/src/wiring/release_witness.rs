@@ -1,4 +1,4 @@
-//! Final plan preparation owns the CLI's state-release capability.
+//! Final desired input preparation owns the CLI's state-release capability.
 //!
 //! The private field has no production constructor outside this module. The
 //! pipeline below is the only place that wraps final plan values.
@@ -45,15 +45,18 @@ pub(crate) fn write_resource_state<S: Clone, R: ReferenceEquality>(
     )
 }
 
-/// The sole final desired preparation body for plan, apply and refresh.
-/// Reference evidence is prepared with the plan so state equality uses the
-/// same resource scope, canonical operands and comparison options.
-pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
-    input: PostExpansionPlanInput<'_, E, impl ChildrenSettledFor<M>>,
-    row_request: RowRequest,
-) -> Result<PostExpansionOutcome<M, PostExpansionConfiguration<E>>, AppError> {
+/// Shared final input preparation, without configuration/state name admission.
+/// Refresh consumes only this phase and cannot obtain an executable plan owner.
+async fn with_final_inputs<'a, M: PostExpansionPreparationMode, E, O>(
+    input: PostExpansionPlanInput<'a, E, impl ChildrenSettledFor<M>>,
+    finish: impl for<'session> AsyncFnOnce(
+        FinalPreparation<'a, E>,
+        &'session dyn carina_core::validation::deferred_types::ProviderTypeCheckContext,
+    ) -> Result<O, AppError>,
+) -> Result<O, AppError> {
     let (context, expansion, environment, mut warnings) = input.into_parts();
     let mut provider_warnings = Vec::new();
+    let final_environment = environment.clone();
     let outcome = crate::wiring::settle_type_checks_buffered(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
             context.provider_context(),
@@ -207,9 +210,15 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                             prev_explicit: addressed.prev_explicit,
                             wait_aliases,
                         };
-                        return Ok(PostExpansionOutcome::Diagnostics(
-                            PostExpansionDiagnostics::new(artifacts, Box::new(plan), errors),
-                        ));
+                        return finish(
+                            FinalPreparation::Diagnostics(Box::new(PostExpansionDiagnostics::new(
+                                artifacts,
+                                Box::new(plan),
+                                errors,
+                            ))),
+                            session,
+                        )
+                        .await;
                     }
                 };
 
@@ -351,131 +360,33 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
                         resolved_views.bindings(),
                         session,
                     )?;
-                let (final_inputs, name_override_cleanup) =
-                    carina_core::name_override::NameOverrideAdmitted::admit(
+                finish(
+                    FinalPreparation::Prepared(Box::new(PreparedFinalInputs {
+                        context,
+                        environment: final_environment,
                         final_inputs,
-                        &addressed.projected_state(state_file.as_ref()),
-                    )
-                    .map_err(AppError::from)?;
-                let dependents = CascadeDependents::new(
-                    &resolved_unresolved_resources,
-                    deferred_create_targets,
-                    &data_source_values,
-                );
-                let prepared = reference_preparation
-                    .plan_with_cascades(
-                        &final_inputs,
-                        &dependents,
-                        provider,
-                        PlanPriorStates::new(&plan_input_current, &addressed.orphans),
-                        &directives_map,
-                        context.schemas(),
-                        &addressed.saved_attrs,
-                        &addressed.prev_explicit,
-                        &resolved_wait_bindings,
-                        &outcome_unknown_import_replacements,
-                    )
-                    .await?;
-                let mut state_block_result = Ok(());
-                let plan = prepared.value.finish(resolved_desired_ids.iter(), |plan| {
-                    add_deposed_delete_effects(plan, state_file, &addressed.moved_pairs);
-                    plan.block_deletes_on_prior_consumer_updates(&directives_map);
-                    resolved_views.apply_plan_stability(
-                        &plan_input_current,
-                        plan,
-                        context.schemas(),
-                    );
-
-                    // State blocks run after differ/deposed identifier errors so `removed`
-                    // remains the explicit recovery that can suppress those diagnostics.
-                    state_block_result = add_state_block_effects(
-                        plan,
-                        &parsed.state_blocks,
-                        state_file,
-                        &addressed.moved_pairs,
-                        resolved_views.resources(),
-                        StateBlockEvaluationContext {
-                            removed: &resolved_state_block_targets.removed_from,
-                            bindings: resolved_views.bindings(),
-                            session,
-                        },
-                    );
-                });
-                state_block_result?;
-
-                let moved_origins = addressed
-                    .moved_pairs
-                    .iter()
-                    .map(|(from, to)| (to.as_inner().clone(), from.as_inner().clone()))
-                    .collect();
-                let prev_explicit = addressed.prev_explicit;
-                let managed_current =
-                    into_all_prior_states(addressed.orphans, addressed.managed_current);
-                let input_sources = paired_unresolved_resources
-                    .iter()
-                    .cloned()
-                    .map(UnresolvedResource::from_pre_resolve)
-                    .collect::<Vec<_>>();
-                let input_types = carina_core::input_rules::InputTypeContext::for_plan(
-                    &input_sources,
-                    &data_sources_for_plan,
-                    carina_core::input_rules::InputCompositions::Live(&compositions),
-                    &wait_aliases,
-                    provider_configs,
-                    context.schemas(),
-                    plan.effects().iter().map(|effect| effect.resource_id()),
-                )?
-                .with_provider_context(context.provider_context());
-                let final_desired = ReleaseWitness {
-                    release_values: final_inputs.inputs().desired_values(&prepared.references),
-                };
-                let outcome = prepare_plan_outcome(
-                    plan,
-                    prepared.references,
-                    &mut reference_preparation,
-                    row_request,
-                    &managed_current,
-                    &data_source_values,
-                    state_file,
-                    context.schemas(),
-                    &input_types,
-                    &prev_explicit,
-                    provider,
+                        reference_preparation,
+                        expanded_resources,
+                        addressed,
+                        resolved_views,
+                        authored_views,
+                        paired_unresolved_resources,
+                        resolved_unresolved_resources,
+                        deferred_create_targets,
+                        data_source_values,
+                        data_sources_for_plan,
+                        compositions,
+                        residual_deferred_for,
+                        wait_aliases,
+                        resolved_wait_bindings,
+                        plan_input_current,
+                        directives_map,
+                        outcome_unknown_import_replacements,
+                        resolved_desired_ids,
+                    })),
+                    session,
                 )
-                .await?;
-                let artifacts = PostExpansionArtifacts {
-                    expanded_resources,
-                    residual_deferred_for,
-                    compositions,
-                    data_sources: data_sources_for_plan,
-                    managed_current,
-                    data_source_values,
-                    moved_origins,
-                    prev_explicit,
-                    wait_aliases,
-                };
-                let plan = match outcome {
-                    PlanOutcome::Planned(plan) => plan,
-                    PlanOutcome::Diagnostics(DiagnosticPlan { plan, errors }) => {
-                        return Ok(PostExpansionOutcome::Diagnostics(
-                            PostExpansionDiagnostics::new(artifacts, plan, errors),
-                        ));
-                    }
-                };
-                let resources = M::build_resources(PostExpansionResourceInputs {
-                    resource_views: &resolved_views,
-                    unresolved_resource_views: &authored_views,
-                    resolved: final_inputs.into_inputs().into_resources(),
-                    name_override_cleanup,
-                    final_desired,
-                    paired_unresolved: paired_unresolved_resources,
-                });
-
-                Ok(PostExpansionOutcome::Planned(PostExpansionPlan {
-                    plan,
-                    artifacts,
-                    resources,
-                }))
+                .await
             },
         )
         .await,
@@ -487,6 +398,250 @@ pub(super) async fn prepare_post_expansion_inputs<M: PostExpansionMode, E>(
         warnings.provider.extend(provider_warnings);
     }
     outcome
+}
+
+struct PreparedFinalInputs<'a, E> {
+    context: &'a WiringContext,
+    environment: PostExpansionPlanEnvironment<'a>,
+    final_inputs: carina_core::validation::admission::final_input::FinalPlanInputs,
+    reference_preparation: carina_core::references::ReferencePreparation,
+    expanded_resources: PostExpansionConfiguration<E>,
+    addressed: AddressedState,
+    resolved_views: ResolvedResourceViews,
+    authored_views: ResolvedResourceViews,
+    paired_unresolved_resources: Vec<Resource>,
+    resolved_unresolved_resources: Vec<ResolvedResource>,
+    deferred_create_targets: carina_core::differ::ResolvedDeferredCreateTargets,
+    data_source_values: DataSourceValues,
+    data_sources_for_plan: Vec<DataSource>,
+    compositions: Vec<LiveComposition>,
+    residual_deferred_for: carina_core::parser::ResolvedDeferredForExpressions,
+    wait_aliases: Vec<WaitAliasSpec>,
+    resolved_wait_bindings: Vec<carina_core::wait::ResolvedWaitBinding>,
+    plan_input_current: HashMap<ResourceId, carina_core::resource::PlanInputCurrent>,
+    directives_map: HashMap<ResourceId, carina_core::resource::PersistedDirectives>,
+    outcome_unknown_import_replacements:
+        HashSet<carina_core::effect::OutcomeUnknownImportReplacement>,
+    resolved_desired_ids: HashSet<ResolvedResourceId>,
+}
+
+enum FinalPreparation<'a, E> {
+    Prepared(Box<PreparedFinalInputs<'a, E>>),
+    Diagnostics(Box<PostExpansionDiagnostics<PostExpansionConfiguration<E>>>),
+}
+
+/// Only plan/apply modes can cross name admission and construct a plan.
+pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
+    input: PostExpansionPlanInput<'_, E, impl ChildrenSettledFor<M>>,
+    row_request: RowRequest,
+) -> Result<PostExpansionOutcome<M, PostExpansionConfiguration<E>>, AppError> {
+    with_final_inputs::<M, E, _>(input, async |preparation, session| {
+        let prepared = match preparation {
+            FinalPreparation::Prepared(prepared) => prepared,
+            FinalPreparation::Diagnostics(diagnostics) => {
+                return Ok(PostExpansionOutcome::Diagnostics(*diagnostics));
+            }
+        };
+        let PreparedFinalInputs {
+            context,
+            environment,
+            final_inputs,
+            mut reference_preparation,
+            expanded_resources,
+            addressed,
+            mut resolved_views,
+            authored_views,
+            paired_unresolved_resources,
+            resolved_unresolved_resources,
+            deferred_create_targets,
+            data_source_values,
+            data_sources_for_plan,
+            compositions,
+            residual_deferred_for,
+            wait_aliases,
+            resolved_wait_bindings,
+            plan_input_current,
+            directives_map,
+            outcome_unknown_import_replacements,
+            resolved_desired_ids,
+        } = *prepared;
+        let PostExpansionPlanEnvironment {
+            provider,
+            provider_configs,
+            state_file,
+            resolved_state_block_targets,
+            ..
+        } = environment;
+        let parsed = expanded_resources.parsed();
+        let (final_inputs, name_override_cleanup) =
+            carina_core::name_override::NameOverrideAdmitted::admit(
+                final_inputs,
+                &addressed.projected_state(state_file.as_ref()),
+            )
+            .map_err(AppError::from)?;
+        let dependents = CascadeDependents::new(
+            &resolved_unresolved_resources,
+            deferred_create_targets,
+            &data_source_values,
+        );
+        let prepared = reference_preparation
+            .plan_with_cascades(
+                &final_inputs,
+                &dependents,
+                provider,
+                PlanPriorStates::new(&plan_input_current, &addressed.orphans),
+                &directives_map,
+                context.schemas(),
+                &addressed.saved_attrs,
+                &addressed.prev_explicit,
+                &resolved_wait_bindings,
+                &outcome_unknown_import_replacements,
+            )
+            .await?;
+        let final_desired = prepare_post_expansion_inputs(final_inputs.inputs(), &prepared);
+        let mut state_block_result = Ok(());
+        let plan = prepared.value.finish(resolved_desired_ids.iter(), |plan| {
+            add_deposed_delete_effects(plan, state_file, &addressed.moved_pairs);
+            plan.block_deletes_on_prior_consumer_updates(&directives_map);
+            resolved_views.apply_plan_stability(&plan_input_current, plan, context.schemas());
+
+            // State blocks run after differ/deposed identifier errors so `removed`
+            // remains the explicit recovery that can suppress those diagnostics.
+            state_block_result = add_state_block_effects(
+                plan,
+                &parsed.state_blocks,
+                state_file,
+                &addressed.moved_pairs,
+                resolved_views.resources(),
+                StateBlockEvaluationContext {
+                    removed: &resolved_state_block_targets.removed_from,
+                    bindings: resolved_views.bindings(),
+                    session,
+                },
+            );
+        });
+        state_block_result?;
+
+        let moved_origins = addressed
+            .moved_pairs
+            .iter()
+            .map(|(from, to)| (to.as_inner().clone(), from.as_inner().clone()))
+            .collect();
+        let prev_explicit = addressed.prev_explicit;
+        let managed_current = into_all_prior_states(addressed.orphans, addressed.managed_current);
+        let input_sources = paired_unresolved_resources
+            .iter()
+            .cloned()
+            .map(UnresolvedResource::from_pre_resolve)
+            .collect::<Vec<_>>();
+        let input_types = carina_core::input_rules::InputTypeContext::for_plan(
+            &input_sources,
+            &data_sources_for_plan,
+            carina_core::input_rules::InputCompositions::Live(&compositions),
+            &wait_aliases,
+            provider_configs,
+            context.schemas(),
+            plan.effects().iter().map(|effect| effect.resource_id()),
+        )?
+        .with_provider_context(context.provider_context());
+        let outcome = prepare_plan_outcome(
+            plan,
+            prepared.references,
+            &mut reference_preparation,
+            row_request,
+            &managed_current,
+            &data_source_values,
+            state_file,
+            context.schemas(),
+            &input_types,
+            &prev_explicit,
+            provider,
+        )
+        .await?;
+        let artifacts = PostExpansionArtifacts {
+            expanded_resources,
+            residual_deferred_for,
+            compositions,
+            data_sources: data_sources_for_plan,
+            managed_current,
+            data_source_values,
+            moved_origins,
+            prev_explicit,
+            wait_aliases,
+        };
+        let plan = match outcome {
+            PlanOutcome::Planned(plan) => plan,
+            PlanOutcome::Diagnostics(DiagnosticPlan { plan, errors }) => {
+                return Ok(PostExpansionOutcome::Diagnostics(
+                    PostExpansionDiagnostics::new(artifacts, plan, errors),
+                ));
+            }
+        };
+        let resources = M::build_resources(PostExpansionResourceInputs {
+            resource_views: &resolved_views,
+            unresolved_resource_views: &authored_views,
+            resolved: final_inputs.into_inputs().into_resources(),
+            name_override_cleanup,
+            final_desired,
+            paired_unresolved: paired_unresolved_resources,
+        });
+
+        Ok(PostExpansionOutcome::Planned(PostExpansionPlan {
+            plan,
+            artifacts,
+            resources,
+        }))
+    })
+    .await
+}
+
+/// Refresh prepares comparison evidence for state hashing without E2 admission
+/// or lifecycle planning. It never obtains an admitted name owner or cleanup set.
+pub(super) async fn prepare_refresh_desired<E>(
+    input: PostExpansionPlanInput<'_, E, impl ChildrenSettledFor<RefreshDesiredMode>>,
+) -> Result<ReleaseWitness, AppError> {
+    with_final_inputs::<RefreshDesiredMode, E, _>(input, async |preparation, _session| {
+        let prepared = match preparation {
+            FinalPreparation::Prepared(prepared) => prepared,
+            FinalPreparation::Diagnostics(_) => {
+                return Err(AppError::Validation(
+                    "Final desired inputs unavailable for state refresh".into(),
+                ));
+            }
+        };
+        let PreparedFinalInputs {
+            final_inputs,
+            mut reference_preparation,
+            plan_input_current,
+            addressed,
+            context,
+            environment,
+            ..
+        } = *prepared;
+        let comparison = reference_preparation
+            .stability(
+                final_inputs.resources(),
+                &plan_input_current,
+                context.schemas(),
+                &addressed.saved_attrs,
+                &addressed.prev_explicit,
+                environment.provider,
+            )
+            .await?;
+        Ok(prepare_post_expansion_inputs(&final_inputs, &comparison))
+    })
+    .await
+}
+
+/// The sole release transition requires validated final inputs and completed
+/// comparison evidence. Both planning and read-only refresh must cross it.
+fn prepare_post_expansion_inputs<T>(
+    inputs: &carina_core::validation::admission::final_input::FinalPlanInputs,
+    comparison: &carina_core::references::PreparedComparison<T>,
+) -> ReleaseWitness {
+    ReleaseWitness {
+        release_values: inputs.desired_values(&comparison.references),
+    }
 }
 
 #[cfg(test)]

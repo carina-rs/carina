@@ -2066,15 +2066,14 @@ fn name_record_admission_rejects_unknown_written_values() {
     use carina_core::name_override::NameOverrideAdmitted;
     let mut resource: carina_core::resource::Resource =
         carina_core::resource::Resource::with_provider("mock", "test.resource", "r", None);
-    let written: Option<&str> = None;
-    if let Some(written) = written {
-        resource.set_attr(
-            "name",
-            carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::String(
-                written.into(),
-            )),
-        );
-    }
+    resource.set_attr(
+        "name",
+        carina_core::resource::Value::Deferred(carina_core::resource::DeferredValue::Unknown(
+            carina_core::resource::ApplyTimeUnknown::PendingReRead(
+                carina_core::resource::PendingReRead::not_found(),
+            ),
+        )),
+    );
     let original: Option<&str> = Some("foo");
     let records = std::collections::HashMap::from([(
         resource.id.clone(),
@@ -2088,6 +2087,12 @@ fn name_record_admission_rejects_unknown_written_values() {
     )]);
     let result = NameOverrideAdmitted::admit(vec![resource], &records);
     assert!(result.is_err());
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("not known before apply")
+    );
 }
 
 #[test]
