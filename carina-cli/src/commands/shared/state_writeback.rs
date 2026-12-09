@@ -1,7 +1,7 @@
 //! State write-back helpers shared between `apply` and `destroy`.
 //!
 //! These helpers translate the in-memory execution result into a persisted
-//! `StateFile`: applying name overrides, building the post-apply state,
+//! `StateFile`: cleaning admitted compatibility records, building the post-apply state,
 //! resolving exports, and (for destroy) removing destroyed resources.
 
 use std::collections::{HashMap, HashSet};
@@ -2775,17 +2775,6 @@ mod apply_state_save_tests {
         })
     }
 
-    fn plan_with_name_override(id: &ResourceId, temp_value: &str, original_value: &str) -> Plan {
-        let mut plan = Plan::new();
-        plan.fixture_add_permanent_name_override(
-            ResolvedResourceId::new(id.clone()),
-            "name",
-            temp_value,
-            Some(original_value.to_string()),
-        );
-        plan
-    }
-
     fn seed_compatibility_record(mut state: StateFile, id: &ResourceId) -> StateFile {
         let mut row = state.find_resource_for_id(id).unwrap().clone();
         row.name_overrides.insert(
@@ -4447,7 +4436,7 @@ mod apply_state_save_tests {
                 runtime_synthesized_resources: &[],
                 managed_current: &HashMap::new(),
                 applied_states: &HashMap::from([(id.clone(), Applied::CreateInFlight(pending))]),
-                plan: &plan_with_name_override(&id, "stable-cbd", "stable"),
+                plan: &Plan::new(),
                 successfully_deleted: &HashSet::new(),
                 failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
@@ -4738,7 +4727,7 @@ mod apply_state_save_tests {
                 runtime_synthesized_resources: &[],
                 managed_current: &HashMap::new(),
                 applied_states: &HashMap::from([(id.clone(), Applied::CreateInFlight(pending))]),
-                plan: &plan_with_name_override(&id, "stable-cbd", "stable"),
+                plan: &Plan::new(),
                 successfully_deleted: &HashSet::new(),
                 failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
@@ -4787,7 +4776,7 @@ mod apply_state_save_tests {
                 runtime_synthesized_resources: &[],
                 managed_current: &HashMap::new(),
                 applied_states: &HashMap::from([(id.clone(), Applied::CreateInFlight(repended))]),
-                plan: &plan_with_name_override(&id, "changed-cbd", "changed"),
+                plan: &Plan::new(),
                 successfully_deleted: &HashSet::new(),
                 failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
@@ -5005,7 +4994,7 @@ mod apply_state_save_tests {
                 runtime_synthesized_resources: &[],
                 managed_current: &HashMap::new(),
                 applied_states: &HashMap::from([(id.clone(), Applied::CreateInFlight(pending))]),
-                plan: &plan_with_name_override(&id, "stable-cbd", "stable"),
+                plan: &Plan::new(),
                 successfully_deleted: &HashSet::new(),
                 failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
@@ -5253,7 +5242,7 @@ mod apply_state_save_tests {
     }
 
     #[test]
-    fn writeback_drops_admitted_record_without_recording_plan_overrides() {
+    fn writeback_drops_admitted_record_at_checkpoint_and_final_save() {
         let resource = Resource::with_provider("mock", "test.resource", "thing", None)
             .with_attribute(
                 "name",
@@ -5276,10 +5265,9 @@ mod apply_state_save_tests {
         )
         .unwrap();
         let resources = vec![resolved(resource)];
-        // Even stale saved display metadata must not create new records.
         let inputs = ApplyStateSaveInputs::new_for_test(
             resources.clone(),
-            plan_with_name_override(&id, "new-temp", "dsl-new"),
+            Plan::new(),
             SchemaRegistry::new(),
             None,
         )
@@ -5325,7 +5313,7 @@ mod apply_state_save_tests {
             id.clone(),
             complete_create(applied_name_state(&id, "legacy-temp"), &sorted_resources[0]),
         )]);
-        let plan = plan_with_name_override(&id, "legacy-temp", "dsl-value");
+        let plan = Plan::new();
 
         let state = build_state_after_apply(
             ApplyStateSave {

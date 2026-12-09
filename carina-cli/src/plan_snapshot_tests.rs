@@ -888,7 +888,7 @@ fn snapshot_anonymous_create_only_rekey() {
 }
 
 #[test]
-fn anonymous_old_identity_adopted_name_override_is_a_pure_move() {
+fn snapshot_anonymous_old_identity_adopted_name_override() {
     let runtime = crate::test_support::TestCommandRuntime::new();
 
     let fixture = build_plan_from_fixture_name(&runtime, "anonymous_old_identity_name_override")
@@ -902,6 +902,20 @@ fn anonymous_old_identity_adopted_name_override_is_a_pure_move() {
     assert_eq!(summary.moved, 1);
     assert_eq!(fixture.plan.effects().len(), 1);
     assert!(matches!(fixture.plan.effects()[0], Effect::Move { .. }));
+
+    let output = strip_ansi(&format_plan(
+        runtime.color_mode(),
+        &fixture.plan,
+        DetailLevel::Full,
+        &HashMap::new(),
+        Some(&fixture.schemas),
+        &fixture.moved_origins,
+        &[],
+        &[],
+        Some(&fixture.prev_explicit),
+        None,
+    ));
+    insta::assert_snapshot!(output);
 }
 
 #[test]

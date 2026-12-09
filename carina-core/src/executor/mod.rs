@@ -2007,15 +2007,6 @@ pub enum ExecutionEvent<'a, S = ModuleSource> {
         id: &'a ResourceId,
         error: &'a str,
     },
-    RenameSucceeded {
-        id: &'a ResourceId,
-        from: &'a str,
-        to: &'a str,
-    },
-    RenameFailed {
-        id: &'a ResourceId,
-        error: &'a str,
-    },
     RefreshStarted,
     RefreshSucceeded {
         id: &'a ResourceId,

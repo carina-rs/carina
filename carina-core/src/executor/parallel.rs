@@ -2007,8 +2007,6 @@ mod tests {
                 }
                 | ExecutionEvent::CascadeUpdateSucceeded { .. }
                 | ExecutionEvent::CascadeUpdateFailed { .. }
-                | ExecutionEvent::RenameSucceeded { .. }
-                | ExecutionEvent::RenameFailed { .. }
                 | ExecutionEvent::RefreshStarted
                 | ExecutionEvent::RefreshSucceeded { .. }
                 | ExecutionEvent::RefreshFailed { .. }

@@ -1811,7 +1811,7 @@ impl std::error::Error for AttributePrefixFinding {}
 /// (without `_prefix`) exists in the schema as a string-compatible type. If so:
 /// - Removes the `_prefix` attribute
 /// - Stores the prefix in `resource.prefixes`
-/// - Generates a temporary name: `prefix + random_suffix`
+/// - Records pending name intent for allocation during final create preparation
 ///
 /// Errors if both `<attr>_prefix` and `<attr>` are specified, or if prefix is empty.
 pub fn resolve_attr_prefixes<

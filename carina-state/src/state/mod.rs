@@ -1625,17 +1625,6 @@ impl StateFile {
         loaded
     }
 
-    pub fn has_legacy_name_overrides(&self) -> bool {
-        self.resources.iter().any(has_legacy_name_override)
-    }
-
-    pub fn legacy_name_override_resources(&self) -> Vec<&ResourceState> {
-        self.resources
-            .iter()
-            .filter(|rs| has_legacy_name_override(rs))
-            .collect()
-    }
-
     /// Rewrite every map-key address in the state to its canonical
     /// shape (#1903). State files written by older Carina builds may
     /// store `binding["key"]`; new emissions use `binding.key` (or
@@ -2000,13 +1989,6 @@ fn remove_current_identifier_from_deposed(resource: &mut ResourceState) {
     }
 }
 
-fn has_legacy_name_override(resource: &ResourceState) -> bool {
-    resource
-        .name_overrides
-        .values()
-        .any(|override_| override_.original_value.is_none())
-}
-
 impl NameOverrideSource for StateFile {
     fn name_overrides_for(
         &self,
@@ -2213,8 +2195,8 @@ pub struct ResourceState {
     /// Attribute prefixes used to generate names (e.g., {"bucket_name": "my-app-"})
     #[serde(default)]
     pub prefixes: std::collections::BTreeMap<String, String>,
-    /// Permanent name overrides from create_before_destroy with non-renameable attributes.
-    /// Maps attribute name to the temporary cloud-side name and the DSL value recorded with it.
+    /// Compatibility records left by automatic naming in earlier versions.
+    /// Retained until configuration admission authorizes their cleanup.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub name_overrides: HashMap<String, NameOverride>,
     /// Tree of fields the user explicitly wrote in their `.crn` for

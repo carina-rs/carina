@@ -207,17 +207,6 @@ fn handle_event<S>(
                 [error.to_string()],
             ));
         }
-        ExecutionEvent::RenameSucceeded { id, from, to } => {
-            progress_backend.outcome_line(NonFailureOutcome::success(format!(
-                "Rename {id} \"{from}\" → \"{to}\""
-            )));
-        }
-        ExecutionEvent::RenameFailed { id, error } => {
-            progress_backend.failed_line(FailedOutcome::new(
-                format!("Rename {id}"),
-                [error.to_string()],
-            ));
-        }
         ExecutionEvent::RefreshStarted => {
             progress_backend.section_header(format!(
                 "{}",

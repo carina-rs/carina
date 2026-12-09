@@ -9163,14 +9163,19 @@ mod run_plan_out_tests {
         let path = tmp.path().join("main.crn");
         fs::write(&path, "provider mock {}\n").unwrap();
 
-        let created = resource_with_secret("created", "CREATE_SECRET").with_attribute(
+        let mut created = resource_with_secret("created", "CREATE_SECRET").with_attribute(
             "name",
-            Value::Concrete(ConcreteValue::String("created".into())),
+            Value::Concrete(ConcreteValue::String("created-existing".into())),
         );
-        let created_effect = resource_with_secret("created", "CREATE_SECRET").with_attribute(
+        created.prefixes.insert("name".into(), "created-".into());
+        let mut created_effect = resource_with_secret("created", "CREATE_SECRET").with_attribute(
             "name",
-            Value::Concrete(ConcreteValue::String("created-temporary".into())),
+            serde_json::from_value(serde_json::json!({
+                "Unknown": {"PendingPrefixName": {"prefix": "created-"}}
+            }))
+            .expect("valid saved prefix intent"),
         );
+        created_effect.prefixes = created.prefixes.clone();
         let updated = resource_with_secret("updated", "UPDATE_SECRET").with_attribute(
             "web_acl_arn",
             Value::Concrete(ConcreteValue::String("resolved-at-plan-time".into())),
@@ -9292,9 +9297,14 @@ mod run_plan_out_tests {
             "create effect and sorted resource must share one digest",
         );
         assert_eq!(
-            created_effect.as_resource().attributes["name"],
-            Value::Concrete(ConcreteValue::String("created-temporary".into())),
-            "saved-plan redaction must retain a create-before-destroy temporary name",
+            serde_json::to_value(&created_effect.as_resource().attributes["name"]).unwrap(),
+            serde_json::json!({"Unknown": {"PendingPrefixName": {"prefix": "created-"}}}),
+            "saved-plan redaction must retain the pending create name",
+        );
+        assert_eq!(
+            saved.sorted_resources[0].attributes["name"],
+            Value::Concrete(ConcreteValue::String("created-existing".into())),
+            "the guide retains the fixed name preceding create-first rotation",
         );
         assert_eq!(
             updated_effect.as_resource().attributes["comment"],

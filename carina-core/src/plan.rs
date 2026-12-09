@@ -20,7 +20,6 @@ use crate::effect::{
 };
 use crate::hint::ProjectCommand;
 use crate::module_resolver::ModuleConstraintDiagnostic;
-use crate::name_override::NameOverride;
 use crate::provider::{AppliedIdentifier, Timestamp};
 use crate::replacement::{CheckedReplacement, ReplacementInputs, ReplacementScheduling};
 #[cfg(test)]
@@ -643,19 +642,6 @@ impl std::fmt::Display for PlanErrorDisplay<'_> {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct PermanentNameOverride {
-    /// Identifies which resource the override targets.
-    pub resource_id: ResolvedResourceId,
-    /// The schema unique-name attribute whose value is overridden.
-    pub attribute: String,
-    /// The temporary value used on the cloud side.
-    pub temp_value: String,
-    /// The DSL value at the time the override was recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub original_value: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ReplaceDisplayMetadata {
     /// Index into `Plan.effects` for the Create half of this replace.
     pub create_idx: usize,
@@ -815,8 +801,6 @@ pub struct Plan<S = ModuleSource, V: PlanValueKind = NoPlaceholder> {
     ignored_change_summaries: Vec<IgnoredChangeSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) replace_display: Vec<ReplaceDisplayMetadata>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) permanent_name_overrides: Vec<PermanentNameOverride>,
     /// Errors detected during plan generation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     errors: Vec<PlanError>,
@@ -836,7 +820,6 @@ impl<S: PartialEq, V: PlanValueKind> PartialEq for Plan<S, V> {
             && self.replacement_inputs == other.replacement_inputs
             && self.ignored_change_summaries == other.ignored_change_summaries
             && self.replace_display == other.replace_display
-            && self.permanent_name_overrides == other.permanent_name_overrides
             && self.errors == other.errors
             && self.abandoned_deposed == other.abandoned_deposed
             && self.destroy_ordering_notices == other.destroy_ordering_notices
@@ -853,7 +836,6 @@ impl<S, V: PlanValueKind> Default for Plan<S, V> {
             replacement_inputs: Box::default(),
             ignored_change_summaries: Vec::new(),
             replace_display: Vec::new(),
-            permanent_name_overrides: Vec::new(),
             errors: Vec::new(),
             abandoned_deposed: Vec::new(),
             destroy_ordering_notices: Vec::new(),
@@ -959,8 +941,6 @@ pub struct UnresolvedSavedPlan {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     replace_display: Vec<ReplaceDisplayMetadata>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    permanent_name_overrides: Vec<PermanentNameOverride>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     errors: Vec<PlanError>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     abandoned_deposed: Vec<AbandonedDeposedGeneration>,
@@ -985,7 +965,6 @@ impl UnresolvedSavedPlan {
             ignored_change_summaries,
             replace_display,
             replacement_inputs,
-            permanent_name_overrides,
             errors,
             abandoned_deposed,
             destroy_ordering_notices,
@@ -998,7 +977,6 @@ impl UnresolvedSavedPlan {
             ignored_change_summaries,
             replace_display,
             replacement_inputs,
-            permanent_name_overrides,
             errors,
             abandoned_deposed,
             destroy_ordering_notices,
@@ -1076,7 +1054,6 @@ impl UnresolvedSavedPlan {
             ignored_change_summaries,
             replace_display,
             replacement_inputs,
-            permanent_name_overrides,
             errors,
             abandoned_deposed,
             destroy_ordering_notices,
@@ -1095,7 +1072,6 @@ impl UnresolvedSavedPlan {
             ignored_change_summaries,
             replace_display,
             replacement_inputs,
-            permanent_name_overrides,
             errors,
             abandoned_deposed,
             destroy_ordering_notices,
@@ -1113,7 +1089,6 @@ impl<V: PlanValueKind> From<Plan<ModuleSource, V>> for Plan<SavedModuleSource, V
             ignored_change_summaries,
             replace_display,
             replacement_inputs,
-            permanent_name_overrides,
             errors,
             abandoned_deposed,
             destroy_ordering_notices,
@@ -1126,7 +1101,6 @@ impl<V: PlanValueKind> From<Plan<ModuleSource, V>> for Plan<SavedModuleSource, V
             ignored_change_summaries,
             replace_display,
             replacement_inputs,
-            permanent_name_overrides,
             errors,
             abandoned_deposed,
             destroy_ordering_notices,
@@ -1223,7 +1197,6 @@ impl<S, V: PlanValueKind> Plan<S, V> {
             ignored_change_summaries,
             replace_display,
             replacement_inputs,
-            permanent_name_overrides,
             errors,
             abandoned_deposed,
             destroy_ordering_notices,
@@ -1238,7 +1211,6 @@ impl<S, V: PlanValueKind> Plan<S, V> {
             ignored_change_summaries,
             replace_display,
             replacement_inputs,
-            permanent_name_overrides,
             errors,
             abandoned_deposed,
             destroy_ordering_notices,
@@ -1688,7 +1660,6 @@ impl<S, V: PlanValueKind> Plan<S, V> {
             ignored_change_summaries: _ignored_change_summaries,
             replace_display,
             replacement_inputs,
-            permanent_name_overrides: _permanent_name_overrides,
             errors: _errors,
             abandoned_deposed: _abandoned_deposed,
             destroy_ordering_notices: _destroy_ordering_notices,
@@ -1736,44 +1707,6 @@ impl<S, V: PlanValueKind> Plan<S, V> {
 
     pub(crate) fn replace_display_mut(&mut self) -> &mut Vec<ReplaceDisplayMetadata> {
         &mut self.replace_display
-    }
-
-    pub fn permanent_name_overrides_for_state(
-        &self,
-    ) -> HashMap<ResourceId, HashMap<String, NameOverride>> {
-        let mut overrides: HashMap<ResourceId, HashMap<String, NameOverride>> = HashMap::new();
-        for override_ in &self.permanent_name_overrides {
-            overrides
-                .entry(override_.resource_id.as_inner().clone())
-                .or_default()
-                .insert(
-                    override_.attribute.clone(),
-                    NameOverride {
-                        temp_value: override_.temp_value.clone(),
-                        original_value: override_.original_value.clone(),
-                    },
-                );
-        }
-        overrides
-    }
-
-    /// Add persisted name-override metadata to a fixture without requiring
-    /// the persisted plan representation to deserialize as a live plan.
-    #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
-    pub fn fixture_add_permanent_name_override(
-        &mut self,
-        resource_id: ResolvedResourceId,
-        attribute: impl Into<String>,
-        temp_value: impl Into<String>,
-        original_value: Option<String>,
-    ) {
-        self.permanent_name_overrides.push(PermanentNameOverride {
-            resource_id,
-            attribute: attribute.into(),
-            temp_value: temp_value.into(),
-            original_value,
-        });
     }
 
     pub(crate) fn effects_mut(&mut self) -> &mut Vec<Effect<S, V>> {
@@ -2717,11 +2650,10 @@ mod tests {
         assert!(
             matches!(error.cause, CreateBeforeDestroyError::UnchangedUniqueName(ref cause) if cause.attribute == "name" && cause.value == "main")
         );
-        assert!(plan.permanent_name_overrides.is_empty());
     }
 
     #[test]
-    fn plan_admission_skips_permanent_name_override_on_dbc() {
+    fn plan_admission_preserves_plain_unique_name_on_dbc() {
         let mut group = replacement_group(Default::default());
         let request = group.replacement.into_request();
         let mut target = request.target().as_resource().clone();
@@ -2737,7 +2669,27 @@ mod tests {
         plan.prepare_replacements(&replacement_fixture_registry())
             .unwrap();
 
-        assert!(plan.permanent_name_overrides.is_empty());
+        let created = plan
+            .effects()
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Create(resource) => Some(resource),
+                _ => None,
+            })
+            .expect("replacement keeps its create endpoint");
+        assert_eq!(
+            created.get_attr("name"),
+            Some(&Value::Concrete(crate::resource::ConcreteValue::String(
+                "main".into()
+            )))
+        );
+        assert!(
+            !plan
+                .replace_display_info()
+                .next()
+                .unwrap()
+                .create_before_destroy
+        );
     }
 
     #[test]
@@ -2912,49 +2864,6 @@ mod tests {
             }),
             "wait `cert_issued`: invalid predicate attribute path: empty attribute path"
         );
-    }
-
-    #[test]
-    fn plan_permanent_name_overrides_round_trips_through_serde() {
-        let group = replacement_group(Default::default());
-        let mut plan = Plan::new();
-        plan.add_replacement(group);
-        plan.prepare_replacements(&replacement_fixture_registry())
-            .unwrap();
-
-        let json = serde_json::to_string(&plan).unwrap();
-        let deserialized = deserialize_plan(&json);
-
-        assert_eq!(
-            deserialized,
-            SavedPlan::from(crate::test_support::snapshot_plan(&plan))
-        );
-    }
-
-    #[test]
-    fn plan_without_permanent_name_overrides_field_deserializes_to_empty() {
-        let mut plan = Plan::new();
-        plan.add(Effect::Create(resolved(Resource::new(
-            "s3.Bucket",
-            "bucket",
-        ))));
-        plan.add_error(PlanError::new(
-            ResourceId::with_identity("s3.Bucket", "bucket"),
-            PlanErrorKind::WaitTargetMissing {
-                wait_binding: "wait_bucket".to_string(),
-                target: "bucket".to_string(),
-            },
-        ));
-
-        let mut json = serde_json::to_value(&plan).unwrap();
-        let object = json.as_object_mut().unwrap();
-        object.remove("permanent_name_overrides");
-        assert!(!object.contains_key("permanent_name_overrides"));
-
-        let deserialized = deserialize_plan_value(json);
-        assert!(deserialized.permanent_name_overrides.is_empty());
-        assert_eq!(deserialized.effects().len(), 1);
-        assert_eq!(deserialized.errors().len(), 1);
     }
 
     #[test]

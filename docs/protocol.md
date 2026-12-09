@@ -179,8 +179,8 @@ deferred. Format 50 records consumer attributes and their reference hints under
 replacement cascades. Empty reference maps are omitted. It also stores child
 moves and imports in their deferred template’s `takeovers` payload, rather than
 as independently executable effects.
-Format 51 removes generated replacement names from display metadata and saved
-replacement inputs. An unfixed prefix name is encoded as
+Format 51 removes generated replacement names from display metadata, saved
+replacement inputs, and plan override records. An unfixed prefix name is encoded as
 `{"Unknown":{"PendingPrefixName":{"prefix":"a-"}}}` with its prefix provenance.
 Plans display `(known after apply)` and retain consumer references. Saving or
 decoding a plan allocates no name. Final write preparation generates the name

@@ -2455,7 +2455,6 @@ mod tests {
             serde_json::to_value(&loaded.effects()[0]).unwrap(),
             expected
         );
-        assert!(loaded.permanent_name_overrides.is_empty());
         let restored = crate::value::rehydrate_plan_historical_secrets_from_verified_states(
             &loaded,
             &guides,
@@ -2467,7 +2466,6 @@ mod tests {
             serde_json::to_value(&admitted.effects()[0]).unwrap(),
             expected
         );
-        assert!(admitted.permanent_name_overrides.is_empty());
     }
 
     #[test]
@@ -3259,7 +3257,6 @@ mod tests {
                 panic!("expected create");
             };
             assert_eq!(target.get_attr("name"), Some(&string("stable")));
-            assert!(loaded.permanent_name_overrides.is_empty());
         }
     }
 
@@ -3368,7 +3365,6 @@ mod tests {
             plan.add(effect);
         }
         plan.prepare_replacements(&schemas).unwrap();
-        assert!(plan.permanent_name_overrides.is_empty());
         let readmitted = plan.admit_replacement_effects(&schemas).unwrap();
         assert_eq!(readmitted.effects()[0], admitted.effects()[0]);
     }

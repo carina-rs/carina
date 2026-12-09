@@ -3612,9 +3612,8 @@ pub fn redact_secrets_in_resource_reusing_persisted_hashes<S: Clone, D: Clone>(
 
 /// Redact an effect resource in place, using a separately redacted planned
 /// resource only as the source of reusable secret digests. Non-secret values
-/// stay exactly as they appear in the effect: replacement creates may carry a
-/// temporary name, and cascade updates may deliberately retain unresolved
-/// references for apply-time resolution.
+/// stay exactly as they appear in the effect, including pending prefix intent
+/// and cascade-consumer references that resolve during apply.
 fn redact_resource_using_redacted_shape<S: Clone, D: Clone, T, E>(
     resource: &crate::resource::Resource<
         S,
@@ -14812,7 +14811,6 @@ mod tests {
 
     fn replacement_plan_with_previous_attributes(
         previous_attributes: std::collections::HashMap<String, Value>,
-        permanent_name_override: Option<crate::plan::PermanentNameOverride>,
     ) -> crate::plan::Plan {
         use crate::effect::ChangedCreateOnly;
         use crate::plan::ReplacementGroup;
@@ -14851,9 +14849,6 @@ mod tests {
                 )
             },
         });
-        if let Some(override_) = permanent_name_override {
-            plan.permanent_name_overrides.push(override_);
-        }
         plan
     }
 
@@ -14862,41 +14857,15 @@ mod tests {
         use crate::resource::{ExpandedConcreteValue as ConcreteValue, ExpandedValue as Value};
         use std::collections::HashMap;
 
-        let plan = replacement_plan_with_previous_attributes(
-            HashMap::from([(
-                "bucket_name".to_string(),
-                Value::Concrete(ConcreteValue::String("bucket-old".into())),
-            )]),
-            None,
-        );
+        let plan = replacement_plan_with_previous_attributes(HashMap::from([(
+            "bucket_name".to_string(),
+            Value::Concrete(ConcreteValue::String("bucket-old".into())),
+        )]));
         let expected = plan.replace_display.clone();
 
         let redacted = redact_secrets_in_plan(&plan).expect("plan redaction succeeds");
 
         assert_eq!(redacted.replace_display, expected);
-    }
-
-    #[test]
-    fn redact_secrets_in_plan_preserves_permanent_name_overrides() {
-        use crate::plan::PermanentNameOverride;
-        use crate::resource::{ResolvedResourceId, ResourceId};
-        use std::collections::HashMap;
-
-        let override_ = PermanentNameOverride {
-            resource_id: ResolvedResourceId::new(ResourceId::with_identity(
-                "aws.s3.Bucket",
-                "bucket",
-            )),
-            attribute: "bucket_name".to_string(),
-            temp_value: "bucket-temp".to_string(),
-            original_value: Some("bucket".to_string()),
-        };
-        let plan = replacement_plan_with_previous_attributes(HashMap::new(), Some(override_));
-        let expected = plan.permanent_name_overrides.clone();
-
-        let redacted = redact_secrets_in_plan(&plan).expect("plan redaction succeeds");
-
-        assert_eq!(redacted.permanent_name_overrides, expected);
     }
 
     #[test]
@@ -14912,10 +14881,10 @@ mod tests {
                 ConcreteValue::String("previous-secret".into()),
             )),
         ));
-        let plan = replacement_plan_with_previous_attributes(
-            HashMap::from([("password".to_string(), secret)]),
-            None,
-        );
+        let plan = replacement_plan_with_previous_attributes(HashMap::from([(
+            "password".to_string(),
+            secret,
+        )]));
 
         let redacted = redact_secrets_in_plan(&plan).expect("plan redaction succeeds");
         let value = redacted.replace_display[0]
@@ -14959,13 +14928,10 @@ mod tests {
                 Value::Concrete(ConcreteValue::List(vec![desired, public.clone()])),
             ),
         ] {
-            let plan = replacement_plan_with_previous_attributes(
-                HashMap::from([
-                    ("settings".into(), plaintext),
-                    ("ordinary".into(), public.clone()),
-                ]),
-                None,
-            );
+            let plan = replacement_plan_with_previous_attributes(HashMap::from([
+                ("settings".into(), plaintext),
+                ("ordinary".into(), public.clone()),
+            ]));
             let guide = Resource::new("aws.s3.Bucket", "bucket")
                 .with_attribute("settings", secret_shape)
                 .to_snapshot();

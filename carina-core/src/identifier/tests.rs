@@ -2961,7 +2961,7 @@ fn test_reconcile_prefixed_names_reuses_state_name_when_prefix_matches() {
         })
     });
 
-    // Should reuse the state name, not the temporary one
+    // Matching prefix provenance fixes the pending name to the existing value.
     assert_eq!(
         resources[0].get_attr("bucket_name"),
         Some(&Value::Concrete(ConcreteValue::String(

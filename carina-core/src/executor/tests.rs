@@ -1334,12 +1334,6 @@ fn format_execution_event(event: &ExecutionEvent<'_>) -> String {
         ExecutionEvent::CascadeUpdateFailed { id, error } => {
             format!("cascade_fail:{}:{}", id, error)
         }
-        ExecutionEvent::RenameSucceeded { id, from, to } => {
-            format!("rename_ok:{}:{}:{}", id, from, to)
-        }
-        ExecutionEvent::RenameFailed { id, error } => {
-            format!("rename_fail:{}:{}", id, error)
-        }
         ExecutionEvent::RefreshStarted => "refresh_started".to_string(),
         ExecutionEvent::RefreshSucceeded { id } => {
             format!("refresh_ok:{}", id)
