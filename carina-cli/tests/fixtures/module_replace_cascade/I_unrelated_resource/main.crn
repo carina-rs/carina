@@ -1,0 +1,5 @@
+let mod = use { source = "./mod" }
+let m = mod { rk = "k1" }
+let c = mock.test.resource {
+  name = "c-${m.oid}"
+}

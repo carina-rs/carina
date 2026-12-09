@@ -296,7 +296,7 @@ fn assert_no_changes(scenario: &Scenario) {
 }
 
 fn assert_serialized_takeover(plan: &Value, operation: Operation, target: &str) {
-    assert_eq!(plan["version"], 49);
+    assert_eq!(plan["version"], 50);
     let effects = plan["plan"]["effects"].as_array().expect("saved effects");
     assert!(
         effects

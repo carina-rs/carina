@@ -692,3 +692,18 @@ pub fn conversion_validation<E: crate::validation::ValidationClientError>()
 pub fn with_secret_hash_salt_for_test<T>(salt: [u8; 16], record: impl FnOnce() -> T) -> T {
     crate::resource::secret_hash_test_entropy::with_salt(salt, record)
 }
+
+pub fn resolved_resource_from_parts<S, P: crate::resource::ValueKind>(
+    resource: crate::resource::Resource<S, P, crate::resource::AbsoluteBindingAddress, ()>,
+    value_dependencies: crate::resource::ResolvedDependencies,
+    explicit_dependencies: crate::resource::ResolvedDependencies,
+) -> crate::resource::ResolvedResource<S, P> {
+    let value_dependency_reads =
+        crate::resource::ResolvedDependencyReads::unknown_for(&value_dependencies);
+    crate::resource::ResolvedResource::from_resolved_parts_with_reads(
+        resource,
+        value_dependencies,
+        explicit_dependencies,
+        value_dependency_reads,
+    )
+}
