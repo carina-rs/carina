@@ -1,0 +1,10 @@
+let r = mock.test.resource {
+  name = "nw-1"
+  oidc_config = {
+    issuer = "iss"
+    client_secret = "cs-1"
+  }
+}
+exports {
+  cs: String = r.oidc_config.client_secret
+}

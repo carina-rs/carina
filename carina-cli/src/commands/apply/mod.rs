@@ -1299,8 +1299,8 @@ pub(crate) async fn finalize_apply<S: Clone>(
     // no source-side view of which exports the user intends — see the
     // `FinalizeApplyInput::export_resolution_inputs` doc-comment.
     let export_resolution = if let Some(export_inputs) = input.export_resolution_inputs {
-        let post_apply_states = PostApplyStates::from_execution_result(
-            input.result,
+        let post_apply_states = PostApplyStates::from_current_and_state(
+            &input.result.managed_current,
             export_inputs.data_source_values,
             &state,
         );

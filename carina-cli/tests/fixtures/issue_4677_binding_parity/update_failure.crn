@@ -1,0 +1,7 @@
+let r = mock.test.resource {
+  name = "failed-update"
+  comment = "desired-update"
+}
+exports {
+  rcomment: String = r.comment
+}
