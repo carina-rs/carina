@@ -938,9 +938,7 @@ be regenerated; there is no saved-plan backward compatibility.
 Saved-plan format 39 supersedes main format 38 and retains its resolved
 lifecycle directives and per-element loop expressions. It stores complete
 resolved dependency addresses and
-graph-projected managed-row destroy dependencies. State v21 converts to v22 on
-read without changing lineage or serial. Saved-plan format remains 51, so a
-current-format plan made against v21 state can still apply after conversion.
+graph-projected managed-row destroy dependencies.
 Deferred effects carry compiled dependency templates; live module handles are
 consumed before saved compositions are encoded. Older plans must be regenerated
 with `carina plan --out`.
@@ -966,7 +964,9 @@ version gate before payload decoding and must be regenerated with `carina plan -
 State format 22 separates authored `explicit` fields from unconfirmed
 `pending_removals`, stored as field paths without list indices. Reading v21
 replaces every `whole-value` authoring node with `leaf` and moves its prefixed
-pending paths into `pending_removals`.
+pending paths into `pending_removals`. The conversion keeps lineage and serial
+and does not change the saved-plan format (51), so a current-format plan made
+against v21 state can still apply after conversion.
 
 State format 21 stores current and deposed dependencies and persisted
 `depends_on` directives as complete managed resource addresses. Full-state reads
