@@ -59,8 +59,9 @@ A saved plan also records the providers it was computed with: for each provider,
 
 Saved plans are tied to the plan-file format of the Carina version that wrote them. A plan written by another version is rejected with `Unsupported plan file version`; create it again with `carina plan --out`.
 
-The current saved-plan format is `47`, superseding `46`, with non-empty dependent
-lists ordered by system identity. It retains quoted condition string literals,
+The current saved-plan format is `51`, superseding `50`, and retains evidence of
+waits satisfied by unchanged targets so their consumers can be scheduled. It has
+non-empty dependent lists ordered by system identity. It retains quoted condition string literals,
 `require` messages, and wait RHS strings checked for interpolation during decoding.
 It retains v13 schema
 fingerprints and identity/member constraint layers. It retains replacement

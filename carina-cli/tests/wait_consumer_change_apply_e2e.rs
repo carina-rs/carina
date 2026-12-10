@@ -122,6 +122,12 @@ fn wait_consumer_replacement_saved_plan_apply() {
 
     let plan = scenario.carina(&["plan", "--out", "change.plan", "."]);
     assert_success("carina plan --out with replaced consumer", &plan);
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(scenario.project.join("change.plan")).unwrap())
+            .unwrap();
+    let satisfied = saved["plan"]["satisfied_waits"].as_array().unwrap();
+    assert_eq!(satisfied.len(), 1, "{saved}");
+    assert_eq!(satisfied[0]["scheduler_id"]["identity"], "ready");
     let apply = scenario.carina(&["apply", "change.plan", "--auto-approve"]);
     assert_success("second carina apply from saved plan", &apply);
     scenario.assert_no_changes();
@@ -173,16 +179,19 @@ fn wait_target_and_consumer_replacement_preserves_wait_and_order() {
         "second carina apply with replaced target and consumer",
         &apply,
     );
-    let stderr = String::from_utf8_lossy(&apply.stderr);
-    let target_create = stderr
-        .find("✓ Create mock.test.resource r took")
-        .unwrap_or_else(|| panic!("target create must complete; stderr:\n{stderr}"));
-    let consumer_create = stderr
-        .find("✓ Create mock.test.resource e took")
-        .unwrap_or_else(|| panic!("consumer create must complete; stderr:\n{stderr}"));
+    let stdout = String::from_utf8_lossy(&apply.stdout);
+    let target_create = stdout
+        .find("✓ Create mock.test.resource r")
+        .unwrap_or_else(|| panic!("target create must complete; stdout:\n{stdout}"));
+    let wait_complete = stdout
+        .find("✓ Wait ready")
+        .unwrap_or_else(|| panic!("ready wait must complete; stdout:\n{stdout}"));
+    let consumer_create = stdout
+        .find("✓ Create mock.test.resource e")
+        .unwrap_or_else(|| panic!("consumer create must complete; stdout:\n{stdout}"));
     assert!(
-        target_create < consumer_create,
-        "the consumer must be applied after the target's create; stderr:\n{stderr}"
+        target_create < wait_complete && wait_complete < consumer_create,
+        "target create, ready wait, and consumer create must complete in order; stdout:\n{stdout}"
     );
     scenario.assert_no_changes();
 }

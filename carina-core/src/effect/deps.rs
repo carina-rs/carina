@@ -415,6 +415,7 @@ struct DependencyAnalyzer {
     instance_to_idx: HashMap<EffectInstanceKey, IdentityTargets>,
     delete_blockers_by_id: HashMap<ResolvedResourceId, Vec<usize>>,
     known_graph_ids: HashSet<ResolvedResourceId>,
+    satisfied_wait_ids: HashSet<ResolvedResourceId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -429,11 +430,16 @@ impl DependencyAnalyzer {
         instance_to_idx: HashMap<EffectInstanceKey, IdentityTargets>,
         delete_blockers_by_id: HashMap<ResolvedResourceId, Vec<usize>>,
         known_graph_ids: HashSet<ResolvedResourceId>,
+        satisfied_waits: &[crate::plan::SatisfiedWait],
     ) -> Self {
         Self {
             instance_to_idx,
             delete_blockers_by_id,
             known_graph_ids,
+            satisfied_wait_ids: satisfied_waits
+                .iter()
+                .map(|wait| wait.scheduler_id().clone())
+                .collect(),
         }
     }
 
@@ -446,7 +452,7 @@ impl DependencyAnalyzer {
     fn target_outcome(&self, id: &ResolvedResourceId) -> DependencyTargetOutcome {
         if let Some(index) = self.lookup_by_id(id) {
             DependencyTargetOutcome::Scheduled(index)
-        } else if self.known_graph_ids.contains(id) {
+        } else if self.known_graph_ids.contains(id) || self.satisfied_wait_ids.contains(id) {
             DependencyTargetOutcome::Kept
         } else {
             DependencyTargetOutcome::Missing
@@ -620,6 +626,7 @@ where
         inputs,
         HashMap::new(),
         HashSet::new(),
+        &[],
     )
 }
 
@@ -635,6 +642,7 @@ pub(crate) fn build_effect_graph_dependency_analysis<'a, S: Clone, P: PlanValueK
         ScheduleInputs::Apply,
         edges,
         pairs,
+        admitted.satisfied_waits(),
     );
     let analysis = match &mut result {
         Ok(analysis) => analysis,
@@ -650,6 +658,7 @@ fn build_effect_dependency_analysis_impl<'a, S, P: PlanValueKind, E>(
     inputs: ScheduleInputs<'_>,
     replacement_edges: HashMap<usize, BTreeSet<usize>>,
     admitted_pairs: HashSet<(usize, usize)>,
+    satisfied_waits: &[crate::plan::SatisfiedWait],
 ) -> Result<DependencyAnalysis, DependencyAnalysisFailure>
 where
     E: AsRef<Effect<S, P>>,
@@ -724,7 +733,12 @@ where
         blockers.dedup();
     }
 
-    let analyzer = DependencyAnalyzer::new(instance_to_idx, delete_blockers_by_id, known_graph_ids);
+    let analyzer = DependencyAnalyzer::new(
+        instance_to_idx,
+        delete_blockers_by_id,
+        known_graph_ids,
+        satisfied_waits,
+    );
     let mut analysis = DependencyAnalysis::new(effects.len() + aliases.len());
     if let ScheduleInputs::Apply = inputs {
         #[allow(clippy::iter_over_hash_type)]
@@ -1014,6 +1028,90 @@ mod tests {
             assert_eq!(failure.unresolved().len(), 1, "{operation}");
             assert_eq!(failure.unresolved()[0].effect_index(), 1, "{operation}");
             assert_eq!(failure.unresolved()[0].id(), &wait_id, "{operation}");
+        }
+    }
+
+    #[test]
+    fn plan_satisfies_only_recorded_wait_dependencies_for_create_and_update() {
+        let ready = crate::resolved_graph::wait_scheduler_id(&absolute_binding("ready"));
+        let unproven = crate::resolved_graph::wait_scheduler_id(&absolute_binding("unproven"));
+        for update in [false, true] {
+            let mut plan = crate::plan::Plan::new();
+            plan.record_satisfied_wait(crate::plan::SatisfiedWait::from_cached_state(
+                ready.clone(),
+            ));
+            for (name, wait) in [("consumer", &ready), ("other_consumer", &unproven)] {
+                let resource = Resource::new("test", name).with_root_binding(name);
+                let previous = state_for(&resource.id).to_snapshot();
+                let consumer = ResolvedResource::from_resolved_parts_with_reads(
+                    resource.with_dependency_phase(()),
+                    [wait.clone()].into_iter().collect(),
+                    ResolvedDependencies::default(),
+                    ResolvedDependencyReads::default(),
+                );
+                plan.add(if update {
+                    Effect::Update {
+                        identifier: crate::effect::fixture_applied_identifier(format!("{name}-id")),
+                        from: Box::new(previous),
+                        to: consumer,
+                        changed_attributes: vec!["comment".into()],
+                    }
+                } else {
+                    Effect::Create(consumer)
+                });
+            }
+
+            let failure = plan.dependency_analysis(std::iter::empty()).unwrap_err();
+            assert_eq!(failure.unresolved().len(), 1, "update={update}");
+            assert_eq!(failure.unresolved()[0].effect_index(), 1);
+            assert_eq!(failure.unresolved()[0].id(), &unproven);
+            assert_eq!(total_edges(&failure.into_parts().0.into_deps_of()), 0);
+
+            let raw = build_effect_dependency_analysis(
+                plan.effects(),
+                std::iter::empty(),
+                ScheduleInputs::Apply,
+            )
+            .unwrap_err();
+            assert_eq!(raw.unresolved().len(), 2);
+
+            let saved: crate::plan::SavedPlan = plan.to_snapshot().into();
+            let wire = serde_json::to_string(&saved).unwrap();
+            let mut schemas = crate::schema::SchemaRegistry::new();
+            schemas.insert(
+                "",
+                crate::schema::PatternResourceSchema::new("test")
+                    .validate()
+                    .unwrap(),
+            );
+            let reloaded = serde_json::from_str::<crate::plan::UnresolvedSavedPlan>(&wire)
+                .unwrap()
+                .resolve_with_schemas(&schemas)
+                .unwrap();
+            assert_eq!(reloaded.satisfied_waits(), plan.satisfied_waits());
+            let (saved_effects, _, _) = reloaded
+                .admit(&schemas)
+                .unwrap()
+                .admitted_effects()
+                .expand_deferred_replacements();
+            let failure = saved_effects
+                .dependency_analysis(std::iter::empty())
+                .unwrap_err();
+            assert_eq!(failure.unresolved().len(), 1, "saved update={update}");
+            assert_eq!(failure.unresolved()[0].effect_index(), 1);
+            assert_eq!(failure.unresolved()[0].id(), &unproven);
+            assert_eq!(total_edges(&failure.into_parts().0.into_deps_of()), 0);
+
+            let admitted = plan.admit(&crate::schema::SchemaRegistry::new()).unwrap();
+            let (scheduled, _, _) = admitted
+                .schedule(&HashMap::new())
+                .expand_deferred_replacements();
+            let failure = scheduled
+                .dependency_analysis(std::iter::empty())
+                .unwrap_err();
+            assert_eq!(failure.unresolved().len(), 1, "update={update}");
+            assert_eq!(failure.unresolved()[0].id(), &unproven);
+            assert_eq!(total_edges(&failure.into_parts().0.into_deps_of()), 0);
         }
     }
 
@@ -1650,7 +1748,7 @@ mod tests {
             blockers.sort_unstable();
             blockers.dedup();
         }
-        DependencyAnalyzer::new(instance_to_idx, delete_blockers_by_id, HashSet::new())
+        DependencyAnalyzer::new(instance_to_idx, delete_blockers_by_id, HashSet::new(), &[])
     }
 
     #[test]

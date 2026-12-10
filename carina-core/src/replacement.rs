@@ -9,7 +9,8 @@ use crate::effect::{
     DeferredReplaceDelete, DeletedInstanceKey, Effect, NonEmptyDeletes, TemporaryName,
 };
 use crate::plan::{
-    CreateBeforeDestroyError, ReplacementCannotCoexistError, SchemaNotRegisteredError,
+    CreateBeforeDestroyError, ReplacementCannotCoexistError, SatisfiedWait,
+    SchemaNotRegisteredError,
 };
 use crate::resource::{
     ConcreteValue, PlanValueKind, ResolvedResource, ResolvedResourceId, SnapshotValue, Value,
@@ -609,6 +610,7 @@ pub struct AdmittedReplacementEffects<
     scheduling: ReplacementScheduling,
     temporary_names: PreparedReplacementNames,
     writeback: Vec<ReplacementWriteback>,
+    satisfied_waits: Vec<SatisfiedWait>,
 }
 pub(crate) type PreparedReplacementNames = Vec<(crate::resource::ResourceId, TemporaryName)>;
 
@@ -673,6 +675,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
             previous,
             &HashMap::new(),
             &HashMap::new(),
+            &[],
         )
     }
     pub(crate) fn resolve_with_prepared_names(
@@ -681,6 +684,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         previous: impl Fn(&DeletedInstanceKey) -> BTreeMap<String, SnapshotValue>,
         associations: &HashMap<ResolvedResourceId, HashSet<ResolvedResourceId>>,
         prepared_names: &HashMap<ResolvedResourceId, TemporaryName>,
+        satisfied_waits: &[SatisfiedWait],
     ) -> Result<Self, ReplacementAdmissionError> {
         Self::resolve_with_context(
             effects,
@@ -689,6 +693,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
             associations,
             prepared_names,
             &HashMap::new(),
+            satisfied_waits,
         )
     }
     fn resolve_with_context(
@@ -698,6 +703,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         associations: &HashMap<ResolvedResourceId, HashSet<ResolvedResourceId>>,
         prepared_names: &HashMap<ResolvedResourceId, TemporaryName>,
         required: &CreateFirstRequirements,
+        satisfied_waits: &[SatisfiedWait],
     ) -> Result<Self, ReplacementAdmissionError> {
         let mut effects = effects.to_vec();
         let mut lineage = ReplacementLineage::default();
@@ -773,6 +779,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
             scheduling: ReplacementScheduling::default(),
             temporary_names: Vec::new(),
             writeback: Vec::new(),
+            satisfied_waits: satisfied_waits.to_vec(),
         };
         for (index, checked) in &checked_replacements {
             known
@@ -897,6 +904,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
             scheduling,
             temporary_names,
             writeback,
+            satisfied_waits: satisfied_waits.to_vec(),
         };
         for gate in 0..admitted.effects.len() {
             let Some(mut preview) = admitted.deferred_preflight_preview(gate, &previous) else {
@@ -924,12 +932,14 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         scheduling: ReplacementScheduling,
         temporary_names: PreparedReplacementNames,
         writeback: Vec<ReplacementWriteback>,
+        satisfied_waits: Vec<SatisfiedWait>,
     ) -> Self {
         Self {
             effects,
             scheduling,
             temporary_names,
             writeback,
+            satisfied_waits,
         }
     }
     pub(crate) fn temporary_names(&self) -> &PreparedReplacementNames {
@@ -990,6 +1000,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
             &associations,
             &names,
             &required,
+            &self.satisfied_waits,
         )
     }
     pub(crate) fn writeback(&self) -> &[ReplacementWriteback] {
@@ -1010,8 +1021,14 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         Vec<Effect<S, P>>,
         ReplacementScheduling,
         PreparedReplacementNames,
+        Vec<SatisfiedWait>,
     ) {
-        (self.effects, self.scheduling, self.temporary_names)
+        (
+            self.effects,
+            self.scheduling,
+            self.temporary_names,
+            self.satisfied_waits,
+        )
     }
 }
 
@@ -1077,7 +1094,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
 
 impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
     pub(crate) fn graph(&self) -> EffectGraph<'_, S, P> {
-        EffectGraph::new(&self.effects, &self.scheduling)
+        EffectGraph::new(&self.effects, &self.scheduling, &self.satisfied_waits)
     }
     pub fn dependency_analysis<'a>(
         &self,
@@ -1115,6 +1132,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
                 scheduling,
                 temporary_names: self.temporary_names,
                 writeback: self.writeback,
+                satisfied_waits: self.satisfied_waits,
             },
             deferred_replace_teardowns,
             source_effect_indices,
@@ -1126,19 +1144,25 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
 pub(crate) struct EffectGraph<'plan, S, P: PlanValueKind> {
     effects: &'plan [Effect<S, P>],
     scheduling: &'plan ReplacementScheduling,
+    satisfied_waits: &'plan [SatisfiedWait],
 }
 impl<'plan, S: Clone, P: PlanValueKind> EffectGraph<'plan, S, P> {
     pub(super) fn new(
         effects: &'plan [Effect<S, P>],
         scheduling: &'plan ReplacementScheduling,
+        satisfied_waits: &'plan [SatisfiedWait],
     ) -> Self {
         Self {
             effects,
             scheduling,
+            satisfied_waits,
         }
     }
     pub(crate) fn effects(&self) -> &[Effect<S, P>] {
         self.effects
+    }
+    pub(crate) fn satisfied_waits(&self) -> &[SatisfiedWait] {
+        self.satisfied_waits
     }
     pub(crate) fn dependency_analysis<'a>(
         &self,
@@ -1628,6 +1652,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &required,
+            &[],
         )
         .unwrap_err();
         let existing = AdmittedReplacementEffects::resolve(&effects[..1], &schemas, |_| {
@@ -1721,6 +1746,7 @@ mod tests {
             scheduling,
             temporary_names: Vec::new(),
             writeback: Vec::new(),
+            satisfied_waits: Vec::new(),
         };
         let promotions = cycle_promotions(&admitted);
         assert_eq!(
@@ -2591,7 +2617,7 @@ mod tests {
             |_| request.old_instances()[0].previous_attributes.clone(),
         )
         .unwrap();
-        let (effects, scheduling, names) = admitted.into_parts();
+        let (effects, scheduling, names, _) = admitted.into_parts();
         let Effect::Create(target) = &effects[0] else {
             unreachable!()
         };
@@ -3008,7 +3034,7 @@ mod tests {
                 std::collections::BTreeMap::new()
             });
             if !reversed {
-                let (_, scheduling, _) = admission.unwrap().into_parts();
+                let (_, scheduling, _, _) = admission.unwrap().into_parts();
                 assert!(
                     !scheduling.is_create_first(b_id.as_inner()),
                     "acyclic historical dependencies do not require coexistence"
@@ -3019,7 +3045,7 @@ mod tests {
                     "historical delete edges require an impossible B create-first"
                 );
             } else {
-                let (effects, scheduling, _) = admission.unwrap().into_parts();
+                let (effects, scheduling, _, satisfied_waits) = admission.unwrap().into_parts();
                 assert!(
                     scheduling.is_create_first(b_id.as_inner()),
                     "B must be promoted before scheduling the reversed old/new dependency"
@@ -3029,6 +3055,7 @@ mod tests {
                     scheduling,
                     Vec::new(),
                     Vec::new(),
+                    satisfied_waits,
                 )
                 .dependency_analysis(std::iter::empty())
                 .unwrap();
