@@ -21,7 +21,8 @@ impl Scenario {
         let source = fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/issue_4677_binding_parity")
-                .join(format!("{fixture}.crn")),
+                .join(fixture)
+                .join("main.crn"),
         )
         .unwrap();
         fs::write(
