@@ -9,6 +9,92 @@ mod support;
 use support::{Fixture, Kind, OfflineConsumer, SITES};
 
 #[test]
+fn declared_upstream_attribute_module_argument_preserves_expanded_diagnostics() {
+    check_declared_module_argument(
+        "up.x.y",
+        "upstream_state `up.x` is declared as `String` (a scalar), but `.y` reads it as a struct; scalars have no fields",
+    );
+}
+
+#[test]
+fn declared_upstream_subscript_module_argument_preserves_expanded_diagnostics() {
+    check_declared_module_argument(
+        "up.x[0]",
+        "upstream_state `up.x` is declared as `String`; `up.x[0]` does not fit",
+    );
+}
+
+fn check_declared_module_argument(argument: &str, message: &str) {
+    use carina_core::{config_loader::SourceOverrides, paths::ResolvedPath};
+
+    let fixture = Fixture::declared_module_argument(argument);
+    // An independent child error must survive the invalid upstream argument.
+    std::fs::write(
+        fixture.down.join("child/main.crn"),
+        "mock.example.consumer { plain = 42 }\n",
+    )
+    .unwrap();
+    let engine = DiagnosticEngine::new(
+        loaded_providers_from_factories(vec![Box::new(ConfiguredBuiltinMock::new(
+            Default::default(),
+            MockScope::memory(),
+        ))]),
+        vec!["mock".into()],
+    );
+    // Reproduce main's expansion boundary on this exact buffer before
+    // comparing editor diagnostics against the literal-argument control.
+    engine.with_run_for_test(|run| {
+        let base = ResolvedPath::new(&fixture.down).unwrap();
+        let overrides = SourceOverrides::default();
+        let mut merged = run.parse_merged_with_buffer(&base, &overrides).unwrap();
+        let snapshot = Arc::clone(&merged.directory);
+        let tree =
+            carina_core::parser::AnalysisTree::try_from_file(snapshot.parsed.parsed()).unwrap();
+        run.resolve_merged_modules(
+            &mut merged,
+            &tree,
+            &base,
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+            &overrides,
+            &mut carina_core::test_utils::conversion_validation(),
+        );
+        assert!(matches!(
+            merged.module_resolution,
+            checks::MergedModuleResolution::Expanded { .. }
+        ));
+    });
+    let path = fixture.down.join("main.crn");
+    // Module diagnostics cover the whole call, so retain its authored width.
+    let control_argument = format!("'{}'", "x".repeat(argument.len() - 2));
+    let control = fixture.source.replace(argument, &control_argument);
+    let control_diagnostics =
+        engine.analyze(&create_document_at(&control, path.clone()), Some(&path));
+    let slot_error = |diagnostic: &&tower_lsp::lsp_types::Diagnostic| {
+        diagnostic.message.contains("expected String, got Int")
+    };
+    let expected: Vec<_> = control_diagnostics
+        .iter()
+        .filter(slot_error)
+        .cloned()
+        .collect();
+    assert_eq!(expected.len(), 1, "{control_diagnostics:#?}");
+    let diagnostics = engine.analyze(
+        &create_document_at(&fixture.source, path.clone()),
+        Some(&path),
+    );
+    eprintln!("declared upstream module argument {argument}: {diagnostics:#?}");
+    let mut expected_diagnostics = vec![tower_lsp::lsp_types::Diagnostic {
+        range: Range::new(Position::new(1, 20), Position::new(1, 24)),
+        severity: Some(DiagnosticSeverity::ERROR),
+        source: Some("carina".into()),
+        message: message.into(),
+        ..Default::default()
+    }];
+    expected_diagnostics.extend(expected);
+    assert_eq!(diagnostics, expected_diagnostics);
+}
+
+#[test]
 fn upstream_untypeable_exports_locate_each_reference() {
     let mut failures = Vec::new();
     for kind in [Kind::Reexport, Kind::MissingProvider] {

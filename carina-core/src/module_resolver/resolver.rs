@@ -593,6 +593,179 @@ mod diagnostic_status_tests {
     use super::*;
 
     #[test]
+    fn declared_upstream_access_module_arguments_preserve_expansion() {
+        use crate::upstream_exports::UpstreamTypeSource;
+
+        let fixture = tempfile::tempdir().unwrap();
+        for directory in ["up", "down", "down/child"] {
+            std::fs::create_dir(fixture.path().join(directory)).unwrap();
+        }
+        for (path, source) in [
+            ("up/exports.crn", "exports { x: String = 'value' }\n"),
+            ("down/child/arguments.crn", "arguments { a: String }\n"),
+            ("down/child/main.crn", "let internal = a\n"),
+        ] {
+            std::fs::write(fixture.path().join(path), source).unwrap();
+        }
+        let base = ResolvedPath::new(fixture.path().join("down")).unwrap();
+        let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert(
+            "mock",
+            crate::schema::ResourceSchema::new("example.consumer")
+                .attribute(
+                    crate::schema::AttributeSchema::optional(
+                        "plain",
+                        crate::schema::AttributeType::string(),
+                    )
+                    .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
+        let mut failures = Vec::new();
+        for (argument, exports, before_call) in [
+            ("up.x.y", "exports { x: String = 'value' }\n", ""),
+            ("up.x[0]", "exports { x: String = 'value' }\n", ""),
+            (
+                "'valid'",
+                "exports { x: list(Int) = [1] }\n",
+                "let group = for (_, n) in up.x { mock.example.consumer { plain = n[0] } }\n",
+            ),
+        ] {
+            std::fs::write(fixture.path().join("up/exports.crn"), exports).unwrap();
+            std::fs::write(
+                fixture.path().join("down/main.crn"),
+                format!(
+                    "provider mock {{}}\nlet up = upstream_state {{ source = '../up' }}\n{before_call}let child = use {{ source = './child' }}\nlet c = child {{ a = {argument} }}\n"
+                ),
+            )
+            .unwrap();
+            let parsed = crate::config_loader::parse_directory_for_metadata(
+                &base,
+                &context,
+                &Default::default(),
+                &schemas,
+            )
+            .unwrap();
+            crate::validation::deferred_types::with_session_for_test(&context, |session| {
+                let tree = crate::parser::AnalysisTree::try_from_file(parsed.parsed()).unwrap();
+                let (upstream, errors) = crate::upstream_exports::resolve_upstream_exports_report(
+                    &base,
+                    &tree,
+                    session,
+                    Some(&schemas),
+                )
+                .unwrap();
+                assert!(errors.is_empty(), "{errors:?}");
+                // Main judged the expansion boundary without upstream types.
+                // Discovery must leave that expansion outcome unchanged.
+                for (phase, source) in [
+                    ("main", UpstreamTypeSource::Unavailable),
+                    ("discovered", UpstreamTypeSource::Available(&upstream)),
+                ] {
+                    let report = resolve_modules_with_diagnostics(
+                        &parsed,
+                        &base,
+                        session,
+                        &schemas,
+                        &[],
+                        source,
+                    );
+                    match report.into_validation(&mut crate::test_utils::conversion_validation::<
+                        std::convert::Infallible,
+                    >()) {
+                        ModuleResolutionDiagnosticResult::Expanded { graph } => {
+                            assert_eq!(graph.compositions.len(), 1);
+                        }
+                        ModuleResolutionDiagnosticResult::Unowned { errors } => {
+                            failures.push(format!(
+                                "{argument}, {phase}: {:?}",
+                                errors
+                                    .iter()
+                                    .map(|error| error.display_relative_to(&base.source_label()))
+                                    .collect::<Vec<_>>()
+                            ));
+                        }
+                        ModuleResolutionDiagnosticResult::ConstraintFailed { .. } => {
+                            panic!("{argument}: unexpected constraint failure");
+                        }
+                    }
+                }
+            });
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn upstream_reported_rejection_survives_an_earlier_inference_finding() {
+        let fixture = tempfile::tempdir().unwrap();
+        for directory in ["base", "up", "down"] {
+            std::fs::create_dir(fixture.path().join(directory)).unwrap();
+        }
+        for (path, source) in [
+            ("base/exports.crn", "exports { x = 5 }\n"),
+            (
+                "up/main.crn",
+                "let base = upstream_state { source = '../base' }\n",
+            ),
+            ("up/exports.crn", "exports { x = base.x }\n"),
+            (
+                "down/main.crn",
+                "let up = upstream_state { source = '../up' }\nfn unrelated(a: Int): String { a }\nexports { out: Int = up.x }\n",
+            ),
+        ] {
+            std::fs::write(fixture.path().join(path), source).unwrap();
+        }
+        let base = ResolvedPath::new(fixture.path().join("down")).unwrap();
+        let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let schemas = SchemaRegistry::new();
+        let parsed = crate::config_loader::parse_directory_for_metadata(
+            &base,
+            &context,
+            &Default::default(),
+            &schemas,
+        )
+        .unwrap();
+        crate::validation::deferred_types::with_session_for_test(&context, |session| {
+            let tree = crate::parser::AnalysisTree::try_from_file(parsed.parsed()).unwrap();
+            let (upstream, errors) = crate::upstream_exports::resolve_upstream_exports_report(
+                &base,
+                &tree,
+                session,
+                Some(&schemas),
+            )
+            .unwrap();
+            assert!(errors.is_empty(), "{errors:?}");
+            let judged = crate::parser::retained::JudgedFile::new(
+                parsed.parsed().clone(),
+                &schemas,
+                &context,
+                crate::upstream_exports::UpstreamTypeSource::Available(&upstream),
+            );
+            let findings = judged.report().inference_findings();
+            assert!(
+                findings[0]
+                    .detail()
+                    .to_string()
+                    .starts_with("function 'unrelated': return value"),
+                "{findings:?}"
+            );
+            assert!(findings.iter().skip(1).any(|finding| matches!(
+                finding.detail(),
+                crate::static_type::InferenceError::UntypeableUpstreamExport { .. }
+            )));
+            let rejection = judged.report().reported_rejection().expect(
+                "the report must find its owned upstream rejection after an unrelated finding",
+            );
+            assert!(matches!(
+                rejection.finding().detail(),
+                crate::static_type::InferenceError::UntypeableUpstreamExport { .. }
+            ));
+        });
+    }
+
+    #[test]
     fn upstream_uncheckable_use_cannot_obtain_an_expansion_witness() {
         let fixture = tempfile::tempdir().unwrap();
         for directory in ["base", "up", "down", "down/child"] {

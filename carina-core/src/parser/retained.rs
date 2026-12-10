@@ -5978,7 +5978,7 @@ mod judgement {
             first_error(&self.inference_findings)
         }
         pub(crate) fn reported_rejection(&self) -> Option<ReportedExpressionRejection> {
-            self.inference_findings.first().and_then(|finding| {
+            self.inference_findings.iter().find_map(|finding| {
                 matches!(
                     finding.detail(),
                     InferenceError::UntypeableUpstreamExport { .. }

@@ -63,6 +63,31 @@ pub struct Fixture {
 }
 
 impl Fixture {
+    pub fn declared_module_argument(argument: &str) -> Self {
+        let fixture = Self::new(
+            Kind::Reexport,
+            &format!(
+                "let child = use {{ source = './child' }}\nlet c = child {{ a = {argument} }}\n"
+            ),
+        );
+        fs::write(
+            fixture.root.path().join("up/exports.crn"),
+            "exports { x: String = 'value' }\n",
+        )
+        .unwrap();
+        fs::write(
+            fixture.down.join("child/arguments.crn"),
+            "arguments { a: String }\n",
+        )
+        .unwrap();
+        fs::write(
+            fixture.down.join("child/main.crn"),
+            "mock.example.consumer { plain = a }\n",
+        )
+        .unwrap();
+        fixture
+    }
+
     pub fn new(kind: Kind, source: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let down = root.path().join("down");

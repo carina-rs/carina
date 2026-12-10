@@ -17,6 +17,74 @@ use std::sync::{
 mod support;
 use support::{Fixture, Kind, OfflineConsumer, SITES};
 
+#[test]
+fn declared_upstream_attribute_module_argument_keeps_validate_diagnostics() {
+    check_declared_module_argument(
+        "up.x.y",
+        "upstream_state `up.x` is declared as `String` (a scalar), but `.y` reads it as a struct; scalars have no fields",
+    );
+}
+
+#[test]
+fn declared_upstream_subscript_module_argument_keeps_validate_diagnostics() {
+    check_declared_module_argument(
+        "up.x[0]",
+        "upstream_state `up.x` is declared as `String`; `up.x[0]` does not fit",
+    );
+}
+
+fn check_declared_module_argument(argument: &str, message: &str) {
+    let fixture = Fixture::declared_module_argument(argument);
+    let report = validate_diagnostics_with_factories(
+        &ResolvedPath::new(&fixture.down).unwrap(),
+        LoadedProviderFactory::for_test(vec![Box::new(
+            carina_provider_mock::ConfiguredBuiltinMock::new(
+                Default::default(),
+                carina_provider_mock::MockScope::memory(),
+            ),
+        )]),
+        Default::default(),
+    );
+    let json = report.json;
+    eprintln!("declared upstream module argument {argument}: {json:#}");
+    assert_eq!(json["status"], "error", "{json:#}");
+    // Authored and expanded uses retain their ordinary shape findings at
+    // the caller; discovery must not add or relocate a parser diagnostic.
+    let expected = serde_json::json!({
+        "code": null,
+        "location": {
+            "file": fixture.down.join("main.crn"),
+            "range": {
+                "start": { "line": 2, "column": 21 },
+                "end": { "line": 2, "column": 25 },
+            },
+        },
+        "message": message,
+        "severity": "error",
+    });
+    assert_eq!(
+        json["errors"],
+        serde_json::json!([expected, expected]),
+        "{json:#}"
+    );
+}
+
+#[test]
+fn untypeable_upstream_module_argument_has_one_validate_json_error() {
+    let fixture = Fixture::new(Kind::Reexport, SITES[1].1);
+    let report = validate_diagnostics_with_factories(
+        &ResolvedPath::new(&fixture.down).unwrap(),
+        LoadedProviderFactory::for_test(vec![Box::new(
+            carina_provider_mock::ConfiguredBuiltinMock::new(
+                Default::default(),
+                carina_provider_mock::MockScope::memory(),
+            ),
+        )]),
+        Default::default(),
+    );
+    assert_json(&fixture, &report.json, &Kind::Reexport.message("x"), "x");
+}
+
 fn prepare_plan(fixture: &Fixture, kind: Kind) {
     let backend: carina_state::BackendLock = serde_json::from_value(
         serde_json::json!({"backend_type": "local", "attributes": {"path": "carina.state.json"}}),
