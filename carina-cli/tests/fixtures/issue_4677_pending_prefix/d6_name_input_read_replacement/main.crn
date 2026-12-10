@@ -1,0 +1,6 @@
+let r = mock.test.resource {
+  name_prefix = "a-"
+  replacement_key = "k1"
+}
+let q = read mock.iam.Roles { name_regex = r.name }
+let d = mock.test.resource { name = "d" comment = q.names[0] }

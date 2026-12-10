@@ -2075,7 +2075,7 @@ pub(crate) async fn run_state_refresh_locked(
             ctx.schemas(),
             &sorted_resources,
         );
-        let export_bindings = carina_core::binding_index::ResolvedBindings::pre_apply_live(
+        let export_bindings = carina_core::binding_index::ResolvedBindings::post_observation_live(
             carina_core::binding_index::LivePreApplyInputs {
                 managed: &sorted_resources,
                 compositions: &parsed.compositions,

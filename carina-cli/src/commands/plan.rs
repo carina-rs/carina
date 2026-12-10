@@ -2110,7 +2110,7 @@ impl UnresolvedPlanFileContents {
 }
 
 impl PlanFile {
-    pub const CURRENT_VERSION: u32 = 51;
+    pub const CURRENT_VERSION: u32 = 52;
 
     #[cfg(test)]
     pub(crate) fn decode_for_test(self) -> DecodedPlanFile {
@@ -6094,6 +6094,7 @@ pub(crate) async fn run_plan_using(
                 format_persisted_directive_changes(color_mode, &directive_changes)
             );
         }
+        eprint!("{}", ctx.name_override_cleanup);
         moved_hints.eprint(color_mode);
         if let Some(result) = iam_preflight_result.as_ref() {
             crate::commands::iam_preflight::emit_warnings(color_mode, result);
@@ -6121,6 +6122,11 @@ pub(crate) async fn run_plan_using(
                     &ctx.provider,
                 )?;
             }
+        }
+        if tui {
+            eprint!("{}", ctx.name_override_cleanup);
+        } else {
+            print!("{}", ctx.name_override_cleanup);
         }
         if let Some(note) = drift_note.as_ref().filter(|_| !tui) {
             println!();
@@ -9163,14 +9169,19 @@ mod run_plan_out_tests {
         let path = tmp.path().join("main.crn");
         fs::write(&path, "provider mock {}\n").unwrap();
 
-        let created = resource_with_secret("created", "CREATE_SECRET").with_attribute(
+        let mut created = resource_with_secret("created", "CREATE_SECRET").with_attribute(
             "name",
-            Value::Concrete(ConcreteValue::String("created".into())),
+            Value::Concrete(ConcreteValue::String("created-existing".into())),
         );
-        let created_effect = resource_with_secret("created", "CREATE_SECRET").with_attribute(
+        created.prefixes.insert("name".into(), "created-".into());
+        let mut created_effect = resource_with_secret("created", "CREATE_SECRET").with_attribute(
             "name",
-            Value::Concrete(ConcreteValue::String("created-temporary".into())),
+            serde_json::from_value(serde_json::json!({
+                "Unknown": {"PendingPrefixName": {"prefix": "created-"}}
+            }))
+            .expect("valid saved prefix intent"),
         );
+        created_effect.prefixes = created.prefixes.clone();
         let updated = resource_with_secret("updated", "UPDATE_SECRET").with_attribute(
             "web_acl_arn",
             Value::Concrete(ConcreteValue::String("resolved-at-plan-time".into())),
@@ -9220,6 +9231,7 @@ mod run_plan_out_tests {
         });
         let parsed = carina_core::parser::ExpandedParsedFile::default();
         let ctx = crate::wiring::PlanContext {
+            name_override_cleanup: Default::default(),
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
                 plan: Box::new(
                     crate::test_support::creation_fixture::checked_with_derived_schemas(plan),
@@ -9292,9 +9304,14 @@ mod run_plan_out_tests {
             "create effect and sorted resource must share one digest",
         );
         assert_eq!(
-            created_effect.as_resource().attributes["name"],
-            Value::Concrete(ConcreteValue::String("created-temporary".into())),
-            "saved-plan redaction must retain a create-before-destroy temporary name",
+            serde_json::to_value(&created_effect.as_resource().attributes["name"]).unwrap(),
+            serde_json::json!({"Unknown": {"PendingPrefixName": {"prefix": "created-"}}}),
+            "saved-plan redaction must retain the pending create name",
+        );
+        assert_eq!(
+            saved.sorted_resources[0].attributes["name"],
+            Value::Concrete(ConcreteValue::String("created-existing".into())),
+            "the guide retains the fixed name preceding create-first rotation",
         );
         assert_eq!(
             updated_effect.as_resource().attributes["comment"],
@@ -9659,6 +9676,7 @@ mod run_plan_out_tests {
         parsed.data_sources = vec![parsed_data_source];
         let parsed = resolve_file_for_test(parsed, tmp.path());
         let ctx = crate::wiring::PlanContext {
+            name_override_cleanup: Default::default(),
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
                 plan: Box::new(crate::test_support::creation_fixture::checked(
                     Plan::new(),
@@ -9768,6 +9786,7 @@ mod run_plan_out_tests {
         parsed.data_sources = vec![parsed_data_source];
         let parsed = resolve_file_for_test(parsed, tmp.path());
         let ctx = crate::wiring::PlanContext {
+            name_override_cleanup: Default::default(),
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
                 plan: Box::new(crate::test_support::creation_fixture::checked(
                     Plan::new(),
@@ -9912,6 +9931,7 @@ mod run_plan_out_tests {
         plan.retain_observation_desired_for_test([(&desired.id, &desired.attributes)]);
         let parsed = carina_core::parser::ExpandedParsedFile::default();
         let ctx = crate::wiring::PlanContext {
+            name_override_cleanup: Default::default(),
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
                 plan: Box::new(
                     crate::test_support::creation_fixture::checked_with_derived_schemas(plan),
@@ -10002,6 +10022,7 @@ mod run_plan_out_tests {
         });
         let parsed = carina_core::parser::ExpandedParsedFile::default();
         let ctx = crate::wiring::PlanContext {
+            name_override_cleanup: Default::default(),
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
                 plan: Box::new(
                     crate::test_support::creation_fixture::checked_with_derived_schemas(plan),
@@ -10097,6 +10118,7 @@ mod run_plan_out_tests {
         };
         let parsed = carina_core::parser::ExpandedParsedFile::default();
         let ctx = crate::wiring::PlanContext {
+            name_override_cleanup: Default::default(),
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
                 plan: Box::new(crate::test_support::creation_fixture::checked(
                     Plan::new(),
@@ -10170,6 +10192,7 @@ mod run_plan_out_tests {
             )),
         ));
         let ctx = crate::wiring::PlanContext {
+            name_override_cleanup: Default::default(),
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
                 plan: Box::new(crate::test_support::creation_fixture::checked(
                     Plan::new(),
@@ -10261,6 +10284,7 @@ mod run_plan_out_tests {
         )
         .unwrap();
         let ctx = crate::wiring::PlanContext {
+            name_override_cleanup: Default::default(),
             plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
                 plan: Box::new(crate::test_support::creation_fixture::checked(
                     Plan::new(),
@@ -10651,7 +10675,9 @@ mod plan_serialization_error_tests {
                 reason,
                 context: _context,
             } => {
-                let ApplyTimeUnknown::PendingReRead(pending) = *reason;
+                let ApplyTimeUnknown::PendingReRead(pending) = *reason else {
+                    panic!("expected PendingReRead");
+                };
                 assert_eq!(pending, carina_core::resource::PendingReRead::not_found());
             }
             other => panic!("expected UnknownNotAllowed/PendingReRead, got: {other:?}"),

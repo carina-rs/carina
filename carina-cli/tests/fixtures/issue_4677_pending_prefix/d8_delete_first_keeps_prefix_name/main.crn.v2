@@ -1,0 +1,4 @@
+let r = mock.test.resource {
+  name_prefix = "a-"
+  replacement_key = "k2"
+}

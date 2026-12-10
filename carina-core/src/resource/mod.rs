@@ -5470,9 +5470,75 @@ pub enum LoopSlot {
     Value,
 }
 
+/// An admitted prefix whose suffix is allocated during final write preparation.
+/// Canonicalization and replacement admission own construction; saved plans can
+/// decode the same intent without allocating a name.
+///
+/// ```compile_fail,E0451
+/// use carina_core::resource::PendingPrefixName;
+/// let pending = PendingPrefixName { prefix: "a-".into() };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "EncodedPendingPrefixName")]
+pub struct PendingPrefixName {
+    prefix: ValueString,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncodedPendingPrefixName {
+    prefix: ValueString,
+}
+
+impl TryFrom<EncodedPendingPrefixName> for PendingPrefixName {
+    type Error = &'static str;
+    fn try_from(encoded: EncodedPendingPrefixName) -> Result<Self, Self::Error> {
+        if encoded.prefix.expose_plaintext().is_empty() {
+            return Err("pending name prefix cannot be empty");
+        }
+        Ok(Self::new(encoded.prefix))
+    }
+}
+
+impl PendingPrefixName {
+    pub(crate) fn new(prefix: ValueString) -> Self {
+        assert!(!prefix.expose_plaintext().is_empty());
+        Self { prefix }
+    }
+
+    pub fn prefix(&self) -> &str {
+        self.prefix.expose_plaintext()
+    }
+
+    /// A declaration-checking representative; this never selects the issued name.
+    pub(crate) fn admission_preview(&self) -> ValueString {
+        ValueString::derived_from(
+            format!(
+                "{}{}",
+                self.prefix(),
+                "0".repeat(crate::identifier::GENERATED_NAME_SUFFIX_LENGTH)
+            ),
+            [&self.prefix],
+        )
+    }
+
+    pub(crate) fn materialize(&self) -> ValueString {
+        ValueString::derived_from(
+            format!(
+                "{}{}",
+                self.prefix(),
+                crate::identifier::generate_random_suffix()
+            ),
+            [&self.prefix],
+        )
+    }
+}
+
 /// Why a value remains unknown until apply or a later refresh.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ApplyTimeUnknown {
+    /// An unfixed prefix-generated name, allocated only at write preparation.
+    PendingPrefixName(PendingPrefixName),
     /// An apply completed, but its follow-up read did not resolve the value.
     PendingReRead(PendingReRead),
 }
@@ -7746,6 +7812,7 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
                 std::mem::discriminant(reason).hash(hasher);
                 match reason {
                     ApplyTimeUnknown::PendingReRead(pending) => pending.hash(hasher),
+                    ApplyTimeUnknown::PendingPrefixName(pending) => pending.hash(hasher),
                 }
             }
             Value::Deferred(DeferredValue::Placeholder(leaf)) => {

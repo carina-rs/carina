@@ -398,7 +398,6 @@ async fn live_apply_decrypts_literal_tag_from_multifile_configuration() {
             true,
             true,
             carina_cli::DEFAULT_PARALLELISM,
-            false,
             &project.context,
             carina_core::shutdown::ShutdownToken::running(),
         )
@@ -426,7 +425,6 @@ async fn saved_apply_refresh_and_destroy_use_multifile_decrypt_configuration() {
             true,
             true,
             carina_cli::DEFAULT_PARALLELISM,
-            false,
             &project.context,
             carina_core::shutdown::ShutdownToken::running(),
         )

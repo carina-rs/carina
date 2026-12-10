@@ -1,0 +1,6 @@
+let r = mock.test.resource {
+  name            = "a"
+  replacement_key = "k2"
+  directives { prevent_destroy = true }
+}
+let d = mock.test.resource { name = "d-${r.identifier}" comment = r.name }

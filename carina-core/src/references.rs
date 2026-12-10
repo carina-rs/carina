@@ -581,7 +581,9 @@ impl ReferencePreparation {
     #[allow(clippy::too_many_arguments)]
     pub async fn plan_with_cascades(
         &mut self,
-        inputs: &crate::validation::admission::final_input::FinalPlanInputs,
+        inputs: &crate::name_override::NameOverrideAdmitted<
+            crate::validation::admission::final_input::FinalPlanInputs,
+        >,
         dependents: &crate::differ::CascadeDependents<'_>,
         provider: &ProviderRouter,
         prior: crate::differ::PlanPriorStates<'_>,
@@ -593,6 +595,7 @@ impl ReferencePreparation {
         unknown_imports: &HashSet<crate::effect::OutcomeUnknownImportReplacement>,
     ) -> crate::differ::PlanComparisonResult<PreparedComparison<crate::differ::PendingCascadePlan>>
     {
+        let inputs = inputs.inputs();
         let desired = crate::resource::plan_input_desired_resources(inputs.resources(), registry);
         let data_sources = inputs.data_sources();
         let current = prior.materialize_current_states(desired.authored(), registry);

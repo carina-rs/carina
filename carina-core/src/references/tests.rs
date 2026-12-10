@@ -590,6 +590,12 @@ async fn round5_cascade_unordered_list_with_resource_ref_records_its_own_pairs()
         .unwrap(),
         &crate::data_source_value::DataSourceValues::empty(),
     );
+    let desired = crate::name_override::NameOverrideAdmitted::admit(
+        desired,
+        &HashMap::<ResourceId, HashMap<String, crate::name_override::NameOverride>>::new(),
+    )
+    .unwrap()
+    .0;
     let mut preparation = ReferencePreparation::default();
     let prepared = preparation
         .plan_with_cascades(

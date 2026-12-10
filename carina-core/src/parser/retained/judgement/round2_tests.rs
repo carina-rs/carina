@@ -55,12 +55,7 @@ fn round2_missing_report_preserves_main_resource_error() {
     let schemas = schemas();
     let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
     let parsed = crate::parser::parse_and_resolve("mock.Test { first = 1 second = 2 }").unwrap();
-    let mut canonical = crate::identifier::canonicalize_file_prefixes(
-        parsed,
-        &schemas,
-        crate::identifier::SuffixSource::Preview,
-    )
-    .judge(
+    let mut canonical = crate::identifier::canonicalize_file_prefixes(parsed, &schemas).judge(
         &config,
         crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
@@ -77,12 +72,7 @@ fn round2_unbound_alias_preserves_main_admission() {
     let schemas = schemas();
     let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
     let parsed = crate::parser::parse_and_resolve("mock.Test { items = ['value'] }").unwrap();
-    let mut canonical = crate::identifier::canonicalize_file_prefixes(
-        parsed,
-        &schemas,
-        crate::identifier::SuffixSource::Preview,
-    )
-    .judge(
+    let mut canonical = crate::identifier::canonicalize_file_prefixes(parsed, &schemas).judge(
         &config,
         crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
@@ -102,12 +92,7 @@ fn round2_unknown_schema_preserves_main_diagnostics() {
     let schemas = schemas();
     let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
     let parsed = crate::parser::parse_and_resolve("mock.Unknown { first = 1 }").unwrap();
-    let canonical = crate::identifier::canonicalize_file_prefixes(
-        parsed,
-        &schemas,
-        crate::identifier::SuffixSource::Preview,
-    )
-    .judge(
+    let canonical = crate::identifier::canonicalize_file_prefixes(parsed, &schemas).judge(
         &config,
         crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );

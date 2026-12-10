@@ -166,7 +166,6 @@ async fn saved_plan_unknown_role_arn_is_checked_before_schedule_dispatch() {
             fixture.cancel_token(),
             &fixture.observer_factory(),
             NonZeroUsize::new(1).unwrap(),
-            false,
         )
         .await;
         let result = finish_lock_command(

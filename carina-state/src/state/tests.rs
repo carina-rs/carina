@@ -1125,7 +1125,7 @@ fn current_in_flight_row_has_stable_golden_serialization() {
 
     assert_eq!(
         serde_json::to_string(&state.resources()[0]).expect("current row serializes"),
-        r#"{"resource_type":"test.Resource","identity":"pending","provider":"mock","current":{"kind":"create_in_flight","envelope":{"token":"opaque-token","identifier":null,"write_only":{},"secrets":{}},"started_at":"2026-10-23T08:00:00Z"},"protected":false,"directives":{"force_delete":false,"create_before_destroy":false,"prevent_destroy":{"kind":"unspecified"}},"prefixes":{},"name_overrides":{},"binding":null,"dependency_bindings":[]}"#
+        r#"{"resource_type":"test.Resource","identity":"pending","provider":"mock","current":{"kind":"create_in_flight","envelope":{"token":"opaque-token","identifier":null,"write_only":{},"secrets":{}},"started_at":"2026-10-23T08:00:00Z"},"protected":false,"directives":{"force_delete":false,"create_before_destroy":false,"prevent_destroy":{"kind":"unspecified"}},"prefixes":{},"binding":null,"dependency_bindings":[]}"#
     );
 }
 
@@ -2188,135 +2188,124 @@ fn name_override_deserializes_struct_form() {
 }
 
 #[test]
-fn state_file_has_legacy_name_overrides_detects_v7_shape() {
-    let legacy_json = serde_json::json!({
-        "version": StateFile::CURRENT_VERSION,
-        "exports_version": PublishedExports::CURRENT_VERSION,
-        "serial": 0,
-        "lineage": "lineage",
-        "carina_version": "test",
-        "resources": [
-            {
-                "resource_type": "test.resource",
-                "identity": "legacy",
-                "provider": "mock",
-                "current": {
-                    "kind": "applied",
-                    "identifier": "legacy-id",
-                    "attributes": {},
-                    "nested_write_only": {}
-                },
-                "name_overrides": {
-                    "name": "legacy-temp"
-                }
+fn name_record_admission_rejects_the_recorded_original() {
+    use carina_core::name_override::NameOverrideAdmitted;
+    let mut resource: carina_core::resource::Resource =
+        carina_core::resource::Resource::with_provider("mock", "test.resource", "r", None);
+    let written: Option<&str> = Some("foo");
+    if let Some(written) = written {
+        resource.set_attr(
+            "name",
+            carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::String(
+                written.into(),
+            )),
+        );
+    }
+    let original: Option<&str> = Some("foo");
+    let records = std::collections::HashMap::from([(
+        resource.id.clone(),
+        std::collections::HashMap::from([(
+            "name".into(),
+            NameOverride {
+                temp_value: "foo-cbd".into(),
+                original_value: original.map(str::to_owned),
             },
-            {
-                "resource_type": "test.resource",
-                "identity": "current",
-                "provider": "mock",
-                "current": {
-                    "kind": "applied",
-                    "identifier": "current-id",
-                    "attributes": {},
-                    "nested_write_only": {}
-                },
-                "name_overrides": {
-                    "name": {
-                        "temp_value": "current-temp",
-                        "original_value": "current"
-                    }
-                }
-            }
-        ]
-    });
-    let state = StateFile::from_json_str(&legacy_json.to_string()).unwrap();
-
-    assert!(state.has_legacy_name_overrides());
-    let affected = state.legacy_name_override_resources();
-    assert_eq!(affected.len(), 1);
-    assert_eq!(affected[0].identity.as_str(), "legacy");
-
-    let typed_only_json = serde_json::json!({
-        "version": StateFile::CURRENT_VERSION,
-        "exports_version": PublishedExports::CURRENT_VERSION,
-        "serial": 0,
-        "lineage": "lineage",
-        "carina_version": "test",
-        "resources": [
-            {
-                "resource_type": "test.resource",
-                "identity": "current",
-                "provider": "mock",
-                "current": {
-                    "kind": "applied",
-                    "identifier": "current-id",
-                    "attributes": {},
-                    "nested_write_only": {}
-                },
-                "name_overrides": {
-                    "name": {
-                        "temp_value": "current-temp",
-                        "original_value": "current"
-                    }
-                }
-            }
-        ]
-    });
-    let typed_only = StateFile::from_json_str(&typed_only_json.to_string()).unwrap();
-    assert!(!typed_only.has_legacy_name_overrides());
-    assert!(typed_only.legacy_name_override_resources().is_empty());
+        )]),
+    )]);
+    let result = NameOverrideAdmitted::admit(vec![resource], &records);
+    assert!(result.is_err());
 }
 
 #[test]
-fn should_apply_override_returns_apply_when_dsl_matches_recorded() {
-    let override_ = NameOverride {
-        temp_value: "foo-cbd".to_string(),
-        original_value: Some("foo".to_string()),
-    };
+fn name_record_admission_admits_a_different_literal() {
+    use carina_core::name_override::NameOverrideAdmitted;
+    let mut resource: carina_core::resource::Resource =
+        carina_core::resource::Resource::with_provider("mock", "test.resource", "r", None);
+    let written: Option<&str> = Some("bar");
+    if let Some(written) = written {
+        resource.set_attr(
+            "name",
+            carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::String(
+                written.into(),
+            )),
+        );
+    }
+    let original: Option<&str> = Some("foo");
+    let records = std::collections::HashMap::from([(
+        resource.id.clone(),
+        std::collections::HashMap::from([(
+            "name".into(),
+            NameOverride {
+                temp_value: "foo-cbd".into(),
+                original_value: original.map(str::to_owned),
+            },
+        )]),
+    )]);
+    let result = NameOverrideAdmitted::admit(vec![resource], &records);
+    assert!(result.is_ok());
+}
 
-    assert_eq!(
-        should_apply_override(Some("foo"), &override_),
-        ApplyDecision::Apply
+#[test]
+fn name_record_admission_rejects_unknown_written_values() {
+    use carina_core::name_override::NameOverrideAdmitted;
+    let mut resource: carina_core::resource::Resource =
+        carina_core::resource::Resource::with_provider("mock", "test.resource", "r", None);
+    resource.set_attr(
+        "name",
+        carina_core::resource::Value::Deferred(carina_core::resource::DeferredValue::Unknown(
+            carina_core::resource::ApplyTimeUnknown::PendingReRead(
+                carina_core::resource::PendingReRead::not_found(),
+            ),
+        )),
+    );
+    let original: Option<&str> = Some("foo");
+    let records = std::collections::HashMap::from([(
+        resource.id.clone(),
+        std::collections::HashMap::from([(
+            "name".into(),
+            NameOverride {
+                temp_value: "foo-cbd".into(),
+                original_value: original.map(str::to_owned),
+            },
+        )]),
+    )]);
+    let result = NameOverrideAdmitted::admit(vec![resource], &records);
+    assert!(result.is_err());
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("not known before apply")
     );
 }
 
 #[test]
-fn should_apply_override_returns_skip_when_dsl_diverges() {
-    let override_ = NameOverride {
-        temp_value: "foo-cbd".to_string(),
-        original_value: Some("foo".to_string()),
-    };
-
-    assert_eq!(
-        should_apply_override(Some("bar"), &override_),
-        ApplyDecision::Skip
-    );
-}
-
-#[test]
-fn should_apply_override_returns_apply_with_unknown_dsl_when_dsl_unresolved() {
-    let override_ = NameOverride {
-        temp_value: "foo-cbd".to_string(),
-        original_value: Some("foo".to_string()),
-    };
-
-    assert_eq!(
-        should_apply_override(None, &override_),
-        ApplyDecision::ApplyWithUnknownDsl
-    );
-}
-
-#[test]
-fn should_apply_override_returns_apply_legacy_for_pre_phase_5_state() {
-    let override_ = NameOverride {
-        temp_value: "foo-cbd".to_string(),
-        original_value: None,
-    };
-
-    assert_eq!(
-        should_apply_override(Some("renamed"), &override_),
-        ApplyDecision::ApplyLegacy
-    );
+fn name_record_admission_rejects_legacy_records() {
+    use carina_core::name_override::NameOverrideAdmitted;
+    let mut resource: carina_core::resource::Resource =
+        carina_core::resource::Resource::with_provider("mock", "test.resource", "r", None);
+    let written: Option<&str> = Some("foo-cbd");
+    if let Some(written) = written {
+        resource.set_attr(
+            "name",
+            carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::String(
+                written.into(),
+            )),
+        );
+    }
+    let original: Option<&str> = None;
+    let records = std::collections::HashMap::from([(
+        resource.id.clone(),
+        std::collections::HashMap::from([(
+            "name".into(),
+            NameOverride {
+                temp_value: "foo-cbd".into(),
+                original_value: original.map(str::to_owned),
+            },
+        )]),
+    )]);
+    let result = NameOverrideAdmitted::admit(vec![resource], &records);
+    assert!(result.is_err());
 }
 
 #[test]
@@ -12634,4 +12623,45 @@ fn stored_authoring_fixture(
         }))
         .unwrap();
     row.stored_explicit
+}
+
+#[test]
+fn name_record_admission_recognizes_prefix_before_unknown_destination() {
+    use carina_core::{
+        name_override::NameOverrideAdmitted,
+        resource::{ConcreteValue, Resource, Value},
+    };
+    let mut resource: Resource = Resource::with_provider("mock", "test.resource", "r", None);
+    resource.prefixes.insert("name".into(), "a-".into());
+    // Prefix canonicalization owns a destination that is not known yet.
+    resource.set_attr(
+        "name",
+        Value::Deferred(carina_core::resource::DeferredValue::ResourceRef {
+            path: carina_core::resource::AccessPath::new("new", "identifier")
+                .resolve_root_for_test(),
+        }),
+    );
+    let records = std::collections::HashMap::from([(
+        resource.id.clone(),
+        std::collections::HashMap::from([(
+            "name".into(),
+            NameOverride {
+                temp_value: "a-old".into(),
+                original_value: Some("a".into()),
+            },
+        )]),
+    )]);
+    let (_, cleanup) = NameOverrideAdmitted::admit(vec![resource.clone()], &records).unwrap();
+    assert!(!cleanup.is_empty());
+    resource.set_attr("name", Value::Concrete(ConcreteValue::String("a".into())));
+    // A prior concrete destination must not conceal the authored prefix either.
+    assert!(NameOverrideAdmitted::admit(vec![resource.clone()], &records).is_ok());
+    let mut legacy = records;
+    legacy
+        .get_mut(&resource.id)
+        .unwrap()
+        .get_mut("name")
+        .unwrap()
+        .original_value = None;
+    assert!(NameOverrideAdmitted::admit(vec![resource], &legacy).is_err());
 }

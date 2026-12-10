@@ -1704,11 +1704,7 @@ fn seam_generated_prefix_result_has_explicit_projection_authority() {
     let parsed =
         crate::parser::parse_and_resolve("let target = mock.Test { name_prefix = 'test-' }")
             .unwrap();
-    let parsed = crate::identifier::canonicalize_file_prefixes(
-        parsed,
-        &schemas,
-        crate::identifier::SuffixSource::Preview,
-    );
+    let parsed = crate::identifier::canonicalize_file_prefixes(parsed, &schemas);
     let configuration = parsed.judge(
         &catalog,
         crate::upstream_exports::UpstreamTypeSource::Unavailable,

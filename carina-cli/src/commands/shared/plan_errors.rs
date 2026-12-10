@@ -53,7 +53,7 @@ fn plan_error_summary(errors: &[PlanError]) -> String {
             PlanErrorKind::SchemaNotRegistered(_)
             | PlanErrorKind::InputRule { .. }
             | PlanErrorKind::ReplacementCannotCoexist(_)
-            | PlanErrorKind::InvalidPreparedReplacementName(_)
+            | PlanErrorKind::UnchangedUniqueName(_)
             | PlanErrorKind::CreateBeforeDestroyRequiredByDependent { .. }
             | PlanErrorKind::MissingProviderIdentifier
             | PlanErrorKind::InvalidImportProviderIdentifier
@@ -160,6 +160,20 @@ mod tests {
         assert!(
             !summary.contains("prevent_destroy set"),
             "conflicting create_before_destroy failures must not be summarized as prevent_destroy"
+        );
+    }
+
+    #[test]
+    fn unchanged_unique_name_plan_aborts_with_generic_summary() {
+        let plan = plan_with_errors(vec![error(PlanErrorKind::UnchangedUniqueName(
+            carina_core::plan::UnchangedUniqueNameError {
+                attribute: "name".into(),
+                value: "a".into(),
+            },
+        ))]);
+        assert_eq!(
+            abort_summary(crate::output_style::ColorMode::Plain, &plan),
+            "plan failed with 1 error(s)"
         );
     }
 

@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use carina_cli::wiring::{OverrideAwareResources, PlanPreprocessor, ProviderLoad};
+use carina_cli::wiring::{PlanPreprocessor, ProviderLoad, ResolvedResourceViews};
 use carina_core::binding_index::ResolvedBindings;
 use carina_core::config_loader::{get_base_dir, load_configuration_with_config};
 use carina_core::data_source_value::ExecutableDataSourceValues;
@@ -592,26 +592,25 @@ async fn run_apply_chain(cert_publishes_arn: bool) -> (usize, usize, Vec<String>
         canonical_for_plan,
         resources_for_plan.clone(),
     );
-    let (mut override_aware_resources, _) =
-        OverrideAwareResources::build_pair_without_state_for_test(
-            &canonical_unresolved,
-            carina_core::binding_index::LivePreApplyInputs {
-                managed: &[],
-                compositions: &parsed.compositions,
-                managed_current: &carina_core::resource::into_plan_input_current_map(
-                    current_states.clone(),
-                    ctx.schemas(),
-                    &resource_origins,
-                ),
-                data_source_values: &carina_core::data_source_value::DataSourceValues::empty(),
-                remote_bindings: &carina_core::upstream_exports::remote_bindings_for_test(
-                    remote_bindings.clone(),
-                ),
-                wait_aliases: &wait_aliases,
-            },
-            &HashMap::new(),
-        )
-        .expect("override-aware resolve");
+    let (mut resolved_views, _) = ResolvedResourceViews::build_pair_without_state_for_test(
+        &canonical_unresolved,
+        carina_core::binding_index::LivePreApplyInputs {
+            managed: &[],
+            compositions: &parsed.compositions,
+            managed_current: &carina_core::resource::into_plan_input_current_map(
+                current_states.clone(),
+                ctx.schemas(),
+                &resource_origins,
+            ),
+            data_source_values: &carina_core::data_source_value::DataSourceValues::empty(),
+            remote_bindings: &carina_core::upstream_exports::remote_bindings_for_test(
+                remote_bindings.clone(),
+            ),
+            wait_aliases: &wait_aliases,
+        },
+        &HashMap::new(),
+    )
+    .expect("resolved resource resolve");
 
     let provider = NoopProvider { cert_publishes_arn };
 
@@ -626,7 +625,7 @@ async fn run_apply_chain(cert_publishes_arn: bool) -> (usize, usize, Vec<String>
     let preprocessor = PlanPreprocessor::new(&NoopNormalizer, ctx);
     preprocessor
         .prepare(
-            &mut override_aware_resources,
+            &mut resolved_views,
             &resource_origins,
             &module_gate,
             &mut current_states,
@@ -638,7 +637,7 @@ async fn run_apply_chain(cert_publishes_arn: bool) -> (usize, usize, Vec<String>
         )
         .await
         .expect("plan preprocessing");
-    let resources_for_plan = override_aware_resources.resources().to_vec();
+    let resources_for_plan = resolved_views.resources().to_vec();
     let expanded_graph = carina_core::resolved_graph::resolve_expanded_graph({
         let mut configuration = parsed;
         configuration.resources = resources_for_plan.clone();

@@ -81,7 +81,6 @@ async fn apply(fixture: &ApplyCancellationFixture, wiring: &ValidatedWiring) -> 
         fixture.cancel_token(),
         &fixture.observer_factory(),
         NonZeroUsize::new(2).unwrap(),
-        false,
     )
     .await
     .map(|_| ())

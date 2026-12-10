@@ -9464,9 +9464,9 @@ fn enum_identity_matches_input(
 /// How a managed resource handles create-before-destroy name conflicts.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UniqueNameSpec {
-    /// User-chosen unique name attribute; CBD renames the replacement temporarily during the overlap window.
+    /// User-chosen unique name attribute; create-first needs a different value or an authored prefix.
     Attribute(String),
-    /// No unique name; a replacement coexists with the original, so CBD needs no temporary name.
+    /// A replacement can coexist with the original without a unique-name restriction.
     Coexisting,
     /// No unique name and the replacement conflicts with the original (server-side uniqueness/scoping); create_before_destroy is a plan-time error.
     #[default]

@@ -4042,6 +4042,24 @@ impl<'a, M: WalkMode> ValueValidator<'a, '_, M> {
         if let ClassifiedRef::Pending(pending) = value
             && !pending.arithmetic()
         {
+            if let Some(preview) =
+                crate::validation::admission::prefix_name_preview(value.diagnostic_value())
+            {
+                let proof = preview
+                    .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
+                    .expect("a prefix admission preview is concrete")
+                    .into_classification();
+                let mut checked =
+                    self.walk_resolved_value(attr, (&proof).into(), path, ancestry, visited, None);
+                if checked.first_error().is_none() {
+                    checked.local = LocalOutcome::Accepted(Fit::with_kind(
+                        FitExactness::EXACT,
+                        attr,
+                        FitKind::Deferred(pending.fit()),
+                    ));
+                }
+                return checked;
+            }
             // An unresolved value has no arm to select yet. In particular,
             // unavailable member schemas cannot reject a deferred Union.
             return WalkCheckedValue::accepted(

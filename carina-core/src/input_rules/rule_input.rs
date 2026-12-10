@@ -361,8 +361,9 @@ impl RuleInput {
         source: &authored::AuthoredResource<'_>,
         schema: &ValidatedResourceSchema,
         declarations: Arc<TypeFacts>,
+        schemas: &SchemaRegistry,
     ) -> crate::provider::HostResult<Arc<Self>> {
-        let resource = source.resource();
+        let resource = crate::identifier::input_rule_prefix_resource(source.resource(), schemas);
         let input = Self::complete(
             resource.id.clone(),
             project_attributes(&resource.attributes),

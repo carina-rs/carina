@@ -1,0 +1,238 @@
+//! Preserve main's desired-value bindings outside prefix-generated leaves.
+//! Fixtures are also used by the main-binary measurements in fix4-report.txt.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Scenario {
+    _temp: TempDir,
+    project: PathBuf,
+    source: String,
+}
+
+impl Scenario {
+    fn new(fixture: &str) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().to_owned();
+        let source = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/issue_4677_binding_parity")
+                .join(fixture)
+                .join("main.crn"),
+        )
+        .unwrap();
+        fs::write(
+            project.join("backend.crn"),
+            "backend local { path = \"carina.state.json\" }\n",
+        )
+        .unwrap();
+        fs::write(project.join("providers.crn"), "provider mock {}\n").unwrap();
+        let scenario = Self {
+            _temp: temp,
+            project,
+            source,
+        };
+        scenario.write(&scenario.source);
+        success(&scenario.run(&["init", "."], None));
+        scenario
+    }
+
+    fn write(&self, source: &str) {
+        fs::write(self.project.join("main.crn"), source).unwrap();
+    }
+
+    fn run(&self, args: &[&str], failure: Option<&str>) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_carina"));
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("CARINA_MOCK_") {
+                command.env_remove(key);
+            }
+        }
+        if let Some(key) = failure {
+            command.env(key, "test.resource.r");
+        }
+        let output = command
+            .current_dir(&self.project)
+            .env("NO_COLOR", "1")
+            .env_remove("CLICOLOR_FORCE")
+            .env(
+                "CARINA_MOCK_STATE_FILE",
+                self.project.join("mock-provider-state.json"),
+            )
+            .env("CARINA_MOCK_OP_LOG", self.project.join("operations.log"))
+            .args(args)
+            .output()
+            .unwrap();
+        eprintln!(
+            "MEASURE {} ({})\n{}",
+            args.join(" "),
+            output.status,
+            render(&output)
+        );
+        output
+    }
+
+    fn apply(&self) -> Output {
+        self.run(&["apply", "--auto-approve", "."], None)
+    }
+
+    fn state(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.project.join("carina.state.json")).unwrap()).unwrap()
+    }
+
+    fn assert_exports(&self, expected: Value) {
+        let state = self.state();
+        eprintln!("MEASURE state={state:#}");
+        assert_eq!(state["exports"], expected, "{state:#}");
+    }
+
+    fn seed_nested(&self, literal_export: bool) {
+        let seed = if literal_export {
+            self.source
+                .replace("r.oidc_config.client_secret", "\"cs-1\"")
+        } else {
+            self.source.split("exports {").next().unwrap().to_owned()
+        };
+        self.write(&seed);
+        success(&self.apply());
+        self.write(&self.source);
+        fs::write(self.project.join("operations.log"), "").unwrap();
+    }
+
+    fn assert_no_writes(&self) {
+        let operations = fs::read_to_string(self.project.join("operations.log")).unwrap();
+        for action in ["create ", "update ", "delete "] {
+            assert!(!operations.contains(action), "{operations}");
+        }
+    }
+}
+
+fn render(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        output.status,
+        render(output)
+    );
+}
+
+#[test]
+fn nested_write_only_export_first_apply_matches_main() {
+    let scenario = Scenario::new("nested");
+    let output = scenario.apply();
+    success(&output);
+    assert!(render(&output).contains("Apply complete! 1 changes applied."));
+    scenario.assert_exports(json!({"cs": "cs-1"}));
+}
+
+#[test]
+fn nested_write_only_export_no_op_apply_matches_main() {
+    let scenario = Scenario::new("nested");
+    scenario.seed_nested(true);
+    let output = scenario.apply();
+    success(&output);
+    assert!(render(&output).contains("No changes needed."));
+    scenario.assert_exports(json!({"cs": "cs-1"}));
+    scenario.assert_no_writes();
+}
+
+#[test]
+fn nested_write_only_export_state_refresh_matches_main() {
+    let scenario = Scenario::new("nested");
+    scenario.seed_nested(true);
+    let output = scenario.run(&["state", "refresh", "."], None);
+    success(&output);
+    scenario.assert_exports(json!({"cs": "cs-1"}));
+    scenario.assert_no_writes();
+}
+
+#[test]
+fn nested_write_only_export_exports_only_apply_matches_main() {
+    let scenario = Scenario::new("nested");
+    scenario.seed_nested(false);
+    let output = scenario.apply();
+    success(&output);
+    assert!(render(&output).contains("Exports updated"));
+    scenario.assert_exports(json!({"cs": "cs-1"}));
+    scenario.assert_no_writes();
+}
+
+#[test]
+fn create_failure_exports_desired_values_like_main() {
+    let scenario = Scenario::new("create_failure");
+    let output = scenario.run(
+        &["apply", "--auto-approve", "."],
+        Some("CARINA_MOCK_CREATE_FAIL_FOR"),
+    );
+    let text = render(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("CARINA_MOCK_CREATE_FAIL_FOR requested create failure"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Apply failed. 0 succeeded, 1 failed."),
+        "{text}"
+    );
+    assert!(!text.contains("not written"), "{text}");
+    scenario.assert_exports(json!({"rname": "failed-create", "rcomment": "desired-create"}));
+    assert_eq!(scenario.state()["resources"], json!([]));
+}
+
+#[test]
+fn update_failure_exports_desired_values_like_main() {
+    let scenario = Scenario::new("update_failure");
+    scenario.write(&scenario.source.replace("desired-update", "old-update"));
+    success(&scenario.apply());
+    scenario.write(&scenario.source);
+    let output = scenario.run(
+        &["apply", "--auto-approve", "."],
+        Some("CARINA_MOCK_UPDATE_FAIL_FOR"),
+    );
+    let text = render(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("CARINA_MOCK_UPDATE_FAIL_FOR requested update failure"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Apply failed. 0 succeeded, 1 failed."),
+        "{text}"
+    );
+    assert!(!text.contains("not written"), "{text}");
+    scenario.assert_exports(json!({"rcomment": "desired-update"}));
+    assert_eq!(
+        scenario.state()["resources"][0]["current"]["attributes"]["comment"],
+        "old-update"
+    );
+}
+
+#[test]
+fn state_refresh_before_create_exports_desired_values_like_main() {
+    let scenario = Scenario::new("refresh_absent");
+    // Refresh returns early for an empty state. An unrelated existing resource
+    // reaches export resolution while r itself has never been created.
+    scenario.write(scenario.source.split("let r =").next().unwrap());
+    success(&scenario.apply());
+    scenario.write(&scenario.source);
+    fs::write(scenario.project.join("operations.log"), "").unwrap();
+    let output = scenario.run(&["state", "refresh", "."], None);
+    success(&output);
+    scenario.assert_exports(json!({"rname": "not-created", "rcomment": "desired-before-create"}));
+    let state = scenario.state();
+    assert_eq!(state["resources"].as_array().unwrap().len(), 1, "{state:#}");
+    assert_eq!(state["resources"][0]["binding"], "seed", "{state:#}");
+    scenario.assert_no_writes();
+}

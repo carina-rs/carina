@@ -924,6 +924,7 @@ where
                 crate::wiring::PostExpansionResolvedResources {
                     resolved: resolved_resources,
                     unresolved: unresolved_resources,
+                    name_override_cleanup: _,
                 },
         }) => {
             let crate::wiring::PostExpansionArtifacts {

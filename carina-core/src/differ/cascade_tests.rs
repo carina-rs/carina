@@ -36,7 +36,7 @@ fn state(id: &ResourceId, attrs: &[(&str, Value)], identifier: &str) -> State {
     .with_identifier(identifier)
 }
 
-fn base_schemas(subnet_vpc_id_create_only: bool) -> SchemaRegistry {
+pub(super) fn base_schemas(subnet_vpc_id_create_only: bool) -> SchemaRegistry {
     let mut schemas = SchemaRegistry::new();
     schemas.insert(
         "",
@@ -103,17 +103,21 @@ fn subnet_schema(
     schema.validate().expect("schema fixture must be valid")
 }
 
-fn vpc_resources(create_before_destroy: bool) -> (Resource, Resource) {
+pub(super) fn vpc_resources(create_before_destroy: bool) -> (Resource, Resource) {
     let mut unresolved = Resource::new("ec2.Vpc", "my-vpc")
         .with_root_binding("vpc")
         .with_attribute("name", string("vpc-main"))
         .with_attribute("cidr_block", string("10.1.0.0/16"));
     unresolved.directives.create_before_destroy = create_before_destroy;
+    unresolved.prefixes.insert("name".into(), "vpc-".into());
     (unresolved.clone(), unresolved)
 }
 
-fn subnet_resources(_vpc_ref_create_only: bool, independent_update: bool) -> (Resource, Resource) {
-    let unresolved = Resource::new("ec2.Subnet", "my-subnet")
+pub(super) fn subnet_resources(
+    _vpc_ref_create_only: bool,
+    independent_update: bool,
+) -> (Resource, Resource) {
+    let mut unresolved = Resource::new("ec2.Subnet", "my-subnet")
         .with_root_binding("subnet")
         .with_attribute("name", string("subnet-main"))
         .with_attribute("vpc_id", ref_value("vpc", "vpc_id"))
@@ -127,7 +131,7 @@ fn subnet_resources(_vpc_ref_create_only: bool, independent_update: bool) -> (Re
             }),
         )
         .with_attribute("availability_zone", string("us-east-1a"));
-    let managed = Resource::new("ec2.Subnet", "my-subnet")
+    let mut managed = Resource::new("ec2.Subnet", "my-subnet")
         .with_root_binding("subnet")
         .with_attribute("name", string("subnet-main"))
         .with_attribute("vpc_id", string("vpc-old"))
@@ -141,6 +145,8 @@ fn subnet_resources(_vpc_ref_create_only: bool, independent_update: bool) -> (Re
             }),
         )
         .with_attribute("availability_zone", string("us-east-1a"));
+    managed.prefixes.insert("name".into(), "subnet-".into());
+    unresolved.prefixes.insert("name".into(), "subnet-".into());
     (managed, unresolved)
 }
 
@@ -194,7 +200,7 @@ fn plan_from_resolved_fixture(
     .clone()
 }
 
-fn standard_states() -> HashMap<ResourceId, State> {
+pub(super) fn standard_states() -> HashMap<ResourceId, State> {
     let vpc_id = ResourceId::with_identity("ec2.Vpc", "my-vpc");
     let subnet_id = ResourceId::with_identity("ec2.Subnet", "my-subnet");
     HashMap::from([
@@ -549,7 +555,20 @@ fn auto_detect_create_before_destroy_when_resource_has_dependents() {
 
     let metadata = replacement_metadata(&plan, &vpc_id);
     assert!(metadata.create_before_destroy);
-    assert!(metadata.temporary_name.is_some());
+
+    let (mut managed_vpc, mut unresolved_vpc) = vpc_resources(false);
+    managed_vpc.prefixes.remove("name");
+    unresolved_vpc.prefixes.remove("name");
+    let (managed_subnet, unresolved_subnet) = subnet_resources(false, false);
+    let rejected = plan_for(
+        vec![managed_vpc, managed_subnet],
+        vec![unresolved_vpc, unresolved_subnet],
+        standard_states(),
+        &schemas,
+    );
+    assert!(rejected.errors().iter().any(|error| error.resource_id == vpc_id && matches!(&error.kind,
+        PlanErrorKind::CreateBeforeDestroyRequiredByDependent { cause: crate::plan::CreateBeforeDestroyError::UnchangedUniqueName(cause), .. }
+            if cause.attribute == "name" && cause.value == "vpc-main")));
 }
 
 #[test]
@@ -580,6 +599,33 @@ fn cascade_prevent_destroy_blocks_promotion_to_replace() {
         plan.replace_display
             .iter()
             .all(|metadata| { plan.effects()[metadata.create_idx].resource_id() != &subnet_id })
+    );
+}
+
+#[test]
+fn issue_4677_consumer_protection_precedes_unique_name_admission() {
+    let schemas = base_schemas(true);
+    let (managed_vpc, mut unresolved_vpc) = vpc_resources(false);
+    unresolved_vpc.prefixes.clear();
+    let (managed_subnet, mut unresolved_subnet) = subnet_resources(true, false);
+    unresolved_subnet.directives.set_prevent_destroy(true);
+    let subnet_id = managed_subnet.id.clone();
+
+    let plan = plan_for(
+        vec![managed_vpc, managed_subnet],
+        vec![unresolved_vpc, unresolved_subnet],
+        standard_states(),
+        &schemas,
+    );
+
+    assert_eq!(plan.errors().len(), 1, "{:?}", plan.errors());
+    assert_eq!(plan.errors()[0].resource_id, subnet_id);
+    assert_eq!(
+        plan.errors()[0].kind,
+        PlanErrorKind::PreventDestroy {
+            action: PreventDestroyAction::CascadeReplace,
+            source: PreventDestroySource::ExplicitDirective,
+        }
     );
 }
 
@@ -756,17 +802,24 @@ fn chained_cbd_middle_binding_distinct_from_identity_auto_promoted() {
         .with_attribute("name", string("producer"))
         .with_attribute("shape", string("new"));
     producer.directives.create_before_destroy = true;
+    producer.prefixes.insert("name".into(), "producer".into());
     let unresolved_producer = producer.clone();
 
-    let managed_middle = Resource::new("test.Middle", "anon-b")
+    let mut managed_middle = Resource::new("test.Middle", "anon-b")
         .with_root_binding("middle")
         .with_attribute("name", string("middle"))
         .with_attribute("a_id", string("a-old"));
-    let unresolved_middle = Resource::new("test.Middle", "anon-b")
+    let mut unresolved_middle = Resource::new("test.Middle", "anon-b")
         .with_root_binding("middle")
         .with_attribute("name", string("middle"))
         .with_attribute("a_id", ref_value("a", "producer_id"));
 
+    managed_middle
+        .prefixes
+        .insert("name".into(), "middle".into());
+    unresolved_middle
+        .prefixes
+        .insert("name".into(), "middle".into());
     let managed_consumer = Resource::new("test.Consumer", "consumer")
         .with_root_binding("c")
         .with_attribute("name", string("consumer"))
@@ -1578,15 +1631,22 @@ fn chained_cbd_anonymous_middle_node_auto_promoted() {
         .with_attribute("name", string("producer"))
         .with_attribute("shape", string("new"));
     producer.directives.create_before_destroy = true;
+    producer.prefixes.insert("name".into(), "producer".into());
     let unresolved_producer = producer.clone();
 
-    let managed_middle = Resource::new("test.Middle", "anon-b")
+    let mut managed_middle = Resource::new("test.Middle", "anon-b")
         .with_attribute("name", string("middle"))
         .with_attribute("a_id", string("a-old"));
-    let unresolved_middle = Resource::new("test.Middle", "anon-b")
+    let mut unresolved_middle = Resource::new("test.Middle", "anon-b")
         .with_attribute("name", string("middle"))
         .with_attribute("a_id", ref_value("a", "producer_id"));
 
+    managed_middle
+        .prefixes
+        .insert("name".into(), "middle".into());
+    unresolved_middle
+        .prefixes
+        .insert("name".into(), "middle".into());
     let managed_consumer = Resource::new("test.Consumer", "consumer")
         .with_root_binding("c")
         .with_attribute("name", string("consumer"))
@@ -1857,7 +1917,6 @@ fn issue_4283_static_and_cascaded_conflicting_leaves_stay_delete_first() {
         assert!(!plan.has_errors(), "errors: {:?}", plan.errors());
         let replacement = replacement_metadata(&plan, &id);
         assert!(!replacement.create_before_destroy);
-        assert!(replacement.temporary_name.is_none());
     }
 }
 

@@ -148,7 +148,7 @@ fn wait_consumer_in_place_update() {
 #[test]
 fn wait_consumer_cascaded_update_from_direct_dependency_replacement() {
     let initial = format!(
-        "let x = mock.test.resource {{\n  name = \"x\"\n}}\n\n{}",
+        "let x = mock.test.resource {{\n  name_prefix = \"x-\"\n}}\n\n{}",
         INITIAL_CONFIG.replace(
             "  comment = ready.identifier",
             "  comment = ready.identifier\n  tags = { up = x.identifier }",
@@ -156,8 +156,8 @@ fn wait_consumer_cascaded_update_from_direct_dependency_replacement() {
     );
     let scenario = Scenario::applied(&initial);
     scenario.write_main(&initial.replace(
-        "  name = \"x\"",
-        "  name = \"x\"\n  replacement_key = \"x\"",
+        "  name_prefix = \"x-\"",
+        "  name_prefix = \"x-\"\n  replacement_key = \"x\"",
     ));
 
     let plan = scenario.carina(&["plan", "."]);

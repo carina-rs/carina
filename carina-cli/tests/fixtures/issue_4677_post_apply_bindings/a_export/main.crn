@@ -1,0 +1,7 @@
+let r = mock.test.resource {
+  name_prefix = "a-"
+  replacement_key = "k1"
+}
+exports {
+  rname: String = r.name
+}

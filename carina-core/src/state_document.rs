@@ -323,8 +323,8 @@ pub struct DecodedResourceState {
     pub directives: PersistedDirectives,
     /// Attribute prefixes used to generate names (e.g., {"bucket_name": "my-app-"})
     pub prefixes: std::collections::BTreeMap<String, String>,
-    /// Permanent name overrides from create_before_destroy with non-renameable attributes.
-    /// Maps attribute name to the temporary cloud-side name and the DSL value recorded with it.
+    /// Compatibility records left by automatic naming in earlier versions.
+    /// Retained until configuration admission authorizes their cleanup.
     pub name_overrides: HashMap<String, NameOverride>,
     /// Authored fields and unconfirmed removals decoded as one record.
     pub stored_explicit: StoredExplicit,

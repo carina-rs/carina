@@ -2842,7 +2842,7 @@ fn test_generate_random_suffix_format() {
 }
 
 #[test]
-fn test_resolve_attr_prefixes_extracts_prefix_and_generates_name() {
+fn test_resolve_attr_prefixes_extracts_prefix_and_defers_name() {
     let mut resource = Resource::with_provider("awscc", "s3.Bucket", "test-bucket", None);
     resource.set_attr(
         "bucket_name_prefix".to_string(),
@@ -2860,13 +2860,10 @@ fn test_resolve_attr_prefixes_extracts_prefix_and_generates_name() {
     // bucket_name_prefix should be removed
     assert!(!resources[0].attributes.contains_key("bucket_name_prefix"));
 
-    // bucket_name should be generated with the prefix
-    let bucket_name = match resources[0].get_attr("bucket_name").unwrap() {
-        Value::Concrete(ConcreteValue::String(s)) => s.clone(),
-        _ => panic!("expected String"),
-    };
-    assert!(bucket_name.expose_plaintext().starts_with("my-app-"));
-    assert_eq!(bucket_name.expose_plaintext().len(), "my-app-".len() + 8); // prefix + 8 hex chars
+    // Canonicalization retains only the prefix, with no allocated suffix.
+    assert!(matches!(resources[0].get_attr("bucket_name"),
+        Some(Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(pending))))
+            if pending.prefix() == "my-app-"));
 
     // prefixes map should have the entry
     assert_eq!(
@@ -2948,7 +2945,9 @@ fn test_reconcile_prefixed_names_reuses_state_name_when_prefix_matches() {
         .insert("bucket_name".to_string(), "my-app-".to_string());
     resource.set_attr(
         "bucket_name".to_string(),
-        Value::Concrete(ConcreteValue::String("my-app-temporary".into())),
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+            crate::resource::PendingPrefixName::new("my-app-".into()),
+        ))),
     );
 
     let mut resources = vec![resource];
@@ -2964,7 +2963,7 @@ fn test_reconcile_prefixed_names_reuses_state_name_when_prefix_matches() {
         })
     });
 
-    // Should reuse the state name, not the temporary one
+    // Matching prefix provenance fixes the pending name to the existing value.
     assert_eq!(
         resources[0].get_attr("bucket_name"),
         Some(&Value::Concrete(ConcreteValue::String(
@@ -2974,14 +2973,16 @@ fn test_reconcile_prefixed_names_reuses_state_name_when_prefix_matches() {
 }
 
 #[test]
-fn test_reconcile_prefixed_names_generates_new_name_when_prefix_changes() {
+fn test_reconcile_prefixed_names_keeps_pending_when_prefix_changes() {
     let mut resource = Resource::with_provider("awscc", "s3.Bucket", "test-bucket", None);
     resource
         .prefixes
         .insert("bucket_name".to_string(), "new-prefix-".to_string());
     resource.set_attr(
         "bucket_name".to_string(),
-        Value::Concrete(ConcreteValue::String("new-prefix-abcd1234".into())),
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+            crate::resource::PendingPrefixName::new("new-prefix-".into()),
+        ))),
     );
 
     let mut resources = vec![resource];
@@ -2997,36 +2998,32 @@ fn test_reconcile_prefixed_names_generates_new_name_when_prefix_changes() {
         })
     });
 
-    // Should keep the newly generated name since prefix changed
-    assert_eq!(
-        resources[0].get_attr("bucket_name"),
-        Some(&Value::Concrete(ConcreteValue::String(
-            "new-prefix-abcd1234".into()
-        )))
-    );
+    // The pending creation intent survives reconciliation.
+    assert!(matches!(resources[0].get_attr("bucket_name"),
+        Some(Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(pending))))
+            if pending.prefix() == "new-prefix-"));
 }
 
 #[test]
-fn test_reconcile_prefixed_names_keeps_generated_name_when_no_state() {
+fn test_reconcile_prefixed_names_keeps_pending_when_no_state() {
     let mut resource = Resource::with_provider("awscc", "s3.Bucket", "test-bucket", None);
     resource
         .prefixes
         .insert("bucket_name".to_string(), "my-app-".to_string());
     resource.set_attr(
         "bucket_name".to_string(),
-        Value::Concrete(ConcreteValue::String("my-app-abcd1234".into())),
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+            crate::resource::PendingPrefixName::new("my-app-".into()),
+        ))),
     );
 
     let mut resources = vec![resource];
     reconcile_prefixed_names(&mut resources, &|_provider, _resource_type, _name| None);
 
-    // No state, so keep the generated name
-    assert_eq!(
-        resources[0].get_attr("bucket_name"),
-        Some(&Value::Concrete(ConcreteValue::String(
-            "my-app-abcd1234".into()
-        )))
-    );
+    // The pending creation intent survives reconciliation.
+    assert!(matches!(resources[0].get_attr("bucket_name"),
+        Some(Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(pending))))
+            if pending.prefix() == "my-app-"));
 }
 
 #[test]
@@ -3134,7 +3131,7 @@ fn test_reconcile_anonymous_id_partial_create_only_match() {
 }
 
 #[test]
-fn state_row_identity_values_use_the_original_permanent_name_override() {
+fn state_row_identity_values_match_historical_and_real_names() {
     use crate::schema::{AttributeSchema, AttributeType, ResourceSchema};
 
     let schema = ResourceSchema::new("test.unique_identity")
@@ -3180,10 +3177,39 @@ fn state_row_identity_values_use_the_original_permanent_name_override() {
         desired_values.compare_row(&with_override, &schema, &context),
         DeclaredIdentityRowOutcome::Match,
     );
+    desired.set_attr("name", concrete_string("role-a1b2c3d4"));
+    let adopted_values = DesiredIdentityValues::from_resource(
+        &desired,
+        &schema,
+        &|_| Vec::new(),
+        &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+    )
+    .unwrap();
+    assert_eq!(
+        adopted_values.compare_row(&with_override, &schema, &context),
+        DeclaredIdentityRowOutcome::Match
+    );
+    // Existing compatibility evidence must remain usable when the provider
+    // omitted the observed identity attribute from its snapshot.
+    let missing_observation = StateRowIdentityValues::from_state_row(
+        &schema,
+        &std::collections::BTreeMap::<String, Value>::new(),
+        &HashMap::from([(
+            "name".into(),
+            crate::name_override::NameOverride {
+                temp_value: "role-a1b2c3d4".into(),
+                original_value: Some("role".into()),
+            },
+        )]),
+    );
+    assert_eq!(
+        desired_values.compare_row(&missing_observation, &schema, &context),
+        DeclaredIdentityRowOutcome::Match
+    );
 }
 
 #[test]
-fn reconcile_unknown_name_override_origin_requires_an_explicit_moved_block() {
+fn reconcile_unknown_override_origin_requires_move_until_real_name_matches() {
     use crate::schema::{AttributeSchema, AttributeType, ResourceSchema};
 
     let schema = ResourceSchema::new("test.unique_identity")
@@ -3236,7 +3262,7 @@ fn reconcile_unknown_name_override_origin_requires_an_explicit_moved_block() {
     .expect("state fixture is comparable by provider and type");
 
     let error = try_reconcile_anonymous_identifiers(
-        &[desired],
+        std::slice::from_ref(&desired),
         &registry,
         &|_provider, _resource_type| vec![state_entry.clone()],
         &|_binding| Vec::new(),
@@ -3254,6 +3280,32 @@ fn reconcile_unknown_name_override_origin_requires_an_explicit_moved_block() {
         "{message}",
     );
     assert!(message.contains("moved"), "{message}");
+    // Exact observed identity identifies the historical row. It does not
+    // authorize admission of the legacy record lacking its original value.
+    desired.set_attr("name", concrete_string("role-a1b2c3d4"));
+    let schema = registry
+        .get(
+            "mock",
+            "test.unique_identity",
+            crate::schema::SchemaKind::Resource,
+        )
+        .unwrap()
+        .schema();
+    let desired_values = DesiredIdentityValues::from_resource(
+        &desired,
+        schema,
+        &|_| Vec::new(),
+        &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+    )
+    .unwrap();
+    assert_eq!(
+        desired_values.compare_row(
+            &state_entry.identity_values,
+            schema,
+            &crate::differ::exact_comparison_context_for_tests(),
+        ),
+        DeclaredIdentityRowOutcome::Match
+    );
 }
 
 #[test]

@@ -1,0 +1,51 @@
+{
+  "version": 21,
+  "exports_version": 1,
+  "carina_version": "0.17.0",
+  "lineage": "issue-4677-phase2",
+  "serial": 1,
+  "resources": [
+    {
+      "provider": "mock",
+      "resource_type": "test.unique_identity",
+      "identity": "legacy-identity-filled-by-test",
+      "binding": null,
+      "current": {
+        "kind": "applied",
+        "identifier": "legacy-role-provider-id",
+        "attributes": {
+          "name": "role-9774f418",
+          "replacement_key": "v2"
+        },
+        "nested_write_only": {}
+      },
+      "directives": {
+        "create_before_destroy": false,
+        "force_delete": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "dependency_bindings": [],
+      "explicit": {
+        "kind": "struct",
+        "children": {
+          "name": {
+            "kind": "leaf"
+          },
+          "replacement_key": {
+            "kind": "leaf"
+          }
+        }
+      },
+      "prefixes": {},
+      "protected": false,
+      "name_overrides": {
+        "name": {
+          "temp_value": "role-9774f418",
+          "original_value": "role"
+        }
+      }
+    }
+  ]
+}
