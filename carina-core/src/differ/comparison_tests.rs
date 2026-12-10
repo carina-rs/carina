@@ -1583,6 +1583,418 @@ fn oidc_listener_diff_fixture(
     )
 }
 
+#[derive(Clone, Copy)]
+struct OidcListenerListFixtureOptions {
+    two_elements: bool,
+    secret_value: bool,
+    read_forward_config: bool,
+    read_api_spelling: bool,
+}
+
+impl Default for OidcListenerListFixtureOptions {
+    fn default() -> Self {
+        Self {
+            two_elements: true,
+            secret_value: true,
+            read_forward_config: true,
+            read_api_spelling: true,
+        }
+    }
+}
+
+struct OidcListenerListFixture {
+    schema: ResourceSchema,
+    desired: crate::resource::SnapshotValue,
+    current: crate::resource::SnapshotValue,
+    saved: crate::resource::SnapshotValue,
+    nested_write_only: NestedWriteOnlyRecord,
+}
+
+fn oidc_listener_list_write_only_fixture(
+    options: OidcListenerListFixtureOptions,
+) -> OidcListenerListFixture {
+    use crate::schema::{
+        CompiledAttributeSchema as AttributeSchema, CompiledStructField as StructField,
+        DslTransform, ListElements,
+    };
+    use crate::value::{
+        PersistedValue, contains_unredacted_secret, merge_secrets_into_provider_json,
+        union_secret_shapes_after_resolution,
+    };
+
+    let oidc_fields = [
+        "issuer",
+        "authorization_endpoint",
+        "token_endpoint",
+        "user_info_endpoint",
+        "client_id",
+    ]
+    .into_iter()
+    .map(|name| StructField::optional(name, AttributeType::string()).build())
+    .chain(std::iter::once(
+        StructField::optional("client_secret", AttributeType::string())
+            .write_only()
+            .build(),
+    ))
+    .collect();
+    let action_type = AttributeType::struct_(
+        "Action",
+        vec![
+            StructField::optional("order", AttributeType::int()).build(),
+            StructField::optional(
+                "type",
+                AttributeType::enum_(
+                    TypeIdentity::new(
+                        Some("awscc"),
+                        ["elasticloadbalancingv2", "Listener"],
+                        "ActionType",
+                    ),
+                    Some(vec!["authenticate-oidc".into(), "forward".into()]),
+                    vec![],
+                    None,
+                    Some(DslTransform::HyphenToUnderscore),
+                ),
+            )
+            .build(),
+            StructField::optional(
+                "authenticate_oidc_config",
+                AttributeType::struct_("AuthenticateOidcConfig", oidc_fields),
+            )
+            .build(),
+            StructField::optional("target_group_arn", AttributeType::string()).build(),
+            StructField::optional(
+                "forward_config",
+                AttributeType::struct_(
+                    "ForwardConfig",
+                    vec![
+                        StructField::optional(
+                            "target_group_stickiness_config",
+                            AttributeType::struct_(
+                                "TargetGroupStickinessConfig",
+                                vec![
+                                    StructField::optional("enabled", AttributeType::bool()).build(),
+                                ],
+                            ),
+                        )
+                        .build(),
+                        StructField::optional(
+                            "target_groups",
+                            AttributeType::list(AttributeType::struct_(
+                                "TargetGroupTuple",
+                                vec![
+                                    StructField::optional(
+                                        "target_group_arn",
+                                        AttributeType::string(),
+                                    )
+                                    .build(),
+                                    StructField::optional("weight", AttributeType::int()).build(),
+                                ],
+                            )),
+                        )
+                        .build(),
+                    ],
+                ),
+            )
+            .build(),
+        ],
+    );
+    let schema = ResourceSchema::new("elasticloadbalancingv2.Listener").attribute(
+        AttributeSchema::optional(
+            "default_actions",
+            AttributeType::refined_list(action_type, true, None, ListElements::Unique),
+        )
+        .build(),
+    );
+
+    let oidc_action = |client_secret: Option<Value>, type_value: Value| {
+        let mut config = IndexMap::from([
+            (
+                "issuer".to_string(),
+                string_value("https://issuer.example.com"),
+            ),
+            (
+                "authorization_endpoint".to_string(),
+                string_value("https://issuer.example.com/authorize"),
+            ),
+            (
+                "token_endpoint".to_string(),
+                string_value("https://issuer.example.com/token"),
+            ),
+            (
+                "user_info_endpoint".to_string(),
+                string_value("https://issuer.example.com/userinfo"),
+            ),
+            ("client_id".to_string(), string_value("oidc-client")),
+        ]);
+        if let Some(client_secret) = client_secret {
+            config.insert("client_secret".to_string(), client_secret);
+        }
+        Value::Concrete(ConcreteValue::Map(IndexMap::from([
+            (
+                "authenticate_oidc_config".to_string(),
+                Value::Concrete(ConcreteValue::Map(config)),
+            ),
+            ("order".to_string(), Value::Concrete(ConcreteValue::Int(1))),
+            ("type".to_string(), type_value),
+        ])))
+    };
+    let forward_action = |with_forward_config: bool| {
+        let mut action = serde_json::json!({
+            "order": 2,
+            "type": "forward",
+            "target_group_arn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/example/1234567890abcdef"
+        });
+        if with_forward_config {
+            action["forward_config"] = serde_json::json!({
+                "target_group_stickiness_config": { "enabled": false },
+                "target_groups": [{ "target_group_arn": action["target_group_arn"], "weight": 1 }]
+            });
+        }
+        crate::value::json_to_dsl_value(&action)
+            .expect("forward action is valid provider JSON")
+            .expect("forward action is not null")
+    };
+    let actions = |oidc_action: Value, with_forward_config: bool| {
+        let mut actions = vec![oidc_action];
+        if options.two_elements {
+            actions.push(forward_action(with_forward_config));
+        }
+        Value::Concrete(ConcreteValue::List(actions))
+    };
+    let client_secret = string_value("oidc-client-secret");
+    let desired_secret = if options.secret_value {
+        Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(client_secret.clone()),
+        ))
+    } else {
+        client_secret.clone()
+    };
+    let desired = actions(
+        oidc_action(
+            Some(desired_secret),
+            Value::Concrete(ConcreteValue::enum_identifier("authenticate_oidc")),
+        ),
+        false,
+    );
+    let current = actions(
+        oidc_action(
+            None,
+            string_value(if options.read_api_spelling {
+                "authenticate-oidc"
+            } else {
+                "authenticate_oidc"
+            }),
+        ),
+        options.read_forward_config,
+    );
+    let resolved_desired = actions(
+        oidc_action(Some(client_secret), string_value("authenticate-oidc")),
+        false,
+    );
+
+    // Match resource_with_secret_shape_union and protect_for_resource on the
+    // first accepted write: provider-ready desired material regains its authored
+    // Secret wrapper before hashes are grafted into the provider read by index.
+    let writeback_desired = union_secret_shapes_after_resolution(&resolved_desired, &desired);
+    let encoded_read = PersistedValue::encode_provider_value(&current, None)
+        .expect("provider-read actions are persistable");
+    let saved = if contains_unredacted_secret(&writeback_desired) {
+        merge_secrets_into_provider_json(&writeback_desired, &encoded_read, None)
+            .expect("state writer can graft the omitted client secret hash")
+    } else {
+        encoded_read
+    };
+    let mut nested_write_only = NestedWriteOnlyRecord::new();
+    nested_write_only
+        .record_sent(
+            &schema,
+            ["default_actions"],
+            &IndexMap::from([("default_actions".to_string(), writeback_desired)]),
+            None,
+        )
+        .expect("state writer can record the accepted nested write-only leaf");
+
+    OidcListenerListFixture {
+        schema,
+        desired: desired.to_snapshot(),
+        current: current.to_snapshot(),
+        saved: saved.decode().expect("saved default actions are not null"),
+        nested_write_only,
+    }
+}
+
+impl OidcListenerListFixture {
+    fn comparison(&self) -> AttrComparison<'_> {
+        AttrComparison {
+            from: Some(&self.current),
+            to: &self.desired,
+            saved: Some(SavedAttr {
+                views: crate::resource::SavedValueViews::same(&self.saved),
+                authoring: &ExplicitFieldsViewNode::Unrecorded,
+                origins: None,
+            }),
+            type_info: Some(TypedAttr {
+                attr_type: &self.schema.attributes["default_actions"].attr_type,
+                defs: &self.schema.defs,
+            }),
+        }
+    }
+
+    fn write_only_observable_equal(&self) -> bool {
+        // The observable helper is private to comparison.rs. This entry point
+        // runs its actual saved merge and write_only_observable_equal with the
+        // leaf half fixed to true, so negating the patch verdict isolates it.
+        assert!(self.schema.write_only_bearing("default_actions"));
+        !key_should_enter_patch(
+            "default_actions",
+            Some(&self.schema),
+            LeafProvenance::DecidedByPlan { key_changed: false },
+            self.comparison(),
+        )
+    }
+
+    fn leaf_equal(&self) -> bool {
+        use crate::references::ReferenceSide;
+
+        let ignore_changes = crate::resource::ResolvedIgnoreChanges::default();
+        let context = exact_comparison_context();
+        let context = context.at_path("default_actions");
+        // Reproduce the inline Recorded branch of
+        // nested_write_only_should_enter_patch without factoring production code.
+        let desired_leaves = self
+            .schema
+            .write_only_leaf_projection("default_actions", &self.desired)
+            .into_iter()
+            .filter(|(path, _, _)| !ignore_changes.ignores_leaf("default_actions", path))
+            .collect::<Vec<_>>();
+        self.nested_write_only.get("default_actions").map_or(
+            desired_leaves.is_empty(),
+            |saved_leaves| {
+                let saved_leaves = saved_leaves
+                    .iter()
+                    .filter(|(path, _)| !ignore_changes.ignores_leaf("default_actions", path))
+                    .collect::<Vec<_>>();
+                saved_leaves.len() == desired_leaves.len()
+                    && desired_leaves.iter().zip(saved_leaves).all(
+                        |((path, desired, field_type), (saved_path, saved))| {
+                            saved_path == path
+                                && saved.decode().is_some_and(|saved| {
+                                    super::type_aware_equal(
+                                        desired,
+                                        &saved,
+                                        Some(field_type),
+                                        &self.schema.defs,
+                                        &context.at_path(&context.leaf_path(path)).with_sides(
+                                            ReferenceSide::Desired,
+                                            ReferenceSide::Saved,
+                                        ),
+                                    )
+                                })
+                        },
+                    )
+            },
+        )
+    }
+
+    fn nested_write_only_should_enter_patch(&self) -> bool {
+        // The schema routes this crate-visible entry point to the private
+        // nested_write_only_should_enter_patch with real recorded provenance.
+        assert!(self.schema.write_only_bearing("default_actions"));
+        key_should_enter_patch(
+            "default_actions",
+            Some(&self.schema),
+            LeafProvenance::Recorded(self.nested_write_only.get("default_actions")),
+            self.comparison(),
+        )
+    }
+}
+
+#[test]
+fn oidc_listener_list_write_only_observable_equal_after_apply() {
+    let fixture = oidc_listener_list_write_only_fixture(Default::default());
+    assert!(
+        fixture.write_only_observable_equal(),
+        "the read must equal merged desired/saved actions after stripping write-only leaves"
+    );
+}
+
+#[test]
+fn oidc_listener_list_write_only_leaf_equal_after_apply() {
+    use crate::schema::LeafPathSegment;
+
+    let fixture = oidc_listener_list_write_only_fixture(Default::default());
+    let recorded = fixture
+        .nested_write_only
+        .get("default_actions")
+        .expect("the state writer recorded default actions");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].0.segments(),
+        &[
+            LeafPathSegment::ListIndex(0),
+            LeafPathSegment::StructField("authenticate_oidc_config".into()),
+            LeafPathSegment::StructField("client_secret".into()),
+        ]
+    );
+    assert!(
+        recorded[0]
+            .1
+            .decode()
+            .expect("recorded secret decodes")
+            .secret_hash()
+            .is_some()
+    );
+    assert!(
+        fixture.leaf_equal(),
+        "desired client_secret must match its accepted hash at the same ListIndex path"
+    );
+}
+
+#[test]
+fn oidc_listener_list_write_only_no_update_after_apply() {
+    let fixture = oidc_listener_list_write_only_fixture(Default::default());
+    assert!(
+        !fixture.nested_write_only_should_enter_patch(),
+        "two actions, secret(), provider forward_config and API spelling must converge"
+    );
+}
+
+#[test]
+fn oidc_listener_list_write_only_one_element_no_update_after_apply() {
+    let fixture = oidc_listener_list_write_only_fixture(OidcListenerListFixtureOptions {
+        two_elements: false,
+        ..Default::default()
+    });
+    assert!(!fixture.nested_write_only_should_enter_patch());
+}
+
+#[test]
+fn oidc_listener_list_write_only_plain_string_no_update_after_apply() {
+    let fixture = oidc_listener_list_write_only_fixture(OidcListenerListFixtureOptions {
+        secret_value: false,
+        ..Default::default()
+    });
+    assert!(!fixture.nested_write_only_should_enter_patch());
+}
+
+#[test]
+fn oidc_listener_list_write_only_without_forward_config_no_update_after_apply() {
+    let fixture = oidc_listener_list_write_only_fixture(OidcListenerListFixtureOptions {
+        read_forward_config: false,
+        ..Default::default()
+    });
+    assert!(!fixture.nested_write_only_should_enter_patch());
+}
+
+#[test]
+fn oidc_listener_list_write_only_dsl_read_type_no_update_after_apply() {
+    let fixture = oidc_listener_list_write_only_fixture(OidcListenerListFixtureOptions {
+        read_api_spelling: false,
+        ..Default::default()
+    });
+    assert!(!fixture.nested_write_only_should_enter_patch());
+}
+
 #[test]
 fn key_should_enter_patch_uses_matching_recorded_nested_write_only_provenance() {
     let (schema, desired, current) = oidc_listener_diff_fixture("client-secret");
