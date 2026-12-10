@@ -12893,6 +12893,7 @@ fn module_checker_and_provider_wrappers_accept_empty_input() {
         &authored,
         ctx.schemas(),
         provider_ctx.as_provider_context(),
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let binding_use_report = carina_core::validation::check_bare_binding_uses(
         &carina_core::validation::ValidationTypeContext::new(

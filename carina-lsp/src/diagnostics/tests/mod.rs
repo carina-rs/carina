@@ -13,6 +13,7 @@ mod classification;
 mod configuration_admission;
 mod configuration_builtin_diagnostics;
 mod conversion;
+mod deferred_for_body_type;
 mod enum_continuation;
 mod extended;
 mod inferred_upstream_export_types;

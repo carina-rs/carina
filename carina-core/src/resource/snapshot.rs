@@ -172,7 +172,7 @@ where
 /// let context = ProviderContext::new(carina_core::EnvironmentSnapshot::new([]));
 /// let parsed = carina_core::parser::parse_file("let value = 'value'", std::path::Path::new("test.crn"), &context).unwrap();
 /// let schemas = carina_core::schema::SchemaRegistry::new();
-/// let loaded = carina_core::config_loader::load_buffer_configuration(&parsed, &schemas, &context);
+/// let loaded = carina_core::config_loader::load_buffer_configuration(&parsed, &schemas, &context, carina_core::upstream_exports::UpstreamTypeSource::Unavailable);
 /// let report = loaded.judged();
 /// let expression = report.report().binding(&carina_core::resource::RelativeBindingName::new("value")).unwrap();
 /// check_type_expr_value_providerless(&TypeExpr::String,&snapshot,&context,expression.ordinary().unwrap());

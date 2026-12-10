@@ -3938,6 +3938,7 @@ pub fn validate_resource_ref_types_with_ctx<
         judged.file(),
         ctx.schemas(),
         ctx.provider_context().as_provider_context(),
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let judged = &canonical;
     let bindings = judged
@@ -5493,13 +5494,18 @@ pub(crate) fn validate_module_internal_ref_types(
     errors: &mut validation::ConversionValidation<AppError>,
 ) {
     for module in module_walk.iter() {
-        let mut template = module.loaded().preflight();
+        let Ok(mut template) = module.loaded().preflight() else {
+            // The module placement pass retains the loader rejection with its
+            // import path. A rejected module cannot mint preflight authority.
+            continue;
+        };
         let parsed = template.parsed();
         let prefix = module.diagnostic_label().to_string();
         let configuration = carina_core::config_loader::load_buffer_configuration(
             parsed,
             ctx.schemas(),
             config.catalog(),
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         let expression_report = configuration.judged().report();
         errors.extend(
@@ -5507,9 +5513,12 @@ pub(crate) fn validate_module_internal_ref_types(
                 .into_iter()
                 .map(|error| AppError::Parse(Box::new(error))),
         );
+        let declaration_findings = match expression_report.slot_admission() {
+            Ok(report) => report.findings(),
+            Err(_) => expression_report.inference_findings(),
+        };
         errors.extend(
-            expression_report
-                .findings()
+            declaration_findings
                 .iter()
                 .cloned()
                 .map(|finding| AppError::ExpressionType(Box::new(finding))),

@@ -66,10 +66,17 @@ fn source_schemas() -> SchemaRegistry {
 
 fn findings(parsed: &ParsedFile, schemas: &SchemaRegistry) -> Vec<String> {
     let context = ProviderContext::new(EnvironmentSnapshot::empty());
-    let loaded = carina_core::config_loader::load_buffer_configuration(parsed, schemas, &context);
+    let loaded = carina_core::config_loader::load_buffer_configuration(
+        parsed,
+        schemas,
+        &context,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     loaded
         .judged()
         .report()
+        .slot_admission()
+        .unwrap()
         .findings()
         .iter()
         .map(|finding| finding.detail().to_string())
@@ -78,11 +85,17 @@ fn findings(parsed: &ParsedFile, schemas: &SchemaRegistry) -> Vec<String> {
 
 fn validation_findings(parsed: &ParsedFile, schemas: &SchemaRegistry) -> Vec<String> {
     let context = ProviderContext::new(EnvironmentSnapshot::empty());
-    let loaded =
-        carina_core::test_utils::load_canonical_buffer_configuration(parsed, schemas, &context);
+    let loaded = carina_core::test_utils::load_canonical_buffer_configuration(
+        parsed,
+        schemas,
+        &context,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let messages = loaded
         .judged()
         .report()
+        .slot_admission()
+        .unwrap()
         .findings()
         .iter()
         .map(|finding| finding.detail().to_string())

@@ -1821,8 +1821,12 @@ fn render_value_type_error(
 ) -> Option<String> {
     let config = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
     let parsed = carina_core::parser::parse_file(source, Path::new("test.crn"), &config).unwrap();
-    let loaded =
-        carina_core::config_loader::load_buffer_configuration(&parsed, &engine.schemas, &config);
+    let loaded = carina_core::config_loader::load_buffer_configuration(
+        &parsed,
+        &engine.schemas,
+        &config,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let expression = loaded
         .judged()
         .report()
@@ -18159,6 +18163,7 @@ fn widening_member_obligation_lsp_validate_parity(decoded: bool) {
         &authored,
         &engine.schemas,
         &engine.provider_context,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let authored_bindings =
         BindingIndex::from_parsed(&authored, &engine.schemas, &engine.provider_context);

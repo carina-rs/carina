@@ -368,6 +368,123 @@ impl Eq for UpstreamTypeAuthority {}
 /// completion, future doc tools) read the body without re-parsing
 /// the upstream directory.
 pub type UpstreamExports<B = RelativeBindingName> = HashMap<B, UpstreamExportEntries>;
+
+/// Rebase discovery from the authored root into the expanded root's address
+/// phase. Modules cannot introduce upstream states, so expansion reuses this
+/// exact discovery rather than loading the same directories again.
+pub fn expand_root_upstream_exports(
+    exports: &UpstreamExports,
+) -> UpstreamExports<crate::resource::AbsoluteBindingAddress> {
+    let root = crate::resource::RootScope::new();
+    exports
+        .iter()
+        .map(|(binding, entries)| (root.resolve(binding.clone()), entries.clone()))
+        .collect()
+}
+
+/// Upstream type authority available when a configuration is judged.
+///
+/// Judgement callers must supply the exports they resolved, or explicitly
+/// record that discovery has not run or could not load the upstream source.
+/// Module loading cannot provide an exemption for an arbitrary root:
+///
+/// ```compile_fail,E0599
+/// use carina_core::upstream_exports::UpstreamTypeSource;
+/// let _: UpstreamTypeSource<'_> = UpstreamTypeSource::Module;
+/// ```
+///
+/// A caller cannot manufacture a diagnostic discovery failure:
+///
+/// ```compile_fail,E0308
+/// use carina_core::upstream_exports::UpstreamTypeSource;
+/// let _: UpstreamTypeSource<'_> = UpstreamTypeSource::DiscoveryUnavailable;
+/// ```
+pub enum UpstreamTypeSource<'a, B: BindingAddress = RelativeBindingName> {
+    Available(&'a UpstreamExports<B>),
+    /// Inference before root discovery. This cannot mint slot admission.
+    Unavailable,
+    /// Diagnostic discovery could not run (for example an untitled buffer or
+    /// a broken sibling). Ordinary slots can be checked; upstream-dependent
+    /// types remain unknown for this run.
+    DiscoveryUnavailable(DiagnosticDiscoveryFailure),
+}
+
+impl<B: BindingAddress> UpstreamTypeSource<'_, B> {
+    pub(crate) fn exports(&self) -> Option<&UpstreamExports<B>> {
+        match self {
+            Self::Available(exports) => Some(exports),
+            Self::Unavailable | Self::DiscoveryUnavailable(_) => None,
+        }
+    }
+}
+
+/// Only diagnostic upstream discovery can mint its failure evidence.
+///
+/// ```compile_fail,E0451
+/// use carina_core::upstream_exports::DiagnosticDiscoveryFailure;
+/// let _ = DiagnosticDiscoveryFailure { _private: () };
+/// ```
+pub struct DiagnosticDiscoveryFailure {
+    _private: (),
+}
+
+type DiagnosticUpstreamResolution<B> = Result<
+    (UpstreamExports<B>, Vec<Located<UpstreamResolveFailure>>),
+    crate::parser::AnalysisTreeError,
+>;
+
+/// The outcome of an editor's discovery operation. The operation owns both
+/// successful exports and the proof that discovery could not run. Callers
+/// cannot replace a successful result with a fabricated failure token.
+///
+/// ```compile_fail,E0451
+/// use carina_core::upstream_exports::DiagnosticUpstreamDiscovery;
+/// let _ = DiagnosticUpstreamDiscovery::<carina_core::resource::RelativeBindingName> {
+///     resolution: None,
+/// };
+/// ```
+pub struct DiagnosticUpstreamDiscovery<B: BindingAddress = RelativeBindingName> {
+    resolution: Option<DiagnosticUpstreamResolution<B>>,
+}
+
+impl<B: BindingAddress> DiagnosticUpstreamDiscovery<B> {
+    pub fn discover<D, E>(
+        base_dir: Option<&ResolvedPath>,
+        tree: Option<&UpstreamAnalysis<'_, D, B, E>>,
+        config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+        schemas: Option<&crate::schema::SchemaRegistry>,
+        overrides: &crate::config_loader::SourceOverrides,
+    ) -> Self
+    where
+        D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
+    {
+        Self {
+            resolution: base_dir.zip(tree).map(|(base, tree)| {
+                resolve_upstream_exports_report_with_overrides(
+                    base, tree, config, schemas, overrides,
+                )
+            }),
+        }
+    }
+
+    pub fn resolved(&self) -> Option<&(UpstreamExports<B>, Vec<Located<UpstreamResolveFailure>>)> {
+        self.resolution.as_ref()?.as_ref().ok()
+    }
+
+    pub fn analysis_error(&self) -> Option<&crate::parser::AnalysisTreeError> {
+        self.resolution.as_ref()?.as_ref().err()
+    }
+
+    pub fn type_source(&self) -> UpstreamTypeSource<'_, B> {
+        match self.resolved() {
+            Some((exports, _)) => UpstreamTypeSource::Available(exports),
+            None => UpstreamTypeSource::DiscoveryUnavailable(DiagnosticDiscoveryFailure {
+                _private: (),
+            }),
+        }
+    }
+}
+
 type UpstreamAnalysis<'a, D, B, E> =
     AnalysisTree<'a, ParserPlaceholder, ParserPlaceholder, D, B, E>;
 
@@ -1124,6 +1241,7 @@ pub fn resolve_upstream_exports_from_parsed(
                 &parsed,
                 &empty_schemas,
                 config.catalog(),
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .judged(),
         );
@@ -3680,6 +3798,7 @@ mod tests {
                     parsed,
                     schemas,
                     session.as_provider_context(),
+                    crate::upstream_exports::UpstreamTypeSource::Available(exports),
                 );
                 crate::validation::validate_resource_ref_types(
                     configuration.judged(),
@@ -3999,7 +4118,7 @@ mod tests {
         let parsed = parse_project_with_provider(
             r#"
                 let orgs = upstream_state { source = "../organizations" }
-                for _, account_id in orgs.counts {
+                for (_, account_id) in orgs.counts {
                     test.r.res {
                         name = orgs.count
                     }
@@ -4121,8 +4240,12 @@ mod tests {
         };
         let signatures = crate::module_resolver::ResolvedModuleSignatures::default();
         let bindings = crate::binding_index::BindingIndex::from_parsed_with_upstream_exports_and_module_signatures(&parsed, &schemas, &exports, &signatures, &catalog);
-        let configuration =
-            crate::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, &catalog);
+        let configuration = crate::test_utils::load_canonical_buffer_configuration(
+            &parsed,
+            &schemas,
+            &catalog,
+            crate::upstream_exports::UpstreamTypeSource::Available(&exports),
+        );
         let errs = crate::validation::validate_resource_ref_types(
             configuration.judged(),
             &std::collections::HashSet::new(),

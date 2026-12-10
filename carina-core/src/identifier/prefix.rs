@@ -684,9 +684,10 @@ where
     pub fn judge(
         &self,
         context: &ProviderContext,
+        upstream: crate::upstream_exports::UpstreamTypeSource<'_, B>,
     ) -> PrefixCanonicalized<'s, JudgedFile<'s, X, D, B>> {
         PrefixCanonicalized {
-            file: JudgedFile::new(self.file.clone(), self.schemas, context),
+            file: JudgedFile::new(self.file.clone(), self.schemas, context, upstream),
             schemas: self.schemas,
             findings: self.findings.clone(),
             visits: self.visits.clone(),
@@ -864,10 +865,15 @@ where
             .syntax()
             .expressions()
             .admission_report();
-        if existing.has_authored_judgement() {
+        if existing.has_authored_judgement() && existing.slot_admission().is_ok() {
             existing.clone()
         } else {
-            crate::parser::retained::judge_expressions(&self.file, self.schemas, context)
+            crate::parser::retained::judge_expressions(
+                &self.file,
+                self.schemas,
+                context,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
+            )
         }
     }
 }
@@ -2422,19 +2428,23 @@ mod tests {
             "let src = mock.Sink { name = 'source' }\nmock.Sink { name_prefix = src.identifier }",
         )
         .unwrap();
-        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let tree = canonical.analysis_tree().unwrap();
         let owner = tree.resources().last().unwrap();
         let values = owner.values();
+        let slot_report = canonical.report().slot_admission().unwrap();
         let inputs = [
             ResourceAttributeInputs::new(owner),
-            ResourceAttributeInputs::for_resource(owner, canonical.report()).unwrap(),
-            ResourceAttributeInputs::from_resolved(owner, &values, canonical.report()).unwrap(),
-            ResourceAttributeInputs::from_report(owner, &values, canonical.report()),
+            ResourceAttributeInputs::for_resource(owner, &slot_report).unwrap(),
+            ResourceAttributeInputs::from_resolved(owner, &values, &slot_report).unwrap(),
+            ResourceAttributeInputs::from_report(owner, &values, &slot_report),
             ResourceAttributeInputs::from_report_with_evidence(
                 owner,
                 &values,
-                canonical.report(),
+                &slot_report,
                 crate::parser::retained::NoAuthoredEvidence::for_resource(owner),
             ),
         ];
@@ -2475,7 +2485,10 @@ mod tests {
             "let src = mock.Sink { name = 'source' }\nmock.Sink { name_prefix = src.identifier }",
         )
         .unwrap();
-        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let bindings = canonical.parsed().binding_index(&context);
         crate::validation::deferred_types::with_session_for_test(&context, |session| {
             let mut run = crate::validation::ConversionValidation::<std::convert::Infallible>::new(
@@ -2508,7 +2521,10 @@ mod tests {
             "arguments { prefix: String }\nmock.Sink { name_prefix = prefix }",
         )
         .unwrap();
-        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let tree = canonical.analysis_tree().unwrap();
         let values = tree.resources().next().unwrap().values();
         assert!(values.awaiting.awaits_base("name"));
@@ -2540,7 +2556,10 @@ mod tests {
             "let src = mock.Sink { name = 'source' }\nmock.Sink { name_prefix = src.identifier }",
         )
         .unwrap();
-        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let tree = canonical.analysis_tree().unwrap();
         let values = tree.resources().last().unwrap().values();
         assert!(values.awaiting.awaits_base("name"));
@@ -2556,7 +2575,10 @@ mod tests {
         )
         .unwrap();
         let source = AnalysisTree::try_from_file(&parsed).unwrap();
-        let canonical = canonicalize_file_prefixes(parsed.clone(), &schemas).judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed.clone(), &schemas).judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let tree = canonical.analysis_tree().unwrap();
         let ResourceProjection::Matched(projected) =
             tree.resources().last().unwrap().project_values(&source)
@@ -2615,7 +2637,10 @@ mod tests {
             "let src = mock.Sink { name = 'source' }\nmock.Sink { name = 'sink' }\n",
         )
         .unwrap();
-        let canonical = canonicalize_file_prefixes(file, &schemas).judge(&context);
+        let canonical = canonicalize_file_prefixes(file, &schemas).judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let tree = canonical.analysis_tree().unwrap();
         let result = tree
             .resources()
@@ -2665,7 +2690,10 @@ mod tests {
             "let src = mock.Sink { name = 'source' }\nmock.Sink { name = 'sink' }\n",
         )
         .unwrap();
-        let canonical = canonicalize_file_prefixes(file, &schemas).judge(&context);
+        let canonical = canonicalize_file_prefixes(file, &schemas).judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let tree = canonical.analysis_tree().unwrap();
         let owner = tree.resources().last().unwrap();
         let rejected = owner
@@ -2703,7 +2731,10 @@ mod tests {
         let file = crate::parser::parse_and_resolve(
             "let src = mock.Sink { name = 'source' }\nlet p = src.identifier\nmock.Sink { name = 'sink' }\n",
         ).unwrap();
-        let canonical = canonicalize_file_prefixes(file, &schemas).judge(&context);
+        let canonical = canonicalize_file_prefixes(file, &schemas).judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let tree = canonical.analysis_tree().unwrap();
         let resource = tree.resources().last().unwrap();
         let values = resource
@@ -2735,7 +2766,10 @@ mod tests {
                 "let src = mock.Sink {{ name = 'source' }}\nlet p = src.generated\nmock.Sink {{ name_prefix = {value} }}\n"
             ))
             .unwrap();
-            let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(&context);
+            let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(
+                &context,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
+            );
             assert_eq!(canonical.deferred_findings().len(), 1);
             let error = &canonical.deferred_findings()[0];
             assert!(canonical.rejections().is_empty());
@@ -2806,7 +2840,10 @@ mod tests {
         let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
         let schemas = schemas();
         let file = crate::parser::parse_and_resolve("mock.Sink { name = 'sink' }\n").unwrap();
-        let canonical = canonicalize_file_prefixes(file, &schemas).judge(&context);
+        let canonical = canonicalize_file_prefixes(file, &schemas).judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let tree = canonical.analysis_tree().unwrap();
         let values = tree
             .resources()
@@ -2832,7 +2869,10 @@ mod tests {
         let schemas = schemas();
         let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
         let parsed = crate::parser::parse_and_resolve("mock.Sink { name_prefix = 'ok' }").unwrap();
-        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let read = canonical.parsed();
         assert!(read.resources[0].attributes.contains_key("name"));
         assert!(!read.resources[0].attributes.contains_key("name_prefix"));
@@ -2876,7 +2916,10 @@ mod tests {
         assert_eq!(location.span().start_line(), 2);
         let mut canonical = canonicalize_file_prefixes(parsed, &schemas);
         canonical.file.resources.push(unvisited);
-        let judged = canonical.judge(&context);
+        let judged = canonical.judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let error = match judged.analysis_tree() {
             Err(error) => error,
             Ok(_) => panic!("unvisited owner was silently accepted"),
@@ -2944,7 +2987,7 @@ mod tests {
             &path, &context, &schemas,
         )
         .unwrap();
-        let template = loaded.preflight().judge(&schemas, &context);
+        let template = loaded.preflight().unwrap().judge(&schemas, &context);
         assert_eq!(
             template
                 .judged()
@@ -2993,7 +3036,10 @@ mod tests {
             std::ptr::eq(canonical.schemas(), &schemas),
             "the witness must borrow the caller's catalog"
         );
-        let judged = canonical.judge(&context);
+        let judged = canonical.judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         assert!(std::ptr::eq(judged.schemas(), &schemas));
         assert!(
             std::ptr::eq(judged.file.schemas(), &schemas),
@@ -3026,7 +3072,10 @@ mod tests {
         let merged = crate::config_loader::parse_directory(&root, &context)
             .unwrap()
             .into_parsed();
-        let canonical = canonicalize_file_prefixes(merged, &schemas).judge(&context);
+        let canonical = canonicalize_file_prefixes(merged, &schemas).judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let owners = canonical.analysis_tree().unwrap();
         let owner = owners
             .resources()
@@ -3056,7 +3105,10 @@ mod tests {
             "let sinks = for item in ['a', 'b'] { mock.Sink { name = item } }\n",
         )
         .unwrap();
-        let canonical = canonicalize_file_prefixes(parsed.clone(), &schemas).judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed.clone(), &schemas).judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let owners = canonical.analysis_tree().unwrap();
         let source = AnalysisTree::try_from_file(&parsed).unwrap();
         assert_eq!(owners.resources().count(), 2);
@@ -3080,7 +3132,10 @@ mod tests {
         let schemas = schemas();
         let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
         let parsed = crate::parser::parse_and_resolve("mock.Sink { name = 'folded' }").unwrap();
-        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed, &schemas).judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let owners = canonical.analysis_tree().unwrap();
         let owner = owners.resources().next().unwrap();
         let source = crate::parser::parse_file(
@@ -3101,7 +3156,10 @@ mod tests {
         let schemas = schemas();
         let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
         let parsed = crate::parser::parse_and_resolve("mock.Sink { name = 'folded' }").unwrap();
-        let canonical = canonicalize_file_prefixes(parsed.clone(), &schemas).judge(&context);
+        let canonical = canonicalize_file_prefixes(parsed.clone(), &schemas).judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let owners = canonical.analysis_tree().unwrap();
         let owner = owners.resources().next().unwrap();
         let mut source = parsed;
@@ -3131,7 +3189,10 @@ mod tests {
         let merged = crate::config_loader::parse_directory(&root, &context)
             .unwrap()
             .into_parsed();
-        let canonical = canonicalize_file_prefixes(merged, &schemas).judge(&context);
+        let canonical = canonicalize_file_prefixes(merged, &schemas).judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let owners = canonical.analysis_tree().unwrap();
         assert_eq!(owners.resources().count(), 2);
         let source = crate::parser::parse_file(source, &path, &context).unwrap();
@@ -3161,7 +3222,12 @@ mod tests {
             "let p = 'lit'\nlet sink = mock.Sink { name_prefix = p\n other = 'resolved' }\n",
         )
         .unwrap();
-        let original = crate::config_loader::load_buffer_configuration(&parsed, &schemas, &context);
+        let original = crate::config_loader::load_buffer_configuration(
+            &parsed,
+            &schemas,
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let original_tree = AnalysisTree::try_from_file(original.parsed()).unwrap();
         let original_slot = original_tree
             .resources()
@@ -3172,7 +3238,10 @@ mod tests {
         let canonical = canonicalize_file_prefixes(parsed, &schemas);
         assert!(canonical.rejections().is_empty());
         assert!(canonical.deferred_findings().is_empty());
-        let judged = canonical.judge(&context);
+        let judged = canonical.judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let tree = judged.analysis_tree().unwrap();
         let owner = tree.resources().next().unwrap();
         assert!(matches!(&owner.attributes()["name"],
@@ -3213,7 +3282,10 @@ mod tests {
         assert_eq!(projected.len(), 2);
         assert!(!projected.contains_key("name_prefix"));
         assert!(!projected.contains_key("foreign"));
-        let again = canonical.judge(&context);
+        let again = canonical.judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         assert_eq!(
             serde_json::to_value(&again.file().resources[0].attributes).unwrap(),
             serde_json::to_value(&judged.file().resources[0].attributes).unwrap()
@@ -3230,8 +3302,14 @@ mod tests {
         .unwrap();
         let cli = canonicalize_file_prefixes(parsed.clone(), &schemas);
         let lsp = canonicalize_file_prefixes(parsed, &schemas);
-        let cli = cli.judge(&context);
-        let lsp = lsp.judge(&context);
+        let cli = cli.judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
+        let lsp = lsp.judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let cli_tree = cli.analysis_tree().unwrap();
         let lsp_tree = lsp.analysis_tree().unwrap();
         let cli_owner = cli_tree.resources().next().unwrap();
@@ -3284,7 +3362,7 @@ mod tests {
         let inputs =
             crate::validation::admission::attributes::ResourceAttributeInputs::for_resource(
                 lsp_owner,
-                lsp.report(),
+                &lsp.report().slot_admission().unwrap(),
             )
             .unwrap();
         let bindings =
@@ -3323,7 +3401,10 @@ mod tests {
         .unwrap();
         let canonical = canonicalize_file_prefixes(parsed, &schemas);
         assert_eq!(canonical.rejections().len(), 1);
-        let judged = canonical.judge(&context);
+        let judged = canonical.judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let tree = judged.analysis_tree().unwrap();
         assert_eq!(tree.project_resource_refs().count(), 2);
         let owners = tree.resources().collect::<Vec<_>>();
@@ -3387,7 +3468,10 @@ mod tests {
                 .unwrap(),
         );
         let canonical = canonicalize_file_prefixes(parsed.clone(), &schemas);
-        let judged = canonical.judge(&context);
+        let judged = canonical.judge(
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let tree = judged.analysis_tree().unwrap();
         assert_eq!(
             tree.resources().count(),

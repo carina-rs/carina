@@ -81,8 +81,13 @@ fn issue4398_module_require_inference_parity() {
     let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
     let file = parse("arguments { require 1.5 + 1 == 2, 'bad' n: Int }", &config).unwrap();
     let schemas = crate::schema::SchemaRegistry::new();
-    let buffer = crate::config_loader::load_buffer_configuration(&file, &schemas, &config);
-    let findings = buffer.judged().report().findings();
+    let buffer = crate::config_loader::load_buffer_configuration(
+        &file,
+        &schemas,
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
+    let findings = buffer.judged().report().inference_findings();
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(
         findings[0].detail().to_string(),
@@ -468,6 +473,7 @@ fn analysis_tree_rejects_unlocated_data_wait_and_nested_declarations() {
                 assert_eq!(expected, AnalysisItemKind::Wait)
             }
             error @ (AnalysisTreeErrorKind::InsideSecret
+            | AnalysisTreeErrorKind::SlotAdmissionUnavailable { .. }
             | AnalysisTreeErrorKind::MissingElementProvenance { .. }
             | AnalysisTreeErrorKind::MissingSyntaxProvenance { .. }
             | AnalysisTreeErrorKind::UncanonicalizedResource { .. }) => {
@@ -22280,8 +22286,12 @@ mod for_value_keys_rejections {
             );
             let parsed = parse(&source, &context).unwrap();
             let schemas = crate::schema::SchemaRegistry::new();
-            let buffer =
-                crate::config_loader::load_buffer_configuration(&parsed, &schemas, &context);
+            let buffer = crate::config_loader::load_buffer_configuration(
+                &parsed,
+                &schemas,
+                &context,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
+            );
             let tree = crate::parser::AnalysisTree::try_from(buffer.parsed()).unwrap();
             let messages = crate::validation::validate_for_iterable_types(&tree, &context)
                 .iter()
@@ -22316,8 +22326,12 @@ mod for_value_keys_rejections {
                 };
                 let parsed = parse(&source, &context).unwrap();
                 let schemas = crate::schema::SchemaRegistry::new();
-                let buffer =
-                    crate::config_loader::load_buffer_configuration(&parsed, &schemas, &context);
+                let buffer = crate::config_loader::load_buffer_configuration(
+                    &parsed,
+                    &schemas,
+                    &context,
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
+                );
                 let tree = crate::parser::AnalysisTree::try_from(buffer.parsed()).unwrap();
                 let findings = crate::validation::validate_for_iterable_types(&tree, &context);
                 let messages: Vec<_> = findings
@@ -22340,8 +22354,12 @@ mod for_value_keys_rejections {
                 );
                 let parsed = parse(&source, &context).unwrap();
                 let schemas = crate::schema::SchemaRegistry::new();
-                let buffer =
-                    crate::config_loader::load_buffer_configuration(&parsed, &schemas, &context);
+                let buffer = crate::config_loader::load_buffer_configuration(
+                    &parsed,
+                    &schemas,
+                    &context,
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
+                );
                 let tree = crate::parser::AnalysisTree::try_from(buffer.parsed()).unwrap();
                 assert!(
                     crate::validation::validate_for_iterable_types(&tree, &context).is_empty(),
@@ -22920,7 +22938,12 @@ fn resource_directives_keep_their_admission_slot() {
         ["name"]
     );
     let schemas = crate::schema::SchemaRegistry::new();
-    let syntax = crate::parser::retained::judge_expressions(&parsed, &schemas, &context);
+    let syntax = crate::parser::retained::judge_expressions(
+        &parsed,
+        &schemas,
+        &context,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     assert!(
         slots
             .get("directives")

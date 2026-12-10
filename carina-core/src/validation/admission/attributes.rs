@@ -309,9 +309,10 @@ type ValidationAssignmentCheck<'a, P, B> = Option<
     ) -> Result<crate::schema::value_validation::AssignmentFindings, TypeError>,
 >;
 
+#[cfg(test)]
 pub(crate) struct SchemaInputAuthority<'a, P: PlaceholderKind, B: BindingAddress> {
     source: SchemaInputSource<'a, P, B>,
-    report: &'a crate::parser::retained::ExpressionReport<B>,
+    report: crate::parser::retained::SlotAdmissionReport<'a, B>,
     coverage: &'a mut WalkCoverage,
 }
 enum SchemaInputSource<'a, P: PlaceholderKind, B: BindingAddress> {
@@ -321,28 +322,98 @@ enum SchemaInputSource<'a, P: PlaceholderKind, B: BindingAddress> {
         values: &'a crate::identifier::CanonicalAttributeValues<P, B>,
     },
 }
+impl<'a, P: PlaceholderKind, B: BindingAddress> SchemaInputSource<'a, P, B> {
+    fn new(
+        slots: &'a crate::parser::retained::AuthoredSlots<B>,
+        values: &'a crate::identifier::CanonicalAttributeValues<P, B>,
+    ) -> Self {
+        // Only the producer's lack of authored storage grants value-only
+        // inputs. An attribute lookup failure cannot construct this state.
+        match slots.declaration_id() {
+            Some(_) => Self::Authored { slots, values },
+            None => Self::Programmatic(values),
+        }
+    }
+}
+#[cfg(test)]
 impl<'a, P: PlaceholderKind, B: BindingAddress> SchemaInputAuthority<'a, P, B> {
     pub(crate) fn new(
         slots: &'a crate::parser::retained::AuthoredSlots<B>,
         values: &'a crate::identifier::CanonicalAttributeValues<P, B>,
-        report: &'a crate::parser::retained::ExpressionReport<B>,
+        report: crate::parser::retained::SlotAdmissionReport<'a, B>,
         coverage: &'a mut WalkCoverage,
     ) -> Self {
-        // Only the producer's lack of authored storage grants value-only
-        // authority. An attribute lookup failure cannot construct this state.
-        let source = match slots.declaration_id() {
-            Some(_) => SchemaInputSource::Authored { slots, values },
-            None => SchemaInputSource::Programmatic(values),
-        };
         Self {
-            source,
+            source: SchemaInputSource::new(slots, values),
             report,
             coverage,
         }
     }
 }
 
-/// One authored attribute report, shared by CLI validation and LSP rendering.
+/// A diagnostic projection contains no admitted values or slot authority.
+pub(crate) struct SchemaValueDiagnostics<B: BindingAddress> {
+    pub(crate) errors: Vec<(
+        crate::schema::SchemaDiagnostic,
+        crate::schema::value_validation::SymbolicDiagnosticCoverage,
+    )>,
+    pub(crate) classification_diagnostics: ClassificationDiagnostics<B>,
+}
+impl<B: BindingAddress> SchemaValueDiagnostics<B> {
+    pub(crate) fn from_values(
+        values: &crate::schema::ResourceValueValidation,
+        classification_diagnostics: ClassificationDiagnostics<B>,
+    ) -> Self {
+        Self {
+            errors: values
+                .diagnostic_errors()
+                .filter(|(diagnostic, _)| {
+                    !diagnostic
+                        .coverage_path()
+                        .is_some_and(|(root, _)| values.is_retained_failure(root))
+                })
+                .map(|(diagnostic, symbolic)| (diagnostic.clone(), symbolic))
+                .collect(),
+            classification_diagnostics,
+        }
+    }
+}
+
+/// Ordinary schema diagnostics can precede upstream discovery. This API
+/// discards admission results and cannot produce resource admission authority.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn diagnose_validation_attributes<
+    K: RechecksResolved,
+    P: PlaceholderKind,
+    B: BindingAddress,
+>(
+    schema: crate::schema::OwnerBoundResourceSchema<'_>,
+    id: &ResourceId,
+    quoted: &std::collections::HashSet<String>,
+    session: &dyn ProviderTypeCheckContext,
+    slots: &crate::parser::retained::AuthoredSlots<B>,
+    values: &crate::identifier::CanonicalAttributeValues<P, B>,
+    report: &crate::parser::retained::ExpressionReport<B>,
+    coverage: &mut WalkCoverage,
+) -> SchemaValueDiagnostics<B> {
+    let outcome = check_validation_attributes::<K, P, B>(
+        schema,
+        id,
+        quoted,
+        None,
+        session,
+        None,
+        None,
+        SchemaInputSource::new(slots, values),
+        report,
+        coverage,
+    );
+    let (values, _prefixes_reported_by_file) = outcome.values.into_parts();
+    SchemaValueDiagnostics::from_values(&values, outcome.classification_diagnostics)
+}
+
+/// Exercise the checker with settled slot authority and a custom assignment hook.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn admit_validation_attributes<
     K: RechecksResolved,
@@ -365,6 +436,35 @@ pub(crate) fn admit_validation_attributes<
         report,
         coverage,
     } = authority;
+    check_validation_attributes::<K, P, B>(
+        schema,
+        id,
+        quoted,
+        bindings,
+        session,
+        check,
+        declarations,
+        source,
+        &report,
+        coverage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_validation_attributes<'a, K: RechecksResolved, P: PlaceholderKind, B: BindingAddress>(
+    schema: crate::schema::OwnerBoundResourceSchema<'_>,
+    id: &ResourceId,
+    quoted: &std::collections::HashSet<String>,
+    bindings: Option<&BindingIndex<'_, B>>,
+    session: &dyn ProviderTypeCheckContext,
+    check: ValidationAssignmentCheck<'_, P, B>,
+    declarations: Option<
+        &std::collections::HashMap<String, (String, crate::binding_index::DeclaredValueSource)>,
+    >,
+    source: SchemaInputSource<'a, P, B>,
+    report: &'a crate::parser::retained::ExpressionReport<B>,
+    coverage: &'a mut WalkCoverage,
+) -> ResourceAdmissionOutcome<B> {
     let (slots, values) = match source {
         SchemaInputSource::Programmatic(values) => (None, values),
         SchemaInputSource::Authored { slots, values } => (Some(slots), values),
@@ -704,6 +804,7 @@ pub struct ResourceAdmissionRequest<'a, 'file, E, D, B: BindingAddress>
 where
     D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
+    report: crate::parser::retained::SlotAdmissionReport<'a, B>,
     resource:
         &'a crate::parser::AnalysisResourceRef<'file, ParserPlaceholder, ParserPlaceholder, D, B>,
     parsed: crate::identifier::PrefixFileRead<'a, E, ParserPlaceholder, ParserPlaceholder, D, B>,
@@ -719,6 +820,9 @@ impl<'a, 'file, E, D, B: BindingAddress> ResourceAdmissionRequest<'a, 'file, E, 
 where
     D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
+    pub(crate) fn report(&self) -> crate::parser::retained::SlotAdmissionReport<'a, B> {
+        self.report
+    }
     pub(crate) fn resource(
         &self,
     ) -> &'a crate::parser::AnalysisResourceRef<'file, ParserPlaceholder, ParserPlaceholder, D, B>
@@ -746,6 +850,10 @@ where
         schemas: &'a SchemaRegistry,
     ) -> Self {
         Self {
+            report: parsed
+                .expression_report()
+                .slot_admission()
+                .expect("settled test report"),
             resource,
             parsed: crate::identifier::PrefixFileRead::for_test(parsed, schemas),
             schema,
@@ -772,6 +880,7 @@ where
             ));
         }
         Ok(Self {
+            report: owner.parsed().expression_report().slot_admission()?,
             resource: owner,
             parsed: owner.parsed(),
             schema,
@@ -848,6 +957,7 @@ where
     D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
     let ResourceAdmissionRequest {
+        report,
         resource,
         parsed,
         schema,
@@ -862,7 +972,7 @@ where
             if let Err(missing) = inputs.authored_evidence() {
                 coverage.no_authored_evidence(missing);
             }
-            let missing = inputs.prepare_missing::<Pass>(inputs.report(parsed.expression_report()));
+            let missing = inputs.prepare_missing::<Pass>(inputs.report(&report));
             let visits = std::cell::RefCell::new(std::mem::take(coverage));
             let findings = if uses_resource_attribute_admission(resource.kind()) {
                 typed_resource_attribute_admissions::<Pass, kind::ResourceAttribute, _, _, _>(
@@ -932,6 +1042,10 @@ pub(crate) fn resource_attribute_admissions_for_test<
 ) -> ResourceAdmissionOutcome<B> {
     resource_admissions_for_pass::<LiveResource, _, _, _>(
         ResourceAdmissionRequest {
+            report: parsed
+                .expression_report()
+                .slot_admission()
+                .expect("settled test report"),
             resource,
             parsed: crate::identifier::PrefixFileRead::for_test(parsed, schemas),
             schema,
@@ -1345,9 +1459,10 @@ where
     D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
     let values = resource.values();
-    let mut inputs = ResourceAttributeInputs::for_resource(resource, resource.report())
+    let slot_report = resource.report().slot_admission()?;
+    let mut inputs = ResourceAttributeInputs::for_resource(resource, &slot_report)
         .unwrap_or_else(|_missing| {
-            ResourceAttributeInputs::from_report(resource, &values, resource.report())
+            ResourceAttributeInputs::from_report(resource, &values, &slot_report)
         })
         .with_prechecks(prechecks);
     inputs.scope = crate::schema::value_validation::AssignmentScope::ClaimedValues;

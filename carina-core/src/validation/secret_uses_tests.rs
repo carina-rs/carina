@@ -302,7 +302,12 @@ fn unavailable_schemas_match_retained_judgement_with_an_empty_registry() {
             .parser_binding_metadata
             .syntax()
             .judge_with_schemas(None, SecretUseSchemaSource::Unavailable);
-        let retained = crate::config_loader::load_buffer_configuration(&parsed, &schemas, &config);
+        let retained = crate::config_loader::load_buffer_configuration(
+            &parsed,
+            &schemas,
+            &config,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         assert_eq!(
             unavailable.findings(),
             retained.judged().secret_uses().findings()
@@ -752,7 +757,12 @@ fn known_collection_payloads_are_rejected_by_type_without_evaluation() {
         "mock.test.resource { items = secret(split(\",\", \"public\")) }",
     ] {
         let parsed = crate::parser::parse(input, &config).unwrap();
-        let types = judge_expressions(&parsed, &crate::schema::SchemaRegistry::new(), &config);
+        let types = judge_expressions(
+            &parsed,
+            &crate::schema::SchemaRegistry::new(),
+            &config,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let report = parsed
             .parser_binding_metadata
             .syntax()
@@ -795,7 +805,12 @@ fn literal_list_map_and_struct_fields_are_valid_with_core_built_schema() {
         &config,
     )
     .unwrap();
-    let judged = crate::parser::retained::JudgedFile::new(parsed, &schemas, &config);
+    let judged = crate::parser::retained::JudgedFile::new(
+        parsed,
+        &schemas,
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     assert!(judged.secret_uses().findings().is_empty());
     crate::validation::tests::validate_resource_ref_types_for_test(judged.file(), &schemas)
         .unwrap();
@@ -878,7 +893,12 @@ fn assert_block_alias_read(body: &str, destination: &str, loaded: bool, rejects:
     } else {
         crate::schema::SchemaRegistry::new()
     };
-    let judged = crate::parser::retained::JudgedFile::new(parsed, &schemas, &config);
+    let judged = crate::parser::retained::JudgedFile::new(
+        parsed,
+        &schemas,
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let codes = judged
         .secret_uses()
         .findings()
@@ -998,7 +1018,12 @@ fn expanded_fixture_report(fixture: &Fixture) -> SecretUseReport {
         )
     })
     .expect("resource handle argument expands");
-    let judged = crate::parser::retained::JudgedFile::new(expanded, &schemas, &config);
+    let judged = crate::parser::retained::JudgedFile::new(
+        expanded,
+        &schemas,
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     judged.secret_uses().clone()
 }
 

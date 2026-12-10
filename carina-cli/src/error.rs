@@ -2780,6 +2780,7 @@ mod tests {
             &parsed,
             &schemas,
             &provider_context,
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         let context = carina_core::validation::ValidationTypeContext::new_providerless(
             configuration.judged(),

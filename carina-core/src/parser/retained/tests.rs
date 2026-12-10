@@ -17,8 +17,17 @@ fn heterogeneous_record_keeps_its_field_constraint_checks() {
         crate::parser::parse_and_resolve("let value = { label = 'x' inner = { leaf = 'bad' } }")
             .unwrap();
     let config = config();
-    let report = judge_expressions(&parsed, &SchemaRegistry::new(), &config);
-    assert!(report.findings().is_empty(), "{:?}", report.findings());
+    let report = judge_expressions(
+        &parsed,
+        &SchemaRegistry::new(),
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
+    assert!(
+        report.inference_findings().is_empty(),
+        "{:?}",
+        report.inference_findings()
+    );
     let expression = report.binding(&RelativeBindingName::new("value")).unwrap();
     let expected = TypeExpr::Struct {
         fields: vec![
@@ -52,8 +61,17 @@ fn dynamic_call_needs_an_export_annotation_without_poisoning_known_results() {
     let parsed = crate::parser::parse_and_resolve(
         "let value = lookup({ a = 'one' }, 'a', 'default')\nlet count = length([lookup({ a = 'one' }, 'a', 'default')])",
     ).unwrap();
-    let report = judge_expressions(&parsed, &SchemaRegistry::new(), &config());
-    assert!(report.findings().is_empty(), "{:?}", report.findings());
+    let report = judge_expressions(
+        &parsed,
+        &SchemaRegistry::new(),
+        &config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
+    assert!(
+        report.inference_findings().is_empty(),
+        "{:?}",
+        report.inference_findings()
+    );
     let value = report.binding(&RelativeBindingName::new("value")).unwrap();
     assert!(matches!(
         value.static_type(),
@@ -79,15 +97,25 @@ fn each_coalesce_still_rejects_a_noninferable_fallback_before_folding() {
     let parsed = crate::parser::parse_and_resolve(
         "let a = 'present'\nlet first = a ?? { label = 'x' inner = { leaf = 1 } }\nlet second = a ?? { label = 'x' inner = { leaf = 1 } }",
     ).unwrap();
-    let report = judge_expressions(&parsed, &SchemaRegistry::new(), &config());
-    assert_eq!(report.findings().len(), 2, "{:?}", report.findings());
+    let report = judge_expressions(
+        &parsed,
+        &SchemaRegistry::new(),
+        &config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
+    assert_eq!(
+        report.inference_findings().len(),
+        2,
+        "{:?}",
+        report.inference_findings()
+    );
     for name in ["first", "second"] {
         let expression = report.binding(&RelativeBindingName::new(name)).unwrap();
         assert!(admit_expression(expression, &TypeExpr::String).is_err());
     }
     assert_ne!(
-        report.findings()[0].location(),
-        report.findings()[1].location()
+        report.inference_findings()[0].location(),
+        report.inference_findings()[1].location()
     );
 }
 
@@ -107,8 +135,18 @@ fn known_builtin_results_retain_invalid_operand_accesses() {
             .validate()
             .unwrap(),
     );
-    let report = judge_expressions(&parsed, &schemas, &config());
-    assert_eq!(report.findings().len(), 1, "{:?}", report.findings());
+    let report = judge_expressions(
+        &parsed,
+        &schemas,
+        &config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
+    assert_eq!(
+        report.inference_findings().len(),
+        1,
+        "{:?}",
+        report.inference_findings()
+    );
     let result = report.binding(&RelativeBindingName::new("result")).unwrap();
     assert!(matches!(
         result.static_type(),
@@ -129,8 +167,87 @@ fn source_schema_report(source: &str) -> (crate::parser::ParsedFile, ExpressionR
             .validate()
             .unwrap(),
     );
-    let report = judge_expressions(&parsed, &schemas, &config());
+    let report = judge_expressions(
+        &parsed,
+        &schemas,
+        &config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     (parsed, report)
+}
+
+#[test]
+fn deferred_for_ordinary_shape_failures_survive_grammar_aliases_before_upstream_discovery() {
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "mock",
+        PatternResourceSchema::new("test.Consumer")
+            .attribute(
+                PatternAttributeSchema::optional(
+                    "list",
+                    PatternAttributeType::list(PatternAttributeType::string()),
+                )
+                .build(),
+            )
+            .validate()
+            .unwrap(),
+    );
+    for assignment in [
+        "list = [['a'], [n]]",
+        "list = [n, ['a']]",
+        "list = [['a'], n]",
+    ] {
+        let source = format!(
+            "let up = upstream_state {{ source = '../up' }}\nlet c = for (_, n) in up.names {{ mock.test.Consumer {{ {assignment} }} }}",
+        );
+        let parsed = crate::parser::parse_and_resolve(&source).unwrap();
+        let report = judge_expressions(
+            &parsed,
+            &schemas,
+            &config(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
+        let findings = report.inference_findings();
+        assert_eq!(findings.len(), 2, "{assignment}: {findings:?}");
+        let value_start = source.find(assignment).unwrap() + "list = ".len();
+        let value_end = source.rfind(" } }").unwrap();
+        for (finding, (start, end)) in findings.iter().zip([
+            (value_start, value_end),
+            (source.find("mock.test.Consumer").unwrap(), value_end + 2),
+        ]) {
+            assert_eq!(
+                finding.detail().to_string(),
+                "expected String, got list(String)",
+                "{assignment}",
+            );
+            let span = finding.location().span();
+            assert_eq!((span.start_byte(), span.end_byte()), (start, end));
+            assert_eq!((span.start_line(), span.end_line()), (2, 2));
+        }
+        assert!(
+            report
+                .binding(&RelativeBindingName::new("c"))
+                .unwrap()
+                .static_type()
+                .is_err(),
+            "main's ordinary failure must still reject the resource handle: {assignment}",
+        );
+        assert!(report.slot_admission().is_err());
+    }
+}
+
+#[test]
+fn upstream_discovery_is_required_for_root_slot_admission() {
+    let (_, root) = source_schema_report(
+        "let up = upstream_state { source = '../up' }\nfor (_, n) in up.names { mock.test.Source { name = n } }",
+    );
+    assert!(root.slot_admission().is_err());
+
+    // Legal module templates need no special upstream exemption. The same
+    // inference-only source is sufficient when there is no upstream_state.
+    let (_, module) =
+        source_schema_report("arguments { name: String }\nmock.test.Source { name = name }");
+    assert!(module.slot_admission().is_ok());
 }
 
 #[test]
@@ -248,7 +365,12 @@ fn keyed_loop_addressing_agrees_across_judgement_validation_and_expansion() {
         )
         .unwrap();
         let schemas = SchemaRegistry::new();
-        let buffer = crate::config_loader::load_buffer_configuration(&probe, &schemas, &config);
+        let buffer = crate::config_loader::load_buffer_configuration(
+            &probe,
+            &schemas,
+            &config,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let tree = crate::parser::AnalysisTree::try_from(buffer.parsed()).unwrap();
         let findings = crate::validation::validate_for_iterable_types(&tree, &config);
         let findings: Vec<_> = findings.iter().map(|finding| finding.detail()).collect();
@@ -328,7 +450,7 @@ fn loop_dot_retained_heads_match_subscript_diagnostics() {
                         selected.static_type().cloned(),
                         selected.check_owner(),
                         report
-                            .findings()
+                            .inference_findings()
                             .iter()
                             .map(|finding| finding.detail().to_string())
                             .collect::<Vec<_>>(),
@@ -353,13 +475,17 @@ fn loop_dot_judgement_selects_a_key_and_owns_indexed_rejection() {
             .binding(&RelativeBindingName::new("selected"))
             .unwrap();
         assert_eq!(selected.static_type().unwrap(), &TypeExpr::String);
-        assert!(report.findings().is_empty(), "{:?}", report.findings());
+        assert!(
+            report.inference_findings().is_empty(),
+            "{:?}",
+            report.inference_findings()
+        );
     }
     let (_, report) = source_schema_report(
         "let children = for (i, v) in ['a'] { mock.test.Source { name = v } }\nlet selected = children.a.name",
     );
     let errors: Vec<_> = report
-        .findings()
+        .inference_findings()
         .iter()
         .map(|finding| finding.detail().to_string())
         .collect();
@@ -582,7 +708,12 @@ fn module_parameter_uses_its_declaration_in_every_instance() {
             &scope,
             [(RelativeBindingName::new("input"), TypeExpr::String)],
         );
-    let report = judge_expressions(&module, &SchemaRegistry::new(), &config());
+    let report = judge_expressions(
+        &module,
+        &SchemaRegistry::new(),
+        &config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let result = report.binding(&RelativeBindingName::new("result")).unwrap();
     assert!(
         crate::validation::typecheck::admit_function_expression(
@@ -618,8 +749,18 @@ fn analysis_borrows_registry_and_judges_a_fresh_report() {
     let parsed = crate::parser::parse_and_resolve("let value = 'value'").unwrap();
     let schemas = SchemaRegistry::new();
     let config = config();
-    let first = crate::config_loader::load_buffer_configuration(&parsed, &schemas, &config);
-    let second = crate::config_loader::load_buffer_configuration(first.parsed(), &schemas, &config);
+    let first = crate::config_loader::load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
+    let second = crate::config_loader::load_buffer_configuration(
+        first.parsed(),
+        &schemas,
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     assert!(
         std::ptr::eq(&schemas, first.judged().schemas()),
         "registry was deep-cloned"
@@ -709,10 +850,25 @@ fn directory_merge_judges_every_parameter_in_the_new_scope() {
         &context,
     )
     .unwrap();
-    judge_configuration(&mut first, &schemas, &context);
-    judge_configuration(&mut second, &schemas, &context);
+    judge_configuration(
+        &mut first,
+        &schemas,
+        &context,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
+    judge_configuration(
+        &mut second,
+        &schemas,
+        &context,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     first.merge_from(second);
-    judge_configuration(&mut first, &schemas, &context);
+    judge_configuration(
+        &mut first,
+        &schemas,
+        &context,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     assert_eq!(
         first
             .expression_report()
@@ -800,7 +956,7 @@ fn collection_failures_survive_a_shape_only_builtin() {
     ] {
         let (_, report) = source_schema_report(source);
         assert!(
-            !report.findings().is_empty(),
+            !report.inference_findings().is_empty(),
             "invalid collection operation was erased: {source}"
         );
     }
@@ -876,7 +1032,12 @@ fn failure_ownership_survives_wrappers_and_delegates_reference_errors() {
     let (_, report) = source_schema_report(
         "let src = mock.test.Source {}\nlet bad = src.missing\nlet intrinsic = length(['present' ?? 42])",
     );
-    assert_eq!(report.findings().len(), 1, "{:?}", report.findings());
+    assert_eq!(
+        report.inference_findings().len(),
+        1,
+        "{:?}",
+        report.inference_findings()
+    );
     let intrinsic = report
         .binding(&RelativeBindingName::new("intrinsic"))
         .unwrap();
@@ -903,7 +1064,12 @@ fn annotation_sink_rejects_a_declared_list_without_the_binding_pass() {
         "arguments { input: list(String) }\nattributes { output: String = input }",
     )
     .unwrap();
-    judge_configuration(&mut parsed, &SchemaRegistry::new(), &config());
+    judge_configuration(
+        &mut parsed,
+        &SchemaRegistry::new(),
+        &config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let expression = parsed.attribute_params[0].judgement().unwrap();
     assert!(
         admit_expression(expression, &TypeExpr::List(Box::new(TypeExpr::String))).is_err(),
@@ -958,7 +1124,12 @@ fn module_parameter_judgement_is_independent_of_the_callers_value() {
                 &scope,
                 [(RelativeBindingName::new("input"), TypeExpr::String)],
             );
-        let report = judge_expressions(&module, &SchemaRegistry::new(), &config());
+        let report = judge_expressions(
+            &module,
+            &SchemaRegistry::new(),
+            &config(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let result = report.binding(&RelativeBindingName::new("result")).unwrap();
         admissions.push(admit_expression(result, &TypeExpr::String));
     }
@@ -986,7 +1157,12 @@ fn resolved_nominal_declarations_fail_closed_at_unrelated_scalars() {
         .syntax
         .expressions_mut()
         .bind_arguments(&scope, [(RelativeBindingName::new("input"), named.clone())]);
-    let report = judge_expressions(&module, &SchemaRegistry::new(), &config());
+    let report = judge_expressions(
+        &module,
+        &SchemaRegistry::new(),
+        &config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let result = report.binding(&RelativeBindingName::new("result")).unwrap();
     let direct = report.binding(&RelativeBindingName::new("direct")).unwrap();
     assert_eq!(result.static_type(), Ok(&named));
@@ -1051,7 +1227,12 @@ fn interpolated_conditional_waits_for_its_condition() {
         "arguments { enabled: Bool }\nlet result = \"${if enabled { 'valid' } else { 'also' }}\"",
     )
     .unwrap();
-    let report = judge_expressions(&parsed, &SchemaRegistry::new(), &config());
+    let report = judge_expressions(
+        &parsed,
+        &SchemaRegistry::new(),
+        &config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let result = report.binding(&RelativeBindingName::new("result")).unwrap();
     assert_eq!(
         admit_expression(result, &TypeExpr::String),

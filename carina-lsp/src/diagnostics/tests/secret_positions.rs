@@ -65,8 +65,12 @@ fn secret_use_ranges_require_their_own_analyzed_source_and_suppress_stale_buffer
     )]));
     let parsed = carina_core::parser::parse_file(source, &module, &context).unwrap();
     let schemas = SchemaRegistry::new();
-    let configuration =
-        carina_core::config_loader::load_buffer_configuration(&parsed, &schemas, &context);
+    let configuration = carina_core::config_loader::load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &context,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let finding = configuration
         .judged()
         .secret_uses()

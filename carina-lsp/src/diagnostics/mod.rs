@@ -82,7 +82,7 @@ type Value = GenericValue<ParserPlaceholder, RelativeBindingName>;
 fn select_admission_inputs<X, D, B: BindingAddress>(
     resource: &CanonicalResource<'_, X, D, B>,
     values: &CanonicalAttributeValues<ParserPlaceholder, B>,
-    report: &carina_core::parser::retained::ExpressionReport<B>,
+    report: &carina_core::parser::retained::SlotAdmissionReport<'_, B>,
     prechecks: carina_core::validation::admission::attributes::SlotPrechecks<'_>,
 ) -> ResourceAttributeInputs<B>
 where
@@ -721,9 +721,8 @@ impl<'a> ExpandedDiagnosticValidationInputs<'a> {
         >,
         carina_core::parser::retained::MissingEvidence,
     > {
-        let Ok(inputs) =
-            ResourceAttributeInputs::for_resource(resource, self.configuration.report())
-        else {
+        let slot_report = self.configuration.report().slot_admission()?;
+        let Ok(inputs) = ResourceAttributeInputs::for_resource(resource, &slot_report) else {
             #[cfg(feature = "test-utils")]
             replay_coverage::declined(ExpandedDeclineReason::MissingReport);
             return Ok(None);
@@ -992,6 +991,7 @@ impl DiagnosticRun<'_> {
         }
     }
 
+    #[cfg(test)]
     fn resolve_diagnostic_upstream_exports<D, B: BindingAddress>(
         &self,
         base: &carina_core::paths::ResolvedPath,
@@ -2079,16 +2079,18 @@ impl DiagnosticRun<'_> {
                 .1
             })
         });
-        let upstream_resolution = match (base_path, merged_analysis.as_ref()) {
-            (Some(base), Some(merged)) => analysis_result(
-                doc,
-                self.resolve_diagnostic_upstream_exports(base, merged, &overrides),
-                &mut diagnostics,
-            ),
-            (Some(_base), None) => None,
-            (None, Some(_merged)) => None,
-            (None, None) => None,
-        };
+        let upstream_discovery =
+            carina_core::upstream_exports::DiagnosticUpstreamDiscovery::discover(
+                base_path,
+                merged_analysis.as_ref(),
+                self.provider_context,
+                Some(&self.schemas),
+                &overrides,
+            );
+        if let Some(error) = upstream_discovery.analysis_error() {
+            let _ = analysis_result::<()>(doc, Err(error.clone()), &mut diagnostics);
+        }
+        let upstream_resolution = upstream_discovery.resolved();
 
         if let (Some(base), Some(result), Some(tree)) =
             (base_path, merged_result.as_mut(), merged_analysis.as_ref())
@@ -2193,7 +2195,6 @@ impl DiagnosticRun<'_> {
                 exports,
                 resolve_errors,
             ));
-            diagnostics.extend(self.check_for_iterable_bindings(doc, merged, exports));
         }
 
         // carina#2191 Phase 5: surface `check_provider_instance_routing`
@@ -2459,10 +2460,35 @@ impl DiagnosticRun<'_> {
                 }
             }
             let canonical_pre_expansion = canonicalize_file_prefixes(admission_file, &self.schemas);
-            let pre_expansion_configuration =
-                canonical_pre_expansion.judge(self.provider_context.catalog());
+            let pre_expansion_configuration = canonical_pre_expansion.judge(
+                self.provider_context.catalog(),
+                upstream_discovery.type_source(),
+            );
+            if let Some(tree) = analysis_result(
+                doc,
+                pre_expansion_configuration.parsed().analysis_tree(),
+                &mut diagnostics,
+            ) {
+                diagnostics.extend(self.check_for_iterable_bindings(doc, &tree));
+            }
             let expression_report = pre_expansion_configuration.judged().report();
-            for finding in expression_report.diagnostic_findings() {
+            let declaration_findings = match expression_report.slot_admission() {
+                Ok(report) => report.findings(),
+                Err(_) => expression_report.inference_findings(),
+            };
+            if let Ok(report) = expression_report.slot_admission() {
+                conversion_validation
+                    .admit_configuration(report, carina_core::validation::FindingSubject::Root);
+            }
+
+            let source_findings: Vec<_> = match expression_report.slot_admission() {
+                Ok(report) => report.diagnostic_findings().cloned().collect(),
+                Err(_) => expression_report
+                    .inference_diagnostic_findings()
+                    .cloned()
+                    .collect(),
+            };
+            for finding in &source_findings {
                 if let Some(diagnostic) = render_merged(
                     doc,
                     finding,
@@ -2527,23 +2553,28 @@ impl DiagnosticRun<'_> {
                 upstream_exports,
                 &module_signatures,
             );
-            let expanded_upstream_exports = match (base_path, expanded_analysis.as_ref()) {
-                (Some(base), Some(graph)) => analysis_result(
-                    doc,
-                    self.resolve_diagnostic_upstream_exports(base, graph, &overrides),
-                    &mut diagnostics,
-                )
-                .map(|(exports, _)| exports)
-                .unwrap_or_default(),
-                (Some(_base), None) => Default::default(),
-                (None, Some(_graph)) => Default::default(),
-                (None, None) => Default::default(),
-            };
+            let expanded_upstream_discovery =
+                carina_core::upstream_exports::DiagnosticUpstreamDiscovery::discover(
+                    base_path,
+                    expanded_analysis.as_ref(),
+                    self.provider_context,
+                    Some(&self.schemas),
+                    &overrides,
+                );
+            if let Some(error) = expanded_upstream_discovery.analysis_error() {
+                let _ = analysis_result::<()>(doc, Err(error.clone()), &mut diagnostics);
+            }
+            let expanded_upstream_exports = expanded_upstream_discovery
+                .resolved()
+                .map(|(exports, _)| exports);
             let expanded_canonical = expanded_graph
                 .map(|graph| canonicalize_file_prefixes(graph.clone(), &self.schemas));
-            let expanded_configuration = expanded_canonical
-                .as_ref()
-                .map(|graph| graph.judge(self.provider_context.catalog()));
+            let expanded_configuration = expanded_canonical.as_ref().map(|graph| {
+                graph.judge(
+                    self.provider_context.catalog(),
+                    expanded_upstream_discovery.type_source(),
+                )
+            });
             // Cross-directory findings also depend on the root's inputs.
             // Another open root file may have changed a call or its argument.
             // Publish those contexts only from an analysis whose root texts
@@ -2609,7 +2640,7 @@ impl DiagnosticRun<'_> {
                         configuration,
                         resources: tree.resources().collect(),
                         binding_index: configuration.parsed().binding_index_in_session(
-                            Some(&expanded_upstream_exports),
+                            expanded_upstream_exports,
                             &module_signatures,
                             self.provider_context,
                         ),
@@ -2900,8 +2931,7 @@ impl DiagnosticRun<'_> {
             if let Some(base_path) = base_path {
                 for error in residual_errors {
                     if error.element_diagnostic().is_some_and(|element| {
-                        expression_report
-                            .findings()
+                        declaration_findings
                             .iter()
                             .any(|finding| finding.location() == element.location())
                     }) {
@@ -3199,10 +3229,25 @@ impl DiagnosticRun<'_> {
                         } else {
                             None
                         };
+                        let slot_report = match expression_report.slot_admission() {
+                            Ok(report) => report,
+                            Err(error) => {
+                                diagnostics.extend(render_merged(
+                                    doc,
+                                    &carina_core::parser::Located::new(
+                                        rref.type_location().clone(),
+                                        (),
+                                    ),
+                                    DiagnosticSeverity::ERROR,
+                                    error.to_string(),
+                                ));
+                                continue;
+                            }
+                        };
                         let inputs = select_admission_inputs(
                             rref,
                             &values,
-                            expression_report,
+                            &slot_report,
                             carina_core::validation::admission::attributes::SlotPrechecks::Reported(
                                 &binding_use_report,
                             ),
@@ -3229,6 +3274,11 @@ impl DiagnosticRun<'_> {
             diagnostics.extend(resource_diagnostics);
 
             if let Some(inputs) = &expanded_validation_inputs {
+                if let Ok(report) = inputs.configuration.report().slot_admission() {
+                    conversion_validation
+                        .admit_configuration(report, carina_core::validation::FindingSubject::Root);
+                }
+
                 let remaining = conversion_validation.admit_remaining_resources(
                     inputs.configuration,
                     &inputs.binding_index,
