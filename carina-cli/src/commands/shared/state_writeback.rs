@@ -2112,7 +2112,7 @@ mod post_apply_states_tests {
 
         // state.resources carries the POST-apply value — this must win.
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 1,
             "lineage": "test",
@@ -2255,6 +2255,7 @@ mod post_apply_states_tests {
 
 #[cfg(test)]
 mod apply_state_save_tests {
+    use crate::test_support::StoredAuthoringAssertions;
     use carina_core::schema::{
         PatternAttributeSchema, PatternAttributeType, PatternResourceSchema,
     };
@@ -2647,7 +2648,7 @@ mod apply_state_save_tests {
             })
             .unwrap()
             .unwrap();
-        let prior_explicit = row.explicit.clone();
+        let prior_explicit = row.stored_explicit_for_test().authored_for_assertion();
         let mut state = StateFile::new();
         state.upsert_resource(row).unwrap();
         let fresh = State::<carina_core::resource::NoPlaceholder>::existing(
@@ -2686,8 +2687,14 @@ mod apply_state_save_tests {
         let row = state
             .find_resource("mock", "keys.Resource", "example")
             .unwrap();
-        assert_eq!(row.explicit, prior_explicit);
-        assert!(matches!(&row.explicit, ExplicitFields::Struct { .. }));
+        assert_eq!(
+            row.stored_explicit_for_test().authored_for_assertion(),
+            prior_explicit
+        );
+        assert!(matches!(
+            &row.stored_explicit_for_test().authored_for_assertion(),
+            ExplicitFields::Struct { .. }
+        ));
         assert_eq!(
             row.persisted_attributes().unwrap().to_values(),
             fresh.to_snapshot().attributes,
@@ -3453,11 +3460,6 @@ mod apply_state_save_tests {
             HashMap::from([("name".to_string(), name), ("tags".to_string(), tags)]),
             &schemas,
         );
-        let prior_explicit = existing
-            .find_resource_for_id(&id)
-            .expect("created IGW row")
-            .explicit
-            .clone();
         let failed_plan = plan_after_writeback(&desired, &existing, &schemas);
         assert!(
             failed_plan.effects().iter().any(|effect| matches!(
@@ -3487,13 +3489,18 @@ mod apply_state_save_tests {
         )
         .expect("failed update should write refreshed current state");
 
+        let row = saved.find_resource_for_id(&id).expect("saved IGW row");
         assert_eq!(
-            saved
-                .find_resource_for_id(&id)
-                .expect("saved IGW row")
-                .explicit,
-            prior_explicit,
-            "an unapplied update must rebuild desired authoring and retain the live pending tags removal"
+            row.stored_explicit_for_test().authored_for_assertion(),
+            ExplicitFields::Struct {
+                children: HashMap::from([("name".to_string(), ExplicitFields::Leaf)]),
+            },
+            "an unapplied update must rebuild explicit from current desired fields"
+        );
+        assert_eq!(
+            serde_json::to_value(row.stored_explicit_for_test().pending_for_assertion()).unwrap(),
+            serde_json::json!([["tags"]]),
+            "the still-live tags removal must be recorded separately"
         );
         let retry_plan = plan_after_writeback(&desired, &saved, &schemas);
         assert!(
@@ -3567,6 +3574,23 @@ mod apply_state_save_tests {
         let row = saved
             .find_resource_for_id(&id)
             .expect("carried row must exist");
+        assert_eq!(
+            row.stored_explicit_for_test().authored_for_assertion(),
+            ExplicitFields::Struct {
+                children: HashMap::from([(
+                    "settings".to_string(),
+                    ExplicitFields::Struct {
+                        children: HashMap::from([("enabled".to_string(), ExplicitFields::Leaf)]),
+                    },
+                )]),
+            },
+            "explicit must omit the removed description child"
+        );
+        assert_eq!(
+            serde_json::to_value(row.stored_explicit_for_test().pending_for_assertion()).unwrap(),
+            serde_json::json!([["settings", "description"]]),
+            "the still-live struct child must be recorded as its exact pending path"
+        );
         let retry_plan = plan_after_writeback(&desired, &saved, &schemas);
         assert!(
             retry_plan.effects().iter().any(|effect| matches!(
@@ -3577,7 +3601,7 @@ mod apply_state_save_tests {
                 } if changed_attributes.iter().any(|key| key == "settings")
             )),
             "the carried row must retain the pending nested struct removal; explicit={:#?}, plan={retry_plan:#?}",
-            row.explicit,
+            row.stored_explicit_for_test().authored_for_assertion(),
         );
     }
 
@@ -3655,7 +3679,7 @@ mod apply_state_save_tests {
                 } if changed_attributes.iter().any(|key| key == "rules")
             )),
             "the carried row must retain the pending list-element removal; explicit={:#?}, plan={retry_plan:#?}",
-            row.explicit,
+            row.stored_explicit_for_test().authored_for_assertion(),
         );
     }
 
@@ -4089,7 +4113,8 @@ mod apply_state_save_tests {
         let ExplicitFields::Struct { children } = &saved
             .find_resource_for_id(&id)
             .expect("imported row exists")
-            .explicit
+            .stored_explicit_for_test()
+            .authored_for_assertion()
         else {
             panic!("import must establish a desired authoring record");
         };
@@ -4820,7 +4845,10 @@ mod apply_state_save_tests {
             &carina_core::differ::exact_comparison_context_for_tests(),
         )
         .expect("fresh continuation must encode");
-        existing.explicit = ExplicitFields::Unrecorded;
+        existing.set_stored_explicit_for_test(crate::test_support::stored_authoring_fixture(
+            ExplicitFields::Unrecorded,
+            None,
+        ));
 
         let mut state = StateFile::new();
         state
@@ -4845,7 +4873,9 @@ mod apply_state_save_tests {
         )
         .expect("persisted re-pend without a prior row must encode");
         assert_eq!(
-            seeded_without_prior.explicit,
+            seeded_without_prior
+                .stored_explicit_for_test()
+                .authored_for_assertion(),
             ExplicitFields::Struct {
                 children: HashMap::from([("name".to_string(), ExplicitFields::Leaf)])
             }
@@ -4861,7 +4891,7 @@ mod apply_state_save_tests {
         )
         .expect("persisted re-pend must encode");
         assert_eq!(
-            repaired.explicit,
+            repaired.stored_explicit_for_test().authored_for_assertion(),
             ExplicitFields::Struct {
                 children: HashMap::from([("name".to_string(), ExplicitFields::Leaf)])
             }
@@ -5059,7 +5089,10 @@ mod apply_state_save_tests {
         assert_eq!(row.directives, before.directives);
         assert_eq!(row.prefixes, before.prefixes);
         assert_eq!(row.name_overrides, before.name_overrides);
-        assert_eq!(row.explicit, before.explicit);
+        assert_eq!(
+            row.stored_explicit_for_test().authored_for_assertion(),
+            before.stored_explicit_for_test().authored_for_assertion()
+        );
         assert_eq!(row.protected, before.protected);
     }
 
@@ -5152,7 +5185,9 @@ mod apply_state_save_tests {
             assert_eq!(stored.len(), 2);
             assert_eq!(stored[0]["port"], 443);
             assert_eq!(stored[1]["port"], 80);
-            let ExplicitFields::Struct { children } = &row.explicit else {
+            let ExplicitFields::Struct { children } =
+                &row.stored_explicit_for_test().authored_for_assertion()
+            else {
                 panic!("expected root Struct");
             };
             let ExplicitFields::ListElements { elements } = &children["rules"] else {

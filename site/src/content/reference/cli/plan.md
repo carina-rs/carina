@@ -54,7 +54,7 @@ It retains typed secret expressions and the required source identity. It stores
 the source path as an absolute locator, preserving symlinks, so apply can reload
 the project from another working directory and reject a retargeted source alias.
 It retains lifecycle directive values, per-element loop expressions, complete
-resolved dependency addresses. Full-state reads accept v21 only; see
+resolved dependency addresses. Full-state reads accept v22 and convert v21 on read; see
 [State format upgrades](/guides/state-management/#state-format-upgrades) for
 rewriting older state.
 Older saved plans are rejected; regenerate them with

@@ -98,7 +98,7 @@ impl Scenario {
             render(&output)
         );
         let state = self.read("carina.state.json");
-        assert_eq!(state["version"], 21);
+        assert_eq!(state["version"], 22);
         assert!(
             !state.to_string().contains("PendingPrefixName"),
             "{state:#}"

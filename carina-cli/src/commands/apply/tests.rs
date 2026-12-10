@@ -1,3 +1,4 @@
+use crate::test_support::StoredAuthoringAssertions;
 #[path = "tests/bootstrap_writeback.rs"]
 mod bootstrap_writeback;
 
@@ -22,7 +23,7 @@ use carina_core::schema::{
 use carina_core::test_utils::loopback::{ArmedLoopbackServer, LoopbackListener, read_http_request};
 use carina_state::{DeposedInstance, DeposedKey, NameOverride, ResourceState};
 use indexmap::IndexMap;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -37,6 +38,8 @@ mod provider_event_inventory;
 mod attribute_admission;
 #[path = "tests/cancellation_fixture.rs"]
 mod cancellation_fixture;
+#[path = "tests/removed_key_writeback.rs"]
+mod removed_key_writeback;
 #[path = "tests/storage_readiness.rs"]
 mod storage_readiness;
 
@@ -2954,6 +2957,13 @@ struct ApplyTimeReadShared {
     consumer_description: Arc<Mutex<Option<Value>>>,
     read_calls: Arc<AtomicUsize>,
     allow_internet_gateway_updates: Arc<AtomicBool>,
+    // Measurement-only controls: existing fixtures keep their original responses.
+    include_internet_gateway_description: Arc<AtomicBool>,
+    allow_internet_gateway_deletes: Arc<AtomicBool>,
+    create_response_defaults: Arc<Mutex<BTreeMap<String, Value>>>,
+    update_response_defaults: Arc<Mutex<BTreeMap<String, Value>>>,
+    read_response_defaults: Arc<Mutex<BTreeMap<String, Value>>>,
+    update_patches: Arc<Mutex<Vec<Vec<PatchOp>>>>,
 }
 
 struct ApplyTimeReadFactory {
@@ -3057,6 +3067,63 @@ impl ProviderFactory for ApplyTimeReadFactory {
                     .as_data_source(),
                 PatternResourceSchema::new("ec2.InternetGateway")
                     .attribute(
+                        PatternAttributeSchema::optional(
+                            "replacement_token",
+                            PatternAttributeType::string(),
+                        )
+                        .create_only()
+                        .build(),
+                    )
+                    .attribute(
+                        PatternAttributeSchema::optional(
+                            "policy_document",
+                            PatternAttributeType::struct_(
+                                "MeasurementPolicyDocument",
+                                vec![
+                                    PatternStructField::optional(
+                                        "version",
+                                        PatternAttributeType::string(),
+                                    )
+                                    .build(),
+                                    PatternStructField::optional(
+                                        "statement",
+                                        PatternAttributeType::list(PatternAttributeType::struct_(
+                                            "MeasurementPolicyStatement",
+                                            vec![
+                                                PatternStructField::optional(
+                                                    "effect",
+                                                    PatternAttributeType::string(),
+                                                )
+                                                .build(),
+                                                PatternStructField::optional(
+                                                    "principal",
+                                                    PatternAttributeType::string(),
+                                                )
+                                                .build(),
+                                                PatternStructField::optional(
+                                                    "action",
+                                                    PatternAttributeType::list(
+                                                        PatternAttributeType::string(),
+                                                    ),
+                                                )
+                                                .build(),
+                                                PatternStructField::optional(
+                                                    "resource",
+                                                    PatternAttributeType::list(
+                                                        PatternAttributeType::string(),
+                                                    ),
+                                                )
+                                                .build(),
+                                            ],
+                                        )),
+                                    )
+                                    .build(),
+                                ],
+                            ),
+                        )
+                        .build(),
+                    )
+                    .attribute(
                         PatternAttributeSchema::optional("name", PatternAttributeType::string())
                             .build(),
                     )
@@ -3120,7 +3187,21 @@ impl ProviderFactory for ApplyTimeReadFactory {
         };
         schema_drafts
             .into_iter()
-            .map(|schema| {
+            .map(|mut schema| {
+                if schema.resource_type() == "ec2.InternetGateway"
+                    && self
+                        .shared
+                        .include_internet_gateway_description
+                        .load(Ordering::SeqCst)
+                {
+                    schema = schema.attribute(
+                        PatternAttributeSchema::optional(
+                            "description",
+                            PatternAttributeType::string(),
+                        )
+                        .build(),
+                    );
+                }
                 schema
                     .validate()
                     .expect("factory test schema must be valid")
@@ -3684,6 +3765,9 @@ impl Provider for ApplyTimeReadProvider {
                     attrs
                         .entry("tags".to_string())
                         .or_insert_with(|| Value::Concrete(ConcreteValue::Map(IndexMap::new())));
+                    for (key, value) in shared.read_response_defaults.lock().unwrap().iter() {
+                        attrs.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
                 }
                 Ok(fixture_read_outcome(
                     State::<carina_core::resource::NoPlaceholder>::existing(id, attrs)
@@ -3757,6 +3841,11 @@ impl Provider for ApplyTimeReadProvider {
                     .entry("max_session_duration".to_string())
                     .or_insert_with(|| Value::Concrete(ConcreteValue::Int(3600)));
             }
+            if id.resource_type == "ec2.InternetGateway" {
+                for (key, value) in shared.create_response_defaults.lock().unwrap().iter() {
+                    attrs.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
             if id.identity_str().expect("resolved identity") == "consumer" {
                 *shared.consumer_description.lock().unwrap() = attrs.get("description").cloned();
             }
@@ -3794,6 +3883,11 @@ impl Provider for ApplyTimeReadProvider {
             let supports_update = id.resource_type == "ec2.NatGateway"
                 || (id.resource_type == "ec2.InternetGateway"
                     && shared.allow_internet_gateway_updates.load(Ordering::SeqCst));
+            shared
+                .update_patches
+                .lock()
+                .unwrap()
+                .push(request.patch().ops.clone());
             if !supports_update {
                 return Err(ProviderError::internal("unexpected update").for_resource(id));
             }
@@ -3827,6 +3921,23 @@ impl Provider for ApplyTimeReadProvider {
                     }
                 }
             }
+            if id.resource_type == "ec2.InternetGateway" {
+                for (key, value) in shared.update_response_defaults.lock().unwrap().iter() {
+                    let returned = attrs.entry(key.clone()).or_insert_with(|| value.clone());
+                    // Opt-in defaults also fill missing fields of a returned struct.
+                    if let (
+                        Value::Concrete(ConcreteValue::Map(returned)),
+                        Value::Concrete(ConcreteValue::Map(defaults)),
+                    ) = (returned, value)
+                    {
+                        for (field, default) in defaults {
+                            returned
+                                .entry(field.clone())
+                                .or_insert_with(|| default.clone());
+                        }
+                    }
+                }
+            }
             shared.created_roles.lock().unwrap().insert(
                 id.identity_str().expect("resolved identity").to_string(),
                 attrs.clone(),
@@ -3843,7 +3954,23 @@ impl Provider for ApplyTimeReadProvider {
     ) -> BoxFuture<'_, ProviderResult<()>> {
         let id = attempt.id();
         let id = id.clone();
-        Box::pin(async move { Err(ProviderError::internal("unexpected delete").for_resource(id)) })
+        let shared = self.shared.clone();
+        Box::pin(async move {
+            if id.resource_type == "ec2.InternetGateway"
+                && shared.allow_internet_gateway_deletes.load(Ordering::SeqCst)
+            {
+                let identity = id.identity_str().expect("resolved identity");
+                shared.created_roles.lock().unwrap().remove(identity);
+                shared
+                    .operations
+                    .lock()
+                    .unwrap()
+                    .push(format!("delete:{identity}"));
+                Ok(())
+            } else {
+                Err(ProviderError::internal("unexpected delete").for_resource(id))
+            }
+        })
     }
 
     fn required_permissions(
@@ -6452,9 +6579,15 @@ let igw = mock.ec2.InternetGateway {{{tags}
             .expect("failed update must retain the IGW row"),
     )
     .expect("IGW row must serialize");
-    assert!(
-        row["explicit"]["children"].get("tags").is_some(),
-        "failed update must retain the still-live pending tags removal: {row:#?}"
+    assert_eq!(
+        row["explicit"],
+        serde_json::json!({"kind": "struct", "children": {"name": {"kind": "leaf"}}}),
+        "failed update must rebuild explicit without the removed tags: {row:#?}"
+    );
+    assert_eq!(
+        row["pending_removals"],
+        serde_json::json!([["tags"]]),
+        "failed update must retain the still-live tags removal separately: {row:#?}"
     );
 
     let (parsed, unresolved_parsed) = load();
@@ -6658,11 +6791,25 @@ async fn assert_failed_nested_pending_removal_is_replanned(
     )
     .expect("IGW row must serialize");
     match case {
-        NestedPendingRemovalCase::StructAttribute => assert_eq!(
-            row["current"]["attributes"]["settings"]["description"],
-            serde_json::json!("web"),
-            "the failed provider update must leave the nested struct field live"
-        ),
+        NestedPendingRemovalCase::StructAttribute => {
+            assert_eq!(
+                row["current"]["attributes"]["settings"]["description"],
+                serde_json::json!("web"),
+                "the failed provider update must leave the nested struct field live"
+            );
+            assert_eq!(
+                row["explicit"]["children"]["settings"],
+                serde_json::json!({
+                    "kind": "struct", "children": {"enabled": {"kind": "leaf"}}
+                }),
+                "the removed struct child must be omitted from explicit"
+            );
+            assert_eq!(
+                row["pending_removals"],
+                serde_json::json!([["settings", "description"]]),
+                "the failed nested removal must retain its exact pending path"
+            );
+        }
         NestedPendingRemovalCase::ListElement | NestedPendingRemovalCase::DuplicateListElement => {
             assert_eq!(
                 row["current"]["attributes"]["rules"][0]["description"],
@@ -6674,9 +6821,20 @@ async fn assert_failed_nested_pending_removal_is_replanned(
 
     if complete_retry {
         assert_eq!(
-            row["explicit"]["children"]["rules"]["kind"],
-            serde_json::json!("whole-value"),
-            "ambiguous carried list identity must fall back to whole-value authoring"
+            row["explicit"]["children"]["rules"],
+            serde_json::json!({
+                "kind": "list-elements",
+                "elements": [
+                    {"kind": "struct", "children": {"port": {"kind": "leaf"}}},
+                    {"kind": "struct", "children": {"port": {"kind": "leaf"}}}
+                ]
+            }),
+            "ambiguous carried list identity must preserve the authored record"
+        );
+        assert_eq!(
+            row["pending_removals"],
+            serde_json::json!([["rules", "description"]]),
+            "the ambiguous nested removal must remain pending without a list index"
         );
     }
 
@@ -6753,7 +6911,11 @@ async fn assert_failed_nested_pending_removal_is_replanned(
     assert_eq!(
         applied_row["explicit"]["children"]["rules"]["kind"],
         serde_json::json!("list-elements"),
-        "an Applied write must clear the whole-value fallback"
+        "an Applied write must rebuild the authored list record"
+    );
+    assert!(
+        applied_row.get("pending_removals").is_none(),
+        "an Applied write must clear the pending nested removal"
     );
 
     let (parsed, unresolved_parsed) = load();
@@ -8583,9 +8745,12 @@ fn build_state_after_apply_preserves_block_unique_name_attribute() {
     // Verify explicit tree includes "policies" (canonical name, not "policy")
     let carina_core::explicit::ExplicitFields::Struct {
         children: explicit_children,
-    } = &saved.explicit
+    } = &saved.stored_explicit_for_test().authored_for_assertion()
     else {
-        panic!("saved.explicit must be Struct, got: {:?}", saved.explicit);
+        panic!(
+            "saved.explicit must be Struct, got: {:?}",
+            saved.stored_explicit_for_test().authored_for_assertion()
+        );
     };
     assert!(
         explicit_children.contains_key("policies"),
@@ -8722,7 +8887,7 @@ fn block_unique_name_attribute_no_diff_when_hydrated() {
         &resolved(resource),
         &current,
         &saved,
-        Some(&prev_explicit),
+        Some(&crate::test_support::stored_authoring_fixture(prev_explicit.clone(), None).view()),
         Some(schema.as_schema()),
         &carina_core::differ::exact_comparison_schema_for_tests(),
         &carina_core::references::prepare_empty_for_tests(),
@@ -8850,11 +9015,11 @@ fn block_unique_name_attribute_state_roundtrip() {
     );
     let carina_core::explicit::ExplicitFields::Struct {
         children: explicit_children,
-    } = &saved_rs.explicit
+    } = &saved_rs.stored_explicit_for_test().authored_for_assertion()
     else {
         panic!(
             "saved_rs.explicit must be Struct, got: {:?}",
-            saved_rs.explicit
+            saved_rs.stored_explicit_for_test().authored_for_assertion()
         );
     };
     assert!(
@@ -9460,7 +9625,7 @@ fn resolve_exports_resolves_cross_file_resource_refs() {
     // Build a state file with a resource that has a binding and attributes
     let state = {
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 1,
             "lineage": "test",
@@ -9548,7 +9713,7 @@ fn resolve_exports_resolves_module_call_attribute_via_composition() {
 
     let state = {
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 1,
             "lineage": "test",
@@ -9671,7 +9836,7 @@ fn resolve_exports_resolves_chained_module_call_attribute_via_two_compositions()
 
     let state = {
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 1,
             "lineage": "test",
@@ -9850,7 +10015,7 @@ fn resolve_exports_picks_post_apply_role_arn_after_replace_3169() {
     // what `resolve_export_values_post_apply` sees as its `state` argument.
     let post_apply_state_file = {
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 2,
             "lineage": "test",
@@ -10041,7 +10206,7 @@ fn resolve_exports_resolves_data_source_attribute_after_apply_3266() {
     // to `state.resources`.
     let post_apply_state_file = {
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 2,
             "lineage": "test",

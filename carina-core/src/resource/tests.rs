@@ -1,5 +1,5 @@
 use super::*;
-use crate::explicit::ExplicitFields;
+use crate::explicit::ExplicitFieldsViewNode;
 use crate::parser::ParseErrorLeaf;
 use crate::parser::{RelativeBindingName, SourceSpan};
 use crate::schema::PatternResourceSchema;
@@ -312,7 +312,7 @@ fn expanded_value_deserialization_reports_typed_loop_placeholder_error() {
 fn merge_with_saved(
     desired: &Value,
     saved: SavedValueViews<'_>,
-    prior_explicit: &ExplicitFields,
+    prior_explicit: &ExplicitFieldsViewNode,
     attr_type: Option<&AttributeType>,
     defs: &std::collections::BTreeMap<String, AttributeType>,
 ) -> Value {
@@ -383,7 +383,7 @@ fn merge_lists(
     desired: &[Value],
     projected_saved: &[Value],
     raw_saved: &[Value],
-    prior_explicit: &ExplicitFields,
+    prior_explicit: &ExplicitFieldsViewNode,
     attr_type: Option<&AttributeType>,
     defs: &std::collections::BTreeMap<String, AttributeType>,
 ) -> Vec<Value> {
@@ -1545,7 +1545,7 @@ fn merge_with_saved_map_fills_extra_keys() {
     let merged = merge_with_saved(
         &desired,
         SavedValueViews::same(&(saved).to_snapshot()),
-        &ExplicitFields::Unrecorded,
+        &ExplicitFieldsViewNode::Unrecorded,
         None,
         crate::schema::empty_defs_for_schema_walks(),
     );
@@ -1580,7 +1580,7 @@ fn merge_with_saved_desired_wins() {
     let merged = merge_with_saved(
         &desired,
         SavedValueViews::same(&(saved).to_snapshot()),
-        &ExplicitFields::Unrecorded,
+        &ExplicitFieldsViewNode::Unrecorded,
         None,
         crate::schema::empty_defs_for_schema_walks(),
     );
@@ -1612,7 +1612,7 @@ fn merge_with_saved_list_of_maps() {
     let merged = merge_with_saved(
         &desired,
         SavedValueViews::same(&(saved).to_snapshot()),
-        &ExplicitFields::Unrecorded,
+        &ExplicitFieldsViewNode::Unrecorded,
         None,
         crate::schema::empty_defs_for_schema_walks(),
     );
@@ -1635,7 +1635,7 @@ fn merge_with_saved_non_map() {
     let merged = merge_with_saved(
         &desired,
         SavedValueViews::same(&(saved).to_snapshot()),
-        &ExplicitFields::Unrecorded,
+        &ExplicitFieldsViewNode::Unrecorded,
         None,
         crate::schema::empty_defs_for_schema_walks(),
     );
@@ -1649,7 +1649,7 @@ fn merge_with_saved_non_map() {
     let merged = merge_with_saved(
         &desired,
         SavedValueViews::same(&(saved).to_snapshot()),
-        &ExplicitFields::Unrecorded,
+        &ExplicitFieldsViewNode::Unrecorded,
         None,
         crate::schema::empty_defs_for_schema_walks(),
     );
@@ -1663,8 +1663,8 @@ fn merge_with_saved_does_not_reinject_authored_removed_key() {
         "web_acl_id".to_string(),
         Value::Concrete(ConcreteValue::String("arn:aws:wafv2:acl/test".into())),
     )])));
-    let prior = ExplicitFields::Struct {
-        children: HashMap::from([("web_acl_id".to_string(), ExplicitFields::Leaf)]),
+    let prior = ExplicitFieldsViewNode::Struct {
+        children: HashMap::from([("web_acl_id".to_string(), ExplicitFieldsViewNode::Leaf)]),
     };
 
     let merged = merge_with_saved(
@@ -1685,7 +1685,7 @@ fn merge_with_saved_reinjects_unauthored_saved_key() {
         "server_default".to_string(),
         Value::Concrete(ConcreteValue::Bool(false)),
     )])));
-    let prior = ExplicitFields::Struct {
+    let prior = ExplicitFieldsViewNode::Struct {
         children: HashMap::new(),
     };
 
@@ -1707,8 +1707,11 @@ fn merge_with_saved_reinjects_saved_key_with_unrecorded_child() {
         "previous_value".to_string(),
         Value::Concrete(ConcreteValue::Int(42)),
     )])));
-    let prior = ExplicitFields::Struct {
-        children: HashMap::from([("previous_value".to_string(), ExplicitFields::Unrecorded)]),
+    let prior = ExplicitFieldsViewNode::Struct {
+        children: HashMap::from([(
+            "previous_value".to_string(),
+            ExplicitFieldsViewNode::Unrecorded,
+        )]),
     };
 
     let merged = merge_with_saved(
@@ -1733,7 +1736,7 @@ fn merge_with_saved_unrecorded_reinjects_all_saved_keys() {
     let merged = merge_with_saved(
         &desired,
         SavedValueViews::same(&(saved).to_snapshot()),
-        &ExplicitFields::Unrecorded,
+        &ExplicitFieldsViewNode::Unrecorded,
         None,
         crate::schema::empty_defs_for_schema_walks(),
     );
@@ -1802,17 +1805,17 @@ fn merge_with_saved_applies_authoring_recursively_to_maps_and_lists() {
             )])),
         ),
     ])));
-    let prior = ExplicitFields::Struct {
+    let prior = ExplicitFieldsViewNode::Struct {
         children: HashMap::from([
             (
                 "settings".to_string(),
-                ExplicitFields::Struct {
+                ExplicitFieldsViewNode::Struct {
                     children: HashMap::from([(
                         "nested".to_string(),
-                        ExplicitFields::Struct {
+                        ExplicitFieldsViewNode::Struct {
                             children: HashMap::from([
-                                ("kept".to_string(), ExplicitFields::Leaf),
-                                ("removed".to_string(), ExplicitFields::Leaf),
+                                ("kept".to_string(), ExplicitFieldsViewNode::Leaf),
+                                ("removed".to_string(), ExplicitFieldsViewNode::Leaf),
                             ]),
                         },
                     )]),
@@ -1820,11 +1823,11 @@ fn merge_with_saved_applies_authoring_recursively_to_maps_and_lists() {
             ),
             (
                 "items".to_string(),
-                ExplicitFields::List {
-                    element: Box::new(ExplicitFields::Struct {
+                ExplicitFieldsViewNode::List {
+                    element: Box::new(ExplicitFieldsViewNode::Struct {
                         children: HashMap::from([
-                            ("name".to_string(), ExplicitFields::Leaf),
-                            ("removed".to_string(), ExplicitFields::Leaf),
+                            ("name".to_string(), ExplicitFieldsViewNode::Leaf),
+                            ("removed".to_string(), ExplicitFieldsViewNode::Leaf),
                         ]),
                     }),
                 },
@@ -1907,11 +1910,11 @@ fn merge_with_saved_does_not_apply_union_authoring_to_individual_list_elements()
             ),
         ]))),
     ]));
-    let prior = ExplicitFields::List {
-        element: Box::new(ExplicitFields::Struct {
+    let prior = ExplicitFieldsViewNode::List {
+        element: Box::new(ExplicitFieldsViewNode::Struct {
             children: HashMap::from([
-                ("port".to_string(), ExplicitFields::Leaf),
-                ("description".to_string(), ExplicitFields::Leaf),
+                ("port".to_string(), ExplicitFieldsViewNode::Leaf),
+                ("description".to_string(), ExplicitFieldsViewNode::Leaf),
             ]),
         }),
     };
@@ -1942,14 +1945,14 @@ fn merge_with_saved_list_elements_drops_only_paired_authored_field_in_both_paths
         }
         Value::Concrete(ConcreteValue::Map(fields))
     };
-    let authored = |description| ExplicitFields::Struct {
+    let authored = |description| ExplicitFieldsViewNode::Struct {
         children: if description {
             HashMap::from([
-                ("port".to_string(), ExplicitFields::Leaf),
-                ("description".to_string(), ExplicitFields::Leaf),
+                ("port".to_string(), ExplicitFieldsViewNode::Leaf),
+                ("description".to_string(), ExplicitFieldsViewNode::Leaf),
             ])
         } else {
-            HashMap::from([("port".to_string(), ExplicitFields::Leaf)])
+            HashMap::from([("port".to_string(), ExplicitFieldsViewNode::Leaf)])
         },
     };
 
@@ -1963,7 +1966,7 @@ fn merge_with_saved_list_elements_drops_only_paired_authored_field_in_both_paths
             saved.push(rule(port, None));
             elements.push(authored(false));
         }
-        let prior = ExplicitFields::ListElements { elements };
+        let prior = ExplicitFieldsViewNode::ListElements { elements };
 
         let merged = merge_with_saved(
             &Value::Concrete(ConcreteValue::List(desired.clone())),
@@ -2007,15 +2010,18 @@ fn merge_with_saved_requires_raw_projected_corroboration_in_both_pairing_paths()
         }
         Value::Concrete(ConcreteValue::Map(fields))
     };
-    let authored_rule = ExplicitFields::Struct {
+    let authored_rule = ExplicitFieldsViewNode::Struct {
         children: HashMap::from([
             (
                 "cfg".to_string(),
-                ExplicitFields::Struct {
-                    children: HashMap::from([("retries".to_string(), ExplicitFields::Leaf)]),
+                ExplicitFieldsViewNode::Struct {
+                    children: HashMap::from([(
+                        "retries".to_string(),
+                        ExplicitFieldsViewNode::Leaf,
+                    )]),
                 },
             ),
-            ("desc".to_string(), ExplicitFields::Leaf),
+            ("desc".to_string(), ExplicitFieldsViewNode::Leaf),
         ]),
     };
 
@@ -2023,7 +2029,7 @@ fn merge_with_saved_requires_raw_projected_corroboration_in_both_pairing_paths()
         let mut desired = vec![rule(false, false), rule(true, false)];
         let mut projected_saved = vec![rule(true, false), rule(true, false)];
         let mut raw_saved = vec![rule(true, true), rule(true, true)];
-        let mut elements = vec![authored_rule.clone(), ExplicitFields::Unrecorded];
+        let mut elements = vec![authored_rule.clone(), ExplicitFieldsViewNode::Unrecorded];
         for offset in 0..saved_len - 2 {
             let filler = Value::Concrete(ConcreteValue::Map(IndexMap::from([(
                 "id".to_string(),
@@ -2032,8 +2038,8 @@ fn merge_with_saved_requires_raw_projected_corroboration_in_both_pairing_paths()
             desired.push(filler.clone());
             projected_saved.push(filler.clone());
             raw_saved.push(filler);
-            elements.push(ExplicitFields::Struct {
-                children: HashMap::from([("id".to_string(), ExplicitFields::Leaf)]),
+            elements.push(ExplicitFieldsViewNode::Struct {
+                children: HashMap::from([("id".to_string(), ExplicitFieldsViewNode::Leaf)]),
             });
         }
 
@@ -2058,7 +2064,7 @@ fn merge_with_saved_requires_raw_projected_corroboration_in_both_pairing_paths()
         let merged = merge_with_saved(
             &desired,
             SavedValueViews::new(&projected_saved.to_snapshot(), &raw_saved.to_snapshot()),
-            &ExplicitFields::ListElements { elements },
+            &ExplicitFieldsViewNode::ListElements { elements },
             None,
             crate::schema::empty_defs_for_schema_walks(),
         );
@@ -2731,11 +2737,11 @@ fn merge_with_saved_malformed_list_elements_length_uses_conservative_full_merge(
             ),
         ]))),
     ]));
-    let malformed = ExplicitFields::ListElements {
-        elements: vec![ExplicitFields::Struct {
+    let malformed = ExplicitFieldsViewNode::ListElements {
+        elements: vec![ExplicitFieldsViewNode::Struct {
             children: HashMap::from([
-                ("port".to_string(), ExplicitFields::Leaf),
-                ("description".to_string(), ExplicitFields::Leaf),
+                ("port".to_string(), ExplicitFieldsViewNode::Leaf),
+                ("description".to_string(), ExplicitFieldsViewNode::Leaf),
             ]),
         }],
     };
@@ -2950,7 +2956,7 @@ fn merge_lists_large_list_correctness() {
         &desired,
         &saved,
         &saved,
-        &ExplicitFields::Unrecorded,
+        &ExplicitFieldsViewNode::Unrecorded,
         None,
         crate::schema::empty_defs_for_schema_walks(),
     );

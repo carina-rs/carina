@@ -1,3 +1,4 @@
+use crate::test_support::StoredAuthoringAssertions;
 use carina_core::schema::{
     PatternAttributeSchema, PatternAttributeType, PatternResourceSchema, PatternStructField,
 };
@@ -3635,11 +3636,15 @@ fn import_effect_preserves_resource_metadata_in_state() {
     );
     let carina_core::explicit::ExplicitFields::Struct {
         children: explicit_children,
-    } = &saved_resource.explicit
+    } = &saved_resource
+        .stored_explicit_for_test()
+        .authored_for_assertion()
     else {
         panic!(
             "saved_resource.explicit must be Struct, got: {:?}",
-            saved_resource.explicit
+            saved_resource
+                .stored_explicit_for_test()
+                .authored_for_assertion()
         );
     };
     assert!(

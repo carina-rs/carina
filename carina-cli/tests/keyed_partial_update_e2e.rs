@@ -192,6 +192,34 @@ fn keyed_partial_update_release_is_state_only_and_converges() {
     assert_eq!(scenario.mock_value("b").as_deref(), Some("2"));
 }
 
+// The plan/apply outcome for this input is undecided (carina#4699); only the state save and the absence of lingering pending removals are pinned here.
+#[test]
+fn removing_a_keyed_attribute_saves_state_without_lingering_pending_removals() {
+    let scenario = Scenario::new();
+    scenario.write_items(&[("a", "1"), ("b", "2")]);
+    scenario.apply();
+
+    // With no blocks, main.crn omits target_group_attributes entirely.
+    scenario.write_items(&[]);
+    for step in 2..=3 {
+        scenario.apply();
+        let state: JsonValue = serde_json::from_slice(
+            &fs::read(scenario.project.join("carina.state.json")).expect("read saved state"),
+        )
+        .expect("parse saved state");
+        let row = state["resources"]
+            .as_array()
+            .expect("saved resources")
+            .iter()
+            .find(|row| row["resource_type"] == "test.keyed_partial_update_list")
+            .expect("saved keyed partial-update resource");
+        assert!(
+            row.get("pending_removals").is_none(),
+            "pending removals must not linger after apply step {step}: {row:#}"
+        );
+    }
+}
+
 #[test]
 fn keyed_partial_update_release_and_update_sends_only_remaining_keys() {
     let scenario = Scenario::new();

@@ -138,7 +138,7 @@ impl Scenario {
             assert!(render(&text).contains("No changes."), "{}", render(&text));
         }
         let state = self.read("carina.state.json");
-        assert_eq!(state["version"], 21);
+        assert_eq!(state["version"], 22);
         assert!(!state.to_string().contains("Unknown"), "{state:#}");
         for row in state["resources"].as_array().unwrap() {
             assert!(row.get("name_overrides").is_none(), "{row:#}");

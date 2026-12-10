@@ -746,7 +746,7 @@ async fn attribute_child_with_deposed_name(saved: bool) {
     )
     .unwrap();
     child.binding = old.binding.clone();
-    child.explicit = old.explicit.clone();
+    child.set_stored_explicit_for_test(old.stored_explicit_for_test());
     child.dependency_bindings = old.dependency_bindings.clone();
     child.directives = old.directives.clone();
     child

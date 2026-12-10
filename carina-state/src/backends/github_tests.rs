@@ -1354,7 +1354,7 @@ async fn github_full_reads_reject_old_state_but_exports_have_independent_version
     crate::read_published_exports(&fake.backend())
         .await
         .unwrap();
-    value["version"] = json!(StateFile::CURRENT_VERSION - 1);
+    value["version"] = json!(20);
     let bytes = serde_json::to_vec(&value).unwrap();
     fake.put("state.json", bytes.clone());
     assert!(matches!(

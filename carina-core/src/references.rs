@@ -510,7 +510,7 @@ impl ReferencePreparation {
         current: &HashMap<ResourceId, PlanInputCurrent>,
         registry: &SchemaRegistry,
         saved: &LiftedSavedAttrs,
-        explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+        explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
         provider: &ProviderRouter,
     ) -> crate::differ::PlanComparisonResult<
         PreparedComparison<HashMap<ResourceId, crate::binding_index::ManagedBindingStability>>,
@@ -543,7 +543,7 @@ impl ReferencePreparation {
         current: &HashMap<ResourceId, PlanInputCurrent>,
         registry: &SchemaRegistry,
         saved: &LiftedSavedAttrs,
-        explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+        explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
         provider: &ProviderRouter,
     ) -> crate::differ::PlanComparisonResult<
         PreparedComparison<HashMap<ResourceId, crate::binding_index::ManagedBindingStability>>,
@@ -590,7 +590,7 @@ impl ReferencePreparation {
         directives: &HashMap<ResourceId, crate::resource::PersistedDirectives>,
         registry: &SchemaRegistry,
         saved: &LiftedSavedAttrs,
-        explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+        explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
         waits: &[crate::wait::ResolvedWaitBinding],
         unknown_imports: &HashSet<crate::effect::OutcomeUnknownImportReplacement>,
     ) -> crate::differ::PlanComparisonResult<PreparedComparison<crate::differ::PendingCascadePlan>>
@@ -644,7 +644,7 @@ impl ReferencePreparation {
         historical: crate::detail_rows::HistoricalDisplayAttributes,
         detail: crate::detail_rows::DetailLevel,
         registry: &SchemaRegistry,
-        explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+        explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
         provider: &ProviderRouter,
     ) -> crate::provider::HostResult<PreparedComparison<crate::detail_rows::PreparedPlanDisplay>>
     {
@@ -779,7 +779,7 @@ impl ReferencePreparation {
         directives: &HashMap<ResourceId, crate::resource::PersistedDirectives>,
         registry: &SchemaRegistry,
         saved: &LiftedSavedAttrs,
-        explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+        explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
         waits: &[crate::wait::ResolvedWaitBinding],
     ) -> crate::differ::PlanComparisonResult<PreparedComparison<crate::plan::Plan>> {
         validate_inputs(
@@ -965,7 +965,7 @@ impl<'run> RecordingSession<'run> {
         historical: crate::detail_rows::HistoricalDisplayAttributes,
         detail: crate::detail_rows::DetailLevel,
         registry: &SchemaRegistry,
-        explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+        explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
         provider: &ProviderRouter,
     ) -> ProvisionalComparison<
         'run,

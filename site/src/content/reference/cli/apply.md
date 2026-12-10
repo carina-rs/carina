@@ -68,8 +68,8 @@ history and dependency requirements so apply can
 revalidate replacement order against each target's schema. It also retains
 typed secret expressions, the absolute source locator and canonical source
 identity, resolved lifecycle directive values and per-element loop expressions,
-and carries complete resolved dependency addresses. State reads accept v21 only;
-see [State format upgrades](/guides/state-management/#state-format-upgrades) for
+and carries complete resolved dependency addresses. State reads accept v22 and
+convert v21 on read; see [State format upgrades](/guides/state-management/#state-format-upgrades) for
 rewriting older state. Older plans must be regenerated.
 
 Invalid condition literals, `require` messages, and wait operands are rejected

@@ -261,7 +261,7 @@ pub enum BackendError {
     #[error("{0}")]
     InvalidResourceIdentity(InvalidResourceIdentityError),
 
-    /// The state file predates the only supported format.
+    /// The state file predates the oldest readable format.
     #[error(
         "State file version {found} is older than supported version {supported}. Rewrite this state with carina v0.15.0 (`apply` or `state refresh`), then retry."
     )]

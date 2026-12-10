@@ -65,7 +65,7 @@ fn format_plan<D: crate::display::HistoricalDisplaySource + ?Sized>(
     moved_origins: &HashMap<ResourceId, ResourceId>,
     export_changes: &[crate::commands::plan::ExportChange],
     deferred_for_expressions: &[carina_core::parser::DeferredForExpression],
-    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFields>>,
+    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>>,
     expansion_trace: Option<&carina_core::resource::ExpansionTrace>,
 ) -> String {
     let deferred_for_expressions = crate::plan_summary::resolved_deferred_for_for_test(

@@ -197,7 +197,9 @@ fn server_added_list_elements_converge_after_apply_and_managed_refresh() {
         .first()
         .expect("applied state row")
         .clone();
-    let ExplicitFields::Struct { children } = &row.explicit else {
+    let ExplicitFields::Struct { children } =
+        &row.stored_explicit_for_test().authored_for_assertion()
+    else {
         panic!("expected resource Struct authoring record");
     };
     let ExplicitFields::ListElements { elements } = &children["target_group_attributes"] else {
@@ -214,7 +216,10 @@ fn server_added_list_elements_converge_after_apply_and_managed_refresh() {
 
     scenario.refresh();
     let refreshed = scenario.state();
-    let ExplicitFields::Struct { children } = &refreshed.resources()[0].explicit else {
+    let ExplicitFields::Struct { children } = &refreshed.resources()[0]
+        .stored_explicit_for_test()
+        .authored_for_assertion()
+    else {
         panic!("expected refreshed resource Struct authoring record");
     };
     assert!(matches!(
@@ -253,7 +258,10 @@ fn server_added_list_elements_show_authored_removal() {
     scenario.refresh();
 
     let refreshed = scenario.state();
-    let ExplicitFields::Struct { children } = &refreshed.resources()[0].explicit else {
+    let ExplicitFields::Struct { children } = &refreshed.resources()[0]
+        .stored_explicit_for_test()
+        .authored_for_assertion()
+    else {
         panic!("expected refreshed resource Struct authoring record");
     };
     let ExplicitFields::ListElements { elements } = &children["target_group_attributes"] else {
@@ -290,7 +298,9 @@ fn server_added_list_elements_keep_unmatched_out_of_band_addition_visible() {
 
     let refreshed = scenario.state();
     let row = &refreshed.resources()[0];
-    let ExplicitFields::Struct { children } = &row.explicit else {
+    let ExplicitFields::Struct { children } =
+        &row.stored_explicit_for_test().authored_for_assertion()
+    else {
         panic!("expected refreshed resource Struct authoring record");
     };
     let ExplicitFields::ListElements { elements } = &children["target_group_attributes"] else {
@@ -332,7 +342,9 @@ fn server_added_list_elements_saved_plan_update_carries_unsent_list_authoring() 
 
     let refreshed = scenario.state();
     let row = &refreshed.resources()[0];
-    let ExplicitFields::Struct { children } = &row.explicit else {
+    let ExplicitFields::Struct { children } =
+        &row.stored_explicit_for_test().authored_for_assertion()
+    else {
         panic!("expected refreshed resource Struct authoring record");
     };
     let ExplicitFields::ListElements { elements } = &children["target_group_attributes"] else {
@@ -382,4 +394,20 @@ fn server_added_list_elements_hide_uniquely_paired_default_value_drift() {
         text.contains("No changes. Infrastructure is up-to-date."),
         "a default element that still pairs uniquely by key stays hidden:\n{text}"
     );
+}
+
+/// Inspect the wire encoding in assertions without exporting a raw-record API.
+trait StoredAuthoringAssertions {
+    fn authored_for_assertion(&self) -> carina_core::explicit::ExplicitFields;
+}
+
+impl StoredAuthoringAssertions for carina_core::explicit::StoredExplicit {
+    fn authored_for_assertion(&self) -> carina_core::explicit::ExplicitFields {
+        let encoded = serde_json::to_value(self).unwrap();
+        encoded
+            .get("explicit")
+            .cloned()
+            .map(|value| serde_json::from_value(value).unwrap())
+            .unwrap_or_default()
+    }
 }

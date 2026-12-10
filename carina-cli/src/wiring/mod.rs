@@ -405,7 +405,7 @@ pub(crate) async fn prepare_plan_outcome(
     state_file: &carina_state::ObservedStateFile,
     schemas: &SchemaRegistry,
     input_types: &carina_core::input_rules::InputTypeContext,
-    explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     provider: &ProviderRouter,
 ) -> Result<PlanOutcome, AppError> {
     let plan = match plan.check_inputs_with_types(schemas, managed_current, input_types) {
@@ -507,7 +507,7 @@ pub struct PlanContext {
     /// Per-resource user-authoring trees lifted from the saved state.
     /// Forwarded to the display layer so server-side default fields the
     /// user never wrote do not surface in plan output (refs awscc#206).
-    pub prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    pub prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     /// Deferred-for loops still unresolved after the post-refresh
     /// expansion (carina#3132). The iterable is genuinely unknowable at
     /// plan time (e.g. depends on a not-yet-created resource); the loop
@@ -6076,7 +6076,7 @@ pub(crate) struct AddressedState {
     managed_current: HashMap<ResourceId, Current>,
     orphans: Orphans,
     saved_attrs: LiftedSavedAttrs,
-    prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     moved_pairs: ResolvedMovePairs,
 }
 
@@ -6391,7 +6391,7 @@ pub struct DeferredForExpansionPrelude<'state> {
     state_file: &'state Option<StateFile>,
     sorted_resources: Vec<Resource>,
     saved_attrs: LiftedSavedAttrs,
-    prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     wait_aliases: Vec<WaitAliasSpec>,
 }
 
@@ -6545,7 +6545,7 @@ impl<'state> DeferredForExpansionPrelude<'state> {
         &self.saved_attrs
     }
 
-    pub fn prev_explicit(&self) -> &HashMap<ResourceId, carina_core::explicit::ExplicitFields> {
+    pub fn prev_explicit(&self) -> &HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView> {
         &self.prev_explicit
     }
 
@@ -7215,7 +7215,7 @@ pub struct ManagedBindingStabilityContext<'a> {
     pub data_source_values: &'a DataSourceValues,
     pub schemas: &'a carina_core::schema::SchemaRegistry,
     pub saved_attrs: &'a LiftedSavedAttrs,
-    pub prev_explicit: &'a HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    pub prev_explicit: &'a HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
     pub wait_aliases: &'a [WaitAliasSpec],
     pub provider: &'a ProviderRouter,
@@ -7724,7 +7724,7 @@ pub(crate) struct PostExpansionArtifacts<R> {
     pub managed_current: HashMap<ResourceId, Current>,
     pub data_source_values: DataSourceValues,
     pub moved_origins: HashMap<ResourceId, ResourceId>,
-    pub prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    pub prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     pub wait_aliases: Vec<WaitAliasSpec>,
 }
 
@@ -8243,7 +8243,7 @@ async fn expand_same_config_deferred_for_target<E: Clone, T: DeferredExpansionTa
     data_source_values: &DataSourceValues,
     schemas: &carina_core::schema::SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
     wait_aliases: &[WaitAliasSpec],
     moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
@@ -8439,7 +8439,7 @@ pub(crate) fn expand_same_config_deferred_for<E: Clone>(
     data_source_values: &DataSourceValues,
     schemas: &SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
     wait_aliases: &[WaitAliasSpec],
     moved_targets: &HashSet<ResourceId>,
@@ -9350,7 +9350,7 @@ fn materialize_moved_states(
     color_mode: crate::output_style::ColorMode,
     managed_current: &mut HashMap<ResourceId, Current>,
     orphans: &mut Orphans,
-    prev_explicit: &mut HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    prev_explicit: &mut HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     saved_attrs: &mut LiftedSavedAttrs,
     state_blocks: &[StateBlock],
     state_file: &Option<StateFile>,
@@ -9369,7 +9369,7 @@ fn materialize_moved_states(
 fn materialize_moved_states_with_warning_sink(
     managed_current: &mut HashMap<ResourceId, Current>,
     orphans: &mut Orphans,
-    prev_explicit: &mut HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    prev_explicit: &mut HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     saved_attrs: &mut LiftedSavedAttrs,
     state_blocks: &[StateBlock],
     state_file: &Option<StateFile>,

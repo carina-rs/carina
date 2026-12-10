@@ -93,7 +93,7 @@ impl Scenario {
     }
     fn assert_records_removed(&self) {
         let state = self.state();
-        assert_eq!(state["version"], 21);
+        assert_eq!(state["version"], 22);
         for row in state["resources"].as_array().unwrap() {
             assert!(
                 row.get("name_overrides").is_none(),
