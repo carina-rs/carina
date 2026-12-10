@@ -140,14 +140,6 @@ enum Commands {
         /// Maximum concurrent provider operations
         #[arg(long, default_value_t = DEFAULT_PARALLELISM)]
         parallelism: NonZeroUsize,
-
-        /// Accept a state file that still uses the pre-Phase-5 name override
-        /// format. Without this flag, `carina apply` refuses to run against a
-        /// state file that has any name_overrides entry missing the recorded
-        /// original DSL value, to ensure the operator has reviewed the drift.
-        /// Run `carina plan` first to inspect, then re-run with this flag.
-        #[arg(long)]
-        accept_legacy_name_overrides: bool,
     },
     /// Destroy all resources defined in the configuration file
     Destroy {
@@ -513,7 +505,6 @@ async fn main() {
                     auto_approve,
                     lock,
                     parallelism,
-                    accept_legacy_name_overrides,
                 } => {
                     let runtime = inputs
                         .runtime(resolve_user_dirs()?)
@@ -528,7 +519,6 @@ async fn main() {
                                 auto_approve,
                                 lock,
                                 parallelism,
-                                accept_legacy_name_overrides,
                                 &provider_context,
                                 shutdown.clone(),
                             )
@@ -541,7 +531,6 @@ async fn main() {
                             auto_approve,
                             lock,
                             parallelism,
-                            accept_legacy_name_overrides,
                             &provider_context,
                             shutdown.clone(),
                         )
@@ -816,6 +805,10 @@ fn render_app_error(
                 exit_code: 1,
             }
         }
+        error::AppError::NameOverrideAdmission(error) => AppErrorRendering {
+            stderr: format!("{} {error}\n", "Error:".red(color_mode).bold(color_mode)),
+            exit_code: 1,
+        },
         error::AppError::PartialSuccess(message) => AppErrorRendering {
             stderr: format_error_lines(color_mode, message),
             exit_code: 2,
@@ -1629,26 +1622,16 @@ mod error_format_tests {
     }
 
     #[test]
-    fn saved_plan_apply_accepts_legacy_override_flag_after_plan_path() {
-        let cli = Cli::try_parse_from([
+    fn saved_plan_apply_rejects_the_removed_legacy_override_flag() {
+        let error = Cli::try_parse_from([
             "carina",
             "apply",
             "reviewed-plan.json",
             "--accept-legacy-name-overrides",
         ])
-        .expect("saved-plan apply should accept the legacy override flag");
-
-        match cli.command {
-            Commands::Apply {
-                path,
-                accept_legacy_name_overrides,
-                ..
-            } => {
-                assert_eq!(path, PathBuf::from("reviewed-plan.json"));
-                assert!(accept_legacy_name_overrides);
-            }
-            _ => panic!("expected apply command"),
-        }
+        .err()
+        .expect("removed flag must be rejected");
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]

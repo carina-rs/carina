@@ -5,12 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::effect::{
-    DeferredReplaceDelete, DeletedInstanceKey, Effect, NonEmptyDeletes, TemporaryName,
-};
+use crate::effect::{DeferredReplaceDelete, DeletedInstanceKey, Effect, NonEmptyDeletes};
 use crate::plan::{
     CreateBeforeDestroyError, ReplacementCannotCoexistError, SatisfiedWait,
-    SchemaNotRegisteredError,
+    SchemaNotRegisteredError, UnchangedUniqueNameError,
 };
 use crate::resource::{
     ConcreteValue, PlanValueKind, ResolvedResource, ResolvedResourceId, SnapshotValue, Value,
@@ -125,18 +123,15 @@ pub struct ReplacementRequest<T> {
     pub deletes: NonEmptyDeletes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     required_by: Option<Dependents>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    prepared_name: Option<TemporaryName>,
     #[serde(skip)]
-    naming: ReplacementNaming,
+    stage: ReplacementStage,
 }
 
-/// A continuation retains its original request name. Admission still checks
-/// permission to resend, but must not prepare another name for that operation.
+/// A continuation retains the request already issued to the provider.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
-enum ReplacementNaming {
+enum ReplacementStage {
     #[default]
-    Prepare,
+    New,
     Continuation,
 }
 impl<T> ReplacementRequest<T> {
@@ -145,8 +140,7 @@ impl<T> ReplacementRequest<T> {
             template: target,
             deletes: old_instances,
             required_by: None,
-            prepared_name: None,
-            naming: ReplacementNaming::Prepare,
+            stage: ReplacementStage::New,
         }
     }
     pub fn target(&self) -> &T {
@@ -174,13 +168,8 @@ impl<T> ReplacementRequest<T> {
             template: map(self.template),
             deletes: self.deletes,
             required_by: self.required_by,
-            prepared_name: self.prepared_name,
-            naming: self.naming,
+            stage: self.stage,
         }
-    }
-    pub(crate) fn with_prepared_name(mut self, name: Option<TemporaryName>) -> Self {
-        self.prepared_name = name;
-        self
     }
 }
 
@@ -188,7 +177,6 @@ impl<T> ReplacementRequest<T> {
 #[derive(Debug, Clone, PartialEq)]
 struct CreateFirst<T> {
     target: T,
-    temporary_name: Option<TemporaryName>,
 }
 #[derive(Debug, Clone, PartialEq)]
 enum Admitted<T> {
@@ -201,7 +189,7 @@ enum Admitted<T> {
 ///
 /// ```compile_fail,E0603
 /// use carina_core::replacement::CreateFirst;
-/// let witness = CreateFirst { target: (), temporary_name: None };
+/// let witness = CreateFirst { target: () };
 /// ```
 ///
 /// A caller cannot exchange a checked target for a different resource:
@@ -226,7 +214,7 @@ pub struct CheckedReplacement<T> {
     admitted: Admitted<T>,
     old_instances: NonEmptyDeletes,
     required_by: Option<Dependents>,
-    naming: ReplacementNaming,
+    stage: ReplacementStage,
 }
 impl<T> CheckedReplacement<T> {
     pub fn target(&self) -> &T {
@@ -241,23 +229,16 @@ impl<T> CheckedReplacement<T> {
     pub fn is_create_first(&self) -> bool {
         matches!(self.admitted, Admitted::CreateFirst(_))
     }
-    pub fn temporary_name(&self) -> Option<&TemporaryName> {
-        match &self.admitted {
-            Admitted::DeleteFirst(_) => None,
-            Admitted::CreateFirst(witness) => witness.temporary_name.as_ref(),
-        }
-    }
     pub fn into_request(self) -> ReplacementRequest<T> {
-        let (target, prepared_name) = match self.admitted {
-            Admitted::DeleteFirst(target) => (target, None),
-            Admitted::CreateFirst(witness) => (witness.target, witness.temporary_name),
+        let target = match self.admitted {
+            Admitted::DeleteFirst(target) => target,
+            Admitted::CreateFirst(witness) => witness.target,
         };
         ReplacementRequest {
             template: target,
             deletes: self.old_instances,
             required_by: self.required_by,
-            prepared_name,
-            naming: self.naming,
+            stage: self.stage,
         }
     }
     pub(crate) fn project_prior_explicit(
@@ -288,7 +269,7 @@ impl<S, P: PlanValueKind> CheckedReplacement<ResolvedResource<S, P>> {
                 Admitted::DeleteFirst(_) => ReplacementOrderKind::DeleteFirst,
                 Admitted::CreateFirst(_) => ReplacementOrderKind::CreateFirst,
             },
-            continuation: (self.naming == ReplacementNaming::Continuation)
+            continuation: (self.stage == ReplacementStage::Continuation)
                 .then_some(ContinuationOrder::Resend),
         }
     }
@@ -329,11 +310,10 @@ pub fn resolve_replacement<S: Clone, P: PlanValueKind>(
     registry: &SchemaRegistry,
 ) -> Result<CheckedReplacement<ResolvedResource<S, P>>, CreateBeforeDestroyError> {
     let ReplacementRequest {
-        template: target,
+        template: mut target,
         deletes: old_instances,
         required_by,
-        prepared_name,
-        naming,
+        stage,
     } = request;
     let admitted = if target.directives.create_before_destroy || required_by.is_some() {
         let schema = registry
@@ -350,26 +330,52 @@ pub fn resolve_replacement<S: Clone, P: PlanValueKind>(
                     .map(ToString::to_string)
                     .unwrap_or_else(|| target.id.identity_display().to_string()),
             })?;
-        let temporary_name = prepare_name(
-            &target,
-            &old_instances,
-            schema.as_schema(),
-            prepared_name.as_ref(),
-            naming,
-        )?;
-        // The target supplies authored directives to writeback. Promotion
-        // belongs to this checked owner's admitted order.
-        let mut resource = target.as_resource().clone();
-        if let Some(name) = &temporary_name {
-            resource.set_attr(
-                name.attribute.clone(),
-                Value::Concrete(ConcreteValue::String(name.temporary_value.clone().into())),
-            );
+        match &schema.as_schema().unique_name {
+            UniqueNameSpec::Coexisting => {}
+            UniqueNameSpec::Conflicting => {
+                return Err(ReplacementCannotCoexistError {
+                    resource_type: target.id.display_type(),
+                    resource_identity: target
+                        .binding
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| target.id.identity_display().to_string()),
+                }
+                .into());
+            }
+            UniqueNameSpec::Attribute(attribute) => {
+                if stage != ReplacementStage::Continuation
+                    && let Some(prefix) = target.prefixes.get(attribute)
+                {
+                    let pending = crate::resource::PendingPrefixName::new(prefix.clone().into());
+                    let mut resource = target.as_inner().clone();
+                    resource.set_attr(
+                        attribute,
+                        Value::Deferred(crate::resource::DeferredValue::Unknown(
+                            crate::resource::ApplyTimeUnknown::PendingPrefixName(pending),
+                        )),
+                    );
+                    target = target.replace_inner(resource);
+                }
+                if stage != ReplacementStage::Continuation
+                    && !target.prefixes.contains_key(attribute)
+                    && let Some(Value::Concrete(ConcreteValue::String(value))) =
+                        target.get_attr(attribute)
+                    && old_instances.iter().any(|old| {
+                        matches!(old.previous_attributes.get(attribute),
+                            Some(Value::Concrete(ConcreteValue::String(previous)))
+                                if previous.expose_plaintext() == value.expose_plaintext())
+                    })
+                {
+                    return Err(UnchangedUniqueNameError {
+                        attribute: attribute.clone(),
+                        value: value.clone().into_plaintext(),
+                    }
+                    .into());
+                }
+            }
         }
-        Admitted::CreateFirst(CreateFirst {
-            target: target.replace_inner(resource),
-            temporary_name,
-        })
+        Admitted::CreateFirst(CreateFirst { target })
     } else {
         Admitted::DeleteFirst(target)
     };
@@ -377,75 +383,8 @@ pub fn resolve_replacement<S: Clone, P: PlanValueKind>(
         admitted,
         old_instances,
         required_by,
-        naming,
+        stage,
     })
-}
-
-fn prepare_name<S, P: PlanValueKind>(
-    target: &ResolvedResource<S, P>,
-    old: &NonEmptyDeletes,
-    schema: &crate::schema::CompiledResourceSchema,
-    prepared: Option<&TemporaryName>,
-    naming: ReplacementNaming,
-) -> Result<Option<TemporaryName>, CreateBeforeDestroyError> {
-    let attribute = match &schema.unique_name {
-        UniqueNameSpec::Coexisting => return Ok(None),
-        UniqueNameSpec::Conflicting => {
-            return Err(ReplacementCannotCoexistError {
-                resource_type: target.id.display_type(),
-                resource_identity: target
-                    .binding
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| target.id.identity_display().to_string()),
-            }
-            .into());
-        }
-        UniqueNameSpec::Attribute(attribute) => attribute,
-    };
-    if naming == ReplacementNaming::Continuation {
-        return Ok(None);
-    }
-    if let Some(prepared) = prepared {
-        if prepared.attribute != *attribute
-            || target.prefixes.contains_key(attribute)
-            || prepared.original_value == prepared.temporary_value
-            || old.iter().any(|old| matches!(old.previous_attributes.get(attribute), Some(Value::Concrete(ConcreteValue::String(previous))) if previous.expose_plaintext() == prepared.temporary_value))
-            || !matches!(target.get_attr(attribute), Some(Value::Concrete(ConcreteValue::String(value))) if value.expose_plaintext() == prepared.temporary_value)
-        {
-            return Err(crate::plan::InvalidPreparedReplacementNameError {
-                resource_type: target.id.display_type(),
-                attribute: attribute.clone(),
-            }.into());
-        }
-        return Ok(Some(TemporaryName {
-            can_rename: schema
-                .attributes
-                .get(attribute)
-                .is_some_and(|attr| !attr.create_only),
-            ..prepared.clone()
-        }));
-    }
-    if target.prefixes.contains_key(attribute) {
-        return Ok(None);
-    }
-    let Some(Value::Concrete(ConcreteValue::String(original))) = target.get_attr(attribute) else {
-        return Ok(None);
-    };
-    if old.iter().all(|instance| matches!(instance.previous_attributes.get(attribute), Some(Value::Concrete(ConcreteValue::String(previous))) if previous.expose_plaintext() != original.expose_plaintext())) { return Ok(None); }
-    Ok(Some(TemporaryName {
-        attribute: attribute.clone(),
-        original_value: original.clone().into_plaintext(),
-        temporary_value: format!(
-            "{}-{}",
-            original.expose_plaintext(),
-            crate::identifier::generate_random_suffix()
-        ),
-        can_rename: schema
-            .attributes
-            .get(attribute)
-            .is_some_and(|attribute| !attribute.create_only),
-    }))
 }
 
 /// New consumers require coexistence independently of any old-generation cycle.
@@ -573,7 +512,7 @@ impl ReplacementAdmissionError {
 }
 
 /// Replacement endpoints and their scheduling proof are compiled together.
-/// Execution cannot retain a raw Create while using its prepared target's proof.
+/// Execution cannot retain a raw Create while using its checked target's proof.
 /// A replacement fragment is graph input, not a complete executable plan:
 ///
 /// ```compile_fail,E0599
@@ -591,7 +530,7 @@ impl ReplacementAdmissionError {
 /// ```compile_fail,E0624
 /// use carina_core::replacement::AdmittedReplacementEffects;
 /// fn detach(owner: AdmittedReplacementEffects) {
-///     let (effects, proof, _) = owner.into_parts();
+///     let (effects, proof) = owner.into_parts();
 /// }
 /// ```
 ///
@@ -608,19 +547,16 @@ pub struct AdmittedReplacementEffects<
 > {
     effects: Vec<Effect<S, P>>,
     scheduling: ReplacementScheduling,
-    temporary_names: PreparedReplacementNames,
     writeback: Vec<ReplacementWriteback>,
     satisfied_waits: Vec<SatisfiedWait>,
 }
-pub(crate) type PreparedReplacementNames = Vec<(crate::resource::ResourceId, TemporaryName)>;
 
-/// Unadmitted naming/history inputs survive independently of display rows.
+/// Historical generation snapshots survive independently of display rows.
 /// Historical values are keyed by the entire provider generation, never by
 /// the desired target or by the current row's address alone.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ReplacementInputs {
     pub(crate) old_instances: Vec<OldInstanceSnapshot>,
-    pub(crate) prepared_names: PreparedReplacementNames,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -631,7 +567,7 @@ pub(crate) struct OldInstanceSnapshot {
 
 impl ReplacementInputs {
     pub(crate) fn is_empty(&self) -> bool {
-        self.old_instances.is_empty() && self.prepared_names.is_empty()
+        self.old_instances.is_empty()
     }
 
     pub(crate) fn record_old(&mut self, old: &DeferredReplaceDelete) {
@@ -669,21 +605,13 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         registry: &SchemaRegistry,
         previous: impl Fn(&DeletedInstanceKey) -> BTreeMap<String, SnapshotValue>,
     ) -> Result<Self, ReplacementAdmissionError> {
-        Self::resolve_with_prepared_names(
-            effects,
-            registry,
-            previous,
-            &HashMap::new(),
-            &HashMap::new(),
-            &[],
-        )
+        Self::resolve_with_associations(effects, registry, previous, &HashMap::new(), &[])
     }
-    pub(crate) fn resolve_with_prepared_names(
+    pub(crate) fn resolve_with_associations(
         effects: &[Effect<S, P>],
         registry: &SchemaRegistry,
         previous: impl Fn(&DeletedInstanceKey) -> BTreeMap<String, SnapshotValue>,
         associations: &HashMap<ResolvedResourceId, HashSet<ResolvedResourceId>>,
-        prepared_names: &HashMap<ResolvedResourceId, TemporaryName>,
         satisfied_waits: &[SatisfiedWait],
     ) -> Result<Self, ReplacementAdmissionError> {
         Self::resolve_with_context(
@@ -691,7 +619,6 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
             registry,
             previous,
             associations,
-            prepared_names,
             &HashMap::new(),
             satisfied_waits,
         )
@@ -701,7 +628,6 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         registry: &SchemaRegistry,
         previous: impl Fn(&DeletedInstanceKey) -> BTreeMap<String, SnapshotValue>,
         associations: &HashMap<ResolvedResourceId, HashSet<ResolvedResourceId>>,
-        prepared_names: &HashMap<ResolvedResourceId, TemporaryName>,
         required: &CreateFirstRequirements,
         satisfied_waits: &[SatisfiedWait],
     ) -> Result<Self, ReplacementAdmissionError> {
@@ -739,7 +665,6 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         };
         let mut checked_replacements = Vec::new();
         let mut scheduling = ReplacementScheduling::default();
-        let mut temporary_names = Vec::new();
         let mut writeback = Vec::new();
         for index in 0..effects.len() {
             let target = match &effects[index] {
@@ -759,10 +684,9 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
                 .filter_map(|effect| effect.to_delete_payload(&previous))
                 .collect();
             if let Ok(old) = NonEmptyDeletes::try_new(old) {
-                let mut request = ReplacementRequest::new(target.clone(), old)
-                    .with_prepared_name(prepared_names.get(&target.resolved_id()).cloned());
+                let mut request = ReplacementRequest::new(target.clone(), old);
                 if matches!(&effects[index], Effect::ResumeCreate { .. }) {
-                    request.naming = ReplacementNaming::Continuation;
+                    request.stage = ReplacementStage::Continuation;
                 }
                 if let Some(dependent) = lineage.required_by(&target.resolved_id(), &requirements) {
                     request = request.require_create_first(dependent);
@@ -777,7 +701,6 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         let mut known = Self {
             effects: effects.clone(),
             scheduling: ReplacementScheduling::default(),
-            temporary_names: Vec::new(),
             writeback: Vec::new(),
             satisfied_waits: satisfied_waits.to_vec(),
         };
@@ -886,9 +809,6 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
             let Some(index) = index else {
                 continue;
             };
-            if let Some(name) = checked.temporary_name() {
-                temporary_names.push((checked.target().id.clone(), name.clone()));
-            }
             writeback.push(ReplacementWriteback::from_checked(&checked));
             match &mut effects[index] {
                 Effect::Create(target)
@@ -902,7 +822,6 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         let mut admitted = Self {
             effects,
             scheduling,
-            temporary_names,
             writeback,
             satisfied_waits: satisfied_waits.to_vec(),
         };
@@ -930,20 +849,15 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
     pub(super) fn from_compiled_parts(
         effects: Vec<Effect<S, P>>,
         scheduling: ReplacementScheduling,
-        temporary_names: PreparedReplacementNames,
         writeback: Vec<ReplacementWriteback>,
         satisfied_waits: Vec<SatisfiedWait>,
     ) -> Self {
         Self {
             effects,
             scheduling,
-            temporary_names,
             writeback,
             satisfied_waits,
         }
-    }
-    pub(crate) fn temporary_names(&self) -> &PreparedReplacementNames {
-        &self.temporary_names
     }
     pub(crate) fn with_materialized(
         &self,
@@ -988,17 +902,11 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
                     .extend(dependent.iter().cloned());
             }
         }
-        let names = self
-            .temporary_names
-            .iter()
-            .map(|(id, name)| (ResolvedResourceId::new(id.clone()), name.clone()))
-            .collect();
         Self::resolve_with_context(
             &effects,
             registry,
             |id| previous.get(id).cloned().unwrap_or_default(),
             &associations,
-            &names,
             &required,
             &self.satisfied_waits,
         )
@@ -1017,18 +925,8 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
     }
     pub(super) fn into_parts(
         self,
-    ) -> (
-        Vec<Effect<S, P>>,
-        ReplacementScheduling,
-        PreparedReplacementNames,
-        Vec<SatisfiedWait>,
-    ) {
-        (
-            self.effects,
-            self.scheduling,
-            self.temporary_names,
-            self.satisfied_waits,
-        )
+    ) -> (Vec<Effect<S, P>>, ReplacementScheduling, Vec<SatisfiedWait>) {
+        (self.effects, self.scheduling, self.satisfied_waits)
     }
 }
 
@@ -1130,7 +1028,6 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
             Self {
                 effects,
                 scheduling,
-                temporary_names: self.temporary_names,
                 writeback: self.writeback,
                 satisfied_waits: self.satisfied_waits,
             },
@@ -1515,6 +1412,214 @@ mod tests {
         ))
     }
 
+    #[test]
+    fn pending_prefix_rotation_only_changes_the_unique_name_on_fresh_create_first() {
+        for create_first in [false, true] {
+            let mut request = fixture(create_first);
+            let mut raw = request.template.as_inner().clone();
+            raw.prefixes.insert("name".into(), "a-".into());
+            raw.prefixes.insert("comment".into(), "other-".into());
+            raw.set_attr("comment", string("other-fixed"));
+            request.template = request.template.replace_inner(raw);
+            let checked =
+                resolve_replacement(request, &registry(UniqueNameSpec::Attribute("name".into())))
+                    .unwrap();
+            let target = checked.into_request().template;
+            let name = serde_json::to_value(target.get_attr("name").unwrap()).unwrap();
+            assert_eq!(
+                name,
+                if create_first {
+                    serde_json::json!({"Unknown":{"PendingPrefixName":{"prefix":"a-"}}})
+                } else {
+                    serde_json::json!({"String":"stable"})
+                }
+            );
+            assert_eq!(target.get_attr("comment"), Some(&string("other-fixed")));
+        }
+    }
+
+    #[test]
+    fn issue_4677_unchanged_plain_unique_name_is_a_typed_error() {
+        let schemas = registry(UniqueNameSpec::Attribute("name".into()));
+        let error: CreateBeforeDestroyError = resolve_replacement(fixture(true), &schemas)
+            .expect_err("an unchanged plain unique name cannot coexist");
+        assert!(
+            matches!(&error, CreateBeforeDestroyError::UnchangedUniqueName(cause) if cause.attribute == "name" && cause.value == "stable")
+        );
+        let wire = serde_json::to_value(&error).unwrap();
+        assert_eq!(wire["UnchangedUniqueName"]["attribute"], "name");
+        assert_eq!(wire["UnchangedUniqueName"]["value"], "stable");
+        let restored: CreateBeforeDestroyError = serde_json::from_value(wire).unwrap();
+        assert_eq!(restored, error);
+        let kind: crate::plan::PlanErrorKind = error.into();
+        assert_eq!(
+            serde_json::to_value(&kind).unwrap()["UnchangedUniqueName"]["value"],
+            "stable"
+        );
+        let error = crate::plan::PlanError::new(fixture(true).target().id.clone(), kind);
+        let rendered = error
+            .display_with_project_dir(std::path::Path::new("."))
+            .to_string();
+        assert_eq!(
+            rendered,
+            "test.Record.record must be replaced before it is deleted (create before destroy),\n  because create_before_destroy = true is set; but its \"name\" = \"stable\" is unique and the new\n  resource cannot be created with the same name while the old one still exists.\n  Write the name as a prefix so that each replacement gets a new name:\n      name_prefix = \"stable-\"\n  or change \"name\" in this same change."
+        );
+    }
+
+    #[test]
+    fn issue_4677_dependent_requirement_retains_the_e1_cause() {
+        let request = fixture(false).require_create_first(test_dependent("consumer"));
+        let error: CreateBeforeDestroyError = resolve_replacement(
+            request.clone(),
+            &registry(UniqueNameSpec::Attribute("name".into())),
+        )
+        .expect_err("an explicit false cannot suppress a dependent requirement");
+        let error = ReplacementAdmissionError {
+            resource_id: Box::new(request.target().id.clone()),
+            required_by: request.required_by().cloned(),
+            cause: error,
+        }
+        .into_plan_error();
+        let crate::plan::PlanErrorKind::CreateBeforeDestroyRequiredByDependent {
+            dependents,
+            cause,
+        } = &error.kind
+        else {
+            panic!("dependent requirement must retain its structured cause: {error:?}");
+        };
+        assert_eq!(dependents, request.required_by().unwrap());
+        assert_eq!(
+            serde_json::to_value(cause).unwrap()["UnchangedUniqueName"]["attribute"],
+            "name"
+        );
+        let restored: crate::plan::PlanError =
+            serde_json::from_value(serde_json::to_value(&error).unwrap()).unwrap();
+        assert_eq!(restored, error);
+        let rendered = error
+            .display_with_project_dir(std::path::Path::new("."))
+            .to_string();
+        assert!(
+            rendered.contains("because test.Consumer.consumer refers to it"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("create_before_destroy = true"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn issue_4677_any_live_generation_can_collide_with_a_plain_name() {
+        let mut request = fixture(true);
+        let mut deposed = request.deletes[0].clone();
+        deposed.generation = EffectGeneration::Deposed(crate::resource::DeposedKey::new_unique());
+        deposed.identifier = crate::effect::fixture_applied_identifier("deposed-stable");
+        request
+            .deletes
+            .iter_mut()
+            .next()
+            .unwrap()
+            .previous_attributes
+            .insert("name".into(), string("current"));
+        request.deletes =
+            NonEmptyDeletes::try_new(vec![request.deletes[0].clone(), deposed]).unwrap();
+        let error: CreateBeforeDestroyError =
+            resolve_replacement(request, &registry(UniqueNameSpec::Attribute("name".into())))
+                .expect_err("a deposed generation still owns its unique name");
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["UnchangedUniqueName"]["value"],
+            "stable"
+        );
+    }
+
+    #[test]
+    fn issue_4677_unique_attribute_other_than_name_is_reported() {
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert(
+            "",
+            PatternResourceSchema::new("test.Record")
+                .attribute(
+                    PatternAttributeSchema::optional(
+                        "external_name",
+                        PatternAttributeType::string(),
+                    )
+                    .create_only()
+                    .build(),
+                )
+                .with_unique_name_attribute("external_name")
+                .validate()
+                .unwrap(),
+        );
+        let mut request = fixture(true).map_target(|target| {
+            let mut resource = target.as_resource().clone();
+            resource.set_attr("external_name", string("external"));
+            target.replace_inner(resource)
+        });
+        request
+            .deletes
+            .iter_mut()
+            .next()
+            .unwrap()
+            .previous_attributes
+            .insert("external_name".into(), string("external"));
+        let error: CreateBeforeDestroyError = resolve_replacement(request, &schemas)
+            .expect_err("the schema's unique attribute controls E1");
+        let wire = serde_json::to_value(&error).unwrap();
+        assert_eq!(wire["UnchangedUniqueName"]["attribute"], "external_name");
+        assert!(
+            error
+                .to_string()
+                .contains("external_name_prefix = \"external-\"")
+        );
+    }
+
+    #[test]
+    fn issue_4677_delete_first_changed_plain_and_prefix_names_remain_admitted() {
+        let schemas = registry(UniqueNameSpec::Attribute("name".into()));
+        let checked = resolve_replacement(fixture(false), &schemas).unwrap();
+        assert!(!checked.is_create_first());
+        assert_eq!(checked.target().get_attr("name"), Some(&string("stable")));
+        for prefix in [false, true] {
+            let request = fixture(true).map_target(|target| {
+                let mut resource = target.as_resource().clone();
+                if prefix {
+                    resource.prefixes.insert("name".into(), "stable-".into());
+                } else {
+                    resource.set_attr("name", string("changed"));
+                }
+                target.replace_inner(resource)
+            });
+            let target = request.target().clone();
+            let checked = resolve_replacement(request, &schemas).unwrap();
+            assert!(checked.is_create_first());
+            let mut expected = serde_json::to_value(&target).unwrap();
+            if prefix {
+                expected["attributes"]["name"] = serde_json::json!({
+                    "Unknown": {"PendingPrefixName": {"prefix": "stable-"}}
+                });
+            }
+            assert_eq!(serde_json::to_value(checked.target()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn issue_4677_continuation_preserves_the_issued_plain_name() {
+        let mut request = fixture(true);
+        request.stage = ReplacementStage::Continuation;
+        let target = request.target().clone();
+        let checked =
+            resolve_replacement(request, &registry(UniqueNameSpec::Attribute("name".into())))
+                .unwrap();
+        assert!(checked.is_create_first());
+        assert_eq!(checked.target(), &target);
+        let checked = resolve_replacement(
+            checked.into_request(),
+            &registry(UniqueNameSpec::Attribute("name".into())),
+        )
+        .unwrap();
+        assert_eq!(checked.target(), &target);
+    }
+
     fn issue_4418_consumer(identity: &str, dependencies: &[ResolvedResourceId]) -> Effect {
         Effect::Create(ResolvedResource::from_resolved_parts(
             Resource::new(
@@ -1650,7 +1755,6 @@ mod tests {
             &schemas,
             |_| std::collections::BTreeMap::new(),
             &HashMap::new(),
-            &HashMap::new(),
             &required,
             &[],
         )
@@ -1744,7 +1848,6 @@ mod tests {
         let mut admitted = AdmittedReplacementEffects {
             effects,
             scheduling,
-            temporary_names: Vec::new(),
             writeback: Vec::new(),
             satisfied_waits: Vec::new(),
         };
@@ -1801,7 +1904,13 @@ mod tests {
             for authored in [false, true] {
                 let schemas = registry(class.clone());
                 let checked = resolve_replacement(
-                    fixture(authored).require_create_first(test_dependent("consumer")),
+                    fixture(authored)
+                        .map_target(|target| {
+                            let mut resource = target.as_resource().clone();
+                            resource.set_attr("name", string("new-name"));
+                            target.replace_inner(resource)
+                        })
+                        .require_create_first(test_dependent("consumer")),
                     &schemas,
                 )
                 .unwrap();
@@ -2014,50 +2123,62 @@ mod tests {
     #[test]
     fn review5_4283_moved_deposed_name_is_checked_without_rerouting_its_delete() {
         let schemas = registry(UniqueNameSpec::Attribute("name".into()));
-        let mut request = fixture(true);
-        request
-            .deletes
-            .iter_mut()
-            .next()
-            .unwrap()
-            .previous_attributes =
-            std::collections::BTreeMap::from([("name".into(), string("current-B"))]);
-        let mut deposed = request.deletes[0].clone();
-        deposed.id = ResolvedResourceId::with_provider_identity(
-            "",
-            "test.Record",
-            "source",
-            Some("source-route".into()),
-        );
-        deposed.generation = EffectGeneration::Deposed(crate::resource::DeposedKey::new_unique());
-        deposed.identifier = crate::effect::fixture_applied_identifier("source-deposed-A");
-        deposed.previous_attributes =
-            std::collections::BTreeMap::from([("name".into(), string("stable"))]);
-        let mut plan = crate::plan::Plan::new();
-        plan.add(Effect::Move {
-            from: deposed.id.clone(),
-            to: request.target().resolved_id(),
-            origin: None,
-        });
-        plan.add_delete(request.deletes[0].clone());
-        plan.add_delete(deposed.clone());
-        plan.add(Effect::Create(request.target().clone()));
-        plan.prepare_replacements(&schemas).unwrap();
-        let admitted = plan.admit_replacement_effects(&schemas).unwrap();
-        assert_eq!(admitted.writeback()[0].old_instances().len(), 2);
-        assert_eq!(admitted.writeback()[0].old_instances()[1], deposed);
-        let prepared = &admitted.temporary_names()[0].1;
-        assert_eq!(prepared.original_value, "stable");
-        assert_ne!(prepared.temporary_value, "stable");
-        assert_eq!(admitted.effects()[2], deposed.to_delete_effect());
-        let graph = admitted.dependency_analysis(std::iter::empty()).unwrap();
-        assert!(graph.deps_of(2).unwrap().contains(&3));
-        let wire: crate::plan::UnresolvedSavedPlan =
-            serde_json::from_value(serde_json::to_value(plan.to_snapshot()).unwrap()).unwrap();
-        let loaded = wire.resolve_with_schemas(&schemas).unwrap();
-        let loaded = loaded.admit_replacement_effects(&schemas).unwrap();
-        assert_eq!(loaded.writeback()[0].old_instances()[1], deposed);
-        assert_eq!(loaded.temporary_names(), admitted.temporary_names());
+        for collides in [true, false] {
+            let mut request = fixture(true).map_target(|target| {
+                let mut resource = target.as_resource().clone();
+                resource.set_attr("name", string(if collides { "stable" } else { "new-name" }));
+                target.replace_inner(resource)
+            });
+            request
+                .deletes
+                .iter_mut()
+                .next()
+                .unwrap()
+                .previous_attributes = BTreeMap::from([("name".into(), string("current-B"))]);
+            let mut deposed = request.deletes[0].clone();
+            deposed.id = ResolvedResourceId::with_provider_identity(
+                "",
+                "test.Record",
+                "source",
+                Some("source-route".into()),
+            );
+            deposed.generation =
+                EffectGeneration::Deposed(crate::resource::DeposedKey::new_unique());
+            deposed.identifier = crate::effect::fixture_applied_identifier("source-deposed-A");
+            deposed.previous_attributes = BTreeMap::from([("name".into(), string("stable"))]);
+            let mut plan = crate::plan::Plan::new();
+            plan.add(Effect::Move {
+                from: deposed.id.clone(),
+                to: request.target().resolved_id(),
+                origin: None,
+            });
+            plan.add_delete(request.deletes[0].clone());
+            plan.add_delete(deposed.clone());
+            plan.add(Effect::Create(request.target().clone()));
+            if collides {
+                let error = plan.prepare_replacements(&schemas).unwrap_err();
+                assert!(
+                    matches!(error.cause, CreateBeforeDestroyError::UnchangedUniqueName(ref cause) if cause.value == "stable")
+                );
+                continue;
+            }
+            plan.prepare_replacements(&schemas).unwrap();
+            let admitted = plan.admit_replacement_effects(&schemas).unwrap();
+            assert_eq!(admitted.writeback()[0].old_instances().len(), 2);
+            assert_eq!(admitted.writeback()[0].old_instances()[1], deposed);
+            assert_eq!(admitted.effects()[2], deposed.to_delete_effect());
+            let graph = admitted.dependency_analysis(std::iter::empty()).unwrap();
+            assert!(graph.deps_of(2).unwrap().contains(&3));
+            let wire: crate::plan::UnresolvedSavedPlan =
+                serde_json::from_value(serde_json::to_value(plan.to_snapshot()).unwrap()).unwrap();
+            let loaded = wire.resolve_with_schemas(&schemas).unwrap();
+            let loaded = loaded.admit_replacement_effects(&schemas).unwrap();
+            assert_eq!(loaded.writeback()[0].old_instances()[1], deposed);
+            assert_eq!(
+                loaded.effects()[3].resource_id(),
+                admitted.effects()[3].resource_id()
+            );
+        }
     }
 
     #[test]
@@ -2206,92 +2327,63 @@ mod tests {
     #[test]
     fn review4_4283_materialized_admission_uses_each_old_generations_snapshot() {
         let schemas = registry(UniqueNameSpec::Attribute("name".into()));
-        let mut request = fixture(true);
-        request
-            .deletes
-            .iter_mut()
-            .next()
-            .unwrap()
-            .previous_attributes =
-            std::collections::BTreeMap::from([("name".into(), string("current-B"))]);
-        let mut deposed = request.deletes[0].clone();
-        deposed.generation = EffectGeneration::Deposed(crate::resource::DeposedKey::new_unique());
-        deposed.identifier = crate::effect::fixture_applied_identifier("deposed-A");
-        deposed.previous_attributes =
-            std::collections::BTreeMap::from([("name".into(), string("stable"))]);
-        request.deletes =
-            NonEmptyDeletes::try_new(vec![request.deletes[0].clone(), deposed]).unwrap();
-        let effects: Vec<Effect> = request
-            .deletes
-            .iter()
-            .map(|old| old.to_delete_effect())
-            .collect();
-        let existing = AdmittedReplacementEffects::resolve(&effects, &schemas, |_| {
-            std::collections::BTreeMap::new()
-        })
-        .unwrap();
-        let admitted = existing
-            .with_materialized(
+        for collides in [true, false] {
+            let mut request = fixture(true).map_target(|target| {
+                let mut resource = target.as_resource().clone();
+                resource.set_attr("name", string(if collides { "stable" } else { "new-name" }));
+                target.replace_inner(resource)
+            });
+            request
+                .deletes
+                .iter_mut()
+                .next()
+                .unwrap()
+                .previous_attributes = BTreeMap::from([("name".into(), string("current-B"))]);
+            let mut deposed = request.deletes[0].clone();
+            deposed.generation =
+                EffectGeneration::Deposed(crate::resource::DeposedKey::new_unique());
+            deposed.identifier = crate::effect::fixture_applied_identifier("deposed-A");
+            deposed.previous_attributes = BTreeMap::from([("name".into(), string("stable"))]);
+            request.deletes =
+                NonEmptyDeletes::try_new(vec![request.deletes[0].clone(), deposed]).unwrap();
+            let effects: Vec<Effect> = request
+                .deletes
+                .iter()
+                .map(|old| old.to_delete_effect())
+                .collect();
+            let existing =
+                AdmittedReplacementEffects::resolve(&effects, &schemas, |_| BTreeMap::new())
+                    .unwrap();
+            let admitted = existing.with_materialized(
                 vec![Effect::Create(request.target().clone())],
                 vec![request],
                 &schemas,
-            )
-            .unwrap();
-        let replacement = &admitted.writeback()[0];
-        assert_eq!(
-            replacement.old_instances()[0].previous_attributes["name"],
-            string("current-B")
-        );
-        assert_eq!(
-            replacement.old_instances()[1].previous_attributes["name"],
-            string("stable")
-        );
-        let prepared = &admitted.temporary_names()[0].1;
-        assert_eq!(prepared.original_value, "stable");
-        assert_ne!(prepared.temporary_value, "stable");
-        let readmitted = admitted
-            .with_materialized(Vec::new(), Vec::new(), &schemas)
-            .unwrap();
-        assert_eq!(readmitted.temporary_names(), admitted.temporary_names());
-        assert_eq!(
-            readmitted.writeback()[0].old_instances(),
-            replacement.old_instances()
-        );
-    }
-
-    #[test]
-    fn review4_4283_recovery_prepared_name_survives_without_display_metadata() {
-        let schemas = registry(UniqueNameSpec::Attribute("name".into()));
-        let request = fixture(true);
-        let mut delete = request.deletes[0].to_delete_effect();
-        if let Effect::Delete { generation, .. } = &mut delete {
-            *generation = EffectGeneration::Deposed(crate::resource::DeposedKey::new_unique());
+            );
+            if collides {
+                assert!(
+                    matches!(admitted.unwrap_err().cause, CreateBeforeDestroyError::UnchangedUniqueName(ref cause) if cause.value == "stable")
+                );
+                continue;
+            }
+            let admitted = admitted.unwrap();
+            let replacement = &admitted.writeback()[0];
+            assert_eq!(
+                replacement.old_instances()[0].previous_attributes["name"],
+                string("current-B")
+            );
+            assert_eq!(
+                replacement.old_instances()[1].previous_attributes["name"],
+                string("stable")
+            );
+            let readmitted = admitted
+                .with_materialized(Vec::new(), Vec::new(), &schemas)
+                .unwrap();
+            assert_eq!(readmitted.effects(), admitted.effects());
+            assert_eq!(
+                readmitted.writeback()[0].old_instances(),
+                replacement.old_instances()
+            );
         }
-        let mut plan = crate::plan::Plan::new();
-        plan.add(delete);
-        plan.add(Effect::Create(request.target().clone()));
-        plan.prepare_replacements(&schemas).unwrap();
-        assert!(plan.replace_display_info().next().is_none());
-        let expected = plan.effects()[1].clone();
-        let original = plan.permanent_name_overrides[0].clone();
-        assert_eq!(original.original_value.as_deref(), Some("stable"));
-        plan.prepare_replacements(&schemas).unwrap();
-        assert_eq!(
-            plan.effects()[1],
-            expected,
-            "planning must reuse the prepared name"
-        );
-        let wire: crate::plan::UnresolvedSavedPlan =
-            serde_json::from_value(serde_json::to_value(&plan).unwrap()).unwrap();
-        let loaded = wire.resolve_with_schemas(&schemas).unwrap();
-        assert_eq!(
-            serde_json::to_value(&loaded.effects()[1]).unwrap(),
-            serde_json::to_value(&expected).unwrap()
-        );
-        assert_eq!(loaded.permanent_name_overrides, vec![original]);
-        let execution = loaded.admit_replacement_effects(&schemas).unwrap();
-        assert_eq!(execution.effects()[1], loaded.effects()[1]);
-        assert_eq!(execution.temporary_names()[0].1.original_value, "stable");
     }
 
     #[test]
@@ -2303,18 +2395,13 @@ mod tests {
             .iter_mut()
             .next()
             .unwrap()
-            .previous_attributes =
-            std::collections::BTreeMap::from([("name".into(), string("current-B"))]);
+            .previous_attributes = BTreeMap::from([("name".into(), string("current-B"))]);
         let mut deposed = request.deletes[0].clone();
         deposed.generation = EffectGeneration::Deposed(crate::resource::DeposedKey::new_unique());
         deposed.identifier = crate::effect::fixture_applied_identifier("deposed-A");
-        deposed.previous_attributes =
-            std::collections::BTreeMap::from([("name".into(), string("stable"))]);
+        deposed.previous_attributes = BTreeMap::from([("name".into(), string("stable"))]);
         let checked = resolve_replacement(request, &schemas).unwrap();
-        assert!(
-            checked.temporary_name().is_none(),
-            "A is distinct from current B"
-        );
+        assert_eq!(checked.target().get_attr("name"), Some(&string("stable")));
         let mut plan = crate::plan::Plan::new();
         plan.add_replacement(crate::plan::ReplacementGroup {
             replacement: checked,
@@ -2323,12 +2410,11 @@ mod tests {
             cascade_ref_hints: Vec::new(),
             consumer_updates: Default::default(),
         });
-        plan.add_delete(deposed.clone());
-        plan.prepare_replacements(&schemas).unwrap();
-        let admitted = plan.admit_replacement_effects(&schemas).unwrap();
-        assert_eq!(admitted.writeback()[0].old_instances()[1], deposed);
-        let expected = admitted.temporary_names().clone();
-        assert_eq!(expected[0].1.original_value, "stable");
+        plan.add_delete(deposed);
+        let error = plan.prepare_replacements(&schemas).unwrap_err();
+        assert!(
+            matches!(error.cause, CreateBeforeDestroyError::UnchangedUniqueName(ref cause) if cause.value == "stable")
+        );
         let dto = crate::plan::UnresolvedSavedPlan::from(crate::plan::SavedPlan::from(
             plan.to_snapshot(),
         ));
@@ -2338,33 +2424,9 @@ mod tests {
         .unwrap()
         .resolve_with_schemas(&schemas)
         .unwrap();
-        let readmitted = loaded.admit_replacement_effects(&schemas).unwrap();
-        assert_eq!(readmitted.temporary_names(), &expected);
-        assert_eq!(
-            readmitted.writeback()[0].old_instances(),
-            admitted.writeback()[0].old_instances()
-        );
-        let mut request = ReplacementRequest::new(
-            match &readmitted.effects()[0] {
-                Effect::Create(target) => target.clone(),
-                _ => panic!("expected create"),
-            },
-            readmitted.writeback()[0].old_instances().clone(),
-        )
-        .with_prepared_name(Some(expected[0].1.clone()));
-        request
-            .deletes
-            .iter_mut()
-            .nth(1)
-            .unwrap()
-            .previous_attributes
-            .insert("name".into(), string(&expected[0].1.temporary_value));
+        let error = loaded.admit_replacement_effects(&schemas).unwrap_err();
         assert!(
-            matches!(
-                resolve_replacement(request, &schemas),
-                Err(CreateBeforeDestroyError::InvalidPreparedReplacementName(_))
-            ),
-            "prepared names must be checked against the deposed generation too"
+            matches!(error.cause, CreateBeforeDestroyError::UnchangedUniqueName(ref cause) if cause.value == "stable")
         );
     }
 
@@ -2392,7 +2454,6 @@ mod tests {
             ))
             .unwrap();
         let checked = resolve_replacement(request, &schemas).unwrap();
-        assert!(checked.temporary_name().is_none());
         let mut plan = crate::plan::Plan::new();
         plan.add_replacement(crate::plan::ReplacementGroup {
             replacement: checked,
@@ -2420,7 +2481,6 @@ mod tests {
             serde_json::to_value(&loaded.effects()[0]).unwrap(),
             expected
         );
-        assert!(loaded.permanent_name_overrides.is_empty());
         let restored = crate::value::rehydrate_plan_historical_secrets_from_verified_states(
             &loaded,
             &guides,
@@ -2432,7 +2492,6 @@ mod tests {
             serde_json::to_value(&admitted.effects()[0]).unwrap(),
             expected
         );
-        assert!(admitted.permanent_name_overrides.is_empty());
     }
 
     #[test]
@@ -2520,52 +2579,52 @@ mod tests {
                     request = request.require_create_first(test_dependent("grandchild"));
                 }
                 let result = resolve_replacement(request, &registry(class.clone()));
-                if (explicit || dependent) && matches!(class, UniqueNameSpec::Conflicting) {
-                    assert!(matches!(
+                match (&class, explicit || dependent) {
+                    (UniqueNameSpec::Conflicting, true) => assert!(matches!(
                         result,
                         Err(CreateBeforeDestroyError::ReplacementCannotCoexist(_))
-                    ));
-                } else {
-                    let admitted = result.unwrap();
-                    assert_eq!(admitted.is_create_first(), explicit || dependent);
-                    assert_eq!(
-                        admitted.temporary_name().is_some(),
-                        (explicit || dependent) && matches!(class, UniqueNameSpec::Attribute(_))
-                    );
-                    assert_eq!(
-                        admitted.target().resolved_id(),
-                        admitted.old_instances()[0].id
-                    );
+                    )),
+                    (UniqueNameSpec::Attribute(_), true) => assert!(
+                        matches!(result, Err(CreateBeforeDestroyError::UnchangedUniqueName(ref cause)) if cause.attribute == "name" && cause.value == "stable")
+                    ),
+                    _ => {
+                        let admitted = result.unwrap();
+                        assert_eq!(admitted.is_create_first(), explicit || dependent);
+                        assert_eq!(
+                            admitted.target().resolved_id(),
+                            admitted.old_instances()[0].id
+                        );
+                        assert_eq!(admitted.target().get_attr("name"), Some(&string("stable")));
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn attribute_naming_preserves_changed_name_and_prefix_rules() {
+    fn attribute_admission_preserves_changed_name_and_prefix_rules() {
         let schemas = registry(UniqueNameSpec::Attribute("name".into()));
-        let request = fixture(true).map_target(|target| {
-            let mut resource = target.as_resource().clone();
-            resource.set_attr("name", string("already-distinct"));
-            target.replace_inner(resource)
-        });
-        assert!(
-            resolve_replacement(request, &schemas)
-                .unwrap()
-                .temporary_name()
-                .is_none()
-        );
-        let request = fixture(true).map_target(|target| {
-            let mut resource = target.as_resource().clone();
-            resource.prefixes.insert("name".into(), "prefix-".into());
-            target.replace_inner(resource)
-        });
-        assert!(
-            resolve_replacement(request, &schemas)
-                .unwrap()
-                .temporary_name()
-                .is_none()
-        );
+        for prefix in [false, true] {
+            let request = fixture(true).map_target(|target| {
+                let mut resource = target.as_resource().clone();
+                if prefix {
+                    resource.prefixes.insert("name".into(), "prefix-".into());
+                } else {
+                    resource.set_attr("name", string("already-distinct"));
+                }
+                target.replace_inner(resource)
+            });
+            let target = request.target().clone();
+            let checked = resolve_replacement(request, &schemas).unwrap();
+            assert!(checked.is_create_first());
+            let mut expected = serde_json::to_value(&target).unwrap();
+            if prefix {
+                expected["attributes"]["name"] = serde_json::json!({
+                    "Unknown": {"PendingPrefixName": {"prefix": "prefix-"}}
+                });
+            }
+            assert_eq!(serde_json::to_value(checked.target()).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -2605,8 +2664,30 @@ mod tests {
     }
 
     #[test]
-    fn raw_attribute_replacement_executes_the_prepared_target() {
+    fn raw_attribute_replacement_rejects_an_unchanged_plain_name() {
         let request = fixture(true);
+        let effects = vec![
+            Effect::Create(request.target().clone()),
+            request.old_instances()[0].to_delete_effect(),
+        ];
+        let error = AdmittedReplacementEffects::resolve(
+            &effects,
+            &registry(UniqueNameSpec::Attribute("name".into())),
+            |_| request.old_instances()[0].previous_attributes.clone(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error.cause, CreateBeforeDestroyError::UnchangedUniqueName(ref cause) if cause.attribute == "name" && cause.value == "stable")
+        );
+    }
+
+    #[test]
+    fn raw_attribute_replacement_executes_the_authored_changed_name() {
+        let request = fixture(true).map_target(|target| {
+            let mut resource = target.as_resource().clone();
+            resource.set_attr("name", string("authored-new"));
+            target.replace_inner(resource)
+        });
         let effects = vec![
             Effect::Create(request.target().clone()),
             request.old_instances()[0].to_delete_effect(),
@@ -2617,17 +2698,13 @@ mod tests {
             |_| request.old_instances()[0].previous_attributes.clone(),
         )
         .unwrap();
-        let (effects, scheduling, names, _) = admitted.into_parts();
+        let (effects, scheduling, _) = admitted.into_parts();
         let Effect::Create(target) = &effects[0] else {
             unreachable!()
         };
-        assert_ne!(target.get_attr("name"), request.target().get_attr("name"));
-        assert_eq!(names.len(), 1);
+        assert_eq!(target, request.target());
         assert!(scheduling.is_create_first(&target.id));
-        assert_eq!(
-            target.get_attr("name"),
-            Some(&string(&names[0].1.temporary_value))
-        );
+        assert_eq!(target.get_attr("name"), Some(&string("authored-new")));
     }
 
     #[test]
@@ -2785,7 +2862,6 @@ mod tests {
                 changed_create_only: crate::effect::ChangedCreateOnly::new(vec!["name".into()])
                     .unwrap(),
                 cascade_ref_hints: Vec::new(),
-                temporary_name: None,
                 previous_attributes: request.old_instances()[0].previous_attributes.clone(),
             });
         let saved: crate::plan::SavedPlan = plan.to_snapshot().into();
@@ -2799,16 +2875,35 @@ mod tests {
         ));
     }
     #[test]
-    fn review_4283_identity_proof_cannot_schedule_unprepared_attribute_create() {
+    fn review_4283_identity_proof_cannot_schedule_unadmitted_attribute_create() {
         let request = fixture(true);
         let effects = vec![
             Effect::Create(request.target().clone()),
             request.old_instances()[0].to_delete_effect(),
         ];
-        let admitted = AdmittedReplacementEffects::resolve(
+        let rejected = AdmittedReplacementEffects::resolve(
             &effects,
             &registry(UniqueNameSpec::Attribute("name".into())),
             |_| request.old_instances()[0].previous_attributes.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            rejected.cause,
+            CreateBeforeDestroyError::UnchangedUniqueName(_)
+        ));
+        let changed = request.clone().map_target(|target| {
+            let mut resource = target.as_resource().clone();
+            resource.set_attr("name", string("authored-new"));
+            target.replace_inner(resource)
+        });
+        let changed_effects = vec![
+            Effect::Create(changed.target().clone()),
+            changed.old_instances()[0].to_delete_effect(),
+        ];
+        let admitted = AdmittedReplacementEffects::resolve(
+            &changed_effects,
+            &registry(UniqueNameSpec::Attribute("name".into())),
+            |_| changed.old_instances()[0].previous_attributes.clone(),
         )
         .unwrap();
         let analysis =
@@ -2822,12 +2917,11 @@ mod tests {
             unreachable!()
         };
         assert_ne!(prepared.get_attr("name"), request.target().get_attr("name"));
+        assert_eq!(prepared.get_attr("name"), changed.target().get_attr("name"));
 
-        let checked = resolve_replacement(
-            request.clone(),
-            &registry(UniqueNameSpec::Attribute("name".into())),
-        )
-        .unwrap();
+        let checked =
+            resolve_replacement(changed, &registry(UniqueNameSpec::Attribute("name".into())))
+                .unwrap();
         let mut plan = crate::plan::Plan::new();
         plan.add(Effect::Remove {
             id: ResolvedResourceId::with_identity("test.Record", "unrelated"),
@@ -3034,7 +3128,7 @@ mod tests {
                 std::collections::BTreeMap::new()
             });
             if !reversed {
-                let (_, scheduling, _, _) = admission.unwrap().into_parts();
+                let (_, scheduling, _) = admission.unwrap().into_parts();
                 assert!(
                     !scheduling.is_create_first(b_id.as_inner()),
                     "acyclic historical dependencies do not require coexistence"
@@ -3045,7 +3139,7 @@ mod tests {
                     "historical delete edges require an impossible B create-first"
                 );
             } else {
-                let (effects, scheduling, _, satisfied_waits) = admission.unwrap().into_parts();
+                let (effects, scheduling, satisfied_waits) = admission.unwrap().into_parts();
                 assert!(
                     scheduling.is_create_first(b_id.as_inner()),
                     "B must be promoted before scheduling the reversed old/new dependency"
@@ -3053,7 +3147,6 @@ mod tests {
                 let graph = AdmittedReplacementEffects::from_compiled_parts(
                     effects.clone(),
                     scheduling,
-                    Vec::new(),
                     Vec::new(),
                     satisfied_waits,
                 )
@@ -3136,7 +3229,7 @@ mod tests {
         );
     }
     #[test]
-    fn review2_4283_readmission_preserves_prepared_name_without_prior_name() {
+    fn review2_4283_readmission_without_prior_name_does_not_invent_a_name() {
         let schemas = registry(UniqueNameSpec::Attribute("name".into()));
         for redacted in [false, true] {
             let mut request = fixture(true);
@@ -3170,13 +3263,10 @@ mod tests {
                     .insert("name".into(), value);
             }
             let checked = resolve_replacement(request, &schemas).unwrap();
-            let expected_name = checked.temporary_name().unwrap().clone();
+            let expected = checked.target().clone();
             let checked = resolve_replacement(checked.into_request(), &schemas).unwrap();
-            assert_eq!(
-                checked.temporary_name(),
-                Some(&expected_name),
-                "re-admission must retain the original DSL name and prepared suffix"
-            );
+            assert_eq!(checked.target(), &expected);
+            assert_eq!(checked.target().get_attr("name"), Some(&string("stable")));
             let mut plan = crate::plan::Plan::new();
             plan.add_replacement(crate::plan::ReplacementGroup {
                 replacement: checked,
@@ -3190,15 +3280,10 @@ mod tests {
                 serde_json::from_value(serde_json::to_value(&plan).unwrap()).unwrap();
             let loaded = wire.resolve_with_schemas(&schemas).unwrap();
             let prepared = loaded.admit_replacement_effects(&schemas).unwrap();
-            assert_eq!(prepared.temporary_names()[0].1, expected_name);
-            assert_eq!(
-                loaded.replace_display_info().next().unwrap().temporary_name,
-                Some(&expected_name)
-            );
-            assert_eq!(
-                loaded.permanent_name_overrides[0].original_value.as_deref(),
-                Some("stable")
-            );
+            let Effect::Create(target) = &prepared.effects()[0] else {
+                panic!("expected create");
+            };
+            assert_eq!(target.get_attr("name"), Some(&string("stable")));
         }
     }
 
@@ -3302,18 +3387,12 @@ mod tests {
             resource.get_attr("name"),
             Some(&string("already-issued-name"))
         );
-        assert!(
-            admitted.temporary_names().is_empty(),
-            "a continuation must not invent a name override"
-        );
         let mut plan = crate::plan::Plan::new();
         for effect in effects {
             plan.add(effect);
         }
         plan.prepare_replacements(&schemas).unwrap();
-        assert!(plan.permanent_name_overrides.is_empty());
         let readmitted = plan.admit_replacement_effects(&schemas).unwrap();
-        assert!(readmitted.temporary_names().is_empty());
         assert_eq!(readmitted.effects()[0], admitted.effects()[0]);
     }
 
@@ -3364,43 +3443,6 @@ mod tests {
                 .admit(&registry(UniqueNameSpec::Conflicting))
                 .is_err()
         );
-    }
-
-    #[test]
-    fn review2_4283_prepared_name_is_revalidated_against_target_and_class() {
-        let schemas = registry(UniqueNameSpec::Attribute("name".into()));
-        let checked = resolve_replacement(fixture(true), &schemas).unwrap();
-        assert!(
-            resolve_replacement(
-                checked.clone().into_request(),
-                &registry(UniqueNameSpec::Conflicting)
-            )
-            .is_err()
-        );
-        let mut colliding = checked.clone().into_request();
-        colliding
-            .deletes
-            .iter_mut()
-            .next()
-            .unwrap()
-            .previous_attributes
-            .insert(
-                "name".into(),
-                string(&checked.temporary_name().unwrap().temporary_value),
-            );
-        assert!(matches!(
-            resolve_replacement(colliding, &schemas),
-            Err(CreateBeforeDestroyError::InvalidPreparedReplacementName(_))
-        ));
-        let tampered = checked.into_request().map_target(|target| {
-            let mut resource = target.as_resource().clone();
-            resource.set_attr("name", string("changed-after-preparation"));
-            target.replace_inner(resource)
-        });
-        assert!(matches!(
-            resolve_replacement(tampered, &schemas),
-            Err(CreateBeforeDestroyError::InvalidPreparedReplacementName(_))
-        ));
     }
 
     #[test]

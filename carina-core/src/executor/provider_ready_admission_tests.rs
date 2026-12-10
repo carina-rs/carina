@@ -492,3 +492,36 @@ async fn apply_protected_paths_never_expose_secret_map_keys() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn fix1_pending_prefix_without_producer_provenance_is_rejected() {
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "test",
+        DraftSchema::new("Resource")
+            .attribute(AttributeSchema::required("name", AttributeType::string()).build())
+            .validate()
+            .unwrap(),
+    );
+    let pending: Value = serde_json::from_value(serde_json::json!({
+        "Unknown": { "PendingPrefixName": { "prefix": "a-" } }
+    }))
+    .unwrap();
+    let resource = Resource::with_provider("test", "Resource", "consumer", None)
+        .with_attribute("name", pending);
+    let bindings = ResolvedBindings::default();
+    let gate = ModuleConstraintGate::from_live_compositions(&[]);
+    crate::validation::deferred_types::with_session_for_test_async(
+        &crate::parser::LoadedProviderContext::empty_for_test(),
+        async |session| {
+            let context = ProviderPreparationContext::for_test(
+                &bindings, &gate, &[], &crate::provider::NoopNormalizer, &schemas, session,
+            );
+            let error = prepare_provider_ready_resource(resource.clone(), &context).await
+                .expect_err("a consumer cannot allocate a copied pending producer name");
+            assert!(matches!(&error, ProviderPreparationError::PendingPrefixWithoutProvenance { resource: id, attribute }
+                if id.as_ref() == &resource.id && attribute == "name"), "{error:?}");
+            assert_eq!(error.to_string(), "test.Resource.consumer: pending prefix name for attribute 'name' has no authored prefix provenance");
+        },
+    ).await;
+}

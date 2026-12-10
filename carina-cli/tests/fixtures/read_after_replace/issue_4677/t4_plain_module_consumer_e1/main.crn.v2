@@ -1,0 +1,7 @@
+let r = mock.test.resource {
+  name = "a"
+  replacement_key = "k2"
+}
+let forward = use { source = "./forward" }
+let m = forward { n = r.name }
+let d = mock.test.resource { name = "d" comment = m.name }

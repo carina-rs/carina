@@ -96,8 +96,7 @@ let rs = for _, t in (src.tags ?? {{ a = "x" }}) {{
 }
 
 fn explicit_cbd_replacement_config(name: &str) -> String {
-    // This fixture tests admitted CBD. Distinct physical names exercise the
-    // Attribute class without needing a temporary name.
+    // Distinct authored physical names admit this create-first replacement.
     let child_prefix = if name == "yy" {
         "off".to_string()
     } else {

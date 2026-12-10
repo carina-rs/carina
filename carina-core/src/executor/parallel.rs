@@ -372,7 +372,6 @@ pub(super) async fn execute_effects_sequential<
         runtime_synthesized_resources: Vec::new(),
         replacement_writeback: Vec::new(),
         successfully_deleted: HashSet::new(),
-        permanent_name_overrides: HashMap::new(),
         managed_current: std::mem::take(&mut input.managed_current),
         data_source_states: input.data_source_values.read_states_map(),
         bindings: std::mem::take(&mut input.bindings),
@@ -2009,8 +2008,6 @@ mod tests {
                 }
                 | ExecutionEvent::CascadeUpdateSucceeded { .. }
                 | ExecutionEvent::CascadeUpdateFailed { .. }
-                | ExecutionEvent::RenameSucceeded { .. }
-                | ExecutionEvent::RenameFailed { .. }
                 | ExecutionEvent::RefreshStarted
                 | ExecutionEvent::RefreshSucceeded { .. }
                 | ExecutionEvent::RefreshFailed { .. }

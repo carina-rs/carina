@@ -4,6 +4,13 @@ Issue: https://github.com/carina-rs/carina/issues/3625
 Prior PR (closed): https://github.com/carina-rs/carina/pull/3626
 Prior design doc: `notes/specs/2026-06-27-issue-3625-cbd-decompose-plan.md` (on the closed `issue-3625-cbd-decompose` branch)
 
+Historical design: #4677 supersedes the automatic replacement naming described
+below. Create-first replacements retain their authored names; an unchanged unique
+name is rejected. Names generated from `X_prefix` are chosen once at apply.
+State still decodes `name_overrides` records written by older versions; plan and
+apply admit or reject each one against the configuration and drop admitted
+records at the next apply. The `--accept-legacy-name-overrides` flag is removed.
+
 ## Goal
 
 Fix `carina apply` so that a create-before-destroy (CBD) replacement schedules the consumer's update between the new resource's create and the old resource's delete. Today the consumer update is invisible to the scheduler, the old delete races ahead of it, and the provider rejects the delete with "used by another resource".
@@ -95,7 +102,7 @@ pub(crate) struct ReplacementGroup {
     pub directives: Directives,
     pub changed_create_only: ChangedCreateOnly,
     pub cascade_ref_hints: Vec<(String, String)>,
-    pub temporary_name: Option<TemporaryName>,  // Some only on CBD
+    // The original design also carried optional generated naming metadata.
     pub consumer_updates: Vec<ResourceIdentity>, // populates blocked_by_updates
 }
 ```
@@ -105,7 +112,7 @@ Inside `Plan::add_replacement`:
 - Push `Effect::Create(create)`, capture its index.
 - Push `Effect::Delete { blocked_by_updates: consumer_updates.into_iter().collect(), … }`, capture its index.
 - Push `Plan.replace_display` with `ReplaceDisplayMetadata { create_idx, delete_idx, … }`.
-- On CBD with `temporary_name.is_some()`, also push a `Plan.permanent_name_overrides` entry.
+- The original CBD design also registered a permanent name override for generated names; #4677 removes this behavior.
 
 ### `permanent_name_overrides` and `NameOverride` — `Option` distinguishes legacy from persisted
 
@@ -186,18 +193,13 @@ Inside `OverrideAwareResources::build`:
 
 The chained-CBD problem (A → B name reference) is resolved by step 3: B's `current_dsl_value` is read from the pre-override snapshot, not from A-overridden bindings, so B's `original_value` match is not invalidated by A's override.
 
-### `unique_name_attribute`-missing check lives inside `generate_temporary_name`
+### Historical validation of generated replacement names
 
-The prior PR added the check only on the cascade-promoted path. Encode it in the type signature from the start:
-
-```rust
-pub fn generate_temporary_name(
-    schema: &Schema,
-    name: &str,
-) -> Result<TemporaryName, MissingNameAttributeError>;
-```
-
-Every CBD construction path (auto-promote, user directive, cascade) must `?` the result. The error is mapped to a `PlanError` and surfaces at plan time. A CBD on a schema without a `unique_name_attribute` cannot reach the plan output.
+The prior PR checked for a missing `unique_name_attribute` only on the
+cascade-promoted path. This design required every CBD construction path
+(auto-promote, user directive, cascade) to propagate naming failures as a
+`PlanError` at plan time. #4677 removes automatic name generation and checks
+whether the authored replacement name can coexist with the old instance.
 
 ### Chained CBD auto-promote — fixed-point loop
 
@@ -325,7 +327,7 @@ Tasks:
 
 - T3.1: Add `replace_display: Vec<ReplaceDisplayMetadata>` to `Plan`, `#[serde(default)]`.
 - T3.2: Add `ReplacementGroup` and `Plan::add_replacement` as `pub(crate)`.
-- T3.3: Finalise `ReplaceDisplayMetadata` (`create_idx`, `delete_idx`, `create_before_destroy`, `changed_create_only`, `cascade_ref_hints`, `temporary_name`, `previous_attributes`).
+- T3.3: Finalise `ReplaceDisplayMetadata` (`create_idx`, `delete_idx`, `create_before_destroy`, `changed_create_only`, `cascade_ref_hints`, `previous_attributes`). The original generated naming metadata was removed by #4677.
 
 Acceptance: full verify green; `Plan::add_replacement` unit tests verify atomic registration of Create + Delete + replace_display.
 
@@ -340,7 +342,7 @@ Tasks:
 - T4.1: Add `PendingReplace` intermediate representation inside `differ/plan.rs`.
 - T4.2: Rewrite `cascade_dependent_updates` on top of `PendingReplace`; auto-promote runs as a fixed-point loop.
 - T4.3: Route `decompose_replace_into_effects` through `Plan::add_replacement(ReplacementGroup)`.
-- T4.4: Make `generate_temporary_name` return `Result<TemporaryName, MissingNameAttributeError>`; surface `MissingNameAttributeError` as `PlanError`.
+- T4.4: Surface generated-name validation failures as `PlanError`. This historical step is superseded by #4677's authored-name coexistence checks.
 - T4.5: Rewrite cascade tests against the new shape (independent Update added or reused; `Delete.blocked_by_updates` carries the consumer binding; create-only consumer promotes to Replace; unique_name_attribute-missing CBD produces a plan error).
 
 Acceptance: `grep the legacy replace effect` returns zero hits; Phase 0's Red e2e turns Green.

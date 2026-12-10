@@ -63,6 +63,50 @@ resource is unchanged, the dependent resource remains unchanged and its
 values do not become “known after apply.” When the selected resource changes,
 the dependent effect is ordered after it.
 
+## `create_before_destroy`
+
+When a resource must be replaced, Carina normally deletes the old resource and
+then creates the new one. With `create_before_destroy = true`, it creates the
+new resource first and deletes the old one afterwards. Carina also replaces a
+resource this way without the directive when another resource still refers to
+it, so the dependent never points at a deleted resource.
+
+Some resource types require a unique name, such as an IAM role's `role_name`.
+The old and new resources exist at the same time during a create-first
+replacement, so they cannot share that name. Carina does not rename resources
+for you: a create-first replacement that keeps the same name is a plan error.
+
+```text
+Error: mock.test.resource.r must be replaced before it is deleted (create before destroy),
+  because mock.test.resource.d refers to it; but its "name" = "a" is unique and the new
+  resource cannot be created with the same name while the old one still exists.
+  Write the name as a prefix so that each replacement gets a new name:
+      name_prefix = "a-"
+  or change "name" in this same change.
+```
+
+Either change the name in the same change, or write the name as a prefix so
+that Carina generates a new name for each new resource:
+
+```crn
+mock.test.resource {
+  name_prefix = "app-"
+  directives {
+    create_before_destroy = true
+  }
+}
+```
+
+A name generated from a prefix is chosen once, when apply creates the
+resource, and `carina plan` shows it as `(known after apply)` until then.
+Consumers of the name receive the generated value. A replacement that deletes
+first keeps the existing generated name. A create-first replacement generates
+a new one for the unique name only.
+
+Resource types whose resources can share a name are unaffected. Resource types
+that cannot coexist with their replacement at all still reject
+`create_before_destroy`.
+
 ## `prevent_destroy`
 
 A provider can mark a dangerous resource type as protected by default. When it

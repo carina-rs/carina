@@ -1,0 +1,11 @@
+let seed = mock.test.resource {
+  name = "refresh-seed"
+}
+let r = mock.test.resource {
+  name = "not-created"
+  comment = "desired-before-create"
+}
+exports {
+  rname: String = r.name
+  rcomment: String = r.comment
+}

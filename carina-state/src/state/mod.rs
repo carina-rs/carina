@@ -7,8 +7,8 @@ use carina_core::differ::{ComparisonContext, Orphan, ReferenceEquality};
 use carina_core::effect::{MoveAuthority, ReleaseListKeysEffect};
 use carina_core::executor::{AcceptedRequest, AcceptedRequestKind};
 use carina_core::explicit::{self, ExplicitFields};
+pub use carina_core::name_override::NameOverride;
 use carina_core::name_override::NameOverrideSource;
-pub use carina_core::name_override::{ApplyDecision, NameOverride, should_apply_override};
 use carina_core::parser::StateBlockAddress;
 use carina_core::plan::ReplacementPreviousAttributesForStateWriteback;
 use carina_core::provider::{
@@ -1086,6 +1086,18 @@ impl StateFile {
         self.planning_rows().with_current_observations(current)
     }
 
+    /// Remove records admitted by the configuration-plus-state transition.
+    /// Reapply after reconstruction as metadata copies may originate in older rows.
+    pub fn apply_name_override_cleanup(
+        &mut self,
+        cleanup: &carina_core::name_override::NameOverrideCleanup,
+    ) {
+        for row in &mut self.resources {
+            let id = Self::id_for_resource_state(row);
+            cleanup.remove_from(&id, &mut row.name_overrides);
+        }
+    }
+
     /// Borrow all managed resource rows.
     ///
     /// Mutation is intentionally routed through the identity-preserving state
@@ -1613,35 +1625,6 @@ impl StateFile {
         loaded
     }
 
-    /// Build a map of ResourceId -> name overrides from this state file.
-    /// Name overrides come from create_before_destroy with non-renameable attributes.
-    pub fn build_name_overrides(&self) -> HashMap<ResourceId, HashMap<String, String>> {
-        let mut result = HashMap::new();
-        for rs in &self.resources {
-            if !rs.name_overrides.is_empty() {
-                let id = Self::id_for_resource_state(rs);
-                let overrides = rs
-                    .name_overrides
-                    .iter()
-                    .map(|(attribute, override_)| (attribute.clone(), override_.temp_value.clone()))
-                    .collect();
-                result.insert(id, overrides);
-            }
-        }
-        result
-    }
-
-    pub fn has_legacy_name_overrides(&self) -> bool {
-        self.resources.iter().any(has_legacy_name_override)
-    }
-
-    pub fn legacy_name_override_resources(&self) -> Vec<&ResourceState> {
-        self.resources
-            .iter()
-            .filter(|rs| has_legacy_name_override(rs))
-            .collect()
-    }
-
     /// Rewrite every map-key address in the state to its canonical
     /// shape (#1903). State files written by older Carina builds may
     /// store `binding["key"]`; new emissions use `binding.key` (or
@@ -2006,13 +1989,6 @@ fn remove_current_identifier_from_deposed(resource: &mut ResourceState) {
     }
 }
 
-fn has_legacy_name_override(resource: &ResourceState) -> bool {
-    resource
-        .name_overrides
-        .values()
-        .any(|override_| override_.original_value.is_none())
-}
-
 impl NameOverrideSource for StateFile {
     fn name_overrides_for(
         &self,
@@ -2219,9 +2195,9 @@ pub struct ResourceState {
     /// Attribute prefixes used to generate names (e.g., {"bucket_name": "my-app-"})
     #[serde(default)]
     pub prefixes: std::collections::BTreeMap<String, String>,
-    /// Permanent name overrides from create_before_destroy with non-renameable attributes.
-    /// Maps attribute name to the temporary cloud-side name and the DSL value recorded with it.
-    #[serde(default)]
+    /// Compatibility records left by automatic naming in earlier versions.
+    /// Retained until configuration admission authorizes their cleanup.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub name_overrides: HashMap<String, NameOverride>,
     /// Tree of fields the user explicitly wrote in their `.crn` for
     /// this resource. Used by the differ both to detect attribute

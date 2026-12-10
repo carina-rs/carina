@@ -343,31 +343,6 @@ fn render_detail_row_to_rows(rows: &mut Vec<Row<'_>>, row: &DetailRow, is_select
             spans.extend(value_spans_styled(new, ValueStyle::Yellow));
             rows.push(Row::new(Indent::new(2), spans).highlighted(is_selected));
         }
-        DetailRow::TemporaryNameNote {
-            can_rename,
-            temporary_value,
-            original_value,
-            attribute,
-        } => {
-            let spans = if *can_rename {
-                vec![Span::styled(
-                    format!(
-                        "# New resource created with {attribute} = {temporary_value}, \
-                         then renamed to {original_value} after old resource is deleted"
-                    ),
-                    dim_style,
-                )]
-            } else {
-                vec![Span::styled(
-                    format!(
-                        "# {attribute} = {temporary_value} (temporary); \
-                         original {original_value} reused after old resource deleted"
-                    ),
-                    dim_style,
-                )]
-            };
-            rows.push(Row::new(Indent::new(2), spans).highlighted(is_selected));
-        }
     }
 }
 
@@ -621,5 +596,20 @@ mod tests {
         };
         let buffer = render_detail_row_to_buffer(&attribute, true);
         assert_row_background(&buffer, 0, "  name: 'plain'");
+    }
+    #[test]
+    fn pending_prefix_detail_uses_shared_known_after_apply_rendering() {
+        let value: Value = serde_json::from_value(serde_json::json!({
+            "Unknown": { "PendingPrefixName": { "prefix": "a-" } }
+        }))
+        .unwrap();
+        let row = DetailRow::Attribute {
+            key: "name".to_owned(),
+            value: carina_core::value::render_fixture_value(&value),
+            ref_binding: None,
+            annotation: None,
+        };
+        let buffer = render_detail_row_to_buffer(&row, true);
+        assert_row_background(&buffer, 0, "  name: (known after apply)");
     }
 }

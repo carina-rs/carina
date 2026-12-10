@@ -2,7 +2,7 @@ arguments {
   rk: String
 }
 let r = mock.test.resource {
-  name            = "a"
+  name_prefix     = "a-"
   replacement_key = rk
 }
 attributes {

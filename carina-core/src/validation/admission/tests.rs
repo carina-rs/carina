@@ -3017,11 +3017,7 @@ fn round2_plain_reference_skips_expression_callback() {
         "let source = mock.Source {}\nlet sink = mock.Sink { input = source.output }",
     )
     .unwrap();
-    let canonical = crate::identifier::canonicalize_file_prefixes(
-        parsed,
-        &schemas,
-        crate::identifier::SuffixSource::Preview,
-    );
+    let canonical = crate::identifier::canonicalize_file_prefixes(parsed, &schemas);
     let judged = canonical.judge(
         &config,
         crate::upstream_exports::UpstreamTypeSource::Unavailable,
@@ -3508,4 +3504,56 @@ pub(crate) fn check_conversion_pending_discharge(
         }
         Ok(())
     })
+}
+
+#[test]
+fn fix1_plan_admission_checks_pending_prefix_without_fixing_its_name() {
+    fixture(
+        AttributeType::string(),
+        string_type("Name", Some(32)),
+        |catalog, _, _, destination| {
+            with_session_for_test(catalog, |session| {
+                for length in [24, 30] {
+                    let value: Value = Value::Deferred(crate::resource::DeferredValue::Unknown(
+                        crate::resource::ApplyTimeUnknown::PendingPrefixName(
+                            crate::resource::PendingPrefixName::new("a".repeat(length).into()),
+                        ),
+                    ));
+                    let bindings = ResolvedBindings::default();
+                    let proof = PlanResolved::try_from(
+                        value.knowledge(&KnowledgeContext::plan(&bindings)).unwrap(),
+                    )
+                    .unwrap();
+                    let (candidate, context) = Candidate::plan(proof, session);
+                    let result = admit(destination, candidate, &context);
+                    if length == 30 {
+                        let error = result.unwrap_err();
+                        let ResolutionError::AdmissionConstraints(findings) =
+                            error.resolution_error()
+                        else {
+                            panic!("typed length constraint: {error:?}")
+                        };
+                        assert!(
+                            findings.findings().iter().any(|finding| matches!(
+                                finding.error,
+                                TypeError::LengthOutOfRange { max: Some(32), .. }
+                            )),
+                            "{findings:?}"
+                        );
+                    } else {
+                        let pending = result
+                            .unwrap()
+                            .ready()
+                            .expect_err("the preview cannot fix an apply-time name");
+                        assert_eq!(
+                            serde_json::to_value(&pending.inner.candidate.value).unwrap(),
+                            serde_json::to_value(&value).unwrap(),
+                            "admission must retain the exact pending payload",
+                        );
+                        assert!(!pending.sites().is_empty());
+                    }
+                }
+            });
+        },
+    );
 }

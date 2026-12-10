@@ -193,6 +193,28 @@ pub(super) enum ProviderBoundPlanFile {
     },
 }
 
+impl carina_core::name_override::AuthoredNameInputs for ProviderBoundPlanFile {
+    type Source = SavedModuleSource;
+    type Leaf = SnapshotLeaf;
+    type Dependencies = ();
+    fn authored_name_resources(
+        &self,
+    ) -> Vec<
+        &Resource<
+            SavedModuleSource,
+            SnapshotLeaf,
+            carina_core::resource::AbsoluteBindingAddress,
+            (),
+        >,
+    > {
+        let plan = match self {
+            Self::Verified { plan, .. } => &plan.plan_file,
+            Self::NeedsSecretVerification { plan, .. } => &plan.plan_file,
+        };
+        plan.sorted_resources.iter().collect()
+    }
+}
+
 impl ProviderBoundPlanFile {
     pub(super) fn verified(plan: VerifiedPlanFile, providers: CompleteProviderLoad) -> Self {
         Self::Verified { plan, providers }
@@ -234,12 +256,42 @@ impl ProviderBoundPlanFile {
         origins.iter().map(|source| source.id.clone()).collect()
     }
 
-    pub(super) fn reload_in_flight_from_locked_state(
+    pub(super) fn admit_names(
         self,
+        state: Option<&StateFile>,
+    ) -> Result<
+        (
+            carina_core::name_override::NameOverrideAdmitted<Self>,
+            carina_core::name_override::NameOverrideCleanup,
+        ),
+        AppError,
+    > {
+        let plan = match &self {
+            Self::Verified { plan, .. } => &plan.plan_file,
+            Self::NeedsSecretVerification { plan, .. } => &plan.plan_file,
+        };
+        let moves = plan
+            .plan
+            .effects()
+            .iter()
+            .filter_map(|effect| match effect {
+                carina_core::effect::UnresolvedSavedEffect::Move { from, to, .. } => {
+                    Some((from.clone(), to.clone()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let projected = crate::wiring::ProjectedStateRead::from_pairs(state, &moves);
+        carina_core::name_override::NameOverrideAdmitted::admit(self, &projected)
+            .map_err(AppError::from)
+    }
+
+    pub(super) fn reload_in_flight_from_locked_state(
+        admitted: carina_core::name_override::NameOverrideAdmitted<Self>,
         state_file: Option<&carina_state::StateFile>,
         project_dir: &ResolvedPath,
     ) -> Result<ReloadedProviderBoundPlanFile, AppError> {
-        match self {
+        match admitted.into_inputs() {
             Self::Verified {
                 plan:
                     VerifiedPlanFile {

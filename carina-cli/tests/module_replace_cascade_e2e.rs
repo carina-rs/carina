@@ -14,6 +14,7 @@ struct Scenario {
     mock_state: PathBuf,
     operation_log: PathBuf,
     upstream: String,
+    initial_identifier: String,
     consumers: BTreeMap<String, String>,
     replacement: bool,
     read: bool,
@@ -38,6 +39,7 @@ impl Scenario {
             project,
             _temp: temp,
             upstream: String::new(),
+            initial_identifier: String::new(),
             consumers: BTreeMap::new(),
             replacement: !matches!(case, "G_unrelated" | "I_unrelated_resource"),
             read: case == "B_read",
@@ -53,7 +55,7 @@ impl Scenario {
                 "c-fixed"
             },
         };
-        // Distinguish the old identifier from a new, currently existing value.
+        // Echo the generated identifier during the initial apply.
         fs::write(
             &scenario.mock_state,
             serde_json::to_vec_pretty(&json!({
@@ -61,9 +63,7 @@ impl Scenario {
                 "data_sources": {"iam.Roles.q": {
                     "names": ["new"],
                     "require_existing_match": true,
-                    "names_by_name_regex": {
-                        "a-id": ["a-id"]
-                    }
+                    "names_from_name_regex": true
                 }}
             }))
             .unwrap(),
@@ -74,17 +74,47 @@ impl Scenario {
             "initial apply",
             &scenario.carina(&["apply", "--auto-approve", "--lock=false", "."]),
         );
-        for (identity, attributes) in scenario.attributes() {
+        let attributes = scenario.attributes();
+        scenario.initial_identifier = attributes
+            .values()
+            .find(|attrs| attrs["replacement_key"].is_string())
+            .unwrap()["identifier"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if scenario.read {
+            // Keep the initial lookup distinct from the replacement's result.
+            let mut mock: Value =
+                serde_json::from_slice(&fs::read(&scenario.mock_state).unwrap()).unwrap();
+            let query = &mut mock["data_sources"]["iam.Roles.q"];
+            query
+                .as_object_mut()
+                .unwrap()
+                .remove("names_from_name_regex");
+            query["names_by_name_regex"] = json!({
+                &scenario.initial_identifier: [&scenario.initial_identifier]
+            });
+            fs::write(
+                &scenario.mock_state,
+                serde_json::to_vec_pretty(&mock).unwrap(),
+            )
+            .unwrap();
+        }
+        for (identity, attributes) in attributes {
             let name = attributes["name"].as_str().unwrap();
-            if name == "a" {
-                assert_eq!(attributes["identifier"], "a-id");
+            if name == "a" || name.starts_with("a-") {
+                assert_eq!(attributes["identifier"], format!("{name}-id"));
                 scenario.upstream = identity;
             } else if name != "o" {
                 let prefix = if case == "F_for" {
-                    assert!(name == "x-a-id" || name == "y-a-id", "{name}");
-                    name.strip_suffix("a-id").unwrap()
+                    assert!(
+                        name == format!("x-{}", scenario.initial_identifier)
+                            || name == format!("y-{}", scenario.initial_identifier),
+                        "{name}"
+                    );
+                    name.strip_suffix(&scenario.initial_identifier).unwrap()
                 } else if scenario.replacement {
-                    assert_eq!(name, "c-a-id");
+                    assert_eq!(name, format!("c-{}", scenario.initial_identifier));
                     "c-"
                 } else {
                     assert_eq!(name, scenario.unaffected_name);
@@ -206,16 +236,17 @@ fn check_plan(checks: &mut Checks, scenario: &Scenario, label: &str, output: &Ou
             format!("{label}: unexpected replacement status for {consumer}:\n{text}"),
         );
         if scenario.replacement {
+            let initial_identifier = &scenario.initial_identifier;
             let expected_hint = if scenario.read {
                 text.lines().any(|line| {
-                    line.contains(&format!("name: '{prefix}a-id' →"))
+                    line.contains(&format!("name: '{prefix}{initial_identifier}' →"))
                         && line.contains(hint)
                         && line.contains("forces replacement")
                         && (line.contains("known after apply") || line.contains("q.names[0]"))
                 })
             } else {
                 text.contains(&format!(
-                    "name: '{prefix}a-id' → {hint} (forces replacement, known after apply)"
+                    "name: '{prefix}{initial_identifier}' → \"{prefix}${{{hint}}}\" (forces replacement, known after apply)"
                 ))
             };
             checks.check(
@@ -324,7 +355,7 @@ fn check_apply(checks: &mut Checks, scenario: &Scenario, label: &str) {
         .as_str()
         .unwrap();
     checks.check(
-        identifier != "a-id",
+        identifier != scenario.initial_identifier,
         format!("{label}: upstream must publish a new identifier; got {identifier}"),
     );
     for (consumer, prefix) in &scenario.consumers {
@@ -537,6 +568,7 @@ fn module_attribute_missing_resource_defers_folded_read() {
         mock_state: project.join("mock-provider-state.json"),
         operation_log: project.join("mock-operations.log"),
         upstream: String::new(),
+        initial_identifier: String::new(),
         consumers: BTreeMap::new(),
         replacement: false,
         read: true,

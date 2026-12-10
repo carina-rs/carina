@@ -103,7 +103,6 @@ impl Fixture {
             true,
             true,
             NonZeroUsize::new(1).unwrap(),
-            false,
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             ShutdownToken::running(),
         )
@@ -283,7 +282,6 @@ async fn removed_no_refresh_saved_plan_apply() {
             true,
             true,
             NonZeroUsize::new(1).unwrap(),
-            false,
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             ShutdownToken::running(),
         )
@@ -302,7 +300,6 @@ async fn removed_no_refresh_saved_plan_apply() {
         true,
         true,
         NonZeroUsize::new(1).unwrap(),
-        false,
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         ShutdownToken::running(),
     )

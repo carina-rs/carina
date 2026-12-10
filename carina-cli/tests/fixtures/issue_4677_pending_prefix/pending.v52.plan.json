@@ -1,0 +1,348 @@
+{
+  "version": 52,
+  "carina_version": "0.17.0",
+  "timestamp": "2026-12-10T00:00:00Z",
+  "source_path": "/carina/fixtures/issue_4677_pending_prefix/d3_first_create_name_consumer",
+  "source_identity": "/carina/fixtures/issue_4677_pending_prefix/d3_first_create_name_consumer",
+  "state_lineage": null,
+  "state_serial": null,
+  "provider_configs": [
+    {
+      "name": "mock",
+      "attributes": {}
+    }
+  ],
+  "backend_config": {
+    "backend_type": "local",
+    "attributes": {
+      "path": {
+        "String": "carina.state.json"
+      }
+    }
+  },
+  "plan": {
+    "effects": [
+      {
+        "Create": {
+          "id": {
+            "provider": "mock",
+            "resource_type": "test.resource",
+            "identity": "r"
+          },
+          "attributes": {
+            "replacement_key": {
+              "String": "k1"
+            },
+            "name": {
+              "Unknown": {
+                "PendingPrefixName": {
+                  "prefix": "a-"
+                }
+              }
+            }
+          },
+          "directives": {
+            "force_delete": false,
+            "create_before_destroy": false,
+            "prevent_destroy": {
+              "kind": "unspecified"
+            }
+          },
+          "prefixes": {
+            "name": "a-"
+          },
+          "binding": "r",
+          "dependencies": null,
+          "module_source": null
+        }
+      },
+      {
+        "Create": {
+          "id": {
+            "provider": "mock",
+            "resource_type": "test.resource",
+            "identity": "d"
+          },
+          "attributes": {
+            "name": {
+              "String": "d"
+            },
+            "comment": {
+              "ResourceRef": {
+                "path": {
+                  "binding": "r",
+                  "attribute": "name"
+                }
+              }
+            }
+          },
+          "directives": {
+            "force_delete": false,
+            "create_before_destroy": false,
+            "prevent_destroy": {
+              "kind": "unspecified"
+            }
+          },
+          "prefixes": {},
+          "binding": "d",
+          "dependencies": null,
+          "module_source": null,
+          "value_dependencies": [
+            {
+              "provider": "mock",
+              "resource_type": "test.resource",
+              "identity": "r"
+            }
+          ],
+          "persisted_value_destroy_dependencies": [
+            {
+              "provider": "mock",
+              "resource_type": "test.resource",
+              "identity": "r"
+            }
+          ],
+          "value_dependency_reads": [
+            {
+              "id": {
+                "provider": "mock",
+                "resource_type": "test.resource",
+                "identity": "r"
+              },
+              "read": {
+                "Known": [
+                  "name"
+                ]
+              },
+              "references": {
+                "comment": "r.name"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "sorted_resources": [
+    {
+      "id": {
+        "provider": "mock",
+        "resource_type": "test.resource",
+        "identity": "r"
+      },
+      "attributes": {
+        "replacement_key": {
+          "String": "k1"
+        },
+        "name": {
+          "Unknown": {
+            "PendingPrefixName": {
+              "prefix": "a-"
+            }
+          }
+        }
+      },
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "prefixes": {
+        "name": "a-"
+      },
+      "binding": "r",
+      "dependencies": null,
+      "module_source": null
+    },
+    {
+      "id": {
+        "provider": "mock",
+        "resource_type": "test.resource",
+        "identity": "d"
+      },
+      "attributes": {
+        "name": {
+          "String": "d"
+        },
+        "comment": {
+          "ResourceRef": {
+            "path": {
+              "binding": "r",
+              "attribute": "name"
+            }
+          }
+        }
+      },
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "prefixes": {},
+      "binding": "d",
+      "dependencies": null,
+      "module_source": null
+    }
+  ],
+  "sorted_value_destroy_dependencies": [
+    [],
+    [
+      {
+        "provider": "mock",
+        "resource_type": "test.resource",
+        "identity": "r"
+      }
+    ]
+  ],
+  "sorted_explicit_destroy_dependencies": [
+    [],
+    []
+  ],
+  "unresolved_resources": [
+    {
+      "id": {
+        "provider": "mock",
+        "resource_type": "test.resource",
+        "identity": "r"
+      },
+      "attributes": {
+        "name_prefix": {
+          "String": "a-"
+        },
+        "replacement_key": {
+          "String": "k1"
+        }
+      },
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "prefixes": {},
+      "binding": "r",
+      "dependencies": null,
+      "module_source": null
+    },
+    {
+      "id": {
+        "provider": "mock",
+        "resource_type": "test.resource",
+        "identity": "d"
+      },
+      "attributes": {
+        "name": {
+          "String": "d"
+        },
+        "comment": {
+          "ResourceRef": {
+            "path": {
+              "binding": "r",
+              "attribute": "name"
+            }
+          }
+        }
+      },
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "prefixes": {},
+      "binding": "d",
+      "dependencies": null,
+      "module_source": null
+    }
+  ],
+  "compositions": [],
+  "data_sources": [],
+  "data_source_origins": [],
+  "data_source_values": [],
+  "current_states": [
+    {
+      "kind": "managed",
+      "id": {
+        "provider": "mock",
+        "resource_type": "test.resource",
+        "identity": "d"
+      },
+      "current": {
+        "status": "absent",
+        "state": {
+          "id": {
+            "provider": "mock",
+            "resource_type": "test.resource",
+            "identity": "d"
+          },
+          "identifier": null,
+          "attributes": {},
+          "exists": false,
+          "dependency_bindings": []
+        }
+      }
+    },
+    {
+      "kind": "managed",
+      "id": {
+        "provider": "mock",
+        "resource_type": "test.resource",
+        "identity": "r"
+      },
+      "current": {
+        "status": "absent",
+        "state": {
+          "id": {
+            "provider": "mock",
+            "resource_type": "test.resource",
+            "identity": "r"
+          },
+          "identifier": null,
+          "attributes": {},
+          "exists": false,
+          "dependency_bindings": []
+        }
+      }
+    }
+  ],
+  "upstream_snapshot": {},
+  "upstream_sources": [],
+  "wait_bindings": [],
+  "persisted_directive_changes": [],
+  "schema_fingerprints": {
+    "providers": {
+      "mock": {
+        "schemas": [
+          {
+            "kind": "resource",
+            "resource_type": "test.resource",
+            "fingerprint": {
+              "present": "d307859469bcbb06fdb09027a481c71507aef2fa609389875f04b914e1e27a77"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "provider_artifacts": {
+    "mock": {
+      "kind": "built_in"
+    }
+  },
+  "provider_scopes": [
+    {
+      "instance": {
+        "provider": "mock",
+        "provider_instance": null
+      },
+      "scope": {
+        "kind": "unavailable"
+      }
+    }
+  ]
+}

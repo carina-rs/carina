@@ -1,0 +1,10 @@
+{
+  "version": 3,
+  "states": {
+    "legacy-role-provider-id": {
+      "name": "role-9774f418",
+      "replacement_key": "v2"
+    }
+  },
+  "data_sources": {}
+}

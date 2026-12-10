@@ -1874,6 +1874,8 @@ impl Provider for MockProvider {
 
     /// A seeded `names_by_name_regex` map selects `names` by the actual input.
     /// Unmatched inputs keep the seeded `names`; the control map is not returned.
+    /// `names_from_name_regex: true` returns the exact input in a one-element
+    /// `names` list. This fixture control is removed from the read outputs.
     /// With `require_existing_match: true`, `name_regex` must exactly equal a
     /// currently persisted managed object's `identifier`, `comment`, or
     /// `replacement_key` string (no regex matching). Otherwise the read returns
@@ -1932,6 +1934,17 @@ impl Provider for MockProvider {
                                 .and_then(|input| names_by_name_regex.get(input))
                         {
                             attributes.insert("names".to_owned(), names.clone());
+                        }
+                        if attributes.remove("names_from_name_regex")
+                            == Some(Value::Concrete(ConcreteValue::Bool(true)))
+                            && let Some(input) = &name_regex
+                        {
+                            attributes.insert(
+                                "names".to_owned(),
+                                Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
+                                    ConcreteValue::String(input.clone().into()),
+                                )])),
+                            );
                         }
                         let attributes = attributes
                             .into_iter()
@@ -2473,7 +2486,8 @@ mod tests {
                             "a-v2-id": ["new"]
                         }
                     },
-                    "iam.Roles.static": {"names": ["unchanged"]}
+                    "iam.Roles.static": {"names": ["unchanged"]},
+                    "iam.Roles.dynamic": {"names_from_name_regex": true}
                 }
             })
             .to_string(),
@@ -2489,6 +2503,8 @@ mod tests {
             ("q", "a-v2-id", "new"),
             ("q", "unmatched", "fallback"),
             ("static", "a-v2-id", "unchanged"),
+            ("dynamic", "a-first-name", "a-first-name"),
+            ("dynamic", "a-second-name", "a-second-name"),
         ] {
             let source = carina_core::resource::DataSource::with_provider(
                 "mock",
@@ -2522,6 +2538,7 @@ mod tests {
                 "{identity} with name_regex={input}"
             );
             assert!(!result.attributes.contains_key("names_by_name_regex"));
+            assert!(!result.attributes.contains_key("names_from_name_regex"));
         }
     }
 

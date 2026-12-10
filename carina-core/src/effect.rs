@@ -188,22 +188,6 @@ impl DeletedInstanceKey {
     }
 }
 
-/// Temporary name used during create-before-destroy replacement.
-///
-/// When a resource with a unique name constraint is replaced with create-before-destroy,
-/// the new resource is created with a temporary name to avoid conflicts with the old resource.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TemporaryName {
-    /// The attribute that holds the name (e.g., "bucket_name")
-    pub attribute: String,
-    /// The original (desired) name value (e.g., "my-bucket")
-    pub original_value: String,
-    /// The generated temporary name (e.g., "my-bucket-a1b2c3d4")
-    pub temporary_value: String,
-    /// Whether the unique-name attribute can be updated after creation (not create-only)
-    pub can_rename: bool,
-}
-
 /// Delete payload absorbed into [`Effect::DeferredReplace`].
 ///
 /// This carries old-generation delete fields from [`Effect::Delete`].

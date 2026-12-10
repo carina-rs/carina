@@ -1762,9 +1762,9 @@ pub enum SchemaKind {
 ///   cannot honor that behavior and must fail through protocol/version checks.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UniqueNameSpec {
-    /// User-chosen unique name attribute; CBD renames the replacement temporarily during the overlap window.
+    /// Unique name attribute; create-first replacement requires a changed name or prefix provenance.
     Attribute(String),
-    /// No unique name; a replacement coexists with the original, so CBD needs no temporary name.
+    /// No unique-name constraint; a replacement can coexist with the original.
     Coexisting,
     /// No unique name and the replacement conflicts with the original (server-side uniqueness/scoping); create_before_destroy is a plan-time error.
     #[default]

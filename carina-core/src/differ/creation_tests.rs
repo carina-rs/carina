@@ -1,5 +1,4 @@
 use super::*;
-use crate::effect::TemporaryName;
 use crate::input_rules::{InputCheckedPlan, InputWriteContext};
 use crate::provider::{AppliedIdentifier, CreateAttempt, PendingToken, Sent};
 use crate::resource::{DeferredValue, LoopSlot};
@@ -126,22 +125,16 @@ fn creation_admission_checks_both_replacement_orders_including_cascades() {
 }
 
 #[test]
-fn creation_admission_uses_actual_temporary_create_name() {
+fn creation_admission_uses_authored_create_name_instead_of_history() {
     let mut plan = replacement(true, legacy());
-    plan.replace_display_mut()[0].temporary_name = Some(TemporaryName {
-        attribute: "name".into(),
-        original_value: "valid-name".into(),
-        temporary_value: "192.168.1.1".into(),
-        can_rename: false,
-    });
+    plan.replace_display_mut()[0]
+        .previous_attributes
+        .insert("name".into(), string("valid-name").to_snapshot());
     assert!(checked(plan, &HashMap::new()).is_err());
-    let mut plan = replacement(true, resource(Some(string("valid-temporary"))));
-    plan.replace_display_mut()[0].temporary_name = Some(TemporaryName {
-        attribute: "name".into(),
-        original_value: "192.168.1.1".into(),
-        temporary_value: "valid-temporary".into(),
-        can_rename: false,
-    });
+    let mut plan = replacement(true, resource(Some(string("valid-authored"))));
+    plan.replace_display_mut()[0]
+        .previous_attributes
+        .insert("name".into(), string("192.168.1.1").to_snapshot());
     assert!(checked(plan, &HashMap::new()).is_ok());
 }
 
@@ -827,7 +820,7 @@ fn input_scope_classification_table_covers_every_effect_variant() {
 }
 
 #[test]
-fn issue_3900_actual_generated_temporary_name_exceeding_length_rejects_plan() {
+fn issue_3900_unchanged_plain_name_is_rejected_before_length_validation() {
     use crate::schema::{AttributeType, InputRuleScope, ResourceSchema};
     let original = "a".repeat(24);
     let mut schemas = SchemaRegistry::new();
@@ -876,32 +869,19 @@ fn issue_3900_actual_generated_temporary_name_exceeding_length_rejects_plan() {
     old.previous_attributes = from.attributes;
     let mut requested = resolved.as_inner().clone();
     requested.directives.create_before_destroy = true;
-    let checked = crate::replacement::resolve_replacement(
+    let error = crate::replacement::resolve_replacement(
         crate::replacement::ReplacementRequest::new(
             resolved.replace_inner(requested),
             NonEmptyDeletes::try_new(vec![old]).unwrap(),
         ),
         &schemas,
     )
-    .unwrap();
-    let temporary = checked.temporary_name().unwrap().clone();
-    assert_eq!(temporary.temporary_value.len(), 33);
-    assert!(original.len() <= 32);
-    let resolved = checked.target().clone();
-    let mut plan = replacement(true, resolved);
-    plan.replace_display_mut()[0].temporary_name = Some(temporary.clone());
-    let rejected = PendingCascadePlan {
-        registry: schemas.clone(),
-        plan,
-        deferred: Default::default(),
-    }
-    .finish(std::iter::empty(), |_| {})
-    .check_inputs(&schemas, &HashMap::new())
     .unwrap_err();
+    assert!(original.len() <= 32);
     assert!(
-        matches!(&rejected.errors()[0].kind, PlanErrorKind::InputRule { path, code, .. } if path == "name" && code == "name.max_length")
+        matches!(error, crate::plan::CreateBeforeDestroyError::UnchangedUniqueName(ref cause)
+        if cause.attribute == "name" && cause.value == original)
     );
-    assert!(!format!("{:?}", rejected.errors()).contains(&temporary.temporary_value));
 }
 
 #[test]

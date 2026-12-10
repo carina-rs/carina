@@ -1,0 +1,8 @@
+let r = mock.test.resource {
+  name = "failed-create"
+  comment = "desired-create"
+}
+exports {
+  rname: String = r.name
+  rcomment: String = r.comment
+}

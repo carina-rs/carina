@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 struct Scenario {
@@ -30,17 +30,18 @@ impl Scenario {
             project,
             _temp: temp,
         };
-        scenario.write_resource("v1");
+        scenario.write_resource("role-9774f418");
+        scenario.seed_legacy_state();
         scenario
     }
 
-    fn write_resource(&self, replacement_key: &str) {
+    fn write_resource(&self, name: &str) {
         fs::write(
             self.project.join("main.crn"),
             format!(
                 r#"mock.test.unique_identity {{
-  name            = "role"
-  replacement_key = "{replacement_key}"
+  name            = "{name}"
+  replacement_key = "v2"
   directives {{
     create_before_destroy = true
   }}
@@ -66,31 +67,54 @@ impl Scenario {
         read_json(&self.project.join("carina.state.json"))
     }
 
-    fn rewrite_address(&self, legacy_identity: &str, current_identity: &str) {
-        let state_path = self.project.join("carina.state.json");
-        let mut state = read_json(&state_path);
-        let rows = state["resources"].as_array_mut().expect("state resources");
-        let [row] = rows.as_mut_slice() else {
-            panic!("expected one state row: {rows:#?}");
-        };
-        assert_eq!(row["identity"], current_identity);
-        let persisted_attributes = row["current"]["attributes"].clone();
-        let identifier = row["current"]["identifier"].as_str().unwrap().to_owned();
-        row["identity"] = Value::String(legacy_identity.to_string());
-        write_json(&state_path, &state);
-
-        let mut provider = read_json(&self.mock_state);
-        let states = provider["states"].as_object_mut().expect("mock states");
-        // Restoring a missing fixture object uses the provider ID, independently
-        // of the legacy Carina address under test.
-        if !states.contains_key(&identifier) {
-            assert!(
-                states.is_empty(),
-                "missing mock state {identifier}: {states:#?}"
-            );
-            states.insert(identifier, persisted_attributes);
-        }
-        write_json(&self.mock_state, &provider);
+    fn seed_legacy_state(&self) {
+        let attributes = json!({"name": "role-9774f418", "replacement_key": "v2"});
+        write_json(
+            &self.project.join("carina.state.json"),
+            &json!({
+                "version": 21,
+                "exports_version": 1,
+                "carina_version": "0.17.0",
+                "lineage": "issue-4677-legacy-anonymous-override",
+                "serial": 1,
+                "resources": [{
+                    "provider": "mock",
+                    "resource_type": "test.unique_identity",
+                    "identity": legacy_identity(),
+                    "binding": null,
+                    "current": {
+                        "kind": "applied",
+                        "identifier": "legacy-role-provider-id",
+                        "attributes": attributes,
+                        "nested_write_only": {}
+                    },
+                    "directives": {
+                        "create_before_destroy": true,
+                        "force_delete": false,
+                        "prevent_destroy": {"kind": "unspecified"}
+                    },
+                    "dependency_bindings": [],
+                    "explicit": {"kind": "struct", "children": {
+                        "name": {"kind": "leaf"},
+                        "replacement_key": {"kind": "leaf"}
+                    }},
+                    "prefixes": {},
+                    "name_overrides": {"name": {
+                        "original_value": "role",
+                        "temp_value": "role-9774f418"
+                    }},
+                    "protected": false
+                }]
+            }),
+        );
+        write_json(
+            &self.mock_state,
+            &json!({
+                "version": 3,
+                "states": {"legacy-role-provider-id": attributes},
+                "data_sources": {}
+            }),
+        );
     }
 }
 
@@ -146,42 +170,15 @@ fn assert_success(label: &str, output: &Output) {
 fn permanent_unique_name_override_still_matches_a_legacy_identity_row() {
     let scenario = Scenario::new();
     assert_success("carina init", &scenario.carina(&["init", "."]));
-    assert_success(
-        "initial apply",
-        &scenario.carina(&["apply", "--auto-approve", "--lock=false", "."]),
-    );
-
-    scenario.write_resource("v2");
-    assert_success(
-        "CBD replacement apply",
-        &scenario.carina(&["apply", "--auto-approve", "--lock=false", "."]),
-    );
-
     let state = scenario.state_json();
-    let rows = state["resources"].as_array().expect("state resources");
-    let [row] = rows.as_slice() else {
-        panic!("expected one state row: {rows:#?}");
-    };
-    let current_identity = row["identity"].as_str().expect("current identity");
-    let temporary_name = row
-        .pointer("/current/attributes/name")
-        .and_then(Value::as_str)
-        .expect("persisted temporary name");
-    assert_ne!(temporary_name, "role");
-    assert_eq!(
-        row.pointer("/name_overrides/name/temp_value")
-            .and_then(Value::as_str),
-        Some(temporary_name),
-    );
-    assert_eq!(
-        row.pointer("/name_overrides/name/original_value")
-            .and_then(Value::as_str),
-        Some("role"),
-    );
-
+    assert_eq!(state["version"], 21);
+    let row = &state["resources"][0];
     let legacy_identity = legacy_identity();
-    assert_ne!(legacy_identity, current_identity);
-    scenario.rewrite_address(&legacy_identity, current_identity);
+    assert_eq!(row["identity"], legacy_identity);
+    assert_eq!(row["name_overrides"]["name"]["original_value"], "role");
+    assert_eq!(row["name_overrides"]["name"]["temp_value"], "role-9774f418");
+    assert_eq!(row["current"]["attributes"]["name"], "role-9774f418");
+    let provider_before = fs::read(&scenario.mock_state).unwrap();
 
     let plan = scenario.carina(&[
         "plan",
@@ -204,6 +201,10 @@ fn permanent_unique_name_override_still_matches_a_legacy_identity_row() {
         .get("Move")
         .unwrap_or_else(|| panic!("expected a Move effect: {effects:#?}"));
     assert_eq!(move_effect["from"]["identity"], legacy_identity);
+    let current_identity = saved["sorted_resources"][0]["id"]["identity"]
+        .as_str()
+        .unwrap();
+    assert_ne!(current_identity, legacy_identity);
     assert_eq!(move_effect["to"]["identity"], current_identity);
 
     assert_success(
@@ -215,6 +216,17 @@ fn permanent_unique_name_override_still_matches_a_legacy_identity_row() {
             "identity-migration.plan.json",
         ]),
     );
+    let migrated = scenario.state_json();
+    assert_eq!(migrated["resources"][0]["identity"], current_identity);
+    assert_eq!(
+        migrated["resources"][0]["current"]["identifier"],
+        "legacy-role-provider-id"
+    );
+    assert_eq!(
+        migrated["resources"][0]["current"]["attributes"],
+        row["current"]["attributes"]
+    );
+    assert_eq!(fs::read(&scenario.mock_state).unwrap(), provider_before);
     let clean = scenario.carina(&["plan", "--refresh=false", "."]);
     assert_success("post-migration plan", &clean);
     assert!(
