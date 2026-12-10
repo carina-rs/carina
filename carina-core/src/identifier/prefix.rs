@@ -1284,7 +1284,6 @@ pub(super) fn resolve_file<
 fn resolve_resource<P: PlaceholderKind, B: BindingAddress>(
     resource: &mut Resource<ModuleSource, P, B>,
     schemas: &SchemaRegistry,
-
     expressions: &crate::parser::retained::Expressions<B>,
     variables: &IndexMap<String, crate::resource::PublicValue<P, B>>,
     references: &PrefixReferenceMetadata<B>,

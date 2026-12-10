@@ -51,7 +51,7 @@ use crate::commands::shared::finalize::StatePersistence;
 use crate::commands::shared::lock_heartbeat::{StateLock, StateLockRef};
 use crate::commands::shared::state_writeback::{
     ApplyStateSave, ApplyStateSaveInputs, ExportResolutionInputs, FinalizeApplyInput,
-    PostApplyStates, build_state_after_apply, queue_state_refresh,
+    build_state_after_apply, queue_state_refresh,
 };
 use crate::commands::state::run_state_refresh_locked;
 use crate::fixture_read_outcome;
@@ -3832,11 +3832,10 @@ fn write_only_canonical_enum_state_roundtrip_converges_without_diff() {
         None,
     )
     .unwrap();
-    let reloaded = PostApplyStates::from_current_and_state(
-        &HashMap::new(),
-        &DataSourceValues::empty(),
-        &saved,
-    );
+    let reloaded = HashMap::from([(
+        resource.id.clone(),
+        saved.build_state_for_resource(&resource.id),
+    )]);
 
     let resources = [resource];
     let plan = create_plan(
@@ -3844,11 +3843,7 @@ fn write_only_canonical_enum_state_roundtrip_converges_without_diff() {
         &[],
         &carina_core::provider::ProviderRouter::new(),
         carina_core::differ::PlanPriorStates::new(
-            &carina_core::resource::into_plan_input_current_map(
-                reloaded.managed_current().clone(),
-                &schemas,
-                &resources,
-            ),
+            &carina_core::resource::into_plan_input_current_map(reloaded, &schemas, &resources),
             &carina_core::differ::Orphans::new(),
         ),
         &HashMap::new(),

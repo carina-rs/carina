@@ -186,10 +186,15 @@ pub(crate) fn queue_state_refresh(
 /// sites re-introduced the bug each time they forgot one half of the merge;
 /// this newtype forces the merge to happen exactly once, in
 /// [`PostApplyStates::from_current_and_state`].
+/// After execution, [`PostApplyStates::from_execution_result`] also retains
+/// accepted request values so omitted write-only inputs and their secret
+/// shapes remain available without consulting the desired declarations.
 #[derive(Debug, Clone)]
 pub(crate) struct PostApplyStates {
     managed_current: HashMap<ResourceId, Current>,
     data_source_values: DataSourceValues,
+    accepted_attributes:
+        HashMap<ResourceId, carina_core::binding_index::SecretPreservingAttributes>,
 }
 
 impl PostApplyStates {
@@ -219,15 +224,75 @@ impl PostApplyStates {
         Self {
             managed_current,
             data_source_values: data_source_values.clone(),
+            accepted_attributes: HashMap::new(),
         }
     }
 
-    pub(crate) fn managed_current(&self) -> &HashMap<ResourceId, Current> {
-        &self.managed_current
+    /// Retain values from accepted writes as well as observed state. Readback
+    /// may omit write-only inputs; the original desired resource is not an
+    /// authority for those values after execution.
+    pub(crate) fn from_execution_result<S>(
+        result: &ExecutionResult<S>,
+        data_source_values: &DataSourceValues,
+        state: &StateFile,
+    ) -> Self {
+        let mut post =
+            Self::from_current_and_state(&result.managed_current, data_source_values, state);
+        #[allow(clippy::iter_over_hash_type)]
+        // Keyed rebuild: accepted attributes stay at their applied resource ID.
+        for (id, applied) in &result.applied_states {
+            let attributes = match applied {
+                Applied::Complete { request, .. } => request.resolved_desired_attributes(),
+                Applied::Observed(created) => created.resolved_desired_attributes(),
+                Applied::CreateInFlight(_)
+                | Applied::CreateOutcomeUnknown(_)
+                | Applied::CreateEnded
+                | Applied::Imported(_)
+                | Applied::Moved { .. }
+                | Applied::DataSource(_)
+                | Applied::WaitSnapshot(_) => continue,
+            };
+            post.accepted_attributes
+                .insert(id.clone(), attributes.clone());
+        }
+        post
     }
 
-    pub(crate) fn data_source_values(&self) -> &DataSourceValues {
-        &self.data_source_values
+    /// Resource declarations supply addresses only. All managed values cross
+    /// the distinct post-apply input boundary as observations/accepted writes.
+    pub(crate) fn bindings<D>(
+        &self,
+        resources: &[Resource<
+            ModuleSource,
+            carina_core::resource::NoPlaceholder,
+            AbsoluteBindingAddress,
+            D,
+        >],
+        compositions: &[carina_core::resource::LiveComposition],
+        schemas: &SchemaRegistry,
+        remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+        wait_aliases: &[carina_core::binding_index::WaitAliasSpec],
+    ) -> carina_core::binding_index::ResolvedBindings {
+        let managed = resources
+            .iter()
+            .filter_map(|resource| {
+                Some(carina_core::binding_index::PostApplyManagedBinding {
+                    binding: resource.binding.as_ref()?,
+                    current: self.managed_current.get(&resource.id),
+                    accepted_attributes: self.accepted_attributes.get(&resource.id),
+                })
+            })
+            .collect::<Vec<_>>();
+        carina_core::binding_index::ResolvedBindings::post_apply_live(
+            carina_core::binding_index::LivePostApplyInputs {
+                managed: &managed,
+                compositions,
+                data_source_values: &self.data_source_values,
+                remote_bindings,
+                wait_aliases,
+                schemas,
+            },
+        )
     }
 }
 
@@ -618,17 +683,17 @@ pub(crate) struct SkippedExport {
 /// `state.exports`, even though `state.resources[role].attributes.arn`
 /// already held the new ARN. Issue #3169.
 ///
-/// The fix splits `sorted_resources` by kind and re-resolves composition
-/// attributes against the post-apply view before exports use them:
+/// Re-resolve composition attributes against the post-apply view before
+/// exports use them:
 ///
 /// 1. Build `post_apply_states` from the live managed and data-source maps,
 ///    overlaying managed entries derived from `state.resources` so applied
-///    attributes win over any pre-apply managed snapshot (carina#3266).
-/// 2. Split `sorted_resources` into a managed view (Managed +
-///    DataSource collapsed onto `Resource` by field projection)
-///    and a composition view ([`LiveComposition::try_from`]).
-/// 3. Build the bindings view from the managed slice via
-///    [`ResolvedBindings::from_managed_with_state`] (#3176).
+///    attributes win over any pre-apply managed snapshot (carina#3266),
+///    retaining accepted request values after execution.
+/// 2. Keep the authored composition expressions separate from managed
+///    declarations, which supply only addresses to the post-apply view.
+/// 3. Build the bindings view from observations and accepted requests via
+///    [`PostApplyStates::bindings`].
 /// 4. Re-resolve each composition's `ResourceRef`s against that view via
 ///    [`resolve_live_composition_refs_post_apply`] (#3175), so a composition that
 ///    references a Replaced managed gets the *post*-replace value.
@@ -672,11 +737,10 @@ pub(crate) fn resolve_export_values_post_apply<D>(
         carina_core::validation::deferred_types::TypeCheckSession::run(
             input.provider_context,
             |session| {
-                use carina_core::binding_index::ResolvedBindings;
                 use carina_core::resolver::resolve_live_composition_refs_post_apply;
 
                 // Step 1: the post-apply state view was assembled by
-                // [`PostApplyStates::from_current_and_state`] before this call.
+                // a `PostApplyStates` constructor before this call.
                 // See that type's doc-comment for the merge rule that pins
                 // carina#3266 (data-source survives) and carina#3271 (state
                 // refresh path uses the same shape).
@@ -689,29 +753,21 @@ pub(crate) fn resolve_export_values_post_apply<D>(
                 let mut compositions: Vec<carina_core::resource::LiveComposition> =
                     input.pre_resolve_compositions.to_vec();
 
-                // Step 3: build the bindings view from the managed slice plus
-                // post-apply states, **with data sources but no compositions yet**.
+                // Step 3: build the bindings view from post-apply observations
+                // and accepted writes, with data sources but no compositions yet.
                 // The compositions' attribute maps still hold pre-apply
                 // `ResourceRef`s and need to be re-resolved against the
                 // post-apply state in Step 4; only after that re-resolution can
-                // they be layered into the bindings view. We use `pre_apply`
-                // with `compositions: &[]` here, then call
+                // they be layered into the bindings view. Use no compositions
+                // here, then call
                 // `layer_live_compositions_post_apply` once the re-resolution is done.
                 // (carina#3181, carina#3248)
-                let plan_input_current = carina_core::resource::into_plan_input_current_map(
-                    input.post_apply_states.managed_current().clone(),
-                    input.schemas,
+                let mut bindings = input.post_apply_states.bindings(
                     input.sorted_resources,
-                );
-                let mut bindings = ResolvedBindings::pre_apply_live(
-                    carina_core::binding_index::LivePreApplyInputs {
-                        managed: input.sorted_resources,
-                        compositions: &[],
-                        managed_current: &plan_input_current,
-                        data_source_values: input.post_apply_states.data_source_values(),
-                        remote_bindings: &Default::default(),
-                        wait_aliases: input.wait_aliases,
-                    },
+                    &[],
+                    input.schemas,
+                    &Default::default(),
+                    input.wait_aliases,
                 );
 
                 // Step 4: re-resolve each composition's attributes against the
@@ -2084,7 +2140,7 @@ mod post_apply_states_tests {
         let post =
             PostApplyStates::from_current_and_state(&HashMap::new(), &data_source_values, &state);
         let entry = post
-            .data_source_values()
+            .data_source_values
             .read_states()
             .find_map(|(id, state)| (id == &ds_id).then_some(state))
             .expect("data-source entry must survive merge");
@@ -2139,7 +2195,7 @@ mod post_apply_states_tests {
             &DataSourceValues::empty(),
             &state,
         );
-        let current = post.managed_current().get(&id).expect("merged entry");
+        let current = post.managed_current.get(&id).expect("merged entry");
         let present = match current {
             Current::Absent(state) => {
                 panic!("identifier row was classified absent: {state:?}")
@@ -2185,7 +2241,7 @@ mod post_apply_states_tests {
             &state,
         );
         let current = post
-            .managed_current()
+            .managed_current
             .get(&id)
             .expect("deposed-only row must retain its address classification");
 
@@ -2225,7 +2281,7 @@ mod post_apply_states_tests {
             &state,
         );
         let current = post
-            .managed_current()
+            .managed_current
             .get(&id)
             .expect("identifierless row must retain its address classification");
 
@@ -8272,7 +8328,7 @@ mod export_writeback_tests {
             &state,
         );
         let current = post_apply_states
-            .managed_current()
+            .managed_current
             .get(&id)
             .expect("partial-read row must be in the post-apply view");
         match current {
