@@ -976,6 +976,48 @@ mod tests {
     }
 
     #[test]
+    fn apply_create_and_update_require_unproven_wait_scheduler_target() {
+        let wait_id = crate::resolved_graph::wait_scheduler_id(&absolute_binding("ready"));
+        let mut resource = Resource::new("test", "consumer").with_root_binding("consumer");
+        resource.set_attr("comment", root_resource_ref("ready", "identifier"));
+        let previous = state_for(&resource.id).to_snapshot();
+        let mut reads = ResolvedDependencyReads::default();
+        reads.insert_known(wait_id.clone(), "identifier");
+        let consumer = ResolvedResource::from_resolved_parts_with_reads(
+            resource.with_dependency_phase(()),
+            [wait_id.clone()].into_iter().collect(),
+            ResolvedDependencies::default(),
+            reads,
+        );
+
+        for (operation, effect) in [
+            ("create", Effect::Create(consumer.clone())),
+            (
+                "update",
+                Effect::Update {
+                    identifier: crate::effect::fixture_applied_identifier("consumer-id"),
+                    from: Box::new(previous),
+                    to: consumer,
+                    changed_attributes: vec!["tags".to_string()],
+                },
+            ),
+        ] {
+            // A target effect does not prove that its absent wait was satisfied.
+            let effects = [create_effect("r"), effect];
+            let failure = build_effect_dependency_analysis(
+                &effects,
+                std::iter::empty(),
+                ScheduleInputs::Apply,
+            )
+            .expect_err("an absent wait without satisfaction evidence must remain missing");
+
+            assert_eq!(failure.unresolved().len(), 1, "{operation}");
+            assert_eq!(failure.unresolved()[0].effect_index(), 1, "{operation}");
+            assert_eq!(failure.unresolved()[0].id(), &wait_id, "{operation}");
+        }
+    }
+
+    #[test]
     fn delete_apply_edge_for_dependency_uses_blocked_by_if_delete() {
         let delete_target = delete_effect("foo", &[], &[]);
         let dependent_delete = delete_effect("dependent", &["foo"], &[]);

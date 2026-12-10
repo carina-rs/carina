@@ -1,0 +1,204 @@
+//! Regressions for applying consumer changes through wait bindings (carina#4706).
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+use tempfile::TempDir;
+
+const INITIAL_CONFIG: &str = r#"let r = mock.test.resource {
+  name = "a"
+  comment = "ready"
+}
+
+let ready = wait r {
+  until = r.comment == "ready"
+}
+
+let e = mock.test.resource {
+  name = "e"
+  comment = ready.identifier
+}
+"#;
+
+struct Scenario {
+    _temp: TempDir,
+    project: PathBuf,
+    mock_state: PathBuf,
+}
+
+impl Scenario {
+    fn applied(main: &str) -> Self {
+        let temp = tempfile::tempdir().expect("create temporary project");
+        let project = temp.path().to_path_buf();
+        let scenario = Self {
+            mock_state: project.join("mock-state.json"),
+            project,
+            _temp: temp,
+        };
+        fs::write(scenario.project.join("providers.crn"), "provider mock {}\n")
+            .expect("write providers.crn");
+        fs::write(
+            scenario.project.join("backend.crn"),
+            "backend local { path = \"carina.state.json\" }\n",
+        )
+        .expect("write backend.crn");
+        scenario.write_main(main);
+        assert_success("carina init", &scenario.carina(&["init", "."]));
+        assert_success("first carina apply", &scenario.apply());
+        scenario
+    }
+
+    fn write_main(&self, main: &str) {
+        fs::write(self.project.join("main.crn"), main).expect("write main.crn");
+    }
+
+    fn carina(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_carina"))
+            .current_dir(&self.project)
+            .env("NO_COLOR", "1")
+            .env_remove("CLICOLOR_FORCE")
+            .env("CARINA_MOCK_STATE_FILE", &self.mock_state)
+            .args(args)
+            .output()
+            .expect("run carina")
+    }
+
+    fn apply(&self) -> Output {
+        self.carina(&["apply", "--auto-approve", "."])
+    }
+
+    fn assert_no_changes(&self) {
+        let plan = self.carina(&["plan", "."]);
+        assert_success("carina plan after second apply", &plan);
+        let stdout = String::from_utf8_lossy(&plan.stdout);
+        assert!(
+            stdout.contains("No changes. Infrastructure is up-to-date."),
+            "the second apply must converge; stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&plan.stderr),
+        );
+    }
+}
+
+fn replaced_consumer(main: &str) -> String {
+    main.replace(
+        "  name = \"e\"",
+        "  name = \"e\"\n  replacement_key = \"x\"",
+    )
+}
+
+fn assert_success(label: &str, output: &Output) {
+    assert!(
+        output.status.success(),
+        "{label} failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+fn assert_ready_wait(plan: &Output) {
+    let stdout = String::from_utf8_lossy(&plan.stdout);
+    assert!(
+        stdout.lines().any(|line| line.contains("> ready (until ")),
+        "the plan must retain the ready wait node; stdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&plan.stderr),
+    );
+}
+
+#[test]
+fn wait_consumer_replacement_live_apply() {
+    let scenario = Scenario::applied(INITIAL_CONFIG);
+    scenario.write_main(&replaced_consumer(INITIAL_CONFIG));
+
+    let apply = scenario.apply();
+    assert_success("second carina apply with replaced consumer", &apply);
+    scenario.assert_no_changes();
+}
+
+#[test]
+fn wait_consumer_replacement_saved_plan_apply() {
+    let scenario = Scenario::applied(INITIAL_CONFIG);
+    scenario.write_main(&replaced_consumer(INITIAL_CONFIG));
+
+    let plan = scenario.carina(&["plan", "--out", "change.plan", "."]);
+    assert_success("carina plan --out with replaced consumer", &plan);
+    let apply = scenario.carina(&["apply", "change.plan", "--auto-approve"]);
+    assert_success("second carina apply from saved plan", &apply);
+    scenario.assert_no_changes();
+}
+
+#[test]
+fn wait_consumer_in_place_update() {
+    let scenario = Scenario::applied(INITIAL_CONFIG);
+    scenario.write_main(
+        &INITIAL_CONFIG.replace("  name = \"e\"", "  name = \"e\"\n  tags = { a = \"b\" }"),
+    );
+
+    let apply = scenario.apply();
+    assert_success("second carina apply with updated consumer", &apply);
+    scenario.assert_no_changes();
+}
+
+#[test]
+fn wait_consumer_replacement_with_wait_depends_on() {
+    let initial = format!(
+        "let v = mock.test.resource {{ name = \"v\" }}\n\n{}",
+        INITIAL_CONFIG.replace(
+            "let ready = wait r {",
+            "let ready = wait r {\n  depends_on = [v]",
+        ),
+    );
+    let scenario = Scenario::applied(&initial);
+    scenario.write_main(&replaced_consumer(&initial));
+
+    let apply = scenario.apply();
+    assert_success("second carina apply with wait depends_on", &apply);
+    scenario.assert_no_changes();
+}
+
+#[test]
+fn wait_target_and_consumer_replacement_preserves_wait_and_order() {
+    let scenario = Scenario::applied(INITIAL_CONFIG);
+    scenario.write_main(&replaced_consumer(INITIAL_CONFIG).replace(
+        "  name = \"a\"",
+        "  name = \"a\"\n  replacement_key = \"x\"",
+    ));
+
+    let plan = scenario.carina(&["plan", "."]);
+    assert_success("carina plan with replaced target and consumer", &plan);
+    assert_ready_wait(&plan);
+
+    let apply = scenario.apply();
+    assert_success(
+        "second carina apply with replaced target and consumer",
+        &apply,
+    );
+    let stderr = String::from_utf8_lossy(&apply.stderr);
+    let target_create = stderr
+        .find("✓ Create mock.test.resource r took")
+        .unwrap_or_else(|| panic!("target create must complete; stderr:\n{stderr}"));
+    let consumer_create = stderr
+        .find("✓ Create mock.test.resource e took")
+        .unwrap_or_else(|| panic!("consumer create must complete; stderr:\n{stderr}"));
+    assert!(
+        target_create < consumer_create,
+        "the consumer must be applied after the target's create; stderr:\n{stderr}"
+    );
+    scenario.assert_no_changes();
+}
+
+#[test]
+fn wait_consumer_replacement_retains_unsatisfied_wait_in_plan() {
+    let scenario = Scenario::applied(INITIAL_CONFIG);
+    scenario.write_main(&replaced_consumer(INITIAL_CONFIG).replace(
+        "until = r.comment == \"ready\"",
+        "until = r.comment == \"nope\"",
+    ));
+
+    let plan = scenario.carina(&["plan", "."]);
+    assert_success(
+        "carina plan with unsatisfied wait and replaced consumer",
+        &plan,
+    );
+    assert_ready_wait(&plan);
+}
