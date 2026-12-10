@@ -166,7 +166,7 @@ rule: all alternatives must infer identical `TypeExpr`s. Slot reads differing
 only in member layers therefore compare equal. An explicit compatible annotation
 accepts otherwise mixed declarations; inference does not widen their types.
 
-Schema fingerprint encoding is v13. Saved-plan format 50 supersedes 49.
+Schema fingerprint encoding is v13. Saved-plan format 51 supersedes 50.
 Replacement `required_by` and `required_children` values are non-empty ordered
 sets of resource or deferred-effect identities. Decoding rejects empty lists.
 The format retains quoted validation string literals, checked for interpolation on decode.
@@ -179,7 +179,11 @@ deferred. Format 50 records consumer attributes and their reference hints under
 replacement cascades. Empty reference maps are omitted. It also stores child
 moves and imports in their deferred template’s `takeovers` payload, rather than
 as independently executable effects.
-Format-49 and older plans must be regenerated; their version gate fails
+The plan records `satisfied_waits` as wait scheduler identities when an unchanged
+target’s cached state satisfies `until` and the wait gates a pending consumer
+change. Replay retains this evidence through scheduling; an absent wait without
+recorded satisfaction remains a missing dependency.
+Format-50 and older plans must be regenerated; their version gate fails
 before payload decoding or fingerprint verification.
 
 Every typed destination uses one String/Int identity rule: same identity

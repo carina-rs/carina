@@ -319,21 +319,21 @@ pub fn build_destroy_wait_aliases(
 
     wait_bindings
         .iter()
-        .filter(|wait| referenced_bindings.contains(&wait.id))
+        .filter(|wait| referenced_bindings.contains(wait.id.as_resolved()))
         .filter_map(|wait| {
             if !destroy_targets.contains(wait.target_id.id()) {
                 return None;
             }
             let mut consumers = delete_dependencies
                 .iter()
-                .filter(|(_, dependencies)| dependencies.contains(&wait.id))
+                .filter(|(_, dependencies)| dependencies.contains(wait.id.as_resolved()))
                 .map(|(id, _)| id.clone())
                 .collect::<Vec<_>>();
             consumers.sort();
             consumers.dedup();
 
             DestroyWaitAlias::new(
-                wait.id.clone(),
+                wait.id.as_resolved().clone(),
                 wait.target_id.id().clone(),
                 wait.explicit_dependencies.clone(),
                 consumers,

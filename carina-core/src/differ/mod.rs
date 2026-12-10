@@ -37,6 +37,21 @@ pub use plan::{
     block_deletes_on_prior_consumer_updates, create_plan, create_plan_with_cascades,
 };
 
+// Only the differ can construct the capability to mint and record satisfied waits.
+pub(crate) struct SatisfiedWaitAuthority(());
+
+#[cfg(test)]
+pub(crate) fn record_satisfied_wait_for_test(
+    plan: &mut crate::plan::Plan,
+    scheduler_id: crate::resolved_graph::WaitSchedulerId,
+) {
+    let authority = SatisfiedWaitAuthority(());
+    plan.record_satisfied_wait(
+        crate::plan::SatisfiedWait::from_cached_state(scheduler_id, &authority),
+        &authority,
+    );
+}
+
 /// Typed failures before a plan can become executable.
 #[derive(Debug, thiserror::Error)]
 pub enum PlanComparisonError {

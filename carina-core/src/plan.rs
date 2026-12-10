@@ -23,6 +23,7 @@ use crate::module_resolver::ModuleConstraintDiagnostic;
 use crate::name_override::NameOverride;
 use crate::provider::{AppliedIdentifier, Timestamp};
 use crate::replacement::{CheckedReplacement, ReplacementInputs, ReplacementScheduling};
+use crate::resolved_graph::WaitSchedulerId;
 #[cfg(test)]
 use crate::resource::Directives;
 pub use crate::resource::PreventDestroySource;
@@ -739,6 +740,45 @@ impl IgnoredChangeSummary {
     }
 }
 
+/// A wait that the differ proved satisfied by an unchanged target's cached state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SatisfiedWait {
+    scheduler_id: WaitSchedulerId,
+}
+
+impl SatisfiedWait {
+    pub(crate) fn from_cached_state(
+        scheduler_id: WaitSchedulerId,
+        _authority: &crate::differ::SatisfiedWaitAuthority,
+    ) -> Self {
+        Self { scheduler_id }
+    }
+
+    pub fn scheduler_id(&self) -> &ResolvedResourceId {
+        self.scheduler_id.as_resolved()
+    }
+}
+
+fn deserialize_satisfied_waits<'de, D>(deserializer: D) -> Result<Vec<SatisfiedWait>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Only the unresolved saved-plan boundary can reload recorded evidence.
+    #[derive(Deserialize)]
+    struct RecordedSatisfiedWait {
+        scheduler_id: ResolvedResourceId,
+    }
+
+    Vec::<RecordedSatisfiedWait>::deserialize(deserializer)?
+        .into_iter()
+        .map(|wait| {
+            WaitSchedulerId::from_recorded(wait.scheduler_id)
+                .map(|scheduler_id| SatisfiedWait { scheduler_id })
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
 /// Mutable plan inputs. Rendering and execution require [`AdmittedPlan`].
 /// Decode [`UnresolvedSavedPlan`] and resolve it with schemas to load a plan.
 ///
@@ -750,6 +790,8 @@ impl IgnoredChangeSummary {
 #[serde(bound(serialize = "S: Serialize + Clone, V: PlanValueKind"))]
 pub struct Plan<S = ModuleSource, V: PlanValueKind = NoPlaceholder> {
     effects: Vec<EffectWithSource<S, V>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    satisfied_waits: Vec<SatisfiedWait>,
     #[serde(skip)]
     pub(crate) observation_identity: std::sync::Arc<()>,
     /// The desired projection belongs to the plan, including unchanged inputs.
@@ -785,6 +827,7 @@ pub struct Plan<S = ModuleSource, V: PlanValueKind = NoPlaceholder> {
 impl<S: PartialEq, V: PlanValueKind> PartialEq for Plan<S, V> {
     fn eq(&self, other: &Self) -> bool {
         self.effects == other.effects
+            && self.satisfied_waits == other.satisfied_waits
             && self.replacement_inputs == other.replacement_inputs
             && self.ignored_change_summaries == other.ignored_change_summaries
             && self.replace_display == other.replace_display
@@ -799,6 +842,7 @@ impl<S, V: PlanValueKind> Default for Plan<S, V> {
     fn default() -> Self {
         Self {
             effects: Vec::new(),
+            satisfied_waits: Vec::new(),
             observation_identity: std::sync::Arc::new(()),
             observation_desired: HashMap::new(),
             replacements: ReplacementScheduling::default(),
@@ -895,6 +939,7 @@ impl<S: Clone, V: PlanValueKind> AdmittedPlan<S, V> {
             self.replacements.clone(),
             self.replacement_inputs.prepared_names.clone(),
             self.writeback.clone(),
+            self.satisfied_waits.clone(),
         )
     }
 }
@@ -905,6 +950,12 @@ impl<S: Clone, V: PlanValueKind> AdmittedPlan<S, V> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnresolvedSavedPlan {
     effects: Vec<UnresolvedSavedEffect>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_satisfied_waits"
+    )]
+    satisfied_waits: Vec<SatisfiedWait>,
     #[serde(default, skip_serializing_if = "ReplacementInputs::is_empty")]
     replacement_inputs: Box<ReplacementInputs>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -942,6 +993,7 @@ impl UnresolvedSavedPlan {
             errors,
             abandoned_deposed,
             destroy_ordering_notices,
+            satisfied_waits,
         } = plan;
         Self {
             effects: effects
@@ -955,6 +1007,7 @@ impl UnresolvedSavedPlan {
             errors,
             abandoned_deposed,
             destroy_ordering_notices,
+            satisfied_waits,
         }
     }
 }
@@ -1033,6 +1086,7 @@ impl UnresolvedSavedPlan {
             errors,
             abandoned_deposed,
             destroy_ordering_notices,
+            satisfied_waits,
         } = self;
         let effects = effects
             .into_iter()
@@ -1052,6 +1106,7 @@ impl UnresolvedSavedPlan {
             errors,
             abandoned_deposed,
             destroy_ordering_notices,
+            satisfied_waits,
         })
     }
 }
@@ -1070,6 +1125,7 @@ impl<V: PlanValueKind> From<Plan<ModuleSource, V>> for Plan<SavedModuleSource, V
             errors,
             abandoned_deposed,
             destroy_ordering_notices,
+            satisfied_waits,
         } = plan;
         Self {
             replacements,
@@ -1083,6 +1139,7 @@ impl<V: PlanValueKind> From<Plan<ModuleSource, V>> for Plan<SavedModuleSource, V
             errors,
             abandoned_deposed,
             destroy_ordering_notices,
+            satisfied_waits,
         }
     }
 }
@@ -1187,6 +1244,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
             errors,
             abandoned_deposed,
             destroy_ordering_notices,
+            satisfied_waits,
         } = self;
         let mut plan = Plan {
             // The replacement vector was mapped by a caller. Execution must
@@ -1202,6 +1260,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
             errors,
             abandoned_deposed,
             destroy_ordering_notices,
+            satisfied_waits,
         };
         plan.capture_all_effect_observation_desired();
         plan
@@ -1334,9 +1393,10 @@ impl<S, V: PlanValueKind> Plan<S, V> {
     where
         S: Clone,
     {
-        let (effects, replacements, temporary_names) = admitted.into_parts();
+        let (effects, replacements, temporary_names, satisfied_waits) = admitted.into_parts();
         self.effects = effects;
         self.replacements = replacements;
+        self.satisfied_waits = satisfied_waits;
         self.replacement_inputs.prepared_names = temporary_names.clone();
         for (id, name) in temporary_names {
             for display in &mut self.replace_display {
@@ -1424,7 +1484,20 @@ impl<S, V: PlanValueKind> Plan<S, V> {
             },
             &associations,
             &prepared_names,
+            &self.satisfied_waits,
         )
+    }
+
+    pub fn satisfied_waits(&self) -> &[SatisfiedWait] {
+        &self.satisfied_waits
+    }
+
+    pub(crate) fn record_satisfied_wait(
+        &mut self,
+        wait: SatisfiedWait,
+        _authority: &crate::differ::SatisfiedWaitAuthority,
+    ) {
+        self.satisfied_waits.push(wait);
     }
 
     pub fn effects(&self) -> &[Effect<S, V>] {
@@ -1680,6 +1753,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
             errors: _errors,
             abandoned_deposed: _abandoned_deposed,
             destroy_ordering_notices: _destroy_ordering_notices,
+            satisfied_waits: _satisfied_waits,
         } = self;
 
         effects
@@ -2080,7 +2154,11 @@ impl std::fmt::Display for PlanSummary {
 
 impl<S: Clone, V: PlanValueKind> Plan<S, V> {
     pub(crate) fn scheduling_effects(&self) -> crate::replacement::EffectGraph<'_, S, V> {
-        crate::replacement::EffectGraph::new(&self.effects, &self.replacements)
+        crate::replacement::EffectGraph::new(
+            &self.effects,
+            &self.replacements,
+            &self.satisfied_waits,
+        )
     }
 }
 impl<S: Clone> Plan<S> {
@@ -2935,6 +3013,55 @@ mod tests {
         assert_eq!(
             deserialized,
             SavedPlan::from(crate::test_support::snapshot_plan(&plan))
+        );
+    }
+
+    #[test]
+    fn saved_plan_rejects_non_wait_satisfied_wait_scheduler_ids() {
+        let wait_id = crate::resolved_graph::wait_scheduler_id(&absolute("ready"));
+        for scheduler_id in [
+            ResolvedResourceId::with_provider_identity("mock", "test.resource", "r", None),
+            ResolvedResourceId::with_identity("test.resource", "r"),
+            ResolvedResourceId::with_identity("__lookup", "ready"),
+            ResolvedResourceId::with_provider_identity("mock", "__wait", "ready", None),
+            ResolvedResourceId::with_provider_identity(
+                "",
+                "__wait",
+                "ready",
+                Some("instance".into()),
+            ),
+        ] {
+            let error = serde_json::from_value::<UnresolvedSavedPlan>(serde_json::json!({
+                "effects": [],
+                "satisfied_waits": [
+                    { "scheduler_id": wait_id },
+                    { "scheduler_id": scheduler_id },
+                ],
+            }))
+            .expect_err("a non-wait scheduler id must be rejected during saved-plan decoding");
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("satisfied wait scheduler_id must be a wait scheduler id"),
+                "{scheduler_id}: {error}",
+            );
+        }
+    }
+
+    #[test]
+    fn saved_plan_decodes_wait_satisfied_wait_scheduler_id() {
+        let scheduler_id = crate::resolved_graph::wait_scheduler_id(&absolute("ready"));
+        let plan = serde_json::from_value::<UnresolvedSavedPlan>(serde_json::json!({
+            "effects": [],
+            "satisfied_waits": [{ "scheduler_id": scheduler_id }],
+        }))
+        .expect("a wait scheduler id must decode successfully");
+
+        assert_eq!(plan.satisfied_waits.len(), 1);
+        assert_eq!(
+            plan.satisfied_waits[0].scheduler_id(),
+            scheduler_id.as_resolved()
         );
     }
 
