@@ -11706,7 +11706,7 @@ let reader = mock.test.Consumer { name = consumer.observed_name }
             .value_dependencies()
             .iter()
             .collect::<Vec<_>>(),
-        [&resolved_wait.id],
+        [resolved_wait.id.as_resolved()],
         "a concrete wait output must retain the wait scheduler edge",
     );
 
@@ -11721,7 +11721,7 @@ let reader = mock.test.Consumer { name = consumer.observed_name }
             .expect("resolve consumer target"),
     );
     let wait_effect = crate::effect::Effect::Wait {
-        id: resolved_wait.id,
+        id: resolved_wait.id.as_resolved().clone(),
         target_id: resolved_wait.target_id,
         until: crate::wait::predicate::WaitPredicate::equals(
             crate::wait::predicate::AttrPath::single("status"),

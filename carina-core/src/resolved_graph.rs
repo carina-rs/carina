@@ -1258,7 +1258,7 @@ fn build_expanded_targets<'a, S>(
         targets.insert_binding(
             binding.clone(),
             ExpandedTarget::Wait {
-                id: wait_scheduler_id(binding),
+                id: wait_scheduler_id(binding).as_resolved().clone(),
             },
         )?;
     }
@@ -1451,10 +1451,35 @@ pub fn resolve_data_source_read_dependencies<S: Clone>(
         .collect()
 }
 
-pub fn wait_scheduler_id(binding: &AbsoluteBindingAddress) -> ResolvedResourceId {
+/// A wait scheduler identity constructed from a binding or checked saved-plan input.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(transparent)]
+pub struct WaitSchedulerId(ResolvedResourceId);
+
+impl WaitSchedulerId {
+    pub fn as_resolved(&self) -> &ResolvedResourceId {
+        &self.0
+    }
+
+    /// Reload a wait scheduler identity at the saved-plan decoding boundary.
+    pub(crate) fn from_recorded(scheduler_id: ResolvedResourceId) -> Result<Self, &'static str> {
+        if !scheduler_id.provider().is_empty()
+            || scheduler_id.provider_instance().is_some()
+            || scheduler_id.resource_type() != format!("{SYNTHETIC_TYPE_PREFIX}wait")
+        {
+            return Err("satisfied wait scheduler_id must be a wait scheduler id");
+        }
+        Ok(Self(scheduler_id))
+    }
+}
+
+pub fn wait_scheduler_id(binding: &AbsoluteBindingAddress) -> WaitSchedulerId {
     let identity = ResourceIdentity::try_from(binding.to_string())
         .expect("parser binding names are non-empty scheduler identities");
-    ResolvedResourceId::with_identity(format!("{SYNTHETIC_TYPE_PREFIX}wait"), identity)
+    WaitSchedulerId(ResolvedResourceId::with_identity(
+        format!("{SYNTHETIC_TYPE_PREFIX}wait"),
+        identity,
+    ))
 }
 
 /// Return only authored loop groups that own this existing binding.
@@ -1974,11 +1999,11 @@ where
         })();
         match dependencies {
             Ok(dependencies) => {
-                ephemeral_dependencies.insert(id, dependencies);
+                ephemeral_dependencies.insert(id.as_resolved().clone(), dependencies);
             }
             Err(error) => {
                 wait_error.get_or_insert(error);
-                invalid_ephemeral_ids.insert(id);
+                invalid_ephemeral_ids.insert(id.as_resolved().clone());
             }
         }
     }
@@ -2922,7 +2947,10 @@ mod tests {
         let (_, index) = resolve_expanded_graph(parsed.clone().into())
             .unwrap()
             .into_parts();
-        for id in [wait_scheduler_id(&absolute("ready")), lookup_id] {
+        for id in [
+            wait_scheduler_id(&absolute("ready")).as_resolved().clone(),
+            lookup_id,
+        ] {
             assert_eq!(
                 index.destroy_closures[&id]
                     .iter()

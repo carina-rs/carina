@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::effect::{DeferredReplaceDelete, DeletedInstanceKey, Effect, NonEmptyDeletes};
 use crate::plan::{
-    CreateBeforeDestroyError, ReplacementCannotCoexistError, SchemaNotRegisteredError,
-    UnchangedUniqueNameError,
+    CreateBeforeDestroyError, ReplacementCannotCoexistError, SatisfiedWait,
+    SchemaNotRegisteredError, UnchangedUniqueNameError,
 };
 use crate::resource::{
     ConcreteValue, PlanValueKind, ResolvedResource, ResolvedResourceId, SnapshotValue, Value,
@@ -548,6 +548,7 @@ pub struct AdmittedReplacementEffects<
     effects: Vec<Effect<S, P>>,
     scheduling: ReplacementScheduling,
     writeback: Vec<ReplacementWriteback>,
+    satisfied_waits: Vec<SatisfiedWait>,
 }
 
 /// Historical generation snapshots survive independently of display rows.
@@ -604,15 +605,23 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         registry: &SchemaRegistry,
         previous: impl Fn(&DeletedInstanceKey) -> BTreeMap<String, SnapshotValue>,
     ) -> Result<Self, ReplacementAdmissionError> {
-        Self::resolve_with_associations(effects, registry, previous, &HashMap::new())
+        Self::resolve_with_associations(effects, registry, previous, &HashMap::new(), &[])
     }
     pub(crate) fn resolve_with_associations(
         effects: &[Effect<S, P>],
         registry: &SchemaRegistry,
         previous: impl Fn(&DeletedInstanceKey) -> BTreeMap<String, SnapshotValue>,
         associations: &HashMap<ResolvedResourceId, HashSet<ResolvedResourceId>>,
+        satisfied_waits: &[SatisfiedWait],
     ) -> Result<Self, ReplacementAdmissionError> {
-        Self::resolve_with_context(effects, registry, previous, associations, &HashMap::new())
+        Self::resolve_with_context(
+            effects,
+            registry,
+            previous,
+            associations,
+            &HashMap::new(),
+            satisfied_waits,
+        )
     }
     fn resolve_with_context(
         effects: &[Effect<S, P>],
@@ -620,6 +629,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         previous: impl Fn(&DeletedInstanceKey) -> BTreeMap<String, SnapshotValue>,
         associations: &HashMap<ResolvedResourceId, HashSet<ResolvedResourceId>>,
         required: &CreateFirstRequirements,
+        satisfied_waits: &[SatisfiedWait],
     ) -> Result<Self, ReplacementAdmissionError> {
         let mut effects = effects.to_vec();
         let mut lineage = ReplacementLineage::default();
@@ -692,6 +702,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
             effects: effects.clone(),
             scheduling: ReplacementScheduling::default(),
             writeback: Vec::new(),
+            satisfied_waits: satisfied_waits.to_vec(),
         };
         for (index, checked) in &checked_replacements {
             known
@@ -812,6 +823,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
             effects,
             scheduling,
             writeback,
+            satisfied_waits: satisfied_waits.to_vec(),
         };
         for gate in 0..admitted.effects.len() {
             let Some(mut preview) = admitted.deferred_preflight_preview(gate, &previous) else {
@@ -838,11 +850,13 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         effects: Vec<Effect<S, P>>,
         scheduling: ReplacementScheduling,
         writeback: Vec<ReplacementWriteback>,
+        satisfied_waits: Vec<SatisfiedWait>,
     ) -> Self {
         Self {
             effects,
             scheduling,
             writeback,
+            satisfied_waits,
         }
     }
     pub(crate) fn with_materialized(
@@ -894,6 +908,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
             |id| previous.get(id).cloned().unwrap_or_default(),
             &associations,
             &required,
+            &self.satisfied_waits,
         )
     }
     pub(crate) fn writeback(&self) -> &[ReplacementWriteback] {
@@ -908,8 +923,10 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
                 .any(|old| old.id() == id && old.generation().is_current())
         })
     }
-    pub(super) fn into_parts(self) -> (Vec<Effect<S, P>>, ReplacementScheduling) {
-        (self.effects, self.scheduling)
+    pub(super) fn into_parts(
+        self,
+    ) -> (Vec<Effect<S, P>>, ReplacementScheduling, Vec<SatisfiedWait>) {
+        (self.effects, self.scheduling, self.satisfied_waits)
     }
 }
 
@@ -975,7 +992,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
 
 impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
     pub(crate) fn graph(&self) -> EffectGraph<'_, S, P> {
-        EffectGraph::new(&self.effects, &self.scheduling)
+        EffectGraph::new(&self.effects, &self.scheduling, &self.satisfied_waits)
     }
     pub fn dependency_analysis<'a>(
         &self,
@@ -1012,6 +1029,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
                 effects,
                 scheduling,
                 writeback: self.writeback,
+                satisfied_waits: self.satisfied_waits,
             },
             deferred_replace_teardowns,
             source_effect_indices,
@@ -1023,19 +1041,25 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
 pub(crate) struct EffectGraph<'plan, S, P: PlanValueKind> {
     effects: &'plan [Effect<S, P>],
     scheduling: &'plan ReplacementScheduling,
+    satisfied_waits: &'plan [SatisfiedWait],
 }
 impl<'plan, S: Clone, P: PlanValueKind> EffectGraph<'plan, S, P> {
     pub(super) fn new(
         effects: &'plan [Effect<S, P>],
         scheduling: &'plan ReplacementScheduling,
+        satisfied_waits: &'plan [SatisfiedWait],
     ) -> Self {
         Self {
             effects,
             scheduling,
+            satisfied_waits,
         }
     }
     pub(crate) fn effects(&self) -> &[Effect<S, P>] {
         self.effects
+    }
+    pub(crate) fn satisfied_waits(&self) -> &[SatisfiedWait] {
+        self.satisfied_waits
     }
     pub(crate) fn dependency_analysis<'a>(
         &self,
@@ -1732,6 +1756,7 @@ mod tests {
             |_| std::collections::BTreeMap::new(),
             &HashMap::new(),
             &required,
+            &[],
         )
         .unwrap_err();
         let existing = AdmittedReplacementEffects::resolve(&effects[..1], &schemas, |_| {
@@ -1824,6 +1849,7 @@ mod tests {
             effects,
             scheduling,
             writeback: Vec::new(),
+            satisfied_waits: Vec::new(),
         };
         let promotions = cycle_promotions(&admitted);
         assert_eq!(
@@ -2672,7 +2698,7 @@ mod tests {
             |_| request.old_instances()[0].previous_attributes.clone(),
         )
         .unwrap();
-        let (effects, scheduling) = admitted.into_parts();
+        let (effects, scheduling, _) = admitted.into_parts();
         let Effect::Create(target) = &effects[0] else {
             unreachable!()
         };
@@ -3102,7 +3128,7 @@ mod tests {
                 std::collections::BTreeMap::new()
             });
             if !reversed {
-                let (_, scheduling) = admission.unwrap().into_parts();
+                let (_, scheduling, _) = admission.unwrap().into_parts();
                 assert!(
                     !scheduling.is_create_first(b_id.as_inner()),
                     "acyclic historical dependencies do not require coexistence"
@@ -3113,7 +3139,7 @@ mod tests {
                     "historical delete edges require an impossible B create-first"
                 );
             } else {
-                let (effects, scheduling) = admission.unwrap().into_parts();
+                let (effects, scheduling, satisfied_waits) = admission.unwrap().into_parts();
                 assert!(
                     scheduling.is_create_first(b_id.as_inner()),
                     "B must be promoted before scheduling the reversed old/new dependency"
@@ -3122,6 +3148,7 @@ mod tests {
                     effects.clone(),
                     scheduling,
                     Vec::new(),
+                    satisfied_waits,
                 )
                 .dependency_analysis(std::iter::empty())
                 .unwrap();

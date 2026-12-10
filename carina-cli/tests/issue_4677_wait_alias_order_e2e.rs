@@ -188,9 +188,9 @@ fn direct_reference_updates_dependent_in_same_apply_control() {
 }
 
 #[test]
-fn wait_alias_dependent_second_apply_fails_known_limitation_4705() {
+fn wait_alias_dependent_needs_second_apply_known_limitation_4705() {
     // #4705: replacement cascades do not follow wait aliases.
-    // The second apply also fails on main when the wait target has no effect.
+    // The dependent is updated on the second apply after the target rotates.
     let scenario = Scenario::new();
     scenario.write("k1", "ready");
     scenario.run(&["init", "."]);
@@ -260,20 +260,25 @@ fn wait_alias_dependent_second_apply_fails_known_limitation_4705() {
         "{next_plan}"
     );
 
-    let provider_before_second_apply = scenario.read("mock-provider-state.json");
-    let second_apply = scenario.run_unchecked(&["apply", "--auto-approve", "."]);
-    let failure = render(&second_apply);
-    assert!(!second_apply.status.success(), "{failure}");
+    let second_apply = render(&scenario.run(&["apply", "--auto-approve", "."]));
     assert!(
-        failure.contains("required scheduling target `ready` is missing"),
-        "{failure}"
+        second_apply.contains("Apply complete! 1 changes applied."),
+        "{second_apply}"
     );
-    assert!(failure.contains("missing dependency"), "{failure}");
     assert_eq!(scenario.attrs("r"), after);
-    assert_eq!(scenario.attrs("e")["comment"], before["name"]);
-    assert_eq!(
-        scenario.read("mock-provider-state.json"),
-        provider_before_second_apply
+    assert_eq!(scenario.attrs("e")["comment"], after["name"]);
+    let provider = scenario.read("mock-provider-state.json");
+    let provider_dependent = provider["states"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|attributes| attributes["name"] == "e")
+        .unwrap();
+    assert_eq!(provider_dependent["comment"], after["name"], "{provider:#}");
+    let final_plan = render(&scenario.run(&["plan", "."]));
+    assert!(
+        final_plan.contains("No changes. Infrastructure is up-to-date."),
+        "{final_plan}"
     );
 }
 

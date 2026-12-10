@@ -179,7 +179,11 @@ deferred. Format 50 records consumer attributes and their reference hints under
 replacement cascades. Empty reference maps are omitted. It also stores child
 moves and imports in their deferred template’s `takeovers` payload, rather than
 as independently executable effects.
-Format 51 removes generated replacement names from display metadata, saved
+The plan records `satisfied_waits` as wait scheduler identities when an unchanged
+target’s cached state satisfies `until` and the wait gates a pending consumer
+change. Replay retains this evidence through scheduling; an absent wait without
+recorded satisfaction remains a missing dependency.
+Format 52 removes generated replacement names from display metadata, saved
 replacement inputs, and plan override records. An unfixed prefix name is encoded as
 `{"Unknown":{"PendingPrefixName":{"prefix":"a-"}}}` with its prefix provenance.
 Plans display `(known after apply)` and retain consumer references. Saving or
@@ -191,8 +195,8 @@ An unchanged plain unique name is rejected when it would collide with the old
 instance. An in-memory prepared request retains its issued name for retries and
 continuations. ID-less in-flight persistence does not retain ordinary public
 request attributes, so a resend after a process restart prepares a new prefix
-name; format 51 adds no durable name reservation.
-Format-50 and older plans must be regenerated; their version gate fails
+name; format 52 adds no durable name reservation.
+Format-51 and older plans must be regenerated; their version gate fails
 before payload decoding or fingerprint verification.
 
 Every typed destination uses one String/Int identity rule: same identity
