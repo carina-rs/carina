@@ -1,0 +1,7 @@
+let q = read mock.iam.Roles {
+  name_regex = r.lifecycle_configuration.transition.storage_class
+}
+
+mock.test.resource {
+  name = "c-${q.names[0]}"
+}

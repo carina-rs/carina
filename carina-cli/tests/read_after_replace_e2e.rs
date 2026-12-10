@@ -1,4 +1,4 @@
-//! Regressions for reads after managed changes (carina#4656, carina#4663).
+//! Regressions for reads after managed changes (carina#4656, carina#4662, carina#4663).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -22,7 +22,17 @@ impl Case {
             "replace_user_attribute" | "update_other_attribute_control" => {
                 ("r.replacement_key", "k1", "comment")
             }
-            "update_input_attribute_stays_plan_time" => ("r.comment", "1", "comment"),
+            "update_input_attribute"
+            | "update_via_let"
+            | "update_via_module_argument"
+            | "update_chained"
+            | "no_change_control" => ("r.comment", "1", "comment"),
+            "update_in_interpolation" => ("'^${r.comment}$'", "^1$", "comment"),
+            "update_nested_field" => (
+                "r.lifecycle_configuration.transition.storage_class",
+                "1",
+                "lifecycle_configuration",
+            ),
             "replace_with_new_upstream_read_uses_create_before_destroy" => {
                 (r#""${r.comment}-${n.identifier}""#, "1", "replacement_key")
             }
@@ -54,13 +64,19 @@ impl Case {
         self.replacement() && self.has_consumer()
     }
     fn control(self) -> bool {
-        self.name.ends_with("control") || self.name == "update_input_attribute_stays_plan_time"
+        self.name.ends_with("control")
+    }
+    fn updates_read_input(self) -> bool {
+        self.name.starts_with("update_") && !self.control()
     }
     fn chained(self) -> bool {
         self.name.ends_with("chained")
     }
     fn module(self) -> bool {
-        self.name == "replace_in_module"
+        matches!(
+            self.name,
+            "replace_in_module" | "update_via_module_argument"
+        )
     }
     fn has_new_upstream(self) -> bool {
         self.name == "replace_with_new_upstream_read_uses_create_before_destroy"
@@ -68,7 +84,7 @@ impl Case {
 
     fn expected_read_input(self, identity: &str) -> Value {
         if self.control() {
-            return json!({"String": if self.name == "update_input_attribute_stays_plan_time" { "2" } else { self.old_input }});
+            return json!({"String": self.old_input});
         }
         if identity == "q2" {
             return json!({"ResourceRef": {"path": {
@@ -175,8 +191,8 @@ let consumers = for (_, item) in q.names {{
         }
         assert_success("carina init", &scenario.carina(&["init", "."]));
 
-        // Measure read addresses before any resource exists. Expected inputs
-        // below are authored refs: HEAD folds user attributes even in this plan.
+        // Measure read addresses before any resource exists, including generated
+        // module addresses. Do not prescribe how user-written inputs are encoded.
         let fresh = scenario.carina(&["plan", "--json", "."]);
         assert_success("fresh-create JSON plan", &fresh);
         scenario.fresh_reads = read_effects(&parse_json(&fresh));
@@ -223,7 +239,7 @@ let consumers = for (_, item) in q.names {{
             scenario.consumer_names(),
             if !case.has_consumer() {
                 vec![]
-            } else if case.chained() {
+            } else if case.chained() && case.replacement() {
                 vec!["c-old-chain"]
             } else {
                 vec!["c-old"]
@@ -470,21 +486,29 @@ fn check_plan(checks: &mut Checks, scenario: &Scenario, label: &str, output: &Ou
         },
         format!("{label}: r must have the expected replacement/in-place change:\n{rendered}"),
     );
-    let expected_input = if case.name == "replace_user_attribute" {
-        "name_regex: 'k2'".to_owned()
+    let expected_input = if case.updates_read_input() {
+        None
+    } else if case.name == "replace_user_attribute" {
+        Some("name_regex: 'k2'".to_owned())
     } else if case.has_new_upstream() {
-        r#"name_regex: "1-${n.identifier}""#.to_owned()
-    } else if case.name == "update_input_attribute_stays_plan_time" {
-        "name_regex: '2'".to_owned()
+        Some(r#"name_regex: "1-${n.identifier}""#.to_owned())
     } else if case.control() {
-        format!("name_regex: '{}'", case.old_input)
+        Some(format!("name_regex: '{}'", case.old_input))
     } else {
-        format!("name_regex: {}", case.input)
+        Some(format!("name_regex: {}", case.input))
     };
-    checks.check(
-        rendered.contains(&expected_input),
-        format!("{label}: q must show {expected_input}:\n{rendered}"),
-    );
+    if let Some(expected_input) = expected_input {
+        checks.check(
+            rendered.contains(&expected_input),
+            format!("{label}: q must show {expected_input}:\n{rendered}"),
+        );
+    }
+    if case.updates_read_input() {
+        checks.check(
+            !rendered.contains("Data sources read during plan:"),
+            format!("{label}: changed-input reads must be read at apply, not completed during plan:\n{rendered}"),
+        );
+    }
     if case.control() {
         checks.check(
             scenario
@@ -530,11 +554,40 @@ fn check_plan(checks: &mut Checks, scenario: &Scenario, label: &str, output: &Ou
         let actual = reads
             .get(identity)
             .and_then(|read| read.pointer("/resource/attributes/name_regex"));
-        let expected = case.expected_read_input(identity);
-        checks.check(
-            actual == Some(&expected),
-            format!("{label}: Read {identity} must retain input {expected}; got {actual:?}"),
-        );
+        if case.updates_read_input() {
+            // Both provenance tracking and comparing evaluated inputs can meet
+            // this contract; neither a folded value nor a reference is required.
+            checks.check(
+                actual.is_some(),
+                format!("{label}: JSON plan must retain Read {identity} with its input"),
+            );
+        } else {
+            let expected = case.expected_read_input(identity);
+            checks.check(
+                actual == Some(&expected),
+                format!("{label}: Read {identity} must retain input {expected}; got {actual:?}"),
+            );
+        }
+        if case.updates_read_input() || case.control() {
+            let outcome = plan["data_source_values"]
+                .as_array()
+                .and_then(|values| {
+                    values
+                        .iter()
+                        .find(|value| value["id"]["identity"] == *identity)
+                })
+                .and_then(|value| value.pointer("/value/kind"))
+                .and_then(Value::as_str);
+            let expected = if case.control() {
+                "read"
+            } else {
+                "deferred_to_apply"
+            };
+            checks.check(
+                outcome == Some(expected),
+                format!("{label}: JSON read {identity} must be {expected}; got {outcome:?}"),
+            );
+        }
     }
     if !case.replacement() {
         let update = plan["plan"]["effects"]
@@ -632,7 +685,11 @@ fn check_apply(checks: &mut Checks, scenario: &Scenario, label: &str) {
         ),
     );
     if !case.replacement() {
-        let path = "/comment";
+        let path = if case.name == "update_nested_field" {
+            "/lifecycle_configuration/transition/storage_class"
+        } else {
+            "/comment"
+        };
         checks.check(
             attributes
                 .get("r")
@@ -644,11 +701,9 @@ fn check_apply(checks: &mut Checks, scenario: &Scenario, label: &str) {
             ),
         );
     }
-    let expected_name = if case.name == "update_input_attribute_stays_plan_time" {
-        "c-new"
-    } else if case.control() {
+    let expected_name = if case.control() {
         "c-old"
-    } else if case.chained() {
+    } else if case.chained() && case.replacement() {
         "c-new-chain"
     } else {
         "c-new"
@@ -1177,7 +1232,7 @@ fn replace_cascade() {
 
 #[test]
 fn inplace_control() {
-    // In-place updates are carina#4662.
+    // Updating comment does not change the provider-populated identifier input.
     changed_input_case("inplace_control");
 }
 
@@ -1480,13 +1535,13 @@ fn replace_with_new_upstream_read_uses_create_before_destroy() {
 
 #[test]
 fn update_other_attribute_control() {
-    // In-place updates are carina#4662.
+    // Updating comment must not defer a read of the unchanged replacement_key.
     changed_input_case("update_other_attribute_control");
 }
 
 #[test]
 fn unaffected_read_error_still_reported() {
-    let scenario = Scenario::applied_fixture("update_input_attribute_stays_plan_time");
+    let scenario = Scenario::applied_fixture("update_input_attribute");
     scenario.require_existing_match();
     fs::write(
         scenario.project.join("data.crn"),
@@ -1502,27 +1557,202 @@ mock.test.resource {
     .expect("replace q's input with a literal without managed dependencies");
     let plan = scenario.carina(&["plan", "."]);
     let rendered = output_text(&plan);
-    assert!(
+    let mut checks = Checks::default();
+    checks.check(
         !plan.status.success(),
-        "literal read error must still fail plan:\n{rendered}"
+        format!("literal read error must still fail plan:\n{rendered}"),
     );
-    assert!(
+    checks.check(
         rendered.contains("mock data-source name_regex has no existing managed value match"),
-        "the provider's read error must still be reported:\n{rendered}"
+        format!("the provider's read error must still be reported:\n{rendered}"),
     );
-    assert!(
+    checks.check(
         scenario
             .operations()
             .lines()
             .any(|line| line == "read iam.Roles.q"),
-        "the unaffected read must still run during planning"
+        "the unaffected read must still run during planning".to_owned(),
     );
+    checks.finish("unaffected_read_error_still_reported");
 }
 
 #[test]
-fn update_input_attribute_stays_plan_time() {
-    // In-place updates are carina#4662.
-    changed_input_case("update_input_attribute_stays_plan_time");
+fn update_input_attribute() {
+    changed_input_case("update_input_attribute");
+}
+
+#[test]
+fn update_via_let() {
+    changed_input_case("update_via_let");
+}
+
+#[test]
+fn update_via_module_argument() {
+    changed_input_case("update_via_module_argument");
+}
+
+#[test]
+fn update_in_interpolation() {
+    changed_input_case("update_in_interpolation");
+}
+
+#[test]
+fn update_nested_field() {
+    changed_input_case("update_nested_field");
+}
+
+#[test]
+fn update_chained() {
+    changed_input_case("update_chained");
+}
+
+#[test]
+fn update_read_errors_before_change() {
+    let scenario = Scenario::applied_fixture("update_input_attribute");
+    scenario.require_existing_match();
+    let mut checks = Checks::default();
+    let plan = scenario.carina(&["plan", "."]);
+    let rendered = output_text(&plan);
+    checks.check(
+        plan.status.success(),
+        format!("plan must succeed:\n{rendered}"),
+    );
+    checks.check(
+        !rendered.to_lowercase().contains("error") && !rendered.to_lowercase().contains("warning"),
+        format!("plan must not report the premature read failure:\n{rendered}"),
+    );
+    checks.check(
+        rendered.contains("<= mock.iam.Roles q"),
+        format!("plan must show q as a read at apply:\n{rendered}"),
+    );
+    let json = scenario.carina(&["plan", "--json", "."]);
+    checks.check(
+        json.status.success(),
+        format!("JSON plan must succeed:\n{}", output_text(&json)),
+    );
+    if json.status.success() {
+        let plan = parse_json(&json);
+        checks.check(
+            read_effects(&plan).contains_key("q"),
+            "JSON plan must contain q's apply-time Read effect".to_owned(),
+        );
+        checks.check(
+            plan["data_source_values"].as_array().is_some_and(|values| {
+                values.iter().any(|value| {
+                    value["id"]["identity"] == "q" && value["value"]["kind"] == "deferred_to_apply"
+                })
+            }),
+            "JSON plan must defer q after holding its premature read error".to_owned(),
+        );
+    }
+
+    // Exercise live apply even when the first-pass text and JSON plans fail.
+    scenario.clear_operations();
+    let apply = scenario.carina(&["apply", "--auto-approve", "--lock=false", "."]);
+    checks.check(
+        apply.status.success(),
+        format!("live apply must succeed:\n{}", output_text(&apply)),
+    );
+    check_apply(
+        &mut checks,
+        &scenario,
+        "live apply after premature read error",
+    );
+    checks.finish("update_read_errors_before_change");
+}
+
+#[test]
+fn no_change_control() {
+    let mut checks = Checks::default();
+    let mut final_states = Vec::new();
+    for saved in [false, true] {
+        let scenario = Scenario::applied_fixture("no_change_control");
+        let label = if saved { "saved plan" } else { "live plan" };
+        let before = scenario.resource_attributes();
+        let plan = if saved {
+            scenario.carina(&["plan", "--out", "unchanged.plan", "."])
+        } else {
+            scenario.carina(&["plan", "."])
+        };
+        checks.check(
+            plan.status.success() && output_text(&plan).contains("No changes."),
+            format!(
+                "{label}: unchanged configuration must have no managed changes:\n{}",
+                output_text(&plan)
+            ),
+        );
+        checks.check(
+            scenario
+                .operations()
+                .lines()
+                .any(|line| line == "read iam.Roles.q"),
+            format!("{label}: unchanged input must keep q's plan-time read"),
+        );
+        let json = scenario.carina(&["plan", "--json", "."]);
+        checks.check(
+            json.status.success(),
+            format!(
+                "{label}: unchanged JSON plan must succeed:\n{}",
+                output_text(&json)
+            ),
+        );
+        if json.status.success() {
+            let plan = parse_json(&json);
+            checks.check(
+                plan["plan"]["effects"].as_array().is_some_and(|effects| {
+                    effects.iter().all(|effect| effect.get("Read").is_some())
+                }),
+                format!("{label}: unchanged JSON plan must have no managed effects"),
+            );
+            checks.check(
+                plan["data_source_values"].as_array().is_some_and(|values| {
+                    values.iter().any(|value| {
+                        value["id"]["identity"] == "q" && value["value"]["kind"] == "read"
+                    })
+                }),
+                format!("{label}: JSON plan must mark q as read during plan"),
+            );
+        }
+        scenario.clear_operations();
+        let apply = scenario.carina(&[
+            "apply",
+            "--auto-approve",
+            "--lock=false",
+            if saved { "unchanged.plan" } else { "." },
+        ]);
+        checks.check(
+            apply.status.success(),
+            format!(
+                "{label}: unchanged apply must succeed:\n{}",
+                output_text(&apply)
+            ),
+        );
+        let operations = scenario.operations();
+        checks.check(
+            !operations.lines().any(|line| {
+                line.starts_with("create ")
+                    || line.starts_with("update ")
+                    || line.starts_with("delete ")
+            }),
+            format!("{label}: unchanged apply must not mutate managed resources:\n{operations}"),
+        );
+        let read = operations.lines().any(|line| line == "read iam.Roles.q");
+        checks.check(
+            read != saved,
+            format!("{label}: only live planning may read q; saved apply must reuse its plan-time result:\n{operations}"),
+        );
+        let after = scenario.resource_attributes();
+        checks.check(
+            after == before && scenario.consumer_names() == ["c-old"],
+            format!("{label}: unchanged apply must preserve r and c-old; got {after:?}"),
+        );
+        final_states.push(after);
+    }
+    checks.check(
+        final_states[0] == final_states[1],
+        "unchanged live and saved-plan apply must persist the same resource attributes".to_owned(),
+    );
+    checks.finish("no_change_control");
 }
 
 #[test]
