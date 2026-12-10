@@ -371,7 +371,16 @@ fn static_error(
     kind: Kind,
     message: &str,
 ) -> ConversionError {
-    let error = ConversionError::new(kind, &site.location, message).owned_by(site.node);
+    let location = if matches!(kind, Kind::ScalarKind | Kind::NotScalar)
+        && source.assignment_source_type().is_none()
+    {
+        source
+            .inferred_reference_location()
+            .unwrap_or(&site.location)
+    } else {
+        &site.location
+    };
+    let error = ConversionError::new(kind, location, message).owned_by(site.node);
     if site.parsing.secret || source.diagnostic_is_secret() {
         error.inside_secret()
     } else {
@@ -483,6 +492,7 @@ fn judge_source(
                     check_deferred()?;
                     if !discarded {
                         let source_bounds = match scalar {
+                            CompatibleScalar::InferredKind => None,
                             CompatibleScalar::Declaration(source) => {
                                 DeclarationBounds::from_declaration(source.as_attr())
                             }

@@ -578,7 +578,7 @@ pub fn cases() -> Vec<Case> {
             None,
         ),
         (
-            "schema_union_has_no_kind",
+            "schema_struct_with_union_field_is_object",
             "let r = mock.KindSource { payload = { choice = 'v' } }\nexports { x = r.payload }",
             "exports { y: Int = up.x }",
             Some(assignment("export 'y': ", "y", "Int", "object")),
@@ -596,7 +596,7 @@ pub fn cases() -> Vec<Case> {
             None,
         ),
         (
-            "interpolation_always_string",
+            "sole_enum_reference_interpolation_has_no_kind",
             "let selected = mock.actions.OidcSubject.ClaimKey.repo\nexports { x = \"${selected}\" }",
             "exports { y: Int = up.x }",
             None,
@@ -670,6 +670,7 @@ pub fn cases() -> Vec<Case> {
         .collect();
     cases.extend(resource_coalesces);
     cases.extend(round_one_cases());
+    cases.extend(round_two_cases());
     for case in &mut cases {
         // Source-less builtin mocks do not publish a named annotation catalog.
         // Native factories exercise the production CLI reporter with that catalog.
@@ -793,6 +794,84 @@ fn round_one_cases() -> Vec<Case> {
         });
     }
     cases
+}
+
+fn round_two_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    for (id, expression) in [
+        ("lower", "lower(r.key)"),
+        ("upper", "upper(r.key)"),
+        ("trim", "trim(r.key)"),
+        ("replace", "replace('a', 'b', r.key)"),
+        ("split", "split(',', r.key)"),
+    ] {
+        let list = id == "split";
+        cases.push(Case {
+            id: format!("r2_{id}_schema_reference_not_made"),
+            upstream: format!(
+                "let r = mock.test.reference {{ name = 'u' key = 'k-1' }}\nexports {{ x = {expression} }}\n"
+            ),
+            source: if list {
+                "exports { y: list(mock.keys.Key.Reference) = up.x }\n".into()
+            } else {
+                "mock.test.reference { name = 'd' key = up.x }\n".into()
+            },
+            parameter: "String".into(),
+            expected: None,
+            custom: list,
+            files: Vec::new(),
+        });
+    }
+    for (id, upstream, source, expected, custom) in [
+        (
+            "r2_lower_still_has_string_kind",
+            "let r = mock.test.reference { name = 'u' key = 'k-1' }\nexports { x = lower(r.key) }",
+            "exports { y: Int = up.x }",
+            Some(assignment("export 'y': ", "y", "Int", "String")),
+            false,
+        ),
+        (
+            "r2_conversion_drops_operand_reference",
+            "exports { x = 'ok' }",
+            "mock.Sink { attr = up.x as mock.Name }",
+            None,
+            true,
+        ),
+    ] {
+        cases.push(Case {
+            id: id.into(),
+            upstream: upstream.into(),
+            source: format!("{source}\n"),
+            parameter: "String".into(),
+            expected,
+            custom,
+            files: Vec::new(),
+        });
+    }
+    // Value-producing comprehensions are not legal Carina syntax. An indexed
+    // module loop is the closest exported selection that exercises Element.
+    cases.push(Case {
+        id: "r2_loop_selected_schema_string_not_made".into(),
+        upstream: "let r = mock.test.resource { name = 'r' }\nlet m = use { source = './module' }\nlet xs = for (i, v) in ['k-1', r.name] { m { value = v } }\nexports { x = xs[1].out }\n".into(),
+        source: "mock.test.reference { name = 'd' key = up.x }\n".into(),
+        parameter: "String".into(),
+        expected: None,
+        custom: false,
+        files: vec![("up/module/main.crn", "arguments { value: String }\nattributes { out = value }\n")],
+    });
+    cases
+}
+
+pub fn declared_coalesced_access_case() -> Case {
+    Case {
+        id: "r2_declared_coalesced_access_keeps_diagnostics".into(),
+        upstream: "exports { x: map(Int) = { a = 1 } }\n".into(),
+        source: "let m = up.x ?? { a = 1 }\nexports { y: Int = m.a }\n".into(),
+        parameter: "String".into(),
+        expected: Some("export 'y': expected Int, got access expression".into()),
+        custom: false,
+        files: Vec::new(),
+    }
 }
 
 pub fn unresolved_sink_case() -> Case {

@@ -156,6 +156,27 @@ impl ExactInferredKind {
         Kind::schema(&declaration).map(Self)
     }
 
+    pub(super) fn alternatives(children: &[JudgedExpr]) -> Option<Self> {
+        let mut children = children.iter();
+        let mut kind = children.next()?.exact_kind.as_ref()?.0.clone();
+        for child in children {
+            kind = kind.merge(&child.exact_kind.as_ref()?.0, Merge::Alternatives)?;
+        }
+        Some(Self(kind))
+    }
+
+    pub(in crate::parser::retained) fn conversion_scalar_kind(
+        &self,
+    ) -> Option<crate::schema::RefinedScalarKind> {
+        use crate::schema::RefinedScalarKind as Scalar;
+        match self.0 {
+            Kind::String { .. } => Some(Scalar::String),
+            Kind::Int => Some(Scalar::Int),
+            Kind::Float => Some(Scalar::Float),
+            Kind::Bool | Kind::List(_) | Kind::Object => None,
+        }
+    }
+
     pub(super) fn expression<B: BindingAddress>(
         node: &AuthoredExpr<ParserPlaceholder, B>,
         children: &[JudgedExpr],
@@ -202,19 +223,23 @@ impl ExactInferredKind {
                     return Self::declaration(signature.return_type.as_ref()?, config);
                 }
                 use crate::builtins::BuiltinResultTyping as R;
-                Self(
-                    match crate::builtins::Builtin::from_name(name)?.result_typing() {
-                        R::String => Kind::String { made: false },
-                        R::ConstructedString => Kind::String { made: true },
-                        R::Int => Kind::Int,
-                        R::StringList => Kind::List(Box::new(Kind::String { made: false })),
-                        R::ConstructedStringList => {
-                            Kind::List(Box::new(Kind::String { made: true }))
-                        }
-                        R::Argument(index) => children.get(index)?.exact_kind.as_ref()?.0.clone(),
-                        R::SecretString | R::Any | R::List | R::Map => return None,
+                use crate::builtins::{Builtin, BuiltinFunction};
+                let builtin = Builtin::from_name(name)?;
+                Self(match builtin.result_typing() {
+                    R::String => Kind::String { made: false },
+                    R::ConstructedString => Kind::String {
+                        made: matches!(
+                            builtin,
+                            Builtin::Function(BuiltinFunction::join | BuiltinFunction::cidr_subnet)
+                        ),
                     },
-                )
+                    R::Int => Kind::Int,
+                    R::StringList | R::ConstructedStringList => {
+                        Kind::List(Box::new(Kind::String { made: false }))
+                    }
+                    R::Argument(index) => children.get(index)?.exact_kind.as_ref()?.0.clone(),
+                    R::SecretString | R::Any | R::List | R::Map => return None,
+                })
             }
             ExprKind::Integer { .. } if all() => Self(Kind::Int),
             ExprKind::Boolean if all() => Self(Kind::Bool),
@@ -303,6 +328,10 @@ pub(super) struct InferredKindReference {
 }
 
 impl InferredKindReference {
+    pub(super) fn location(&self) -> &DeclarationLocation {
+        &self.location
+    }
+
     pub(super) fn new(
         kind: &ExactInferredKind,
         binding: &str,
@@ -423,3 +452,59 @@ impl std::fmt::Display for InferredUpstreamKindError {
     }
 }
 impl std::error::Error for InferredUpstreamKindError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_loop_element_merges_all_exact_kinds_as_alternatives() {
+        use crate::schema::{AttributeSchema, AttributeType, ResourceSchema, SchemaRegistry};
+
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert(
+            "mock",
+            ResourceSchema::new("Source")
+                .with_def("Text", AttributeType::string())
+                .attribute(AttributeSchema::optional("text", AttributeType::string()).build())
+                .attribute(AttributeSchema::optional("opaque", AttributeType::ref_("Text")).build())
+                .validate()
+                .unwrap(),
+        );
+        let config = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        for (leaf, exact) in [("text", true), ("opaque", false)] {
+            let parsed = crate::parser::parse_and_resolve(&format!(
+                "let r = mock.Source {{}}\nfor v in ['a', r.{leaf}] {{ mock.Source {{ text = v }} }}"
+            )).unwrap();
+            let report = judge_expressions(
+                &parsed,
+                &schemas,
+                &config,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
+            );
+            fn element<B: BindingAddress>(
+                node: &ExprValue<ParserPlaceholder, B>,
+            ) -> Option<&ExprValue<ParserPlaceholder, B>> {
+                if matches!(node.authored.kind, ExprKind::Element) {
+                    Some(node)
+                } else {
+                    node.authored.children.iter().find_map(element)
+                }
+            }
+            let node = parsed
+                .parser_binding_metadata
+                .syntax()
+                .expressions()
+                .roots()
+                .iter()
+                .find_map(element)
+                .unwrap();
+            let judged = report.expression(node.location()).unwrap();
+            assert_eq!(
+                judged.exact_kind,
+                exact.then_some(ExactInferredKind(Kind::String { made: false })),
+                "{leaf}: {judged:?}"
+            );
+        }
+    }
+}

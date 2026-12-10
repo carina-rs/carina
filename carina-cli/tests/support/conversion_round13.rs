@@ -222,7 +222,7 @@ async fn r13_measure_scalar_sources_and_plain_twins() {
 }
 
 #[tokio::test]
-async fn r13_unknown_scalar_sources_defer_to_resolved_slot_admission() {
+async fn r13_unknown_sources_defer_and_exact_inferred_scalar_misfits_reject() {
     for scene in scenes().into_iter().filter(|scene| {
         matches!(
             scene.row,
@@ -237,14 +237,33 @@ async fn r13_unknown_scalar_sources_defer_to_resolved_slot_admission() {
     }) {
         let (fixture, source) = fixture(&scene, true);
         let result = fixture.observe(scene.row, &source).await;
-        assert_eq!(result["validate"]["status"], "ok", "{result}");
-        assert_eq!(lsp_conversion_count(&result["lsp"]), 0, "{result}");
+        let exact_kind_misfit = scene.row == "4d unannotated int";
+        assert_eq!(
+            result["validate"]["status"],
+            if exact_kind_misfit { "error" } else { "ok" },
+            "{result}"
+        );
+        assert_eq!(
+            lsp_conversion_count(&result["lsp"]),
+            usize::from(exact_kind_misfit),
+            "{result}"
+        );
         let wrong_value = matches!(
             scene.row,
             "2 annotated list(Int)" | "3b unannotated int list" | "4d unannotated int"
         );
         assert_eq!(result["plan"]["ok"], !wrong_value, "{result}");
-        if wrong_value {
+        if exact_kind_misfit {
+            assert_eq!(
+                result["validate"]["errors"].as_array().unwrap().len(),
+                1,
+                "{result}"
+            );
+            assert_eq!(
+                result["validate"]["errors"][0]["code"], "conversion_scalar_kind",
+                "{result}"
+            );
+        } else if wrong_value {
             assert!(
                 result["plan"]["error"]
                     .as_str()
@@ -390,7 +409,7 @@ async fn r13b_upstream_source_type_owner_stage_matrix() {
         if new_body_mismatch {
             assert_upstream_body_mismatch(&twin, "expected mock.Name, got Int");
         }
-        let static_wrong_kind = scene.row == "4b annotated Int";
+        let static_wrong_kind = matches!(scene.row, "4b annotated Int" | "4d unannotated int");
         let wrong_value = matches!(
             scene.row,
             "2 annotated list(Int)"
@@ -421,6 +440,36 @@ async fn r13b_upstream_source_type_owner_stage_matrix() {
             );
         } else {
             assert_eq!(checked["validate"]["status"], "ok", "{checked}");
+        }
+        if scene.row == "4d unannotated int" {
+            let errors = checked["validate"]["errors"].as_array().unwrap();
+            assert_eq!(errors.len(), 1, "{checked}");
+            assert_eq!(checked["lsp"].as_array().unwrap().len(), 1, "{checked}");
+            assert_eq!(
+                errors[0]["message"], checked["lsp"][0]["message"],
+                "{checked}"
+            );
+            assert_eq!(
+                errors[0]["location"]["range"],
+                json!({
+                    "start": {"line": 2, "column": 20}, "end": {"line": 2, "column": 27}
+                }),
+                "{checked}"
+            );
+            assert_eq!(
+                checked["lsp"][0]["range"],
+                json!({
+                    "start": {"line": 1, "character": 19}, "end": {"line": 1, "character": 26}
+                }),
+                "{checked}"
+            );
+            let plan = checked["plan"]["error"].as_str().unwrap();
+            assert_eq!(
+                plan.matches(errors[0]["message"].as_str().unwrap()).count(),
+                1,
+                "{checked}"
+            );
+            assert!(plan.contains("main.crn:2:20:"), "{checked}");
         }
         assert_eq!(checked["plan"]["ok"], !wrong_value, "{checked}");
         if wrong_value {

@@ -99,7 +99,43 @@ fn check(id: &str) {
     assert!(!case.custom || fixture.down.join("providers.crn").exists());
 }
 macro_rules! matrix_tests { ($($id:ident;)*) => { $(#[test] fn $id() { check(stringify!($id)); })* }; }
+
+#[test]
+fn r2_declared_coalesced_access_keeps_diagnostics() {
+    let case = support::declared_coalesced_access_case();
+    let fixture = support::Fixture::new(&case);
+    let path = fixture.down.join("main.crn");
+    let engine = DiagnosticEngine::new(
+        loaded_providers_from_factories(factories()),
+        vec!["mock".into()],
+    );
+    let diagnostics = engine.analyze(&create_document_at(&case.source, path.clone()), Some(&path));
+    // Main leaves this value-dependent export-value check to CLI validation.
+    assert!(
+        diagnostics
+            .iter()
+            .all(|d| d.severity != Some(DiagnosticSeverity::ERROR)),
+        "{diagnostics:#?}"
+    );
+    let cli = validate_diagnostics_with_factories(
+        &ResolvedPath::new(&fixture.down).unwrap(),
+        LoadedProviderFactory::for_test(factories()),
+        Default::default(),
+    )
+    .json;
+    assert_eq!(cli["errors"].as_array().unwrap().len(), 1, "{cli}");
+    assert_eq!(cli["errors"][0]["message"], case.expected.unwrap());
+}
+
 matrix_tests! {
+    r2_lower_schema_reference_not_made;
+    r2_upper_schema_reference_not_made;
+    r2_trim_schema_reference_not_made;
+    r2_replace_schema_reference_not_made;
+    r2_split_schema_reference_not_made;
+    r2_lower_still_has_string_kind;
+    r2_loop_selected_schema_string_not_made;
+    r2_conversion_drops_operand_reference;
     r1_selected_field_keeps_child_kind;
     r1_selected_subscript_keeps_child_kind;
     r1_access_coalesced_field_no_kind;
@@ -299,10 +335,10 @@ matrix_tests! {
     schema_string_refinement_s7_right;
     enum_identifier_has_no_kind;
     schema_ref_has_no_kind;
-    schema_union_has_no_kind;
+    schema_struct_with_union_field_is_object;
     list_of_enum_has_no_kind;
     map_of_enum_has_no_kind;
-    interpolation_always_string;
+    sole_enum_reference_interpolation_has_no_kind;
     function_result_exact;
     function_inexact_child;
     k01_s7_left_fit_resource;

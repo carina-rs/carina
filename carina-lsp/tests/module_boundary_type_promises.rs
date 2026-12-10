@@ -61,6 +61,18 @@ fn check_case(id: &str) {
     check_boundary_case(&case, id);
 }
 
+#[test]
+fn inferred_schema_string_fits_function_cidr_parameter() {
+    let directory = fixture::Directory::new(&fixture::case("3-8"));
+    let root = document(&directory, "main.crn");
+    let child = document(&directory, "child/main.crn");
+    for active in [&root, &child] {
+        let report =
+            engine().analyze_document_set(active, Some(active.source_file()), &[&root, &child]);
+        assert!(report.values().all(Vec::is_empty), "{report:#?}");
+    }
+}
+
 fn check_round5_case(id: &str) {
     let case = fixture::round5_case(id);
     let directory = fixture::Directory::new(&case);

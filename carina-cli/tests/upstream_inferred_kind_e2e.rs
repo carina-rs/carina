@@ -265,7 +265,39 @@ fn check(id: &str) {
 }
 
 macro_rules! matrix_tests { ($($id:ident;)*) => { $(#[test] fn $id() { check(stringify!($id)); })* }; }
+
+#[test]
+fn r2_declared_coalesced_access_keeps_diagnostics() {
+    let case = support::declared_coalesced_access_case();
+    let fixture = Fixture::new(&case);
+    let report = validate_diagnostics_with_factories(
+        &ResolvedPath::new(&fixture.down).unwrap(),
+        LoadedProviderFactory::for_test(vec![Box::new(CountingFactory(Arc::default()))]),
+        Default::default(),
+    );
+    assert_eq!(
+        report.json["errors"],
+        serde_json::json!([{
+            "message": case.expected.unwrap(), "severity": "error", "code": null,
+            "location": { "file": fixture.down.join("main.crn"), "range": {
+                "start": { "line": 2, "column": 14 },
+                "end": { "line": 2, "column": 17 }
+            } }
+        }]),
+        "{}",
+        report.json
+    );
+}
+
 matrix_tests! {
+    r2_lower_schema_reference_not_made;
+    r2_upper_schema_reference_not_made;
+    r2_trim_schema_reference_not_made;
+    r2_replace_schema_reference_not_made;
+    r2_split_schema_reference_not_made;
+    r2_lower_still_has_string_kind;
+    r2_loop_selected_schema_string_not_made;
+    r2_conversion_drops_operand_reference;
     r1_selected_field_keeps_child_kind;
     r1_selected_subscript_keeps_child_kind;
     r1_access_coalesced_field_no_kind;
@@ -465,10 +497,10 @@ matrix_tests! {
     schema_string_refinement_s7_right;
     enum_identifier_has_no_kind;
     schema_ref_has_no_kind;
-    schema_union_has_no_kind;
+    schema_struct_with_union_field_is_object;
     list_of_enum_has_no_kind;
     map_of_enum_has_no_kind;
-    interpolation_always_string;
+    sole_enum_reference_interpolation_has_no_kind;
     function_result_exact;
     function_inexact_child;
     k01_s7_left_fit_resource;

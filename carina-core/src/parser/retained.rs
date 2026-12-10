@@ -4015,6 +4015,11 @@ mod judgement {
         pub(crate) fn exact_export_kind(&self) -> Option<&ExactInferredKind> {
             self.exact_kind.as_ref()
         }
+        pub(crate) fn inferred_reference_location(&self) -> Option<&DeclarationLocation> {
+            self.inferred_reference
+                .as_ref()
+                .map(InferredKindReference::location)
+        }
         /// Interpret builtin evidence as an ordinary result at other sinks.
         /// This also preserves the original collection diagnostic granularity.
         pub fn for_sink<'a>(
@@ -6639,21 +6644,51 @@ mod judgement {
     }
 
     impl AccessResult<'_> {
+        // Opaque suffixes keep main's source structure and diagnostics. Only
+        // the new kind evidence is inapplicable, including evidence reachable
+        // through the base's alternatives. Memoize shared judgement subgraphs.
+        fn opaque_data(
+            base: &JudgedExprData,
+            seen: &mut HashMap<*const JudgedExprData, Arc<JudgedExprData>>,
+        ) -> Arc<JudgedExprData> {
+            let key = std::ptr::from_ref(base);
+            if let Some(data) = seen.get(&key) {
+                return data.clone();
+            }
+            let mut data = base.clone();
+            data.exact_kind = None;
+            data.inferred_reference = None;
+            let mut child = |base: &JudgedExpr| {
+                let mut child = base.clone();
+                child.data = Self::opaque_data(base, seen);
+                child
+            };
+            data.coalesce = base
+                .coalesce
+                .as_ref()
+                .map(|branches| Arc::new([child(&branches[0]), child(&branches[1])]));
+            data.alternatives = Arc::new(base.alternatives.iter().map(&mut child).collect());
+            data.member = base.member.as_deref().map(|base| Arc::new(child(base)));
+            data.elements = Arc::new(base.elements.iter().map(&mut child).collect());
+            data.fields = Arc::new(
+                base.fields
+                    .iter()
+                    .map(|(name, base)| (name.clone(), child(base)))
+                    .collect(),
+            );
+            let data = Arc::new(data);
+            seen.insert(key, data.clone());
+            data
+        }
+
         fn into_inferred(self) -> InferredExpr {
             let (mut result, child) = match self {
                 Self::Selected(child) => (InferredExpr::from(child), Some(child)),
                 Self::Derived(result) => (result, None),
                 Self::Opaque(base) => {
-                    let mut result = declared(base.static_type().cloned(), base.concrete());
-                    let data = result.data_mut();
-                    data.judgement = base.judgement.clone();
-                    data.authority = base.authority.clone();
-                    data.diagnostic_scope = base.diagnostic_scope;
-                    data.boundary_owner = base.boundary_owner.clone();
-                    data.iterable_shape_owner = base.iterable_shape_owner;
-                    data.slot_type_origin = base.slot_type_origin;
-                    // The base's alternatives and fields describe its container,
-                    // not the unproven value reached through this suffix.
+                    let result = InferredExpr {
+                        data: Self::opaque_data(base, &mut HashMap::new()),
+                    };
                     (result, None)
                 }
             };
@@ -8327,7 +8362,12 @@ mod judgement {
                 )
             };
             match &root.kind {
-                ExprKind::Convert { .. } => authored_child(children.first()),
+                ExprKind::Convert { .. } => {
+                    let mut result = authored_child(children.first());
+                    result.data_mut().exact_kind = None;
+                    result.data_mut().inferred_reference = None;
+                    result
+                }
                 ExprKind::Scalar(ty) => {
                     ordinary(Ok(ty.clone()), true).with_kind(|_| InferredKind::Literal)
                 }
@@ -8743,6 +8783,10 @@ mod judgement {
                         .collect::<Vec<_>>();
                     if !members.is_empty() {
                         let mut element = InferredExpr::from(&members[0]);
+                        element.data_mut().exact_kind = ExactInferredKind::alternatives(&members);
+                        if members.len() > 1 {
+                            element.data_mut().inferred_reference = None;
+                        }
                         element.data_mut().alternatives = Arc::new(members);
                         return loop_element(element);
                     }
