@@ -385,6 +385,7 @@ pub struct ConversionValidation<E: ValidationClientError = std::convert::Infalli
     coverage: crate::schema::value_validation::WalkCoverage,
     ordinary: Vec<(FindingSubject, OrdinaryFinding<E>)>,
     promises: Vec<crate::parser::Located<crate::parser::retained::FunctionTypePromise>>,
+    reported_resource_slots: std::collections::HashSet<crate::parser::retained::ExpressionLocation>,
     // Work memo: NodeId diagnostic dedup cannot undo repeated provider callbacks.
     admitted_uses: std::collections::HashMap<
         AdmissionUse,
@@ -399,6 +400,7 @@ impl<E: ValidationClientError> ConversionValidation<E> {
             coverage: Default::default(),
             ordinary: Vec::new(),
             promises: Vec::new(),
+            reported_resource_slots: Default::default(),
             admitted_uses: Default::default(),
         }
     }
@@ -458,6 +460,21 @@ impl<E: ValidationClientError> ConversionValidation<E> {
         self.fail(error)
     }
 
+    /// Own static slot findings once across source and expanded judgements.
+    /// The capability prevents inference-only reports from entering admission.
+    pub fn admit_configuration<B: BindingAddress>(
+        &mut self,
+        report: crate::parser::retained::SlotAdmissionReport<'_, B>,
+        subject: FindingSubject,
+    ) {
+        let findings = report
+            .resource_slot_findings()
+            .filter(|(location, _)| self.reported_resource_slots.insert((*location).clone()))
+            .map(|(_, finding)| ResourceAdmissionFinding::from(finding.clone()))
+            .collect::<Vec<_>>();
+        self.ordinary(findings, subject);
+    }
+
     /// The file produces its own bound resources; no unrelated tree can be paired.
     pub fn admitted_resources<'a, B, D, T>(
         &'a mut self,
@@ -502,13 +519,18 @@ impl<E: ValidationClientError> ConversionValidation<E> {
                 B,
             > + 'a,
     {
+        let slot_report = judged
+            .report()
+            .slot_admission()
+            .map_err(crate::parser::AnalysisTreeError::from)?;
+        self.admit_configuration(slot_report, subject.clone());
         let resources = judged.analysis_tree()?.into_project_resources();
         match boundary {
             AdmissionBoundary::Live => self.include_in(judged.report(), subject.clone()),
             AdmissionBoundary::Preflight => {}
         }
         Ok(resources.map(move |resource| {
-            let values = super::admission::attributes::ResourceAttributeInputs::for_resource(&resource,judged.report())
+            let values = super::admission::attributes::ResourceAttributeInputs::for_resource(&resource,&slot_report)
                 .and_then(|inputs| {
                     let request = super::admission::attributes::ResourceAdmissionRequest::new(
                         &resource,resource.quoted_string_attrs(),inputs,
@@ -668,6 +690,7 @@ impl<E: ValidationClientError> ConversionValidation<E> {
                 B,
             >,
     {
+        self.admit_configuration(request.report(), FindingSubject::Root);
         let resource = request.resource();
         let findings = self.walk_resource(resource, |coverage| {
             super::admission::attributes::resource_attribute_admissions(request, coverage)

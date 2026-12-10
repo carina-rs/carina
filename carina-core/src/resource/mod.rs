@@ -1309,17 +1309,16 @@ impl<S, P: ValueKind> ResolvedResource<S, P> {
 
     /// Construct the post-expansion form after every dependency operand has
     /// been resolved to a complete resource address.
-    pub fn from_resolved_parts(
+    #[cfg(test)]
+    pub(crate) fn from_resolved_parts(
         resource: Resource<S, P, AbsoluteBindingAddress, ()>,
         value_dependencies: ResolvedDependencies,
         explicit_dependencies: ResolvedDependencies,
     ) -> Self {
-        let value_dependency_reads = ResolvedDependencyReads::unknown_for(&value_dependencies);
-        Self::from_resolved_parts_with_reads(
+        crate::test_utils::resolved_resource_from_parts(
             resource,
             value_dependencies,
             explicit_dependencies,
-            value_dependency_reads,
         )
     }
 
@@ -1500,6 +1499,14 @@ impl<S, P: ValueKind> ResolvedResource<S, P> {
             return None;
         }
         self.value_dependency_reads.known_attributes(dependency)
+    }
+
+    pub(crate) fn referencing_attributes(
+        &self,
+        dependency: &ResolvedResourceId,
+    ) -> impl Iterator<Item = (&str, &str)> {
+        self.value_dependency_reads
+            .referencing_attributes(dependency)
     }
 
     pub fn all_dependencies(&self) -> impl Iterator<Item = &ResolvedResourceId> {
@@ -11472,3 +11479,19 @@ impl<P: ValueKind, B: BindingAddress> TryFrom<Value<P, B>> for FunctionArgument<
         PublicValue::admit(value).map(Self::from_value)
     }
 }
+
+/// Value dependencies cannot be attached without their graph provenance:
+///
+/// ```compile_fail,E0599
+/// use carina_core::resource::ResolvedResource;
+///
+/// fn without_provenance(resource: ResolvedResource) {
+///     let _ = ResolvedResource::from_resolved_parts(
+///         resource.into_inner(),
+///         Default::default(),
+///         Default::default(),
+///     );
+/// }
+/// ```
+#[cfg(doctest)]
+const RESOLVED_RESOURCE_DEPENDENCY_PROVENANCE_API: () = ();

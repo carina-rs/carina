@@ -214,11 +214,11 @@ impl AdmittedUpstreamExports {
                     key: key.clone(),
                     error,
                 })?;
-            // None covers both unavailable declarations and an explicit
-            // Unchecked declaration/inference result: InstalledWithoutSourceType.
+            // None covers unavailable declarations, unchecked declarations,
+            // and uncheckable inferred exports: InstalledWithoutSourceType.
             let expected = declaration.and_then(|entry| match &entry.static_type {
                 UpstreamExportType::Static(static_type) => static_type.known(),
-                UpstreamExportType::InferenceNotRun => None,
+                UpstreamExportType::Uncheckable(_) | UpstreamExportType::InferenceNotRun => None,
             });
             if let Some(expected) = expected
                 && let Err(error) = TypecheckProviderContext::for_session(context)
@@ -448,8 +448,7 @@ mod tests {
         );
     }
     use crate::static_type::{
-        ConsumerExportStaticType, ConsumerInferredUncheckedReason, ConsumerResolvedType,
-        NotInferableReason, StaticType,
+        ConsumerExportStaticType, ConsumerResolvedType, NotInferableReason, StaticType,
     };
 
     struct NoWarnings;
@@ -499,19 +498,25 @@ mod tests {
             panic!("fixture named type must be unresolved");
         };
         let reasons = vec![
-            ConsumerInferredUncheckedReason::NotInferable(NotInferableReason::ValueDependent {
-                reason: "type unavailable for a conversion-carrying metadata query".into(),
-            }),
-            ConsumerInferredUncheckedReason::NotInferable(NotInferableReason::MissingValue),
-            ConsumerInferredUncheckedReason::NotInferable(
+            crate::upstream_exports::UntypeableExportReason::NotInferable(
+                NotInferableReason::ValueDependent {
+                    reason: "type unavailable for a conversion-carrying metadata query".into(),
+                },
+            ),
+            crate::upstream_exports::UntypeableExportReason::NotInferable(
+                NotInferableReason::MissingValue,
+            ),
+            crate::upstream_exports::UntypeableExportReason::NotInferable(
                 NotInferableReason::NonInferableBinding {
                     binding: "producer".into(),
                 },
             ),
-            ConsumerInferredUncheckedReason::NotInferable(NotInferableReason::SchemaUnavailable {
-                binding: "producer".into(),
-            }),
-            ConsumerInferredUncheckedReason::NotInferable(
+            crate::upstream_exports::UntypeableExportReason::NotInferable(
+                NotInferableReason::SchemaUnavailable {
+                    binding: "producer".into(),
+                },
+            ),
+            crate::upstream_exports::UntypeableExportReason::NotInferable(
                 NotInferableReason::CustomTypeSchemaUnavailable {
                     identity: crate::schema::TypeIdentity::from_schema_type(
                         "unavailable",
@@ -520,12 +525,10 @@ mod tests {
                     ),
                 },
             ),
-            ConsumerInferredUncheckedReason::UnnameableInConsumer(unnameable),
+            crate::upstream_exports::UntypeableExportReason::Unnameable(unnameable),
         ];
         for reason in reasons {
-            let installed = install_number(UpstreamExportType::Static(
-                ConsumerExportStaticType::Inferred(StaticType::Unchecked(reason)),
-            ));
+            let installed = install_number(UpstreamExportType::Uncheckable(reason));
             assert_eq!(installed["number"], Value::Concrete(ConcreteValue::Int(73)));
 
             let known = installed["number"]
@@ -552,9 +555,7 @@ mod tests {
             ConsumerExportStaticType::Declared(StaticType::Known(ConsumerResolvedType::new(
                 TypeExpr::Int,
             ))),
-            ConsumerExportStaticType::Inferred(StaticType::Known(ConsumerResolvedType::new(
-                TypeExpr::Int,
-            ))),
+            ConsumerExportStaticType::Inferred(ConsumerResolvedType::new(TypeExpr::Int)),
         ] {
             let installed = install_number(UpstreamExportType::Static(static_type));
             assert_eq!(installed["number"], Value::Concrete(ConcreteValue::Int(73)));

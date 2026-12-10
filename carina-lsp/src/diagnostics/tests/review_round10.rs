@@ -45,6 +45,7 @@ fn r10_provider_finalization_observes_unsaved_imported_module_values() {
                 &run.schemas,
                 &[],
                 &overrides,
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .into_validation(&mut validation);
         let old = match resolution {
@@ -245,6 +246,7 @@ fn r18_provider_finalization_preserves_mains_forwarded_template_query() {
             run.provider_context,
             &run.schemas,
             &overrides,
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .err()
         .map(|error| error.to_string());
@@ -258,6 +260,7 @@ fn r18_provider_finalization_preserves_mains_forwarded_template_query() {
                 &run.schemas,
                 &[],
                 &overrides,
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .into_validation(&mut validation);
         let old = match resolution {

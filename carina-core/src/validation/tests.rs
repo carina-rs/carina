@@ -105,7 +105,12 @@ fn unknown_key_locations_with_duplicate_id(body: &str, duplicate: bool) -> Vec<S
     }
     crate::schema::resolve_file_block_names_with_schemas(&mut parsed, &schemas).unwrap();
     let bindings = BindingIndex::from_parsed(&parsed, &schemas, config);
-    let loaded = crate::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, config);
+    let loaded = crate::test_utils::load_canonical_buffer_configuration(
+        &parsed,
+        &schemas,
+        config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let findings = resource_admission_findings(
         loaded.judged(),
         &bindings,
@@ -193,7 +198,12 @@ fn missing_authored_root_keeps_the_resource_invariant_and_other_findings() {
     let mut schemas = SchemaRegistry::new();
     let schema = PatternResourceSchema::new("test.Thing").validate().unwrap();
     schemas.insert("mock", schema.clone());
-    let loaded = crate::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, config);
+    let loaded = crate::test_utils::load_canonical_buffer_configuration(
+        &parsed,
+        &schemas,
+        config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let tree = crate::parser::AnalysisTree::try_from_file(&parsed).unwrap();
     let mut admissions = ResourceAdmissionValues::new();
     for (index, resource) in tree.project_resources().enumerate() {
@@ -248,7 +258,7 @@ fn missing_authored_root_keeps_the_resource_invariant_and_other_findings() {
             config,
             Some(&admissions),
             &mut Vec::new(),
-            ValueAdmission {
+            ValueDiagnosticInput {
                 report: judged.report(),
                 coverage,
             },
@@ -295,8 +305,12 @@ fn round9_admission_locations_use_linear_resource_work() {
         );
         let parsed = crate::parser::parse(&source, config).unwrap();
         let bindings = BindingIndex::from_parsed(&parsed, &schemas, config);
-        let loaded =
-            crate::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, config);
+        let loaded = crate::test_utils::load_canonical_buffer_configuration(
+            &parsed,
+            &schemas,
+            config,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let (findings, work) = crate::test_work::measure(|| {
             resource_admission_findings(
                 loaded.judged(),
@@ -376,6 +390,7 @@ fn module_instances_retain_substituted_judgements() {
             &path,
             session,
             &SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
     })
     .unwrap();
@@ -449,7 +464,12 @@ fn single_reference_integer_interpolation_checks_resolved_string_constraints() {
         "let src = mock.test.Source {}\nlet port = src.port\nlet result = \"${port}\"",
     )
     .unwrap();
-    let report = crate::parser::retained::judge_expressions(&parsed, &schemas, &config);
+    let report = crate::parser::retained::judge_expressions(
+        &parsed,
+        &schemas,
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let expression = report.binding(&RelativeBindingName::new("result")).unwrap();
     assert_eq!(
         crate::parser::retained::admit_expression(expression, &expected),
@@ -510,7 +530,12 @@ fn validation_views_borrow_the_produced_report() {
     let schemas = SchemaRegistry::new();
     let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
     let signatures = crate::module_resolver::ResolvedModuleSignatures::default();
-    let judged = crate::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, &config);
+    let judged = crate::test_utils::load_canonical_buffer_configuration(
+        &parsed,
+        &schemas,
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let first = judged
         .judged()
         .providerless_validation_context(&config, &signatures);
@@ -525,7 +550,7 @@ fn validation_views_borrow_the_produced_report() {
         first.expression_report,
         judged.judged().report()
     ));
-    assert_eq!(first.expression_report.findings().len(), 1);
+    assert_eq!(first.expression_report.inference_findings().len(), 1);
 }
 
 #[test]
@@ -602,6 +627,7 @@ fn module_directive_findings_reach_root_resource_resolution_once() {
                 &path,
                 session,
                 &schemas,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .unwrap();
             let findings = resource_directive_findings(&file.parser_binding_metadata);
@@ -650,6 +676,7 @@ fn deferred_directive_consumes_judged_iterable_type() {
             &path,
             session,
             &schemas,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
     })
     .unwrap();
@@ -696,6 +723,7 @@ fn authored_expression_judges_coalesce_before_enclosing_reduction() {
             &parsed,
             &SchemaRegistry::new(),
             &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         let result = report
             .binding(&RelativeBindingName::new("result"))
@@ -753,6 +781,7 @@ fn authored_expression_module_argument_substitution_cannot_erase_fallback() {
             &path,
             session,
             &SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
     });
     assert!(
@@ -777,8 +806,9 @@ fn authored_expression_nested_operands_and_lexical_scopes_survive() {
             &parsed,
             &SchemaRegistry::new(),
             &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );
-        if report.findings().is_empty() {
+        if report.inference_findings().is_empty() {
             missed.push(source);
         }
     }
@@ -798,8 +828,13 @@ fn authored_expression_judgement_does_not_evaluate_lazy_or_secret_values() {
             &parsed,
             &SchemaRegistry::new(),
             &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );
-        assert!(report.findings().is_empty(), "{:?}", report.findings());
+        assert!(
+            report.inference_findings().is_empty(),
+            "{:?}",
+            report.inference_findings()
+        );
         assert_eq!(
             parsed.variables["result"].as_value(),
             crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
@@ -825,12 +860,13 @@ fn authored_expression_reference_authority_is_lexical() {
             &parsed,
             &SchemaRegistry::new(),
             &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         assert_eq!(
-            report.findings().len(),
+            report.inference_findings().len(),
             1,
             "{source}: {:?}",
-            report.findings()
+            report.inference_findings()
         );
     }
 }
@@ -849,12 +885,13 @@ fn authored_expression_structural_consumers_keep_unselected_operands() {
             &parsed,
             &SchemaRegistry::new(),
             &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         assert_eq!(
-            report.findings().len(),
+            report.inference_findings().len(),
             1,
             "{source}: {:?}",
-            report.findings()
+            report.inference_findings()
         );
     }
 }
@@ -866,6 +903,7 @@ fn authored_expression_union_sink_cannot_admit_incompatible_operands() {
         &parsed,
         &SchemaRegistry::new(),
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let expression = report.binding(&RelativeBindingName::new("value")).unwrap();
     assert!(
@@ -955,6 +993,7 @@ fn ref_validation_rejects_missing_provenance_without_panicking() {
                     &parsed,
                     &schemas,
                     session.as_provider_context(),
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
                 );
                 validate_resource_ref_types(
                     configuration.judged(),
@@ -978,8 +1017,12 @@ fn ref_validation_rejects_missing_provenance_without_panicking() {
 fn deferred_iterable_shape_classifies_concrete_list_without_placeholder_type() {
     let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
     let parsed = crate::parser::parse("let result = []", &context).unwrap();
-    let report =
-        crate::parser::retained::judge_expressions(&parsed, &SchemaRegistry::new(), &context);
+    let report = crate::parser::retained::judge_expressions(
+        &parsed,
+        &SchemaRegistry::new(),
+        &context,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let expression = report
         .binding(&crate::resource::RelativeBindingName::new("result"))
         .unwrap();
@@ -993,8 +1036,12 @@ fn deferred_iterable_shape_classifies_concrete_list_without_placeholder_type() {
 fn deferred_iterable_shape_classifies_concrete_map_without_placeholder_type() {
     let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
     let parsed = crate::parser::parse("let result = {}", &context).unwrap();
-    let report =
-        crate::parser::retained::judge_expressions(&parsed, &SchemaRegistry::new(), &context);
+    let report = crate::parser::retained::judge_expressions(
+        &parsed,
+        &SchemaRegistry::new(),
+        &context,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let expression = report
         .binding(&crate::resource::RelativeBindingName::new("result"))
         .unwrap();
@@ -1008,8 +1055,12 @@ fn deferred_iterable_shape_classifies_concrete_map_without_placeholder_type() {
 fn deferred_iterable_shape_preserves_non_iterable_scalar_type() {
     let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
     let parsed = crate::parser::parse("let result = 1", &context).unwrap();
-    let report =
-        crate::parser::retained::judge_expressions(&parsed, &SchemaRegistry::new(), &context);
+    let report = crate::parser::retained::judge_expressions(
+        &parsed,
+        &SchemaRegistry::new(),
+        &context,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let expression = report
         .binding(&crate::resource::RelativeBindingName::new("result"))
         .unwrap();
@@ -1025,8 +1076,7 @@ fn consumer_resolution_is_distinct_from_parser_types_and_rejects_inference_failu
         ArgumentParameter, InferredExportParam, ResourceTypePath, ValidationBlock,
     };
     use crate::static_type::{
-        ConsumerExportStaticType, ConsumerInferredUncheckedReason, ExportStaticType,
-        InferenceError, InferredUncheckedReason, StaticType,
+        ExportStaticType, InferenceError, InferredUncheckedReason, StaticType,
     };
 
     let unknown = TypeExpr::DottedUnresolved(ResourceTypePath::new("missing", "Thing"));
@@ -1117,9 +1167,9 @@ fn consumer_resolution_is_distinct_from_parser_types_and_rejects_inference_failu
 
     assert!(matches!(
         resolved.next().expect("resolved inferred export"),
-        Ok(ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::UnnameableInConsumer(reason)
-        ))) if reason.original() == &unknown
+        Ok(crate::upstream_exports::UpstreamExportType::Uncheckable(
+            crate::upstream_exports::UntypeableExportReason::Unnameable(reason)
+        )) if reason.original() == &unknown
     ));
     assert_eq!(
         resolved.next().expect("resolved failed export"),
@@ -1171,6 +1221,45 @@ fn empty_parsed() -> ParsedFile {
 }
 
 #[test]
+fn ordinary_schema_diagnostics_do_not_require_upstream_slot_admission() {
+    let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    let parsed = crate::parser::parse(
+        "let up = upstream_state { source = '../up' }\nlet sink = mock.test.Thing { name = 7 }",
+        &config,
+    )
+    .expect("fixture parses");
+    assert!(parsed.expression_report().slot_admission().is_err());
+
+    let mut schemas = SchemaRegistry::new();
+    let mut known = HashSet::new();
+    assert!(
+        validate_resources(&parsed, &schemas, &known, &config, &mut Vec::new()).is_ok(),
+        "unloaded schemas remain pending in ordinary value diagnostics",
+    );
+
+    schemas.insert(
+        "mock",
+        PatternResourceSchema::new("test.Thing")
+            .attribute(
+                PatternAttributeSchema::optional("name", PatternAttributeType::string()).build(),
+            )
+            .validate()
+            .unwrap(),
+    );
+    known.insert("mock".to_owned());
+    let error = validate_resources(&parsed, &schemas, &known, &config, &mut Vec::new())
+        .expect_err("ordinary schema mismatches are still diagnosed");
+    let plain = crate::parser::parse("let sink = mock.test.Thing { name = 7 }", &config).unwrap();
+    let expected = validate_resources(&plain, &schemas, &known, &config, &mut Vec::new())
+        .expect_err("the plain twin has the same schema mismatch");
+    assert_eq!(
+        error, expected,
+        "an unrelated upstream declaration must not alter ordinary schema diagnostics",
+    );
+    assert!(parsed.expression_report().slot_admission().is_err());
+}
+
+#[test]
 fn anonymous_schema_error_groups_plain_and_deferred_template_resources() {
     let parsed = crate::parser::parse(
         r#"
@@ -1219,6 +1308,7 @@ fn module_call_findings_for_test(
         &mut fixture,
         schemas,
         provider_context.as_provider_context(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let parsed = &fixture;
     let binding_use_report = check_bare_binding_uses(
@@ -1226,6 +1316,7 @@ fn module_call_findings_for_test(
             parsed,
             schemas,
             provider_context.as_provider_context(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .judged()
         .validation_context(provider_context, signatures),
@@ -1303,6 +1394,7 @@ pub(super) fn validate_resource_ref_types_for_test<
         &mut fixture,
         schemas,
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let parsed = &fixture;
     crate::validation::deferred_types::with_session_for_test(
@@ -1319,6 +1411,7 @@ pub(super) fn validate_resource_ref_types_for_test<
                 parsed,
                 schemas,
                 session.as_provider_context(),
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             );
             super::validate_resource_ref_types(
                 configuration.judged(),
@@ -1392,6 +1485,7 @@ fn loaded_catalog_rejects_undeclared_bare_integer_operand_type() {
         &authored,
         &schemas,
         config.as_provider_context(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let expression = report
         .binding(&RelativeBindingName::new("computed"))
@@ -1715,11 +1809,12 @@ pub(super) fn validate_function_promises_for_test<
         parsed,
         schemas,
         bindings.provider_context(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let mut findings: Vec<_> = configuration
         .judged()
         .report()
-        .findings()
+        .inference_findings()
         .iter()
         .map(|finding| {
             crate::parser::Located::new(finding.location().clone(), finding.detail().to_string())
@@ -2131,6 +2226,7 @@ fn refined_int_module_argument_report(annotation: &str, sink: TypeExpr) -> Bindi
             &parsed,
             &schemas,
             provider_context.as_provider_context(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .judged()
         .validation_context(&provider_context, &signatures),
@@ -3002,6 +3098,7 @@ fn binding_use_finding_display_is_context_only_and_error_is_its_source() {
         &parsed,
         &schemas,
         &provider_context,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let context = judged_configuration
         .judged()
@@ -3056,6 +3153,7 @@ fn binding_diagnostics_preserve_symlink_parent_source_spelling() {
             &parsed,
             &schemas,
             provider.as_provider_context(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .judged()
         .validation_context(&provider, &signatures),
@@ -3134,6 +3232,7 @@ let generated = for item in items {
         &parsed,
         &schemas,
         provider_context.as_provider_context(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let context = judged_configuration
         .judged()
@@ -3485,6 +3584,7 @@ mock.test.Consumer { name = shared }
             &crate::paths::ResolvedPath::new(fixture.path()).unwrap(),
             session,
             &schemas,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .expect("expand nested module")
     });
@@ -5894,9 +5994,14 @@ fn check_module_calls_providerless_defers_unloaded_bare_count_argument() {
     )]);
     let schemas = SchemaRegistry::new();
     let report = check_bare_binding_uses(
-        &crate::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, &config)
-            .judged()
-            .providerless_validation_context(&config, &signatures),
+        &crate::test_utils::load_canonical_buffer_configuration(
+            &parsed,
+            &schemas,
+            &config,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        )
+        .judged()
+        .providerless_validation_context(&config, &signatures),
     );
     let bindings =
         BindingIndex::from_parsed_with_module_signatures(&parsed, &schemas, &signatures, &config);
@@ -6142,8 +6247,12 @@ fn module_argument_promises_follow_authored_value_identity() {
             .into_parsed();
         let signatures =
             crate::module_resolver::load_resolved_module_signatures(&parsed, &directory, &config);
-        let configuration =
-            crate::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, &config);
+        let configuration = crate::test_utils::load_canonical_buffer_configuration(
+            &parsed,
+            &schemas,
+            &config,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let binding_use_report = check_bare_binding_uses(
             &configuration
                 .judged()
@@ -6210,6 +6319,7 @@ fn check_module_calls_reports_nested_file_type_resolution_errors() {
             &parsed,
             &schemas,
             provider_context.as_provider_context(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .judged()
         .validation_context(&provider_context, &signatures),
@@ -6500,6 +6610,7 @@ child { values = [vpc] }
             &parsed,
             &schemas,
             &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .judged()
         .providerless_validation_context(
@@ -6564,6 +6675,7 @@ let child = child_module { value = forwarded }
             &parsed,
             &schemas,
             &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .judged()
         .providerless_validation_context(
@@ -11428,6 +11540,7 @@ fn bare_typeexpr_sink_requires_authored_evidence() {
         &parsed,
         &schemas,
         provider.as_provider_context(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let context = loaded.judged().validation_context(&provider, &signatures);
     let report = check_bare_binding_uses(&context);
@@ -11443,8 +11556,12 @@ fn bare_binding_precheck_preserves_rejection_after_constant_folding() {
             "let bad = {rhs}\nlet template = use {{ source = './child' }}\nlet child = template {{ x = bad }}"
         ))
         .unwrap();
-        let loaded =
-            crate::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, &config);
+        let loaded = crate::test_utils::load_canonical_buffer_configuration(
+            &parsed,
+            &schemas,
+            &config,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let signatures = crate::module_resolver::ResolvedModuleSignatures::default();
         let context = loaded
             .judged()
@@ -11480,7 +11597,7 @@ fn bare_binding_precheck_preserves_rejection_after_constant_folding() {
             &context,
             &|path| ModuleCallDiagnosticPath::Authored(path.to_owned()),
             &OrdinaryUseSource::Judged(
-                binding_use_expression(&record.authored, &context)
+                binding_use_expression(&record.authored, context.expression_report)
                     .unwrap()
                     .ordinary()
                     .unwrap(),
@@ -11603,6 +11720,7 @@ fn review_r9_nested_symbolic_findings_are_rendered_once_per_path() {
         &parsed,
         &schemas,
         catalog.as_provider_context(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let error = validate_resource_admissions(
         loaded.judged(),
@@ -11653,8 +11771,12 @@ fn admission_deferred_read_keeps_main_verdict_across_files() {
         assert_eq!(tree.resources().count(), 1);
         assert_eq!(tree.project_resources().count(), 0);
         let bindings = BindingIndex::from_parsed(&parsed, &schemas, catalog);
-        let configuration =
-            crate::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, catalog);
+        let configuration = crate::test_utils::load_canonical_buffer_configuration(
+            &parsed,
+            &schemas,
+            catalog,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         validate_resource_admissions(
             configuration.judged(),
             &bindings,
@@ -11755,13 +11877,14 @@ fn folded_children_keep_every_failure() {
             &parsed,
             &schemas,
             &expression_validation_config(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         let judged = loaded.judged();
         assert_eq!(
-            judged.report().findings().len(),
+            judged.report().inference_findings().len(),
             1,
             "{source}: {:?}",
-            judged.report().findings()
+            judged.report().inference_findings()
         );
         assert!(matches!(
             judged
@@ -11797,9 +11920,14 @@ fn resource_sink_does_not_repeat_child_findings() {
         &parsed,
         &schemas,
         &expression_validation_config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let report = loaded.judged().report();
-    assert!(report.findings().is_empty(), "{:?}", report.findings());
+    assert!(
+        report.inference_findings().is_empty(),
+        "{:?}",
+        report.inference_findings()
+    );
     let sink = report.binding(&RelativeBindingName::new("sink")).unwrap();
     assert_eq!(
         sink.check_owner(),
@@ -11869,12 +11997,13 @@ fn deferred_loop_keys_and_indexes_are_not_concrete() {
             &parsed,
             &schemas,
             &expression_validation_config(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         let judged = loaded.judged();
         assert!(
-            judged.report().findings().is_empty(),
+            judged.report().inference_findings().is_empty(),
             "{pattern}: {:?}",
-            judged.report().findings()
+            judged.report().inference_findings()
         );
         let tree = loaded.parsed().analysis_tree().unwrap();
         let resource = tree
@@ -11914,6 +12043,7 @@ fn module_argument_interpolation_cannot_bypass_substitution() {
                 &path,
                 session,
                 &SchemaRegistry::new(),
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
         });
     assert!(
@@ -11949,6 +12079,7 @@ fn instances_retain_each_authored_location() {
             &path,
             session,
             &SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
     })
     .unwrap();
@@ -11985,19 +12116,21 @@ fn schema_bundle_replaces_findings_from_a_different_registry() {
         &parsed,
         &strings,
         &expression_validation_config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
-    assert_eq!(first.judged().report().findings().len(), 1);
+    assert_eq!(first.judged().report().inference_findings().len(), 1);
     // This cache fixture deliberately rejudges a test-only raw snapshot. Normal
     // callers cannot extract a file from the canonicalization witness.
     let second = crate::test_utils::load_canonical_buffer_configuration(
         first.file(),
         &integers,
         &expression_validation_config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     assert!(
-        second.judged().report().findings().is_empty(),
+        second.judged().report().inference_findings().is_empty(),
         "{:?}",
-        second.judged().report().findings()
+        second.judged().report().inference_findings()
     );
     assert_eq!(
         second
@@ -12009,7 +12142,7 @@ fn schema_bundle_replaces_findings_from_a_different_registry() {
         Ok(&TypeExpr::Int)
     );
     assert_eq!(
-        first.judged().report().findings().len(),
+        first.judged().report().inference_findings().len(),
         1,
         "the first bundle is immutable"
     );
@@ -12085,7 +12218,12 @@ fn issue_4282_deferred_builtin_results_use_existing_resolved_value_checks() {
             "let src = mock.test.Source {{}}\nlet result = {expression}",
         ))
         .unwrap();
-        let report = crate::parser::retained::judge_expressions(&parsed, &schemas, &config);
+        let report = crate::parser::retained::judge_expressions(
+            &parsed,
+            &schemas,
+            &config,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let evidence = report.binding(&RelativeBindingName::new("result")).unwrap();
         let expected = if list {
             TypeExpr::List(Box::new(scalar.clone()))
@@ -12267,4 +12405,41 @@ fn tp18_authored_nested_call_uses_declared_return_type_as_argument_source() {
         "function 'f': parameter 'x': expected Int, got String"
     );
     check("Int", "y").unwrap();
+}
+
+#[test]
+fn upstream_undiscovered_report_cannot_admit_resource_slots() {
+    let parsed = crate::parser::parse_and_resolve(
+        "let up = upstream_state { source = '../up' }\nlet c = for (_, n) in up.names { mock.Source { name = n } }",
+    ).unwrap();
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "mock",
+        PatternResourceSchema::new("Source")
+            .attribute(
+                PatternAttributeSchema::optional("name", PatternAttributeType::string()).build(),
+            )
+            .validate()
+            .unwrap(),
+    );
+    let catalog = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    let configuration = crate::test_utils::load_canonical_buffer_configuration(
+        &parsed,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
+    let judged = configuration.judged();
+    let bindings =
+        crate::binding_index::BindingIndex::from_parsed(judged.file(), &schemas, &catalog);
+    let result = resource_admission_findings(
+        judged,
+        &bindings,
+        &HashSet::from(["mock".to_string()]),
+        &mut Vec::new(),
+    );
+    assert!(
+        result.is_err(),
+        "upstream discovery is required before slot admission: {result:?}"
+    );
 }

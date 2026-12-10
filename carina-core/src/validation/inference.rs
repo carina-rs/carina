@@ -826,7 +826,12 @@ where
             B,
         >,
 {
-    let judged = crate::parser::retained::JudgedFile::new(parsed, schemas, provider_context);
+    let judged = crate::parser::retained::JudgedFile::new(
+        parsed,
+        schemas,
+        provider_context,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let inferred_exports = infer_export_params(&judged).into_parameters();
     // Single phase-axis surface (carina#3126): only `export_params`
     // changes phase; every other field moves through `map_export_params`
@@ -879,6 +884,7 @@ where
         parsed,
         schemas,
         JudgementTypeContext::UpstreamExport(provider_context),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     infer_export_params(&judged)
 }
@@ -905,38 +911,37 @@ where
         .export_params
         .iter()
         .map(|parameter| {
-            let static_type = match parameter
-                .judgement()
-                .map(|expression| expression.type_projection())
-            {
-                Ok(crate::parser::retained::TypeProjection::NoProjection(_)) => {
-                    ExportStaticType::Inferred(StaticType::Unchecked(
-                        InferredUncheckedReason::NotInferable(NotInferableReason::ValueDependent {
-                            reason: "type unavailable for a conversion-carrying metadata query"
-                                .into(),
-                        }),
-                    ))
-                }
+            // An annotation requires judgement evidence, but not a value type
+            // projection. Handle values keep their existing boundary check.
+            let static_type = match parameter.judgement() {
                 Err(missing) => ExportStaticType::Inferred(StaticType::Unchecked(
                     InferredUncheckedReason::InferenceFailed(missing.clone().into()),
                 )),
-                Ok(crate::parser::retained::TypeProjection::Available(_)) => {
-                    match (&parameter.static_type, &parameter.value) {
-                        (
-                            Some(type_expr @ (TypeExpr::Ref(_) | TypeExpr::DottedUnresolved(_))),
-                            _,
-                        ) => ExportStaticType::Declared(type_expr.clone()),
-                        (_, Some(crate::parser::BoundaryExpression::Handle(handle))) => {
-                            ExportStaticType::Inferred(StaticType::Known(TypeExpr::Ref(
-                                handle.resource_type().clone(),
-                            )))
-                        }
-                        (Some(type_expr), _) => ExportStaticType::Declared(type_expr.clone()),
-                        (None, value) => match value {
-                            None => ExportStaticType::Inferred(StaticType::Unchecked(
+                Ok(expression) => match (&parameter.static_type, &parameter.value) {
+                    (Some(type_expr @ (TypeExpr::Ref(_) | TypeExpr::DottedUnresolved(_))), _) => {
+                        ExportStaticType::Declared(type_expr.clone())
+                    }
+                    (_, Some(crate::parser::BoundaryExpression::Handle(handle))) => {
+                        ExportStaticType::Inferred(StaticType::Known(TypeExpr::Ref(
+                            handle.resource_type().clone(),
+                        )))
+                    }
+                    (Some(type_expr), _) => ExportStaticType::Declared(type_expr.clone()),
+                    (None, value) => match expression.type_projection() {
+                        crate::parser::retained::TypeProjection::NoProjection(_) => {
+                            ExportStaticType::Inferred(StaticType::Unchecked(
                                 InferredUncheckedReason::NotInferable(
-                                    NotInferableReason::MissingValue,
+                                    NotInferableReason::ValueDependent {
+                                        reason:
+                                            "type unavailable for a conversion-carrying metadata query"
+                                                .into(),
+                                    },
                                 ),
+                            ))
+                        }
+                        crate::parser::retained::TypeProjection::Available(_) => match value {
+                            None => ExportStaticType::Inferred(StaticType::Unchecked(
+                                InferredUncheckedReason::NotInferable(NotInferableReason::MissingValue),
                             )),
                             Some(crate::parser::BoundaryExpression::Value(_value)) => {
                                 let inferred = parameter
@@ -963,19 +968,17 @@ where
                                             InferenceError::UnknownType { reason },
                                         ),
                                     )),
-                                    Err(issue) => ExportStaticType::Inferred(
-                                        StaticType::Unchecked(issue.into()),
-                                    ),
+                                    Err(issue) => {
+                                        ExportStaticType::Inferred(StaticType::Unchecked(issue.into()))
+                                    }
                                 }
                             }
                             Some(crate::parser::BoundaryExpression::Handle(_handle)) => {
-                                unreachable!(
-                                    "handle expressions are classified before value inference"
-                                )
+                                unreachable!("handle expressions are classified before value inference")
                             }
                         },
-                    }
-                }
+                    },
+                },
             };
             let value = parameter
                 .value
@@ -1047,6 +1050,7 @@ where
             tree.file().clone(),
             schemas.schemas(),
             provider_context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )),
     }
 }
@@ -1131,7 +1135,12 @@ where
             B,
         >,
 {
-    crate::parser::retained::judge_configuration(parsed, schemas.schemas(), provider_context);
+    crate::parser::retained::judge_configuration(
+        parsed,
+        schemas.schemas(),
+        provider_context,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     drop(crate::parser::AnalysisTree::try_from_file(parsed)?);
     let report = parsed.expression_report().clone();
 
@@ -1325,7 +1334,12 @@ mod tests {
         let parsed =
             crate::parser::parse_file(source, std::path::Path::new("inference.crn"), context)
                 .unwrap();
-        let report = crate::parser::retained::judge_expressions(&parsed, schemas, context);
+        let report = crate::parser::retained::judge_expressions(
+            &parsed,
+            schemas,
+            context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         report
             .binding(&RelativeBindingName::new("result"))
             .unwrap()
@@ -1403,6 +1417,7 @@ mod tests {
             parsed,
             &schemas,
             JudgementTypeContext::UpstreamExport(context),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         judged
             .report()
@@ -1630,7 +1645,12 @@ mod tests {
             &context,
         )
         .unwrap();
-        let report = crate::parser::retained::judge_expressions(&parsed, &schemas, &context);
+        let report = crate::parser::retained::judge_expressions(
+            &parsed,
+            &schemas,
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
 
         assert_eq!(
             report
@@ -1639,7 +1659,7 @@ mod tests {
                 .static_type(),
             Ok(&TypeExpr::Int),
         );
-        assert!(report.findings().is_empty());
+        assert!(report.inference_findings().is_empty());
     }
 
     #[test]
@@ -1749,8 +1769,12 @@ mod tests {
             &context,
         )
         .unwrap();
-        let report =
-            crate::parser::retained::judge_expressions(&parsed, &SchemaRegistry::new(), &context);
+        let report = crate::parser::retained::judge_expressions(
+            &parsed,
+            &SchemaRegistry::new(),
+            &context,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let location = parsed
             .parser_binding_metadata
             .syntax()
@@ -2453,6 +2477,7 @@ export 'annotated_value': inferred resource handle mock.test.Record cannot cross
                     &path,
                     session,
                     &schemas_with_vpc(),
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
             })
             .unwrap();

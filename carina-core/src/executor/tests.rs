@@ -327,6 +327,7 @@ fn anonymous_deferred_collision_fixture() -> (
                         crate::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                         &crate::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                         session,
+                        crate::upstream_exports::UpstreamTypeSource::Unavailable,
                     )
                     .map_err(Box::new)
                 },
@@ -8495,6 +8496,7 @@ async fn apply_resolves_field_access_through_aliased_for_expanded_address() {
                 crate::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                 &crate::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                 session,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("reference alias fixture crosses the module-resolution seam")
         },

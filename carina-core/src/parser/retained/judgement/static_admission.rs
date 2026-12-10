@@ -1,6 +1,6 @@
 //! The existing source-type admission, parameterized by its judgement owner.
 use super::*;
-use crate::schema::CompiledAttributeType;
+use crate::schema::{CompiledAttributeType, EffectiveType, ShapeWalkBudget};
 
 pub(super) enum StaticSourceData<'a> {
     Borrowed(&'a JudgedExprData),
@@ -23,8 +23,104 @@ pub(super) enum StaticChild<'a> {
     Map,
     Field(&'a str),
 }
+
+/// The declaration and its definitions travel together at every resource child.
+/// A projected TypeExpr alone cannot distinguish a real String sink from the
+/// String sentinel at a recursive schema cutoff.
+#[derive(Clone)]
+pub(super) struct ResourceDestination<'d>(EffectiveType<'d>);
+
+pub(super) enum StructFieldMatching<'a, 'd> {
+    Canonical,
+    Authored(&'a ResourceDestination<'d>),
+}
+
+pub(super) trait SourceFields: Copy + Default {
+    fn select<'a, 'd>(
+        destination: Option<&'a ResourceDestination<'d>>,
+    ) -> Result<StructFieldMatching<'a, 'd>, MissingEvidence>;
+}
+
+/// Ordinary admission keeps the canonical traversal and its diagnostic owner.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CanonicalFields;
+impl SourceFields for CanonicalFields {
+    fn select<'a, 'd>(
+        _destination: Option<&'a ResourceDestination<'d>>,
+    ) -> Result<StructFieldMatching<'a, 'd>, MissingEvidence> {
+        Ok(StructFieldMatching::Canonical)
+    }
+}
+
+/// Body probes need the authored field correspondence, including block aliases.
+#[derive(Clone, Copy, Default)]
+struct BodyFields;
+impl SourceFields for BodyFields {
+    fn select<'a, 'd>(
+        destination: Option<&'a ResourceDestination<'d>>,
+    ) -> Result<StructFieldMatching<'a, 'd>, MissingEvidence> {
+        destination
+            .map(StructFieldMatching::Authored)
+            .ok_or_else(|| MissingEvidence::new("body source struct destination"))
+    }
+}
+
+impl<'d> ResourceDestination<'d> {
+    pub(super) fn declaration(&self) -> &'d CompiledAttributeType {
+        self.0.as_type()
+    }
+
+    pub(super) fn effective_type(&self) -> &EffectiveType<'d> {
+        &self.0
+    }
+
+    fn child(&self, child: StaticChild<'_>) -> Result<Self, InferenceError> {
+        crate::schema::value_validation::resolve_assignment_declaration(
+            self.declaration(),
+            self.0.defs(),
+        )
+        .map_err(|error| InferenceError::SchemaResolution {
+            error: Box::new(error),
+        })?;
+        let selected = match child {
+            StaticChild::Union(index) => self.0.union_members().get(index).cloned(),
+            StaticChild::List => self.0.list_element(),
+            StaticChild::Map => self.0.map_value(),
+            StaticChild::Field(name) => self
+                .0
+                .find_field_by_canonical_name_with_budget(name, &mut ShapeWalkBudget::new(64))
+                .map(|field| field.value_type()),
+        };
+        selected
+            .map(Self)
+            .ok_or_else(|| MissingEvidence::new("static source destination child").into())
+    }
+}
+
 pub(super) trait StaticSourceMode<'d>: Sized {
+    type Fields: SourceFields;
     type Error: From<InferenceError> + From<MissingEvidence>;
+    fn inference_failure(
+        &mut self,
+        expression: &JudgedExprData,
+        error: &InferenceError,
+        sink: &TypeExpr,
+        context: AdmissionContext,
+        config: &super::super::super::ProviderContext,
+        destination: Option<ResourceDestination<'d>>,
+    ) -> Self::Error;
+    fn assignment_error(&self, expression: &JudgedExprData, sink: &TypeExpr) -> Self::Error {
+        assignment_error(expression, sink).into()
+    }
+    fn typed_shape(
+        &self,
+        expression: &JudgedExprData,
+        _actual: &TypeExpr,
+        sink: &TypeExpr,
+        _config: &super::super::super::ProviderContext,
+    ) -> Result<ExpressionAdmission, Self::Error> {
+        Err(self.assignment_error(expression, sink))
+    }
     fn enter<'a>(
         &mut self,
         data: &'a JudgedExprData,
@@ -35,10 +131,19 @@ pub(super) trait StaticSourceMode<'d>: Sized {
     ) -> Result<StaticSourceData<'a>, Self::Error>;
     fn child(
         &self,
-        declaration: Option<&'d CompiledAttributeType>,
+        destination: Option<ResourceDestination<'d>>,
         child: StaticChild<'_>,
-    ) -> Result<Option<&'d CompiledAttributeType>, Self::Error>;
+    ) -> Result<Option<ResourceDestination<'d>>, Self::Error>;
     fn value_check(&self) -> ExpressionAdmission;
+    /// Missing field coverage is never a body type proof. The ordinary
+    /// source pass retains its existing schema-walk allowance explicitly.
+    fn unmatched_struct(
+        &self,
+        expression: &JudgedExprData,
+        sink: &TypeExpr,
+    ) -> Result<ExpressionAdmission, Self::Error> {
+        Err(self.assignment_error(expression, sink))
+    }
     fn probe(&self) -> Self;
     fn commit(&mut self, probe: Self);
     fn failed_union(
@@ -47,9 +152,21 @@ pub(super) trait StaticSourceMode<'d>: Sized {
         fallback: InferenceError,
     ) -> Self::Error;
 }
-pub(super) struct OrdinarySourceMode(pub(super) NoConversion);
-impl<'d> StaticSourceMode<'d> for OrdinarySourceMode {
+pub(super) struct OrdinarySourceMode<F = CanonicalFields>(pub(super) NoConversion, pub(super) F);
+impl<'d, F: SourceFields> StaticSourceMode<'d> for OrdinarySourceMode<F> {
+    type Fields = F;
     type Error = InferenceError;
+    fn inference_failure(
+        &mut self,
+        _expression: &JudgedExprData,
+        error: &InferenceError,
+        _sink: &TypeExpr,
+        _context: AdmissionContext,
+        _config: &super::super::super::ProviderContext,
+        _destination: Option<ResourceDestination<'d>>,
+    ) -> Self::Error {
+        error.clone()
+    }
     fn enter<'a>(
         &mut self,
         data: &'a JudgedExprData,
@@ -62,16 +179,25 @@ impl<'d> StaticSourceMode<'d> for OrdinarySourceMode {
     }
     fn child(
         &self,
-        _declaration: Option<&'d CompiledAttributeType>,
-        _child: StaticChild<'_>,
-    ) -> Result<Option<&'d CompiledAttributeType>, Self::Error> {
-        Ok(None)
+        destination: Option<ResourceDestination<'d>>,
+        child: StaticChild<'_>,
+    ) -> Result<Option<ResourceDestination<'d>>, Self::Error> {
+        destination
+            .map(|destination| destination.child(child))
+            .transpose()
     }
     fn value_check(&self) -> ExpressionAdmission {
         ordinary_value_check(self.0)
     }
+    fn unmatched_struct(
+        &self,
+        _expression: &JudgedExprData,
+        _sink: &TypeExpr,
+    ) -> Result<ExpressionAdmission, Self::Error> {
+        Ok(ExpressionAdmission::UnprovenValueCheck)
+    }
     fn probe(&self) -> Self {
-        Self(self.0)
+        Self(self.0, self.1)
     }
     fn commit(&mut self, _probe: Self) {}
     fn failed_union(
@@ -106,7 +232,19 @@ struct JudgeSourceMode<'d> {
     )>,
 }
 impl<'d> StaticSourceMode<'d> for JudgeSourceMode<'d> {
+    type Fields = CanonicalFields;
     type Error = JudgeSourceError;
+    fn inference_failure(
+        &mut self,
+        _expression: &JudgedExprData,
+        error: &InferenceError,
+        _sink: &TypeExpr,
+        _context: AdmissionContext,
+        _config: &super::super::super::ProviderContext,
+        _destination: Option<ResourceDestination<'d>>,
+    ) -> Self::Error {
+        JudgeSourceError::Ordinary(error.clone())
+    }
     fn enter<'a>(
         &mut self,
         data: &'a JudgedExprData,
@@ -186,60 +324,24 @@ impl<'d> StaticSourceMode<'d> for JudgeSourceMode<'d> {
     }
     fn child(
         &self,
-        declaration: Option<&'d CompiledAttributeType>,
+        destination: Option<ResourceDestination<'d>>,
         child: StaticChild<'_>,
-    ) -> Result<Option<&'d CompiledAttributeType>, Self::Error> {
-        use crate::schema::AttrTypeKind;
-        let declaration =
-            declaration.ok_or_else(|| MissingEvidence::new("static source child destination"))?;
-        let declaration =
-            crate::schema::value_validation::resolve_assignment_declaration(declaration, self.defs)
-                .map_err(|error| InferenceError::SchemaResolution {
-                    error: Box::new(error),
-                })?;
-        let selected = match child {
-            StaticChild::Union(index) => {
-                crate::schema::union_members_with_defs(declaration, self.defs).and_then(|members| {
-                    members
-                        .iter()
-                        .nth(index)
-                        .flatten()
-                        .map(|member| member.as_attr())
-                })
-            }
-            StaticChild::List => {
-                if let AttrTypeKind::List { element_type, .. } = declaration.kind() {
-                    Some(element_type.as_ref())
-                } else {
-                    None
-                }
-            }
-            StaticChild::Map => {
-                if let AttrTypeKind::Map { value, .. } = declaration.kind() {
-                    Some(value.as_ref())
-                } else {
-                    None
-                }
-            }
-            StaticChild::Field(name) => {
-                if let AttrTypeKind::Struct { fields, .. } = declaration.kind() {
-                    fields
-                        .iter()
-                        .find(|field| field.name == name)
-                        .map(|field| &field.field_type)
-                } else {
-                    None
-                }
-            }
-        };
-        selected
-            .map(Some)
-            .ok_or_else(|| MissingEvidence::new("static source destination child").into())
+    ) -> Result<Option<ResourceDestination<'d>>, Self::Error> {
+        let destination =
+            destination.ok_or_else(|| MissingEvidence::new("static source child destination"))?;
+        destination.child(child).map(Some).map_err(Into::into)
     }
     // This is a static source-type check, not permission for an ordinary value
     // callback: the authored value still carries its conversion at the cursor.
     fn value_check(&self) -> ExpressionAdmission {
         ExpressionAdmission::ValueCheck
+    }
+    fn unmatched_struct(
+        &self,
+        _expression: &JudgedExprData,
+        _sink: &TypeExpr,
+    ) -> Result<ExpressionAdmission, Self::Error> {
+        Ok(ExpressionAdmission::UnprovenValueCheck)
     }
     fn probe(&self) -> Self {
         Self {
@@ -273,28 +375,266 @@ pub(super) enum ResourceSourceAdmission {
     WalkOwned(Result<ExpressionAdmission, InferenceError>),
     JudgedStatically(Result<ExpressionAdmission, JudgeSourceError>),
 }
-pub(super) fn admit_judged_resource_source(
+
+pub(super) enum ResourceSourceCandidates {
+    Ordinary(JudgedExpr),
+    WithUpstreamElements {
+        ordinary: JudgedExpr,
+        slot: JudgedExpr,
+    },
+    ForBody {
+        ordinary: JudgedExpr,
+        slot: Option<JudgedExpr>,
+    },
+}
+
+pub(super) enum ResourceSourceCheck {
+    Existing {
+        source: JudgedExpr,
+        admission: ResourceSourceAdmission,
+    },
+    UpstreamBody(UpstreamBodyMismatch),
+}
+
+/// Only the additional assignment probe can mint this finding. Existing
+/// source failures and conversion failures cannot enter the body batch.
+pub(super) struct UpstreamBodyMismatch {
+    source: JudgedExpr,
+    error: InferenceError,
+}
+
+impl UpstreamBodyMismatch {
+    pub(super) fn at_attribute(self, name: &str) -> (JudgedExpr, InferenceError) {
+        let error = match self.error {
+            InferenceError::UnknownType { reason } => InferenceError::UnknownType {
+                reason: format!("attribute '{name}': {reason}"),
+            },
+            error => error,
+        };
+        (self.source, error)
+    }
+}
+
+enum BodySourceError {
+    Existing,
+    Assignment(InferenceError),
+}
+
+impl From<InferenceError> for BodySourceError {
+    fn from(_error: InferenceError) -> Self {
+        Self::Existing
+    }
+}
+impl From<MissingEvidence> for BodySourceError {
+    fn from(_error: MissingEvidence) -> Self {
+        Self::Existing
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BodySourceMode {
+    Assignment,
+    CollectionInference,
+}
+impl<'d> StaticSourceMode<'d> for BodySourceMode {
+    type Fields = BodyFields;
+    type Error = BodySourceError;
+    fn inference_failure(
+        &mut self,
+        expression: &JudgedExprData,
+        _error: &InferenceError,
+        sink: &TypeExpr,
+        context: AdmissionContext,
+        config: &super::super::super::ProviderContext,
+        destination: Option<ResourceDestination<'d>>,
+    ) -> Self::Error {
+        // A list can retain every element even when no common element type
+        // exists. Check those elements at the destination, with the same
+        // upstream-origin authority as an otherwise inferable list.
+        // Ordinary admission has already succeeded. This probe can only add
+        // an assignment failure proved by the upstream element declaration.
+        let Ok(TypeExpr::List(inner)) = crate::validation::resolve_type_expr(sink, config) else {
+            return BodySourceError::Existing;
+        };
+        let Ok(child_destination) = self.child(destination, StaticChild::List) else {
+            return BodySourceError::Existing;
+        };
+        for child in expression.elements() {
+            if let Err(error) = admit_source_data(
+                child,
+                &inner,
+                context,
+                config,
+                &mut Self::CollectionInference,
+                child_destination.clone(),
+            ) {
+                return error;
+            }
+        }
+        BodySourceError::Existing
+    }
+    fn typed_shape(
+        &self,
+        expression: &JudgedExprData,
+        actual: &TypeExpr,
+        sink: &TypeExpr,
+        config: &super::super::super::ProviderContext,
+    ) -> Result<ExpressionAdmission, Self::Error> {
+        admit_inferred_assignment(expression, actual, sink, config, self)
+    }
+    fn assignment_error(&self, expression: &JudgedExprData, sink: &TypeExpr) -> Self::Error {
+        match expression.slot_type_origin {
+            SlotTypeOrigin::Ordinary => BodySourceError::Existing,
+            SlotTypeOrigin::UpstreamElement => {
+                let error = match (self, expression.static_type()) {
+                    (Self::CollectionInference, Ok(actual)) => InferenceError::SchemaResolution {
+                        error: Box::new(crate::schema::TypeError::TypeMismatch {
+                            types: crate::schema::MismatchTypeNames::for_type_exprs(sink, actual),
+                        }),
+                    },
+                    (Self::Assignment, _) | (Self::CollectionInference, Err(_)) => {
+                        assignment_error(expression, sink)
+                    }
+                };
+                BodySourceError::Assignment(error)
+            }
+        }
+    }
+    fn enter<'a>(
+        &mut self,
+        data: &'a JudgedExprData,
+        _sink: &TypeExpr,
+        _context: AdmissionContext,
+        _declaration: Option<&CompiledAttributeType>,
+        _config: &super::super::super::ProviderContext,
+    ) -> Result<StaticSourceData<'a>, Self::Error> {
+        // The ordinary pass already owns each conversion. Extra element
+        // evidence grants no new authority over its operand or destination.
+        Ok(if data.converted.is_some() {
+            StaticSourceData::WalkOwned
+        } else {
+            StaticSourceData::Borrowed(data)
+        })
+    }
+    fn child(
+        &self,
+        destination: Option<ResourceDestination<'d>>,
+        child: StaticChild<'_>,
+    ) -> Result<Option<ResourceDestination<'d>>, Self::Error> {
+        let destination =
+            destination.ok_or_else(|| MissingEvidence::new("body source child destination"))?;
+        destination.child(child).map(Some).map_err(Into::into)
+    }
+    fn value_check(&self) -> ExpressionAdmission {
+        ExpressionAdmission::ValueCheck
+    }
+    fn probe(&self) -> Self {
+        *self
+    }
+    fn commit(&mut self, _probe: Self) {}
+    fn failed_union(
+        &mut self,
+        probes: Vec<(Self, Self::Error)>,
+        fallback: InferenceError,
+    ) -> Self::Error {
+        for (_, error) in probes {
+            match error {
+                BodySourceError::Assignment(_) => return BodySourceError::Assignment(fallback),
+                BodySourceError::Existing => {}
+            }
+        }
+        BodySourceError::Existing
+    }
+}
+
+pub(super) fn admit_resource_sources(
+    candidates: ResourceSourceCandidates,
+    sink: &TypeExpr,
+    destination: EffectiveType<'_>,
+    config: &super::super::super::ProviderContext,
+    findings: &mut conversion::flow::PlacementFindings,
+    bare: bool,
+) -> ResourceSourceCheck {
+    let admission = match &candidates {
+        ResourceSourceCandidates::Ordinary(source)
+        | ResourceSourceCandidates::WithUpstreamElements {
+            ordinary: source, ..
+        } => admit_judged_resource_source::<CanonicalFields>(
+            source,
+            sink,
+            destination.clone(),
+            config,
+            findings,
+            bare,
+        ),
+        ResourceSourceCandidates::ForBody { ordinary, .. } => {
+            admit_judged_resource_source::<BodyFields>(
+                ordinary,
+                sink,
+                destination.clone(),
+                config,
+                findings,
+                bare,
+            )
+        }
+    };
+    let (source, slot) = match candidates {
+        ResourceSourceCandidates::Ordinary(source) => (source, None),
+        ResourceSourceCandidates::WithUpstreamElements { ordinary, slot } => (ordinary, Some(slot)),
+        ResourceSourceCandidates::ForBody { ordinary, slot } => (ordinary, slot),
+    };
+    let destination = Some(ResourceDestination(destination));
+    // Keep every ordinary failure and its owner. Additional element evidence
+    // may only reject a slot that the ordinary source check admitted.
+    let admitted = match &admission {
+        ResourceSourceAdmission::Ordinary(result) | ResourceSourceAdmission::WalkOwned(result) => {
+            result.is_ok()
+        }
+        ResourceSourceAdmission::JudgedStatically(result) => result.is_ok(),
+    };
+    if admitted && let Some(slot) = slot {
+        match admit_source_data(
+            &slot.data,
+            sink,
+            AdmissionContext::Resource,
+            config,
+            &mut BodySourceMode::Assignment,
+            destination,
+        ) {
+            Err(BodySourceError::Assignment(error)) => {
+                return ResourceSourceCheck::UpstreamBody(UpstreamBodyMismatch {
+                    source: slot,
+                    error,
+                });
+            }
+            Ok(_) | Err(BodySourceError::Existing) => {}
+        }
+    }
+    ResourceSourceCheck::Existing { source, admission }
+}
+
+fn admit_judged_resource_source<F: SourceFields>(
     expression: &JudgedExpr,
     sink: &TypeExpr,
-    declaration: &CompiledAttributeType,
-    defs: &std::collections::BTreeMap<String, CompiledAttributeType>,
+    destination: EffectiveType<'_>,
     config: &super::super::super::ProviderContext,
     findings: &mut conversion::flow::PlacementFindings,
     bare: bool,
 ) -> ResourceSourceAdmission {
     if let Some(proof) = expression.no_conversion() {
-        return ResourceSourceAdmission::Ordinary(admit_ordinary_with_context(
-            OrdinaryJudgedExpr {
-                data: &expression.data,
-                proof,
-            },
+        return ResourceSourceAdmission::Ordinary(admit_source_data(
+            &expression.data,
             sink,
             AdmissionContext::Resource,
             config,
+            &mut OrdinarySourceMode(proof, F::default()),
+            Some(ResourceDestination(destination)),
         ));
     }
+    // Conversion ownership stays canonical. Body matching requires the
+    // NoConversion proof consumed by the ordinary branch above.
     let mut mode = JudgeSourceMode {
-        defs,
+        defs: destination.defs(),
         records: Vec::new(),
     };
     let result = admit_source_data(
@@ -307,7 +647,7 @@ pub(super) fn admit_judged_resource_source(
         },
         config,
         &mut mode,
-        Some(declaration),
+        Some(ResourceDestination(destination)),
     );
     let mut checked_source = false;
     for (source, verdict) in mode.records {
@@ -374,9 +714,10 @@ mod tests {
             records: Vec::new(),
         };
         let declaration = crate::schema::CompiledAttributeType::ref_("absent");
-        let error = mode
-            .child(Some(&declaration), StaticChild::List)
-            .unwrap_err();
+        let destination = ResourceDestination(EffectiveType::for_value_walk(&declaration, &defs));
+        let Err(error) = mode.child(Some(destination), StaticChild::List) else {
+            panic!("missing schema definition must reject the child");
+        };
         match error {
             JudgeSourceError::Ordinary(error) => {
                 let InferenceError::SchemaResolution { error: cause } = &error else {

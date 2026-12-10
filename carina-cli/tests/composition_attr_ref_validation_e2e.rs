@@ -677,6 +677,7 @@ fn composition_attribute_typo_export_is_deduplicated_by_cli_shared_ref_validatio
                 .unwrap(),
                 session,
                 schemas.schemas(),
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("expand module call")
         },

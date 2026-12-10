@@ -12,6 +12,7 @@ pub use predicate::{AttrPath, AttrPathError, WaitPredicate, WaitRhs};
 use serde::{Deserialize, Serialize};
 
 use crate::parser::UntilPredicateAst;
+use crate::resolved_graph::WaitSchedulerId;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::resource::ResolvedResource;
 use crate::resource::{ResolvedDependencies, ResolvedResourceId};
@@ -64,7 +65,7 @@ impl ManagedWaitTarget {
 /// A wait whose target and explicit ordering operands have crossed graph resolution.
 #[derive(Debug, Clone)]
 pub struct ResolvedWaitBinding {
-    pub id: ResolvedResourceId,
+    pub id: WaitSchedulerId,
     pub target_id: ManagedWaitTarget,
     pub until_raw: String,
     pub until_predicate: UntilPredicateAst<crate::resource::AbsoluteBindingAddress>,

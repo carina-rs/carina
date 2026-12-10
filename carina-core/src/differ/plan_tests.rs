@@ -5757,6 +5757,7 @@ fn wait_provider_satisfier_hint_augments_explicit_dependencies() {
                 crate::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                 &crate::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                 session,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("plan fixture crosses the module-resolution seam")
         },
@@ -6073,6 +6074,148 @@ fn wait_omitted_when_all_consumers_unchanged() {
          effects were {:?}",
         plan.effects()
     );
+    assert!(plan.satisfied_waits().is_empty());
+}
+
+fn wait_replacement_plan(consumer_key: &str, target_key: &str, status: &str) -> Plan {
+    use crate::parser::{UntilPredicateAst, WaitBinding};
+
+    let string = |value: &str| Value::Concrete(ConcreteValue::String(value.into()));
+    let target = Resource::new("test", "r")
+        .with_root_binding("r")
+        .with_attribute("status", string(status))
+        .with_attribute("replacement_key", string(target_key));
+    let mut consumer = Resource::new("test", "consumer")
+        .with_root_binding("consumer")
+        .with_attribute("replacement_key", string(consumer_key));
+    consumer
+        .dependencies
+        .value_bindings
+        .insert(absolute_binding("ready"));
+    let states = HashMap::from([
+        (
+            target.id.clone(),
+            existing_state(
+                target.id.clone(),
+                HashMap::from([
+                    ("status".into(), string(status)),
+                    ("replacement_key".into(), string("old")),
+                ]),
+            ),
+        ),
+        (
+            consumer.id.clone(),
+            existing_state(
+                consumer.id.clone(),
+                HashMap::from([("replacement_key".into(), string("old"))]),
+            ),
+        ),
+    ]);
+    let resources = [target, consumer];
+    let wait = WaitBinding {
+        binding: absolute_binding("ready"),
+        target: absolute_binding("r"),
+        until_raw: "r.status == \"ready\"".into(),
+        until_predicate: UntilPredicateAst {
+            root: absolute_binding("r"),
+            attribute_segments: vec!["status".into()],
+            rhs: serde_json::from_value(serde_json::json!({"String": "\"ready\""})).unwrap(),
+        },
+        timeout_secs: Some(60),
+        depends_on: Default::default(),
+        line: 1,
+        declaration: Default::default(),
+    };
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "",
+        PatternResourceSchema::new("test")
+            .attribute(
+                PatternAttributeSchema::optional("status", PatternAttributeType::string()).build(),
+            )
+            .attribute(
+                PatternAttributeSchema::optional("replacement_key", PatternAttributeType::string())
+                    .create_only()
+                    .build(),
+            )
+            .validate()
+            .unwrap(),
+    );
+    let current =
+        crate::resource::into_plan_input_current_map_from_states(states, &schemas, &resources);
+    let plan = create_plan(
+        &resources,
+        &[],
+        &crate::provider::ProviderBoundary::fixture(&HintProvider { hints: Vec::new() }),
+        &current,
+        &HashMap::new(),
+        &schemas,
+        &empty_lifted_saved_attrs(),
+        &HashMap::new(),
+        &Orphans::new(),
+        &[wait],
+    );
+    assert!(plan.errors().is_empty(), "{plan:?}");
+    plan
+}
+
+#[test]
+fn wait_emitted_for_replaced_consumer_and_unsatisfied_unchanged_target() {
+    let plan = wait_replacement_plan("new", "old", "pending");
+    assert_eq!(plan.replace_display_info().count(), 1, "{plan:?}");
+    assert!(plan.effects().iter().any(Effect::is_wait), "{plan:?}");
+    assert!(plan.satisfied_waits().is_empty());
+}
+
+#[test]
+fn wait_satisfaction_recorded_for_replaced_consumer_and_unchanged_target() {
+    let plan = wait_replacement_plan("new", "old", "ready");
+    assert_eq!(plan.replace_display_info().count(), 1, "{plan:?}");
+    assert!(!plan.effects().iter().any(Effect::is_wait), "{plan:?}");
+    assert_eq!(plan.satisfied_waits().len(), 1);
+    assert_eq!(
+        plan.satisfied_waits()[0].scheduler_id(),
+        crate::resolved_graph::wait_scheduler_id(&absolute_binding("ready")).as_resolved()
+    );
+    plan.dependency_analysis(std::iter::empty()).unwrap();
+}
+
+#[test]
+fn wait_emitted_for_replaced_target_and_consumer_despite_satisfied_cached_state() {
+    let plan = wait_replacement_plan("new", "new", "ready");
+    assert_eq!(plan.replace_display_info().count(), 2, "{plan:?}");
+    assert!(plan.effects().iter().any(Effect::is_wait), "{plan:?}");
+    assert!(plan.satisfied_waits().is_empty());
+    let deps = plan
+        .dependency_analysis(std::iter::empty())
+        .unwrap()
+        .into_deps_of();
+    let target = plan
+        .effects()
+        .iter()
+        .position(|effect| {
+            matches!(effect, Effect::Create(resource) if resource.id == ResourceId::with_identity("test", "r"))
+        })
+        .unwrap();
+    let consumer = plan
+        .effects()
+        .iter()
+        .position(|effect| {
+            matches!(effect, Effect::Create(resource) if resource.id == ResourceId::with_identity("test", "consumer"))
+        })
+        .unwrap();
+    let wait = plan.effects().iter().position(Effect::is_wait).unwrap();
+    assert!(deps[&wait].contains(&target));
+    assert!(deps[&consumer].contains(&wait));
+}
+
+#[test]
+fn unchanged_consumer_neither_emits_wait_nor_records_satisfaction() {
+    for status in ["ready", "pending"] {
+        let plan = wait_replacement_plan("old", "old", status);
+        assert!(plan.effects().is_empty(), "{plan:?}");
+        assert!(plan.satisfied_waits().is_empty());
+    }
 }
 
 /// carina#3101 counterpart (two-faced invariant, like carina#3085):

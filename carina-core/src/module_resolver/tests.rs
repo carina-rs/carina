@@ -121,10 +121,20 @@ fn issue4398_direct_require_in_all_resolver_entry_points() {
             let parsed = crate::config_loader::parse_directory(&path, &context).unwrap();
             let result = if template_api {
                 super::resolve_module_template_with_providerless_config(
-                    parsed, &path, session, &schemas,
+                    parsed,
+                    &path,
+                    session,
+                    &schemas,
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
             } else {
-                super::resolve_modules_with_providerless_config(parsed, &path, session, &schemas)
+                super::resolve_modules_with_providerless_config(
+                    parsed,
+                    &path,
+                    session,
+                    &schemas,
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
+                )
             };
             assert!(
                 result.is_ok(),
@@ -133,9 +143,21 @@ fn issue4398_direct_require_in_all_resolver_entry_points() {
             );
             let parsed = crate::config_loader::parse_directory(&path, &context).unwrap();
             let result = if template_api {
-                super::resolve_module_template_with_config(parsed, &path, session, &schemas)
+                super::resolve_module_template_with_config(
+                    parsed,
+                    &path,
+                    session,
+                    &schemas,
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
+                )
             } else {
-                super::resolve_modules_with_config(parsed, &path, session, &schemas)
+                super::resolve_modules_with_config(
+                    parsed,
+                    &path,
+                    session,
+                    &schemas,
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
+                )
             };
             assert!(
                 result.is_ok(),
@@ -150,7 +172,8 @@ fn issue4398_direct_require_in_all_resolver_entry_points() {
                 &path,
                 session,
                 &schemas,
-                &[]
+                &[],
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .into_validation(&mut crate::test_utils::conversion_validation::<
                 std::convert::Infallible,
@@ -158,10 +181,17 @@ fn issue4398_direct_require_in_all_resolver_entry_points() {
             super::ModuleResolutionDiagnosticResult::Expanded { .. }
         ));
         assert!(matches!(
-            super::resolve_modules_with_diagnostics(&parsed, &path, session, &schemas, &[])
-                .into_validation(&mut crate::test_utils::conversion_validation::<
-                    std::convert::Infallible,
-                >()),
+            super::resolve_modules_with_diagnostics(
+                &parsed,
+                &path,
+                session,
+                &schemas,
+                &[],
+                crate::upstream_exports::UpstreamTypeSource::Unavailable
+            )
+            .into_validation(&mut crate::test_utils::conversion_validation::<
+                std::convert::Infallible,
+            >()),
             super::ModuleResolutionDiagnosticResult::Expanded { .. }
         ));
     });
@@ -189,6 +219,7 @@ fn resolve_modules(
                 crate::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                 &crate::paths::ResolvedPath::new(base_dir).unwrap(),
                 session,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .map_err(Box::new)
         },
@@ -201,6 +232,7 @@ fn resolve_modules_with_config(
     base_dir: &std::path::Path,
     config: &ProviderContext,
     schemas: &crate::schema::SchemaRegistry,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> Result<ModuleResolvedParsedFile, ModuleError> {
     crate::validation::deferred_types::with_session_for_test(config, |session| {
         super::resolve_modules_with_providerless_config(
@@ -208,6 +240,7 @@ fn resolve_modules_with_config(
             &crate::paths::ResolvedPath::new(base_dir).unwrap(),
             session,
             schemas,
+            upstream,
         )
         .map_err(Box::new)
     })
@@ -1299,6 +1332,7 @@ let forwarded = inner { flag = flag }
                 session,
                 &crate::schema::SchemaRegistry::new(),
                 &[],
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .into_validation(&mut crate::test_utils::conversion_validation::<
                 std::convert::Infallible,
@@ -1693,6 +1727,7 @@ let enabled = chooser { flag = true caller = shared }
             &caller_dir,
             session.catalog(),
             &crate::schema::SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .expect("conditional nested call expands in the chooser's module scope")
     });
@@ -2473,6 +2508,7 @@ fn resolver_error_from_parsed_call_retains_call_identity() {
                 base.path(),
                 session.catalog(),
                 &crate::schema::SchemaRegistry::new(),
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect_err("missing imported module must fail")
         },
@@ -7714,6 +7750,7 @@ let child = selector { vpc = source }
             &root_dir,
             session.catalog(),
             &crate::schema::SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .expect("a Ref-typed function parameter must substitute a module handle")
     });
@@ -7772,6 +7809,7 @@ let child = imported { peer = source }
             &root_dir,
             session.catalog(),
             &crate::schema::SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .expect("a module handle in depends_on must expand to the caller binding")
     });
@@ -7844,6 +7882,7 @@ let child = imported {
             &root_dir,
             session.catalog(),
             &crate::schema::SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .expect_err("a value cannot satisfy a module dependency handle")
     });
@@ -7891,6 +7930,7 @@ let child = imported { peer = peer.identifier }
         &root_dir,
         &context,
         &crate::schema::SchemaRegistry::new(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     )
     .expect_err("an attribute value cannot satisfy a handle parameter");
     let message = error.to_string();
@@ -8610,8 +8650,14 @@ let instance = child { count = source.count + 1 }
 
     let parsed = crate::parser::parse(root_source, &config).expect("root parse");
     let parsed = crate::validation::deferred_types::with_session_for_test(&config, |session| {
-        resolve_modules_with_config(parsed, &root_dir, session.catalog(), &schemas)
-            .expect("typed arithmetic module argument must expand")
+        resolve_modules_with_config(
+            parsed,
+            &root_dir,
+            session.catalog(),
+            &schemas,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        )
+        .expect("typed arithmetic module argument must expand")
     });
     let count = parsed
         .resources
@@ -8752,6 +8798,7 @@ outer {
             tmp.path(),
             session.catalog(),
             &crate::schema::SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .map_err(Box::new)
     })
@@ -8824,6 +8871,7 @@ let instance = child { source = source }
             tmp.path(),
             session.catalog(),
             &crate::schema::SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .expect("module expansion")
     });
@@ -8880,6 +8928,7 @@ fn ref_typed_module_argument_used_bare_is_rejected_in_module_context() {
                 tmp.path(),
                 &config,
                 &crate::schema::SchemaRegistry::new(),
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("module expansion retains the typed pending use for validation");
             let schemas = crate::schema::SchemaRegistry::new();
@@ -8888,6 +8937,7 @@ fn ref_typed_module_argument_used_bare_is_rejected_in_module_context() {
                 &parsed,
                 &schemas,
                 session.catalog(),
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             );
             let context = crate::validation::ValidationTypeContext::in_session(
                 judged_configuration.judged(),
@@ -9861,6 +9911,7 @@ let resources = for item in itmes {
                 &crate::paths::ResolvedPath::new(fixture.path()).unwrap(),
                 session,
                 &crate::schema::SchemaRegistry::new(),
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect_err("finalization must reject an undefined managed-resource iterable")
         },
@@ -9902,6 +9953,7 @@ let second = for item in secnd_items {
                 crate::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                 &crate::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                 session,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect_err("finalization must reject both undefined iterables")
         },
@@ -9982,6 +10034,7 @@ let registry_publish = registry {
             &root_dir,
             session.catalog(),
             &crate::schema::SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .expect("production module resolution must succeed")
     });
@@ -10145,6 +10198,7 @@ let outer = outer_module {}
             &root_dir,
             session.catalog(),
             &crate::schema::SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .expect("nested production module resolution must succeed")
     });
@@ -10949,6 +11003,7 @@ fn anonymous_module_handle_output_resolves_after_instance_reconciliation() {
                 &crate::paths::ResolvedPath::new(&fixture.root).unwrap(),
                 session,
                 &schemas,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .map_err(Box::new)
         })
@@ -11054,6 +11109,7 @@ let consumer = mock.test.Consumer {
         &root,
         &context,
         &crate::schema::SchemaRegistry::new(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     )
     .expect("unannotated local and argument handles must forward transitively");
     let parsed = parsed
@@ -11159,6 +11215,7 @@ let consumer = mock.test.Consumer {
         &root,
         &context,
         &crate::schema::SchemaRegistry::new(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     )
     .expect("mixed local/output handle dependencies expand");
     let parsed = parsed
@@ -11253,6 +11310,7 @@ let child = consumer_module { peer = source }
         &root,
         &context,
         &crate::schema::SchemaRegistry::new(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     )
     .expect("module wait expands");
     let parsed = parsed
@@ -11343,6 +11401,7 @@ let child = consumer_module { peer = source }
         &root,
         &context,
         &crate::schema::SchemaRegistry::new(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     )
     .expect("module wait expands");
     let parsed = parsed
@@ -11411,6 +11470,7 @@ let child = consumer_module { peer = "source" }
         &root,
         &context,
         &crate::schema::SchemaRegistry::new(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     )
     .expect_err("a value argument cannot be used as a wait target");
 
@@ -11508,6 +11568,7 @@ let child = consumer_module {}
         &root,
         &context,
         &crate::schema::SchemaRegistry::new(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     )
     .expect("module with a wait over a for group expands");
     let parsed = parsed
@@ -11620,6 +11681,7 @@ let reader = mock.test.Consumer { name = consumer.observed_name }
         &root,
         &context,
         &crate::schema::SchemaRegistry::new(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     )
     .expect("P3 modules expand");
     let parsed = parsed
@@ -11705,7 +11767,7 @@ let reader = mock.test.Consumer { name = consumer.observed_name }
             .value_dependencies()
             .iter()
             .collect::<Vec<_>>(),
-        [&resolved_wait.id],
+        [resolved_wait.id.as_resolved()],
         "a concrete wait output must retain the wait scheduler edge",
     );
 
@@ -11720,7 +11782,7 @@ let reader = mock.test.Consumer { name = consumer.observed_name }
             .expect("resolve consumer target"),
     );
     let wait_effect = crate::effect::Effect::Wait {
-        id: resolved_wait.id,
+        id: resolved_wait.id.as_resolved().clone(),
         target_id: resolved_wait.target_id,
         until: crate::wait::predicate::WaitPredicate::equals(
             crate::wait::predicate::AttrPath::single("status"),
@@ -11792,6 +11854,7 @@ let child = consumer_module { record = "record-id" }
         &root,
         &context,
         &crate::schema::SchemaRegistry::new(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     )
     .expect_err("a String value must not satisfy a resource-handle parameter");
     assert!(
@@ -11816,6 +11879,7 @@ fn module_if_audit_checks_functions_in_sibling_declaration_order() {
             &path,
             session,
             &crate::schema::SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .unwrap();
         let authored_condition = DeferredIfCondition::new(
@@ -11909,9 +11973,14 @@ fn assert_nested_module_chain_validates(depth: usize) {
         .map(crate::test_utils::ordinary_sink_findings_for_test)
         .unwrap();
         assert!(findings.is_empty(), "{depth} nested modules: {findings:?}");
-        let graph =
-            super::resolve_modules_with_providerless_config(parsed, &base, session, &schemas)
-                .unwrap();
+        let graph = super::resolve_modules_with_providerless_config(
+            parsed,
+            &base,
+            session,
+            &schemas,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        )
+        .unwrap();
         assert_eq!(graph.resources.len(), 1);
         assert_eq!(graph.compositions.len(), depth);
         assert_eq!(

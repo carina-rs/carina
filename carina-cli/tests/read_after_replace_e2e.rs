@@ -1,4 +1,4 @@
-//! Regressions for reads after replacements in this plan (carina#4656).
+//! Regressions for reads after managed changes (carina#4656, carina#4663).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -263,7 +263,13 @@ let consumers = for (_, item) in q.names {{
     }
 
     fn carina(&self, args: &[&str]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_carina"));
+        self.carina_command(args).output().expect("run carina")
+    }
+
+    fn carina_command(&self, args: &[&str]) -> Command {
+        let binary = std::env::var_os("CARINA_READ_TEST_BIN")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_carina").into());
+        let mut command = Command::new(binary);
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("CARINA_MOCK_") {
                 command.env_remove(name);
@@ -279,7 +285,7 @@ let consumers = for (_, item) in q.names {{
         if self.suffix {
             command.env("CARINA_MOCK_IDENTIFIER_SUFFIX", "v2");
         }
-        command.output().expect("run carina")
+        command
     }
 
     fn clear_operations(&self) {
@@ -767,6 +773,198 @@ fn replace_cascade() {
 fn inplace_control() {
     // In-place updates are carina#4662.
     changed_input_case("inplace_control");
+}
+
+#[test]
+fn deferred_read_uses_post_update_provider_value() {
+    let mut checks = Checks::default();
+    for (saved, via_module) in [(false, false), (false, true), (true, false), (true, true)] {
+        let scenario = Scenario::applied_fixture("inplace_control");
+        let label = match (saved, via_module) {
+            (false, false) => "direct live apply",
+            (false, true) => "module live apply",
+            (true, false) => "direct saved plan",
+            (true, true) => "module saved plan",
+        };
+        let main = scenario.project.join("main.crn");
+        let mut config = fs::read_to_string(&main).unwrap();
+        config.push_str("\nlet n = mock.test.resource { name = \"new\" }\n");
+        fs::write(main, config).unwrap();
+        let input = if via_module {
+            let module = scenario.project.join("mod");
+            fs::create_dir(&module).unwrap();
+            fs::write(
+                module.join("main.crn"),
+                "arguments { upstream_id: String }\nattributes { rid = upstream_id }\n",
+            )
+            .unwrap();
+            "m.rid"
+        } else {
+            "r.identifier"
+        };
+        fs::write(
+            scenario.project.join("data.crn"),
+            format!(
+                r#"
+{}
+let q = read mock.iam.Roles {{
+  name_regex = {input}
+  names = [n.identifier]
+}}
+mock.test.resource {{ name = "c-${{q.names[0]}}" }}
+"#,
+                if via_module {
+                    "let forward = use { source = \"./mod\" }\nlet m = forward { upstream_id = r.identifier }"
+                } else {
+                    ""
+                }
+            ),
+        )
+        .unwrap();
+        let mut seed = read_json_file(&scenario.mock_state);
+        seed["data_sources"]["iam.Roles.q"]["names_by_name_regex"]["after-update"] = json!(["new"]);
+        fs::write(
+            &scenario.mock_state,
+            serde_json::to_vec_pretty(&seed).unwrap(),
+        )
+        .unwrap();
+        let displayed = if saved {
+            scenario.carina(&["plan", "--out", "change.plan", "."])
+        } else {
+            scenario.carina(&["plan", "."])
+        };
+        assert_success(label, &displayed);
+        let rendered = output_text(&displayed);
+        let expected_read_input = if via_module {
+            "name_regex: m.rid"
+        } else {
+            "name_regex: r.identifier"
+        };
+        assert!(
+            rendered.contains(expected_read_input),
+            "{label}: plan must render q's structural input:\n{rendered}"
+        );
+        let plan = if saved {
+            let plan = read_json_file(&scenario.project.join("change.plan"));
+            let origin = plan["data_source_origins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|source| source["id"]["identity"] == "q")
+                .unwrap();
+            assert_eq!(
+                origin["attributes"]["name_regex"],
+                if via_module {
+                    json!({"ResourceRef": {"path": {"binding": "m", "attribute": "rid"}}})
+                } else {
+                    json!({"ResourceRef": {"path": {"binding": "r", "attribute": "identifier"}}})
+                },
+                "saved execution origins must retain the structural input"
+            );
+            plan
+        } else {
+            let plan = scenario.carina(&["plan", "--json", "."]);
+            assert_success("deferred-read update JSON plan", &plan);
+            parse_json(&plan)
+        };
+        let effects = plan["plan"]["effects"].as_array().unwrap();
+        assert!(
+            effects
+                .iter()
+                .any(|effect| effect["Update"]["to"]["id"]["identity"] == "r")
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| effect["Create"]["id"]["identity"] == "n")
+        );
+        assert!(
+            plan["data_source_values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| {
+                    value["id"]["identity"] == "q" && value["value"]["kind"] == "deferred_to_apply"
+                })
+        );
+        scenario.clear_operations();
+        let trace = scenario.project.join("update-trace.log");
+        let stdout = scenario.project.join("apply.stdout");
+        let stderr = scenario.project.join("apply.stderr");
+        let mut apply = scenario
+            .carina_command(&[
+                "apply",
+                "--auto-approve",
+                "--lock=false",
+                if saved { "change.plan" } else { "." },
+            ])
+            .env("CARINA_MOCK_UPDATE_TRACE_PATH", &trace)
+            .env("CARINA_MOCK_UPDATE_DELAY_MS", "3000")
+            .stdout(fs::File::create(&stdout).unwrap())
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        while !fs::read_to_string(&trace).is_ok_and(|trace| trace.contains("start"))
+            || !scenario.operations().contains("create test.resource.n")
+        {
+            assert!(
+                apply.try_wait().unwrap().is_none(),
+                "apply exited before updating r: {}",
+                fs::read_to_string(&stderr).unwrap()
+            );
+            // wall-clock-ok: hang guard for a real child-process apply reaching its update.
+            assert!(started.elapsed().as_secs() < 60, "r update did not start");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // The mock pauses before loading the update's service snapshot. Change
+        // its provider-populated output now so the update returns the new value.
+        let mut seed = read_json_file(&scenario.mock_state);
+        let resource = seed["states"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .find(|attributes| attributes["name"] == "a")
+            .unwrap();
+        resource["identifier"] = json!("after-update");
+        fs::write(
+            &scenario.mock_state,
+            serde_json::to_vec_pretty(&seed).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !fs::read_to_string(&trace).unwrap().contains("finish"),
+            "provider snapshot must change before the update completes"
+        );
+        let status = apply.wait().unwrap();
+        checks.check(
+            status.success(),
+            format!(
+                "{label}: apply failed: {}",
+                fs::read_to_string(stderr).unwrap()
+            ),
+        );
+        let attributes = scenario.resource_attributes();
+        checks.check(
+            attributes["r"]["identifier"] == "after-update",
+            format!("{label}: r must publish its refreshed output: {attributes:#?}"),
+        );
+        checks.check(
+            scenario.consumer_names() == ["c-new"],
+            format!("{label}: q must use r's post-update output: {attributes:#?}"),
+        );
+        let operations = scenario.operations();
+        let lines = operations.lines().collect::<Vec<_>>();
+        let update = lines
+            .iter()
+            .position(|line| *line == "update test.resource.r");
+        let read = lines.iter().rposition(|line| *line == "read iam.Roles.q");
+        checks.check(
+            update.zip(read).is_some_and(|(update, read)| update < read),
+            format!("{label}: q must read after r's update: {operations}"),
+        );
+    }
+    checks.finish("deferred_read_uses_post_update_provider_value");
 }
 
 #[test]

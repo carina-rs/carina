@@ -5337,7 +5337,7 @@ fn test_from_provider_state_stores_binding_and_dependencies() {
     };
 
     let rs = resource_state_from_provider_state_for_resource_and_schema_for_test(
-        &carina_core::resource::ResolvedResource::from_resolved_parts(
+        &carina_core::test_utils::resolved_resource_from_parts(
             resource.clone().into_resolved_dependency_phase_for_test(),
             fixture_dependencies(["my_vpc"]),
             Default::default(),

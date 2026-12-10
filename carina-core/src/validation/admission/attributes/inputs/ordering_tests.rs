@@ -70,7 +70,12 @@ fn classifications_keep_authored_attribute_order() {
     let parsed = directory("unknown_attributes");
     let schemas = schemas();
     let config = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
-    let loaded = load_buffer_configuration(&parsed, &schemas, &config);
+    let loaded = load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let tree = AnalysisTree::try_from_file(loaded.judged().file()).unwrap();
     let resource = tree.resources().next().unwrap();
     let inputs =
@@ -89,7 +94,12 @@ fn admission_uses_owning_resource_order_even_for_reversed_classifications() {
     let parsed = directory("unknown_attributes");
     let schemas = schemas();
     let config = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
-    let loaded = load_buffer_configuration(&parsed, &schemas, &config);
+    let loaded = load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let judged = loaded.judged();
     let tree = AnalysisTree::try_from_file(judged.file()).unwrap();
     let resource = tree.resources().next().unwrap();
@@ -163,7 +173,12 @@ fn resolved_and_reported_inputs_order_aliases_and_replacements_by_the_owner() {
             .unwrap(),
     );
     let config = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
-    let loaded = load_buffer_configuration(&parsed, &schemas, &config);
+    let loaded = load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let judged = loaded.judged();
     let tree = AnalysisTree::try_from_file(judged.file()).unwrap();
     let resource = tree.resources().next().unwrap();
@@ -227,7 +242,12 @@ fn materialized_subsets_keep_owner_order_and_unchanged_projections() {
     let parsed = directory("unknown_attributes");
     let schemas = schemas();
     let config = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
-    let loaded = load_buffer_configuration(&parsed, &schemas, &config);
+    let loaded = load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let tree = AnalysisTree::try_from_file(loaded.judged().file()).unwrap();
     let resource = tree.resources().next().unwrap();
     let mut inputs =
@@ -300,7 +320,10 @@ fn projected_attributes_take_resource_order_without_authored_authority() {
         carina_core::identifier::SuffixSource::Preview,
     );
     let config = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
-    let loaded = parsed.judge(&config);
+    let loaded = parsed.judge(
+        &config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let tree = loaded.analysis_tree().unwrap();
     let resource = tree.resources().next().unwrap();
     assert!(resource.authored_slot("name").is_err());
@@ -313,7 +336,7 @@ fn projected_attributes_take_resource_order_without_authored_authority() {
     let inputs = ResourceAttributeInputs::from_resolved(
         resource,
         &resource.with_values(&values).unwrap(),
-        loaded.judged().report(),
+        &loaded.judged().report().slot_admission().unwrap(),
     )
     .unwrap();
     assert_eq!(

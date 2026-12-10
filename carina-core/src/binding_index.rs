@@ -64,7 +64,7 @@ pub enum BindingTarget<'a, B: BindingAddress = RelativeBindingName> {
     LiveComposition(&'a LiveComposition<ParserPlaceholder, B>),
     ModuleCall(&'a crate::module_resolver::ResolvedModuleSignature),
     Argument(&'a crate::parser::TypeExpr),
-    UpstreamState(&'a crate::upstream_exports::UpstreamExportEntries),
+    UpstreamState(crate::upstream_exports::UpstreamReferenceExports<'a>),
 }
 
 impl<B: BindingAddress> Copy for BindingTarget<'_, B> {}
@@ -673,6 +673,9 @@ impl std::fmt::Display for RefTypeError {
 #[derive(Debug, Clone)]
 pub enum RefType {
     Typed(ResolvedRefType),
+    /// The authored reference judgement owns this error. It supplies no type
+    /// to downstream comparisons or additional sink diagnostics.
+    InvalidUpstreamExport(Box<crate::upstream_exports::UntypeableExportUse>),
     /// The binding exists but no sound schema type can be represented. This
     /// includes derived composition values and explicitly unchecked static
     /// types.
@@ -702,7 +705,6 @@ fn suggestion_suffix(unknown: &str, known: &[&str]) -> String {
 #[derive(Debug)]
 pub struct BindingIndex<'a, B: BindingAddress = RelativeBindingName> {
     schemas: &'a SchemaRegistry,
-    upstream_exports: Option<&'a crate::upstream_exports::UpstreamExports<B>>,
     provider_context: crate::parser::ProviderContext,
     session: Option<&'a dyn crate::validation::deferred_types::ProviderTypeCheckContext>,
     entries: HashMap<String, BindingEntry<'a, B>>,
@@ -1064,7 +1066,12 @@ impl<'a, B: BindingAddress> BindingIndex<'a, B> {
                 entries
                     .entry(upstream.binding.to_string())
                     .or_insert(BindingEntry {
-                        target: BindingTarget::UpstreamState(exports),
+                        target: BindingTarget::UpstreamState(
+                            crate::upstream_exports::UpstreamReferenceExports::new(
+                                exports,
+                                parsed.parser_binding_metadata.syntax().provider_kinds(),
+                            ),
+                        ),
                     });
             } else {
                 unavailable_upstreams.insert(upstream.binding.to_string());
@@ -1104,7 +1111,6 @@ impl<'a, B: BindingAddress> BindingIndex<'a, B> {
             }
         }
         Self {
-            upstream_exports,
             schemas: registry,
             provider_context: provider_context.clone(),
             session: None,
@@ -1129,10 +1135,6 @@ impl<'a, B: BindingAddress> BindingIndex<'a, B> {
                     .flatten()
             })
         })
-    }
-
-    pub(crate) fn upstream_exports(&self) -> Option<&crate::upstream_exports::UpstreamExports<B>> {
-        self.upstream_exports
     }
 
     pub(crate) fn provider_context(&self) -> &crate::parser::ProviderContext {
@@ -1369,7 +1371,8 @@ impl<'a, B: BindingAddress> BindingIndex<'a, B> {
                                                         )
                                                         .ok()
                                                         .flatten(),
-                                                    RefType::Unchecked
+                                                    RefType::InvalidUpstreamExport(_)
+                                                    | RefType::Unchecked
                                                     | RefType::UnknownBinding { .. }
                                                     | RefType::UnknownAttribute(_) => None,
                                                 }
@@ -1537,7 +1540,14 @@ impl<'a, B: BindingAddress> BindingIndex<'a, B> {
                         visiting.remove(&key);
                         return RefType::Unchecked;
                     };
-                    let Some(export) = exports.get(path.attribute()) else {
+                    let export = match exports.resolve(path.binding(), path.attribute()) {
+                        Ok(export) => export,
+                        Err(error) => {
+                            visiting.remove(&key);
+                            return RefType::InvalidUpstreamExport(error);
+                        }
+                    };
+                    let Some(export) = export else {
                         let mut known_exports: Vec<String> = exports.keys().cloned().collect();
                         known_exports.sort();
                         visiting.remove(&key);
@@ -1547,7 +1557,7 @@ impl<'a, B: BindingAddress> BindingIndex<'a, B> {
                             known_exports,
                         });
                     };
-                    let Some(type_expr) = export.static_type.declared_known() else {
+                    let Some(type_expr) = export.declared_known() else {
                         visiting.remove(&key);
                         return RefType::Unchecked;
                     };
@@ -4224,19 +4234,11 @@ mod tests {
         )
     }
 
-    fn consumer_inferred_type(
-        type_expr: TypeExpr,
-    ) -> crate::static_type::ConsumerInferredStaticType {
+    fn consumer_inferred_type(type_expr: TypeExpr) -> crate::static_type::ConsumerResolvedType {
         match consumer_type(type_expr) {
-            crate::static_type::StaticType::Known(resolved) => {
-                crate::static_type::StaticType::Known(resolved)
-            }
+            crate::static_type::StaticType::Known(resolved) => resolved,
             crate::static_type::StaticType::Unchecked(reason) => {
-                crate::static_type::StaticType::Unchecked(
-                    crate::static_type::ConsumerInferredUncheckedReason::UnnameableInConsumer(
-                        reason,
-                    ),
-                )
+                panic!("inferred fixture type must resolve: {reason:?}")
             }
         }
     }
@@ -5470,7 +5472,11 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         let parsed = crate::config_loader::parse_directory(&root, &context).unwrap();
         crate::validation::deferred_types::with_session_for_test(&context, |session| {
             let graph = crate::module_resolver::resolve_modules_with_providerless_config(
-                parsed, &root, session, &schemas,
+                parsed,
+                &root,
+                session,
+                &schemas,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .unwrap();
             let mut file = crate::validation::resolve_bare_binding_uses_in_session(

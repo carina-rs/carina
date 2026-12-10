@@ -248,6 +248,15 @@ impl<B: BindingAddress> ReferenceCandidate<B> {
         };
         match source {
             RefType::Typed(source) => Ok(ReferenceSource::Typed(source)),
+            RefType::InvalidUpstreamExport(error) => {
+                Err(reference_error(AdmissionReferenceError::Computed(
+                    crate::validation::DeferredAccessTypeError::InvalidAccess {
+                        error: crate::static_type::InferenceError::UntypeableUpstreamExport {
+                            error,
+                        },
+                    },
+                )))
+            }
             RefType::Unchecked => Ok(ReferenceSource::Unchecked),
             RefType::UnknownBinding { binding, attribute } => {
                 Err(reference_error(AdmissionReferenceError::UnknownBinding {
@@ -513,6 +522,25 @@ pub(super) fn judge_with_findings<K: AssignmentKind, P: PlaceholderKind, B: Bind
         && let Some(error) = proof.failure()
     {
         return Err(error.into());
+    }
+    if let Some(rejection) = cursor.owned_rejection() {
+        // The configuration driver owns this typed rejection. Preserve failure
+        // without issuing a second reference or value diagnostic for the slot.
+        let path = destination.contract.as_deref().map_or_else(
+            || LeafPath::from_segments([]),
+            |contract| contract.path.clone(),
+        );
+        return Err(checked_constraints(
+            vec![AdmissionFinding {
+                path,
+                error: reference_error(AdmissionReferenceError::Computed(
+                    crate::validation::DeferredAccessTypeError::InvalidAccess {
+                        error: rejection.error().clone(),
+                    },
+                )),
+            }],
+            Default::default(),
+        ));
     }
     let Some(contract) = destination.contract.as_deref() else {
         if let Some(check) = context.untyped {

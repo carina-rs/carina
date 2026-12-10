@@ -26,6 +26,34 @@ enum DeferredCase {
     PlainMismatch,
     PlainLoop,
 }
+
+fn assert_upstream_body_mismatch(result: &Json, mismatch: &str) {
+    let message = format!("attribute 'attr': {mismatch}");
+    assert_eq!(result["validate"]["status"], "error", "{result}");
+    let errors = result["validate"]["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{result}");
+    assert_eq!(errors[0]["message"], message, "{result}");
+    assert!(errors[0]["code"].is_null(), "{result}");
+    assert_eq!(
+        errors[0]["location"]["range"]["start"]["line"], 2,
+        "{result}"
+    );
+    let lsp = result["lsp"].as_array().unwrap();
+    assert_eq!(lsp.len(), 1, "{result}");
+    assert_eq!(lsp[0]["message"], message, "{result}");
+    assert_eq!(lsp[0]["severity"], 1, "{result}");
+    assert!(lsp[0]["code"].is_null(), "{result}");
+    assert_eq!(result["plan"]["ok"], false, "{result}");
+    assert!(
+        result["plan"]["error"].as_str().unwrap().contains(&message),
+        "{result}"
+    );
+    assert!(
+        result["plan"]["events"].as_array().unwrap().is_empty(),
+        "{result}"
+    );
+}
+
 async fn deferred(case: DeferredCase, read: bool, resource_iterable: bool) {
     let fixture = Fixture::new();
     let integer_source = matches!(
@@ -166,6 +194,10 @@ async fn deferred(case: DeferredCase, read: bool, resource_iterable: bool) {
         assert_eq!(conversion_count(&result["validate"]), 0);
         assert_eq!(lsp_conversion_count(&result["lsp"]), 0);
         assert_eq!(result["plan"]["ok"], true, "{result}");
+    } else if matches!(case, DeferredCase::PlainLoop) && !resource_iterable {
+        // #4428 adds this ordinary slot finding; converted operands retain
+        // their existing source-admission stage below.
+        assert_upstream_body_mismatch(&result, "expected mock.Name, got Int");
     } else if matches!(case, DeferredCase::PlainLoop | DeferredCase::WrongKind) {
         assert_eq!(result["validate"]["status"], "ok", "{result}");
         assert_eq!(conversion_count(&result["validate"]), 0);

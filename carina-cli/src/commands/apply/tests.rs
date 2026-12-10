@@ -174,6 +174,7 @@ where
                 &carina_core::paths::ResolvedPath::new(&base_dir).unwrap(),
                 session,
                 &carina_core::schema::SchemaRegistry::new(),
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("test fixture crosses module resolution")
         },
@@ -1090,6 +1091,7 @@ for account_id in orgs.accounts {
                 carina_core::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                 &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
                 session,
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("cross the deferred-body resolution seam")
         },
@@ -1982,7 +1984,7 @@ async fn saved_configuration_decode_failure_returns_command_error_without_panick
     let runtime = crate::test_support::TestCommandRuntime::new();
     let temp = tempfile::tempdir().unwrap();
     let mut document: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/module_binding_wire_compat/carina.v49.plan.json"
+        "../../../tests/fixtures/module_binding_wire_compat/carina.v51.plan.json"
     ))
     .unwrap();
     document["sorted_resources"] = serde_json::json!("invalid saved configuration");
@@ -10543,6 +10545,7 @@ mod apply_deferred_for_parity {
                     carina_core::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                     &carina_core::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                     session,
+                    carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
                 .expect("cross the deferred-body resolution seam")
             },
@@ -10969,7 +10972,7 @@ mod saved_plan_version_tests {
 
     #[test]
     fn replacement_admission_requests_require_current_plan_format() {
-        assert_eq!(crate::commands::plan::PlanFile::CURRENT_VERSION, 49);
+        assert_eq!(crate::commands::plan::PlanFile::CURRENT_VERSION, 51);
     }
 
     #[tokio::test]

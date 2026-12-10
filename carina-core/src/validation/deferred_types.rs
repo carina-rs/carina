@@ -205,7 +205,7 @@ impl dyn ProviderTypeCheckContext + '_ {
 /// let catalog = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
 /// let parsed = carina_core::parser::parse_file("let value = 'value'", std::path::Path::new("test.crn"), &catalog).unwrap();
 /// let schemas = carina_core::schema::SchemaRegistry::new();
-/// let loaded = carina_core::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+/// let loaded = carina_core::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog, carina_core::upstream_exports::UpstreamTypeSource::Unavailable);
 /// let report = loaded.judged();
 /// let expression = report.report().binding(&carina_core::resource::RelativeBindingName::new("value")).unwrap();
 /// let escaped = TypeCheckSession::run(&ProviderContext::new(carina_core::EnvironmentSnapshot::empty()), |session| {
@@ -219,7 +219,7 @@ impl dyn ProviderTypeCheckContext + '_ {
 /// let catalog = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
 /// let parsed = carina_core::parser::parse_file("let value = 'value'", std::path::Path::new("test.crn"), &catalog).unwrap();
 /// let schemas = carina_core::schema::SchemaRegistry::new();
-/// let loaded = carina_core::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+/// let loaded = carina_core::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog, carina_core::upstream_exports::UpstreamTypeSource::Unavailable);
 /// let report = loaded.judged();
 /// let expression = report.report().binding(&carina_core::resource::RelativeBindingName::new("value")).unwrap();
 /// let result = TypeCheckSession::run(&ProviderContext::new(carina_core::EnvironmentSnapshot::empty()), |session| {
@@ -1216,6 +1216,7 @@ mod producer_tests {
                         &crate::paths::ResolvedPath::new(directory.path()).unwrap(),
                         context,
                         &schemas,
+                        crate::upstream_exports::UpstreamTypeSource::Unavailable,
                     );
                 resolution.map_err(Box::new)
             },
@@ -1262,6 +1263,7 @@ mod producer_tests {
                             &crate::paths::ResolvedPath::new(directory.path()).unwrap(),
                             context,
                             &schemas,
+                            crate::upstream_exports::UpstreamTypeSource::Unavailable,
                         );
                     resolution.map_err(Box::new)
                 },

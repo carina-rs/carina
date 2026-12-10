@@ -12,7 +12,7 @@ use crate::parser::DeferredForExpression;
 use crate::parser::ResolvedDeferredForExpressions;
 use crate::plan::{
     CreateBeforeDestroyError, Plan, PlanError, PlanErrorKind, PreventDestroyAction,
-    ReplacementGroup,
+    ReplacementGroup, SatisfiedWait,
 };
 use crate::provider::{LiftedSavedAttrs, ProviderRouter};
 use crate::replacement::{Dependent, Dependents, ReplacementRequest, resolve_replacement};
@@ -696,45 +696,14 @@ pub(super) fn find_changed_create_only_for_resource<S, D>(
         .collect()
 }
 
-fn cascade_ref_attrs(
-    attrs: &indexmap::IndexMap<String, Value>,
-    target_binding: &str,
-) -> Vec<RefAttr> {
-    attrs
-        .iter()
-        .filter_map(|(attribute, value)| {
-            cascade_ref_hint(value, target_binding).map(|hint| RefAttr {
-                attribute: attribute.clone(),
-                hint,
-            })
+fn cascade_ref_attrs(resource: &ResolvedResource, dependency: &ResolvedResourceId) -> Vec<RefAttr> {
+    resource
+        .referencing_attributes(dependency)
+        .map(|(attribute, hint)| RefAttr {
+            attribute: attribute.to_owned(),
+            hint: hint.to_owned(),
         })
         .collect()
-}
-
-fn cascade_ref_hint(value: &Value, target_binding: &str) -> Option<String> {
-    let mut hit: Option<String> = None;
-
-    // Multi-ref attributes report the first target-binding ref in list/IndexMap/source order.
-    value.visit_resource_refs_for_diagnostics(&mut |reference, _| {
-        if hit.is_none()
-            && reference
-                .identity()
-                .binding_key()
-                .matches_name(target_binding)
-        {
-            hit = Some(reference.head_path().to_dot_string());
-        }
-    });
-    if hit.is_some() {
-        return hit;
-    }
-    value.visit_binding_refs_for_diagnostics(&mut |reference| {
-        if hit.is_none() && reference.identity().matches_name(target_binding) {
-            hit = Some(reference.diagnostic_path().to_dot_string());
-        }
-    });
-
-    hit
 }
 
 /// Filter out non-removable attribute removals from the changed list.
@@ -991,24 +960,30 @@ pub(crate) fn create_plan_with_provider(
 ) -> super::PlanComparisonResult<Plan> {
     let desired = plan_input_desired_resources(managed, registry);
     let managed_current = prior_states.materialize_current_states(desired.authored(), registry);
-    let mut build = create_plan_parts(
+    let build = create_plan_parts(
         &desired,
         data_sources,
-        provider,
         comparison_provider,
         &managed_current,
         registry,
         saved_attrs,
         prev_explicit,
         prior_states.orphans(),
-        wait_bindings,
         &HashSet::new(),
         references,
     )?;
-    decompose_replace_into_effects(&mut build.plan, build.pending_replaces, directives_map);
-    block_deletes_on_prior_consumer_updates(&mut build.plan, directives_map);
-    prepare_plan_replacements(&mut build.plan, registry);
-    Ok(build.plan)
+    let mut plan = build.lower_replacements_and_waits(
+        managed,
+        data_sources,
+        provider,
+        &managed_current,
+        registry,
+        wait_bindings,
+        directives_map,
+    )?;
+    block_deletes_on_prior_consumer_updates(&mut plan, directives_map);
+    prepare_plan_replacements(&mut plan, registry);
+    Ok(plan)
 }
 
 /// Cascade replacements and retain their deferred targets in the returned
@@ -1038,13 +1013,11 @@ pub fn create_plan_with_cascades(
         managed,
         data_sources,
         provider,
-        provider,
         &managed_current,
         registry,
         saved_attrs,
         prev_explicit,
         prior_states.orphans(),
-        wait_bindings,
         outcome_unknown_import_replacements,
         references,
     )?;
@@ -1058,10 +1031,18 @@ pub fn create_plan_with_cascades(
         outcome_unknown_import_replacements,
         references,
     )?;
-    decompose_replace_into_effects(&mut build.plan, build.pending_replaces, directives_map);
-    block_deletes_on_prior_consumer_updates(&mut build.plan, directives_map);
+    let mut plan = build.lower_replacements_and_waits(
+        managed.authored(),
+        data_sources,
+        provider,
+        &managed_current,
+        registry,
+        wait_bindings,
+        directives_map,
+    )?;
+    block_deletes_on_prior_consumer_updates(&mut plan, directives_map);
     Ok(PendingCascadePlan {
-        plan: build.plan,
+        plan,
         deferred: dependents.deferred,
         registry: registry.clone(),
     })
@@ -1168,14 +1149,12 @@ struct PlanBuild {
 fn create_plan_parts(
     managed: &PlanInputDesiredResources<'_>,
     data_sources: &[ResolvedDataSource],
-    provider: &dyn crate::provider::HostProvider,
     comparison_provider: &ProviderRouter,
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
     registry: &SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
     prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     orphans: &super::Orphans,
-    wait_bindings: &[ResolvedWaitBinding],
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
     references: &crate::references::ResolvedReferences,
 ) -> super::PlanComparisonResult<PlanBuild> {
@@ -1187,7 +1166,6 @@ fn create_plan_parts(
             .iter()
             .map(|resource| (&resource.id, &resource.attributes)),
     );
-    let known_bindings = known_binding_names(authored_managed, data_sources);
     let comparison_saved = PlanInputSavedAttributes::new(saved_attrs, registry);
 
     // Data sources only generate Read effects; the typestate split
@@ -1447,165 +1425,6 @@ fn create_plan_parts(
         });
     }
 
-    // Lower each `wait` declaration into an `Effect::Wait`.
-    //
-    // Target and explicit dependencies crossed the fallible address
-    // resolution boundary before the differ.
-    for wb in wait_bindings {
-        let target = wb.target_id.clone();
-        let target_id = target.id();
-        let diagnostic_id = target_id.as_inner().clone();
-        let wait_binding = wb.id.identity_str();
-
-        // Once the managed target is known, resolve the full nested attribute
-        // path. The same function drives validation (and therefore LSP
-        // diagnostics), so resolution and wording cannot drift between those
-        // entry points.
-        let schema = registry.get(
-            target_id.provider(),
-            target_id.resource_type(),
-            SchemaKind::Resource,
-        );
-        let until = match resolve_wait_predicate(
-            &wb.until_predicate.root,
-            &wb.until_predicate.attribute_segments,
-            wb.until_predicate.rhs.clone(),
-            schema.as_deref(),
-        ) {
-            Ok(until) => until,
-            Err(error) => {
-                plan.add_error(PlanError::new(
-                    diagnostic_id,
-                    PlanErrorKind::WaitPredicateInvalid {
-                        wait_binding: wait_binding.to_string(),
-                        reason: error.to_string().into(),
-                    },
-                ));
-                continue;
-            }
-        };
-        let attr = until
-            .watched_attrs()
-            .into_iter()
-            .next()
-            .expect("Equals wait predicate must expose its attribute")
-            .clone();
-        // A `wait`'s only purpose is to gate downstream resources that
-        // reference `<wait-binding>.<attr>` until the `until` predicate
-        // holds (design value semantics: consumers that don't need the
-        // wait reference the target directly and skip it). So emit the
-        // `Effect::Wait` only when at least one resource that depends
-        // on this wait binding has a pending infrastructure change in
-        // this plan. If every consumer is unchanged (or there is no
-        // consumer at all), the wait gates nothing — emitting it would
-        // render a lone `> <binding> (until …)` header on a no-change
-        // plan and poll the target on `apply` for no reason
-        // (carina#3101). A genuinely pending consumer change still
-        // produces the wait + its dependency edge (carina#3085 /
-        // carina#3061 behavior preserved).
-        let gates_a_pending_change = authored_managed.iter().any(|resource| {
-            resource
-                .all_dependencies()
-                .any(|dependency| dependency == &wb.id)
-                && plan
-                    .effects()
-                    .iter()
-                    .any(|effect| effect.resource_id() == &resource.id && effect.is_mutating())
-        }) || data_sources.iter().any(|resource| {
-            resource
-                .all_dependencies()
-                .any(|dependency| dependency == &wb.id)
-                && plan
-                    .effects()
-                    .iter()
-                    .any(|effect| effect.resource_id() == &resource.id && effect.is_mutating())
-        });
-        if !gates_a_pending_change {
-            continue;
-        }
-        let schema_timeout = schema.and_then(|s| s.as_schema().default_wait_timeout);
-        let schema_interval = schema.and_then(|s| s.as_schema().default_wait_interval);
-        let timeout = wb
-            .timeout_secs
-            .map(std::time::Duration::from_secs)
-            .or(schema_timeout)
-            .unwrap_or(WAIT_DEFAULT_TIMEOUT);
-        let interval = schema_interval.unwrap_or(WAIT_DEFAULT_INTERVAL);
-        // A gated wait is still elided when it has no work to do.
-        // carina#3101 covers "no consumer is changing ⇒ the wait gates
-        // nothing ⇒ elide". carina#3358 extends that: even when a
-        // consumer *is* changing (so `gates_a_pending_change` is true),
-        // an unchanged target whose cached state already satisfies the
-        // `until` predicate gives the wait nothing to do — on `apply` it
-        // would poll-and-return immediately. Dragging such a wait into
-        // the plan is pure noise (a `> <binding> (until …)` node with no
-        // pending work), so suppress it. The wait *does* have work when:
-        //   1. the target has no state entry (typically created this
-        //      run) — its post-apply attributes are unknown, must poll;
-        //   2. the target has a mutating effect in this plan — cached
-        //      attributes are stale, must re-poll; or
-        //   3. the target is unchanged but its cached state does not yet
-        //      satisfy the predicate (missing state ⇒ treat as work).
-        let cached_state =
-            current_states
-                .get(target_id.as_inner())
-                .and_then(|current| match current.current() {
-                    Current::Absent(_absent) => None,
-                    Current::Present(present) => Some(present.state()),
-                    Current::CreateInFlight(_pending) => None,
-                    Current::CreateOutcomeUnknown(_unknown) => None,
-                    Current::MissingIdentifier(unidentified) => Some(unidentified.state()),
-                });
-        let cached_inputs = match cached_state
-            .map(|state| crate::wait::evaluation_inputs(&until, &state.attributes))
-            .transpose()
-        {
-            Ok(inputs) => inputs,
-            Err(error) => {
-                plan.add_error(PlanError::new(
-                    diagnostic_id,
-                    PlanErrorKind::UnavailableSecret(error),
-                ));
-                continue;
-            }
-        };
-        let wait_has_work = cached_inputs
-            .as_ref()
-            .map(|inputs| {
-                let target_is_mutating = plan
-                    .effects()
-                    .iter()
-                    .any(|e| e.resource_id() == target_id.as_inner() && e.is_mutating());
-                let target_needs_wait = !until.evaluate(inputs);
-
-                target_is_mutating || target_needs_wait
-            })
-            .unwrap_or(true);
-        if !wait_has_work {
-            continue;
-        }
-        let mut explicit_dependencies = wb.explicit_dependencies.clone();
-        // Provider hints supplement user-authored ordering. They are additive
-        // because `depends_on` is the user's source of truth and must never be
-        // weakened by provider-derived knowledge.
-        explicit_dependencies.extend(satisfier_augmentation(
-            provider,
-            target_id.as_inner(),
-            &attr,
-            &known_bindings,
-        )?);
-
-        plan.add(Effect::Wait {
-            id: wb.id.clone(),
-            target_id: target,
-            until,
-            until_surface: wb.until_raw.clone(),
-            timeout,
-            interval,
-            explicit_dependencies,
-        });
-    }
-
     Ok(PlanBuild {
         plan,
         pending_replaces,
@@ -1726,16 +1545,191 @@ fn pending_replace_from_parts(
     })
 }
 
-fn decompose_replace_into_effects(
-    plan: &mut Plan,
-    pending_replaces: HashMap<ResolvedResourceId, ReplacementGroup>,
-    prior_directives: &HashMap<ResourceId, PersistedDirectives>,
-) {
-    let mut pending_replaces: Vec<_> = pending_replaces.into_values().collect();
-    pending_replaces.sort_by_key(|pending| pending.replacement.target().id.to_string());
-    for mut pending in pending_replaces {
-        pending.replacement.project_prior_explicit(prior_directives);
-        plan.add_replacement(pending);
+impl PlanBuild {
+    #[allow(clippy::too_many_arguments)]
+    fn lower_replacements_and_waits(
+        self,
+        authored_managed: &[ResolvedResource],
+        data_sources: &[ResolvedDataSource],
+        provider: &dyn crate::provider::HostProvider,
+        current_states: &HashMap<ResourceId, PlanInputCurrent>,
+        registry: &SchemaRegistry,
+        wait_bindings: &[ResolvedWaitBinding],
+        prior_directives: &HashMap<ResourceId, PersistedDirectives>,
+    ) -> super::PlanComparisonResult<Plan> {
+        let Self {
+            mut plan,
+            pending_replaces,
+        } = self;
+        let mut pending_replaces: Vec<_> = pending_replaces.into_values().collect();
+        pending_replaces.sort_by_key(|pending| pending.replacement.target().id.to_string());
+        for mut pending in pending_replaces {
+            pending.replacement.project_prior_explicit(prior_directives);
+            plan.add_replacement(pending);
+        }
+        let known_bindings = known_binding_names(authored_managed, data_sources);
+        // Lower each `wait` declaration into an `Effect::Wait`.
+        //
+        // Target and explicit dependencies crossed the fallible address
+        // resolution boundary before the differ.
+        for wb in wait_bindings {
+            let target = wb.target_id.clone();
+            let target_id = target.id();
+            let diagnostic_id = target_id.as_inner().clone();
+            let wait_binding = wb.id.as_resolved().identity_str();
+
+            // Once the managed target is known, resolve the full nested attribute
+            // path. The same function drives validation (and therefore LSP
+            // diagnostics), so resolution and wording cannot drift between those
+            // entry points.
+            let schema = registry.get(
+                target_id.provider(),
+                target_id.resource_type(),
+                SchemaKind::Resource,
+            );
+            let until = match resolve_wait_predicate(
+                &wb.until_predicate.root,
+                &wb.until_predicate.attribute_segments,
+                wb.until_predicate.rhs.clone(),
+                schema.as_deref(),
+            ) {
+                Ok(until) => until,
+                Err(error) => {
+                    plan.add_error(PlanError::new(
+                        diagnostic_id,
+                        PlanErrorKind::WaitPredicateInvalid {
+                            wait_binding: wait_binding.to_string(),
+                            reason: error.to_string().into(),
+                        },
+                    ));
+                    continue;
+                }
+            };
+            let attr = until
+                .watched_attrs()
+                .into_iter()
+                .next()
+                .expect("Equals wait predicate must expose its attribute")
+                .clone();
+            // A `wait`'s only purpose is to gate downstream resources that
+            // reference `<wait-binding>.<attr>` until the `until` predicate
+            // holds (design value semantics: consumers that don't need the
+            // wait reference the target directly and skip it). So emit the
+            // `Effect::Wait` only when at least one resource that depends
+            // on this wait binding has a pending infrastructure change in
+            // this plan. If every consumer is unchanged (or there is no
+            // consumer at all), the wait gates nothing — emitting it would
+            // render a lone `> <binding> (until …)` header on a no-change
+            // plan and poll the target on `apply` for no reason
+            // (carina#3101). A genuinely pending consumer change still
+            // produces the wait + its dependency edge (carina#3085 /
+            // carina#3061 behavior preserved).
+            let gates_a_pending_change =
+                authored_managed.iter().any(|resource| {
+                    resource
+                        .all_dependencies()
+                        .any(|dependency| dependency == wb.id.as_resolved())
+                        && plan.effects().iter().any(|effect| {
+                            effect.resource_id() == &resource.id && effect.is_mutating()
+                        })
+                }) || data_sources.iter().any(|resource| {
+                    resource
+                        .all_dependencies()
+                        .any(|dependency| dependency == wb.id.as_resolved())
+                        && plan.effects().iter().any(|effect| {
+                            effect.resource_id() == &resource.id && effect.is_mutating()
+                        })
+                });
+            if !gates_a_pending_change {
+                continue;
+            }
+            let schema_timeout = schema.and_then(|s| s.as_schema().default_wait_timeout);
+            let schema_interval = schema.and_then(|s| s.as_schema().default_wait_interval);
+            let timeout = wb
+                .timeout_secs
+                .map(std::time::Duration::from_secs)
+                .or(schema_timeout)
+                .unwrap_or(WAIT_DEFAULT_TIMEOUT);
+            let interval = schema_interval.unwrap_or(WAIT_DEFAULT_INTERVAL);
+            // A gated wait is still elided when it has no work to do.
+            // carina#3101 covers "no consumer is changing ⇒ the wait gates
+            // nothing ⇒ elide". carina#3358 extends that: even when a
+            // consumer *is* changing (so `gates_a_pending_change` is true),
+            // an unchanged target whose cached state already satisfies the
+            // `until` predicate gives the wait nothing to do — on `apply` it
+            // would poll-and-return immediately. Dragging such a wait into
+            // the plan is pure noise (a `> <binding> (until …)` node with no
+            // pending work), so suppress it. The wait *does* have work when:
+            //   1. the target has no state entry (typically created this
+            //      run) — its post-apply attributes are unknown, must poll;
+            //   2. the target has a mutating effect in this plan — cached
+            //      attributes are stale, must re-poll; or
+            //   3. the target is unchanged but its cached state does not yet
+            //      satisfy the predicate (missing state ⇒ treat as work).
+            let cached_state = current_states
+                .get(target_id.as_inner())
+                .and_then(|current| match current.current() {
+                    Current::Absent(_absent) => None,
+                    Current::Present(present) => Some(present.state()),
+                    Current::CreateInFlight(_pending) => None,
+                    Current::CreateOutcomeUnknown(_unknown) => None,
+                    Current::MissingIdentifier(unidentified) => Some(unidentified.state()),
+                });
+            let cached_inputs = match cached_state
+                .map(|state| crate::wait::evaluation_inputs(&until, &state.attributes))
+                .transpose()
+            {
+                Ok(inputs) => inputs,
+                Err(error) => {
+                    plan.add_error(PlanError::new(
+                        diagnostic_id,
+                        PlanErrorKind::UnavailableSecret(error),
+                    ));
+                    continue;
+                }
+            };
+            let wait_has_work = cached_inputs
+                .as_ref()
+                .map(|inputs| {
+                    let target_is_mutating = plan
+                        .effects()
+                        .iter()
+                        .any(|e| e.resource_id() == target_id.as_inner() && e.is_mutating());
+                    let target_needs_wait = !until.evaluate(inputs);
+
+                    target_is_mutating || target_needs_wait
+                })
+                .unwrap_or(true);
+            if !wait_has_work {
+                let authority = super::SatisfiedWaitAuthority(());
+                plan.record_satisfied_wait(
+                    SatisfiedWait::from_cached_state(wb.id.clone(), &authority),
+                    &authority,
+                );
+                continue;
+            }
+            let mut explicit_dependencies = wb.explicit_dependencies.clone();
+            // Provider hints supplement user-authored ordering. They are additive
+            // because `depends_on` is the user's source of truth and must never be
+            // weakened by provider-derived knowledge.
+            explicit_dependencies.extend(satisfier_augmentation(
+                provider,
+                target_id.as_inner(),
+                &attr,
+                &known_bindings,
+            )?);
+
+            plan.add(Effect::Wait {
+                id: wb.id.as_resolved().clone(),
+                target_id: target,
+                until,
+                until_surface: wb.until_raw.clone(),
+                timeout,
+                interval,
+                explicit_dependencies,
+            });
+        }
+        Ok(plan)
     }
 }
 
@@ -1928,22 +1922,15 @@ fn promote_pending_replaces_for_dependents(
     for resource in unresolved_managed {
         let consumer_identity = resource.resolved_id();
         for dependency in resource.value_dependencies().iter() {
-            let Some(pending) = pending_replaces.get(dependency) else {
+            if !pending_replaces.contains_key(dependency) {
                 continue;
-            };
+            }
             let replaced_identity = dependency.clone();
             if consumer_identity == replaced_identity {
                 continue;
             }
 
-            let dependency_binding = pending
-                .replacement
-                .target()
-                .binding
-                .as_ref()
-                .map(AbsoluteBindingAddress::as_str)
-                .unwrap_or_else(|| dependency.identity_str());
-            let ref_attrs = cascade_ref_attrs(&resource.attributes, dependency_binding);
+            let ref_attrs = cascade_ref_attrs(resource, dependency);
             if ref_attrs.is_empty() {
                 continue;
             }
@@ -2292,16 +2279,24 @@ mod review3_tests {
     #[test]
     fn review3_cascade_reference_hints_render_scope() {
         let reference = Value::root_resource_ref("private_source", "token", vec!["field".into()]);
-        assert_eq!(
-            cascade_ref_hint(&reference, "private_source").as_deref(),
-            Some("private_source.token")
-        );
         let secret = Value::Deferred(crate::resource::DeferredValue::Secret(
-            crate::resource::SecretPayload::from_observation(reference),
+            crate::resource::SecretPayload::from_observation(reference.clone()),
         ));
-        assert_eq!(
-            cascade_ref_hint(&secret, "private_source").as_deref(),
-            Some("(secret)")
+        let source = Resource::new("test", "source").with_absolute_binding(
+            crate::resource::absolute_binding_address_for_test("private_source"),
         );
+        let dependency = ResolvedResourceId::new(source.id.clone());
+        let graph =
+            crate::resolved_graph::ExpandedBindingIndex::for_test_resources(&[source]).unwrap();
+        for (value, expected) in [(reference, "private_source.token"), (secret, "(secret)")] {
+            let consumer = Resource::new("test", "consumer").with_attribute("input", value);
+            let resource = graph
+                .resolve_resource(consumer, &SchemaRegistry::new())
+                .unwrap();
+            let attrs = cascade_ref_attrs(&resource, &dependency);
+            assert_eq!(attrs.len(), 1);
+            assert_eq!(attrs[0].attribute, "input");
+            assert_eq!(attrs[0].hint, expected);
+        }
     }
 }

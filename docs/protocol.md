@@ -166,7 +166,7 @@ rule: all alternatives must infer identical `TypeExpr`s. Slot reads differing
 only in member layers therefore compare equal. An explicit compatible annotation
 accepts otherwise mixed declarations; inference does not widen their types.
 
-Schema fingerprint encoding is v13. Saved-plan format 49 supersedes 48.
+Schema fingerprint encoding is v13. Saved-plan format 51 supersedes 50.
 Replacement `required_by` and `required_children` values are non-empty ordered
 sets of resource or deferred-effect identities. Decoding rejects empty lists.
 The format retains quoted validation string literals, checked for interpolation on decode.
@@ -174,9 +174,16 @@ Saved module `pending_constraints` contain value expressions (`ValidateExpr`), n
 replay reloads identity/member constraints from fingerprint-checked provider
 schemas. Upstream state and required
 exports must resolve during loading; apply-time managed-resource reads remain
-deferred. Format 49 stores child moves and imports in their deferred template’s
-`takeovers` payload, rather than as independently executable effects.
-Format-48 and older plans must be regenerated; their version gate fails
+deferred. Format 50 records consumer attributes and their reference hints under
+`value_dependency_reads[].references`, preserving module output provenance for
+replacement cascades. Empty reference maps are omitted. It also stores child
+moves and imports in their deferred template’s `takeovers` payload, rather than
+as independently executable effects.
+The plan records `satisfied_waits` as wait scheduler identities when an unchanged
+target’s cached state satisfies `until` and the wait gates a pending consumer
+change. Replay retains this evidence through scheduling; an absent wait without
+recorded satisfaction remains a missing dependency.
+Format-50 and older plans must be regenerated; their version gate fails
 before payload decoding or fingerprint verification.
 
 Every typed destination uses one String/Int identity rule: same identity
@@ -932,7 +939,7 @@ Saved-plan format 39 supersedes main format 38 and retains its resolved
 lifecycle directives and per-element loop expressions. It stores complete
 resolved dependency addresses and
 graph-projected managed-row destroy dependencies. State v21 converts to v22 on
-read without changing lineage or serial. Saved-plan format remains 49, so a
+read without changing lineage or serial. Saved-plan format remains 51, so a
 current-format plan made against v21 state can still apply after conversion.
 Deferred effects carry compiled dependency templates; live module handles are
 consumed before saved compositions are encoded. Older plans must be regenerated

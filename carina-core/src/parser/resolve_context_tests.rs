@@ -326,12 +326,20 @@ fn share_fn_retained_counts(shape: ShareFnShape, depth: usize) -> ShareFnWalkCou
         let bindings = BindingIndex::from_parsed(&parsed, &schemas, &config);
         crate::validation::validate_user_function_ref_types_with_bindings(&parsed, &bindings)
             .unwrap();
-        let configuration =
-            crate::config_loader::load_buffer_configuration(&parsed, &schemas, &config);
+        let configuration = crate::config_loader::load_buffer_configuration(
+            &parsed,
+            &schemas,
+            &config,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         assert!(
-            configuration.judged().report().findings().is_empty(),
+            configuration
+                .judged()
+                .report()
+                .inference_findings()
+                .is_empty(),
             "{shape:?} depth {depth}: {:?}",
-            configuration.judged().report().findings()
+            configuration.judged().report().inference_findings()
         );
         let findings = configuration
             .judged()
@@ -488,12 +496,20 @@ fn share_fn_retained_module_counts(
             &bindings,
         )
         .unwrap();
-        let configuration =
-            crate::config_loader::load_buffer_configuration(&loaded_module, &schemas, &config);
+        let configuration = crate::config_loader::load_buffer_configuration(
+            &loaded_module,
+            &schemas,
+            &config,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         assert!(
-            configuration.judged().report().findings().is_empty(),
+            configuration
+                .judged()
+                .report()
+                .inference_findings()
+                .is_empty(),
             "{:?}",
-            configuration.judged().report().findings()
+            configuration.judged().report().inference_findings()
         );
         assert!(
             configuration
@@ -520,16 +536,25 @@ fn share_fn_retained_module_counts(
                     &root,
                     session,
                     &schemas,
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
                 .unwrap()
             });
         let bindings = BindingIndex::from_parsed(&expanded, &schemas, &config);
-        let configuration =
-            crate::config_loader::load_buffer_configuration(&expanded, &schemas, &config);
+        let configuration = crate::config_loader::load_buffer_configuration(
+            &expanded,
+            &schemas,
+            &config,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         assert!(
-            configuration.judged().report().findings().is_empty(),
+            configuration
+                .judged()
+                .report()
+                .inference_findings()
+                .is_empty(),
             "{:?}",
-            configuration.judged().report().findings()
+            configuration.judged().report().inference_findings()
         );
         assert!(
             configuration

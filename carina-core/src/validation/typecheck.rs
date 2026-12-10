@@ -1866,7 +1866,12 @@ mod tests {
         let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
         let parsed = crate::parser::parse_and_resolve(source).unwrap();
         let schemas = crate::schema::SchemaRegistry::new();
-        let loaded = crate::config_loader::load_buffer_configuration(&parsed, &schemas, &config);
+        let loaded = crate::config_loader::load_buffer_configuration(
+            &parsed,
+            &schemas,
+            &config,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let expression = loaded
             .judged()
             .report()
@@ -1896,7 +1901,12 @@ mod tests {
         ))
         .unwrap();
         let schemas = crate::schema::SchemaRegistry::new();
-        let loaded = crate::config_loader::load_buffer_configuration(&parsed, &schemas, &config);
+        let loaded = crate::config_loader::load_buffer_configuration(
+            &parsed,
+            &schemas,
+            &config,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let expression = loaded
             .judged()
             .report()
@@ -2006,7 +2016,7 @@ mod tests {
         let path = crate::paths::ResolvedPath::new(directory.path()).unwrap();
         let module = crate::module_resolver::load_module_with_diagnostics(&path, &config).unwrap();
         let schemas = crate::schema::SchemaRegistry::new();
-        let mut template = module.preflight();
+        let mut template = module.preflight().unwrap();
         crate::validation::deferred_types::with_session_for_test(&config, |session| {
             assert!(template.resolve_type_exprs(session).unwrap().is_empty());
         });
@@ -2160,6 +2170,7 @@ mod tests {
             &parsed,
             &crate::schema::SchemaRegistry::new(),
             &config,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         let expression = report
             .binding(&RelativeBindingName::new("constructed"))

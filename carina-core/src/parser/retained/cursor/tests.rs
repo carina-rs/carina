@@ -46,8 +46,12 @@ fn round5_resource_and_data_source_references_do_not_enter_definition_blocks() {
         let parsed =
             crate::parser::parse_file(&source, std::path::Path::new("boundary.crn"), &catalog)
                 .unwrap();
-        let configuration =
-            crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+        let configuration = crate::config_loader::load_buffer_configuration(
+            &parsed,
+            &schemas,
+            &catalog,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let judged = configuration.judged();
         let tree = crate::parser::AnalysisTree::try_from_file(judged.file()).unwrap();
         let resource = tree
@@ -123,8 +127,12 @@ fn round5_reference_slot_syntax_inventory() {
     }
     let parsed =
         crate::parser::parse_file(source, std::path::Path::new("reference.crn"), &catalog).unwrap();
-    let configuration =
-        crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+    let configuration = crate::config_loader::load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let judged = configuration.judged();
     let tree = crate::parser::AnalysisTree::try_from_file(judged.file()).unwrap();
     let resource = tree
@@ -502,6 +510,7 @@ fn slot(source: &str) -> JudgedSlot {
         &parsed,
         &SchemaRegistry::new(),
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     ));
     let mut slot = JudgedSlot::from_expression(
         expression,
@@ -700,6 +709,7 @@ fn seam_slots_share_inventory_nodes_and_selected_schema_kind() {
         &mut parsed,
         &schemas,
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let tree = crate::parser::AnalysisTree::try_from_file(&parsed).unwrap();
     let inventory = parsed.parser_binding_metadata.syntax().expressions();
@@ -762,8 +772,12 @@ fn walk(source: &str, declaration: crate::schema::AttributeType) -> Vec<Visit> {
             .validate()
             .unwrap(),
     );
-    let configuration =
-        crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+    let configuration = crate::config_loader::load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let judged = configuration.judged();
     let tree = crate::parser::AnalysisTree::try_from_file(judged.file()).unwrap();
     let resource = tree
@@ -941,6 +955,7 @@ fn seam_computed_operand_evidence_is_paired_by_parser_identity() {
         &mut parsed,
         &SchemaRegistry::new(),
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let slot = parsed.resources[0].authored_slots.get("value").unwrap();
     let Value::Deferred(crate::resource::DeferredValue::IntegerArithmetic(expression)) =
@@ -1048,7 +1063,12 @@ fn slot_coverage(
     run: impl FnOnce(&ExpressionReport, &crate::schema::value_validation::WalkCoverage),
 ) {
     use crate::schema::value_validation::{WalkCoverage, validate_authored_value_for_admission};
-    let configuration = crate::config_loader::load_buffer_configuration(parsed, schemas, catalog);
+    let configuration = crate::config_loader::load_buffer_configuration(
+        parsed,
+        schemas,
+        catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let judged = configuration.judged();
     let tree = crate::parser::AnalysisTree::try_from_file(judged.file()).unwrap();
     let mut coverage = WalkCoverage::default();
@@ -1172,6 +1192,7 @@ fn seam_loop_instances_share_syntax_but_own_roots_and_generations() {
         &mut parsed,
         &SchemaRegistry::new(),
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let slots = parsed
         .resources
@@ -1236,11 +1257,20 @@ fn module_instances(condition: &str, rejudge: bool) {
     );
     crate::validation::deferred_types::with_session_for_test(&catalog, |session| {
         let mut parsed = crate::module_resolver::resolve_modules_with_providerless_config(
-            root, &path, session, &schemas,
+            root,
+            &path,
+            session,
+            &schemas,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .unwrap();
         if rejudge {
-            crate::parser::retained::judge_configuration(&mut parsed, &schemas, &catalog);
+            crate::parser::retained::judge_configuration(
+                &mut parsed,
+                &schemas,
+                &catalog,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
+            );
         }
         let slots = parsed
             .resources
@@ -1403,8 +1433,12 @@ fn seam_directory_replacement_keeps_reference_root_and_covers_descendants() {
                 .unwrap(),
         );
     }
-    let configuration =
-        crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+    let configuration = crate::config_loader::load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let judged = configuration.judged();
     let tree = crate::parser::AnalysisTree::try_from_file(judged.file()).unwrap();
     let resource = tree
@@ -1466,8 +1500,12 @@ fn seam_admission_coverage_accumulates_across_resource_slots() {
             ),
         ],
         |parsed, schemas, catalog| {
-            let configuration =
-                crate::config_loader::load_buffer_configuration(parsed, schemas, catalog);
+            let configuration = crate::config_loader::load_buffer_configuration(
+                parsed,
+                schemas,
+                catalog,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
+            );
             let judged = configuration.judged();
             let (rows, coverage) = admit_all(
                 judged,
@@ -1528,8 +1566,12 @@ fn seam_schema_block_aliases_keep_the_synthetic_authored_containers() {
             .unwrap(),
     );
     crate::schema::resolve_file_block_names_with_schemas(&mut parsed, &schemas).unwrap();
-    let configuration =
-        crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+    let configuration = crate::config_loader::load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let judged = configuration.judged();
     let tree = crate::parser::AnalysisTree::try_from_file(judged.file()).unwrap();
     let resource = tree.resources().next().unwrap();
@@ -1565,6 +1607,7 @@ fn seam_deferred_loop_substitution_rebuilds_the_whole_slot() {
             crate::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
             &crate::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
             session,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .unwrap()
     })
@@ -1633,7 +1676,12 @@ fn seam_identity_metadata_preserves_existing_syntax_equality() {
     assert_eq!(left, &right);
     let schemas = SchemaRegistry::new();
     let catalog = ProviderContext::new(crate::EnvironmentSnapshot::empty());
-    let left = judge_expressions(&first, &schemas, &catalog);
+    let left = judge_expressions(
+        &first,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let mut right = left.clone();
     right.nodes = Arc::default();
     right.syntax_nodes = Arc::default();
@@ -1661,14 +1709,22 @@ fn seam_generated_prefix_result_has_explicit_projection_authority() {
         &schemas,
         crate::identifier::SuffixSource::Preview,
     );
-    let configuration = parsed.judge(&catalog);
+    let configuration = parsed.judge(
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let judged = configuration.judged();
     let tree = crate::parser::AnalysisTree::try_from_file(judged.file()).unwrap();
     let resource = tree.project_resources().next().unwrap();
     assert!(resource.projected_phase("name").is_some());
     assert!(resource.projected_phase("missing").is_none());
     let (rows, _) = admit_all(
-        &crate::parser::retained::JudgedFile::new(judged.file().clone(), &schemas, &catalog),
+        &crate::parser::retained::JudgedFile::new(
+            judged.file().clone(),
+            &schemas,
+            &catalog,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        ),
         resource.schema(&schemas).unwrap(),
         &catalog,
     );
@@ -1740,8 +1796,12 @@ fn seam_completeness_tracks_the_materialized_slot_generation() {
         &catalog,
     )
     .unwrap();
-    let configuration =
-        crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+    let configuration = crate::config_loader::load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let judged = configuration.judged();
     let resource = &judged.file().resources[0];
     let original = resource.authored_slots.get("input").unwrap();
@@ -1792,7 +1852,12 @@ fn seam_completeness_tracks_the_materialized_slot_generation() {
         .get_mut("input")
         .unwrap()
         .replace_projection(slot.projection().unwrap().clone());
-    crate::parser::retained::judge_configuration(&mut next, &schemas, &catalog);
+    crate::parser::retained::judge_configuration(
+        &mut next,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let stale = next.expression_report().completeness_report(&coverage);
     assert_eq!(
         stale
@@ -1836,8 +1901,12 @@ fn seam_missing_resource_snapshot_invalidates_a_previous_cursor() {
     let catalog = ProviderContext::new(crate::EnvironmentSnapshot::empty());
     let schemas = SchemaRegistry::new();
     let parsed = crate::parser::parse_and_resolve("mock.Test { input = 'value' }").unwrap();
-    let configuration =
-        crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+    let configuration = crate::config_loader::load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let judged = configuration.judged();
     let mut file = judged.file().clone();
     assert!(
@@ -1893,8 +1962,12 @@ fn seam_deferred_read_aliases_use_the_selected_data_source_schema() {
             .validate()
             .unwrap(),
     );
-    let configuration =
-        crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+    let configuration = crate::config_loader::load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let tree = crate::parser::AnalysisTree::try_from_file(configuration.judged().file()).unwrap();
     let read = tree
         .resources()
@@ -1921,8 +1994,12 @@ fn seam_pending_sink_retains_authored_storage_and_unreached_use() {
     )
     .unwrap();
     assert_eq!(parsed.bare_binding_uses().pending_slots().count(), 2);
-    let configuration =
-        crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+    let configuration = crate::config_loader::load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let judged = configuration.judged();
     for name in ["input", "block"] {
         let slot = judged.file().resources[1].authored_slots.get(name).unwrap();
@@ -1971,7 +2048,12 @@ fn seam_directory_replacement_transports_canonical_block_slots() {
         &catalog,
     )
     .unwrap();
-    crate::parser::retained::judge_configuration(&mut parsed, &schemas, &catalog);
+    crate::parser::retained::judge_configuration(
+        &mut parsed,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let slots = &mut parsed.resources[0].authored_slots;
     let generation = slots.get("items").unwrap().generation();
     let replacement = Value::Concrete(C::List(vec![Value::Concrete(C::Map(
@@ -2014,6 +2096,7 @@ fn review_seam_false_if_without_else_preserves_absence() {
         &parsed,
         &SchemaRegistry::new(),
         &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
     )))
     .unwrap();
     let schema = crate::schema::ResourceSchema::new("Test")
@@ -2053,8 +2136,12 @@ fn review_seam_instantiated_materialized_slot_has_a_current_judgement() {
     let catalog = ProviderContext::new(crate::EnvironmentSnapshot::empty());
     let parsed = crate::parser::parse_and_resolve("mock.Test { input = 'same' }").unwrap();
     let schemas = SchemaRegistry::new();
-    let configuration =
-        crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+    let configuration = crate::config_loader::load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let resource = &configuration.judged().file().resources[0];
     let instance = resource.instantiate();
     let original = resource.authored_slots.get("input").unwrap();
@@ -2154,11 +2241,19 @@ fn review_seam_composition_computed_values_keep_main_checks() {
         );
         crate::validation::deferred_types::with_session_for_test(&catalog, |session| {
             let graph = crate::module_resolver::resolve_modules_with_providerless_config(
-                root, &path, session, &schemas,
+                root,
+                &path,
+                session,
+                &schemas,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .unwrap();
-            let configuration =
-                crate::config_loader::load_buffer_configuration(&graph, &schemas, &catalog);
+            let configuration = crate::config_loader::load_buffer_configuration(
+                &graph,
+                &schemas,
+                &catalog,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
+            );
             let judged = configuration.judged();
             let (mut rows, _) = admit_all(
                 judged,
@@ -2205,8 +2300,12 @@ fn review_seam_prepared_inputs_reject_other_instances_and_stale_generations() {
     );
     let parsed =
         crate::parser::parse_and_resolve("let one = mock.Test { input = 'same' }").unwrap();
-    let configuration =
-        crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+    let configuration = crate::config_loader::load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let judged = configuration.judged();
     let tree = crate::parser::AnalysisTree::try_from_file(judged.file()).unwrap();
     let resource = tree.resources().next().unwrap();

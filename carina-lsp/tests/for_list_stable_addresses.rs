@@ -37,6 +37,7 @@ fn checked_configuration(
             &base,
             session,
             snapshot.schema_registry(),
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
         )
     })
     .publish(&mut Vec::new())

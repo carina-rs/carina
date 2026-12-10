@@ -473,7 +473,7 @@ Use the original element values to pair old indices with new keys. When the list
 
 When the iterable is still unknown at plan time, the loop's existing children are replaced. To preserve the old addresses, keep `for (i, x) in list`. Materialize and inspect the collection, then switch to value keys and author moves when the list is known at plan time.
 
-The current saved-plan format is 49; plans from earlier formats, including 48, are rejected. Recreate them with `carina plan --out`. State uses version 22 and converts v21 on read without requiring a new format 49 plan.
+Regenerate saved plans after upgrading. The current saved-plan format is 51; plans from earlier formats, including 50, are rejected. Recreate them with `carina plan --out`. State uses version 22 and converts v21 on read without requiring a new format 51 plan.
 
 ## Removing resources from state
 
@@ -524,6 +524,11 @@ expose a same-stack resource handle through `attributes`, but an `exports`
 entry whose declared or inferred type is a resource handle is rejected. Export
 an ID, ARN, or another resource attribute value instead; no handle is written
 to state.
+
+The consumer checks each export it uses against the export's type. If an
+unannotated export forwards another `upstream_state` value or comes from a
+provider the consumer does not declare, its type cannot be checked there, and
+using it is a validation error. Annotate the export in the upstream to fix it.
 
 `source` is required and resolved relative to the enclosing `.crn` file's directory. The upstream directory must contain a valid Carina configuration (one or more `.crn` files — no filename is privileged) with an `exports` block that publishes the values consumers need.
 

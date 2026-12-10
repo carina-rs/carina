@@ -2695,6 +2695,45 @@ fn upstream_state_dot_completion_keeps_consumer_unnameable_export_discoverable()
 }
 
 #[test]
+fn upstream_completion_provider_unavailable_detail_matches_declarations() {
+    let provider = test_provider();
+    let (_tmp, base) = set_up_upstream_project(
+        "provider other {}\nlet record = other.Record {}\nexports { id = record.id }\n",
+        "let up = upstream_state { source = '../organizations' }\nlet value = up.\n",
+    );
+    let source = std::fs::read_to_string(base.join("main.crn")).unwrap();
+    for (buffer_prefix, sibling, declared) in [
+        ("", "", false),
+        ("", "provider other {}\n", true),
+        ("provider\nother {}\n", "", true),
+        ("let named=provider other {}\n", "", true),
+        (
+            "let note = 'provider other {}'\n// provider other {}\n",
+            "",
+            false,
+        ),
+    ] {
+        std::fs::write(base.join("providers.crn"), sibling).unwrap();
+        let source = format!("{buffer_prefix}{source}");
+        let cursor = source.find("let value = up.").unwrap() + "let value = up.".len();
+        let completions = provider.complete_for_test(
+            &create_document(&source),
+            crate::position::byte_offset_to_position(&source, cursor).unwrap(),
+            Some(&base),
+        );
+        assert_eq!(
+            find_completion(&completions, "id").detail.as_deref(),
+            Some(if declared {
+                "export from upstream_state `up` (type unavailable: comes from provider 'other', whose schema is unavailable to this configuration)"
+            } else {
+                "export from upstream_state `up` (type unavailable: comes from provider 'other', which this configuration does not declare)"
+            }),
+            "prefix={buffer_prefix:?}, sibling={sibling:?}"
+        );
+    }
+}
+
+#[test]
 fn upstream_state_dot_completion_detail_distinguishes_static_type_states() {
     let provider = test_provider();
     let tmp = tempfile::tempdir().unwrap();
@@ -2738,7 +2777,7 @@ fn upstream_state_dot_completion_detail_distinguishes_static_type_states() {
     );
     assert_eq!(
         detail("not_inferable"),
-        "export from upstream_state `up` (type not inferable: binding `parent` is not inferable in this context)",
+        "export from upstream_state `up` (type unavailable: forwards 'parent.y' from another upstream_state)",
     );
 }
 

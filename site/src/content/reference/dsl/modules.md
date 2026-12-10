@@ -25,6 +25,15 @@ The blocks fall into two groups by role:
 
 When an export has no annotation and Carina cannot infer its type from the value, such as for a list with mixed element types, `carina validate`, `carina plan`, and `carina apply` all fail with a `type annotation required` error. Add an annotation to the export in that case.
 
+A consumer reading an unannotated export through `upstream_state` must also be
+able to check its type. When it cannot, every use of that export in the
+consumer is a validation error at the reference, and `carina plan` fails the
+same way. This happens when the export forwards a value from another
+`upstream_state` (`exports { x = base.x }`) or when its value comes from a
+provider the consumer does not declare. Declaring the `upstream_state` without
+using that export is still accepted. Fix it by annotating the export in the
+upstream, for example `exports { x: Int = base.x }`.
+
 Because `description` and `validation` are input-side concerns (documenting what callers should pass, and checking what they did pass), they are available on `arguments` entries through the block form but are deliberately absent from `attributes` and `exports`. Outputs are values produced internally from bindings the module already controls, so there is nothing to validate and no caller-facing documentation to attach beyond the type.
 
 `attributes` and `exports` share their body grammar but are intentionally kept

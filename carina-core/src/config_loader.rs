@@ -691,6 +691,7 @@ pub fn load_buffer_configuration<
     >,
     schemas: &'a SchemaRegistry,
     config: &ProviderContext,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_, B>,
 ) -> BufferConfiguration<'a, E, D, B>
 where
     D: Clone
@@ -701,7 +702,7 @@ where
         >,
 {
     BufferConfiguration {
-        judged: crate::parser::retained::JudgedFile::new(parsed.clone(), schemas, config),
+        judged: crate::parser::retained::JudgedFile::new(parsed.clone(), schemas, config, upstream),
     }
 }
 
@@ -1176,7 +1177,12 @@ impl LoadedConfig {
         let resolution = ResolutionContext::issue(ResolutionPhase::Bootstrap).metadata_only();
         let mut parsed = self.unresolved_parsed.parsed.clone();
         parser::resolve_resource_refs_in_context(&mut parsed, catalog, None, resolution).ok()?;
-        crate::parser::retained::judge_configuration(&mut parsed, schemas, catalog);
+        crate::parser::retained::judge_configuration(
+            &mut parsed,
+            schemas,
+            catalog,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         Some(RootDirectoryParse::with_resolution(parsed, resolution))
     }
 }
@@ -1933,7 +1939,12 @@ fn parse_directory_with_overrides_impl(
     // LSP needs the ParsedFile even when a reference is unresolved, so it can
     // surface the error as a diagnostic; CLI commands run both checks through
     // the shared validation pipeline.
-    crate::parser::retained::judge_configuration(&mut merged, schemas, config);
+    crate::parser::retained::judge_configuration(
+        &mut merged,
+        schemas,
+        config,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     if !resolution.is_diagnostics()
         && let Some(error) = merged.expression_report().first_function_error()
     {
@@ -2758,8 +2769,12 @@ mod tests {
         )
         .unwrap();
         let schemas = SchemaRegistry::new();
-        let configuration =
-            crate::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, &catalog);
+        let configuration = crate::test_utils::load_canonical_buffer_configuration(
+            &parsed,
+            &schemas,
+            &catalog,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         let judged = configuration.judged();
         let _tree = parser::AnalysisTree::try_from_file(judged.file()).unwrap();
         let bindings =
@@ -3694,6 +3709,7 @@ for account_id in orgs.accounts {
                     &crate::paths::ResolvedPath::new(&dir).unwrap(),
                     session,
                     &SchemaRegistry::new(),
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
                 .expect("directory fixture crosses the module-resolution seam")
             },
@@ -3883,6 +3899,7 @@ let orgs = upstream_state {
                     &crate::paths::ResolvedPath::new(fixture.path()).unwrap(),
                     session,
                     &SchemaRegistry::new(),
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
                 .map_err(Box::new)
             },

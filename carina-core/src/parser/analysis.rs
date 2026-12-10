@@ -813,6 +813,8 @@ pub struct AnalysisTreeError {
 /// construct an error or mint a scoped diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AnalysisTreeErrorKind {
+    #[error("slot admission is unavailable: {reason}")]
+    SlotAdmissionUnavailable { reason: String },
     #[error("{}", crate::resource::INSIDE_SECRET_MESSAGE)]
     InsideSecret,
     #[error("missing parser syntax provenance for {element}")]
@@ -858,6 +860,14 @@ impl std::fmt::Display for AnalysisTreeDiagnostic<'_> {
     }
 }
 
+impl From<super::retained::MissingEvidence> for AnalysisTreeError {
+    fn from(error: super::retained::MissingEvidence) -> Self {
+        Self::new(AnalysisTreeErrorKind::SlotAdmissionUnavailable {
+            reason: error.to_string(),
+        })
+    }
+}
+
 impl AnalysisTreeError {
     pub(crate) fn new(kind: AnalysisTreeErrorKind) -> Self {
         Self { kind }
@@ -877,6 +887,7 @@ impl AnalysisTreeError {
                 AnalysisTreeDiagnostic::File(FileScoped::new(declaration.file().path(), self))
             }
             AnalysisTreeErrorKind::InsideSecret
+            | AnalysisTreeErrorKind::SlotAdmissionUnavailable { .. }
             | AnalysisTreeErrorKind::MissingSyntaxProvenance { .. }
             | AnalysisTreeErrorKind::MissingResourceProvenance { .. }
             | AnalysisTreeErrorKind::UncanonicalizedResource {

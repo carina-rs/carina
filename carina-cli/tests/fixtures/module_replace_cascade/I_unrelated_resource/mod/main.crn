@@ -1,0 +1,12 @@
+arguments {
+  rk: String
+}
+let r = mock.test.resource {
+  name            = "a"
+  replacement_key = rk
+}
+let o = mock.test.resource { name = "o" }
+attributes {
+  rid = r.identifier
+  oid = o.identifier
+}

@@ -48,7 +48,12 @@ fn secret_origin_4275_directory_mismatch_is_redacted() {
             .validate()
             .unwrap(),
     );
-    let report = crate::parser::retained::judge_expressions(&parsed, &schemas, &config());
+    let report = crate::parser::retained::judge_expressions(
+        &parsed,
+        &schemas,
+        &config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let tree = crate::parser::AnalysisTree::try_from_file(&parsed).unwrap();
     let resource = tree
         .resources()
@@ -198,6 +203,7 @@ fn secret_origin_4275_if_condition_diagnostic_has_no_source_literal() {
             &path,
             session,
             &SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
     })
     .unwrap_err();
@@ -226,7 +232,12 @@ fn secret_origin_4275_loop_source_never_retains_secret_literals() {
 fn secret_origin_4275_arithmetic_visitor_keeps_the_secret_boundary() {
     let parsed = crate::parser::parse_and_resolve("let producer = mock.test.Secret {}\nmock.test.Secret { text = secret(length(\"private-${producer.text}\") + 1) }\n").unwrap();
     let schemas = SchemaRegistry::new();
-    let report = crate::parser::retained::judge_expressions(&parsed, &schemas, &config());
+    let report = crate::parser::retained::judge_expressions(
+        &parsed,
+        &schemas,
+        &config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let provider = LoadedProviderContext::empty_for_test();
     let index = BindingIndex::from_parsed(&parsed, &schemas, &provider);
     let findings = check_integer_arithmetic_types_with_sink(
@@ -322,9 +333,18 @@ fn secret_origin_4275_reference_validation_drops_inner_paths() {
             .validate()
             .unwrap(),
     );
-    crate::parser::retained::judge_configuration(&mut parsed, &schemas, &config());
-    let loaded =
-        crate::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, &config());
+    crate::parser::retained::judge_configuration(
+        &mut parsed,
+        &schemas,
+        &config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
+    let loaded = crate::test_utils::load_canonical_buffer_configuration(
+        &parsed,
+        &schemas,
+        &config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let provider = LoadedProviderContext::empty_for_test();
     let index = BindingIndex::from_parsed(&parsed, &schemas, &provider);
     let error =
@@ -372,6 +392,7 @@ fn secret_origin_4275_module_builtin_failure_is_redacted() {
             &path,
             session,
             &SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
     })
     .unwrap_err();
@@ -457,9 +478,18 @@ fn assert_secret_reference_context(reference: &str, expected: &str) {
             .validate()
             .unwrap(),
     );
-    crate::parser::retained::judge_configuration(&mut parsed, &schemas, &config());
-    let loaded =
-        crate::test_utils::load_canonical_buffer_configuration(&parsed, &schemas, &config());
+    crate::parser::retained::judge_configuration(
+        &mut parsed,
+        &schemas,
+        &config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
+    let loaded = crate::test_utils::load_canonical_buffer_configuration(
+        &parsed,
+        &schemas,
+        &config(),
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let provider = LoadedProviderContext::empty_for_test();
     let index = BindingIndex::from_parsed(&parsed, &schemas, &provider);
     let error =

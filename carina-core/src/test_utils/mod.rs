@@ -29,6 +29,7 @@ pub fn load_canonical_buffer_configuration<'a, E, D, B: crate::resource::Binding
     >,
     schemas: &'a crate::schema::SchemaRegistry,
     context: &crate::parser::ProviderContext,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_, B>,
 ) -> crate::identifier::PrefixCanonicalized<'a, crate::parser::retained::JudgedFile<'a, E, D, B>>
 where
     E: Clone + crate::parser::ExportParamLike<crate::resource::ParserPlaceholder, B>,
@@ -44,7 +45,7 @@ where
         schemas,
         crate::identifier::SuffixSource::Preview,
     )
-    .judge(context)
+    .judge(context, upstream)
 }
 
 /// Observe authored coverage using the same witnessed request as production.
@@ -536,8 +537,12 @@ pub fn no_conversion_proof() -> crate::parser::retained::NoConversion {
             crate::parser::parse_file("let proof = 0", std::path::Path::new("proof.crn"), &catalog)
                 .expect("plain proof fixture");
         let schemas = crate::schema::SchemaRegistry::new();
-        let configuration =
-            crate::config_loader::load_buffer_configuration(&parsed, &schemas, &catalog);
+        let configuration = crate::config_loader::load_buffer_configuration(
+            &parsed,
+            &schemas,
+            &catalog,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
         configuration
             .judged()
             .report()
@@ -691,4 +696,19 @@ pub fn conversion_validation<E: crate::validation::ValidationClientError>()
 /// Restores the prior source on return or panic. Ordinary hashing uses OsRng.
 pub fn with_secret_hash_salt_for_test<T>(salt: [u8; 16], record: impl FnOnce() -> T) -> T {
     crate::resource::secret_hash_test_entropy::with_salt(salt, record)
+}
+
+pub fn resolved_resource_from_parts<S, P: crate::resource::ValueKind>(
+    resource: crate::resource::Resource<S, P, crate::resource::AbsoluteBindingAddress, ()>,
+    value_dependencies: crate::resource::ResolvedDependencies,
+    explicit_dependencies: crate::resource::ResolvedDependencies,
+) -> crate::resource::ResolvedResource<S, P> {
+    let value_dependency_reads =
+        crate::resource::ResolvedDependencyReads::unknown_for(&value_dependencies);
+    crate::resource::ResolvedResource::from_resolved_parts_with_reads(
+        resource,
+        value_dependencies,
+        explicit_dependencies,
+        value_dependency_reads,
+    )
 }

@@ -897,15 +897,13 @@ mod error_format_tests {
         let declarations = std::collections::HashMap::from([(
             "count".into(),
             carina_core::upstream_exports::UpstreamExportEntry {
-                static_type: carina_core::upstream_exports::UpstreamExportType::Static(
-                    carina_core::validation::resolve_export_static_type_for_consumer(
-                        carina_core::static_type::ExportStaticType::Declared(
-                            carina_core::parser::TypeExpr::Int,
-                        ),
-                        &context,
-                    )
-                    .unwrap(),
-                ),
+                static_type: carina_core::validation::resolve_export_static_type_for_consumer(
+                    carina_core::static_type::ExportStaticType::Declared(
+                        carina_core::parser::TypeExpr::Int,
+                    ),
+                    &context,
+                )
+                .unwrap(),
                 value: None,
             },
         )]);
@@ -1007,6 +1005,7 @@ mod error_format_tests {
             &parsed,
             &schemas,
             &provider_context,
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
         );
         let context = carina_core::validation::ValidationTypeContext::new_providerless(
             configuration.judged(),

@@ -120,7 +120,7 @@ pub fn consumer_static_type_label(static_type: &ConsumerStaticType) -> &TypeExpr
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum NotInferableReason {
     /// A valid expression whose type requires its resolved value.
     #[error("{reason}", reason = crate::provider_text::DiagnosticText::new(reason))]
@@ -139,6 +139,10 @@ pub enum NotInferableReason {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum InferenceError {
+    #[error(transparent)]
+    UntypeableUpstreamExport {
+        error: Box<crate::upstream_exports::UntypeableExportUse>,
+    },
     #[error("{}", crate::resource::INSIDE_SECRET_MESSAGE)]
     InsideSecret {},
     #[error("Type mismatch: {types} (from {})", crate::schema::SECRET_VALUE_MASK)]
@@ -231,15 +235,6 @@ impl From<InferenceIssue> for InferredUncheckedReason {
 pub type InferredStaticType = StaticType<InferredUncheckedReason>;
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum ConsumerInferredUncheckedReason {
-    NotInferable(NotInferableReason),
-    UnnameableInConsumer(UnnameableInConsumer),
-}
-
-pub type ConsumerInferredStaticType =
-    StaticType<ConsumerInferredUncheckedReason, ConsumerResolvedType>;
-
-#[derive(Debug, Clone, PartialEq)]
 pub enum ExportStaticType {
     Declared(TypeExpr),
     Inferred(InferredStaticType),
@@ -270,31 +265,31 @@ impl ExportStaticType {
     }
 }
 
+/// A discovered inferred export always carries a consumer-resolved type.
+/// Unchecked inference is recorded as `UpstreamExportType::Uncheckable`.
+///
+/// ```compile_fail,E0308
+/// use carina_core::static_type::{ConsumerExportStaticType, NotInferableReason, StaticType};
+/// let _ = ConsumerExportStaticType::Inferred(StaticType::Unchecked(NotInferableReason::MissingValue));
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConsumerExportStaticType {
     Declared(ConsumerStaticType),
-    Inferred(ConsumerInferredStaticType),
+    Inferred(ConsumerResolvedType),
 }
 
 impl ConsumerExportStaticType {
     pub fn known(&self) -> Option<&TypeExpr> {
         match self {
             Self::Declared(static_type) => static_type.known(),
-            Self::Inferred(static_type) => static_type.known(),
+            Self::Inferred(resolved) => Some(resolved.type_expr()),
         }
     }
 
     pub fn declared_known(&self) -> Option<&TypeExpr> {
         match self {
             Self::Declared(StaticType::Known(resolved)) => Some(resolved.type_expr()),
-            Self::Declared(StaticType::Unchecked(_reason)) => None,
-            Self::Inferred(StaticType::Known(_type_expr)) => None,
-            Self::Inferred(StaticType::Unchecked(
-                ConsumerInferredUncheckedReason::NotInferable(_reason),
-            )) => None,
-            Self::Inferred(StaticType::Unchecked(
-                ConsumerInferredUncheckedReason::UnnameableInConsumer(_reason),
-            )) => None,
+            Self::Declared(StaticType::Unchecked(_)) | Self::Inferred(_) => None,
         }
     }
 }

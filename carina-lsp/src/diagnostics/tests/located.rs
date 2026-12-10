@@ -494,6 +494,7 @@ fn loop_dot_review_round1_export_preserves_distinct_boundary_failure() {
         &parsed,
         &engine.schemas,
         &engine.provider_context,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let inferred = configuration.inferred_export_params();
     let expression = inferred.parameters()[0].judgement().unwrap();

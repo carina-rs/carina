@@ -1,0 +1,6 @@
+arguments {
+  v: String
+}
+let c = mock.test.resource {
+  name = "c-${v}"
+}

@@ -143,6 +143,7 @@ fn parse_loop_fixture(source: &str, file: &str) -> Vec<Resource> {
                 crate::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                 &crate::paths::ResolvedPath::new(Path::new(".")).unwrap(),
                 session,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("loop fixture crosses the module-resolution seam")
         },
@@ -1775,6 +1776,7 @@ fn bare_handle_is_rejected_before_anonymous_identity_hashing() {
                 crate::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                 &crate::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                 session,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("the fixture crosses module resolution before readiness validation")
         },
@@ -9397,6 +9399,7 @@ fn loop_conflict_suggestion_reserves_sibling_file_value_bindings() {
                 parsed,
                 &crate::paths::ResolvedPath::new(fixture.path()).unwrap(),
                 session,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("directory fixture crosses the module-resolution seam")
         },

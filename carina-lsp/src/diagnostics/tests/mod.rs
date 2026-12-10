@@ -13,6 +13,7 @@ mod classification;
 mod configuration_admission;
 mod configuration_builtin_diagnostics;
 mod conversion;
+mod deferred_for_body_type;
 mod enum_continuation;
 mod extended;
 mod inferred_upstream_export_types;
@@ -23,6 +24,7 @@ mod seam_round2;
 mod seam_round8;
 mod secret_positions;
 mod single_value_walk;
+mod upstream_untypeable_exports;
 
 pub(super) fn create_document(content: &str) -> Document {
     create_document_with_environment(content, carina_core::EnvironmentSnapshot::empty())

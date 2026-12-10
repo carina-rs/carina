@@ -360,6 +360,7 @@ async fn module_wait_binding_survives_expansion_and_synchronizes_downstream() {
                 parsed,
                 &carina_core::paths::ResolvedPath::new(&caller).unwrap(),
                 session,
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("module resolution should succeed")
         },
@@ -591,6 +592,7 @@ async fn nested_module_wait_binding_survives_two_expansions() {
                 parsed,
                 &carina_core::paths::ResolvedPath::new(&root).unwrap(),
                 session,
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("nested module resolution should succeed")
         },
@@ -803,6 +805,7 @@ async fn carina3085_distribution_wait_ref_resolves_no_phantom_via_real_pipeline(
                 parsed,
                 &carina_core::paths::ResolvedPath::new(&caller).unwrap(),
                 session,
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("module resolution should succeed")
         },

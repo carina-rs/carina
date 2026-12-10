@@ -1821,8 +1821,12 @@ fn render_value_type_error(
 ) -> Option<String> {
     let config = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
     let parsed = carina_core::parser::parse_file(source, Path::new("test.crn"), &config).unwrap();
-    let loaded =
-        carina_core::config_loader::load_buffer_configuration(&parsed, &engine.schemas, &config);
+    let loaded = carina_core::config_loader::load_buffer_configuration(
+        &parsed,
+        &engine.schemas,
+        &config,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
     let expression = loaded
         .judged()
         .report()
@@ -8876,6 +8880,7 @@ fn resolver_module_call_error_without_covering_finding_falls_back_to_root_call()
                         session,
                         &engine.schemas,
                         &[],
+                        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
                     )
                     .into_validation(
                         &mut carina_core::test_utils::conversion_validation::<
@@ -8895,6 +8900,7 @@ fn resolver_module_call_error_without_covering_finding_falls_back_to_root_call()
                         session,
                         &engine.schemas,
                         &[],
+                        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
                     )
                     .into_validation(
                         &mut carina_core::test_utils::conversion_validation::<
@@ -18159,6 +18165,7 @@ fn widening_member_obligation_lsp_validate_parity(decoded: bool) {
         &authored,
         &engine.schemas,
         &engine.provider_context,
+        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
     );
     let authored_bindings =
         BindingIndex::from_parsed(&authored, &engine.schemas, &engine.provider_context);

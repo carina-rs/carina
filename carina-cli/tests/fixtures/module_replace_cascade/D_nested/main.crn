@@ -1,0 +1,5 @@
+let outer = use { source = "./outer" }
+let m = outer { rk = "k1" }
+let c = mock.test.resource {
+  name = "c-${m.rid}"
+}
