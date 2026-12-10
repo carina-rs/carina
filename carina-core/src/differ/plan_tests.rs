@@ -6132,7 +6132,7 @@ fn wait_satisfaction_recorded_for_replaced_consumer_and_unchanged_target() {
     assert_eq!(plan.satisfied_waits().len(), 1);
     assert_eq!(
         plan.satisfied_waits()[0].scheduler_id(),
-        &crate::resolved_graph::wait_scheduler_id(&absolute_binding("ready"))
+        crate::resolved_graph::wait_scheduler_id(&absolute_binding("ready")).as_resolved()
     );
     plan.dependency_analysis(std::iter::empty()).unwrap();
 }

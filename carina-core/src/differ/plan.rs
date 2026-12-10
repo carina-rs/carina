@@ -1576,7 +1576,7 @@ impl PlanBuild {
             let target = wb.target_id.clone();
             let target_id = target.id();
             let diagnostic_id = target_id.as_inner().clone();
-            let wait_binding = wb.id.identity_str();
+            let wait_binding = wb.id.as_resolved().identity_str();
 
             // Once the managed target is known, resolve the full nested attribute
             // path. The same function drives validation (and therefore LSP
@@ -1628,14 +1628,14 @@ impl PlanBuild {
                 authored_managed.iter().any(|resource| {
                     resource
                         .all_dependencies()
-                        .any(|dependency| dependency == &wb.id)
+                        .any(|dependency| dependency == wb.id.as_resolved())
                         && plan.effects().iter().any(|effect| {
                             effect.resource_id() == &resource.id && effect.is_mutating()
                         })
                 }) || data_sources.iter().any(|resource| {
                     resource
                         .all_dependencies()
-                        .any(|dependency| dependency == &wb.id)
+                        .any(|dependency| dependency == wb.id.as_resolved())
                         && plan.effects().iter().any(|effect| {
                             effect.resource_id() == &resource.id && effect.is_mutating()
                         })
@@ -1720,7 +1720,7 @@ impl PlanBuild {
             )?);
 
             plan.add(Effect::Wait {
-                id: wb.id.clone(),
+                id: wb.id.as_resolved().clone(),
                 target_id: target,
                 until,
                 until_surface: wb.until_raw.clone(),

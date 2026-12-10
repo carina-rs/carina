@@ -23,6 +23,7 @@ use crate::module_resolver::ModuleConstraintDiagnostic;
 use crate::name_override::NameOverride;
 use crate::provider::{AppliedIdentifier, Timestamp};
 use crate::replacement::{CheckedReplacement, ReplacementInputs, ReplacementScheduling};
+use crate::resolved_graph::WaitSchedulerId;
 #[cfg(test)]
 use crate::resource::Directives;
 pub use crate::resource::PreventDestroySource;
@@ -742,30 +743,19 @@ impl IgnoredChangeSummary {
 /// A wait that the differ proved satisfied by an unchanged target's cached state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SatisfiedWait {
-    scheduler_id: ResolvedResourceId,
+    scheduler_id: WaitSchedulerId,
 }
 
 impl SatisfiedWait {
     pub(crate) fn from_cached_state(
-        scheduler_id: ResolvedResourceId,
+        scheduler_id: WaitSchedulerId,
         _authority: &crate::differ::SatisfiedWaitAuthority,
     ) -> Self {
-        Self::from_recorded(scheduler_id).expect("the differ must supply a wait scheduler id")
-    }
-
-    fn from_recorded(scheduler_id: ResolvedResourceId) -> Result<Self, &'static str> {
-        if !scheduler_id.provider().is_empty()
-            || scheduler_id.provider_instance().is_some()
-            || scheduler_id.resource_type()
-                != format!("{}wait", crate::resource::SYNTHETIC_TYPE_PREFIX)
-        {
-            return Err("satisfied wait scheduler_id must be a wait scheduler id");
-        }
-        Ok(Self { scheduler_id })
+        Self { scheduler_id }
     }
 
     pub fn scheduler_id(&self) -> &ResolvedResourceId {
-        &self.scheduler_id
+        self.scheduler_id.as_resolved()
     }
 }
 
@@ -782,7 +772,9 @@ where
     Vec::<RecordedSatisfiedWait>::deserialize(deserializer)?
         .into_iter()
         .map(|wait| {
-            SatisfiedWait::from_recorded(wait.scheduler_id).map_err(serde::de::Error::custom)
+            WaitSchedulerId::from_recorded(wait.scheduler_id)
+                .map(|scheduler_id| SatisfiedWait { scheduler_id })
+                .map_err(serde::de::Error::custom)
         })
         .collect()
 }
@@ -3067,7 +3059,10 @@ mod tests {
         .expect("a wait scheduler id must decode successfully");
 
         assert_eq!(plan.satisfied_waits.len(), 1);
-        assert_eq!(plan.satisfied_waits[0].scheduler_id(), &scheduler_id);
+        assert_eq!(
+            plan.satisfied_waits[0].scheduler_id(),
+            scheduler_id.as_resolved()
+        );
     }
 
     #[test]

@@ -43,7 +43,7 @@ pub(crate) struct SatisfiedWaitAuthority(());
 #[cfg(test)]
 pub(crate) fn record_satisfied_wait_for_test(
     plan: &mut crate::plan::Plan,
-    scheduler_id: crate::resource::ResolvedResourceId,
+    scheduler_id: crate::resolved_graph::WaitSchedulerId,
 ) {
     let authority = SatisfiedWaitAuthority(());
     plan.record_satisfied_wait(

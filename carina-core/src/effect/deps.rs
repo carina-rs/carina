@@ -996,10 +996,10 @@ mod tests {
         resource.set_attr("comment", root_resource_ref("ready", "identifier"));
         let previous = state_for(&resource.id).to_snapshot();
         let mut reads = ResolvedDependencyReads::default();
-        reads.insert_known(wait_id.clone(), "identifier");
+        reads.insert_known(wait_id.as_resolved().clone(), "identifier");
         let consumer = ResolvedResource::from_resolved_parts_with_reads(
             resource.with_dependency_phase(()),
-            [wait_id.clone()].into_iter().collect(),
+            [wait_id.as_resolved().clone()].into_iter().collect(),
             ResolvedDependencies::default(),
             reads,
         );
@@ -1027,7 +1027,11 @@ mod tests {
 
             assert_eq!(failure.unresolved().len(), 1, "{operation}");
             assert_eq!(failure.unresolved()[0].effect_index(), 1, "{operation}");
-            assert_eq!(failure.unresolved()[0].id(), &wait_id, "{operation}");
+            assert_eq!(
+                failure.unresolved()[0].id(),
+                wait_id.as_resolved(),
+                "{operation}"
+            );
         }
     }
 
@@ -1043,7 +1047,7 @@ mod tests {
                 let previous = state_for(&resource.id).to_snapshot();
                 let consumer = ResolvedResource::from_resolved_parts_with_reads(
                     resource.with_dependency_phase(()),
-                    [wait.clone()].into_iter().collect(),
+                    [wait.as_resolved().clone()].into_iter().collect(),
                     ResolvedDependencies::default(),
                     ResolvedDependencyReads::default(),
                 );
@@ -1062,7 +1066,7 @@ mod tests {
             let failure = plan.dependency_analysis(std::iter::empty()).unwrap_err();
             assert_eq!(failure.unresolved().len(), 1, "update={update}");
             assert_eq!(failure.unresolved()[0].effect_index(), 1);
-            assert_eq!(failure.unresolved()[0].id(), &unproven);
+            assert_eq!(failure.unresolved()[0].id(), unproven.as_resolved());
             assert_eq!(total_edges(&failure.into_parts().0.into_deps_of()), 0);
 
             let raw = build_effect_dependency_analysis(
@@ -1097,7 +1101,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(failure.unresolved().len(), 1, "saved update={update}");
             assert_eq!(failure.unresolved()[0].effect_index(), 1);
-            assert_eq!(failure.unresolved()[0].id(), &unproven);
+            assert_eq!(failure.unresolved()[0].id(), unproven.as_resolved());
             assert_eq!(total_edges(&failure.into_parts().0.into_deps_of()), 0);
 
             let admitted = plan.admit(&crate::schema::SchemaRegistry::new()).unwrap();
@@ -1108,7 +1112,7 @@ mod tests {
                 .dependency_analysis(std::iter::empty())
                 .unwrap_err();
             assert_eq!(failure.unresolved().len(), 1, "update={update}");
-            assert_eq!(failure.unresolved()[0].id(), &unproven);
+            assert_eq!(failure.unresolved()[0].id(), unproven.as_resolved());
             assert_eq!(total_edges(&failure.into_parts().0.into_deps_of()), 0);
         }
     }

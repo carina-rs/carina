@@ -174,7 +174,7 @@ Saved module `pending_constraints` contain value expressions (`ValidateExpr`), n
 replay reloads identity/member constraints from fingerprint-checked provider
 schemas. Upstream state and required
 exports must resolve during loading; apply-time managed-resource reads remain
-deferred. Format 51 records consumer attributes and their reference hints under
+deferred. Format 50 records consumer attributes and their reference hints under
 `value_dependency_reads[].references`, preserving module output provenance for
 replacement cascades. Empty reference maps are omitted. It also stores child
 moves and imports in their deferred template’s `takeovers` payload, rather than
