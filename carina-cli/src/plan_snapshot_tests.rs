@@ -65,7 +65,7 @@ fn format_plan<D: crate::display::HistoricalDisplaySource + ?Sized>(
     moved_origins: &HashMap<ResourceId, ResourceId>,
     export_changes: &[crate::commands::plan::ExportChange],
     deferred_for_expressions: &[carina_core::parser::DeferredForExpression],
-    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFields>>,
+    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>>,
     expansion_trace: Option<&carina_core::resource::ExpansionTrace>,
 ) -> String {
     let deferred_for_expressions = crate::plan_summary::resolved_deferred_for_for_test(
@@ -888,7 +888,7 @@ fn snapshot_anonymous_create_only_rekey() {
 }
 
 #[test]
-fn anonymous_old_identity_name_override_is_a_pure_move() {
+fn snapshot_anonymous_old_identity_adopted_name_override() {
     let runtime = crate::test_support::TestCommandRuntime::new();
 
     let fixture = build_plan_from_fixture_name(&runtime, "anonymous_old_identity_name_override")
@@ -902,6 +902,20 @@ fn anonymous_old_identity_name_override_is_a_pure_move() {
     assert_eq!(summary.moved, 1);
     assert_eq!(fixture.plan.effects().len(), 1);
     assert!(matches!(fixture.plan.effects()[0], Effect::Move { .. }));
+
+    let output = strip_ansi(&format_plan(
+        runtime.color_mode(),
+        &fixture.plan,
+        DetailLevel::Full,
+        &HashMap::new(),
+        Some(&fixture.schemas),
+        &fixture.moved_origins,
+        &[],
+        &[],
+        Some(&fixture.prev_explicit),
+        None,
+    ));
+    insta::assert_snapshot!(output);
 }
 
 #[test]
@@ -3743,4 +3757,25 @@ fn issue_4418_error_snapshot(fixture: &str) {
     );
     println!("{fixture}: {output}");
     insta::assert_snapshot!(fixture, output);
+}
+
+#[test]
+fn snapshot_pending_prefix_name() {
+    let color_mode = crate::output_style::ColorMode::Plain;
+    let (plan, schemas, moved) = build_plan_from_fixture(color_mode, "pending_prefix_name");
+    let output = strip_ansi(&format_plan(
+        color_mode,
+        &plan,
+        DetailLevel::Full,
+        &HashMap::new(),
+        Some(&schemas),
+        &moved,
+        &[],
+        &[],
+        None,
+        None,
+    ));
+    assert!(output.contains("name: (known after apply)"), "{output}");
+    assert!(output.contains("comment: r.name"), "{output}");
+    insta::assert_snapshot!(output);
 }

@@ -61,7 +61,7 @@ use crate::ValueDescription;
 use crate::diff_helpers::{list_element_type, map_entry_subtype, schema_aware_equal};
 use crate::differ::{ComparisonContext, ReferenceEquality};
 use crate::effect::MoveAuthority;
-use crate::explicit::ExplicitFields;
+use crate::explicit::ExplicitFieldsViewNode;
 use crate::parser::display_string_literal;
 use crate::provider::{AppliedIdentifier, InFlightCreate, UnknownCreateOutcome};
 use crate::schema::{
@@ -5470,9 +5470,75 @@ pub enum LoopSlot {
     Value,
 }
 
+/// An admitted prefix whose suffix is allocated during final write preparation.
+/// Canonicalization and replacement admission own construction; saved plans can
+/// decode the same intent without allocating a name.
+///
+/// ```compile_fail,E0451
+/// use carina_core::resource::PendingPrefixName;
+/// let pending = PendingPrefixName { prefix: "a-".into() };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "EncodedPendingPrefixName")]
+pub struct PendingPrefixName {
+    prefix: ValueString,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncodedPendingPrefixName {
+    prefix: ValueString,
+}
+
+impl TryFrom<EncodedPendingPrefixName> for PendingPrefixName {
+    type Error = &'static str;
+    fn try_from(encoded: EncodedPendingPrefixName) -> Result<Self, Self::Error> {
+        if encoded.prefix.expose_plaintext().is_empty() {
+            return Err("pending name prefix cannot be empty");
+        }
+        Ok(Self::new(encoded.prefix))
+    }
+}
+
+impl PendingPrefixName {
+    pub(crate) fn new(prefix: ValueString) -> Self {
+        assert!(!prefix.expose_plaintext().is_empty());
+        Self { prefix }
+    }
+
+    pub fn prefix(&self) -> &str {
+        self.prefix.expose_plaintext()
+    }
+
+    /// A declaration-checking representative; this never selects the issued name.
+    pub(crate) fn admission_preview(&self) -> ValueString {
+        ValueString::derived_from(
+            format!(
+                "{}{}",
+                self.prefix(),
+                "0".repeat(crate::identifier::GENERATED_NAME_SUFFIX_LENGTH)
+            ),
+            [&self.prefix],
+        )
+    }
+
+    pub(crate) fn materialize(&self) -> ValueString {
+        ValueString::derived_from(
+            format!(
+                "{}{}",
+                self.prefix(),
+                crate::identifier::generate_random_suffix()
+            ),
+            [&self.prefix],
+        )
+    }
+}
+
 /// Why a value remains unknown until apply or a later refresh.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ApplyTimeUnknown {
+    /// An unfixed prefix-generated name, allocated only at write preparation.
+    PendingPrefixName(PendingPrefixName),
     /// An apply completed, but its follow-up read did not resolve the value.
     PendingReRead(PendingReRead),
 }
@@ -7746,6 +7812,7 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
                 std::mem::discriminant(reason).hash(hasher);
                 match reason {
                     ApplyTimeUnknown::PendingReRead(pending) => pending.hash(hasher),
+                    ApplyTimeUnknown::PendingPrefixName(pending) => pending.hash(hasher),
                 }
             }
             Value::Deferred(DeferredValue::Placeholder(leaf)) => {
@@ -7885,9 +7952,9 @@ fn lists_equal_hashed<P: ValueKind, B: BindingAddress>(
 /// Merge desired value with saved state to fill in unmanaged nested fields.
 ///
 /// `prior_explicit` is the authoring tree for this value. At each map node:
-/// - [`ExplicitFields::Unrecorded`], [`ExplicitFields::Leaf`], or a shape mismatch keeps the
+/// - [`ExplicitFieldsViewNode::Unrecorded`], [`ExplicitFieldsViewNode::Leaf`], or a shape mismatch keeps the
 ///   legacy full merge;
-/// - [`ExplicitFields::WholeValue`] only has special meaning for lists; at a
+/// - [`ExplicitFieldsViewNode::WholeList`] only has special meaning for lists; at a
 ///   malformed map position it keeps the conservative legacy full merge;
 /// - a saved key absent from prior authored children is unmanaged and is retained;
 /// - a saved key present in prior authored children but absent from desired was removed by the
@@ -7895,7 +7962,7 @@ fn lists_equal_hashed<P: ValueKind, B: BindingAddress>(
 /// - matching desired/saved children recurse with that child's prior authoring node.
 ///
 /// Removal detection at list positions requires a stored-index-aligned
-/// [`ExplicitFields::ListElements`] node. Legacy list authoring shapes keep the conservative full
+/// [`ExplicitFieldsViewNode::ListElements`] node. Legacy list authoring shapes keep the conservative full
 /// merge for every element.
 mod snapshot_comparison;
 pub(crate) use snapshot_comparison::*;

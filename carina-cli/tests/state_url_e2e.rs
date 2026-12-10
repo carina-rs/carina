@@ -20,12 +20,12 @@ fn carina(args: &[&str]) -> std::process::Output {
         .expect("failed to execute carina")
 }
 
-/// Write a minimal v21 state file with a single ec2.Vpc resource bound
+/// Write a minimal v22 state file with a single ec2.Vpc resource bound
 /// to `vpc` and return its path.
 fn write_minimal_state(dir: &std::path::Path) -> std::path::PathBuf {
     let path = dir.join("carina.state.json");
     let state = json!({
-        "version": 21,
+        "version": 22,
         "exports_version": 1,
         "serial": 1,
         "lineage": "test-state-url-e2e",
@@ -62,7 +62,7 @@ fn write_secret_display_state(dir: &std::path::Path) -> std::path::PathBuf {
     let path = dir.join("carina.state.json");
     let digest = format!("argon2-legacy:73616c74:{}", "ab".repeat(32));
     let state = json!({
-        "version": 21,
+        "version": 22,
         "exports_version": 1,
         "serial": 1,
         "lineage": "secret-display-e2e",

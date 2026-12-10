@@ -2215,3 +2215,106 @@ async fn conditional_rules_recheck_normalized_guards_at_create_and_update_dispat
         }
     }
 }
+
+async fn prepared_pending_prefix_initial_create() -> crate::replacement::CreatePermit {
+    let schemas = schemas(InputRuleScope::CreateOnly);
+    let pending: Value = serde_json::from_value(serde_json::json!({
+        "Unknown": { "PendingPrefixName": { "prefix": "a-" } }
+    }))
+    .unwrap();
+    let mut resource = Resource::new("test", "consumer").with_attribute("name", pending);
+    resource.prefixes.insert("name".into(), "a-".into());
+    let mut parsed = crate::parser::ExpandedInferredFile::default();
+    parsed.resources.push(resource.clone()); // allow: direct — fixture test inspection
+    let graph = crate::resolved_graph::resolve_expanded_graph(parsed.into()).unwrap();
+    let checked = graph
+        .initial_create_plan(resource, &schemas)
+        .unwrap()
+        .check_inputs_with_types(&schemas, &crate::input_rules::InputTypeContext::empty())
+        .unwrap();
+    let bindings = ResolvedBindings::default();
+    let gate = ModuleConstraintGate::from_live_compositions(&[]);
+    crate::validation::deferred_types::with_session_for_test_async(
+        &crate::parser::LoadedProviderContext::empty_for_test(),
+        async |session| {
+            let host = crate::provider::ConfiguredNormalizer::fixture(&NoopNormalizer);
+            let context = ProviderPreparationContext::for_test(
+                &bindings,
+                &gate,
+                &[],
+                &host,
+                &schemas,
+                session,
+            );
+            let permit = prepare_initial_create(&checked, &context)
+                .await
+                .unwrap()
+                .unwrap();
+            let Value::Concrete(ConcreteValue::String(name)) = permit
+                .request()
+                .resource()
+                .as_resource()
+                .get_attr("name")
+                .unwrap()
+            else {
+                panic!("provider request must contain a concrete name");
+            };
+            assert!(name.expose_plaintext().starts_with("a-"));
+            assert_eq!(name.expose_plaintext().len(), 10);
+            permit
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn pending_prefix_initial_create_is_materialized_before_input_discharge() {
+    prepared_pending_prefix_initial_create().await;
+}
+
+#[tokio::test]
+async fn prefix_request_retry_and_resume_reuse_value() {
+    let permit = prepared_pending_prefix_initial_create().await;
+    let original = permit
+        .request()
+        .resource()
+        .as_resource()
+        .get_attr("name")
+        .unwrap()
+        .clone();
+    let write = permit.prepared_write();
+    // Request retries borrow/clone this prepared request, not its pending source.
+    for _ in 0..3 {
+        let retry = write.request().clone();
+        assert_eq!(
+            retry.resource().as_resource().get_attr("name"),
+            Some(&original)
+        );
+        assert_eq!(
+            serde_json::to_value(&write.writeback().values()["name"]).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
+    }
+    let pending = persisted_unissued_create_for_executor(permit.target());
+    let continuation = crate::provider::ResumeCreateRequest::new(pending, permit).unwrap();
+    let (mut resume, request) = continuation.into_parts();
+    // A held continuation retains its exact PreparedWrite through repending.
+    for _ in 0..3 {
+        let crate::provider::Resume::Unissued(attempt) = resume else {
+            panic!("identifier-less continuation");
+        };
+        resume = attempt.repend(crate::provider::PendingToken::new("same-process"));
+        assert_eq!(
+            request.resource().as_resource().get_attr("name"),
+            Some(&original)
+        );
+    }
+    let crate::provider::Resume::Unissued(attempt) = resume else {
+        panic!()
+    };
+    let _resend = attempt.resend();
+    assert_eq!(
+        request.resource().as_resource().get_attr("name"),
+        Some(&original)
+    );
+}

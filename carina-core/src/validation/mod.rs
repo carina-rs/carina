@@ -5787,11 +5787,7 @@ pub fn validate_resources<
     provider_context: &ProviderContext,
     diagnostics: &mut dyn deferred_types::ProviderTypeCheckSink,
 ) -> Result<(), PresentedFindings> {
-    let canonical = crate::identifier::canonicalize_file_prefixes(
-        parsed.clone(),
-        registry,
-        crate::identifier::SuffixSource::Preview,
-    );
+    let canonical = crate::identifier::canonicalize_file_prefixes(parsed.clone(), registry);
     let report = canonical.validation_report(provider_context);
     let mut run: ConversionValidation = ConversionValidation::new(&report);
     let mut findings = canonical
@@ -11834,12 +11830,7 @@ mod prefix_obligation_tests {
                 "arguments {{ {arguments} }}\n{definitions}mock.Sink {{ name_prefix = {expression} }}\n"
             );
             let parsed = crate::parser::parse_and_resolve(&source).unwrap();
-            let canonical = crate::identifier::canonicalize_file_prefixes(
-                parsed,
-                &schemas,
-                crate::identifier::SuffixSource::Preview,
-            )
-            .judge(
+            let canonical = crate::identifier::canonicalize_file_prefixes(parsed, &schemas).judge(
                 &context,
                 crate::upstream_exports::UpstreamTypeSource::Unavailable,
             );
@@ -11895,12 +11886,7 @@ mod prefix_obligation_tests {
             "let src = mock.Sink { name = 'source' }\nmock.Sink { name_prefix = src.identifier }",
         )
         .unwrap();
-        let canonical = crate::identifier::canonicalize_file_prefixes(
-            parsed,
-            &schemas,
-            crate::identifier::SuffixSource::Preview,
-        )
-        .judge(
+        let canonical = crate::identifier::canonicalize_file_prefixes(parsed, &schemas).judge(
             &context,
             crate::upstream_exports::UpstreamTypeSource::Unavailable,
         );

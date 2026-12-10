@@ -1,0 +1,5 @@
+let r = mock.test.resource {
+  name            = "a"
+  replacement_key = "k1"
+  directives { create_before_destroy = true }
+}

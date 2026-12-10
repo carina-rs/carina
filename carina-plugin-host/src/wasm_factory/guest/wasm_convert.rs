@@ -3802,6 +3802,22 @@ mod tests {
     /// would re-introduce the v1 corruption bug (#2375); these tests
     /// pin the contract by asserting the variant + context survives.
     #[test]
+    fn pending_prefix_cannot_enter_wasm_crud_payloads() {
+        let value: CoreValue = serde_json::from_value(serde_json::json!({
+            "Unknown": {"PendingPrefixName": {"prefix": "a-"}}
+        }))
+        .unwrap();
+        for error in [
+            core_to_wit_value(&value).unwrap_err(),
+            core_value_to_json(&value).unwrap_err(),
+        ] {
+            assert!(matches!(error, SerializationError::UnknownNotAllowed {
+                reason, context: SerializationContext::WasmBoundary,
+            } if matches!(*reason, carina_core::resource::ApplyTimeUnknown::PendingPrefixName(_))));
+        }
+    }
+
+    #[test]
     fn unknown_returns_err_in_core_to_wit_value() {
         use carina_core::resource::ApplyTimeUnknown;
         let v = CoreValue::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
@@ -3813,7 +3829,9 @@ mod tests {
                 reason,
                 context: SerializationContext::WasmBoundary,
             } => {
-                let ApplyTimeUnknown::PendingReRead(pending) = *reason;
+                let ApplyTimeUnknown::PendingReRead(pending) = *reason else {
+                    panic!("expected PendingReRead");
+                };
                 assert_eq!(pending, carina_core::resource::PendingReRead::not_found());
             }
             other => {
@@ -3843,7 +3861,9 @@ mod tests {
                 reason,
                 context: SerializationContext::WasmBoundary,
             } => {
-                let ApplyTimeUnknown::PendingReRead(pending) = *reason;
+                let ApplyTimeUnknown::PendingReRead(pending) = *reason else {
+                    panic!("expected PendingReRead");
+                };
                 assert_eq!(pending, carina_core::resource::PendingReRead::not_found());
             }
             other => {

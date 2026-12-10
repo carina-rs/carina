@@ -462,7 +462,7 @@ mod tests {
 
     #[test]
     fn json_field_order_serializes_current_values_after_mutation() {
-        let input = r#"{"removed":{"Int":7},"node":{"List":[{"Map":{"z":{"Int":1},"a":{"Int":2}}}]},"version":21}"#;
+        let input = r#"{"removed":{"Int":7},"node":{"List":[{"Map":{"z":{"Int":1},"a":{"Int":2}}}]},"version":22}"#;
         let mut order = JsonFieldOrder::default();
         let mut document: Document = order
             .deserialize(&mut serde_json::Deserializer::from_str(input))

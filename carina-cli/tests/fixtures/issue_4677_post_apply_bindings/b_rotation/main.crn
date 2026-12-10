@@ -1,0 +1,9 @@
+let r = mock.test.resource {
+  name_prefix = "a-"
+  replacement_key = "k1"
+  directives { create_before_destroy = true }
+}
+exports {
+  rname: String = r.name
+  rid: String = r.identifier
+}

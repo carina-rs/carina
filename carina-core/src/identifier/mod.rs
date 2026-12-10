@@ -12,13 +12,14 @@ pub use diagnostics::{
 pub use prefix::{
     AwaitingPrefixArguments, CanonicalAnalysisTree, CanonicalAttributeValues, CanonicalResource,
     DeferredPrefixPublication, MatchedResourceProjection, ModuleResolvedFileRead, PrefixAdmitted,
-    PrefixCanonicalized, PrefixFileRead, PrefixObligations, ResourceProjection, SuffixSource,
+    PrefixCanonicalized, PrefixFileRead, PrefixObligations, ResourceProjection,
     canonicalize_file_prefixes,
 };
 pub(crate) use prefix::{CanonicalSchemaInputs, CanonicalSchemaResource};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) use prefix::canonicalize_fixture_prefix_values;
+pub(crate) use prefix::input_rule_prefix_resource;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -163,11 +164,13 @@ impl StateBlockClaims {
     }
 }
 
+pub(crate) const GENERATED_NAME_SUFFIX_LENGTH: usize = 8;
+
 /// Generate a random 8-character lowercase hex suffix using UUID v4.
 pub fn generate_random_suffix() -> String {
     let uuid = uuid::Uuid::new_v4();
     let hex = uuid.as_simple().to_string();
-    hex[..8].to_string()
+    hex[..GENERATED_NAME_SUFFIX_LENGTH].to_string()
 }
 
 /// Whether an anonymous resource's generated identity is anchored in schema
@@ -1811,7 +1814,7 @@ impl std::error::Error for AttributePrefixFinding {}
 /// (without `_prefix`) exists in the schema as a string-compatible type. If so:
 /// - Removes the `_prefix` attribute
 /// - Stores the prefix in `resource.prefixes`
-/// - Generates a temporary name: `prefix + random_suffix`
+/// - Records pending name intent for allocation during final create preparation
 ///
 /// Errors if both `<attr>_prefix` and `<attr>` are specified, or if prefix is empty.
 pub fn resolve_attr_prefixes<
@@ -1848,7 +1851,7 @@ pub fn resolve_attr_prefix_findings<
     file: &mut crate::parser::File<X, P, T, D, B>,
     registry: &SchemaRegistry,
 ) -> PrefixFindings {
-    prefix::resolve_file(file, registry, SuffixSource::Random)
+    prefix::resolve_file(file, registry)
 }
 
 /// State information needed for prefix reconciliation.
@@ -1871,8 +1874,8 @@ pub enum PrefixStateValue {
 /// Reconcile prefixed names with existing state.
 ///
 /// For resources that have prefixes and a matching entry in state (same prefix),
-/// reuses the existing name from state instead of the temporarily generated one.
-/// If the prefix has changed or there's no state match, keeps the new generated name.
+/// reuses the existing name from state instead of pending creation intent.
+/// If the prefix has changed or there's no state match, keeps the pending name.
 pub fn reconcile_prefixed_names(
     resources: &mut [Resource],
     find_state: &dyn Fn(&str, &str, &str) -> Option<PrefixStateInfo>,
@@ -2042,6 +2045,9 @@ fn deterministic_value_string<P: crate::resource::ValueKind, B: BindingAddress>(
             use crate::resource::ApplyTimeUnknown;
             // Variant labels feed identity hashes; keep them stable across Rust renames.
             match reason {
+                ApplyTimeUnknown::PendingPrefixName(pending) => {
+                    format!("Unknown(PendingPrefixName({:?}))", pending.prefix())
+                }
                 ApplyTimeUnknown::PendingReRead(pending) => match pending.reason() {
                     crate::resource::ReReadReason::Incomplete { detail } => {
                         format!("Unknown(PendingReRead(Incomplete({:?})))", detail.as_str())
@@ -3171,9 +3177,8 @@ impl AnonymousIdStateInfo {
     /// The full typed ids keep the effective name, persisted origin, and
     /// provider route together. A projection across provider or resource type
     /// is rejected instead of allowing callers to assemble inconsistent
-    /// identity fields. Schema-declared identity values use each name
-    /// override's original value, so callers do not need to distinguish a
-    /// temporary unique name from the resource's authored identity.
+    /// identity fields. Schema-declared identity values retain both the observed real name
+    /// and the historical authored name for compatibility row association.
     pub fn try_from_state_row<P: crate::resource::StateValueLeaf>(
         origin_id: ResolvedResourceId,
         projected_id: Option<ResolvedResourceId>,
@@ -3259,10 +3264,11 @@ impl AnonymousIdStateInfo {
 /// migrations must match the real-world key and must not be redirected by a
 /// different mutable create-only collection from the legacy hash rule. Values
 /// are built only from a complete state row plus its name overrides, which
-/// substitute authored original names for temporary replacement names.
+/// retain observed names and historical authored names for row association.
 #[derive(Clone, Default)]
 struct StateRowIdentityValues {
     values: BTreeMap<IdentityPath, StateIdentityValue>,
+    recorded_values: BTreeMap<IdentityPath, StateIdentityValue>,
     override_hidden_attributes: BTreeSet<String>,
 }
 
@@ -3302,6 +3308,7 @@ impl StateRowIdentityValues {
             .map(|path| path.attribute_name())
             .collect::<BTreeSet<_>>();
         let mut unknown_override_origins = BTreeSet::new();
+        let mut recorded = BTreeMap::new();
         #[allow(clippy::iter_over_hash_type)]
         // keyed rebuild: per-attribute overrides feed ordered identity maps and origin sets
         for (attribute, override_) in name_overrides {
@@ -3310,7 +3317,7 @@ impl StateRowIdentityValues {
             }
             match &override_.original_value {
                 Some(original_value) => {
-                    canonical.insert(
+                    recorded.insert(
                         attribute.clone(),
                         Value::Concrete(ConcreteValue::String(original_value.clone().into())),
                     );
@@ -3324,20 +3331,32 @@ impl StateRowIdentityValues {
             &mut canonical,
             schema.as_schema(),
         );
+        crate::value::canonicalize_snapshot_attribute_map_with_schema(
+            &mut recorded,
+            schema.as_schema(),
+        );
+        let recorded_values = schema
+            .identity_paths()
+            .iter()
+            .filter(|path| recorded.contains_key(path.attribute_name()))
+            .map(|path| {
+                (
+                    path.clone(),
+                    StateIdentityValue::at_path(recorded.get(path.attribute_name()), path),
+                )
+            })
+            .collect();
         let values = schema
             .identity_paths()
             .iter()
             .map(|path| {
-                let value = if unknown_override_origins.contains(path.attribute_name()) {
-                    StateIdentityValue::Uncomparable
-                } else {
-                    StateIdentityValue::at_path(canonical.get(path.attribute_name()), path)
-                };
+                let value = StateIdentityValue::at_path(canonical.get(path.attribute_name()), path);
                 (path.clone(), value)
             })
             .collect();
         Self {
             values,
+            recorded_values,
             override_hidden_attributes: unknown_override_origins,
         }
     }
@@ -3499,8 +3518,60 @@ impl DesiredIdentityValues {
                 .override_hidden_attributes
                 .contains(path.attribute_name())
             {
+                // An exact observed key can associate the physical row even
+                // when its historical authored key is unknown. This is not
+                // admission: the configuration-plus-state transition still
+                // rejects every record lacking its original value.
+                let observed_matches = match (
+                    desired,
+                    state_values.values.get(path),
+                    schema.effective_node_at_identity_path(path),
+                ) {
+                    (
+                        DesiredIdentityValue::Resolved(desired),
+                        Some(StateIdentityValue::Comparable(observed)),
+                        Some(node),
+                    ) => desired.semantically_equal(
+                        observed,
+                        schema.as_schema(),
+                        node.field_type(),
+                        context,
+                    ),
+                    _ => false,
+                };
+                if observed_matches {
+                    continue;
+                }
                 desired_unresolved |= matches!(desired, DesiredIdentityValue::Unresolved);
                 override_hidden_attributes.insert(path.attribute_name().to_string());
+                continue;
+            }
+            // Preserve historical identity even when the observed attribute
+            // is absent or unavailable. This evidence only associates rows;
+            // the shared admission transition checks the authored name.
+            let historical_matches = match (
+                desired,
+                state_values.recorded_values.get(path),
+                schema.effective_node_at_identity_path(path),
+            ) {
+                (
+                    DesiredIdentityValue::Resolved(desired),
+                    Some(StateIdentityValue::Comparable(recorded)),
+                    Some(node),
+                ) => desired.semantically_equal(
+                    recorded,
+                    schema.as_schema(),
+                    node.field_type(),
+                    context,
+                ),
+                (
+                    DesiredIdentityValue::Prefix(prefix),
+                    Some(StateIdentityValue::Comparable(recorded)),
+                    Some(node),
+                ) => recorded.starts_with(prefix, schema.as_schema(), node.field_type(), context),
+                _ => false,
+            };
+            if historical_matches {
                 continue;
             }
             let state = state_values

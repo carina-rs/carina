@@ -2790,6 +2790,50 @@ impl ResolvedBindings {
         Self::pre_apply_live_with_stability(inputs, &HashMap::new())
     }
 
+    /// Build the usual desired-first bindings after apply or refresh, except
+    /// that prefix-generated attributes use the observed generation. Keep the
+    /// override here so exports, compositions and wait aliases share it.
+    pub fn post_observation_live<D>(inputs: LivePreApplyInputs<'_, D>) -> Self {
+        let mut bindings = Self::build_managed_core(
+            inputs.managed,
+            inputs.managed_current,
+            inputs.remote_bindings,
+            &HashMap::new(),
+        );
+        for resource in inputs.managed {
+            let Some(binding_name) = resource.binding.as_ref() else {
+                continue;
+            };
+            let Some(current) = inputs.managed_current.get(&resource.id) else {
+                continue;
+            };
+            let observed = match current.current() {
+                crate::resource::Current::Present(present) => &present.state().attributes,
+                crate::resource::Current::MissingIdentifier(unidentified) => {
+                    &unidentified.state().attributes
+                }
+                crate::resource::Current::Absent(_)
+                | crate::resource::Current::CreateInFlight(_)
+                | crate::resource::Current::CreateOutcomeUnknown(_) => continue,
+            };
+            let Some(binding) = bindings.by_name.get_mut(binding_name.as_str()) else {
+                continue;
+            };
+            if binding.source != BindingValueSource::Local {
+                continue;
+            }
+            for key in resource.prefixes.keys() {
+                if let Some(value) = observed.get(key) {
+                    binding.attributes.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        bindings.layer_data_source_bindings(inputs.data_source_values);
+        bindings.layer_live_compositions(inputs.compositions);
+        bindings.layer_wait_aliases(inputs.wait_aliases);
+        bindings
+    }
+
     /// Apply persisted binding correspondence inside core before canonicalizing
     /// current observations. Output promotion is never used by this path.
     pub fn pre_apply_live_from_state<D>(
@@ -3310,6 +3354,30 @@ impl ResolvedBindings {
                     binding.changed_attributes.clear();
                     binding.refreshable_attributes.clear();
                     binding.removed_sensitive_attributes.clear();
+                }
+            }
+        }
+
+        // Create-first admission can replace a reconciled prefix name with a
+        // pending new generation. Refine only those keys; all other binding
+        // attributes keep the usual plan view, including observed outputs.
+        for effect in plan.effects() {
+            let crate::effect::Effect::Create(resource) = effect else {
+                continue;
+            };
+            if !stability.contains_key(&resource.id) {
+                continue;
+            }
+            let Some(binding_name) = resource.binding.as_ref() else {
+                continue;
+            };
+            let Some(binding) = self.by_name.get_mut(binding_name.as_str()) else {
+                continue;
+            };
+            for key in resource.prefixes.keys() {
+                if let Some(value) = resource.get_attr(key) {
+                    binding.attributes.insert(key.clone(), value.to_snapshot());
+                    binding.definitive_attributes.insert(key.clone());
                 }
             }
         }
@@ -5927,6 +5995,204 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             attrs.get("id").is_none(),
             "tombstoned state must not contribute attributes",
         );
+    }
+
+    fn assert_same_binding_attributes(
+        actual: &BTreeMap<String, crate::resource::SnapshotValue>,
+        expected: &BTreeMap<String, crate::resource::SnapshotValue>,
+    ) {
+        assert_eq!(
+            actual.keys().collect::<Vec<_>>(),
+            expected.keys().collect::<Vec<_>>()
+        );
+        for (key, expected) in expected {
+            match (&actual[key], expected) {
+                // Value equality deliberately treats unknowns as unequal,
+                // even to themselves. Compare their exact typed reasons here.
+                (
+                    crate::resource::Value::Deferred(crate::resource::DeferredValue::Unknown(
+                        actual,
+                    )),
+                    crate::resource::Value::Deferred(crate::resource::DeferredValue::Unknown(
+                        expected,
+                    )),
+                ) => assert_eq!(actual, expected, "{key}"),
+                (actual, expected) => assert_eq!(actual, expected, "{key}"),
+            }
+        }
+    }
+
+    #[test]
+    fn post_observation_changes_only_recorded_prefix_leaves() {
+        let string = |text: &str| Value::Concrete(ConcreteValue::String(text.into()));
+        let pending = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+            crate::resource::PendingPrefixName::new("a-".into()),
+        )));
+        for desired_name in [pending, string("a-previous-generation")] {
+            for generated in [false, true] {
+                let mut desired = make_resource(
+                    "r",
+                    Some("r"),
+                    vec![
+                        ("name", desired_name.clone()),
+                        ("comment", string("desired-comment").into_secret()),
+                        ("password", string("desired-write-only").into_secret()),
+                        (
+                            "oidc_config",
+                            Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([
+                                ("issuer".into(), string("desired-issuer")),
+                                (
+                                    "client_secret".into(),
+                                    string("desired-nested-write-only").into_secret(),
+                                ),
+                            ]))),
+                        ),
+                    ],
+                );
+                if generated {
+                    desired.prefixes.insert("name".into(), "a-".into());
+                }
+                let mut observed = State::existing(
+                    desired.id.clone(),
+                    HashMap::from([
+                        ("name".into(), string("a-observed-generation")),
+                        ("comment".into(), string("observed-comment")),
+                        (
+                            "oidc_config".into(),
+                            Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([(
+                                "issuer".into(),
+                                string("observed-issuer"),
+                            )]))),
+                        ),
+                        ("identifier".into(), string("observed-id")),
+                    ]),
+                );
+                observed.partial_read = PartialReadMarker::new(
+                    PendingReRead::incomplete("computed missing from readback"),
+                    ["computed".to_string()].into(),
+                );
+                let present = observed.clone().with_identifier("provider-id");
+                for state in [
+                    None,
+                    Some(State::not_found(desired.id.clone())),
+                    Some(observed),
+                    Some(present),
+                ] {
+                    let has_observation = state.as_ref().is_some_and(|state| state.exists);
+                    let current = crate::resource::into_plan_input_current_map_from_states(
+                        state
+                            .map(|state| HashMap::from([(desired.id.clone(), state)]))
+                            .unwrap_or_default(),
+                        &SchemaRegistry::new(),
+                        &[],
+                    );
+                    let managed = [desired.clone()];
+                    let data_sources = DataSourceValues::empty();
+                    let remote = Default::default();
+                    let aliases = [WaitAliasSpec {
+                        binding: absolute_binding("ready"),
+                        target: absolute_binding("r"),
+                    }];
+                    let inputs = || LivePreApplyInputs {
+                        managed: &managed,
+                        compositions: &[],
+                        managed_current: &current,
+                        data_source_values: &data_sources,
+                        remote_bindings: &remote,
+                        wait_aliases: &aliases,
+                    };
+                    let main = ResolvedBindings::pre_apply_live(inputs());
+                    let actual = ResolvedBindings::post_observation_live(inputs());
+                    let mut expected = main.get("r").unwrap().clone();
+                    if generated && has_observation {
+                        expected
+                            .insert("name".into(), string("a-observed-generation").to_snapshot());
+                    }
+                    for binding in ["r", "ready"] {
+                        assert_same_binding_attributes(actual.get(binding).unwrap(), &expected);
+                        assert_eq!(actual.completeness(binding), main.completeness(binding));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plan_admitted_create_changes_only_recorded_prefix_keys() {
+        let string = |text: &str| Value::Concrete(ConcreteValue::String(text.into()));
+        for generated in [false, true] {
+            let mut desired = make_resource(
+                "r",
+                Some("r"),
+                vec![
+                    ("name", string("a-old")),
+                    ("comment", string("desired-comment")),
+                ],
+            );
+            if generated {
+                desired.prefixes.insert("name".into(), "a-".into());
+            }
+            let current = crate::resource::into_plan_input_current_map_from_states(
+                HashMap::from([(
+                    desired.id.clone(),
+                    State::existing(
+                        desired.id.clone(),
+                        HashMap::from([
+                            ("name".into(), string("a-old")),
+                            ("identifier".into(), string("old-id")),
+                        ]),
+                    )
+                    .with_identifier("old-provider-id"),
+                )]),
+                &SchemaRegistry::new(),
+                &[],
+            );
+            let mut create = desired.clone();
+            create.set_attr(
+                "name",
+                Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+                    crate::resource::PendingPrefixName::new("a-".into()),
+                ))),
+            );
+            create.set_attr("comment", string("admitted-comment"));
+            let mut plan = crate::plan::Plan::new();
+            plan.add(crate::effect::Effect::Create(
+                crate::resource::ResolvedResource::new(create.with_dependency_phase(())),
+            ));
+            let managed = [desired];
+            let mut bindings = ResolvedBindings::pre_apply_live(LivePreApplyInputs {
+                managed: &managed,
+                compositions: &[],
+                managed_current: &current,
+                data_source_values: &DataSourceValues::empty(),
+                remote_bindings: &Default::default(),
+                wait_aliases: &[],
+            });
+            let mut expected = bindings.get("r").unwrap().clone();
+            if generated {
+                expected.insert(
+                    "name".into(),
+                    Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+                        crate::resource::PendingPrefixName::new("a-".into()),
+                    )))
+                    .to_snapshot(),
+                );
+            }
+            bindings.apply_plan_stability(&managed, &current, &plan, &SchemaRegistry::new());
+            assert_same_binding_attributes(bindings.get("r").unwrap(), &expected);
+            assert_eq!(
+                bindings.get("r").unwrap()["identifier"],
+                string("old-id").to_snapshot()
+            );
+            assert_eq!(
+                bindings.get("r").unwrap()["comment"],
+                string("desired-comment").to_snapshot()
+            );
+            assert_eq!(
+                bindings.completeness("r"),
+                Some(&BindingCompleteness::Incomplete)
+            );
+        }
     }
 
     #[test]

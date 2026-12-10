@@ -7,7 +7,7 @@ use crate::schema::{
     PatternAttributeSchema, PatternAttributeType, PatternResourceSchema, PatternStructField,
 };
 
-use crate::explicit::ExplicitFields;
+use crate::explicit::{ExplicitFieldsView, ExplicitFieldsViewNode};
 use crate::provider::ReferenceScope;
 use crate::resource::{
     CanonicalEnumValue, ExpandedConcreteValue as ConcreteValue,
@@ -42,9 +42,10 @@ fn find_changed_attributes<'a, P: crate::resource::StateValueLeaf + 'a>(
     current: impl IntoIterator<Item = (&'a String, &'a crate::resource::Value<P>)>,
     saved: Option<&HashMap<String, Value>>,
     nested_write_only: &NestedWriteOnlyRecord,
-    prev_explicit: Option<&ExplicitFields>,
+    prev_explicit: Option<&ExplicitFieldsViewNode>,
     schema: Option<&ResourceSchema>,
 ) -> Vec<String> {
+    let prev_explicit = prev_explicit.map(|node| ExplicitFieldsView { node: node.clone() });
     let desired = desired
         .iter()
         .map(|(key, value)| (key.clone(), value.to_snapshot()))
@@ -69,7 +70,7 @@ fn find_changed_attributes<'a, P: crate::resource::StateValueLeaf + 'a>(
                     &current,
                     saved.as_ref(),
                     nested_write_only,
-                    prev_explicit,
+                    prev_explicit.as_ref(),
                     schema,
                     context,
                     &exact_comparison_context(),
@@ -98,14 +99,15 @@ fn diff_test<P: crate::resource::StateValueLeaf>(
     desired: &Resource,
     current: &crate::resource::State<P>,
     saved: Option<&BTreeMap<String, crate::resource::SnapshotValue>>,
-    prev_explicit: Option<&ExplicitFields>,
+    prev_explicit: Option<&ExplicitFieldsViewNode>,
     schema: Option<&ResourceSchema>,
 ) -> Diff {
+    let prev_explicit = prev_explicit.map(|node| ExplicitFieldsView { node: node.clone() });
     super::diff_test(
         desired,
         current,
         saved,
-        prev_explicit,
+        prev_explicit.as_ref(),
         schema,
         &super::exact_comparison_schema_for_tests(),
     )
@@ -1293,8 +1295,8 @@ fn top_level_non_empty_struct_transitions_to_and_from_empty_are_diffs() {
 
     let mut registry = SchemaRegistry::new();
     registry.insert("", schema.validate().expect("schema fixture must be valid"));
-    let explicit = ExplicitFields::Struct {
-        children: HashMap::from([("config".to_string(), ExplicitFields::Leaf)]),
+    let explicit = ExplicitFieldsViewNode::Struct {
+        children: HashMap::from([("config".to_string(), ExplicitFieldsViewNode::Leaf)]),
     };
     let plan_for = |desired_value: Value, current_value: Value| {
         let desired = Resource::new("Widget", "example").with_attribute("config", desired_value);
@@ -1319,7 +1321,12 @@ fn top_level_non_empty_struct_transitions_to_and_from_empty_are_diffs() {
             &HashMap::new(),
             &registry,
             &empty_lifted_saved_attrs(),
-            &HashMap::from([(id, explicit.clone())]),
+            &HashMap::from([(
+                id,
+                ExplicitFieldsView {
+                    node: explicit.clone(),
+                },
+            )]),
             &Orphans::new(),
             &[],
         )
@@ -2361,7 +2368,7 @@ fn key_should_enter_patch_saved_merge_preserves_unmanaged_nested_fields() {
             saved: Some(SavedAttr {
                 origins: None,
                 views: crate::resource::SavedValueViews::same(&saved.to_snapshot()),
-                authoring: &ExplicitFields::Unrecorded,
+                authoring: &ExplicitFieldsViewNode::Unrecorded,
             }),
             type_info: Some(TypedAttr {
                 attr_type: &attr_type,
@@ -3584,7 +3591,9 @@ fn carina3122_cloudfront_allowed_methods_set_is_no_change_via_pipeline() {
     // The carina-cli plan path passes `prev_explicit` built from the
     // desired resource so server-side defaults are projected out of
     // the state side before comparison. Model that here.
-    let prev_explicit = crate::explicit::build_from_resource(&resources[0]);
+    let prev_explicit = crate::explicit::ExplicitFieldsViewNode::from_desired(
+        crate::explicit::build_from_resource(&resources[0]),
+    );
 
     let current = states.into_values().next().unwrap();
     let current = match &current {
@@ -3737,7 +3746,9 @@ fn carina3122_cloudfront_allowed_methods_ordered_list_does_change_via_pipeline()
     states.insert(st.id.clone(), Current::from_state(st));
     canonicalize_states_with_schemas(&mut states, &registry);
 
-    let prev_explicit = crate::explicit::build_from_resource(&resources[0]);
+    let prev_explicit = crate::explicit::ExplicitFieldsViewNode::from_desired(
+        crate::explicit::build_from_resource(&resources[0]),
+    );
     let current = states.into_values().next().unwrap();
     let current = match &current {
         Current::Absent(state) => state.state(),
@@ -3814,7 +3825,9 @@ fn newly_authored_tags_diff(repository: &str, server_tag: bool) -> Diff {
             "hosted_zone_tags",
             Value::Concrete(ConcreteValue::List(vec![])),
         );
-    let explicit = crate::explicit::build_from_resource(&prior);
+    let explicit = crate::explicit::ExplicitFieldsViewNode::from_desired(
+        crate::explicit::build_from_resource(&prior),
+    );
     let saved = crate::test_support::snapshot_attributes(prior.attributes);
     let desired = Resource::new("test.HostedZone", "zone")
         .with_attribute("name", text("carina-rs.dev"))
@@ -3865,7 +3878,9 @@ fn newly_authored_nested_field_match_is_no_change() {
             text("active"),
         )]))),
     );
-    let explicit = crate::explicit::build_from_resource(&prior);
+    let explicit = crate::explicit::ExplicitFieldsViewNode::from_desired(
+        crate::explicit::build_from_resource(&prior),
+    );
     let saved = crate::test_support::snapshot_attributes(prior.attributes);
     let config = Value::Concrete(ConcreteValue::Map(IndexMap::from([
         ("mode".into(), text("active")),
@@ -3902,9 +3917,9 @@ fn newly_authored_nested_field_match_is_no_change() {
 
 #[test]
 fn newly_authored_legacy_rules_match_refreshed_current_is_no_change() {
-    let prior = ExplicitFields::List {
-        element: Box::new(ExplicitFields::Struct {
-            children: HashMap::from([("port".into(), ExplicitFields::Leaf)]),
+    let prior = ExplicitFieldsViewNode::List {
+        element: Box::new(ExplicitFieldsViewNode::Struct {
+            children: HashMap::from([("port".into(), ExplicitFieldsViewNode::Leaf)]),
         }),
     };
     let result = newly_authored_rules_diff(prior, false);
@@ -3913,9 +3928,9 @@ fn newly_authored_legacy_rules_match_refreshed_current_is_no_change() {
 
 #[test]
 fn newly_authored_unaligned_rules_match_refreshed_current_is_no_change() {
-    let prior = ExplicitFields::ListElements {
-        elements: vec![ExplicitFields::Struct {
-            children: HashMap::from([("port".into(), ExplicitFields::Leaf)]),
+    let prior = ExplicitFieldsViewNode::ListElements {
+        elements: vec![ExplicitFieldsViewNode::Struct {
+            children: HashMap::from([("port".into(), ExplicitFieldsViewNode::Leaf)]),
         }],
     };
     let result = newly_authored_rules_diff(prior, false);
@@ -3924,16 +3939,16 @@ fn newly_authored_unaligned_rules_match_refreshed_current_is_no_change() {
 
 #[test]
 fn newly_authored_legacy_rules_hide_server_added_fields() {
-    let prior = ExplicitFields::List {
-        element: Box::new(ExplicitFields::Struct {
-            children: HashMap::from([("port".into(), ExplicitFields::Leaf)]),
+    let prior = ExplicitFieldsViewNode::List {
+        element: Box::new(ExplicitFieldsViewNode::Struct {
+            children: HashMap::from([("port".into(), ExplicitFieldsViewNode::Leaf)]),
         }),
     };
     let result = newly_authored_rules_diff(prior, true);
     assert!(matches!(result, Diff::NoChange(_)), "got {result:?}");
 }
 
-fn newly_authored_rules_diff(prior_rules: ExplicitFields, server_added: bool) -> Diff {
+fn newly_authored_rules_diff(prior_rules: ExplicitFieldsViewNode, server_added: bool) -> Diff {
     use crate::schema::{
         CompiledAttributeSchema as AttributeSchema, CompiledStructField as StructField,
     };
@@ -3971,7 +3986,7 @@ fn newly_authored_rules_diff(prior_rules: ExplicitFields, server_added: bool) ->
         HashMap::from([("rules".into(), rules(true, server_added))]),
     );
     let saved = crate::test_support::snapshot_attributes([("rules".into(), rules(false, false))]);
-    let explicit = ExplicitFields::Struct {
+    let explicit = ExplicitFieldsViewNode::Struct {
         children: HashMap::from([("rules".into(), prior_rules)]),
     };
     let schema = ResourceSchema::new("test.Listener").attribute(
@@ -4029,11 +4044,14 @@ fn opaque_prior_list_fallback_keeps_description_drift_visible() {
         "rules".into(),
         Value::Concrete(ConcreteValue::List(vec![rule(80, None)])),
     )]);
-    let explicit = ExplicitFields::Struct {
+    let explicit = ExplicitFieldsViewNode::Struct {
         children: HashMap::from([(
             "rules".into(),
-            ExplicitFields::ListElements {
-                elements: vec![ExplicitFields::Unrecorded, ExplicitFields::Unrecorded],
+            ExplicitFieldsViewNode::ListElements {
+                elements: vec![
+                    ExplicitFieldsViewNode::Unrecorded,
+                    ExplicitFieldsViewNode::Unrecorded,
+                ],
             },
         )]),
     };
@@ -4096,24 +4114,24 @@ fn nested_aligned_rules_diff(description: Option<&str>) -> Diff {
         "rules".into(),
         outer(vec![rule(8080, None), rule(8443, None)]),
     )]);
-    let explicit = ExplicitFields::Struct {
+    let explicit = ExplicitFieldsViewNode::Struct {
         children: HashMap::from([(
             "rules".into(),
-            ExplicitFields::ListElements {
-                elements: vec![ExplicitFields::Struct {
+            ExplicitFieldsViewNode::ListElements {
+                elements: vec![ExplicitFieldsViewNode::Struct {
                     children: HashMap::from([
-                        ("port".into(), ExplicitFields::Leaf),
+                        ("port".into(), ExplicitFieldsViewNode::Leaf),
                         (
                             "nested".into(),
-                            ExplicitFields::ListElements {
+                            ExplicitFieldsViewNode::ListElements {
                                 elements: vec![
-                                    ExplicitFields::Struct {
+                                    ExplicitFieldsViewNode::Struct {
                                         children: HashMap::from([(
                                             "port".into(),
-                                            ExplicitFields::Leaf,
+                                            ExplicitFieldsViewNode::Leaf,
                                         )]),
                                     },
-                                    ExplicitFields::Unrecorded,
+                                    ExplicitFieldsViewNode::Unrecorded,
                                 ],
                             },
                         ),
@@ -4177,13 +4195,13 @@ fn paired_rule_descriptions_diff(description: &str) -> Diff {
         "rules".into(),
         Value::Concrete(ConcreteValue::List(vec![rule(80, None), rule(443, None)])),
     )]);
-    let element = ExplicitFields::Struct {
-        children: HashMap::from([("port".into(), ExplicitFields::Leaf)]),
+    let element = ExplicitFieldsViewNode::Struct {
+        children: HashMap::from([("port".into(), ExplicitFieldsViewNode::Leaf)]),
     };
-    let explicit = ExplicitFields::Struct {
+    let explicit = ExplicitFieldsViewNode::Struct {
         children: HashMap::from([(
             "rules".into(),
-            ExplicitFields::ListElements {
+            ExplicitFieldsViewNode::ListElements {
                 elements: vec![element.clone(), element],
             },
         )]),
@@ -4196,13 +4214,13 @@ fn paired_rule_descriptions_diff(description: &str) -> Diff {
 fn find_changed_attributes_unrecorded_prev_explicit_is_no_change_when_values_match() {
     // carina#3280: a legacy state row whose authoring record was
     // destroyed by an older for-loop expansion path is signalled by
-    // `ExplicitFields::Unrecorded` (emitted by the legacy-state
+    // `ExplicitFieldsViewNode::Unrecorded` (emitted by the legacy-state
     // migration). The projection
     // must pass `current` through unchanged so the equality loop can
     // compare against `desired` directly — otherwise every attribute
     // gets flagged as changed and the plan surfaces a spurious
     // `forces replacement` for each one.
-    use crate::explicit::ExplicitFields;
+    use crate::explicit::ExplicitFieldsViewNode;
     use std::collections::HashMap;
 
     let desired: HashMap<String, Value> = HashMap::from([
@@ -4216,7 +4234,7 @@ fn find_changed_attributes_unrecorded_prev_explicit_is_no_change_when_values_mat
         ),
     ]);
     let current = desired.clone();
-    let prev_explicit = ExplicitFields::Unrecorded;
+    let prev_explicit = ExplicitFieldsViewNode::Unrecorded;
     let changed = find_changed_attributes(
         &desired,
         &current,
@@ -4239,7 +4257,7 @@ fn find_changed_attributes_unrecorded_prev_explicit_still_detects_real_drift() {
     // record the projection passes `current` through unchanged, so a
     // genuine value mismatch between `desired` and `current` must
     // still surface.
-    use crate::explicit::ExplicitFields;
+    use crate::explicit::ExplicitFieldsViewNode;
     use std::collections::HashMap;
 
     let desired: HashMap<String, Value> = HashMap::from([(
@@ -4250,7 +4268,7 @@ fn find_changed_attributes_unrecorded_prev_explicit_still_detects_real_drift() {
         "principal_type".to_string(),
         Value::Concrete(ConcreteValue::String("USER".into())),
     )]);
-    let prev_explicit = ExplicitFields::Unrecorded;
+    let prev_explicit = ExplicitFieldsViewNode::Unrecorded;
     let changed = find_changed_attributes(
         &desired,
         &current,
@@ -4274,11 +4292,11 @@ fn find_changed_attributes_keeps_legacy_unrecorded_list_element_still_in_desired
     let desired = HashMap::from([("route_table_ids".to_string(), route_table_ids.clone())]);
     let current = desired.clone();
     let saved = desired.clone();
-    let prev_explicit = ExplicitFields::Struct {
+    let prev_explicit = ExplicitFieldsViewNode::Struct {
         children: HashMap::from([(
             "route_table_ids".to_string(),
-            ExplicitFields::ListElements {
-                elements: vec![ExplicitFields::Unrecorded],
+            ExplicitFieldsViewNode::ListElements {
+                elements: vec![ExplicitFieldsViewNode::Unrecorded],
             },
         )]),
     };
@@ -4309,14 +4327,14 @@ fn find_changed_attributes_keeps_nested_legacy_unrecorded_list_element_in_desire
     let desired = HashMap::from([("network".to_string(), network)]);
     let current = desired.clone();
     let saved = desired.clone();
-    let prev_explicit = ExplicitFields::Struct {
+    let prev_explicit = ExplicitFieldsViewNode::Struct {
         children: HashMap::from([(
             "network".to_string(),
-            ExplicitFields::Struct {
+            ExplicitFieldsViewNode::Struct {
                 children: HashMap::from([(
                     "route_table_ids".to_string(),
-                    ExplicitFields::ListElements {
-                        elements: vec![ExplicitFields::Unrecorded],
+                    ExplicitFieldsViewNode::ListElements {
+                        elements: vec![ExplicitFieldsViewNode::Unrecorded],
                     },
                 )]),
             },

@@ -544,11 +544,21 @@ impl AcceptedRequest {
         &self.sent_attributes
     }
 
-    /// Desired values and sent-attribute membership retained by the prepared write.
+    /// Desired values, sent membership, and removals from the same accepted write.
     pub fn sent_desired_attributes(&self) -> SentDesiredAttributes<'_> {
+        let (kind, removed) = match &self.kind {
+            AcceptedRequestKind::Create => {
+                (crate::provider::SentDesiredKind::Create, BTreeSet::new())
+            }
+            AcceptedRequestKind::Update { removed, .. } => {
+                (crate::provider::SentDesiredKind::Update, removed.clone())
+            }
+        };
         SentDesiredAttributes::new(
             self.resolved_desired_attributes.values().iter(),
             self.sent_attributes.clone(),
+            removed,
+            kind,
         )
     }
 
@@ -1660,8 +1670,6 @@ pub struct ExecutionResult<S = ModuleSource> {
     pub runtime_synthesized_resources: Vec<ResolvedResource<S>>,
     pub replacement_writeback: Vec<crate::replacement::ReplacementWriteback>,
     pub successfully_deleted: HashSet<DeletedInstanceKey>,
-    pub permanent_name_overrides:
-        HashMap<ResourceId, HashMap<String, crate::name_override::NameOverride>>,
     pub managed_current: HashMap<ResourceId, Current>,
     pub data_source_states: HashMap<ResourceId, State>,
     pub bindings: ResolvedBindings,
@@ -1681,7 +1689,6 @@ impl<S> ExecutionResult<S> {
             runtime_synthesized_resources: Vec::new(),
             replacement_writeback: Vec::new(),
             successfully_deleted: HashSet::new(),
-            permanent_name_overrides: HashMap::new(),
             managed_current: HashMap::new(),
             data_source_states: HashMap::new(),
             bindings: ResolvedBindings::default(),
@@ -1718,8 +1725,6 @@ pub(super) struct ExecutionResultFields<S = ModuleSource> {
     pub(super) runtime_synthesized_resources: Vec<ResolvedResource<S>>,
     pub(super) replacement_writeback: Vec<crate::replacement::ReplacementWriteback>,
     pub(super) successfully_deleted: HashSet<DeletedInstanceKey>,
-    pub(super) permanent_name_overrides:
-        HashMap<ResourceId, HashMap<String, crate::name_override::NameOverride>>,
     pub(super) managed_current: HashMap<ResourceId, Current>,
     pub(super) data_source_states: HashMap<ResourceId, State>,
     pub(super) bindings: ResolvedBindings,
@@ -1745,7 +1750,6 @@ impl<S> ExecutionResultFields<S> {
             runtime_synthesized_resources,
             replacement_writeback,
             successfully_deleted,
-            permanent_name_overrides,
             managed_current,
             data_source_states,
             bindings,
@@ -1762,7 +1766,6 @@ impl<S> ExecutionResultFields<S> {
             runtime_synthesized_resources,
             replacement_writeback,
             successfully_deleted,
-            permanent_name_overrides,
             managed_current,
             data_source_states,
             bindings,
@@ -1793,7 +1796,6 @@ impl<S: Clone> ExecutionAccumulator<S> {
             runtime_synthesized_resources,
             replacement_writeback,
             successfully_deleted,
-            permanent_name_overrides,
             managed_current,
             data_source_states,
             bindings,
@@ -1815,7 +1817,6 @@ impl<S: Clone> ExecutionAccumulator<S> {
                 runtime_synthesized_resources,
                 replacement_writeback,
                 successfully_deleted,
-                permanent_name_overrides,
                 managed_current,
                 data_source_states,
                 bindings,
@@ -1852,19 +1853,6 @@ impl<S: Clone> ExecutionAccumulator<S> {
         // Admission describes future work. Include its metadata in subsequent
         // checkpoints without publishing a checkpoint before execution progresses.
         self.fields.replacement_writeback = admitted.writeback().to_vec();
-        for (id, name) in admitted.temporary_names() {
-            self.fields
-                .permanent_name_overrides
-                .entry(id.clone())
-                .or_default()
-                .insert(
-                    name.attribute.clone(),
-                    crate::name_override::NameOverride {
-                        temp_value: name.temporary_value.clone(),
-                        original_value: Some(name.original_value.clone()),
-                    },
-                );
-        }
     }
 
     pub(super) fn insert_published(&mut self, id: ResourceId, applied: Applied, state: &State) {
@@ -2026,15 +2014,6 @@ pub enum ExecutionEvent<'a, S = ModuleSource> {
         id: &'a ResourceId,
     },
     CascadeUpdateFailed {
-        id: &'a ResourceId,
-        error: &'a str,
-    },
-    RenameSucceeded {
-        id: &'a ResourceId,
-        from: &'a str,
-        to: &'a str,
-    },
-    RenameFailed {
         id: &'a ResourceId,
         error: &'a str,
     },

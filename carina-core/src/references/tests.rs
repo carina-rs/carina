@@ -375,7 +375,7 @@ impl Fixture {
     fn plan_with_explicit(
         &self,
         references: &ResolvedReferences,
-        explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+        explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     ) -> crate::differ::PlanComparisonResult<crate::plan::Plan> {
         crate::differ::create_plan(
             &self.desired,
@@ -590,6 +590,12 @@ async fn round5_cascade_unordered_list_with_resource_ref_records_its_own_pairs()
         .unwrap(),
         &crate::data_source_value::DataSourceValues::empty(),
     );
+    let desired = crate::name_override::NameOverrideAdmitted::admit(
+        desired,
+        &HashMap::<ResourceId, HashMap<String, crate::name_override::NameOverride>>::new(),
+    )
+    .unwrap()
+    .0;
     let mut preparation = ReferencePreparation::default();
     let prepared = preparation
         .plan_with_cascades(
@@ -2135,7 +2141,9 @@ async fn unordered_list_index_ignore_precedes_projection_pairing_and_saved_merge
     fixture.desired = vec![ResolvedResource::new(resource)];
     let explicit = HashMap::from([(
         fixture.desired[0].id.clone(),
-        crate::explicit::build_from_resource(fixture.desired[0].as_resource()),
+        crate::explicit::ExplicitFieldsView::from_desired(crate::explicit::build_from_resource(
+            fixture.desired[0].as_resource(),
+        )),
     )]);
     let references = fixture.prepare().await.unwrap();
     let plan = fixture.plan_with_explicit(&references, &explicit).unwrap();
@@ -2435,7 +2443,7 @@ async fn apply_concrete_plan_reference_reresolves_without_widening_equivalent_pa
 
 #[tokio::test]
 async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn() {
-    use crate::explicit::ExplicitFields;
+    use crate::explicit::ExplicitFieldsViewNode;
     use crate::schema::{AttributeType, StructField};
     let mut fixture = Fixture::new(
         string("unused"),
@@ -2496,7 +2504,7 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
                 &crate::test_support::available_attributes(
                     fixture.saved.get(&fixture.desired[0].id).unwrap().clone(),
                 ),
-                &prior,
+                &crate::explicit::StoredExplicit::from_decoded_records(prior.clone(), None),
                 &match fixture.current[&fixture.desired[0].id].current() {
                     Current::Present(current) => crate::test_support::available_attributes(
                         current.state().attributes.clone(),
@@ -2508,14 +2516,15 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
             )
         })
         .expect("authoring comparison must succeed");
-    let ExplicitFields::Struct { children } = carried else {
+    let carried = carried.view();
+    let ExplicitFieldsViewNode::Struct { children } = carried.node else {
         panic!("resource authoring")
     };
-    let ExplicitFields::ListElements { elements } = &children["key"] else {
+    let ExplicitFieldsViewNode::ListElements { elements } = &children["key"] else {
         panic!("list authoring")
     };
     assert!(
-        matches!(&elements[0], ExplicitFields::Struct { children }
+        matches!(&elements[0], ExplicitFieldsViewNode::Struct { children }
         if children.contains_key("reference") && !children.contains_key("provider_default")),
         "{elements:?}"
     );
@@ -2528,7 +2537,7 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
                 &crate::test_support::available_attributes(
                     fixture.saved.get(&fixture.desired[0].id).unwrap().clone(),
                 ),
-                &prior,
+                &crate::explicit::StoredExplicit::from_decoded_records(prior.clone(), None),
                 &match fixture.current[&fixture.desired[0].id].current() {
                     Current::Present(current) => crate::test_support::available_attributes(
                         current.state().attributes.clone(),
@@ -2540,14 +2549,15 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
             )
         })
         .expect("authoring comparison must succeed");
-    let ExplicitFields::Struct { children } = fallback else {
+    let fallback = fallback.view();
+    let ExplicitFieldsViewNode::Struct { children } = fallback.node else {
         panic!("resource authoring")
     };
-    let ExplicitFields::List { element } = &children["key"] else {
+    let ExplicitFieldsViewNode::List { element } = &children["key"] else {
         panic!("missing evidence requires field union")
     };
     assert!(
-        matches!(element.as_ref(), ExplicitFields::Struct { children } if children.contains_key("reference") && !children.contains_key("provider_default"))
+        matches!(element.as_ref(), ExplicitFieldsViewNode::Struct { children } if children.contains_key("reference") && !children.contains_key("provider_default"))
     );
     assert_eq!(
         fixture.calls.lock().unwrap().len(),
@@ -3205,7 +3215,9 @@ async fn round4_historical_list_pairing_uses_only_unmatched_reference_values() {
     );
     let explicit = HashMap::from([(
         fixture.desired[0].id.clone(),
-        crate::explicit::build_from_resource(fixture.desired[0].as_resource()),
+        crate::explicit::ExplicitFieldsView::from_desired(crate::explicit::build_from_resource(
+            fixture.desired[0].as_resource(),
+        )),
     )]);
     let rows = crate::detail_rows::build_detail_rows_by_instance(
         &plan.effects()[0],
@@ -3757,20 +3769,24 @@ async fn round5_projected_list_notes_keep_the_current_operand_origin() {
     reset_values(&mut fixture, desired, current.clone(), current);
     let explicit = HashMap::from([(
         fixture.desired[0].id.clone(),
-        crate::explicit::ExplicitFields::Struct {
-            children: HashMap::from([(
-                "key".into(),
-                crate::explicit::ExplicitFields::ListElements {
-                    elements: vec![
-                        crate::explicit::ExplicitFields::Unrecorded,
-                        crate::explicit::build_from_value(&round5_entry(
-                            "alias/deleted",
-                            "user",
-                            string("same"),
-                        )),
-                    ],
-                },
-            )]),
+        crate::explicit::ExplicitFieldsView {
+            node: crate::explicit::ExplicitFieldsViewNode::Struct {
+                children: HashMap::from([(
+                    "key".into(),
+                    crate::explicit::ExplicitFieldsViewNode::ListElements {
+                        elements: vec![
+                            crate::explicit::ExplicitFieldsViewNode::Unrecorded,
+                            crate::explicit::ExplicitFieldsViewNode::from_desired(
+                                crate::explicit::build_from_value(&round5_entry(
+                                    "alias/deleted",
+                                    "user",
+                                    string("same"),
+                                )),
+                            ),
+                        ],
+                    },
+                )]),
+            },
         },
     )]);
     let prepared = ReferencePreparation::default()
@@ -3937,7 +3953,9 @@ async fn round5_projected_write_only_reference_is_still_a_desired_operand() {
     .lift(&fixture.registry);
     let explicit = HashMap::from([(
         id,
-        crate::explicit::build_from_resource(fixture.desired[0].as_resource()),
+        crate::explicit::ExplicitFieldsView::from_desired(crate::explicit::build_from_resource(
+            fixture.desired[0].as_resource(),
+        )),
     )]);
     let error = ReferencePreparation::default()
         .plan(

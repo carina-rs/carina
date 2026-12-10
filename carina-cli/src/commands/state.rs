@@ -2075,7 +2075,7 @@ pub(crate) async fn run_state_refresh_locked(
             ctx.schemas(),
             &sorted_resources,
         );
-        let export_bindings = carina_core::binding_index::ResolvedBindings::pre_apply_live(
+        let export_bindings = carina_core::binding_index::ResolvedBindings::post_observation_live(
             carina_core::binding_index::LivePreApplyInputs {
                 managed: &sorted_resources,
                 compositions: &parsed.compositions,
@@ -2656,10 +2656,11 @@ fn deposed_saved_attrs(target: &DeposedRefreshTarget) -> RawSavedAttrs {
 /// display any changes, and update the state file accordingly.
 ///
 /// When `resource` is `Some`, current desired metadata such as directives and
-/// dependencies is rebuilt. Authoring for desired keys is realigned to the
-/// fresh values, while live pending removals at any authored depth are carried
-/// from the prior record. Ambiguous list-element removals remain whole-value
-/// comparisons rather than being assigned to guessed elements.
+/// dependencies is rebuilt. Authoring keeps the prior authored paths that the
+/// config still sets, plus config paths whose fresh value already equals the
+/// config. Pending removals stay while the fresh read still holds them or the
+/// config value at that position is not yet known. A removal inside a list is
+/// retried by comparing the whole list rather than a guessed element.
 /// When `None`, the existing orphan row keeps every host-owned field and only
 /// its provider-observed state is replaced.
 ///
@@ -2932,6 +2933,7 @@ fn diff_display_update_resource(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::StoredAuthoringAssertions;
     mod retained_secret_measurements;
 
     use carina_core::provider::{Provider, ProviderNormalizer};
@@ -5711,7 +5713,7 @@ mod tests {
             return;
         }
 
-        let found = StateFile::CURRENT_VERSION - 1;
+        let found = 20;
         let mut state = serde_json::to_value(load_fixture_state()).unwrap();
         state["version"] = json!(found);
         let contents = state.to_string();
@@ -5722,7 +5724,7 @@ mod tests {
                 Err(BackendError::StateVersionTooOld {
                     found: actual_found,
                     supported,
-                }) if *actual_found == found && *supported == StateFile::CURRENT_VERSION
+                }) if *actual_found == found && *supported == 21
             ),
             "completion must preserve the typed old-version classification"
         );
@@ -6566,12 +6568,15 @@ mod tests {
             crate::test_support::persisted([ResolvedResourceId::with_provider_identity(
                 "awscc", "ec2.Vpc", "vpc", None,
             )]);
-        row.explicit = carina_core::explicit::ExplicitFields::Struct {
-            children: HashMap::from([(
-                "cidr_block".to_string(),
-                carina_core::explicit::ExplicitFields::Leaf,
-            )]),
-        };
+        row.set_stored_explicit_for_test(crate::test_support::stored_authoring_fixture(
+            carina_core::explicit::ExplicitFields::Struct {
+                children: HashMap::from([(
+                    "cidr_block".to_string(),
+                    carina_core::explicit::ExplicitFields::Leaf,
+                )]),
+            },
+            None,
+        ));
         row = crate::fixture_resource_state_metadata(row, Some(vec!["token".to_string()]), None);
         let deposed_key = deposed_key("prior-generation");
         row.deposed.push(deposed_instance(
@@ -6652,7 +6657,7 @@ mod tests {
             std::collections::BTreeMap::from([("name".to_string(), "prod-".to_string())])
         );
         assert!(matches!(
-            &refreshed.explicit,
+            &refreshed.stored_explicit_for_test().authored_for_assertion(),
             carina_core::explicit::ExplicitFields::Struct { children }
                 if children.contains_key("cidr_block")
         ));
@@ -6823,7 +6828,10 @@ mod tests {
         ));
         let mut prior = ResourceState::try_applied("ec2.InternetGateway", "igw", "mock", "igw-id")
             .expect("fixture identifier is non-empty");
-        prior.explicit = ExplicitFields::Unrecorded;
+        prior.set_stored_explicit_for_test(crate::test_support::stored_authoring_fixture(
+            ExplicitFields::Unrecorded,
+            None,
+        ));
         let mut state = StateFile::new();
         state
             .upsert_resource(prior)
@@ -6865,7 +6873,7 @@ mod tests {
             .find_resource_for_id(&id)
             .expect("refreshed IGW row must remain");
         assert_eq!(
-            row.explicit,
+            row.stored_explicit_for_test().authored_for_assertion(),
             ExplicitFields::Struct {
                 children: HashMap::new()
             },
@@ -6877,7 +6885,7 @@ mod tests {
                 &desired,
                 &fresh,
                 &saved,
-                Some(&row.explicit),
+                Some(&row.explicit_view()),
                 schemas
                     .get_for(&desired)
                     .map(|schema| schema.schema().as_schema()),
@@ -6890,7 +6898,7 @@ mod tests {
     }
 
     #[test]
-    fn current_refresh_keeps_prior_authored_tags_when_desired_has_removed_them() {
+    fn current_refresh_records_removed_tags_as_pending_removal() {
         let color_mode = crate::output_style::ColorMode::Plain;
         use carina_core::differ::{Diff, diff_for_test as diff};
         use carina_core::explicit::ExplicitFields;
@@ -6918,7 +6926,10 @@ mod tests {
                 ),
             ]),
         };
-        prior.explicit = prior_explicit.clone();
+        prior.set_stored_explicit_for_test(crate::test_support::stored_authoring_fixture(
+            prior_explicit.clone(),
+            None,
+        ));
         let mut state = StateFile::new();
         state
             .upsert_resource(prior)
@@ -6967,9 +6978,18 @@ mod tests {
         let row = state
             .find_resource_for_id(&id)
             .expect("refreshed IGW row must remain");
+        let stored = row.stored_explicit_for_test();
         assert_eq!(
-            row.explicit, prior_explicit,
-            "refresh must not record an unapplied removal as authored state"
+            stored.authored_for_assertion(),
+            ExplicitFields::Struct {
+                children: HashMap::from([("name".to_string(), ExplicitFields::Leaf)]),
+            },
+            "refresh must retain only prior-authored fields still in config"
+        );
+        assert_eq!(
+            serde_json::to_value(stored.pending_for_assertion()).unwrap(),
+            json!([["tags"]]),
+            "refresh must record the removed tags path as a pending removal"
         );
         let saved = state.build_saved_attrs().lift(&schemas);
         let Diff::Update {
@@ -6978,7 +6998,7 @@ mod tests {
             &desired,
             &fresh,
             &saved,
-            Some(&row.explicit),
+            Some(&row.explicit_view()),
             schemas
                 .get_for(&desired)
                 .map(|schema| schema.schema().as_schema()),
@@ -7037,7 +7057,7 @@ mod tests {
             &desired,
             &provider_state,
             &prior_saved,
-            Some(&prior.explicit),
+            Some(&prior.explicit_view()),
             None,
             &carina_core::differ::exact_comparison_schema_for_tests(),
             &carina_core::references::prepare_empty_for_tests(),
@@ -7083,7 +7103,10 @@ mod tests {
         let refreshed = refreshed_state
             .find_resource_for_id(&id)
             .expect("refreshed row should remain");
-        let explicit = refreshed.explicit.clone();
+        let explicit = refreshed
+            .stored_explicit_for_test()
+            .authored_for_assertion();
+        let view = refreshed.explicit_view();
         let saved = refreshed_state
             .build_saved_attrs()
             .lift(&SchemaRegistry::new());
@@ -7092,7 +7115,7 @@ mod tests {
                 &desired,
                 &provider_state,
                 &saved,
-                Some(&explicit),
+                Some(&view),
                 None,
                 &carina_core::differ::exact_comparison_schema_for_tests(),
                 &carina_core::references::prepare_empty_for_tests(),

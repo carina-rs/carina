@@ -83,7 +83,6 @@ impl ModuleTemplate {
             configuration: crate::identifier::canonicalize_file_prefixes(
                 self.parsed.clone(),
                 schemas,
-                crate::identifier::SuffixSource::Preview,
             )
             .judge(
                 context,

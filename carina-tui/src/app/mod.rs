@@ -6,7 +6,7 @@ use carina_core::classified_plan::{ClassifiedPlan, PlanAction, PlanActions};
 use carina_core::detail_rows::{
     DetailLevel, DetailRow, HistoricalDisplayAttributes, OtherChanges, PlanDisplay,
 };
-use carina_core::explicit::ExplicitFields;
+use carina_core::explicit::ExplicitFieldsView;
 #[cfg(test)]
 use carina_core::plan::Plan;
 use carina_core::plan::{PlanSummary, ReplaceDisplayInfo};
@@ -128,7 +128,7 @@ impl App {
         plan: &ClassifiedPlan,
         schemas: &SchemaRegistry,
         historical_display: &HistoricalDisplayAttributes,
-        prev_explicit: Option<&HashMap<ResourceId, ExplicitFields>>,
+        prev_explicit: Option<&HashMap<ResourceId, ExplicitFieldsView>>,
         provider: &ProviderRouter,
         comparisons: carina_core::detail_rows::DetailComparisons<'_>,
         other_changes: OtherChanges,
@@ -144,7 +144,7 @@ impl App {
     pub fn from_display<S: Clone, V: carina_core::resource::PlanValueKind>(
         display: PlanDisplay<'_, S, V>,
         schemas: &SchemaRegistry,
-        prev_explicit: Option<&HashMap<ResourceId, ExplicitFields>>,
+        prev_explicit: Option<&HashMap<ResourceId, ExplicitFieldsView>>,
         provider: &ProviderRouter,
     ) -> HostResult<Self> {
         let show_completed_reads = display.has_changes();
@@ -926,7 +926,7 @@ fn effect_to_node<S: Clone, V: carina_core::resource::PlanValueKind>(
     index: usize,
     schemas: &SchemaRegistry,
     replacement_info: Option<ReplaceDisplayInfo<'_>>,
-    prev_explicit: Option<&HashMap<ResourceId, ExplicitFields>>,
+    prev_explicit: Option<&HashMap<ResourceId, ExplicitFieldsView>>,
     provider: &ProviderRouter,
 ) -> HostResult<TreeNode> {
     let mut detail_rows = display

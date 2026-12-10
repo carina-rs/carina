@@ -168,12 +168,12 @@ use crate::commands::split_validation_message;
 use crate::error::AppError;
 use crate::module_walk::ModuleWalk;
 
-mod override_aware;
+mod resource_views;
 
-pub(crate) use override_aware::ParserCanonicalResourcePair;
-pub use override_aware::{
-    CanonicalResourceIdentityError, CanonicalResourcePair, OverrideAwareResources,
-    RebuildBindingsInputs, ResolvedResourceOriginIndexError,
+pub(crate) use resource_views::ParserCanonicalResourcePair;
+pub use resource_views::{
+    CanonicalResourceIdentityError, CanonicalResourcePair, RebuildBindingsInputs,
+    ResolvedResourceOriginIndexError, ResolvedResourceViews,
 };
 
 #[derive(Debug)]
@@ -405,7 +405,7 @@ pub(crate) async fn prepare_plan_outcome(
     state_file: &carina_state::ObservedStateFile,
     schemas: &SchemaRegistry,
     input_types: &carina_core::input_rules::InputTypeContext,
-    explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     provider: &ProviderRouter,
 ) -> Result<PlanOutcome, AppError> {
     let plan = match plan.check_inputs_with_types(schemas, managed_current, input_types) {
@@ -479,6 +479,7 @@ pub(crate) async fn prepare_plan_outcome(
 /// ```
 pub struct PlanContext {
     pub(crate) plan: PlanOutcome,
+    pub(crate) name_override_cleanup: carina_core::name_override::NameOverrideCleanup,
     pub provider: ProviderRouter,
     /// Evaluated desired resources after the identity-resolution boundary.
     pub sorted_resources: Vec<ResolvedResource>,
@@ -506,7 +507,7 @@ pub struct PlanContext {
     /// Per-resource user-authoring trees lifted from the saved state.
     /// Forwarded to the display layer so server-side default fields the
     /// user never wrote do not surface in plan output (refs awscc#206).
-    pub prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    pub prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     /// Deferred-for loops still unresolved after the post-refresh
     /// expansion (carina#3132). The iterable is genuinely unknowable at
     /// plan time (e.g. depends on a not-yet-created resource); the loop
@@ -2854,10 +2855,6 @@ impl ValidatedConfig<ExpandedInferredFile> {
                 &state_blocks.claims,
             );
         }
-        crate::commands::shared::state_writeback::apply_name_overrides(
-            &mut resources.resources,
-            state_file,
-        );
         state_blocks
     }
 }
@@ -4035,11 +4032,7 @@ pub(crate) fn resolve_file_names_with_ctx<
         .err()
         .map(block_name_errors)
         .unwrap_or_default();
-    let canonical = carina_core::identifier::canonicalize_file_prefixes(
-        parsed,
-        ctx.schemas(),
-        carina_core::identifier::SuffixSource::Random,
-    );
+    let canonical = carina_core::identifier::canonicalize_file_prefixes(parsed, ctx.schemas());
     errors.extend(
         canonical
             .rejections()
@@ -4596,7 +4589,7 @@ fn detect_anonymous_to_named_moves_to_fixed_point(
 }
 
 pub(crate) struct LateAnonymousIdentityInputs<'a, 'd> {
-    pub resources: &'a mut OverrideAwareResources,
+    pub resources: &'a mut ResolvedResourceViews,
     pub deferred_for: &'d carina_core::parser::ResolvedDeferredForExpressions,
     pub addressed: &'a mut AddressedState,
     pub data_sources: &'a [DataSource],
@@ -5279,7 +5272,7 @@ impl<'a> PlanPreprocessor<'a> {
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare(
         &self,
-        resources: &mut OverrideAwareResources,
+        resources: &mut ResolvedResourceViews,
         resource_origins: &[Resource],
         module_gate: &carina_core::executor::ModuleConstraintGate,
         managed_current: &mut HashMap<ResourceId, Current>,
@@ -6083,7 +6076,7 @@ pub(crate) struct AddressedState {
     managed_current: HashMap<ResourceId, Current>,
     orphans: Orphans,
     saved_attrs: LiftedSavedAttrs,
-    prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     moved_pairs: ResolvedMovePairs,
 }
 
@@ -6126,8 +6119,6 @@ pub(crate) struct ProjectedStateRead<'state> {
     state_file: Option<&'state StateFile>,
     source_by_target: HashMap<ResourceId, ResolvedResourceId>,
     target_by_source: HashMap<ResourceId, ResolvedResourceId>,
-    #[cfg(test)]
-    name_override_source: Option<&'state dyn NameOverrideSource>,
 }
 
 impl<'state> ProjectedStateRead<'state> {
@@ -6140,7 +6131,7 @@ impl<'state> ProjectedStateRead<'state> {
         )
     }
 
-    fn from_pairs(
+    pub(crate) fn from_pairs(
         state_file: Option<&'state StateFile>,
         moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
     ) -> Self {
@@ -6171,24 +6162,12 @@ impl<'state> ProjectedStateRead<'state> {
             state_file,
             source_by_target,
             target_by_source,
-            #[cfg(test)]
-            name_override_source: None,
         }
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn for_test_unmoved(state_file: Option<&'state StateFile>) -> Self {
-        Self::from_pairs(state_file, &[])
     }
 
     #[cfg(test)]
-    fn for_test_name_overrides(source: &'state dyn NameOverrideSource) -> Self {
-        Self {
-            state_file: None,
-            source_by_target: HashMap::new(),
-            target_by_source: HashMap::new(),
-            name_override_source: Some(source),
-        }
+    pub(crate) fn for_test_unmoved(state_file: Option<&'state StateFile>) -> Self {
+        Self::from_pairs(state_file, &[])
     }
 
     fn source_for<'a>(&'a self, desired: &'a ResourceId) -> &'a ResourceId {
@@ -6269,14 +6248,14 @@ impl<'state> ProjectedStateRead<'state> {
 }
 
 impl NameOverrideSource for ProjectedStateRead<'_> {
+    fn name_override_origin(&self, resource_id: &ResourceId) -> ResourceId {
+        self.source_for(resource_id).clone()
+    }
+
     fn name_overrides_for(
         &self,
         resource_id: &ResourceId,
     ) -> Option<&HashMap<String, NameOverride>> {
-        #[cfg(test)]
-        if let Some(source) = self.name_override_source {
-            return source.name_overrides_for(resource_id);
-        }
         self.state_file?
             .name_overrides_for(self.source_for(resource_id))
     }
@@ -6412,7 +6391,7 @@ pub struct DeferredForExpansionPrelude<'state> {
     state_file: &'state Option<StateFile>,
     sorted_resources: Vec<Resource>,
     saved_attrs: LiftedSavedAttrs,
-    prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     wait_aliases: Vec<WaitAliasSpec>,
 }
 
@@ -6566,7 +6545,7 @@ impl<'state> DeferredForExpansionPrelude<'state> {
         &self.saved_attrs
     }
 
-    pub fn prev_explicit(&self) -> &HashMap<ResourceId, carina_core::explicit::ExplicitFields> {
+    pub fn prev_explicit(&self) -> &HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView> {
         &self.prev_explicit
     }
 
@@ -7209,7 +7188,7 @@ impl<E> ExpandedCanonicalResources<E> {
 
     fn into_plan_configuration(
         self,
-        configured: &OverrideAwareResources,
+        configured: &ResolvedResourceViews,
         data_source_values: &DataSourceValues,
     ) -> ExpandedFile<E> {
         let Self { resources } = self;
@@ -7236,7 +7215,7 @@ pub struct ManagedBindingStabilityContext<'a> {
     pub data_source_values: &'a DataSourceValues,
     pub schemas: &'a carina_core::schema::SchemaRegistry,
     pub saved_attrs: &'a LiftedSavedAttrs,
-    pub prev_explicit: &'a HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    pub prev_explicit: &'a HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
     pub wait_aliases: &'a [WaitAliasSpec],
     pub provider: &'a ProviderRouter,
@@ -7573,7 +7552,7 @@ pub(crate) async fn prepare_refreshed_desired(
             .settle_children_absent(context.schemas(), Some(refresh_phase))
             .into_plan_settled(),
     };
-    let outcome = plan_reads::prepare_refresh_desired(
+    plan_reads::prepare_refresh_desired(
         context,
         settled,
         PostExpansionPlanEnvironment {
@@ -7588,13 +7567,7 @@ pub(crate) async fn prepare_refreshed_desired(
             preparation_errors: None,
         },
     )
-    .await?;
-    match outcome {
-        PostExpansionOutcome::Planned(prepared) => Ok(prepared.resources),
-        PostExpansionOutcome::Diagnostics(_) => Err(AppError::Validation(
-            "Final desired inputs unavailable for state refresh".into(),
-        )),
-    }
+    .await
 }
 
 impl post_expansion_mode::Sealed for PlanMode {}
@@ -7602,23 +7575,33 @@ impl post_expansion_mode::Sealed for ApplyMode {}
 impl post_expansion_mode::Sealed for RefreshDesiredMode {}
 
 pub(crate) struct PostExpansionResourceInputs<'a> {
-    override_aware: &'a OverrideAwareResources,
-    unresolved_override_aware: &'a OverrideAwareResources,
+    resource_views: &'a ResolvedResourceViews,
+    unresolved_resource_views: &'a ResolvedResourceViews,
     resolved: Vec<ResolvedResource>,
     final_desired: ReleaseWitness,
     paired_unresolved: Vec<Resource>,
+    name_override_cleanup: carina_core::name_override::NameOverrideCleanup,
 }
 
-/// Consumer-specific semantics for the shared post-expansion seam.
-///
-/// The trait is sealed so each marker has one statically selected resource
-/// output and one complete set of reference-resolution rules.
-pub(crate) trait PostExpansionMode: post_expansion_mode::Sealed + Sized {
-    type Resources;
-
+/// Consumer-specific warning policy for shared final-input preparation.
+/// Refresh participates in preparation; only plan/apply modes build plans.
+pub(crate) trait PostExpansionPreparationMode: post_expansion_mode::Sealed + Sized {
     fn warning_policy() -> DeferredForWarningPolicy {
         DeferredForWarningPolicy::Print
     }
+}
+
+impl PostExpansionPreparationMode for PlanMode {}
+impl PostExpansionPreparationMode for ApplyMode {}
+impl PostExpansionPreparationMode for RefreshDesiredMode {
+    fn warning_policy() -> DeferredForWarningPolicy {
+        DeferredForWarningPolicy::Suppress
+    }
+}
+
+/// Only plan and apply modes can construct planning/execution resources.
+pub(crate) trait PostExpansionMode: PostExpansionPreparationMode {
+    type Resources;
 
     fn build_resources(inputs: PostExpansionResourceInputs<'_>) -> Self::Resources;
 }
@@ -7627,7 +7610,7 @@ pub(crate) trait PostExpansionMode: post_expansion_mode::Sealed + Sized {
 ///
 /// The sealed implementations below are the only legal pairings: plan accepts
 /// all three transitions, while apply can receive only live or absent state.
-pub(crate) trait ChildrenSettledFor<M: PostExpansionMode>:
+pub(crate) trait ChildrenSettledFor<M: PostExpansionPreparationMode>:
     children_settlement::Sealed
 {
     fn consume(self);
@@ -7646,16 +7629,6 @@ impl ChildrenSettledFor<PlanMode> for PlanChildrenSettled {
 impl ChildrenSettledFor<RefreshDesiredMode> for PlanChildrenSettled {
     fn consume(self) {
         <Self as ChildrenSettledFor<PlanMode>>::consume(self);
-    }
-}
-
-impl PostExpansionMode for RefreshDesiredMode {
-    type Resources = ReleaseWitness;
-    fn warning_policy() -> DeferredForWarningPolicy {
-        DeferredForWarningPolicy::Suppress
-    }
-    fn build_resources(inputs: PostExpansionResourceInputs<'_>) -> Self::Resources {
-        inputs.final_desired
     }
 }
 
@@ -7687,12 +7660,14 @@ pub(crate) struct PostExpansionPlanEnvironment<'a> {
 
 /// Successfully resolved resource views retained for plan consumers.
 pub(crate) struct PostExpansionResolvedResources {
+    pub name_override_cleanup: carina_core::name_override::NameOverrideCleanup,
     pub resolved: Vec<ResolvedResource>,
     pub unresolved: Vec<UnresolvedResource>,
 }
 
 /// Apply-time execution inputs derived by the same seam that built the plan.
 pub(crate) struct PostExpansionApplyResources {
+    pub name_override_cleanup: carina_core::name_override::NameOverrideCleanup,
     pub resolved: Vec<ResolvedResource>,
     pub final_desired: ReleaseWitness,
     pub paired_unresolved: Vec<Resource>,
@@ -7714,6 +7689,7 @@ impl PostExpansionMode for PlanMode {
             .map(UnresolvedResource::from_pre_resolve)
             .collect();
         PostExpansionResolvedResources {
+            name_override_cleanup: inputs.name_override_cleanup,
             resolved: inputs.resolved,
             unresolved,
         }
@@ -7725,14 +7701,15 @@ impl PostExpansionMode for ApplyMode {
 
     fn build_resources(inputs: PostExpansionResourceInputs<'_>) -> Self::Resources {
         let unresolved_by_resolved_id = inputs
-            .override_aware
-            .unresolved_by_resolved_id_with_binding_sources(inputs.unresolved_override_aware);
+            .resource_views
+            .unresolved_by_resolved_id_with_binding_sources(inputs.unresolved_resource_views);
         PostExpansionApplyResources {
+            name_override_cleanup: inputs.name_override_cleanup,
             resolved: inputs.resolved,
             final_desired: inputs.final_desired,
             paired_unresolved: inputs.paired_unresolved,
             unresolved_by_resolved_id,
-            bindings: inputs.override_aware.bindings().clone(),
+            bindings: inputs.resource_views.bindings().clone(),
         }
     }
 }
@@ -7747,7 +7724,7 @@ pub(crate) struct PostExpansionArtifacts<R> {
     pub managed_current: HashMap<ResourceId, Current>,
     pub data_source_values: DataSourceValues,
     pub moved_origins: HashMap<ResourceId, ResourceId>,
-    pub prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    pub prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     pub wait_aliases: Vec<WaitAliasSpec>,
 }
 
@@ -7858,7 +7835,7 @@ async fn build_post_expansion_plan<M: PostExpansionMode, E>(
     input: PostExpansionPlanInput<'_, E, impl ChildrenSettledFor<M>>,
     row_request: RowRequest,
 ) -> Result<PostExpansionOutcome<M, PostExpansionConfiguration<E>>, AppError> {
-    release_witness::prepare_post_expansion_inputs::<M, E>(input, row_request).await
+    release_witness::prepare_post_expansion_plan::<M, E>(input, row_request).await
 }
 
 impl<E> ValidatedConfig<PostExpansionPlanView<E, ChildrenPending>> {
@@ -8266,7 +8243,7 @@ async fn expand_same_config_deferred_for_target<E: Clone, T: DeferredExpansionTa
     data_source_values: &DataSourceValues,
     schemas: &carina_core::schema::SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
     wait_aliases: &[WaitAliasSpec],
     moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
@@ -8462,7 +8439,7 @@ pub(crate) fn expand_same_config_deferred_for<E: Clone>(
     data_source_values: &DataSourceValues,
     schemas: &SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
     wait_aliases: &[WaitAliasSpec],
     moved_targets: &HashSet<ResourceId>,
@@ -9180,31 +9157,34 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
     .await?;
     drop(refresh_phase);
     let outcome = loop_plan.outcome;
-    let (artifacts, plan, sorted_resources, unresolved_resources) = match outcome {
-        PostExpansionOutcome::Planned(PostExpansionPlan {
-            plan,
-            artifacts,
-            resources,
-        }) => (
-            artifacts,
-            PlanOutcome::Planned(plan),
-            resources.resolved,
-            resources.unresolved,
-        ),
-        PostExpansionOutcome::Diagnostics(diagnostics) => {
-            let PostExpansionDiagnostics {
-                artifacts,
+    let (artifacts, plan, sorted_resources, unresolved_resources, name_override_cleanup) =
+        match outcome {
+            PostExpansionOutcome::Planned(PostExpansionPlan {
                 plan,
-                errors,
-            } = diagnostics;
-            (
                 artifacts,
-                PlanOutcome::Diagnostics(DiagnosticPlan { plan, errors }),
-                Vec::new(),
-                Vec::new(),
-            )
-        }
-    };
+                resources,
+            }) => (
+                artifacts,
+                PlanOutcome::Planned(plan),
+                resources.resolved,
+                resources.unresolved,
+                resources.name_override_cleanup,
+            ),
+            PostExpansionOutcome::Diagnostics(diagnostics) => {
+                let PostExpansionDiagnostics {
+                    artifacts,
+                    plan,
+                    errors,
+                } = diagnostics;
+                (
+                    artifacts,
+                    PlanOutcome::Diagnostics(DiagnosticPlan { plan, errors }),
+                    Vec::new(),
+                    Vec::new(),
+                    Default::default(),
+                )
+            }
+        };
     let PostExpansionArtifacts {
         expanded_resources,
         residual_deferred_for,
@@ -9220,6 +9200,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
     let result = ExpandedPlanContext::new(
         PlanContext {
             plan,
+            name_override_cleanup,
             provider,
             observation_authority: state_file.authority().clone(),
             // Keep the evaluated desired view distinct from the authored
@@ -9369,7 +9350,7 @@ fn materialize_moved_states(
     color_mode: crate::output_style::ColorMode,
     managed_current: &mut HashMap<ResourceId, Current>,
     orphans: &mut Orphans,
-    prev_explicit: &mut HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    prev_explicit: &mut HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     saved_attrs: &mut LiftedSavedAttrs,
     state_blocks: &[StateBlock],
     state_file: &Option<StateFile>,
@@ -9388,7 +9369,7 @@ fn materialize_moved_states(
 fn materialize_moved_states_with_warning_sink(
     managed_current: &mut HashMap<ResourceId, Current>,
     orphans: &mut Orphans,
-    prev_explicit: &mut HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    prev_explicit: &mut HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     saved_attrs: &mut LiftedSavedAttrs,
     state_blocks: &[StateBlock],
     state_file: &Option<StateFile>,

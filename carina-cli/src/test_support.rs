@@ -736,3 +736,45 @@ pub(crate) fn observation_authority_for_test(
         .authority()
         .clone()
 }
+
+#[cfg(test)]
+/// Inspect the wire encoding in assertions without exporting a raw-record API.
+pub(crate) trait StoredAuthoringAssertions {
+    fn authored_for_assertion(&self) -> carina_core::explicit::ExplicitFields;
+    fn pending_for_assertion(&self) -> Option<carina_core::explicit::PendingRemovals>;
+}
+
+#[cfg(test)]
+impl StoredAuthoringAssertions for carina_core::explicit::StoredExplicit {
+    fn authored_for_assertion(&self) -> carina_core::explicit::ExplicitFields {
+        let encoded = serde_json::to_value(self).unwrap();
+        encoded
+            .get("explicit")
+            .cloned()
+            .map(|value| serde_json::from_value(value).unwrap())
+            .unwrap_or_default()
+    }
+
+    fn pending_for_assertion(&self) -> Option<carina_core::explicit::PendingRemovals> {
+        let encoded = serde_json::to_value(self).unwrap();
+        serde_json::from_value(encoded["pending_removals"].clone()).unwrap()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn stored_authoring_fixture(
+    explicit: carina_core::explicit::ExplicitFields,
+    pending_removals: Option<carina_core::explicit::PendingRemovals>,
+) -> carina_core::explicit::StoredExplicit {
+    let row: carina_core::state_document::DecodedResourceState =
+        serde_json::from_value(serde_json::json!({
+            "resource_type": "test.Resource",
+            "identity": "fixture",
+            "provider": "mock",
+            "current": { "kind": "none" },
+            "explicit": explicit,
+            "pending_removals": pending_removals,
+        }))
+        .unwrap();
+    row.stored_explicit
+}

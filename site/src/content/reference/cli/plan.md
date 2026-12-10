@@ -35,10 +35,15 @@ Display the plan in an interactive TUI (terminal user interface) mode. Allows na
 
 Save the plan to a JSON file for later use with `carina apply`. The saved plan includes the effects, resource definitions, provider configurations, state metadata for drift detection, and the identity (SHA-256, source and version) and schema fingerprints of the providers it was computed with. Re-run `carina plan --out` after re-installing or upgrading a provider: `carina apply` rejects a saved plan whose providers no longer match (see [Applying a Saved Plan](/reference/cli/apply/#applying-a-saved-plan)).
 
-Saved-plan format 51 supersedes 50 and records satisfied waits that gate pending
-consumer changes against unchanged targets. It stores every replacement dependent
-in identity order. Required dependent lists cannot be empty. Diagnostics use the
-existing 8 KiB truncation limit; saved plans retain the full set.
+Saved-plan format 52 supersedes 51 and removes generated replacement naming
+metadata. A name generated from a prefix that is not yet fixed in state is
+stored as an apply-time unknown with its prefix, never as a generated string;
+the name is generated once when apply creates the resource.
+It records satisfied waits that gate pending consumer changes against unchanged
+targets, and retains module output reference hints for replacement cascades and
+child moves and imports in deferred templates. Every replacement dependent is
+stored in identity order. Required dependent lists cannot be empty. Diagnostics
+use the existing 8 KiB truncation limit; saved plans retain the full set.
 The format retains quoted condition string literals,
 `require` messages, and wait RHS strings so decoding can reject interpolation.
 It retains v13 schema fingerprints and
@@ -49,7 +54,7 @@ It retains typed secret expressions and the required source identity. It stores
 the source path as an absolute locator, preserving symlinks, so apply can reload
 the project from another working directory and reject a retargeted source alias.
 It retains lifecycle directive values, per-element loop expressions, complete
-resolved dependency addresses. Full-state reads accept v21 only; see
+resolved dependency addresses. Full-state reads accept v22 and convert v21 on read; see
 [State format upgrades](/guides/state-management/#state-format-upgrades) for
 rewriting older state.
 Older saved plans are rejected; regenerate them with

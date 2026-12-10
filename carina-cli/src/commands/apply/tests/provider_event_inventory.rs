@@ -154,7 +154,6 @@ async fn exercise(deferred: bool) {
         cancel,
         &cli_observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await;
     let error = finish_lock_command(

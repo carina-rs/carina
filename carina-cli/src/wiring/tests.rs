@@ -2867,19 +2867,17 @@ fn canonical_expanded_pair<E: Clone>(
     CanonicalResourcePair::for_test(evaluated, unresolved.resources)
 }
 
-fn build_override_aware_pair_for_test(
+fn build_resource_views_pair_for_test(
     unresolved: CanonicalResourcePair<carina_core::parser::ExpandedParsedExportParam>,
-    state_file: Option<&StateFile>,
+    _state_file: Option<&StateFile>,
     inputs: LivePreApplyInputs<'_>,
-) -> Result<(OverrideAwareResources, OverrideAwareResources), carina_core::resolver::ResolutionError>
+) -> Result<(ResolvedResourceViews, ResolvedResourceViews), carina_core::resolver::ResolutionError>
 {
-    let state = ProjectedStateRead::for_test_unmoved(state_file);
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
-            OverrideAwareResources::build_pair_with_stability(
+            ResolvedResourceViews::build_pair_with_stability(
                 &unresolved,
-                &state,
                 inputs,
                 &HashMap::new(),
                 session,
@@ -3576,7 +3574,7 @@ fn create_plan(
     directives_map: &HashMap<ResourceId, carina_core::resource::PersistedDirectives>,
     registry: &SchemaRegistry,
     saved_attrs: &carina_core::provider::LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     orphans: &Orphans,
     wait_bindings: &[carina_core::parser::WaitBinding<
         carina_core::resource::AbsoluteBindingAddress,
@@ -3678,7 +3676,7 @@ async fn plan_preprocessor_propagates_normalizer_failure() {
         Vec::new(),
         &[],
     );
-    let (mut resources, _) = build_override_aware_pair_for_test(
+    let (mut resources, _) = build_resource_views_pair_for_test(
         canonical_unresolved(Vec::new(), ctx.schemas()),
         None::<&StateFile>,
         carina_core::binding_index::LivePreApplyInputs {
@@ -3812,7 +3810,7 @@ async fn post_reconcile_managed_set_promotes_transformed_orphan_for_bindings_and
             Value::Concrete(ConcreteValue::String("saved".into())),
         );
     desired.binding = Some(absolute_binding("resource"));
-    let (mut resources, _) = build_override_aware_pair_for_test(
+    let (mut resources, _) = build_resource_views_pair_for_test(
         canonical_unresolved(vec![desired], &SchemaRegistry::new()),
         None::<&StateFile>,
         LivePreApplyInputs {
@@ -5820,16 +5818,20 @@ fn test_merge_default_tags_prevents_false_diff() {
 
     // Simulate prev_explicit from a previous apply that included "tags"
     // (because default tags were merged correctly in the plan path).
-    let mut prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFields> =
+    let mut prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView> =
         HashMap::new();
     prev_explicit.insert(
         resource.id.clone(),
-        carina_core::explicit::ExplicitFields::Struct {
-            children: std::collections::HashMap::from([(
-                "tags".to_string(),
-                carina_core::explicit::ExplicitFields::Leaf,
-            )]),
-        },
+        crate::test_support::stored_authoring_fixture(
+            carina_core::explicit::ExplicitFields::Struct {
+                children: std::collections::HashMap::from([(
+                    "tags".to_string(),
+                    carina_core::explicit::ExplicitFields::Leaf,
+                )]),
+            },
+            None,
+        )
+        .view(),
     );
 
     // Without host merging, the desired resource has no tags,
@@ -6823,7 +6825,7 @@ fn import_replaces_only_a_create_outcome_unknown_row() {
     let address = StateBlockAddress::new("mock", "test.Resource", "unknown");
     let state = carina_state::load_state(
         &serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": carina_state::PublishedExports::CURRENT_VERSION,
             "serial": 1,
             "lineage": "import-unknown",
@@ -6943,7 +6945,7 @@ fn import_does_not_suppress_unknown_outcome_from_another_provider_instance() {
     );
     let state = carina_state::load_state(
         &serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": carina_state::PublishedExports::CURRENT_VERSION,
             "serial": 1,
             "lineage": "import-other-instance",
@@ -10894,7 +10896,7 @@ async fn data_source_replacement_loop_monotone_cascade_needs_three_candidates() 
     let observed = replacement_read_plan(
         r#"
 provider mock {}
-let r = mock.test.resource { name = "a" replacement_key = "k2" comment = "1" }
+let r = mock.test.resource { name = "a2" replacement_key = "k2" comment = "1" }
 let q = read mock.iam.Roles { name_regex = r.identifier }
 let s = mock.test.resource { name = "s" replacement_key = q.names[0] }
 let q3 = read mock.iam.Roles { name_regex = s.identifier }
@@ -11009,7 +11011,7 @@ async fn data_source_replacement_loop_discards_expansion_children_and_retains_ap
     let observed = replacement_read_plan(
         r#"
 provider mock {}
-let r = mock.test.resource { name = "a" replacement_key = "k2" comment = "1" }
+let r = mock.test.resource { name = "a2" replacement_key = "k2" comment = "1" }
 let q = read mock.iam.Roles { name_regex = r.identifier }
 let children = for (_, item) in q.names {
   mock.test.resource { name = "child-${item}" }
@@ -11806,8 +11808,8 @@ fn paired_name_resolution_retains_post_alias_prefix_changes_in_owned_file() {
     assert!(!resource.attributes.contains_key("name_prefix"));
     assert!(matches!(
         resource.attributes.get("name"),
-        Some(Value::Concrete(ConcreteValue::String(name)))
-            if name.expose_plaintext().starts_with("owned-")
+        Some(Value::Deferred(DeferredValue::Unknown(carina_core::resource::ApplyTimeUnknown::PendingPrefixName(pending))))
+            if pending.prefix() == "owned-"
     ));
 }
 
@@ -12244,7 +12246,7 @@ fn late_anonymous_identity_resolution_reports_all_typed_identity_errors() {
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         )
         .expect("identity fixture has no leftover parser placeholders");
-    let (mut resources, _) = build_override_aware_pair_for_test(
+    let (mut resources, _) = build_resource_views_pair_for_test(
         canonical_unresolved(parsed.resources, ctx.schemas()),
         None::<&StateFile>,
         LivePreApplyInputs {
@@ -12296,7 +12298,7 @@ fn late_anonymous_identity_resolution_reports_all_typed_identity_errors() {
 fn late_anonymous_identity_resolution_reports_all_unavailable_provider_schemas() {
     let ctx =
         WiringContext::new_for_test(&crate::test_support::TestCommandRuntime::new(), vec![], &[]);
-    let (mut resources, _) = build_override_aware_pair_for_test(
+    let (mut resources, _) = build_resource_views_pair_for_test(
         canonical_unresolved(
             vec![
                 Resource::pending_with_provider("aws", "s3.Bucket", None),
@@ -12386,7 +12388,7 @@ fn late_anonymous_reconciliation_sees_early_move_target_and_leaves_other_orphan(
         "subnet_id",
         Value::Concrete(ConcreteValue::String("subnet-a".into())),
     );
-    let (mut resources, _) = build_override_aware_pair_for_test(
+    let (mut resources, _) = build_resource_views_pair_for_test(
         canonical_unresolved(vec![desired], ctx.schemas()),
         None::<&StateFile>,
         LivePreApplyInputs {
@@ -12528,7 +12530,7 @@ fn late_anonymous_reconciliation_composes_from_projected_source_to_new_hash() {
         "subnet_id",
         Value::Concrete(ConcreteValue::String("subnet-a".into())),
     );
-    let (mut resources, _) = build_override_aware_pair_for_test(
+    let (mut resources, _) = build_resource_views_pair_for_test(
         canonical_unresolved(vec![desired], ctx.schemas()),
         None::<&StateFile>,
         LivePreApplyInputs {
@@ -12673,7 +12675,7 @@ fn late_anonymous_identity_reconciliation_moves_deferred_legacy_row() {
     .expect("planning-time upstream map expands");
     assert_eq!(children[0].id.identity_str(), None);
 
-    let (mut resources, _) = build_override_aware_pair_for_test(
+    let (mut resources, _) = build_resource_views_pair_for_test(
         canonical_unresolved(children, ctx.schemas()),
         None::<&StateFile>,
         LivePreApplyInputs {
@@ -15353,7 +15355,7 @@ mod resolved_value_constraint_gate {
 
     use super::super::*;
     use super::{
-        absolute_binding, build_override_aware_pair_for_test, canonical_expanded_pair,
+        absolute_binding, build_resource_views_pair_for_test, canonical_expanded_pair,
         canonical_unresolved, render_plan_error, root_resource_ref,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15714,7 +15716,7 @@ mod resolved_value_constraint_gate {
         consumer_type: &str,
         producer_value: Value,
         expression: Value,
-    ) -> Result<(OverrideAwareResources, Vec<Resource>), carina_core::resolver::ResolutionError>
+    ) -> Result<(ResolvedResourceViews, Vec<Resource>), carina_core::resolver::ResolutionError>
     {
         let producer = Resource::with_provider("test", "source", "producer", None)
             .with_absolute_binding(absolute_binding("producer"))
@@ -15732,7 +15734,7 @@ mod resolved_value_constraint_gate {
         let current_states = HashMap::new();
         let remote_bindings = HashMap::new();
         let wait_aliases = Vec::new();
-        let (resources, _) = build_override_aware_pair_for_test(
+        let (resources, _) = build_resource_views_pair_for_test(
             canonical_unresolved(source, &SchemaRegistry::new()),
             None::<&carina_state::StateFile>,
             LivePreApplyInputs {
@@ -15884,7 +15886,7 @@ mod resolved_value_constraint_gate {
         let current_states = HashMap::new();
         let remote_bindings = HashMap::new();
         let wait_aliases = Vec::new();
-        let (mut resources, _) = build_override_aware_pair_for_test(
+        let (mut resources, _) = build_resource_views_pair_for_test(
             canonical_unresolved(vec![producer], ctx.schemas()),
             None::<&carina_state::StateFile>,
             LivePreApplyInputs {
@@ -16064,7 +16066,7 @@ mod resolved_value_constraint_gate {
         );
         let normalizer = RewritingNormalizer::default();
         let normalizer = std::sync::Arc::new(normalizer);
-        let (mut resources, _) = build_override_aware_pair_for_test(
+        let (mut resources, _) = build_resource_views_pair_for_test(
             canonical_unresolved(Vec::new(), ctx.schemas()),
             None::<&carina_state::StateFile>,
             LivePreApplyInputs {
@@ -16524,7 +16526,6 @@ fn settlement_loaded_validation_report_cannot_hide_pending_evidence() {
             result: Ok(carina_core::identifier::canonicalize_file_prefixes(
                 Default::default(),
                 &schemas,
-                carina_core::identifier::SuffixSource::Preview,
             )),
             authored_inputs: authored.authored_inputs().unwrap().clone(),
             warnings: Vec::new(),

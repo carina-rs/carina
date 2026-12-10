@@ -881,7 +881,7 @@ pub fn create_plan(
     directives_map: &HashMap<ResourceId, PersistedDirectives>,
     registry: &SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     wait_bindings: &[ResolvedWaitBinding],
     references: &crate::references::ResolvedReferences,
 ) -> super::PlanComparisonResult<Plan> {
@@ -913,7 +913,7 @@ pub fn create_plan_for_test(
     directives_map: &HashMap<ResourceId, PersistedDirectives>,
     registry: &SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     wait_bindings: &[ResolvedWaitBinding],
 ) -> super::PlanComparisonResult<Plan> {
     let (registry, comparison_provider) = crate::provider::comparison_fixture_for_test(
@@ -954,7 +954,7 @@ pub(crate) fn create_plan_with_provider(
     directives_map: &HashMap<ResourceId, PersistedDirectives>,
     registry: &SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     wait_bindings: &[ResolvedWaitBinding],
     references: &crate::references::ResolvedReferences,
 ) -> super::PlanComparisonResult<Plan> {
@@ -1003,7 +1003,7 @@ pub fn create_plan_with_cascades(
     directives_map: &HashMap<ResourceId, PersistedDirectives>,
     registry: &SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     wait_bindings: &[ResolvedWaitBinding],
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
     references: &crate::references::ResolvedReferences,
@@ -1153,7 +1153,7 @@ fn create_plan_parts(
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
     registry: &SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFields>,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     orphans: &super::Orphans,
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
     references: &crate::references::ResolvedReferences,
@@ -1765,15 +1765,8 @@ fn cascade_dependent_updates(
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
     references: &crate::references::ResolvedReferences,
 ) -> super::PlanComparisonResult<()> {
+    let errors_before_cascade = plan.errors().len();
     loop {
-        if let std::ops::ControlFlow::Break(()) =
-            promote_referenced_replaces_to_cbd(plan, pending_replaces, dependents, registry)
-        {
-            // A rejected promotion is terminal. Continuing the fixed point
-            // would recreate that child from its still-replaced parent.
-            return Ok(());
-        }
-
         if pending_replaces.is_empty() {
             return Ok(());
         }
@@ -1796,6 +1789,12 @@ fn cascade_dependent_updates(
         if !promoted {
             break;
         }
+    }
+
+    // Settle cascade replacements and their protection errors before order
+    // admission. Admission preserves targets, so it cannot change this closure.
+    if plan.errors().len() == errors_before_cascade {
+        let _ = promote_referenced_replaces_to_cbd(plan, pending_replaces, dependents, registry);
     }
     Ok(())
 }
@@ -2298,5 +2297,86 @@ mod review3_tests {
             assert_eq!(attrs[0].attribute, "input");
             assert_eq!(attrs[0].hint, expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod review_fix_tests {
+    use super::*;
+
+    #[test]
+    fn fix1_unrelated_input_rule_error_does_not_suppress_cascade_e1() {
+        use super::super::cascade_tests::{
+            base_schemas, standard_states, subnet_resources, vpc_resources,
+        };
+        let schemas = base_schemas(false);
+        let (mut managed_vpc, mut unresolved_vpc) = vpc_resources(false);
+        managed_vpc.prefixes.clear();
+        unresolved_vpc.prefixes.clear();
+        let producer_id = managed_vpc.id.clone();
+        let (managed_subnet, unresolved_subnet) = subnet_resources(false, false);
+        let managed =
+            ResolvedResource::collect_resolved(vec![managed_vpc, managed_subnet]).unwrap();
+        let unresolved =
+            ResolvedResource::collect_resolved(vec![unresolved_vpc, unresolved_subnet]).unwrap();
+        let (schemas, provider) = crate::provider::comparison_fixture_for_test(
+            &schemas,
+            managed.iter().map(|resource| &resource.id),
+        );
+        let current = crate::resource::into_plan_input_current_map_from_states(
+            standard_states(),
+            &schemas,
+            &[],
+        );
+        let desired = crate::resource::plan_input_desired_resources(&managed, &schemas);
+        let references = crate::references::prepare_empty_for_tests();
+        let mut build = create_plan_parts(
+            &desired,
+            &[],
+            &provider,
+            &current,
+            &schemas,
+            &crate::provider::RawSavedAttrs::default().lift(&schemas),
+            &HashMap::new(),
+            &super::super::Orphans::new(),
+            &HashSet::new(),
+            &references,
+        )
+        .unwrap();
+        let unrelated = PlanError::new(
+            ResourceId::with_identity("Invalid", "x"),
+            PlanErrorKind::InputRule {
+                path: "name".into(),
+                code: "test.name.length".into(),
+                reason: "name is too long".into(),
+                context: crate::input_rules::InputWriteContext::Create,
+            },
+        );
+        build.plan.add_error(unrelated.clone());
+        cascade_dependent_updates(
+            &mut build.plan,
+            &mut build.pending_replaces,
+            &CascadeDependents::new(
+                &unresolved,
+                ResolvedDeferredCreateTargets::default(),
+                &crate::data_source_value::DataSourceValues::empty(),
+            ),
+            &current,
+            &schemas,
+            &provider,
+            &HashSet::new(),
+            &references,
+        )
+        .unwrap();
+        assert_eq!(build.plan.errors().first(), Some(&unrelated));
+        assert_eq!(
+            build.plan.errors().len(),
+            2,
+            "the cascade must report E1 alongside X's input error: {:?}",
+            build.plan.errors()
+        );
+        assert!(
+            matches!(&build.plan.errors()[1], PlanError { resource_id, kind: PlanErrorKind::CreateBeforeDestroyRequiredByDependent { cause: CreateBeforeDestroyError::UnchangedUniqueName(_), .. } } if resource_id == &producer_id)
+        );
     }
 }

@@ -1,8 +1,8 @@
+use crate::test_support::StoredAuthoringAssertions;
 #[path = "tests/bootstrap_writeback.rs"]
 mod bootstrap_writeback;
 
 use super::*;
-use carina_core::binding_index::LivePreApplyInputs;
 use carina_core::config_loader::get_base_dir;
 use carina_core::data_source_value::{DataSourceValue, DataSourceValues};
 use carina_core::effect::{Effect, UnresolvedSavedEffect};
@@ -23,7 +23,7 @@ use carina_core::schema::{
 use carina_core::test_utils::loopback::{ArmedLoopbackServer, LoopbackListener, read_http_request};
 use carina_state::{DeposedInstance, DeposedKey, NameOverride, ResourceState};
 use indexmap::IndexMap;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -38,6 +38,8 @@ mod provider_event_inventory;
 mod attribute_admission;
 #[path = "tests/cancellation_fixture.rs"]
 mod cancellation_fixture;
+#[path = "tests/removed_key_writeback.rs"]
+mod removed_key_writeback;
 #[path = "tests/storage_readiness.rs"]
 mod storage_readiness;
 
@@ -46,9 +48,7 @@ use cancellation_fixture::ApplyCancellationFixture;
 use crate::commands::plan::PlanFileContents;
 use crate::commands::shared::state_writeback::{ApplyStateSave, build_state_after_apply};
 use crate::fixture_read_outcome;
-use crate::wiring::{
-    OverrideAwareResources, ParserCanonicalResourcePair, resolve_config_block_names_for_test,
-};
+use crate::wiring::{ParserCanonicalResourcePair, resolve_config_block_names_for_test};
 
 #[test]
 fn bootstrap_appends_to_the_loaded_backend_in_a_relative_project() {
@@ -263,15 +263,6 @@ fn canonical_resolved_unresolved_for_test<'s>(
     )
 }
 
-fn canonical_resources_for_test(
-    resources: Vec<Resource>,
-    _schemas: &SchemaRegistry,
-) -> crate::wiring::CanonicalResourcePair<carina_core::parser::ExpandedParsedExportParam> {
-    let mut parsed = carina_core::parser::ExpandedParsedFile::default();
-    parsed.resources = resources.clone();
-    crate::wiring::CanonicalResourcePair::for_test(parsed, resources)
-}
-
 fn validated_apply_config_for_test(
     wiring: &ValidatedWiring,
     parsed: &carina_core::parser::InferredFile,
@@ -287,7 +278,7 @@ fn validated_expanded_apply_config_for_test(
     unresolved: &carina_core::config_loader::UnresolvedConfigSnapshot,
 ) -> ValidatedConfig {
     // The live file already crossed admission and expansion. Resolve only the
-    // separate authored snapshot needed by the fixture's override pairing.
+    // separate authored snapshot needed by the fixture's resource pairing.
     let snapshot = resolve_config_block_names_for_test(
         carina_core::parser::ModuleResolvedInferredFile::default(),
         unresolved.clone(),
@@ -1349,7 +1340,6 @@ async fn run_saved_plan_schema_fingerprint_case(
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await;
     assert_eq!(fixture.runtime().provider_load_count(), 1);
@@ -1607,12 +1597,13 @@ fn saved_plan_schema_check_preserves_current_state_only_references_after_reload(
         &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
     )
     .expect("placeholder-free plan must bind its provider load");
-    let reloaded = bound
-        .reload_in_flight_from_locked_state(
-            None,
-            &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
-        )
-        .expect("current-state snapshot should reload");
+    let (admitted, _) = bound.admit_names(None).unwrap();
+    let reloaded = ProviderBoundPlanFile::reload_in_flight_from_locked_state(
+        admitted,
+        None,
+        &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
+    )
+    .expect("current-state snapshot should reload");
     let ReloadedProviderBoundPlanFile::Verified { plan, providers } = reloaded else {
         panic!("placeholder-free plan changed typestate during reload")
     };
@@ -1981,7 +1972,7 @@ async fn saved_configuration_decode_failure_returns_command_error_without_panick
     let runtime = crate::test_support::TestCommandRuntime::new();
     let temp = tempfile::tempdir().unwrap();
     let mut document: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/module_binding_wire_compat/carina.v51.plan.json"
+        "../../../tests/fixtures/module_binding_wire_compat/carina.v52.plan.json"
     ))
     .unwrap();
     document["sorted_resources"] = serde_json::json!("invalid saved configuration");
@@ -1994,7 +1985,6 @@ async fn saved_configuration_decode_failure_returns_command_error_without_panick
         true,
         true,
         NonZeroUsize::new(1).unwrap(),
-        false,
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         carina_core::shutdown::ShutdownToken::running(),
     )
@@ -2084,7 +2074,6 @@ async fn saved_plan_rejects_invalid_source_root_relative_composition_paths_as_co
             true,
             false,
             NonZeroUsize::new(1).unwrap(),
-            false,
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             carina_core::shutdown::ShutdownToken::running(),
         )
@@ -2277,7 +2266,6 @@ async fn saved_plan_apply_reports_provider_load_error_before_artifact_mismatch()
         true,
         true,
         NonZeroUsize::new(1).unwrap(),
-        false,
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         ShutdownToken::running(),
     )
@@ -2375,7 +2363,6 @@ async fn saved_plan_helper_releases_passed_lock_when_provider_load_hard_fails() 
         ShutdownToken::running(),
         &cli_observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await
     .expect_err("duplicate sourced providers must hard-fail loading");
@@ -2429,7 +2416,6 @@ let secret_resource = mock.test.resource {{
         true,
         false,
         NonZeroUsize::new(1).unwrap(),
-        false,
         fixture.provider_context(),
         fixture.cancel_token(),
     )
@@ -2545,7 +2531,6 @@ async fn apply_verifies_backend_before_loading_bootstrap_provider_upstreams() {
         true,
         false,
         NonZeroUsize::new(1).unwrap(),
-        false,
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         ShutdownToken::running(),
         &cli_observer_factory,
@@ -2679,7 +2664,6 @@ async fn bootstrap_reloaded_snapshot_feeds_fresh_provider_resolution() {
         ShutdownToken::running(),
         &cli_observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await
     .expect("the production locked path must resolve providers from the reloaded snapshot");
@@ -2973,6 +2957,13 @@ struct ApplyTimeReadShared {
     consumer_description: Arc<Mutex<Option<Value>>>,
     read_calls: Arc<AtomicUsize>,
     allow_internet_gateway_updates: Arc<AtomicBool>,
+    // Measurement-only controls: existing fixtures keep their original responses.
+    include_internet_gateway_description: Arc<AtomicBool>,
+    allow_internet_gateway_deletes: Arc<AtomicBool>,
+    create_response_defaults: Arc<Mutex<BTreeMap<String, Value>>>,
+    update_response_defaults: Arc<Mutex<BTreeMap<String, Value>>>,
+    read_response_defaults: Arc<Mutex<BTreeMap<String, Value>>>,
+    update_patches: Arc<Mutex<Vec<Vec<PatchOp>>>>,
 }
 
 struct ApplyTimeReadFactory {
@@ -3076,6 +3067,63 @@ impl ProviderFactory for ApplyTimeReadFactory {
                     .as_data_source(),
                 PatternResourceSchema::new("ec2.InternetGateway")
                     .attribute(
+                        PatternAttributeSchema::optional(
+                            "replacement_token",
+                            PatternAttributeType::string(),
+                        )
+                        .create_only()
+                        .build(),
+                    )
+                    .attribute(
+                        PatternAttributeSchema::optional(
+                            "policy_document",
+                            PatternAttributeType::struct_(
+                                "MeasurementPolicyDocument",
+                                vec![
+                                    PatternStructField::optional(
+                                        "version",
+                                        PatternAttributeType::string(),
+                                    )
+                                    .build(),
+                                    PatternStructField::optional(
+                                        "statement",
+                                        PatternAttributeType::list(PatternAttributeType::struct_(
+                                            "MeasurementPolicyStatement",
+                                            vec![
+                                                PatternStructField::optional(
+                                                    "effect",
+                                                    PatternAttributeType::string(),
+                                                )
+                                                .build(),
+                                                PatternStructField::optional(
+                                                    "principal",
+                                                    PatternAttributeType::string(),
+                                                )
+                                                .build(),
+                                                PatternStructField::optional(
+                                                    "action",
+                                                    PatternAttributeType::list(
+                                                        PatternAttributeType::string(),
+                                                    ),
+                                                )
+                                                .build(),
+                                                PatternStructField::optional(
+                                                    "resource",
+                                                    PatternAttributeType::list(
+                                                        PatternAttributeType::string(),
+                                                    ),
+                                                )
+                                                .build(),
+                                            ],
+                                        )),
+                                    )
+                                    .build(),
+                                ],
+                            ),
+                        )
+                        .build(),
+                    )
+                    .attribute(
                         PatternAttributeSchema::optional("name", PatternAttributeType::string())
                             .build(),
                     )
@@ -3139,7 +3187,21 @@ impl ProviderFactory for ApplyTimeReadFactory {
         };
         schema_drafts
             .into_iter()
-            .map(|schema| {
+            .map(|mut schema| {
+                if schema.resource_type() == "ec2.InternetGateway"
+                    && self
+                        .shared
+                        .include_internet_gateway_description
+                        .load(Ordering::SeqCst)
+                {
+                    schema = schema.attribute(
+                        PatternAttributeSchema::optional(
+                            "description",
+                            PatternAttributeType::string(),
+                        )
+                        .build(),
+                    );
+                }
                 schema
                     .validate()
                     .expect("factory test schema must be valid")
@@ -3646,7 +3708,6 @@ async fn run_apply_cascade_fixture(
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await
 }
@@ -3704,6 +3765,9 @@ impl Provider for ApplyTimeReadProvider {
                     attrs
                         .entry("tags".to_string())
                         .or_insert_with(|| Value::Concrete(ConcreteValue::Map(IndexMap::new())));
+                    for (key, value) in shared.read_response_defaults.lock().unwrap().iter() {
+                        attrs.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
                 }
                 Ok(fixture_read_outcome(
                     State::<carina_core::resource::NoPlaceholder>::existing(id, attrs)
@@ -3777,6 +3841,11 @@ impl Provider for ApplyTimeReadProvider {
                     .entry("max_session_duration".to_string())
                     .or_insert_with(|| Value::Concrete(ConcreteValue::Int(3600)));
             }
+            if id.resource_type == "ec2.InternetGateway" {
+                for (key, value) in shared.create_response_defaults.lock().unwrap().iter() {
+                    attrs.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
             if id.identity_str().expect("resolved identity") == "consumer" {
                 *shared.consumer_description.lock().unwrap() = attrs.get("description").cloned();
             }
@@ -3814,6 +3883,11 @@ impl Provider for ApplyTimeReadProvider {
             let supports_update = id.resource_type == "ec2.NatGateway"
                 || (id.resource_type == "ec2.InternetGateway"
                     && shared.allow_internet_gateway_updates.load(Ordering::SeqCst));
+            shared
+                .update_patches
+                .lock()
+                .unwrap()
+                .push(request.patch().ops.clone());
             if !supports_update {
                 return Err(ProviderError::internal("unexpected update").for_resource(id));
             }
@@ -3847,6 +3921,23 @@ impl Provider for ApplyTimeReadProvider {
                     }
                 }
             }
+            if id.resource_type == "ec2.InternetGateway" {
+                for (key, value) in shared.update_response_defaults.lock().unwrap().iter() {
+                    let returned = attrs.entry(key.clone()).or_insert_with(|| value.clone());
+                    // Opt-in defaults also fill missing fields of a returned struct.
+                    if let (
+                        Value::Concrete(ConcreteValue::Map(returned)),
+                        Value::Concrete(ConcreteValue::Map(defaults)),
+                    ) = (returned, value)
+                    {
+                        for (field, default) in defaults {
+                            returned
+                                .entry(field.clone())
+                                .or_insert_with(|| default.clone());
+                        }
+                    }
+                }
+            }
             shared.created_roles.lock().unwrap().insert(
                 id.identity_str().expect("resolved identity").to_string(),
                 attrs.clone(),
@@ -3863,7 +3954,23 @@ impl Provider for ApplyTimeReadProvider {
     ) -> BoxFuture<'_, ProviderResult<()>> {
         let id = attempt.id();
         let id = id.clone();
-        Box::pin(async move { Err(ProviderError::internal("unexpected delete").for_resource(id)) })
+        let shared = self.shared.clone();
+        Box::pin(async move {
+            if id.resource_type == "ec2.InternetGateway"
+                && shared.allow_internet_gateway_deletes.load(Ordering::SeqCst)
+            {
+                let identity = id.identity_str().expect("resolved identity");
+                shared.created_roles.lock().unwrap().remove(identity);
+                shared
+                    .operations
+                    .lock()
+                    .unwrap()
+                    .push(format!("delete:{identity}"));
+                Ok(())
+            } else {
+                Err(ProviderError::internal("unexpected delete").for_resource(id))
+            }
+        })
     }
 
     fn required_permissions(
@@ -4120,7 +4227,6 @@ async fn apply_reads_module_data_source_and_resolves_consumer_interpolation() {
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await
     .expect("apply must read the module data source before creating its consumer");
@@ -4229,7 +4335,6 @@ let lookup = read mock.iam.Roles {{
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await
     .expect_err("the module constraint must abort direct apply");
@@ -4273,17 +4378,6 @@ fn legacy_override_state() -> StateFile {
         .upsert_resource(resource)
         .expect("test state setup must be valid");
     state
-}
-
-fn plan_with_name_override(id: &ResourceId, temp_value: &str, original_value: &str) -> Plan {
-    let mut plan = Plan::new();
-    plan.fixture_add_permanent_name_override(
-        carina_core::resource::ResolvedResourceId::new(id.clone()),
-        "name",
-        temp_value,
-        Some(original_value.to_string()),
-    );
-    plan
 }
 
 #[test]
@@ -4583,7 +4677,6 @@ async fn saved_plan_apply_reconstructs_and_dispatches_deferred_data_source_read(
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(4).unwrap(),
-        false,
     )
     .await;
 
@@ -4733,7 +4826,6 @@ async fn saved_plan_apply_rejects_module_constraint_learned_from_upstream_create
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await;
 
@@ -4810,7 +4902,6 @@ async fn saved_plan_noop_rejects_unconsumed_module_constraint() {
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await
     .expect_err("saved-plan no-op must run the terminal module gate");
@@ -4930,7 +5021,6 @@ async fn saved_plan_provider_validation_preserves_typed_source_and_replan_hint()
         cancel.clone(),
         &observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await;
     let error = finish_lock_command(
@@ -5046,7 +5136,6 @@ async fn live_apply_noop_rejects_unconsumed_module_constraint() {
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await
     .expect_err("live-apply no-op must run the terminal module gate");
@@ -5067,60 +5156,63 @@ async fn live_apply_noop_rejects_unconsumed_module_constraint() {
 }
 
 #[test]
-fn apply_refuses_v7_state_without_accept_flag() {
+fn apply_rejects_legacy_name_records_without_a_bypass() {
     let state = legacy_override_state();
-
-    let err = check_legacy_name_overrides(&state, false, ApplyTarget::Project(Path::new(".")))
-        .expect_err("legacy state must require opt-in");
-
-    assert!(matches!(err, AppError::Validation(_)));
-    let msg = err.to_string();
-    assert!(msg.contains("mock.test.resource.legacy"));
-    assert!(msg.contains("carina plan"));
-    assert!(msg.contains("carina apply --accept-legacy-name-overrides"));
+    let resource: Resource = Resource::with_provider("mock", "test.resource", "legacy", None)
+        .with_attribute(
+            "name",
+            Value::Concrete(ConcreteValue::String("legacy".into())),
+        );
+    let error = carina_core::name_override::NameOverrideAdmitted::admit(vec![resource], &state)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("mock.test.resource.legacy"), "{error}");
+    assert!(error.contains("name = \"legacy-temp\""), "{error}");
+    assert!(
+        error.contains("Carina no longer renames resources automatically."),
+        "{error}"
+    );
+    assert!(!error.contains("--accept-legacy-name-overrides"), "{error}");
 }
 
 #[test]
-fn legacy_override_hint_names_live_project_apply_target() {
+fn legacy_name_error_guides_live_project_to_authored_name() {
     let state = legacy_override_state();
-    let project_dir = Path::new("infra/foo");
-
-    let err = check_legacy_name_overrides(&state, false, ApplyTarget::Project(project_dir))
-        .expect_err("legacy state must require opt-in");
-    let msg = err.to_string();
-
-    assert!(msg.contains("Run `carina plan infra/foo` first"), "{msg}");
-    assert!(!msg.contains("--out"), "{msg}");
+    let resource: Resource = Resource::with_provider("mock", "test.resource", "legacy", None)
+        .with_attribute(
+            "name",
+            Value::Concrete(ConcreteValue::String("legacy".into())),
+        );
+    let error = carina_core::name_override::NameOverrideAdmitted::admit(vec![resource], &state)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("mock.test.resource.legacy"), "{error}");
+    assert!(error.contains("name = \"legacy-temp\""), "{error}");
     assert!(
-        msg.contains("re-run `carina apply infra/foo --accept-legacy-name-overrides`"),
-        "{msg}",
+        error.contains("Carina no longer renames resources automatically."),
+        "{error}"
     );
+    assert!(!error.contains("--accept-legacy-name-overrides"), "{error}");
 }
 
 #[test]
-fn legacy_override_hint_names_saved_plan_apply_target() {
+fn legacy_name_error_guides_saved_inputs_to_authored_name() {
     let state = legacy_override_state();
-
-    let err = check_legacy_name_overrides(
-        &state,
-        false,
-        ApplyTarget::SavedPlan {
-            plan_file: Path::new("reviewed-plan.json"),
-            source_dir: Path::new("/canonical/project"),
-        },
-    )
-    .expect_err("legacy state must require opt-in");
-    let msg = err.to_string();
-
+    let resource: Resource = Resource::with_provider("mock", "test.resource", "legacy", None)
+        .with_attribute(
+            "name",
+            Value::Concrete(ConcreteValue::String("legacy".into())),
+        );
+    let error = carina_core::name_override::NameOverrideAdmitted::admit(vec![resource], &state)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("mock.test.resource.legacy"), "{error}");
+    assert!(error.contains("name = \"legacy-temp\""), "{error}");
     assert!(
-        msg.contains("Run `carina plan --out reviewed-plan.json /canonical/project` first"),
-        "{msg}",
+        error.contains("Carina no longer renames resources automatically."),
+        "{error}"
     );
-    assert!(
-        msg.contains("re-run `carina apply reviewed-plan.json --accept-legacy-name-overrides`"),
-        "{msg}",
-    );
-    assert!(!msg.contains("carina apply /canonical/project"), "{msg}");
+    assert!(!error.contains("--accept-legacy-name-overrides"), "{error}");
 }
 
 #[test]
@@ -5146,104 +5238,61 @@ fn live_apply_drift_hint_does_not_add_saved_plan_output() {
 }
 
 #[test]
-fn apply_proceeds_with_accept_flag_against_legacy_state() {
+fn legacy_real_name_still_rejects_when_the_original_is_missing() {
     let state = legacy_override_state();
-
-    check_legacy_name_overrides(&state, true, ApplyTarget::Project(Path::new(".")))
-        .expect("accept flag should permit legacy state");
-}
-
-#[test]
-fn apply_emits_legacy_override_warning_to_stderr() {
-    let state = legacy_override_state();
-    let resource = Resource::with_provider("mock", "test.resource", "legacy", None).with_attribute(
-        "name",
-        Value::Concrete(ConcreteValue::String("legacy".into())),
-    );
-    let current_states = HashMap::new();
-    let remote_bindings = HashMap::new();
-    let wait_aliases = Vec::new();
-    let projected_state = crate::wiring::ProjectedStateRead::for_test_unmoved(Some(&state));
-    let (override_aware, _) = carina_core::validation::deferred_types::with_session_for_test(
-        &carina_core::parser::LoadedProviderContext::empty_for_test(),
-        |session| {
-            OverrideAwareResources::build_pair_with_stability(
-                &canonical_resources_for_test(vec![resource], &SchemaRegistry::new()),
-                &projected_state,
-                LivePreApplyInputs {
-                    managed: &[],
-                    compositions: &[],
-                    managed_current: &current_states,
-                    data_source_values: &carina_core::data_source_value::DataSourceValues::empty(),
-                    remote_bindings: &carina_core::upstream_exports::remote_bindings_for_test(
-                        remote_bindings.clone(),
-                    ),
-                    wait_aliases: &wait_aliases,
-                },
-                &HashMap::new(),
-                session,
-            )
-        },
-    )
-    .expect("override-aware resources should build");
-
-    let mut stderr = Vec::new();
-    crate::legacy_name_overrides::write_legacy_override_warnings(
-        &override_aware,
-        &projected_state,
-        &mut stderr,
-    )
-    .expect("warning write should succeed");
-    let stderr = String::from_utf8(stderr).expect("warning should be utf8");
-
-    assert!(stderr.contains("warning: applied legacy name override for mock.test.resource.legacy"));
-    assert!(stderr.contains("override attribute 'name' set to 'legacy-temp'"));
-    assert!(stderr.contains("original DSL"));
-}
-
-#[test]
-fn apply_does_not_require_flag_after_v7_to_v8_migration() {
-    let state_file = legacy_override_state();
-    let mut resource = Resource::with_provider("mock", "test.resource", "legacy", None);
-    resource.set_attr(
-        "name".to_string(),
-        Value::Concrete(ConcreteValue::String("legacy".into())),
-    );
-    let id = resource.id.clone();
-    let sorted_resources = vec![resolved(resource)];
-    let applied_state = State::<carina_core::resource::NoPlaceholder>::existing(
-        id.clone(),
-        HashMap::from([(
-            "name".to_string(),
+    let resource: Resource = Resource::with_provider("mock", "test.resource", "legacy", None)
+        .with_attribute(
+            "name",
             Value::Concrete(ConcreteValue::String("legacy-temp".into())),
-        )]),
-    )
-    .with_identifier("legacy-id");
-    let applied_states = HashMap::from([(
-        id.clone(),
-        complete_create(applied_state, &sorted_resources[0]),
-    )]);
-    let plan = plan_with_name_override(&id, "legacy-temp", "legacy");
+        );
+    let error = carina_core::name_override::NameOverrideAdmitted::admit(vec![resource], &state)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("mock.test.resource.legacy"), "{error}");
+    assert!(error.contains("name = \"legacy-temp\""), "{error}");
+    assert!(
+        error.contains("Carina no longer renames resources automatically."),
+        "{error}"
+    );
+    assert!(!error.contains("--accept-legacy-name-overrides"), "{error}");
+}
 
-    let migrated = build_state_after_apply(
-        ApplyStateSave {
-            state_file,
-            sorted_resources: &sorted_resources,
-            runtime_synthesized_resources: &[],
-            managed_current: &HashMap::new(),
-            applied_states: &applied_states,
-            plan: &plan,
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &HashSet::new(),
-            schemas: &SchemaRegistry::new(),
-        },
-        None,
-    )
-    .expect("writeback should migrate legacy override");
+#[test]
+fn legacy_name_record_is_an_error_instead_of_a_warning() {
+    let state = legacy_override_state();
+    let resource: Resource = Resource::with_provider("mock", "test.resource", "legacy", None)
+        .with_attribute(
+            "name",
+            Value::Concrete(ConcreteValue::String("legacy".into())),
+        );
+    let error = carina_core::name_override::NameOverrideAdmitted::admit(vec![resource], &state)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("mock.test.resource.legacy"), "{error}");
+    assert!(error.contains("name = \"legacy-temp\""), "{error}");
+    assert!(
+        error.contains("Carina no longer renames resources automatically."),
+        "{error}"
+    );
+    assert!(!error.contains("--accept-legacy-name-overrides"), "{error}");
+}
 
-    assert!(!migrated.has_legacy_name_overrides());
-    check_legacy_name_overrides(&migrated, false, ApplyTarget::Project(Path::new(".")))
-        .expect("second apply should not require the legacy accept flag");
+#[test]
+fn typed_record_is_removed_only_after_explicit_real_name_adoption() {
+    let mut state = legacy_override_state();
+    let mut row = state.resources()[0].clone();
+    row.name_overrides.get_mut("name").unwrap().original_value = Some("legacy".into());
+    state.upsert_resource(row).unwrap();
+    let resource: Resource = Resource::with_provider("mock", "test.resource", "legacy", None)
+        .with_attribute(
+            "name",
+            Value::Concrete(ConcreteValue::String("legacy-temp".into())),
+        );
+    let (_, cleanup) =
+        carina_core::name_override::NameOverrideAdmitted::admit(vec![resource], &state).unwrap();
+    assert!(!state.resources()[0].name_overrides.is_empty());
+    state.apply_name_override_cleanup(&cleanup);
+    assert!(state.resources()[0].name_overrides.is_empty());
 }
 
 #[tokio::test]
@@ -5262,7 +5311,6 @@ async fn run_apply_cancelled_after_partial_execution_persists_state_and_releases
         true,
         true,
         NonZeroUsize::new(1).unwrap(),
-        false,
         fixture.provider_context(),
         token,
         &observer_factory,
@@ -5349,7 +5397,6 @@ async fn apply_reports_heartbeat_lock_loss_instead_of_user_interrupt() {
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     );
     tokio::pin!(apply);
     tokio::select! {
@@ -5453,7 +5500,6 @@ async fn saved_plan_apply_does_not_save_or_release_after_heartbeat_lock_loss() {
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     );
     tokio::pin!(apply);
     tokio::select! {
@@ -5492,7 +5538,6 @@ async fn apply_cancel_token_integration_persists_completed_state_releases_lock_a
         true,
         true,
         NonZeroUsize::new(1).unwrap(),
-        false,
         fixture.provider_context(),
         token,
         &observer_factory,
@@ -5539,7 +5584,6 @@ async fn apply_cleanup_priority_persists_completed_state_and_releases_lock() {
         true,
         true,
         NonZeroUsize::new(1).unwrap(),
-        false,
         fixture.provider_context(),
         shutdown,
         &observer_factory,
@@ -5613,7 +5657,6 @@ async fn run_apply_locked_with_create_failure_persists_resolved_export_only() {
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await
     .unwrap_err();
@@ -5696,7 +5739,6 @@ async fn run_apply_locked_defers_value_resolvable_data_source_read_until_referen
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(4).unwrap(),
-        false,
     )
     .await
     .expect("apply should defer the read until target_role has been created");
@@ -5786,7 +5828,6 @@ async fn run_apply_locked_deposes_old_cbd_instance_when_delete_fails() {
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await
     .expect_err("old VPC delete should fail after replacement create succeeds");
@@ -5855,7 +5896,6 @@ async fn run_apply_locked_deposes_old_cbd_instance_when_delete_is_skipped_by_dep
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await
     .expect_err("old subnet delete failure should skip old VPC delete");
@@ -6118,7 +6158,6 @@ awscc.ec2.Subnet {{
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await
     .expect("apply should replace the VPC and anonymous subnet");
@@ -6185,7 +6224,6 @@ async fn post_apply_plan_refreshes_existing_resource_data_source_and_is_idempote
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(4).unwrap(),
-        false,
     )
     .await
     .expect("initial apply should succeed");
@@ -6338,7 +6376,6 @@ let nat = mock.ec2.NatGateway {{
         fixture.cancel_token(),
         &fixture.observer_factory(),
         NonZeroUsize::new(2).unwrap(),
-        false,
     )
     .await
     .expect("initial apply should create both resources");
@@ -6398,7 +6435,6 @@ let nat = mock.ec2.NatGateway {{
         fixture.cancel_token(),
         &fixture.observer_factory(),
         NonZeroUsize::new(2).unwrap(),
-        false,
     )
     .await
     .expect("sibling-only update should apply");
@@ -6514,7 +6550,6 @@ let igw = mock.ec2.InternetGateway {{{tags}
         fixture.cancel_token(),
         &fixture.observer_factory(),
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await
     .expect("initial apply should create the IGW with tags");
@@ -6532,7 +6567,6 @@ let igw = mock.ec2.InternetGateway {{{tags}
         fixture.cancel_token(),
         &fixture.observer_factory(),
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await
     .expect_err("the fixture rejects IGW updates");
@@ -6545,9 +6579,15 @@ let igw = mock.ec2.InternetGateway {{{tags}
             .expect("failed update must retain the IGW row"),
     )
     .expect("IGW row must serialize");
-    assert!(
-        row["explicit"]["children"].get("tags").is_some(),
-        "failed update must retain the still-live pending tags removal: {row:#?}"
+    assert_eq!(
+        row["explicit"],
+        serde_json::json!({"kind": "struct", "children": {"name": {"kind": "leaf"}}}),
+        "failed update must rebuild explicit without the removed tags: {row:#?}"
+    );
+    assert_eq!(
+        row["pending_removals"],
+        serde_json::json!([["tags"]]),
+        "failed update must retain the still-live tags removal separately: {row:#?}"
     );
 
     let (parsed, unresolved_parsed) = load();
@@ -6683,7 +6723,6 @@ async fn assert_failed_nested_pending_removal_is_replanned(
         fixture.cancel_token(),
         &fixture.observer_factory(),
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await
     .expect("initial apply should create the IGW with the nested field");
@@ -6739,7 +6778,6 @@ async fn assert_failed_nested_pending_removal_is_replanned(
         fixture.cancel_token(),
         &fixture.observer_factory(),
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await
     .expect_err("the fixture rejects IGW updates");
@@ -6753,11 +6791,25 @@ async fn assert_failed_nested_pending_removal_is_replanned(
     )
     .expect("IGW row must serialize");
     match case {
-        NestedPendingRemovalCase::StructAttribute => assert_eq!(
-            row["current"]["attributes"]["settings"]["description"],
-            serde_json::json!("web"),
-            "the failed provider update must leave the nested struct field live"
-        ),
+        NestedPendingRemovalCase::StructAttribute => {
+            assert_eq!(
+                row["current"]["attributes"]["settings"]["description"],
+                serde_json::json!("web"),
+                "the failed provider update must leave the nested struct field live"
+            );
+            assert_eq!(
+                row["explicit"]["children"]["settings"],
+                serde_json::json!({
+                    "kind": "struct", "children": {"enabled": {"kind": "leaf"}}
+                }),
+                "the removed struct child must be omitted from explicit"
+            );
+            assert_eq!(
+                row["pending_removals"],
+                serde_json::json!([["settings", "description"]]),
+                "the failed nested removal must retain its exact pending path"
+            );
+        }
         NestedPendingRemovalCase::ListElement | NestedPendingRemovalCase::DuplicateListElement => {
             assert_eq!(
                 row["current"]["attributes"]["rules"][0]["description"],
@@ -6769,9 +6821,20 @@ async fn assert_failed_nested_pending_removal_is_replanned(
 
     if complete_retry {
         assert_eq!(
-            row["explicit"]["children"]["rules"]["kind"],
-            serde_json::json!("whole-value"),
-            "ambiguous carried list identity must fall back to whole-value authoring"
+            row["explicit"]["children"]["rules"],
+            serde_json::json!({
+                "kind": "list-elements",
+                "elements": [
+                    {"kind": "struct", "children": {"port": {"kind": "leaf"}}},
+                    {"kind": "struct", "children": {"port": {"kind": "leaf"}}}
+                ]
+            }),
+            "ambiguous carried list identity must preserve the authored record"
+        );
+        assert_eq!(
+            row["pending_removals"],
+            serde_json::json!([["rules", "description"]]),
+            "the ambiguous nested removal must remain pending without a list index"
         );
     }
 
@@ -6829,7 +6892,6 @@ async fn assert_failed_nested_pending_removal_is_replanned(
         fixture.cancel_token(),
         &fixture.observer_factory(),
         NonZeroUsize::new(1).unwrap(),
-        false,
     )
     .await
     .expect("the retry update should apply the desired whole list");
@@ -6849,7 +6911,11 @@ async fn assert_failed_nested_pending_removal_is_replanned(
     assert_eq!(
         applied_row["explicit"]["children"]["rules"]["kind"],
         serde_json::json!("list-elements"),
-        "an Applied write must clear the whole-value fallback"
+        "an Applied write must rebuild the authored list record"
+    );
+    assert!(
+        applied_row.get("pending_removals").is_none(),
+        "an Applied write must clear the pending nested removal"
     );
 
     let (parsed, unresolved_parsed) = load();
@@ -6971,7 +7037,6 @@ let consumer = mock.iam.Role {{
         fixture.cancel_token(),
         &observer_factory,
         NonZeroUsize::new(4).unwrap(),
-        false,
     )
     .await
     .expect("apply should order chained deferred reads before the consumer");
@@ -8680,9 +8745,12 @@ fn build_state_after_apply_preserves_block_unique_name_attribute() {
     // Verify explicit tree includes "policies" (canonical name, not "policy")
     let carina_core::explicit::ExplicitFields::Struct {
         children: explicit_children,
-    } = &saved.explicit
+    } = &saved.stored_explicit_for_test().authored_for_assertion()
     else {
-        panic!("saved.explicit must be Struct, got: {:?}", saved.explicit);
+        panic!(
+            "saved.explicit must be Struct, got: {:?}",
+            saved.stored_explicit_for_test().authored_for_assertion()
+        );
     };
     assert!(
         explicit_children.contains_key("policies"),
@@ -8819,7 +8887,7 @@ fn block_unique_name_attribute_no_diff_when_hydrated() {
         &resolved(resource),
         &current,
         &saved,
-        Some(&prev_explicit),
+        Some(&crate::test_support::stored_authoring_fixture(prev_explicit.clone(), None).view()),
         Some(schema.as_schema()),
         &carina_core::differ::exact_comparison_schema_for_tests(),
         &carina_core::references::prepare_empty_for_tests(),
@@ -8947,11 +9015,11 @@ fn block_unique_name_attribute_state_roundtrip() {
     );
     let carina_core::explicit::ExplicitFields::Struct {
         children: explicit_children,
-    } = &saved_rs.explicit
+    } = &saved_rs.stored_explicit_for_test().authored_for_assertion()
     else {
         panic!(
             "saved_rs.explicit must be Struct, got: {:?}",
-            saved_rs.explicit
+            saved_rs.stored_explicit_for_test().authored_for_assertion()
         );
     };
     assert!(
@@ -9557,7 +9625,7 @@ fn resolve_exports_resolves_cross_file_resource_refs() {
     // Build a state file with a resource that has a binding and attributes
     let state = {
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 1,
             "lineage": "test",
@@ -9645,7 +9713,7 @@ fn resolve_exports_resolves_module_call_attribute_via_composition() {
 
     let state = {
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 1,
             "lineage": "test",
@@ -9768,7 +9836,7 @@ fn resolve_exports_resolves_chained_module_call_attribute_via_two_compositions()
 
     let state = {
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 1,
             "lineage": "test",
@@ -9947,7 +10015,7 @@ fn resolve_exports_picks_post_apply_role_arn_after_replace_3169() {
     // what `resolve_export_values_post_apply` sees as its `state` argument.
     let post_apply_state_file = {
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 2,
             "lineage": "test",
@@ -10138,7 +10206,7 @@ fn resolve_exports_resolves_data_source_attribute_after_apply_3266() {
     // to `state.resources`.
     let post_apply_state_file = {
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 2,
             "lineage": "test",
@@ -10782,7 +10850,6 @@ mod saved_plan_version_tests {
             true,
             false,
             std::num::NonZeroUsize::new(8).unwrap(),
-            false,
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             carina_core::shutdown::ShutdownToken::running(),
         )
@@ -10807,7 +10874,7 @@ mod saved_plan_version_tests {
 
     #[test]
     fn replacement_admission_requests_require_current_plan_format() {
-        assert_eq!(crate::commands::plan::PlanFile::CURRENT_VERSION, 51);
+        assert_eq!(crate::commands::plan::PlanFile::CURRENT_VERSION, 52);
     }
 
     #[tokio::test]
@@ -10868,7 +10935,6 @@ mod saved_plan_version_tests {
             true,
             false,
             std::num::NonZeroUsize::new(8).unwrap(),
-            false,
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             carina_core::shutdown::ShutdownToken::running(),
         )
@@ -10928,7 +10994,6 @@ mod saved_plan_version_tests {
             true,
             false,
             std::num::NonZeroUsize::new(8).unwrap(),
-            false,
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             carina_core::shutdown::ShutdownToken::running(),
         )
@@ -11015,7 +11080,6 @@ mod saved_plan_version_tests {
             true,
             false,
             std::num::NonZeroUsize::new(8).unwrap(),
-            false,
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             carina_core::shutdown::ShutdownToken::running(),
         )
@@ -11194,7 +11258,6 @@ mod saved_plan_version_tests {
             true,
             false,
             std::num::NonZeroUsize::new(8).unwrap(),
-            false,
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             carina_core::shutdown::ShutdownToken::running(),
         )

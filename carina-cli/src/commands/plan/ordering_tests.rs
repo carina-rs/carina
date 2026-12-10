@@ -131,6 +131,7 @@ fn try_fixture_document(path: &Path) -> Result<FixtureDocument, String> {
     let parsed = carina_core::parser::ExpandedParsedFile::default();
     let state = fixture.state_file;
     let ctx = crate::wiring::PlanContext {
+        name_override_cleanup: Default::default(),
         plan: crate::wiring::PlanOutcome::Planned(crate::wiring::PlannedPlan::Unrendered {
             plan: Box::new(fixture.checked.expect("valid fixture")).into(),
             references: carina_core::references::prepare_empty_for_tests(),

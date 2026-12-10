@@ -156,7 +156,7 @@ fn carina3122_live_distribution_readback_defaults_are_projected_away() {
         &desired,
         &current,
         &saved,
-        Some(&prev_explicit),
+        Some(&stored_authoring_fixture(prev_explicit.clone(), None).view()),
         None,
         &comparison,
         &carina_core::references::prepare_empty_for_tests(),
@@ -188,4 +188,21 @@ fn carina3122_fixtures_are_tagged_value_maps() {
         matches!(state_dc, Value::Concrete(ConcreteValue::Map(_))),
         "state distribution_config must be a Map, got {state_dc:?}"
     );
+}
+
+fn stored_authoring_fixture(
+    explicit: carina_core::explicit::ExplicitFields,
+    pending_removals: Option<carina_core::explicit::PendingRemovals>,
+) -> carina_core::explicit::StoredExplicit {
+    let row: carina_core::state_document::DecodedResourceState =
+        serde_json::from_value(serde_json::json!({
+            "resource_type": "test.Resource",
+            "identity": "fixture",
+            "provider": "mock",
+            "current": { "kind": "none" },
+            "explicit": explicit,
+            "pending_removals": pending_removals,
+        }))
+        .unwrap();
+    row.stored_explicit
 }

@@ -327,6 +327,7 @@ impl std::error::Error for SecretRehydrationSiteError {}
 impl std::fmt::Display for ApplyTimeUnknown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ApplyTimeUnknown::PendingPrefixName(_) => f.write_str("name is known after apply"),
             ApplyTimeUnknown::PendingReRead(pending) => pending.fmt(f),
         }
     }
@@ -351,6 +352,7 @@ impl std::fmt::Display for crate::resource::PendingReRead {
 /// Render an `ApplyTimeUnknown` to its plan-display string.
 pub fn render_unknown(reason: &ApplyTimeUnknown) -> String {
     match reason {
+        ApplyTimeUnknown::PendingPrefixName(_) => "(known after apply)".to_owned(),
         ApplyTimeUnknown::PendingReRead(pending) => match pending.reason() {
             crate::resource::ReReadReason::Incomplete { detail } => {
                 format!("(unknown until next refresh: read after apply was incomplete — {detail})")
@@ -3513,6 +3515,9 @@ pub fn rehydrate_secret_entry<P: PlaceholderKind>(
 
 pub fn redact_secrets_in_value(value: &Value) -> Result<SnapshotValue, SerializationError> {
     match value {
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(_))) => {
+            redact_secrets_only(value)
+        }
         Value::Deferred(DeferredValue::Unknown(reason)) => {
             Err(SerializationError::UnknownNotAllowed {
                 reason: Box::new(reason.clone()),
@@ -3607,9 +3612,8 @@ pub fn redact_secrets_in_resource_reusing_persisted_hashes<S: Clone, D: Clone>(
 
 /// Redact an effect resource in place, using a separately redacted planned
 /// resource only as the source of reusable secret digests. Non-secret values
-/// stay exactly as they appear in the effect: replacement creates may carry a
-/// temporary name, and cascade updates may deliberately retain unresolved
-/// references for apply-time resolution.
+/// stay exactly as they appear in the effect, including pending prefix intent
+/// and cascade-consumer references that resolve during apply.
 fn redact_resource_using_redacted_shape<S: Clone, D: Clone, T, E>(
     resource: &crate::resource::Resource<
         S,
@@ -14807,7 +14811,6 @@ mod tests {
 
     fn replacement_plan_with_previous_attributes(
         previous_attributes: std::collections::HashMap<String, Value>,
-        permanent_name_override: Option<crate::plan::PermanentNameOverride>,
     ) -> crate::plan::Plan {
         use crate::effect::ChangedCreateOnly;
         use crate::plan::ReplacementGroup;
@@ -14846,9 +14849,6 @@ mod tests {
                 )
             },
         });
-        if let Some(override_) = permanent_name_override {
-            plan.permanent_name_overrides.push(override_);
-        }
         plan
     }
 
@@ -14857,41 +14857,15 @@ mod tests {
         use crate::resource::{ExpandedConcreteValue as ConcreteValue, ExpandedValue as Value};
         use std::collections::HashMap;
 
-        let plan = replacement_plan_with_previous_attributes(
-            HashMap::from([(
-                "bucket_name".to_string(),
-                Value::Concrete(ConcreteValue::String("bucket-old".into())),
-            )]),
-            None,
-        );
+        let plan = replacement_plan_with_previous_attributes(HashMap::from([(
+            "bucket_name".to_string(),
+            Value::Concrete(ConcreteValue::String("bucket-old".into())),
+        )]));
         let expected = plan.replace_display.clone();
 
         let redacted = redact_secrets_in_plan(&plan).expect("plan redaction succeeds");
 
         assert_eq!(redacted.replace_display, expected);
-    }
-
-    #[test]
-    fn redact_secrets_in_plan_preserves_permanent_name_overrides() {
-        use crate::plan::PermanentNameOverride;
-        use crate::resource::{ResolvedResourceId, ResourceId};
-        use std::collections::HashMap;
-
-        let override_ = PermanentNameOverride {
-            resource_id: ResolvedResourceId::new(ResourceId::with_identity(
-                "aws.s3.Bucket",
-                "bucket",
-            )),
-            attribute: "bucket_name".to_string(),
-            temp_value: "bucket-temp".to_string(),
-            original_value: Some("bucket".to_string()),
-        };
-        let plan = replacement_plan_with_previous_attributes(HashMap::new(), Some(override_));
-        let expected = plan.permanent_name_overrides.clone();
-
-        let redacted = redact_secrets_in_plan(&plan).expect("plan redaction succeeds");
-
-        assert_eq!(redacted.permanent_name_overrides, expected);
     }
 
     #[test]
@@ -14907,10 +14881,10 @@ mod tests {
                 ConcreteValue::String("previous-secret".into()),
             )),
         ));
-        let plan = replacement_plan_with_previous_attributes(
-            HashMap::from([("password".to_string(), secret)]),
-            None,
-        );
+        let plan = replacement_plan_with_previous_attributes(HashMap::from([(
+            "password".to_string(),
+            secret,
+        )]));
 
         let redacted = redact_secrets_in_plan(&plan).expect("plan redaction succeeds");
         let value = redacted.replace_display[0]
@@ -14954,13 +14928,10 @@ mod tests {
                 Value::Concrete(ConcreteValue::List(vec![desired, public.clone()])),
             ),
         ] {
-            let plan = replacement_plan_with_previous_attributes(
-                HashMap::from([
-                    ("settings".into(), plaintext),
-                    ("ordinary".into(), public.clone()),
-                ]),
-                None,
-            );
+            let plan = replacement_plan_with_previous_attributes(HashMap::from([
+                ("settings".into(), plaintext),
+                ("ordinary".into(), public.clone()),
+            ]));
             let guide = Resource::new("aws.s3.Bucket", "bucket")
                 .with_attribute("settings", secret_shape)
                 .to_snapshot();
@@ -15306,5 +15277,62 @@ const RAW_OBSERVATION_MASKERS_API: () = ();
 impl From<crate::resource::SecretInPublicPosition> for SecretRehydrationSiteError {
     fn from(error: crate::resource::SecretInPublicPosition) -> Self {
         Self::new("public expression", error.into())
+    }
+}
+
+#[cfg(test)]
+mod pending_prefix_tests {
+    use super::*;
+    use crate::resource::knowledge::{KnowledgeContext, KnownValue};
+
+    #[test]
+    fn pending_prefix_saved_redaction_keeps_intent_without_allocation() {
+        let wire = serde_json::json!({
+            "Unknown": { "PendingPrefixName": { "prefix": "a-" } }
+        });
+        let value: Value = serde_json::from_value(wire.clone()).unwrap();
+        let saved = redact_secrets_in_value(&value).unwrap();
+        assert_eq!(serde_json::to_value(&saved).unwrap(), wire);
+        assert!(PersistedValue::encode_provider_value(&saved, None).is_err());
+    }
+
+    #[test]
+    fn pending_cannot_enter_crud_or_state_payload() {
+        let value: Value = serde_json::from_value(serde_json::json!({
+            "Unknown": { "PendingPrefixName": { "prefix": "a-" } }
+        }))
+        .expect("saved pending prefix leaf");
+        assert!(
+            KnownValue::from_apply(
+                value
+                    .knowledge(&KnowledgeContext::apply(
+                        &crate::binding_index::ResolvedBindings::default()
+                    ))
+                    .unwrap()
+            )
+            .is_err()
+        );
+        assert!(value_to_json(&value).is_err());
+        assert!(PersistedValue::encode_provider_value(&value, None).is_err());
+        assert_eq!(format_value(&value), "(known after apply)");
+        assert_eq!(
+            serde_json::to_value(&value).unwrap(),
+            serde_json::json!({
+                "Unknown": { "PendingPrefixName": { "prefix": "a-" } }
+            })
+        );
+    }
+}
+
+#[cfg(test)]
+mod pending_prefix_wire_tests {
+    #[test]
+    fn pending_prefix_decode_rejects_empty_or_extra_fields() {
+        for wire in [
+            serde_json::json!({"prefix":""}),
+            serde_json::json!({"prefix":"a-", "suffix":"already-issued"}),
+        ] {
+            assert!(serde_json::from_value::<crate::resource::PendingPrefixName>(wire).is_err());
+        }
     }
 }

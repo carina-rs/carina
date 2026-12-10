@@ -1,0 +1,14 @@
+{
+  "version": 3,
+  "states": {
+    "legacy-r-id": {
+      "name": "a-9774f418",
+      "replacement_key": "k1"
+    },
+    "d-id": {
+      "name": "d",
+      "comment": "a"
+    }
+  },
+  "data_sources": {}
+}

@@ -65,7 +65,7 @@ let child = query_module { pattern = "origin" }
     );
     let state_path = project.join("carina.state.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 21);
+    assert_eq!(state["version"], 22);
     let origin = state["resources"]
         .as_array()
         .unwrap()
@@ -119,7 +119,7 @@ let child = query_module { pattern = next.name }
         run(&["apply", "--auto-approve", "--lock=false", "plan.json"]),
     );
     let state: Value = serde_json::from_slice(&fs::read(state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 21);
+    assert_eq!(state["version"], 22);
     assert!(
         state["resources"]
             .as_array()

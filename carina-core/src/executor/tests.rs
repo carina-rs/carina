@@ -308,14 +308,22 @@ fn anonymous_deferred_collision_fixture() -> (
     SchemaRegistry,
     Resource,
 ) {
+    anonymous_deferred_collision_fixture_with_attribute("identity_input = value")
+}
+
+fn anonymous_deferred_collision_fixture_with_attribute(
+    attribute: &str,
+) -> (
+    crate::parser::ExpandedDeferredForExpression,
+    ResolvedBindings,
+    SchemaRegistry,
+    Resource,
+) {
     crate::validation::deferred_types::with_session_for_test(
         &crate::parser::LoadedProviderContext::empty_for_test(),
         |session| {
             let parsed = crate::parser::parse_file(
-                "let upstream = upstream_state { source = '../upstream' }\n\
-                 for value in upstream.values {\n\
-                   mock.test.Child { identity_input = value }\n\
-                 }\n",
+                &format!("let upstream = upstream_state {{ source = '../upstream' }}\nfor value in upstream.values {{ mock.test.Child {{ {attribute} }} }}\n"),
                 std::path::Path::new("main.crn"),
                 &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
             )
@@ -385,6 +393,7 @@ fn anonymous_deferred_collision_fixture() -> (
             let mut unresolved_child = Resource::from_id(child.id.clone());
             unresolved_child.attributes = child.attributes.clone();
             unresolved_child.binding = child.binding.clone();
+            unresolved_child.prefixes = child.prefixes.clone();
 
             (raw_template, bindings, schemas, unresolved_child)
         },
@@ -1326,12 +1335,6 @@ fn format_execution_event(event: &ExecutionEvent<'_>) -> String {
         ExecutionEvent::CascadeUpdateFailed { id, error } => {
             format!("cascade_fail:{}:{}", id, error)
         }
-        ExecutionEvent::RenameSucceeded { id, from, to } => {
-            format!("rename_ok:{}:{}:{}", id, from, to)
-        }
-        ExecutionEvent::RenameFailed { id, error } => {
-            format!("rename_fail:{}:{}", id, error)
-        }
         ExecutionEvent::RefreshStarted => "refresh_started".to_string(),
         ExecutionEvent::RefreshSucceeded { id } => {
             format!("refresh_ok:{}", id)
@@ -1846,7 +1849,6 @@ fn empty_execution_result() -> ExecutionResult {
         runtime_synthesized_resources: Vec::new(),
         replacement_writeback: Vec::new(),
         successfully_deleted: HashSet::new(),
-        permanent_name_overrides: HashMap::new(),
         managed_current: HashMap::new(),
         data_source_states: HashMap::new(),
         bindings: ResolvedBindings::default(),
@@ -14541,8 +14543,9 @@ fn review_4283_redacted_deferred_debug_drops_preview_snapshots() {
 }
 
 #[tokio::test]
-async fn review_4283_runtime_attribute_name_override_reaches_checkpoints() {
-    let (mut template, bindings, _, child) = anonymous_deferred_collision_fixture();
+async fn review_4283_runtime_authored_name_reaches_checkpoints() {
+    let (mut template, bindings, _, child) =
+        anonymous_deferred_collision_fixture_with_attribute(r#"identity_input = "authored-new""#);
     template.template_directives_mut().create_before_destroy =
         crate::resource::LoopDirective::Resolved(true);
     let mut schemas = SchemaRegistry::new();
@@ -14619,26 +14622,36 @@ async fn review_4283_runtime_attribute_name_override_reaches_checkpoints() {
     let result =
         completed_result(execute_plan(&provider, input, &observer, uncancelled_shutdown()).await);
     assert_eq!(result.failure_count(), 0, "events: {:?}", observer.events());
-    let override_ = &result.permanent_name_overrides[&child_id]["identity_input"];
-    assert_eq!(override_.original_value.as_deref(), Some("stable"));
-    assert_ne!(override_.temp_value, "stable");
     let creates = provider.captured_create_resources();
-    assert_eq!(
-        creates[0].get_attr("identity_input"),
-        Some(&crate::resource::Value::Concrete(
-            crate::resource::ConcreteValue::String(override_.temp_value.clone().into())
-        ))
-    );
+    let Some(Value::Concrete(ConcreteValue::String(created_name))) =
+        creates[0].get_attr("identity_input")
+    else {
+        panic!("create must have a concrete authored name");
+    };
+    assert_eq!(created_name.expose_plaintext(), "authored-new");
+    assert_ne!(created_name.expose_plaintext(), "stable");
     let snapshots = snapshots.lock().unwrap();
     let checkpoint = snapshots
         .iter()
         .find(|snapshot| snapshot.applied_states.contains_key(&child_id))
         .expect("created child must be checkpointed");
-    assert_eq!(
-        checkpoint.permanent_name_overrides[&child_id]["identity_input"],
-        *override_
-    );
     for saved in [&result, checkpoint] {
+        let Applied::Complete { request, .. } = &saved.applied_states[&child_id] else {
+            panic!("created child must retain accepted request provenance");
+        };
+        let Some(crate::resource::SnapshotValue::Concrete(crate::resource::ConcreteValue::String(
+            recorded_name,
+        ))) = request
+            .resolved_desired_attributes()
+            .values()
+            .get("identity_input")
+        else {
+            panic!("checkpoint must retain the concrete name sent to the provider");
+        };
+        assert_eq!(
+            recorded_name.expose_plaintext(),
+            created_name.expose_plaintext()
+        );
         let replacement = saved
             .replacement_writeback
             .iter()
@@ -14655,7 +14668,7 @@ async fn review_4283_runtime_attribute_name_override_reaches_checkpoints() {
     assert!(
         call_position(&calls, "create", &child_id.to_string())
             < call_position(&calls, "delete", &child_id.to_string()),
-        "prepared Attribute replacement should be create-first: {calls:?}"
+        "authored Attribute replacement should be create-first: {calls:?}"
     );
 }
 

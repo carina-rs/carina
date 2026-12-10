@@ -880,7 +880,11 @@ impl ExpandedBindingIndex {
                 if result.is_err() {
                     return;
                 }
-                let hint = reference.head_path().to_dot_string();
+                let hint = if matches!(value, Value::Deferred(DeferredValue::Interpolation(_))) {
+                    crate::value::format_value(value)
+                } else {
+                    reference.head_path().to_dot_string()
+                };
                 result = reference.check(|path| {
                     let binding = path.binding_address();
                     referenced_bindings.insert(binding.clone());

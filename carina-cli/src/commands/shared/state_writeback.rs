@@ -1,7 +1,7 @@
 //! State write-back helpers shared between `apply` and `destroy`.
 //!
 //! These helpers translate the in-memory execution result into a persisted
-//! `StateFile`: applying name overrides, building the post-apply state,
+//! `StateFile`: cleaning admitted compatibility records, building the post-apply state,
 //! resolving exports, and (for destroy) removing destroyed resources.
 
 use std::collections::{HashMap, HashSet};
@@ -24,12 +24,11 @@ use carina_core::provider::{
     UnknownCreateOutcome,
 };
 use carina_core::resource::{
-    AbsoluteBindingAddress, ConcreteValue, Current, ModuleSource, PersistedDirectiveFieldChange,
+    AbsoluteBindingAddress, Current, ModuleSource, PersistedDirectiveFieldChange,
     PersistedDirectives, ResolvedResource, ResolvedResourceId, Resource, ResourceId, SnapshotState,
-    Value,
 };
 #[cfg(test)]
-use carina_core::resource::{PersistedDirectiveField, State};
+use carina_core::resource::{PersistedDirectiveField, State, Value};
 use carina_core::schema::{CompiledResourceSchema as ResourceSchema, SchemaRegistry};
 use carina_core::value::PersistedExportValue;
 #[cfg(test)]
@@ -73,36 +72,6 @@ impl<S, P: carina_core::resource::PlaceholderKind> WithTestBinding for Resource<
     fn with_test_binding(mut self, binding: impl Into<String>) -> Self {
         self.binding = Some(absolute_binding(binding));
         self
-    }
-}
-
-/// Apply permanent name overrides from state to desired resources.
-///
-/// When a create_before_destroy replacement produces a non-renameable temporary name
-/// (can_rename=false), the state stores the permanent name. This function applies
-/// those overrides so the plan doesn't detect a false diff.
-pub(crate) fn apply_name_overrides(resources: &mut [Resource], state_file: &Option<StateFile>) {
-    let state_file = match state_file {
-        Some(sf) => sf,
-        None => return,
-    };
-
-    let overrides = state_file.build_name_overrides();
-    if overrides.is_empty() {
-        return;
-    }
-
-    for resource in resources.iter_mut() {
-        if let Some(name_overrides) = overrides.get(&resource.id) {
-            #[allow(clippy::iter_over_hash_type)]
-            // order reaches output; migration tracked in #4414
-            for (attr, value) in name_overrides {
-                resource.attributes.insert(
-                    attr.clone(),
-                    Value::Concrete(ConcreteValue::String(value.clone().into())),
-                );
-            }
-        }
     }
 }
 
@@ -306,6 +275,7 @@ pub(crate) struct ApplyStateSaveInputs<S = ModuleSource> {
     comparisons: ResolvedComparisonTable,
     references: Option<carina_core::references::ResolvedReferences>,
     final_desired: Option<crate::wiring::ReleaseWitness>,
+    name_override_cleanup: carina_core::name_override::NameOverrideCleanup,
 }
 
 impl<S: Clone> ApplyStateSaveInputs<S> {
@@ -326,6 +296,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             comparisons,
             references: None,
             final_desired: None,
+            name_override_cleanup: Default::default(),
         })
     }
 
@@ -339,6 +310,14 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
 
     pub(crate) fn with_final_desired(mut self, desired: crate::wiring::ReleaseWitness) -> Self {
         self.final_desired = Some(desired);
+        self
+    }
+
+    pub(crate) fn with_name_override_cleanup(
+        mut self,
+        cleanup: carina_core::name_override::NameOverrideCleanup,
+    ) -> Self {
+        self.name_override_cleanup = cleanup;
         self
     }
 
@@ -372,10 +351,11 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
 
     pub(crate) fn build_state(
         &self,
-        state: StateFile,
+        mut state: StateFile,
         result: &ExecutionResult<S>,
     ) -> Result<StateFile, AppError> {
-        build_state_after_apply_with_comparisons(
+        state.apply_name_override_cleanup(&self.name_override_cleanup);
+        let mut state = build_state_after_apply_with_comparisons(
             ApplyStateSave {
                 state_file: state,
                 sorted_resources: &self.sorted_resources,
@@ -390,10 +370,11 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             self.planned_secret_hashes.as_ref(),
             &self.comparisons,
             self.references.as_ref(),
-            &result.permanent_name_overrides,
             &result.replacement_writeback,
             self.final_desired.as_ref(),
-        )
+        )?;
+        state.apply_name_override_cleanup(&self.name_override_cleanup);
+        Ok(state)
     }
 }
 
@@ -646,8 +627,8 @@ pub(crate) struct SkippedExport {
 /// 2. Split `sorted_resources` into a managed view (Managed +
 ///    DataSource collapsed onto `Resource` by field projection)
 ///    and a composition view ([`LiveComposition::try_from`]).
-/// 3. Build the bindings view from the managed slice via
-///    [`ResolvedBindings::from_managed_with_state`] (#3176).
+/// 3. Build the usual desired-first view, using observations only for
+///    prefix-generated attributes, via [`ResolvedBindings::post_observation_live`].
 /// 4. Re-resolve each composition's `ResourceRef`s against that view via
 ///    [`resolve_live_composition_refs_post_apply`] (#3175), so a composition that
 ///    references a Replaced managed gets the *post*-replace value.
@@ -713,7 +694,7 @@ pub(crate) fn resolve_export_values_post_apply<D>(
                 // The compositions' attribute maps still hold pre-apply
                 // `ResourceRef`s and need to be re-resolved against the
                 // post-apply state in Step 4; only after that re-resolution can
-                // they be layered into the bindings view. We use `pre_apply`
+                // they be layered into the bindings view. We use `post_observation_live`
                 // with `compositions: &[]` here, then call
                 // `layer_live_compositions_post_apply` once the re-resolution is done.
                 // (carina#3181, carina#3248)
@@ -722,7 +703,7 @@ pub(crate) fn resolve_export_values_post_apply<D>(
                     input.schemas,
                     input.sorted_resources,
                 );
-                let mut bindings = ResolvedBindings::pre_apply_live(
+                let mut bindings = ResolvedBindings::post_observation_live(
                     carina_core::binding_index::LivePreApplyInputs {
                         managed: input.sorted_resources,
                         compositions: &[],
@@ -926,10 +907,6 @@ impl<'a> UpsertSource<'a> {
             Self::CurrentPresent(_state) => false,
             Self::CurrentMissingIdentifier(_state) => false,
         }
-    }
-
-    fn records_name_overrides(&self) -> bool {
-        self.is_create_result()
     }
 }
 
@@ -1758,7 +1735,6 @@ pub(crate) fn build_state_after_apply<S: Clone>(
         planned_secret_hashes,
         &comparisons,
         None,
-        &HashMap::new(),
         &[],
         None,
     )
@@ -1769,10 +1745,6 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
     planned_secret_hashes: Option<&HashMap<ResourceId, PersistedAttributes>>,
     comparisons: &ResolvedComparisonTable,
     references: Option<&carina_core::references::ResolvedReferences>,
-    runtime_name_overrides: &HashMap<
-        ResourceId,
-        HashMap<String, carina_core::name_override::NameOverride>,
-    >,
     runtime_replacements: &[carina_core::replacement::ReplacementWriteback],
     final_desired: Option<&crate::wiring::ReleaseWitness>,
 ) -> Result<StateFile, AppError> {
@@ -1805,15 +1777,6 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         &moved_origins,
         runtime_replacements,
     )?;
-    let mut permanent_name_overrides = plan.permanent_name_overrides_for_state();
-    #[allow(clippy::iter_over_hash_type)]
-    // keyed rebuild: distinct resources have fixed runtime-over-planned override precedence
-    for (id, overrides) in runtime_name_overrides {
-        permanent_name_overrides
-            .entry(id.clone())
-            .or_default()
-            .extend(overrides.clone());
-    }
     for (id, planned) in &writeback.upserts {
         let resource = planned.resource;
         let existing = moved_origins.find_persisted_row(&state, id);
@@ -1823,7 +1786,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
             .map_err(AppError::from)?;
         let owner_schema = resolved_comparison.owner_schema();
         let comparison_schema = resolved_comparison.context();
-        let mut resource_state =
+        let resource_state =
             comparison_schema.with_authoring(references, &resource.id, |comparison| {
                 let schema = Some(owner_schema.schema().as_schema());
                 Ok::<_, AppError>(match &planned.source {
@@ -1914,11 +1877,6 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                     }
                 })
             })??;
-        if planned.source.records_name_overrides()
-            && let Some(overrides) = permanent_name_overrides.get(id)
-        {
-            resource_state.name_overrides = overrides.clone();
-        }
         state.upsert_resource(resource_state)?;
     }
 
@@ -2154,7 +2112,7 @@ mod post_apply_states_tests {
 
         // state.resources carries the POST-apply value — this must win.
         let json = serde_json::json!({
-            "version": 21,
+            "version": 22,
             "exports_version": 1,
             "serial": 1,
             "lineage": "test",
@@ -2297,6 +2255,7 @@ mod post_apply_states_tests {
 
 #[cfg(test)]
 mod apply_state_save_tests {
+    use crate::test_support::StoredAuthoringAssertions;
     use carina_core::schema::{
         PatternAttributeSchema, PatternAttributeType, PatternResourceSchema,
     };
@@ -2689,7 +2648,7 @@ mod apply_state_save_tests {
             })
             .unwrap()
             .unwrap();
-        let prior_explicit = row.explicit.clone();
+        let prior_explicit = row.stored_explicit_for_test().authored_for_assertion();
         let mut state = StateFile::new();
         state.upsert_resource(row).unwrap();
         let fresh = State::<carina_core::resource::NoPlaceholder>::existing(
@@ -2728,8 +2687,14 @@ mod apply_state_save_tests {
         let row = state
             .find_resource("mock", "keys.Resource", "example")
             .unwrap();
-        assert_eq!(row.explicit, prior_explicit);
-        assert!(matches!(&row.explicit, ExplicitFields::Struct { .. }));
+        assert_eq!(
+            row.stored_explicit_for_test().authored_for_assertion(),
+            prior_explicit
+        );
+        assert!(matches!(
+            &row.stored_explicit_for_test().authored_for_assertion(),
+            ExplicitFields::Struct { .. }
+        ));
         assert_eq!(
             row.persisted_attributes().unwrap().to_values(),
             fresh.to_snapshot().attributes,
@@ -2817,15 +2782,17 @@ mod apply_state_save_tests {
         })
     }
 
-    fn plan_with_name_override(id: &ResourceId, temp_value: &str, original_value: &str) -> Plan {
-        let mut plan = Plan::new();
-        plan.fixture_add_permanent_name_override(
-            ResolvedResourceId::new(id.clone()),
-            "name",
-            temp_value,
-            Some(original_value.to_string()),
+    fn seed_compatibility_record(mut state: StateFile, id: &ResourceId) -> StateFile {
+        let mut row = state.find_resource_for_id(id).unwrap().clone();
+        row.name_overrides.insert(
+            "name".into(),
+            NameOverride {
+                temp_value: "stable-cbd".into(),
+                original_value: Some("stable".into()),
+            },
         );
-        plan
+        state.upsert_resource(row).unwrap();
+        state
     }
 
     fn applied_name_state(id: &ResourceId, name: &str) -> State {
@@ -3493,11 +3460,6 @@ mod apply_state_save_tests {
             HashMap::from([("name".to_string(), name), ("tags".to_string(), tags)]),
             &schemas,
         );
-        let prior_explicit = existing
-            .find_resource_for_id(&id)
-            .expect("created IGW row")
-            .explicit
-            .clone();
         let failed_plan = plan_after_writeback(&desired, &existing, &schemas);
         assert!(
             failed_plan.effects().iter().any(|effect| matches!(
@@ -3527,13 +3489,18 @@ mod apply_state_save_tests {
         )
         .expect("failed update should write refreshed current state");
 
+        let row = saved.find_resource_for_id(&id).expect("saved IGW row");
         assert_eq!(
-            saved
-                .find_resource_for_id(&id)
-                .expect("saved IGW row")
-                .explicit,
-            prior_explicit,
-            "an unapplied update must rebuild desired authoring and retain the live pending tags removal"
+            row.stored_explicit_for_test().authored_for_assertion(),
+            ExplicitFields::Struct {
+                children: HashMap::from([("name".to_string(), ExplicitFields::Leaf)]),
+            },
+            "an unapplied update must rebuild explicit from current desired fields"
+        );
+        assert_eq!(
+            serde_json::to_value(row.stored_explicit_for_test().pending_for_assertion()).unwrap(),
+            serde_json::json!([["tags"]]),
+            "the still-live tags removal must be recorded separately"
         );
         let retry_plan = plan_after_writeback(&desired, &saved, &schemas);
         assert!(
@@ -3607,6 +3574,23 @@ mod apply_state_save_tests {
         let row = saved
             .find_resource_for_id(&id)
             .expect("carried row must exist");
+        assert_eq!(
+            row.stored_explicit_for_test().authored_for_assertion(),
+            ExplicitFields::Struct {
+                children: HashMap::from([(
+                    "settings".to_string(),
+                    ExplicitFields::Struct {
+                        children: HashMap::from([("enabled".to_string(), ExplicitFields::Leaf)]),
+                    },
+                )]),
+            },
+            "explicit must omit the removed description child"
+        );
+        assert_eq!(
+            serde_json::to_value(row.stored_explicit_for_test().pending_for_assertion()).unwrap(),
+            serde_json::json!([["settings", "description"]]),
+            "the still-live struct child must be recorded as its exact pending path"
+        );
         let retry_plan = plan_after_writeback(&desired, &saved, &schemas);
         assert!(
             retry_plan.effects().iter().any(|effect| matches!(
@@ -3617,7 +3601,7 @@ mod apply_state_save_tests {
                 } if changed_attributes.iter().any(|key| key == "settings")
             )),
             "the carried row must retain the pending nested struct removal; explicit={:#?}, plan={retry_plan:#?}",
-            row.explicit,
+            row.stored_explicit_for_test().authored_for_assertion(),
         );
     }
 
@@ -3695,7 +3679,7 @@ mod apply_state_save_tests {
                 } if changed_attributes.iter().any(|key| key == "rules")
             )),
             "the carried row must retain the pending list-element removal; explicit={:#?}, plan={retry_plan:#?}",
-            row.explicit,
+            row.stored_explicit_for_test().authored_for_assertion(),
         );
     }
 
@@ -4129,7 +4113,8 @@ mod apply_state_save_tests {
         let ExplicitFields::Struct { children } = &saved
             .find_resource_for_id(&id)
             .expect("imported row exists")
-            .explicit
+            .stored_explicit_for_test()
+            .authored_for_assertion()
         else {
             panic!("import must establish a desired authoring record");
         };
@@ -4476,7 +4461,7 @@ mod apply_state_save_tests {
                 runtime_synthesized_resources: &[],
                 managed_current: &HashMap::new(),
                 applied_states: &HashMap::from([(id.clone(), Applied::CreateInFlight(pending))]),
-                plan: &plan_with_name_override(&id, "stable-cbd", "stable"),
+                plan: &Plan::new(),
                 successfully_deleted: &HashSet::new(),
                 failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
@@ -4484,6 +4469,7 @@ mod apply_state_save_tests {
             None,
         )
         .expect("initial in-flight writeback");
+        let initial = seed_compatibility_record(initial, &id);
         let before = serde_json::to_value(
             initial
                 .find_resource_for_id(&id)
@@ -4766,7 +4752,7 @@ mod apply_state_save_tests {
                 runtime_synthesized_resources: &[],
                 managed_current: &HashMap::new(),
                 applied_states: &HashMap::from([(id.clone(), Applied::CreateInFlight(pending))]),
-                plan: &plan_with_name_override(&id, "stable-cbd", "stable"),
+                plan: &Plan::new(),
                 successfully_deleted: &HashSet::new(),
                 failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
@@ -4774,6 +4760,7 @@ mod apply_state_save_tests {
             None,
         )
         .expect("initial in-flight writeback");
+        let initial = seed_compatibility_record(initial, &id);
         let initial_row = initial
             .find_resource_for_id(&id)
             .expect("initial in-flight row");
@@ -4790,6 +4777,7 @@ mod apply_state_save_tests {
         let initial_secrets = initial_envelope.secrets().clone();
         let initial_started_at = initial_pending.started_at().clone();
         let initial_name_overrides = initial_row.name_overrides.clone();
+        assert!(!initial_name_overrides.is_empty());
 
         let Current::CreateInFlight(loaded) = initial.build_state_for_resource(&id) else {
             panic!("written pending row must load as in flight");
@@ -4813,7 +4801,7 @@ mod apply_state_save_tests {
                 runtime_synthesized_resources: &[],
                 managed_current: &HashMap::new(),
                 applied_states: &HashMap::from([(id.clone(), Applied::CreateInFlight(repended))]),
-                plan: &plan_with_name_override(&id, "changed-cbd", "changed"),
+                plan: &Plan::new(),
                 successfully_deleted: &HashSet::new(),
                 failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
@@ -4857,7 +4845,10 @@ mod apply_state_save_tests {
             &carina_core::differ::exact_comparison_context_for_tests(),
         )
         .expect("fresh continuation must encode");
-        existing.explicit = ExplicitFields::Unrecorded;
+        existing.set_stored_explicit_for_test(crate::test_support::stored_authoring_fixture(
+            ExplicitFields::Unrecorded,
+            None,
+        ));
 
         let mut state = StateFile::new();
         state
@@ -4882,7 +4873,9 @@ mod apply_state_save_tests {
         )
         .expect("persisted re-pend without a prior row must encode");
         assert_eq!(
-            seeded_without_prior.explicit,
+            seeded_without_prior
+                .stored_explicit_for_test()
+                .authored_for_assertion(),
             ExplicitFields::Struct {
                 children: HashMap::from([("name".to_string(), ExplicitFields::Leaf)])
             }
@@ -4898,7 +4891,7 @@ mod apply_state_save_tests {
         )
         .expect("persisted re-pend must encode");
         assert_eq!(
-            repaired.explicit,
+            repaired.stored_explicit_for_test().authored_for_assertion(),
             ExplicitFields::Struct {
                 children: HashMap::from([("name".to_string(), ExplicitFields::Leaf)])
             }
@@ -5031,7 +5024,7 @@ mod apply_state_save_tests {
                 runtime_synthesized_resources: &[],
                 managed_current: &HashMap::new(),
                 applied_states: &HashMap::from([(id.clone(), Applied::CreateInFlight(pending))]),
-                plan: &plan_with_name_override(&id, "stable-cbd", "stable"),
+                plan: &Plan::new(),
                 successfully_deleted: &HashSet::new(),
                 failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
@@ -5039,6 +5032,7 @@ mod apply_state_save_tests {
             None,
         )
         .expect("initial in-flight writeback");
+        initial = seed_compatibility_record(initial, &id);
         initial
             .upsert_deposed_generation(
                 &id.provider,
@@ -5095,7 +5089,10 @@ mod apply_state_save_tests {
         assert_eq!(row.directives, before.directives);
         assert_eq!(row.prefixes, before.prefixes);
         assert_eq!(row.name_overrides, before.name_overrides);
-        assert_eq!(row.explicit, before.explicit);
+        assert_eq!(
+            row.stored_explicit_for_test().authored_for_assertion(),
+            before.stored_explicit_for_test().authored_for_assertion()
+        );
         assert_eq!(row.protected, before.protected);
     }
 
@@ -5188,7 +5185,9 @@ mod apply_state_save_tests {
             assert_eq!(stored.len(), 2);
             assert_eq!(stored[0]["port"], 443);
             assert_eq!(stored[1]["port"], 80);
-            let ExplicitFields::Struct { children } = &row.explicit else {
+            let ExplicitFields::Struct { children } =
+                &row.stored_explicit_for_test().authored_for_assertion()
+            else {
                 panic!("expected root Struct");
             };
             let ExplicitFields::ListElements { elements } = &children["rules"] else {
@@ -5278,63 +5277,54 @@ mod apply_state_save_tests {
     }
 
     #[test]
-    fn writeback_persists_typed_name_override_from_plan() {
-        let mut resource = Resource::with_provider("mock", "test.resource", "thing", None);
-        resource.set_attr(
-            "name".to_string(),
-            Value::Concrete(ConcreteValue::String("dsl-new".into())),
-        );
+    fn writeback_drops_admitted_record_at_checkpoint_and_final_save() {
+        let resource = Resource::with_provider("mock", "test.resource", "thing", None)
+            .with_attribute(
+                "name",
+                Value::Concrete(ConcreteValue::String("dsl-new".into())),
+            );
         let id = resource.id.clone();
-        let sorted_resources = vec![resource];
         let mut existing = ResourceState::new("test.resource", "thing", "mock");
         existing.name_overrides.insert(
-            "name".to_string(),
+            "name".into(),
             NameOverride {
-                temp_value: "old-temp".to_string(),
-                original_value: Some("stale-dsl".to_string()),
+                temp_value: "old-temp".into(),
+                original_value: Some("stale-dsl".into()),
             },
         );
-        let mut state_file = StateFile::new();
-        state_file
-            .upsert_resource(existing)
-            .expect("test state setup must be valid");
-        let applied_states = HashMap::from([(
-            id.clone(),
-            complete_create(applied_name_state(&id, "new-temp"), &sorted_resources[0]),
-        )]);
-        let plan = plan_with_name_override(&id, "new-temp", "dsl-new");
-
-        let state = build_state_after_apply(
-            ApplyStateSave {
-                state_file,
-                sorted_resources: &ResolvedResource::collect_resolved(sorted_resources.clone())
-                    .unwrap(),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &applied_states,
-                plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
-                schemas: &carina_core::schema::SchemaRegistry::new(),
-            },
+        let mut base = StateFile::new();
+        base.upsert_resource(existing).unwrap();
+        let (_, cleanup) = carina_core::name_override::NameOverrideAdmitted::admit(
+            std::slice::from_ref(&resource),
+            &base,
+        )
+        .unwrap();
+        let resources = vec![resolved(resource)];
+        let inputs = ApplyStateSaveInputs::new_for_test(
+            resources.clone(),
+            Plan::new(),
+            SchemaRegistry::new(),
             None,
         )
-        .expect("state writeback should succeed");
-
-        let saved = state
-            .find_resource("mock", "test.resource", "thing")
-            .expect("resource should be persisted");
-        assert_eq!(
-            saved.name_overrides.get("name"),
-            Some(&NameOverride {
-                temp_value: "new-temp".to_string(),
-                original_value: Some("dsl-new".to_string()),
-            })
+        .with_name_override_cleanup(cleanup);
+        let mut result = ExecutionResult::empty();
+        result.applied_states.insert(
+            id.clone(),
+            complete_create(applied_name_state(&id, "dsl-new"), &resources[0]),
         );
+        let checkpoint = inputs.build_state(base, &result).unwrap();
+        let final_state = inputs.build_state(checkpoint.clone(), &result).unwrap();
+        for state in [checkpoint, final_state] {
+            let row = state.find_resource_for_id(&id).unwrap();
+            assert!(row.name_overrides.is_empty());
+            let json = serde_json::to_value(row).unwrap();
+            assert!(json.get("name_overrides").is_none());
+            assert_eq!(json["current"]["attributes"]["name"], "dsl-new");
+        }
     }
 
     #[test]
-    fn writeback_overwrites_legacy_original_value_with_plan_data() {
+    fn writeback_cannot_manufacture_original_value_for_legacy_records() {
         let mut resource = Resource::with_provider("mock", "test.resource", "thing", None);
         resource.set_attr(
             "name".to_string(),
@@ -5358,7 +5348,7 @@ mod apply_state_save_tests {
             id.clone(),
             complete_create(applied_name_state(&id, "legacy-temp"), &sorted_resources[0]),
         )]);
-        let plan = plan_with_name_override(&id, "legacy-temp", "dsl-value");
+        let plan = Plan::new();
 
         let state = build_state_after_apply(
             ApplyStateSave {
@@ -5384,7 +5374,7 @@ mod apply_state_save_tests {
             saved.name_overrides.get("name"),
             Some(&NameOverride {
                 temp_value: "legacy-temp".to_string(),
-                original_value: Some("dsl-value".to_string()),
+                original_value: None,
             })
         );
     }
@@ -6168,7 +6158,6 @@ mod apply_state_save_tests {
                 "create_before_destroy": false,
                 "changed_create_only": ["cidr_block"],
                 "cascade_ref_hints": [],
-                "temporary_name": null,
                 "previous_attributes": previous_attributes,
             }
         ]);
@@ -6359,7 +6348,6 @@ mod apply_state_save_tests {
                 "create_before_destroy": false,
                 "changed_create_only": ["name"],
                 "cascade_ref_hints": [],
-                "temporary_name": null,
                 "previous_attributes": previous_attributes,
             }
         ]);
@@ -6496,7 +6484,6 @@ mod apply_state_save_tests {
                 "create_before_destroy": false,
                 "changed_create_only": ["name"],
                 "cascade_ref_hints": [],
-                "temporary_name": null,
                 "previous_attributes": previous_attributes,
             }
         ]);
@@ -8118,7 +8105,7 @@ mod apply_state_save_tests {
         );
     }
     #[test]
-    fn review_4283_runtime_name_override_survives_checkpoint_and_final_writeback() {
+    fn review_4283_runtime_authored_name_survives_checkpoint_and_final_writeback() {
         let resource = resolved(
             Resource::with_provider("mock", "test.resource", "thing", None).with_attribute(
                 "name",
@@ -8159,39 +8146,17 @@ mod apply_state_save_tests {
                 &result.runtime_synthesized_resources[0],
             ),
         );
-        result.permanent_name_overrides.insert(
-            id.clone(),
-            HashMap::from([(
-                "name".into(),
-                NameOverride {
-                    temp_value: "new-temp".into(),
-                    original_value: Some("dsl-name".into()),
-                },
-            )]),
-        );
         let checkpoint = inputs.build_state(StateFile::new(), &result).unwrap();
         let final_state = inputs.build_state(checkpoint.clone(), &result).unwrap();
         for state in [&checkpoint, &final_state] {
             let row = state.find_resource_for_id(&id).unwrap();
-            assert_eq!(
-                row.name_overrides.get("name"),
-                Some(&NameOverride {
-                    temp_value: "new-temp".into(),
-                    original_value: Some("dsl-name".into()),
-                }),
-                "runtime overrides must persist with the original DSL value"
-            );
-            let mut desired = vec![
+            assert!(row.name_overrides.is_empty());
+            let desired = [
                 Resource::with_provider("mock", "test.resource", "thing", None).with_attribute(
                     "name",
-                    Value::Concrete(ConcreteValue::String("dsl-name".into())),
+                    Value::Concrete(ConcreteValue::String("new-temp".into())),
                 ),
             ];
-            apply_name_overrides(&mut desired, &Some(state.clone()));
-            assert_eq!(
-                desired[0].get_attr("name"),
-                Some(&Value::Concrete(ConcreteValue::String("new-temp".into())))
-            );
             let next_plan = plan_after_writeback(&desired[0], state, &schemas);
             assert!(
                 !next_plan.has_mutations(),
@@ -8597,7 +8562,9 @@ mod stage4_unknown_err_tests {
                 reason,
                 context: SerializationContext::StateWriteback,
             } => {
-                let ApplyTimeUnknown::PendingReRead(pending) = *reason;
+                let ApplyTimeUnknown::PendingReRead(pending) = *reason else {
+                    panic!("expected reread unknown");
+                };
                 assert_eq!(pending, carina_core::resource::PendingReRead::not_found());
             }
             other => {

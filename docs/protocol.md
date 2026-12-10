@@ -183,7 +183,20 @@ The plan records `satisfied_waits` as wait scheduler identities when an unchange
 target’s cached state satisfies `until` and the wait gates a pending consumer
 change. Replay retains this evidence through scheduling; an absent wait without
 recorded satisfaction remains a missing dependency.
-Format-50 and older plans must be regenerated; their version gate fails
+Format 52 removes generated replacement names from display metadata, saved
+replacement inputs, and plan override records. An unfixed prefix name is encoded as
+`{"Unknown":{"PendingPrefixName":{"prefix":"a-"}}}` with its prefix provenance.
+Plans display `(known after apply)` and retain consumer references. Saving or
+decoding a plan allocates no name. Final write preparation generates the name
+once and retains the concrete request and writeback together. Create-first
+replacement rotates only the schema's unique-name attribute when it has prefix
+provenance; same-prefix delete-first replacement reuses the stored name.
+An unchanged plain unique name is rejected when it would collide with the old
+instance. An in-memory prepared request retains its issued name for retries and
+continuations. ID-less in-flight persistence does not retain ordinary public
+request attributes, so a resend after a process restart prepares a new prefix
+name; format 52 adds no durable name reservation.
+Format-51 and older plans must be regenerated; their version gate fails
 before payload decoding or fingerprint verification.
 
 Every typed destination uses one String/Int identity rule: same identity
@@ -438,7 +451,8 @@ request, rejecting any obligation that remains unresolved.
 
 Finalized plans expose only classified desired write sites. Predicate evaluation
 requires an applicable rule bound to such a site; arbitrary strings and state
-values cannot invoke it. Replacement checks see the generated temporary name.
+values cannot invoke it. Replacement checks see authored name inputs, including
+pending prefix intent; final dispatch checks the generated concrete name.
 Plan normalization and dispatch share the host default-tag merge, and authored
 validation reuses that same merge before checking desired inputs. Diagnostics
 name only the attribute, code and reason, including for secret values.
@@ -938,8 +952,7 @@ be regenerated; there is no saved-plan backward compatibility.
 Saved-plan format 39 supersedes main format 38 and retains its resolved
 lifecycle directives and per-element loop expressions. It stores complete
 resolved dependency addresses and
-graph-projected managed-row destroy dependencies. Current saved plans require
-state v21; older plans must be regenerated before apply.
+graph-projected managed-row destroy dependencies.
 Deferred effects carry compiled dependency templates; live module handles are
 consumed before saved compositions are encoded. Older plans must be regenerated
 with `carina plan --out`.
@@ -958,14 +971,22 @@ Saved-plan format 42 introduced replacement history (`previous_attributes`) and
 create-first dependency requirements (`required_by`, `required_children`). These
 are requests: loading a plan revalidates replacement order against the target's
 schema. `replacement_inputs` retains each old instance's snapshot by full resource
-address, generation and provider identifier, and retains prepared names
-independently of replacement display metadata. Format 42 and older plans fail the
+address, generation and provider identifier. At that version, it also retained
+prepared replacement names independently of display metadata; format 51 removes
+that naming metadata. Format 42 and older plans fail the
 version gate before payload decoding and must be regenerated with `carina plan --out`.
+
+State format 22 separates authored `explicit` fields from unconfirmed
+`pending_removals`, stored as field paths without list indices. Reading v21
+replaces every `whole-value` authoring node with `leaf` and moves its prefixed
+pending paths into `pending_removals`. The conversion keeps lineage and serial
+and does not change the saved-plan format (52), so a current-format plan made
+against v21 state can still apply after conversion.
 
 State format 21 stores current and deposed dependencies and persisted
 `depends_on` directives as complete managed resource addresses. Full-state reads
-accept exactly v21; see [State format upgrades](../site/src/content/guides/state-management.md#state-format-upgrades)
-for rewriting older state. Saved plans must be regenerated.
+accept v22 and convert v21 on read; see [State format upgrades](../site/src/content/guides/state-management.md#state-format-upgrades)
+for rewriting older state. Saved plans from earlier formats must be regenerated.
 Exports-only reads check `exports_version` without inspecting the state body
 version, so v17 and later bodies, including future versions, remain readable
 when their exports encoding is supported. Exports-only reads always require
@@ -1003,7 +1024,7 @@ would make nested write-only provenance ambiguous or contradictory:
 
 The host uses nested write-only typing both to reassert the containing
 top-level attribute during an otherwise necessary update and to compare the
-unobservable leaves against accepted-request provenance. State format v21
+unobservable leaves against accepted-request provenance. State format v22
 requires that typed per-instance leaf record on applied and missing-identifier rows.
 
 Version 12 hosts and providers required an exact v12 match. Rejecting v11 at

@@ -1,5 +1,6 @@
 use super::*;
 use crate::provider_text_fixtures::*;
+use carina_core::explicit::{ExplicitFields, PendingRemovals};
 use carina_core::test_utils::prepared_write;
 mod create_writeback_fixtures;
 mod provider_text_secret_redaction;
@@ -552,20 +553,20 @@ fn carried_reference_list_keeps_removal_provenance_across_alias_and_arn() {
             None,
         )
         .unwrap();
-        let ExplicitFields::Struct { children } = &row.explicit else {
+        let ExplicitFields::Struct { children } = row.stored_explicit.authored_for_assertion()
+        else {
             panic!("resource authoring")
         };
-        match &children["rules"] {
-            ExplicitFields::WholeValue { pending } => assert_eq!(
-                serde_json::to_value(pending).unwrap(),
-                serde_json::json!([["removed"]])
-            ),
-            ExplicitFields::ListElements { elements } => assert!(
-                matches!(&elements[0],
-                ExplicitFields::Struct { children } if children.contains_key("removed")),
+        if row.stored_explicit.pending_for_assertion().is_some() {
+            assert_pending_rules(&row, &[&["removed"]]);
+        } else {
+            let ExplicitFields::ListElements { elements } = &children["rules"] else {
+                panic!("removal evidence lost for {desired_key}");
+            };
+            assert!(
+                matches!(&elements[0], ExplicitFields::Struct { children } if children.contains_key("removed")),
                 "{elements:?}"
-            ),
-            other => panic!("removal evidence lost for {desired_key}: {other:?}"),
+            );
         }
     }
 }
@@ -619,7 +620,7 @@ fn diff<P: StateValueLeaf>(
     desired: &carina_core::resource::ResolvedResource,
     current: &State<P>,
     saved_attrs: &carina_core::provider::LiftedSavedAttrs,
-    prev_explicit: Option<&carina_core::explicit::ExplicitFields>,
+    prev_explicit: Option<&carina_core::explicit::ExplicitFieldsView>,
     schema: Option<&carina_core::schema::CompiledResourceSchema>,
 ) -> carina_core::differ::Diff {
     carina_core::differ::diff_for_test(
@@ -745,8 +746,8 @@ fn create_outcome_unknown_row_round_trips_without_identifier_or_token() {
     );
     assert_eq!(row.deposed.len(), 1);
 
-    let encoded = serde_json::to_value(&state).expect("v21 state must serialize");
-    assert_eq!(encoded["version"], serde_json::json!(21));
+    let encoded = serde_json::to_value(&state).expect("v22 state must serialize");
+    assert_eq!(encoded["version"], serde_json::json!(22));
     assert_eq!(
         encoded["resources"][0]["current"],
         serde_json::json!({
@@ -1124,7 +1125,7 @@ fn current_in_flight_row_has_stable_golden_serialization() {
 
     assert_eq!(
         serde_json::to_string(&state.resources()[0]).expect("current row serializes"),
-        r#"{"resource_type":"test.Resource","identity":"pending","provider":"mock","current":{"kind":"create_in_flight","envelope":{"token":"opaque-token","identifier":null,"write_only":{},"secrets":{}},"started_at":"2026-10-23T08:00:00Z"},"protected":false,"directives":{"force_delete":false,"create_before_destroy":false,"prevent_destroy":{"kind":"unspecified"}},"prefixes":{},"name_overrides":{},"binding":null,"dependency_bindings":[]}"#
+        r#"{"resource_type":"test.Resource","identity":"pending","provider":"mock","current":{"kind":"create_in_flight","envelope":{"token":"opaque-token","identifier":null,"write_only":{},"secrets":{}},"started_at":"2026-10-23T08:00:00Z"},"protected":false,"directives":{"force_delete":false,"create_before_destroy":false,"prevent_destroy":{"kind":"unspecified"}},"prefixes":{},"binding":null,"dependency_bindings":[]}"#
     );
 }
 
@@ -1292,6 +1293,19 @@ fn carried_rules_fixture(
     )
     .expect("carried row");
 
+    if carried.stored_explicit.pending_for_assertion().is_some() {
+        let stored = carried.persisted_attributes().unwrap().to_values();
+        assert_eq!(
+            carried.stored_explicit.authored_for_assertion(),
+            explicit::build_from_read_resource_for_stored_values(
+                &desired,
+                &stored,
+                None,
+                &exact_comparison_context()
+            ),
+            "whole-list retries retain exactly the normal desired-backed authoring"
+        );
+    }
     (desired, fresh, carried)
 }
 
@@ -1305,15 +1319,33 @@ fn assert_explicit_struct_keys(explicit: &ExplicitFields, expected: &[&str]) {
     }
 }
 
-fn whole_value(paths: &[&[&str]]) -> ExplicitFields {
-    ExplicitFields::WholeValue {
-        pending: carina_core::explicit::PendingPaths::try_new(
-            paths
-                .iter()
-                .map(|path| path.iter().map(|segment| (*segment).to_string()).collect()),
-        )
-        .expect("test pending paths are non-empty and valid"),
-    }
+fn row_view(row: &ResourceState) -> ExplicitFieldsView {
+    row.explicit_view()
+}
+
+fn pending_rules(paths: &[&[&str]]) -> Option<PendingRemovals> {
+    PendingRemovals::try_new(paths.iter().map(|path| {
+        std::iter::once("rules".to_string())
+            .chain(path.iter().map(|segment| (*segment).to_string()))
+            .collect()
+    }))
+}
+
+fn assert_pending_rules(row: &ResourceState, paths: &[&[&str]]) {
+    assert_eq!(
+        row.stored_explicit.pending_for_assertion(),
+        pending_rules(paths)
+    );
+    let ExplicitFields::Struct { children } = row.stored_explicit.authored_for_assertion() else {
+        panic!("resource authoring");
+    };
+    let ExplicitFields::ListElements { elements } = &children["rules"] else {
+        panic!(
+            "expected desired-backed authored list: {:?}",
+            children["rules"]
+        );
+    };
+    assert!(!elements.is_empty());
 }
 
 #[test]
@@ -1323,17 +1355,131 @@ fn test_state_file_new() {
         serde_json::to_value(&state).unwrap()["version"],
         StateFile::CURRENT_VERSION
     );
-    assert_eq!(StateFile::CURRENT_VERSION, 21);
+    assert_eq!(StateFile::CURRENT_VERSION, 22);
     assert_eq!(state.serial, 0);
     assert!(!state.lineage.is_empty());
     assert!(state.resources.is_empty());
 }
 
 #[test]
+fn v21_nested_whole_values_convert_to_leaf_and_resource_rooted_pending_removals() {
+    let mut document = serde_json::to_value(StateFile::new()).unwrap();
+    document["version"] = serde_json::json!(21);
+    let mut row =
+        serde_json::to_value(ResourceState::new("listener.Listener", "listener", "mock")).unwrap();
+    row["explicit"] = serde_json::json!({
+        "kind": "struct", "children": {
+            "name": {"kind": "leaf"},
+            "settings": {"kind": "struct", "children": {
+                "rules": {"kind": "whole-value", "pending": [["description"], ["nested", "tag"]]}
+            }},
+            "listeners": {"kind": "list-elements", "elements": [
+                {"kind": "struct", "children": {
+                    "rules": {"kind": "whole-value", "pending": [["description"]]}
+                }},
+                {"kind": "unrecorded"}
+            ]},
+            "legacy": {"kind": "list", "element": {
+                "kind": "struct", "children": {
+                    "rules": {"kind": "whole-value", "pending": [["tag"]]}
+                }
+            }}
+        }
+    });
+    document["resources"] = serde_json::json!([row]);
+    let converted = load_state(&document.to_string()).expect("v21 converts on read");
+    let encoded = serde_json::to_value(&converted).unwrap();
+    assert_eq!(encoded["version"], 22);
+    assert_eq!(
+        encoded["resources"][0]["explicit"],
+        serde_json::json!({
+            "kind": "struct", "children": {
+                "name": {"kind": "leaf"},
+                "settings": {"kind": "struct", "children": {"rules": {"kind": "leaf"}}},
+                "listeners": {"kind": "list-elements", "elements": [
+                    {"kind": "struct", "children": {"rules": {"kind": "leaf"}}},
+                    {"kind": "unrecorded"}
+                ]},
+                "legacy": {"kind": "list", "element": {
+                    "kind": "struct", "children": {"rules": {"kind": "leaf"}}
+                }}
+            }
+        })
+    );
+    assert_eq!(
+        encoded["resources"][0]["pending_removals"],
+        serde_json::json!([
+            ["legacy", "rules", "tag"],
+            ["listeners", "rules", "description"],
+            ["settings", "rules", "description"],
+            ["settings", "rules", "nested", "tag"]
+        ])
+    );
+    assert_eq!(encoded["serial"], document["serial"]);
+    assert_eq!(encoded["lineage"], document["lineage"]);
+    let reloaded = load_state(&encoded.to_string()).unwrap();
+    assert_eq!(serde_json::to_value(&reloaded).unwrap(), encoded);
+}
+
+#[test]
+fn v22_authored_fields_and_pending_removals_round_trip_independently() {
+    let mut state = StateFile::new();
+    let mut row = ResourceState::new("listener.Listener", "listener", "mock");
+    row.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::from([(
+                "rules".to_string(),
+                ExplicitFields::ListElements {
+                    elements: vec![ExplicitFields::Struct {
+                        children: HashMap::from([("port".to_string(), ExplicitFields::Leaf)]),
+                    }],
+                },
+            )]),
+        },
+        row.stored_explicit.pending_for_assertion(),
+    ));
+    row.set_stored_explicit(stored_authoring_fixture(
+        row.stored_explicit.authored_for_assertion(),
+        pending_rules(&[&["description"]]),
+    ));
+    state.upsert_resource(row.clone()).unwrap();
+    let encoded = serde_json::to_value(&state).unwrap();
+    assert_eq!(encoded["version"], 22);
+    assert_eq!(
+        encoded["resources"][0]["pending_removals"],
+        serde_json::json!([["rules", "description"]])
+    );
+    let reloaded = load_state(&encoded.to_string()).unwrap();
+    assert_eq!(
+        reloaded.resources()[0]
+            .stored_explicit
+            .authored_for_assertion(),
+        row.stored_explicit.authored_for_assertion()
+    );
+    assert_eq!(
+        reloaded.resources()[0]
+            .stored_explicit
+            .pending_for_assertion(),
+        row.stored_explicit.pending_for_assertion()
+    );
+    assert_eq!(serde_json::to_value(reloaded).unwrap(), encoded);
+    row.set_stored_explicit(stored_authoring_fixture(
+        row.stored_explicit.authored_for_assertion(),
+        None,
+    ));
+    assert!(
+        serde_json::to_value(&row)
+            .unwrap()
+            .get("pending_removals")
+            .is_none()
+    );
+}
+
+#[test]
 fn current_state_round_trip_keeps_user_and_provider_marker_strings_plain() {
     use carina_core::resource::{Resource, State as ProviderState};
 
-    assert_eq!(StateFile::CURRENT_VERSION, 21);
+    assert_eq!(StateFile::CURRENT_VERSION, 22);
     let marker = valid_legacy_marker_shaped_string("state-marker-collision");
     let plain = Value::Concrete(ConcreteValue::String(marker.clone().into()));
     let resource = Resource::with_provider("mock", "test.Resource", "main", None)
@@ -1456,14 +1602,17 @@ fn release_list_keys_only_demotes_matching_authoring_entries() {
             ("value".to_string(), ExplicitFields::Leaf),
         ]),
     };
-    row.explicit = ExplicitFields::Struct {
-        children: HashMap::from([(
-            "settings".to_string(),
-            ExplicitFields::ListElements {
-                elements: vec![authored(), authored(), ExplicitFields::Unrecorded],
-            },
-        )]),
-    };
+    row.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::from([(
+                "settings".to_string(),
+                ExplicitFields::ListElements {
+                    elements: vec![authored(), authored(), ExplicitFields::Unrecorded],
+                },
+            )]),
+        },
+        row.stored_explicit.pending_for_assertion(),
+    ));
     let mut state = StateFile::new();
     state.upsert_resource(row).expect("insert release fixture");
     let effect: Effect = Effect::ReleaseListKeys {
@@ -1503,7 +1652,7 @@ fn release_list_keys_only_demotes_matching_authoring_entries() {
         Some(stored),
         "release must not change provider-observed list values",
     );
-    let ExplicitFields::Struct { children } = &row.explicit else {
+    let ExplicitFields::Struct { children } = row.stored_explicit.authored_for_assertion() else {
         panic!("released row authoring root must remain a struct");
     };
     let ExplicitFields::ListElements { elements } = &children["settings"] else {
@@ -1512,6 +1661,35 @@ fn release_list_keys_only_demotes_matching_authoring_entries() {
     assert!(matches!(elements[0], ExplicitFields::Struct { .. }));
     assert!(matches!(elements[1], ExplicitFields::Unrecorded));
     assert!(matches!(elements[2], ExplicitFields::Unrecorded));
+
+    // A desired-backed refresh can drop the entire attribute before the
+    // release effect is saved. Repeated releases must then be harmless.
+    let mut row = row.clone();
+    row.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::new(),
+        },
+        None,
+    ));
+    let before = serde_json::to_value(&row).unwrap();
+    state.upsert_resource(row).expect("replace release fixture");
+    for _ in 0..2 {
+        state
+            .release_list_keys(
+                effect.as_release_list_keys().expect("release capability"),
+                &key_field,
+            )
+            .expect("already released attribute must save successfully");
+    }
+    assert_eq!(
+        serde_json::to_value(
+            state
+                .find_resource("mock", "test.KeyedSettings", "settings",)
+                .unwrap()
+        )
+        .unwrap(),
+        before
+    );
 }
 
 #[test]
@@ -1810,9 +1988,12 @@ fn remove_resource_clears_current_instance_and_keeps_deposed_generations() {
             original_value: Some("main".to_string()),
         },
     );
-    resource.explicit = ExplicitFields::Struct {
-        children: HashMap::from([("cidr_block".to_string(), ExplicitFields::Leaf)]),
-    };
+    resource.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::from([("cidr_block".to_string(), ExplicitFields::Leaf)]),
+        },
+        resource.stored_explicit.pending_for_assertion(),
+    ));
     resource.binding = Some(absolute_binding("vpc"));
     resource
         .dependency_bindings
@@ -1865,7 +2046,10 @@ fn remove_resource_clears_current_instance_and_keeps_deposed_generations() {
     );
     assert!(retained.prefixes.is_empty());
     assert!(retained.name_overrides.is_empty());
-    assert_eq!(retained.explicit, ExplicitFields::default());
+    assert_eq!(
+        retained.stored_explicit.authored_for_assertion(),
+        ExplicitFields::default()
+    );
     assert_eq!(retained.binding, None);
     assert!(retained.dependency_bindings.is_empty());
     assert!(retained.write_only_attributes().is_empty());
@@ -2004,135 +2188,124 @@ fn name_override_deserializes_struct_form() {
 }
 
 #[test]
-fn state_file_has_legacy_name_overrides_detects_v7_shape() {
-    let legacy_json = serde_json::json!({
-        "version": StateFile::CURRENT_VERSION,
-        "exports_version": PublishedExports::CURRENT_VERSION,
-        "serial": 0,
-        "lineage": "lineage",
-        "carina_version": "test",
-        "resources": [
-            {
-                "resource_type": "test.resource",
-                "identity": "legacy",
-                "provider": "mock",
-                "current": {
-                    "kind": "applied",
-                    "identifier": "legacy-id",
-                    "attributes": {},
-                    "nested_write_only": {}
-                },
-                "name_overrides": {
-                    "name": "legacy-temp"
-                }
+fn name_record_admission_rejects_the_recorded_original() {
+    use carina_core::name_override::NameOverrideAdmitted;
+    let mut resource: carina_core::resource::Resource =
+        carina_core::resource::Resource::with_provider("mock", "test.resource", "r", None);
+    let written: Option<&str> = Some("foo");
+    if let Some(written) = written {
+        resource.set_attr(
+            "name",
+            carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::String(
+                written.into(),
+            )),
+        );
+    }
+    let original: Option<&str> = Some("foo");
+    let records = std::collections::HashMap::from([(
+        resource.id.clone(),
+        std::collections::HashMap::from([(
+            "name".into(),
+            NameOverride {
+                temp_value: "foo-cbd".into(),
+                original_value: original.map(str::to_owned),
             },
-            {
-                "resource_type": "test.resource",
-                "identity": "current",
-                "provider": "mock",
-                "current": {
-                    "kind": "applied",
-                    "identifier": "current-id",
-                    "attributes": {},
-                    "nested_write_only": {}
-                },
-                "name_overrides": {
-                    "name": {
-                        "temp_value": "current-temp",
-                        "original_value": "current"
-                    }
-                }
-            }
-        ]
-    });
-    let state = StateFile::from_json_str(&legacy_json.to_string()).unwrap();
-
-    assert!(state.has_legacy_name_overrides());
-    let affected = state.legacy_name_override_resources();
-    assert_eq!(affected.len(), 1);
-    assert_eq!(affected[0].identity.as_str(), "legacy");
-
-    let typed_only_json = serde_json::json!({
-        "version": StateFile::CURRENT_VERSION,
-        "exports_version": PublishedExports::CURRENT_VERSION,
-        "serial": 0,
-        "lineage": "lineage",
-        "carina_version": "test",
-        "resources": [
-            {
-                "resource_type": "test.resource",
-                "identity": "current",
-                "provider": "mock",
-                "current": {
-                    "kind": "applied",
-                    "identifier": "current-id",
-                    "attributes": {},
-                    "nested_write_only": {}
-                },
-                "name_overrides": {
-                    "name": {
-                        "temp_value": "current-temp",
-                        "original_value": "current"
-                    }
-                }
-            }
-        ]
-    });
-    let typed_only = StateFile::from_json_str(&typed_only_json.to_string()).unwrap();
-    assert!(!typed_only.has_legacy_name_overrides());
-    assert!(typed_only.legacy_name_override_resources().is_empty());
+        )]),
+    )]);
+    let result = NameOverrideAdmitted::admit(vec![resource], &records);
+    assert!(result.is_err());
 }
 
 #[test]
-fn should_apply_override_returns_apply_when_dsl_matches_recorded() {
-    let override_ = NameOverride {
-        temp_value: "foo-cbd".to_string(),
-        original_value: Some("foo".to_string()),
-    };
+fn name_record_admission_admits_a_different_literal() {
+    use carina_core::name_override::NameOverrideAdmitted;
+    let mut resource: carina_core::resource::Resource =
+        carina_core::resource::Resource::with_provider("mock", "test.resource", "r", None);
+    let written: Option<&str> = Some("bar");
+    if let Some(written) = written {
+        resource.set_attr(
+            "name",
+            carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::String(
+                written.into(),
+            )),
+        );
+    }
+    let original: Option<&str> = Some("foo");
+    let records = std::collections::HashMap::from([(
+        resource.id.clone(),
+        std::collections::HashMap::from([(
+            "name".into(),
+            NameOverride {
+                temp_value: "foo-cbd".into(),
+                original_value: original.map(str::to_owned),
+            },
+        )]),
+    )]);
+    let result = NameOverrideAdmitted::admit(vec![resource], &records);
+    assert!(result.is_ok());
+}
 
-    assert_eq!(
-        should_apply_override(Some("foo"), &override_),
-        ApplyDecision::Apply
+#[test]
+fn name_record_admission_rejects_unknown_written_values() {
+    use carina_core::name_override::NameOverrideAdmitted;
+    let mut resource: carina_core::resource::Resource =
+        carina_core::resource::Resource::with_provider("mock", "test.resource", "r", None);
+    resource.set_attr(
+        "name",
+        carina_core::resource::Value::Deferred(carina_core::resource::DeferredValue::Unknown(
+            carina_core::resource::ApplyTimeUnknown::PendingReRead(
+                carina_core::resource::PendingReRead::not_found(),
+            ),
+        )),
+    );
+    let original: Option<&str> = Some("foo");
+    let records = std::collections::HashMap::from([(
+        resource.id.clone(),
+        std::collections::HashMap::from([(
+            "name".into(),
+            NameOverride {
+                temp_value: "foo-cbd".into(),
+                original_value: original.map(str::to_owned),
+            },
+        )]),
+    )]);
+    let result = NameOverrideAdmitted::admit(vec![resource], &records);
+    assert!(result.is_err());
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("not known before apply")
     );
 }
 
 #[test]
-fn should_apply_override_returns_skip_when_dsl_diverges() {
-    let override_ = NameOverride {
-        temp_value: "foo-cbd".to_string(),
-        original_value: Some("foo".to_string()),
-    };
-
-    assert_eq!(
-        should_apply_override(Some("bar"), &override_),
-        ApplyDecision::Skip
-    );
-}
-
-#[test]
-fn should_apply_override_returns_apply_with_unknown_dsl_when_dsl_unresolved() {
-    let override_ = NameOverride {
-        temp_value: "foo-cbd".to_string(),
-        original_value: Some("foo".to_string()),
-    };
-
-    assert_eq!(
-        should_apply_override(None, &override_),
-        ApplyDecision::ApplyWithUnknownDsl
-    );
-}
-
-#[test]
-fn should_apply_override_returns_apply_legacy_for_pre_phase_5_state() {
-    let override_ = NameOverride {
-        temp_value: "foo-cbd".to_string(),
-        original_value: None,
-    };
-
-    assert_eq!(
-        should_apply_override(Some("renamed"), &override_),
-        ApplyDecision::ApplyLegacy
-    );
+fn name_record_admission_rejects_legacy_records() {
+    use carina_core::name_override::NameOverrideAdmitted;
+    let mut resource: carina_core::resource::Resource =
+        carina_core::resource::Resource::with_provider("mock", "test.resource", "r", None);
+    let written: Option<&str> = Some("foo-cbd");
+    if let Some(written) = written {
+        resource.set_attr(
+            "name",
+            carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::String(
+                written.into(),
+            )),
+        );
+    }
+    let original: Option<&str> = None;
+    let records = std::collections::HashMap::from([(
+        resource.id.clone(),
+        std::collections::HashMap::from([(
+            "name".into(),
+            NameOverride {
+                temp_value: "foo-cbd".into(),
+                original_value: original.map(str::to_owned),
+            },
+        )]),
+    )]);
+    let result = NameOverrideAdmitted::admit(vec![resource], &records);
+    assert!(result.is_err());
 }
 
 #[test]
@@ -2450,7 +2623,7 @@ fn from_provider_state_aligns_reordered_nested_and_provider_added_list_elements(
     assert_eq!(stored_rules[0]["port"], 443);
     assert_eq!(stored_rules[1]["port"], 22);
     assert_eq!(stored_rules[2]["port"], 80);
-    let ExplicitFields::Struct { children } = &row.explicit else {
+    let ExplicitFields::Struct { children } = row.stored_explicit.authored_for_assertion() else {
         panic!("expected resource-root Struct");
     };
     let ExplicitFields::ListElements { elements } = &children["rules"] else {
@@ -2566,7 +2739,7 @@ fn state_writeback_uses_explicit_basis_per_sent_top_level_attribute() {
     )
     .expect("update writeback");
 
-    let ExplicitFields::Struct { children } = &row.explicit else {
+    let ExplicitFields::Struct { children } = row.stored_explicit.authored_for_assertion() else {
         panic!("expected resource-root Struct");
     };
     let ExplicitFields::ListElements { elements } = &children["rules"] else {
@@ -2612,7 +2785,10 @@ fn test_from_provider_state_repairs_unrecorded_from_desired_resource() {
     };
 
     let mut existing = ResourceState::new("sso.Assignment", "x", "awscc");
-    existing.explicit = ExplicitFields::Unrecorded;
+    existing.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Unrecorded,
+        existing.stored_explicit.pending_for_assertion(),
+    ));
 
     let rs = resource_state_from_provider_state_for_resource_and_schema_for_test(
         &resolved(&resource),
@@ -2625,7 +2801,7 @@ fn test_from_provider_state_repairs_unrecorded_from_desired_resource() {
     .unwrap();
 
     assert_eq!(
-        rs.explicit,
+        rs.stored_explicit.authored_for_assertion(),
         ExplicitFields::Struct {
             children: HashMap::new()
         },
@@ -2657,7 +2833,10 @@ fn test_from_provider_state_carry_prior_seeds_unrecorded_from_desired_without_pr
     )
     .with_identifier("identifier");
     let mut existing = ResourceState::new("test.Resource", "main", "mock");
-    existing.explicit = ExplicitFields::Unrecorded;
+    existing.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Unrecorded,
+        existing.stored_explicit.pending_for_assertion(),
+    ));
     let schema = ResourceSchema::new("test.Resource")
         .attribute(AttributeSchema::optional("name", AttributeType::string()).build())
         .attribute(
@@ -2675,7 +2854,7 @@ fn test_from_provider_state_carry_prior_seeds_unrecorded_from_desired_without_pr
     .unwrap();
 
     assert_eq!(
-        row.explicit,
+        row.stored_explicit.authored_for_assertion(),
         ExplicitFields::Struct {
             children: HashMap::from([("name".to_string(), ExplicitFields::Leaf)])
         },
@@ -2693,7 +2872,7 @@ fn test_from_provider_state_carry_prior_seeds_unrecorded_from_desired_without_pr
             &resolved(&resource),
             &provider_state,
             &saved,
-            Some(&stored.explicit),
+            Some(&row_view(stored)),
             Some(&schema),
         ),
         Diff::NoChange(_)
@@ -2711,7 +2890,7 @@ fn test_from_provider_state_carry_prior_seeds_unrecorded_from_desired_without_pr
         &removed_name,
         &provider_state,
         &saved,
-        Some(&stored.explicit),
+        Some(&row_view(stored)),
         Some(&schema),
     )
     else {
@@ -2750,7 +2929,7 @@ fn test_from_provider_state_carry_prior_without_prior_seeds_from_desired() {
     .unwrap();
 
     assert_eq!(
-        row.explicit,
+        row.stored_explicit.authored_for_assertion(),
         ExplicitFields::Struct {
             children: HashMap::from([("name".to_string(), ExplicitFields::Leaf)])
         }
@@ -2786,7 +2965,7 @@ fn carried_without_existing_row_uses_read_basis_for_unmatched_list_elements() {
     )
     .expect("carried row without prior state");
 
-    let ExplicitFields::Struct { children } = &row.explicit else {
+    let ExplicitFields::Struct { children } = row.stored_explicit.authored_for_assertion() else {
         panic!("expected resource-root Struct");
     };
     let ExplicitFields::ListElements { elements } = &children["rules"] else {
@@ -2796,7 +2975,258 @@ fn carried_without_existing_row_uses_read_basis_for_unmatched_list_elements() {
 }
 
 #[test]
-fn test_from_provider_state_carry_prior_preserves_partially_removed_authored_key() {
+fn state_writer_accepted_remove_clears_authored_and_pending_returned_defaults() {
+    for (key, returned) in [
+        ("tags", Value::Concrete(ConcreteValue::Map(IndexMap::new()))),
+        (
+            "policy_document",
+            Value::Concrete(ConcreteValue::String("default-policy".into())),
+        ),
+    ] {
+        let authored = Resource::with_provider("mock", "test.Resource", "main", None)
+            .with_attribute(key, returned.clone());
+        let desired = Resource::with_provider("mock", "test.Resource", "main", None);
+        let fresh = State::existing(
+            desired.id.clone(),
+            HashMap::from([(key.to_string(), returned)]),
+        )
+        .with_identifier("resource-id");
+        let mut prior = resource_state_from_provider_state_for_resource_and_schema_for_test(
+            &resolved(&authored),
+            &fresh,
+            None,
+            None,
+            RowBasis::Imported,
+            None,
+        )
+        .unwrap();
+        prior.set_stored_explicit(stored_authoring_fixture(
+            prior.stored_explicit.authored_for_assertion(),
+            PendingRemovals::try_new([
+                vec![key.to_string()],
+                vec![key.to_string(), "old_child".to_string()],
+            ]),
+        ));
+        let accepted = AcceptedRequest::from_update_permit_for_test(
+            &prepared_write::update_permit(&desired, fresh.to_snapshot(), &[key]),
+        );
+        let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
+            &resolved(&desired),
+            &fresh,
+            Some(&prior),
+            None,
+            RowBasis::Applied(&accepted),
+            None,
+        )
+        .unwrap();
+        assert_explicit_struct_keys(&row.stored_explicit.authored_for_assertion(), &[]);
+        assert!(row.stored_explicit.pending_for_assertion().is_none());
+        let json = serde_json::to_value(&row).unwrap();
+        assert!(json.get("pending_removals").is_none());
+        assert!(json["explicit"]["children"].get(key).is_none());
+        assert!(row.persisted_attributes().unwrap().contains_key(key));
+    }
+}
+
+#[test]
+fn state_writer_carried_struct_and_top_level_removals_survive_reload() {
+    let settings = |description| {
+        let mut fields = IndexMap::from([(
+            "enabled".to_string(),
+            Value::Concrete(ConcreteValue::Bool(true)),
+        )]);
+        if description {
+            fields.insert(
+                "description".to_string(),
+                Value::Concrete(ConcreteValue::String("old".into())),
+            );
+        }
+        Value::Concrete(ConcreteValue::Map(fields))
+    };
+    let authored = Resource::with_provider("mock", "test.Resource", "main", None)
+        .with_attribute("settings", settings(true))
+        .with_attribute("tags", Value::Concrete(ConcreteValue::Map(IndexMap::new())));
+    let desired = Resource::with_provider("mock", "test.Resource", "main", None)
+        .with_attribute("settings", settings(false));
+    let fresh = State::existing(desired.id.clone(), authored.attributes.clone())
+        .with_identifier("resource-id");
+    let prior = resource_state_from_provider_state_for_resource_and_schema_for_test(
+        &resolved(&authored),
+        &fresh,
+        None,
+        None,
+        RowBasis::Imported,
+        None,
+    )
+    .unwrap();
+    let carried = resource_state_from_provider_state_for_resource_and_schema_for_test(
+        &resolved(&desired),
+        &fresh,
+        Some(&prior),
+        None,
+        RowBasis::Carried,
+        None,
+    )
+    .unwrap();
+    let expected = serde_json::json!([["settings", "description"], ["tags"]]);
+    let encoded = serde_json::to_value(&carried).unwrap();
+    assert_eq!(encoded["pending_removals"], expected);
+    assert_eq!(
+        encoded["explicit"],
+        serde_json::json!({"kind": "struct", "children": {
+            "settings": {"kind": "struct", "children": {"enabled": {"kind": "leaf"}}}
+        }})
+    );
+    let mut state = StateFile::new();
+    state.upsert_resource(carried).unwrap();
+    let loaded = load_state(&serde_json::to_string(&state).unwrap()).unwrap();
+    let reloaded = loaded.find_resource_for_id(&desired.id).unwrap();
+    let repeated = resource_state_from_provider_state_for_resource_and_schema_for_test(
+        &resolved(&desired),
+        &fresh,
+        Some(reloaded),
+        None,
+        RowBasis::Carried,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(repeated.stored_explicit.pending_for_assertion()).unwrap(),
+        expected
+    );
+    assert_eq!(
+        repeated.stored_explicit.authored_for_assertion(),
+        reloaded.stored_explicit.authored_for_assertion()
+    );
+
+    let gone = State::existing(desired.id.clone(), desired.attributes.clone())
+        .with_identifier("resource-id");
+    let converged = resource_state_from_provider_state_for_resource_and_schema_for_test(
+        &resolved(&desired),
+        &gone,
+        Some(&repeated),
+        None,
+        RowBasis::Carried,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        converged.stored_explicit.authored_for_assertion(),
+        repeated.stored_explicit.authored_for_assertion()
+    );
+    assert!(converged.stored_explicit.pending_for_assertion().is_none());
+}
+
+#[test]
+fn state_writer_reauthored_paths_clear_pending_on_applied_and_carried_rows() {
+    let desired = Resource::with_provider("mock", "test.Resource", "main", None)
+        .with_attribute("settings", list_rule(80, Some("rewritten")))
+        .with_attribute("tags", Value::Concrete(ConcreteValue::Map(IndexMap::new())));
+    let fresh = State::existing(
+        desired.id.clone(),
+        HashMap::from([
+            ("settings".to_string(), list_rule(80, Some("old"))),
+            (
+                "tags".to_string(),
+                Value::Concrete(ConcreteValue::Map(IndexMap::new())),
+            ),
+        ]),
+    )
+    .with_identifier("resource-id");
+    let mut prior = ResourceState::new("test.Resource", "main", "mock");
+    prior.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::new(),
+        },
+        prior.stored_explicit.pending_for_assertion(),
+    ));
+    prior.set_stored_explicit(stored_authoring_fixture(
+        prior.stored_explicit.authored_for_assertion(),
+        PendingRemovals::try_new([
+            vec!["settings".to_string(), "description".to_string()],
+            vec!["tags".to_string()],
+        ]),
+    ));
+    let accepted = AcceptedRequest::from_update_permit_for_test(&prepared_write::update_permit(
+        &desired,
+        fresh.to_snapshot(),
+        &["tags"],
+    ));
+    // Decision B authors settings.port when read and config are both 80, but
+    // not when the read is 81. The matching empty tags map is authored on both
+    // bases; description stays unauthored because "old" differs from "rewritten".
+    for read_port in [80, 81] {
+        let mut read = fresh.clone();
+        read.attributes
+            .insert("settings".to_string(), list_rule(read_port, Some("old")));
+        for basis in [RowBasis::Applied(&accepted), RowBasis::Carried] {
+            let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
+                &resolved(&desired),
+                &read,
+                Some(&prior),
+                None,
+                basis,
+                None,
+            )
+            .unwrap();
+            assert!(row.stored_explicit.pending_for_assertion().is_none());
+            let json = serde_json::to_value(&row).unwrap();
+            assert_eq!(
+                json["explicit"],
+                if read_port == 80 {
+                    serde_json::json!({"kind": "struct", "children": {
+                        "settings": {"kind": "struct", "children": {
+                            "port": {"kind": "leaf"}
+                        }},
+                        "tags": {"kind": "struct", "children": {}}
+                    }})
+                } else {
+                    serde_json::json!({"kind": "struct", "children": {
+                        "tags": {"kind": "struct", "children": {}}
+                    }})
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn state_writer_import_clears_prior_pending_removals() {
+    let desired = Resource::with_provider("mock", "test.Resource", "main", None);
+    let fresh: State = State::existing(
+        desired.id.clone(),
+        HashMap::from([(
+            "tags".to_string(),
+            Value::Concrete(ConcreteValue::Map(IndexMap::new())),
+        )]),
+    )
+    .with_identifier("resource-id");
+    let mut prior = ResourceState::new("test.Resource", "main", "mock");
+    prior.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::from([("tags".to_string(), ExplicitFields::Leaf)]),
+        },
+        prior.stored_explicit.pending_for_assertion(),
+    ));
+    prior.set_stored_explicit(stored_authoring_fixture(
+        prior.stored_explicit.authored_for_assertion(),
+        PendingRemovals::try_new([vec!["tags".to_string()]]),
+    ));
+    let imported = resource_state_from_provider_state_for_resource_and_schema_for_test(
+        &resolved(&desired),
+        &fresh,
+        Some(&prior),
+        None,
+        RowBasis::Imported,
+        None,
+    )
+    .unwrap();
+    assert_explicit_struct_keys(&imported.stored_explicit.authored_for_assertion(), &[]);
+    assert!(imported.stored_explicit.pending_for_assertion().is_none());
+}
+
+#[test]
+fn test_from_provider_state_carry_prior_records_partially_removed_authored_key_as_pending() {
     let resource = Resource::with_provider("mock", "test.Resource", "main", None).with_attribute(
         "name",
         Value::Concrete(ConcreteValue::String("kept".into())),
@@ -2827,7 +3257,10 @@ fn test_from_provider_state_carry_prior_preserves_partially_removed_authored_key
         ]),
     };
     let mut existing = ResourceState::new("test.Resource", "main", "mock");
-    existing.explicit = prior_explicit.clone();
+    existing.set_stored_explicit(stored_authoring_fixture(
+        prior_explicit,
+        existing.stored_explicit.pending_for_assertion(),
+    ));
 
     let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
         &resolved(&resource),
@@ -2839,14 +3272,16 @@ fn test_from_provider_state_carry_prior_preserves_partially_removed_authored_key
     )
     .unwrap();
 
+    assert_explicit_struct_keys(&row.stored_explicit.authored_for_assertion(), &["name"]);
     assert_eq!(
-        row.explicit, prior_explicit,
-        "a failed partial removal must retain the removed key until a desired write applies"
+        serde_json::to_value(row.stored_explicit.pending_for_assertion()).unwrap(),
+        serde_json::json!([["tags"]]),
+        "a failed partial removal must remain pending outside the authored record"
     );
 }
 
 #[test]
-fn test_from_provider_state_carry_prior_demotes_retained_list_alignment() {
+fn test_from_provider_state_carry_prior_records_removed_list_without_retaining_alignment() {
     let resource = Resource::with_provider("mock", "test.Resource", "main", None).with_attribute(
         "name",
         Value::Concrete(ConcreteValue::String("kept".into())),
@@ -2869,17 +3304,20 @@ fn test_from_provider_state_carry_prior_demotes_retained_list_alignment() {
     )
     .with_identifier("resource-id");
     let mut existing = ResourceState::new("test.Resource", "main", "mock");
-    existing.explicit = ExplicitFields::Struct {
-        children: HashMap::from([
-            ("name".to_string(), ExplicitFields::Leaf),
-            (
-                "k".to_string(),
-                ExplicitFields::ListElements {
-                    elements: vec![ExplicitFields::Leaf, ExplicitFields::Leaf],
-                },
-            ),
-        ]),
-    };
+    existing.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::from([
+                ("name".to_string(), ExplicitFields::Leaf),
+                (
+                    "k".to_string(),
+                    ExplicitFields::ListElements {
+                        elements: vec![ExplicitFields::Leaf, ExplicitFields::Leaf],
+                    },
+                ),
+            ]),
+        },
+        existing.stored_explicit.pending_for_assertion(),
+    ));
 
     let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
         &resolved(&resource),
@@ -2891,15 +3329,11 @@ fn test_from_provider_state_carry_prior_demotes_retained_list_alignment() {
     )
     .unwrap();
 
-    let ExplicitFields::Struct { children } = row.explicit else {
-        panic!("expected carried root Struct");
-    };
+    assert_explicit_struct_keys(&row.stored_explicit.authored_for_assertion(), &["name"]);
     assert_eq!(
-        children["k"],
-        ExplicitFields::List {
-            element: Box::new(ExplicitFields::Leaf)
-        },
-        "a retained pending-removal child must not keep alignment to the prior row's list"
+        serde_json::to_value(row.stored_explicit.pending_for_assertion()).unwrap(),
+        serde_json::json!([["k"]]),
+        "a removed list must not retain prior element alignment in explicit"
     );
 }
 
@@ -2918,12 +3352,15 @@ fn test_from_provider_state_carry_prior_drops_removed_key_absent_from_fresh_stat
     )
     .with_identifier("resource-id");
     let mut existing = ResourceState::new("test.Resource", "main", "mock");
-    existing.explicit = ExplicitFields::Struct {
-        children: HashMap::from([
-            ("name".to_string(), ExplicitFields::Leaf),
-            ("foo".to_string(), ExplicitFields::Leaf),
-        ]),
-    };
+    existing.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::from([
+                ("name".to_string(), ExplicitFields::Leaf),
+                ("foo".to_string(), ExplicitFields::Leaf),
+            ]),
+        },
+        existing.stored_explicit.pending_for_assertion(),
+    ));
 
     let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
         &resolved(&resource),
@@ -2936,7 +3373,7 @@ fn test_from_provider_state_carry_prior_drops_removed_key_absent_from_fresh_stat
     .unwrap();
 
     assert_eq!(
-        row.explicit,
+        row.stored_explicit.authored_for_assertion(),
         ExplicitFields::Struct {
             children: HashMap::from([("name".to_string(), ExplicitFields::Leaf)])
         },
@@ -2969,9 +3406,12 @@ fn carried_top_level_unrecorded_child_still_plans_its_removal() {
         None,
     )
     .expect("prior row");
-    prior.explicit = ExplicitFields::Struct {
-        children: HashMap::from([("legacy".to_string(), ExplicitFields::Unrecorded)]),
-    };
+    prior.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::from([("legacy".to_string(), ExplicitFields::Unrecorded)]),
+        },
+        prior.stored_explicit.pending_for_assertion(),
+    ));
 
     let desired = Resource::with_provider("mock", "test.Resource", "main", None);
     let carried = resource_state_from_provider_state_for_resource_and_schema_for_test(
@@ -2983,10 +3423,15 @@ fn carried_top_level_unrecorded_child_still_plans_its_removal() {
         None,
     )
     .expect("carried row");
-    let ExplicitFields::Struct { children } = &carried.explicit else {
+    let ExplicitFields::Struct { children } = carried.stored_explicit.authored_for_assertion()
+    else {
         panic!("expected carried root Struct");
     };
-    assert_eq!(children.get("legacy"), Some(&ExplicitFields::Unrecorded));
+    assert!(!children.contains_key("legacy"));
+    assert_eq!(
+        serde_json::to_value(carried.stored_explicit.pending_for_assertion()).unwrap(),
+        serde_json::json!([["legacy"]])
+    );
 
     let mut state = StateFile::new();
     state.upsert_resource(carried.clone()).unwrap();
@@ -2998,7 +3443,7 @@ fn carried_top_level_unrecorded_child_still_plans_its_removal() {
             &resolved(&desired),
             &provider_state,
             &saved,
-            Some(&carried.explicit),
+            Some(&row_view(&carried)),
             None,
         ),
         Diff::Update {
@@ -3017,7 +3462,9 @@ fn carried_list_pending_removal_transfers_across_unique_reorder() {
         vec![list_rule(443, None), list_rule(80, None)],
         vec![list_rule(443, None), list_rule(80, Some("web"))],
     );
-    let explicit = carried.explicit.clone();
+    assert_pending_rules(&carried, &[&["description"]]);
+    let explicit = carried.stored_explicit.authored_for_assertion();
+    let view = row_view(&carried);
     let ExplicitFields::Struct { children } = &explicit else {
         panic!("expected carried root Struct");
     };
@@ -3025,7 +3472,7 @@ fn carried_list_pending_removal_transfers_across_unique_reorder() {
         panic!("a uniquely paired removal must retain aligned ListElements");
     };
     assert_explicit_struct_keys(&elements[0], &["port"]);
-    assert_explicit_struct_keys(&elements[1], &["port", "description"]);
+    assert_explicit_struct_keys(&elements[1], &["port"]);
 
     let mut state = StateFile::new();
     state.upsert_resource(carried).unwrap();
@@ -3037,7 +3484,7 @@ fn carried_list_pending_removal_transfers_across_unique_reorder() {
             &resolved(&desired),
             &fresh,
             &saved,
-            Some(&explicit),
+            Some(&view),
             None,
         ),
         Diff::Update {
@@ -3131,14 +3578,16 @@ fn carried_list_with_secret_field_still_pairs_by_ordinary_identity_fields() {
         None,
     )
     .expect("secret hashes must not prevent ordinary unique pairing");
-    let ExplicitFields::Struct { children } = &carried.explicit else {
+    let ExplicitFields::Struct { children } = carried.stored_explicit.authored_for_assertion()
+    else {
         panic!("expected carried root Struct");
     };
     let ExplicitFields::ListElements { elements } = &children["rules"] else {
         panic!("unique port identity should retain aligned ListElements");
     };
     assert_explicit_struct_keys(&elements[0], &["port", "token"]);
-    assert_explicit_struct_keys(&elements[1], &["port", "description", "token"]);
+    assert_explicit_struct_keys(&elements[1], &["port", "token"]);
+    assert_pending_rules(&carried, &[&["description"]]);
 }
 
 #[test]
@@ -3149,12 +3598,9 @@ fn carried_ambiguous_heterogeneous_removal_retries_the_whole_list() {
     let desired_rules = vec![list_rule(80, None), list_rule(80, Some("b"))];
     let (desired, fresh, carried) =
         carried_rules_fixture(applied_rules.clone(), desired_rules, applied_rules);
-    let ExplicitFields::Struct { children } = &carried.explicit else {
-        panic!("expected carried root Struct");
-    };
-    assert_eq!(children["rules"], whole_value(&[&["description"]]));
+    assert_pending_rules(&carried, &[&["description"]]);
 
-    let explicit = carried.explicit.clone();
+    let explicit = row_view(&carried);
     let mut state = StateFile::new();
     state.upsert_resource(carried).unwrap();
     let saved = state
@@ -3182,19 +3628,27 @@ fn carried_list_pending_removal_with_duplicates_falls_back_to_whole_value() {
         vec![list_rule(80, None), list_rule(80, None)],
         vec![list_rule(80, Some("web")), list_rule(80, None)],
     );
-    let ExplicitFields::Struct { children } = &carried.explicit else {
-        panic!("expected carried root Struct");
-    };
-    assert_eq!(children["rules"], whole_value(&[&["description"]]));
+    assert_pending_rules(&carried, &[&["description"]]);
 
     let mut state = StateFile::new();
     state.upsert_resource(carried).unwrap();
-    let encoded = serde_json::to_string(&state).expect("WholeValue state serializes");
-    assert!(encoded.contains(r#""kind":"whole-value""#));
-    let reloaded = load_state(&encoded).expect("current WholeValue state reloads");
+    let encoded = serde_json::to_string(&state).expect("pending-removal state serializes");
+    assert!(encoded.contains(r#""pending_removals":[["rules","description"]]"#));
+    assert!(!encoded.contains("whole-value"));
+    let reloaded = load_state(&encoded).expect("current pending-removal state reloads");
     assert_eq!(
-        reloaded.resources()[0].explicit,
-        state.resources()[0].explicit
+        reloaded.resources()[0]
+            .stored_explicit
+            .authored_for_assertion(),
+        state.resources()[0]
+            .stored_explicit
+            .authored_for_assertion()
+    );
+    assert_eq!(
+        reloaded.resources()[0]
+            .stored_explicit
+            .pending_for_assertion(),
+        state.resources()[0].stored_explicit.pending_for_assertion()
     );
 }
 
@@ -3211,25 +3665,30 @@ fn carried_converged_duplicate_elements_stay_aligned_across_refresh() {
         carried_rules_fixture(rules.clone(), rules.clone(), rules);
 
     let assert_aligned = |row: &ResourceState| {
-        let ExplicitFields::Struct { children } = &row.explicit else {
+        assert!(
+            row.stored_explicit.pending_for_assertion().is_none(),
+            "a converged list must clear pending removals"
+        );
+        let ExplicitFields::Struct { children } = row.stored_explicit.authored_for_assertion()
+        else {
             panic!("expected carried root Struct");
         };
         assert!(
             matches!(children["rules"], ExplicitFields::ListElements { .. }),
-            "a converged duplicate list must not acquire WholeValue: {:?}",
+            "a converged duplicate list must not acquire pending removals: {:?}",
             children["rules"]
         );
     };
     assert_aligned(&first_refresh);
 
-    // A stale WholeValue from an earlier ambiguous removal must clear under
+    // A stale pending removal from an earlier ambiguous removal must clear under
     // the same converged counts, even though the duplicate elements still
     // cannot be assigned identities.
     let mut stale_marker = first_refresh.clone();
-    let ExplicitFields::Struct { children } = &mut stale_marker.explicit else {
-        panic!("expected carried root Struct");
-    };
-    children.insert("rules".to_string(), whole_value(&[&["description"]]));
+    stale_marker.set_stored_explicit(stored_authoring_fixture(
+        stale_marker.stored_explicit.authored_for_assertion(),
+        pending_rules(&[&["description"]]),
+    ));
     let marker_refresh = resource_state_from_provider_state_for_resource_and_schema_for_test(
         &resolved(&desired),
         &fresh,
@@ -3238,7 +3697,7 @@ fn carried_converged_duplicate_elements_stay_aligned_across_refresh() {
         RowBasis::Carried,
         None,
     )
-    .expect("converged authored counts should clear a stale WholeValue");
+    .expect("converged authored counts should clear stale pending removals");
     assert_aligned(&marker_refresh);
 
     let second_refresh = resource_state_from_provider_state_for_resource_and_schema_for_test(
@@ -3262,7 +3721,7 @@ fn carried_converged_duplicate_elements_stay_aligned_across_refresh() {
             &resolved(&desired),
             &fresh,
             &saved,
-            Some(&second_refresh.explicit),
+            Some(&row_view(&second_refresh)),
             None,
         ),
         Diff::NoChange(_)
@@ -3295,10 +3754,7 @@ fn carried_list_pending_removal_with_reorder_and_mutation_falls_back_to_whole_va
             with_protocol(list_rule(80, Some("web"))),
         ],
     );
-    let ExplicitFields::Struct { children } = carried.explicit else {
-        panic!("expected carried root Struct");
-    };
-    assert_eq!(children["rules"], whole_value(&[&["description"]]));
+    assert_pending_rules(&carried, &[&["description"]]);
 }
 
 #[test]
@@ -3315,16 +3771,10 @@ fn carried_whole_value_keeps_remaining_pending_removal_after_partial_success() {
     ];
     let (desired, _fresh, first_carried) =
         carried_rules_fixture(applied_rules.clone(), desired_rules, applied_rules);
-    let ExplicitFields::Struct { children } = &first_carried.explicit else {
-        panic!("expected carried root Struct");
-    };
-    assert_eq!(
-        children["rules"],
-        whole_value(&[&["description"], &["tag"]])
-    );
+    assert_pending_rules(&first_carried, &[&["description"], &["tag"]]);
 
     // The description removal completed out of band, but the tag removal did
-    // not. Clearing WholeValue here would hide the remaining removal again.
+    // not. Clearing pending removals here would hide the remaining removal again.
     let partially_updated = State::existing(
         desired.id.clone(),
         HashMap::from([(
@@ -3345,12 +3795,9 @@ fn carried_whole_value_keeps_remaining_pending_removal_after_partial_success() {
         None,
     )
     .expect("partial provider progress should remain carryable");
-    let ExplicitFields::Struct { children } = &carried.explicit else {
-        panic!("expected carried root Struct");
-    };
-    assert_eq!(children["rules"], whole_value(&[&["tag"]]));
+    assert_pending_rules(&carried, &[&["tag"]]);
 
-    let explicit = carried.explicit.clone();
+    let explicit = row_view(&carried);
     let mut state = StateFile::new();
     state.upsert_resource(carried).unwrap();
     let saved = state
@@ -3439,20 +3886,28 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
         None,
     )
     .expect("ambiguous removal should be carried");
-    let ExplicitFields::Struct { children } = &marker.explicit else {
+    let ExplicitFields::Struct { children } = marker.stored_explicit.authored_for_assertion()
+    else {
         panic!("expected carried root Struct");
     };
     assert_eq!(
         serde_json::to_value(&children["rules"]).unwrap(),
         serde_json::json!({
-            "kind": "whole-value",
-            "pending": [["description"]]
+            "kind": "list-elements",
+            "elements": [
+                {"kind": "struct", "children": {"port": {"kind": "leaf"}}},
+                {"kind": "struct", "children": {"port": {"kind": "leaf"}}}
+            ]
         })
+    );
+    assert_eq!(
+        serde_json::to_value(&marker).unwrap()["pending_removals"],
+        serde_json::json!([["rules", "description"]])
     );
 
     // The fresh element that still has description now pairs uniquely to the
-    // desired element that re-authored it. A carried refresh can therefore
-    // clear the marker without guessing about the other duplicate.
+    // desired element that re-adds it. Decision B authors description on element
+    // 0 because read and config are both "web", and clears the pending marker.
     let refreshed = resource_state_from_provider_state_for_resource_and_schema_for_test(
         &resolved(&applied),
         &provider,
@@ -3461,16 +3916,55 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
         RowBasis::Carried,
         None,
     )
-    .expect("re-added field should converge on refresh");
-    let ExplicitFields::Struct { children } = &refreshed.explicit else {
+    .expect("re-added field should clear the pending removal on refresh");
+    let ExplicitFields::Struct { children } = refreshed.stored_explicit.authored_for_assertion()
+    else {
         panic!("expected refreshed root Struct");
     };
-    assert!(matches!(
-        children["rules"],
-        ExplicitFields::ListElements { .. }
-    ));
+    assert_eq!(
+        serde_json::to_value(&children["rules"]).unwrap(),
+        serde_json::json!({
+            "kind": "list-elements",
+            "elements": [
+                {"kind": "struct", "children": {
+                    "port": {"kind": "leaf"},
+                    "description": {"kind": "leaf"}
+                }},
+                {"kind": "struct", "children": {"port": {"kind": "leaf"}}}
+            ]
+        })
+    );
+    assert!(refreshed.stored_explicit.pending_for_assertion().is_none());
 
-    let explicit = refreshed.explicit.clone();
+    // Decision B must not author description when the read differs from "web".
+    let mut differing_read = provider.clone();
+    differing_read.attributes.insert(
+        "rules".to_string(),
+        Value::Concrete(ConcreteValue::List(vec![
+            with_provider_status(list_rule(80, Some("different"))),
+            with_provider_status(list_rule(80, None)),
+        ])),
+    );
+    let differing = resource_state_from_provider_state_for_resource_and_schema_for_test(
+        &resolved(&applied),
+        &differing_read,
+        Some(&marker),
+        Some(&schema),
+        RowBasis::Carried,
+        None,
+    )
+    .expect("a differing read should remain carryable");
+    let ExplicitFields::Struct { children } = differing.stored_explicit.authored_for_assertion()
+    else {
+        panic!("expected differing read root Struct");
+    };
+    let ExplicitFields::ListElements { elements } = &children["rules"] else {
+        panic!("expected differing read list elements");
+    };
+    assert_explicit_struct_keys(&elements[0], &["port"]);
+    assert_explicit_struct_keys(&elements[1], &["port"]);
+
+    let explicit = row_view(&refreshed);
     let mut state = StateFile::new();
     state.upsert_resource(refreshed.clone()).unwrap();
     let saved = state
@@ -3498,13 +3992,29 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
         None,
     )
     .expect("successful apply rebuilds the authoring record");
-    let ExplicitFields::Struct { children } = &applied_row.explicit else {
+    let ExplicitFields::Struct { children } = applied_row.stored_explicit.authored_for_assertion()
+    else {
         panic!("expected applied root Struct");
     };
-    assert!(matches!(
-        children["rules"],
-        ExplicitFields::ListElements { .. }
-    ));
+    assert_eq!(
+        serde_json::to_value(&children["rules"]).unwrap(),
+        serde_json::json!({
+            "kind": "list-elements",
+            "elements": [
+                {"kind": "struct", "children": {
+                    "port": {"kind": "leaf"},
+                    "description": {"kind": "leaf"}
+                }},
+                {"kind": "struct", "children": {"port": {"kind": "leaf"}}}
+            ]
+        })
+    );
+    assert!(
+        applied_row
+            .stored_explicit
+            .pending_for_assertion()
+            .is_none()
+    );
 
     let mut state = StateFile::new();
     state.upsert_resource(applied_row.clone()).unwrap();
@@ -3516,7 +4026,7 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
             &resolved(&applied),
             &provider,
             &saved,
-            Some(&applied_row.explicit),
+            Some(&row_view(&applied_row)),
             Some(&schema),
         ),
         Diff::NoChange(_)
@@ -3545,7 +4055,7 @@ fn carried_legacy_list_mixed_refresh_rebuilds_alignment_and_plans_clean() {
                 vec![
                     StructField::optional("port", AttributeType::int()).build(),
                     StructField::optional("description", AttributeType::string()).build(),
-                    // Deliberately not read-only: WholeValue would expose this
+                    // Deliberately not read-only: Whole-list comparison would expose this
                     // provider-populated field as a phantom removal.
                     StructField::optional("provider_status", AttributeType::string()).build(),
                 ],
@@ -3575,19 +4085,22 @@ fn carried_legacy_list_mixed_refresh_rebuilds_alignment_and_plans_clean() {
         None,
     )
     .expect("initial row");
-    prior.explicit = ExplicitFields::Struct {
-        children: HashMap::from([(
-            "rules".to_string(),
-            ExplicitFields::List {
-                element: Box::new(ExplicitFields::Struct {
-                    children: HashMap::from([
-                        ("port".to_string(), ExplicitFields::Leaf),
-                        ("description".to_string(), ExplicitFields::Leaf),
-                    ]),
-                }),
-            },
-        )]),
-    };
+    prior.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::from([(
+                "rules".to_string(),
+                ExplicitFields::List {
+                    element: Box::new(ExplicitFields::Struct {
+                        children: HashMap::from([
+                            ("port".to_string(), ExplicitFields::Leaf),
+                            ("description".to_string(), ExplicitFields::Leaf),
+                        ]),
+                    }),
+                },
+            )]),
+        },
+        prior.stored_explicit.pending_for_assertion(),
+    ));
 
     let refreshed = resource_state_from_provider_state_for_resource_and_schema_for_test(
         &resolved(&desired),
@@ -3598,7 +4111,8 @@ fn carried_legacy_list_mixed_refresh_rebuilds_alignment_and_plans_clean() {
         None,
     )
     .expect("legacy row refresh");
-    let ExplicitFields::Struct { children } = &refreshed.explicit else {
+    let ExplicitFields::Struct { children } = refreshed.stored_explicit.authored_for_assertion()
+    else {
         panic!("expected refreshed root Struct");
     };
     let ExplicitFields::ListElements { elements } = &children["rules"] else {
@@ -3617,7 +4131,7 @@ fn carried_legacy_list_mixed_refresh_rebuilds_alignment_and_plans_clean() {
             &resolved(&desired),
             &provider,
             &saved,
-            Some(&refreshed.explicit),
+            Some(&row_view(&refreshed)),
             Some(&schema),
         ),
         Diff::NoChange(_)
@@ -3631,7 +4145,8 @@ fn carried_list_without_pending_removal_keeps_rebuilt_alignment() {
         vec![list_rule(80, Some("web")), list_rule(443, None)],
         vec![list_rule(443, None), list_rule(80, Some("web"))],
     );
-    let ExplicitFields::Struct { children } = carried.explicit else {
+    let ExplicitFields::Struct { children } = carried.stored_explicit.authored_for_assertion()
+    else {
         panic!("expected carried root Struct");
     };
     let ExplicitFields::ListElements { elements } = &children["rules"] else {
@@ -3675,7 +4190,7 @@ fn test_from_provider_state_records_empty_struct_for_fresh_empty_body_resource()
     .unwrap();
 
     assert_eq!(
-        rs.explicit,
+        rs.stored_explicit.authored_for_assertion(),
         ExplicitFields::Struct {
             children: HashMap::new()
         },
@@ -3710,14 +4225,17 @@ fn test_from_provider_state_replaces_prior_authored_keys_after_all_attributes_ar
     };
 
     let mut existing = ResourceState::new("ec2.InternetGateway", "igw", "awscc");
-    existing.explicit = ExplicitFields::Struct {
-        children: HashMap::from([(
-            "tags".into(),
-            ExplicitFields::Struct {
-                children: HashMap::new(),
-            },
-        )]),
-    };
+    existing.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::from([(
+                "tags".into(),
+                ExplicitFields::Struct {
+                    children: HashMap::new(),
+                },
+            )]),
+        },
+        existing.stored_explicit.pending_for_assertion(),
+    ));
     let schema = ResourceSchema::new("ec2.InternetGateway").attribute(
         AttributeSchema::optional("tags", AttributeType::map(AttributeType::string())).build(),
     );
@@ -3733,7 +4251,7 @@ fn test_from_provider_state_replaces_prior_authored_keys_after_all_attributes_ar
     .unwrap();
 
     assert_eq!(
-        rs.explicit,
+        rs.stored_explicit.authored_for_assertion(),
         ExplicitFields::Struct {
             children: HashMap::new()
         },
@@ -3748,7 +4266,7 @@ fn test_from_provider_state_replaces_prior_authored_keys_after_all_attributes_ar
         .find_resource_for_id(&resource.id)
         .expect("reloaded IGW row");
     assert_eq!(
-        reloaded_row.explicit,
+        reloaded_row.stored_explicit.authored_for_assertion(),
         ExplicitFields::Struct {
             children: HashMap::new()
         },
@@ -3763,7 +4281,7 @@ fn test_from_provider_state_replaces_prior_authored_keys_after_all_attributes_ar
             &resolved(&resource),
             &provider_state,
             &saved,
-            Some(&reloaded_row.explicit),
+            Some(&row_view(reloaded_row)),
             Some(&schema),
         ),
         Diff::NoChange(_)
@@ -3773,7 +4291,7 @@ fn test_from_provider_state_replaces_prior_authored_keys_after_all_attributes_ar
             &resolved(&resource),
             &provider_state,
             &saved,
-            Some(&ExplicitFields::Unrecorded),
+            Some(&stored_authoring_fixture(ExplicitFields::Unrecorded.clone(), None).view()),
             Some(&schema),
         ),
         Diff::NoChange(_)
@@ -3797,7 +4315,10 @@ fn test_from_provider_state_replaces_prior_top_level_list_when_resource_attrs_em
             children: HashMap::from([("id".to_string(), ExplicitFields::Leaf)]),
         }],
     };
-    existing.explicit = populated.clone();
+    existing.set_stored_explicit(stored_authoring_fixture(
+        populated.clone(),
+        existing.stored_explicit.pending_for_assertion(),
+    ));
 
     let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
         &resolved(&resource),
@@ -3810,7 +4331,7 @@ fn test_from_provider_state_replaces_prior_top_level_list_when_resource_attrs_em
     .unwrap();
 
     assert_eq!(
-        row.explicit,
+        row.stored_explicit.authored_for_assertion(),
         ExplicitFields::Struct {
             children: HashMap::new(),
         }
@@ -3834,31 +4355,34 @@ fn bodyless_refresh_demotes_reordered_list_elements_and_merge_stays_conservative
     )
     .with_identifier("listener-id");
     let mut existing = ResourceState::new("listener.Listener", "listener", "mock");
-    existing.explicit = ExplicitFields::Struct {
-        children: HashMap::from([(
-            "rules".to_string(),
-            ExplicitFields::ListElements {
-                elements: vec![
-                    ExplicitFields::Struct {
-                        children: HashMap::from([
-                            ("port".to_string(), ExplicitFields::Leaf),
-                            ("description".to_string(), ExplicitFields::Leaf),
-                        ]),
-                    },
-                    ExplicitFields::Struct {
-                        children: HashMap::from([("port".to_string(), ExplicitFields::Leaf)]),
-                    },
-                ],
-            },
-        )]),
-    };
+    existing.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::from([(
+                "rules".to_string(),
+                ExplicitFields::ListElements {
+                    elements: vec![
+                        ExplicitFields::Struct {
+                            children: HashMap::from([
+                                ("port".to_string(), ExplicitFields::Leaf),
+                                ("description".to_string(), ExplicitFields::Leaf),
+                            ]),
+                        },
+                        ExplicitFields::Struct {
+                            children: HashMap::from([("port".to_string(), ExplicitFields::Leaf)]),
+                        },
+                    ],
+                },
+            )]),
+        },
+        existing.stored_explicit.pending_for_assertion(),
+    ));
 
     let row = existing
         .refreshable()
         .expect("an orphan row without an in-flight create can refresh")
         .refreshed_from_provider_state(&reordered_provider, None)
         .unwrap();
-    let ExplicitFields::Struct { children } = &row.explicit else {
+    let ExplicitFields::Struct { children } = row.stored_explicit.authored_for_assertion() else {
         panic!("expected preserved root Struct");
     };
     let ExplicitFields::List { element } = &children["rules"] else {
@@ -3884,7 +4408,7 @@ fn bodyless_refresh_demotes_reordered_list_elements_and_merge_stays_conservative
             &resolved(&reauthored),
             &reordered_provider,
             &saved,
-            Some(&row.explicit),
+            Some(&row_view(&row)),
             None,
         ),
         Diff::NoChange(_)
@@ -3906,17 +4430,31 @@ fn bodyless_refresh_preserves_whole_value_without_guessing_alignment() {
     )
     .with_identifier("listener-id");
     let mut existing = ResourceState::new("listener.Listener", "listener", "mock");
-    existing.explicit = ExplicitFields::Struct {
-        children: HashMap::from([("rules".to_string(), whole_value(&[&["description"]]))]),
-    };
+    existing.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::from([("rules".to_string(), ExplicitFields::Leaf)]),
+        },
+        existing.stored_explicit.pending_for_assertion(),
+    ));
 
+    existing.set_stored_explicit(stored_authoring_fixture(
+        existing.stored_explicit.authored_for_assertion(),
+        pending_rules(&[&["description"]]),
+    ));
     let refreshed = existing
         .refreshable()
         .expect("orphan row is refreshable")
         .refreshed_from_provider_state(&provider, None)
         .expect("orphan refresh succeeds");
 
-    assert_eq!(refreshed.explicit, existing.explicit);
+    assert_eq!(
+        refreshed.stored_explicit.authored_for_assertion(),
+        existing.stored_explicit.authored_for_assertion()
+    );
+    assert_eq!(
+        refreshed.stored_explicit.pending_for_assertion(),
+        existing.stored_explicit.pending_for_assertion()
+    );
 }
 
 #[test]
@@ -3938,7 +4476,10 @@ fn test_from_provider_state_replaces_unrecorded_when_desired_and_state_attrs_are
     };
 
     let mut existing = ResourceState::new("sso.Assignment", "x", "awscc");
-    existing.explicit = ExplicitFields::Unrecorded;
+    existing.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Unrecorded,
+        existing.stored_explicit.pending_for_assertion(),
+    ));
 
     let rs = resource_state_from_provider_state_for_resource_and_schema_for_test(
         &resolved(&resource),
@@ -3951,7 +4492,7 @@ fn test_from_provider_state_replaces_unrecorded_when_desired_and_state_attrs_are
     .unwrap();
 
     assert_eq!(
-        rs.explicit,
+        rs.stored_explicit.authored_for_assertion(),
         ExplicitFields::Struct {
             children: HashMap::new()
         }
@@ -4996,11 +5537,14 @@ fn orphan_provider_refresh_demotes_aligned_list_explicit_tree() {
     let id = ResourceId::with_provider_identity("mock", "test.Resource", "orphan", None);
     let mut row = ResourceState::try_applied("test.Resource", "orphan", "mock", "resource-123")
         .expect("fixture identifier is non-empty");
-    row.explicit = ExplicitFields::ListElements {
-        elements: vec![ExplicitFields::Struct {
-            children: HashMap::from([("name".to_string(), ExplicitFields::Leaf)]),
-        }],
-    };
+    row.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::ListElements {
+            elements: vec![ExplicitFields::Struct {
+                children: HashMap::from([("name".to_string(), ExplicitFields::Leaf)]),
+            }],
+        },
+        row.stored_explicit.pending_for_assertion(),
+    ));
     let fresh: carina_core::resource::State = State::existing(
         id,
         HashMap::from([(
@@ -5017,7 +5561,7 @@ fn orphan_provider_refresh_demotes_aligned_list_explicit_tree() {
         .unwrap();
 
     assert_eq!(
-        refreshed.explicit,
+        refreshed.stored_explicit.authored_for_assertion(),
         ExplicitFields::List {
             element: Box::new(ExplicitFields::Struct {
                 children: HashMap::from([("name".to_string(), ExplicitFields::Leaf)]),
@@ -5041,27 +5585,40 @@ fn orphan_provider_refresh_never_promotes_provider_keys_into_authoring_metadata(
     let mut unrecorded =
         ResourceState::try_applied("test.Resource", "orphan", "mock", "resource-123")
             .expect("fixture identifier is non-empty");
-    unrecorded.explicit = ExplicitFields::Unrecorded;
+    unrecorded.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Unrecorded,
+        unrecorded.stored_explicit.pending_for_assertion(),
+    ));
     let refreshed_unrecorded = unrecorded
         .refreshable()
         .unwrap()
         .refreshed_from_provider_state(&fresh, None)
         .unwrap();
-    assert_eq!(refreshed_unrecorded.explicit, ExplicitFields::Unrecorded);
+    assert_eq!(
+        refreshed_unrecorded
+            .stored_explicit
+            .authored_for_assertion(),
+        ExplicitFields::Unrecorded
+    );
 
     let mut recorded_empty =
         ResourceState::try_applied("test.Resource", "orphan", "mock", "resource-123")
             .expect("fixture identifier is non-empty");
-    recorded_empty.explicit = ExplicitFields::Struct {
-        children: HashMap::new(),
-    };
+    recorded_empty.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::new(),
+        },
+        recorded_empty.stored_explicit.pending_for_assertion(),
+    ));
     let refreshed_recorded_empty = recorded_empty
         .refreshable()
         .unwrap()
         .refreshed_from_provider_state(&fresh, None)
         .unwrap();
     assert_eq!(
-        refreshed_recorded_empty.explicit,
+        refreshed_recorded_empty
+            .stored_explicit
+            .authored_for_assertion(),
         ExplicitFields::Struct {
             children: HashMap::new()
         }
@@ -5236,7 +5793,7 @@ fn current_deposed_entries_round_trip() {
     use super::load_state;
 
     let json = r#"{
-    "version": 21,
+    "version": 22,
     "serial": 7,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -5308,7 +5865,7 @@ fn current_deposed_entries_round_trip() {
 }
 
 #[test]
-fn v21_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes() {
+fn v22_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes() {
     use carina_core::resource::EnumValueResolver;
     use carina_core::schema::{CompiledAttributeType as AttributeType, TypeIdentity};
 
@@ -5361,7 +5918,7 @@ fn v21_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
         )])),
     )])));
     let json = serde_json::json!({
-        "version": 21,
+        "version": 22,
         "exports_version": PublishedExports::CURRENT_VERSION,
         "serial": 1,
         "lineage": "enum-and-dollar-key-round-trip",
@@ -5386,9 +5943,9 @@ fn v21_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
         "exports": {}
     });
 
-    let state = load_state(&json.to_string()).expect("v21 attribute trees load");
-    let serialized = serde_json::to_value(&state).expect("v21 state serializes");
-    assert_eq!(serialized["version"], 21);
+    let state = load_state(&json.to_string()).expect("v22 attribute trees load");
+    let serialized = serde_json::to_value(&state).expect("v22 state serializes");
+    assert_eq!(serialized["version"], 22);
     assert_eq!(
         serialized["resources"][0]["current"]["attributes"]["tree"],
         encoded_tree
@@ -5397,7 +5954,7 @@ fn v21_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
         serialized["resources"][0]["deposed"][0]["attributes"]["tree"],
         encoded_tree
     );
-    let reloaded = load_state(&serialized.to_string()).expect("serialized v21 state reloads");
+    let reloaded = load_state(&serialized.to_string()).expect("serialized v22 state reloads");
     for state in [&state, &reloaded] {
         let row = &state.resources()[0];
         for attributes in [
@@ -5409,7 +5966,7 @@ fn v21_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
         }
     }
     assert_eq!(
-        serde_json::to_value(&reloaded).expect("reloaded v21 state serializes"),
+        serde_json::to_value(&reloaded).expect("reloaded v22 state serializes"),
         serialized
     );
 }
@@ -5419,7 +5976,7 @@ fn load_state_retains_identifier_none_rows_for_typed_classification() {
     use super::load_state;
 
     let json = r#"{
-    "version": 21,
+    "version": 22,
     "serial": 7,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -5704,7 +6261,7 @@ fn load_state_accepts_resource_identities_differing_on_each_axis() {
 }
 
 #[test]
-fn v21_state_rejects_destroy_dependencies_that_are_not_managed_rows() {
+fn v22_state_rejects_destroy_dependencies_that_are_not_managed_rows() {
     let invalid_dependencies = [
         (
             "synthetic wait",
@@ -6204,7 +6761,7 @@ fn typed_data_source_cleanup_removes_historical_null_identifier_row() {
     use super::load_state;
 
     let json = r#"{
-    "version": 21,
+    "version": 22,
     "serial": 14,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -6263,7 +6820,7 @@ fn typed_data_source_cleanup_preserves_managed_row_with_identifier() {
     use super::load_state;
 
     let json = r#"{
-    "version": 21,
+    "version": 22,
     "serial": 14,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -8322,9 +8879,18 @@ fn create_rows_agree_on_sent_membership_after_normalizer_drops_attribute() {
     for secret in [false, true] {
         for nested in [false, true] {
             let [in_flight, identified, applied] = dropped_key_create_rows(secret, nested);
-            assert_explicit_struct_keys(&applied.explicit, &["name"]);
-            assert_eq!(in_flight.explicit, applied.explicit);
-            assert_eq!(identified.explicit, applied.explicit);
+            assert_explicit_struct_keys(
+                &applied.stored_explicit.authored_for_assertion(),
+                &["name"],
+            );
+            assert_eq!(
+                in_flight.stored_explicit.authored_for_assertion(),
+                applied.stored_explicit.authored_for_assertion()
+            );
+            assert_eq!(
+                identified.stored_explicit.authored_for_assertion(),
+                applied.stored_explicit.authored_for_assertion()
+            );
             // Inspect the serialized rows as well as authoring metadata. Report only
             // variant labels and selection names so failures never expose fixture values.
             let round_trip = |row: &ResourceState| {
@@ -8494,7 +9060,8 @@ fn in_flight_create_explicit_matches_applied_after_request_canonicalization() {
     )
     .unwrap();
 
-    let ExplicitFields::Struct { children } = &applied.explicit else {
+    let ExplicitFields::Struct { children } = applied.stored_explicit.authored_for_assertion()
+    else {
         panic!("applied create must record resource authoring")
     };
     assert!(
@@ -8505,7 +9072,10 @@ fn in_flight_create_explicit_matches_applied_after_request_canonicalization() {
         children.contains_key("tags"),
         "applied authoring includes the sent provider default"
     );
-    assert_eq!(in_flight.explicit, applied.explicit);
+    assert_eq!(
+        in_flight.stored_explicit.authored_for_assertion(),
+        applied.stored_explicit.authored_for_assertion()
+    );
     assert!(
         applied
             .persisted_attributes()
@@ -9657,7 +10227,7 @@ fn identified_create_records_nested_leaf_from_desired_under_ancestor_secret_wrap
                     &resolved(&resource),
                     &current,
                     &saved,
-                    Some(&row.explicit),
+                    Some(&row_view(&row)),
                     Some(schema.as_schema()),
                 ),
                 Diff::NoChange(_)
@@ -10722,21 +11292,24 @@ fn current_state_writes_and_reads_full_explicit_tree() {
     // removed only at the typed configuration/state boundary, not by serde.
     let mut rs = ResourceState::try_applied("s3.Bucket", "my-bucket", "aws", "my-bucket")
         .expect("fixture identifier is non-empty");
-    rs.explicit = ExplicitFields::Struct {
-        children: HashMap::from([(
-            "lifecycle_configuration".into(),
-            ExplicitFields::Struct {
-                children: HashMap::from([(
-                    "rules".into(),
-                    ExplicitFields::List {
-                        element: Box::new(ExplicitFields::Struct {
-                            children: HashMap::from([("id".into(), ExplicitFields::Leaf)]),
-                        }),
-                    },
-                )]),
-            },
-        )]),
-    };
+    rs.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::from([(
+                "lifecycle_configuration".into(),
+                ExplicitFields::Struct {
+                    children: HashMap::from([(
+                        "rules".into(),
+                        ExplicitFields::List {
+                            element: Box::new(ExplicitFields::Struct {
+                                children: HashMap::from([("id".into(), ExplicitFields::Leaf)]),
+                            }),
+                        },
+                    )]),
+                },
+            )]),
+        },
+        rs.stored_explicit.pending_for_assertion(),
+    ));
     state
         .upsert_resource(rs)
         .expect("test state setup must be valid");
@@ -10747,7 +11320,10 @@ fn current_state_writes_and_reads_full_explicit_tree() {
         serde_json::to_value(&back).unwrap()["version"],
         StateFile::CURRENT_VERSION
     );
-    assert_eq!(back.resources[0].explicit, state.resources[0].explicit);
+    assert_eq!(
+        back.resources[0].stored_explicit.authored_for_assertion(),
+        state.resources[0].stored_explicit.authored_for_assertion()
+    );
 }
 
 #[test]
@@ -10755,19 +11331,25 @@ fn current_list_elements_state_round_trip_preserves_empty_and_populated_vectors(
     let mut state = StateFile::new();
     let mut populated = ResourceState::try_applied("listener.Listener", "populated", "mock", "one")
         .expect("fixture identifier is non-empty");
-    populated.explicit = ExplicitFields::Struct {
-        children: HashMap::from([(
-            "rules".to_string(),
-            ExplicitFields::ListElements {
-                elements: vec![ExplicitFields::Leaf, ExplicitFields::Unrecorded],
-            },
-        )]),
-    };
+    populated.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::from([(
+                "rules".to_string(),
+                ExplicitFields::ListElements {
+                    elements: vec![ExplicitFields::Leaf, ExplicitFields::Unrecorded],
+                },
+            )]),
+        },
+        populated.stored_explicit.pending_for_assertion(),
+    ));
     let mut empty = ResourceState::try_applied("listener.Listener", "empty", "mock", "two")
         .expect("fixture identifier is non-empty");
-    empty.explicit = ExplicitFields::ListElements {
-        elements: Vec::new(),
-    };
+    empty.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::ListElements {
+            elements: Vec::new(),
+        },
+        empty.stored_explicit.pending_for_assertion(),
+    ));
     state.upsert_resource(populated).unwrap();
     state.upsert_resource(empty).unwrap();
 
@@ -10780,8 +11362,14 @@ fn current_list_elements_state_round_trip_preserves_empty_and_populated_vectors(
         serde_json::to_value(&back).unwrap()["version"],
         StateFile::CURRENT_VERSION
     );
-    assert_eq!(back.resources[0].explicit, state.resources[0].explicit);
-    assert_eq!(back.resources[1].explicit, state.resources[1].explicit);
+    assert_eq!(
+        back.resources[0].stored_explicit.authored_for_assertion(),
+        state.resources[0].stored_explicit.authored_for_assertion()
+    );
+    assert_eq!(
+        back.resources[1].stored_explicit.authored_for_assertion(),
+        state.resources[1].stored_explicit.authored_for_assertion()
+    );
 }
 
 #[test]
@@ -10789,7 +11377,7 @@ fn conservative_list_authoring_round_trips_and_recovers_on_writeback() {
     use carina_core::differ::Diff;
 
     let json = r#"{
-    "version": 21,
+    "version": 22,
     "serial": 1,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -10843,7 +11431,7 @@ fn conservative_list_authoring_round_trips_and_recovers_on_writeback() {
     let row = state
         .find_resource("mock", "listener.Listener", "listener")
         .expect("legacy row");
-    let legacy_explicit = row.explicit.clone();
+    let legacy_explicit = row.stored_explicit.authored_for_assertion();
     let ExplicitFields::Struct { children } = &legacy_explicit else {
         panic!("expected legacy root Struct");
     };
@@ -10851,7 +11439,12 @@ fn conservative_list_authoring_round_trips_and_recovers_on_writeback() {
 
     let serialized = serde_json::to_string(&state).unwrap();
     let round_tripped = load_state(&serialized).unwrap();
-    assert_eq!(round_tripped.resources[0].explicit, legacy_explicit);
+    assert_eq!(
+        round_tripped.resources[0]
+            .stored_explicit
+            .authored_for_assertion(),
+        legacy_explicit
+    );
 
     let desired = Resource::with_provider("mock", "listener.Listener", "listener", None)
         .with_attribute(
@@ -10883,7 +11476,7 @@ fn conservative_list_authoring_round_trips_and_recovers_on_writeback() {
             &resolved(&desired),
             &current,
             &saved,
-            Some(&legacy_explicit),
+            Some(&stored_authoring_fixture(legacy_explicit.clone(), None).view()),
             None,
         ),
         Diff::NoChange(_)
@@ -10906,7 +11499,8 @@ fn conservative_list_authoring_round_trips_and_recovers_on_writeback() {
         None,
     )
     .unwrap();
-    let ExplicitFields::Struct { children } = rewritten.explicit else {
+    let ExplicitFields::Struct { children } = rewritten.stored_explicit.authored_for_assertion()
+    else {
         panic!("expected rewritten root Struct");
     };
     let ExplicitFields::ListElements { elements } = &children["rules"] else {
@@ -10951,7 +11545,7 @@ fn repeated_writeback_realigns_reordered_elements_and_plan_uses_first_row_alignm
     .unwrap();
     let ExplicitFields::Struct {
         children: first_children,
-    } = &first_row.explicit
+    } = first_row.stored_explicit.authored_for_assertion()
     else {
         panic!("expected first root Struct");
     };
@@ -10981,7 +11575,7 @@ fn repeated_writeback_realigns_reordered_elements_and_plan_uses_first_row_alignm
         &resolved(&removed),
         &first_provider,
         &saved,
-        Some(&first_row.explicit),
+        Some(&row_view(&first_row)),
         None,
     );
     let Diff::Update {
@@ -11029,7 +11623,7 @@ fn repeated_writeback_realigns_reordered_elements_and_plan_uses_first_row_alignm
             &resolved(&removed),
             &expected_effective,
             &saved,
-            Some(&first_row.explicit),
+            Some(&row_view(&first_row)),
             None,
         ),
         Diff::NoChange(_)
@@ -11065,7 +11659,8 @@ fn repeated_writeback_realigns_reordered_elements_and_plan_uses_first_row_alignm
     let stored = stored_json.as_array().expect("stored reordered rules");
     assert_eq!(stored[0]["port"], 443);
     assert_eq!(stored[1]["port"], 80);
-    let ExplicitFields::Struct { children } = &second_row.explicit else {
+    let ExplicitFields::Struct { children } = second_row.stored_explicit.authored_for_assertion()
+    else {
         panic!("expected root Struct");
     };
     let ExplicitFields::ListElements { elements } = &children["rules"] else {
@@ -11079,9 +11674,12 @@ fn repeated_writeback_realigns_reordered_elements_and_plan_uses_first_row_alignm
 fn build_explicit_yields_per_resource_trees() {
     let mut state = StateFile::new();
     let mut rs = ResourceState::new("s3.Bucket", "my-bucket", "aws");
-    rs.explicit = ExplicitFields::Struct {
-        children: HashMap::from([("region".into(), ExplicitFields::Leaf)]),
-    };
+    rs.set_stored_explicit(stored_authoring_fixture(
+        ExplicitFields::Struct {
+            children: HashMap::from([("region".into(), ExplicitFields::Leaf)]),
+        },
+        rs.stored_explicit.pending_for_assertion(),
+    ));
     state
         .upsert_resource(rs)
         .expect("test state setup must be valid");
@@ -11089,7 +11687,8 @@ fn build_explicit_yields_per_resource_trees() {
     let map = state.build_explicit();
     let id = ResourceId::with_provider_identity("aws", "s3.Bucket", "my-bucket", None);
     assert!(map.contains_key(&id));
-    assert!(matches!(map[&id], ExplicitFields::Struct { .. }));
+    assert_eq!(map[&id].has_root_child("region"), Some(true));
+    assert_eq!(map[&id].has_root_child("missing"), Some(false));
 }
 
 #[test]
@@ -11154,7 +11753,7 @@ fn partial_read_marker_round_trips_through_state_json() {
 #[test]
 fn missing_partial_read_field_defaults_to_none() {
     let json = r#"{
-    "version": 21,
+    "version": 22,
     "serial": 0,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -11985,4 +12584,84 @@ fn previous_secret_hash_release_uses_prepared_final_comparison() {
             );
         }
     }
+}
+
+/// Inspect the wire encoding in assertions without exporting a raw-record API.
+trait StoredAuthoringAssertions {
+    fn authored_for_assertion(&self) -> carina_core::explicit::ExplicitFields;
+    fn pending_for_assertion(&self) -> Option<carina_core::explicit::PendingRemovals>;
+}
+
+impl StoredAuthoringAssertions for carina_core::explicit::StoredExplicit {
+    fn authored_for_assertion(&self) -> carina_core::explicit::ExplicitFields {
+        let encoded = serde_json::to_value(self).unwrap();
+        encoded
+            .get("explicit")
+            .cloned()
+            .map(|value| serde_json::from_value(value).unwrap())
+            .unwrap_or_default()
+    }
+
+    fn pending_for_assertion(&self) -> Option<carina_core::explicit::PendingRemovals> {
+        let encoded = serde_json::to_value(self).unwrap();
+        serde_json::from_value(encoded["pending_removals"].clone()).unwrap()
+    }
+}
+
+fn stored_authoring_fixture(
+    explicit: carina_core::explicit::ExplicitFields,
+    pending_removals: Option<carina_core::explicit::PendingRemovals>,
+) -> carina_core::explicit::StoredExplicit {
+    let row: carina_core::state_document::DecodedResourceState =
+        serde_json::from_value(serde_json::json!({
+            "resource_type": "test.Resource",
+            "identity": "fixture",
+            "provider": "mock",
+            "current": { "kind": "none" },
+            "explicit": explicit,
+            "pending_removals": pending_removals,
+        }))
+        .unwrap();
+    row.stored_explicit
+}
+
+#[test]
+fn name_record_admission_recognizes_prefix_before_unknown_destination() {
+    use carina_core::{
+        name_override::NameOverrideAdmitted,
+        resource::{ConcreteValue, Resource, Value},
+    };
+    let mut resource: Resource = Resource::with_provider("mock", "test.resource", "r", None);
+    resource.prefixes.insert("name".into(), "a-".into());
+    // Prefix canonicalization owns a destination that is not known yet.
+    resource.set_attr(
+        "name",
+        Value::Deferred(carina_core::resource::DeferredValue::ResourceRef {
+            path: carina_core::resource::AccessPath::new("new", "identifier")
+                .resolve_root_for_test(),
+        }),
+    );
+    let records = std::collections::HashMap::from([(
+        resource.id.clone(),
+        std::collections::HashMap::from([(
+            "name".into(),
+            NameOverride {
+                temp_value: "a-old".into(),
+                original_value: Some("a".into()),
+            },
+        )]),
+    )]);
+    let (_, cleanup) = NameOverrideAdmitted::admit(vec![resource.clone()], &records).unwrap();
+    assert!(!cleanup.is_empty());
+    resource.set_attr("name", Value::Concrete(ConcreteValue::String("a".into())));
+    // A prior concrete destination must not conceal the authored prefix either.
+    assert!(NameOverrideAdmitted::admit(vec![resource.clone()], &records).is_ok());
+    let mut legacy = records;
+    legacy
+        .get_mut(&resource.id)
+        .unwrap()
+        .get_mut("name")
+        .unwrap()
+        .original_value = None;
+    assert!(NameOverrideAdmitted::admit(vec![resource], &legacy).is_err());
 }

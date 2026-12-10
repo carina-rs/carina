@@ -40,10 +40,6 @@ Maximum number of effects executed concurrently. Defaults to `8`. Preparatory re
 carina apply --parallelism=2
 ```
 
-### `--accept-legacy-name-overrides`
-
-Accept a state file that still uses the pre-Phase-5 name override format. Without this flag, `carina apply` refuses to run against a state file that has any `name_overrides` entry missing the recorded original DSL value, so the operator reviews the drift first. Run `carina plan` to inspect, then re-run `apply` with this flag.
-
 ## Applying a Saved Plan
 
 You can apply a previously saved plan file (created with `carina plan --out`):
@@ -59,9 +55,12 @@ A saved plan also records the providers it was computed with: for each provider,
 
 Saved plans are tied to the plan-file format of the Carina version that wrote them. A plan written by another version is rejected with `Unsupported plan file version`; create it again with `carina plan --out`.
 
-The current saved-plan format is `51`, superseding `50`, and retains evidence of
-waits satisfied by unchanged targets so their consumers can be scheduled. It has
-non-empty dependent lists ordered by system identity. It retains quoted condition string literals,
+The current saved-plan format is `52`, superseding `51`, without generated
+replacement naming metadata. It retains evidence of waits satisfied by unchanged
+targets so their consumers can be scheduled, module output reference hints for
+replacement cascades and child moves and imports in deferred templates, with
+non-empty dependent lists ordered by system identity. It retains quoted condition
+string literals,
 `require` messages, and wait RHS strings checked for interpolation during decoding.
 It retains v13 schema
 fingerprints and identity/member constraint layers. It retains replacement
@@ -69,8 +68,8 @@ history and dependency requirements so apply can
 revalidate replacement order against each target's schema. It also retains
 typed secret expressions, the absolute source locator and canonical source
 identity, resolved lifecycle directive values and per-element loop expressions,
-and carries complete resolved dependency addresses. State reads accept v21 only;
-see [State format upgrades](/guides/state-management/#state-format-upgrades) for
+and carries complete resolved dependency addresses. State reads accept v22 and
+convert v21 on read; see [State format upgrades](/guides/state-management/#state-format-upgrades) for
 rewriting older state. Older plans must be regenerated.
 
 Invalid condition literals, `require` messages, and wait operands are rejected
@@ -143,6 +142,22 @@ When stderr is a terminal, Carina shows a spinner for each running effect. Other
 - Carina attempts to save final state even when effects fail, while it still owns the state lock. If lock ownership is lost, it stops without a final save; cancellation cleanup can also exhaust its flush budget. Previously persisted checkpoints remain available
 - Failed, partial, skipped and interrupted effects are reported in the summary (e.g., "3 succeeded, 1 failed, 1 skipped, 1 outcome unknown"). An effect that was still running when apply stopped is shown as `? <effect> - interrupted (outcome unknown)`; run `carina plan` to see what it left behind
 - Exit codes: `0` on success; `1` on an error or when any effect failed, was skipped or was interrupted; `2` when the only problem is creates that completed partially; `130` when cancelled with Ctrl+C
+
+### Temporary Names Recorded by Older Versions
+
+Carina no longer renames resources automatically. Older state may contain a
+`name_overrides` record with a temporary name and the original configuration
+value. If the configuration still writes the original value, both plan and
+apply stop and show the real name to write. Writing that real name keeps the
+resource; writing another name or a name prefix requests an ordinary change.
+The next apply removes the admitted record, including when no resource changes
+are needed. State refresh retains it until apply.
+
+A record without an original value is rejected, including when the configuration
+writes its temporary name. A configured value that cannot be known before apply
+is also rejected. Removing the resource from the configuration permits its
+normal deletion. Saved apply compares the saved inputs against the current
+locked state, rather than using its embedded historical state as authorization.
 
 ### State Locking Errors
 

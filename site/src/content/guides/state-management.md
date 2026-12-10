@@ -15,12 +15,17 @@ By default, state is stored locally as `carina.state.json`. Use `backend local {
 
 ### State format upgrades
 
-Carina's full-state commands read and write state format v21 only. State at v20 or older must be
+Carina's full-state commands write state format v22 and convert v21 on read. State at v20 or older must be
 rewritten once with carina v0.15.0: run `carina apply` or `carina state refresh`
 with that release, then retry with the current binary. The state body version
 is checked before exports-version validation and resource-row decoding.
-`carina state migrate` has been removed. Saved plans from earlier builds must be regenerated with
+`carina state migrate` has been removed. Saved plans from earlier formats must be regenerated with
 `carina plan --out`.
+
+`explicit` records authored fields. Unconfirmed removals are stored separately in
+`pending_removals` as field paths without list indices. When reading v21, each
+`whole-value` authoring node becomes `leaf` and its pending paths move to
+`pending_removals`, prefixed by the node's path.
 
 Current and deposed dependency metadata and persisted `depends_on` directives
 store complete managed resource IDs. Current instances distinguish applied
@@ -61,7 +66,7 @@ and user map keys beginning with `$` are escaped with one additional `$`.
 For example, a user `$secret` key is stored as `$$secret`.
 
 Self-contained `argon2-legacy:<salt-hex>:<hash-hex>` digests remain valid in
-v21 `$secret` objects. Verification needs no original resource address. A state
+v22 `$secret` objects. Verification needs no original resource address. A state
 write with matching plaintext replaces this digest with a standard
 `$argon2id$...` PHC digest containing a fresh random salt and explicit Argon2
 parameters.
@@ -468,7 +473,7 @@ Use the original element values to pair old indices with new keys. When the list
 
 When the iterable is still unknown at plan time, the loop's existing children are replaced. To preserve the old addresses, keep `for (i, x) in list`. Materialize and inspect the collection, then switch to value keys and author moves when the list is known at plan time.
 
-Regenerate saved plans after upgrading. The current saved-plan format is 51; plans from earlier formats, including 50, are rejected. Recreate them with `carina plan --out`. State remains at version 21.
+Regenerate saved plans after upgrading. The current saved-plan format is 52; plans from earlier formats, including 51, are rejected. Recreate them with `carina plan --out`. State uses version 22 and converts v21 on read without requiring a new format 52 plan.
 
 ## Removing resources from state
 

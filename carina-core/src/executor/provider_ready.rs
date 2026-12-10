@@ -733,6 +733,14 @@ pub enum ProviderPreparationError {
         #[source]
         error: Box<crate::validation::admission::AdmissionErrors>,
     },
+    /// A copied pending name cannot authorize name generation for a consumer.
+    #[error(
+        "{resource}: pending prefix name for attribute '{attribute}' has no authored prefix provenance"
+    )]
+    PendingPrefixWithoutProvenance {
+        resource: Box<ResourceId>,
+        attribute: String,
+    },
     /// An unresolved deferred value survived apply-time reference resolution.
     #[error(transparent)]
     Serialization(#[from] SerializationError),
@@ -1190,12 +1198,35 @@ async fn prepare_provider_ready_resource_with_value_check<S: Clone, D: Clone + D
 ) -> Result<ProviderReadyResource, ProviderPreparationError> {
     let ResolvedCheckInput {
         mut value,
-        check: value_check,
+        check: mut value_check,
     } = input;
     let resource = &mut value;
     context
         .module_gate
         .check(context.bindings, context.type_checks)?;
+    // Every managed write, including initial and deferred creates, crosses
+    // this preparation frame. Allocate producer intent exactly once before
+    // concrete admission; reference resolution never allocates for consumers.
+    for (key, value) in &mut resource.attributes {
+        if let Value::Deferred(crate::resource::DeferredValue::Unknown(
+            crate::resource::ApplyTimeUnknown::PendingPrefixName(pending),
+        )) = value
+        {
+            if !resource.prefixes.contains_key(key) {
+                return Err(ProviderPreparationError::PendingPrefixWithoutProvenance {
+                    resource: Box::new(resource.id.clone()),
+                    attribute: key.clone(),
+                });
+            }
+            *value = Value::Concrete(crate::resource::ConcreteValue::String(
+                pending.materialize(),
+            ));
+            if let ResourceValueCheck::ApplyResolved { attributes, names } = &mut value_check {
+                attributes.insert(key.clone(), value.clone());
+                names.insert(key.clone());
+            }
+        }
+    }
     let schema = context.schemas.get_for(resource).ok_or_else(|| {
         ProviderPreparationError::MissingManagedSchema {
             resource: resource.id.clone(),

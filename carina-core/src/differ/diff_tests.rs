@@ -18,7 +18,7 @@ fn diff_test<P: crate::resource::StateValueLeaf>(
     desired: &Resource,
     current: &crate::resource::State<P>,
     saved: Option<&BTreeMap<String, crate::resource::SnapshotValue>>,
-    prev_explicit: Option<&crate::explicit::ExplicitFields>,
+    prev_explicit: Option<&crate::explicit::ExplicitFieldsView>,
     schema: Option<&ResourceSchema>,
 ) -> Diff {
     super::diff_test(
@@ -64,19 +64,28 @@ fn keyed_partial_update_release_requires_the_element_key_to_be_authored() {
     let saved = Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
         ConcreteValue::Map(fields),
     )]));
-    let value_only = crate::explicit::ExplicitFields::ListElements {
-        elements: vec![crate::explicit::ExplicitFields::Struct {
-            children: HashMap::from([("value".to_string(), crate::explicit::ExplicitFields::Leaf)]),
+    let value_only = crate::explicit::ExplicitFieldsViewNode::ListElements {
+        elements: vec![crate::explicit::ExplicitFieldsViewNode::Struct {
+            children: HashMap::from([(
+                "value".to_string(),
+                crate::explicit::ExplicitFieldsViewNode::Leaf,
+            )]),
         }],
     };
 
     assert!(authored_saved_keys(&saved, &value_only, "key").is_empty());
 
-    let keyed = crate::explicit::ExplicitFields::ListElements {
-        elements: vec![crate::explicit::ExplicitFields::Struct {
+    let keyed = crate::explicit::ExplicitFieldsViewNode::ListElements {
+        elements: vec![crate::explicit::ExplicitFieldsViewNode::Struct {
             children: HashMap::from([
-                ("key".to_string(), crate::explicit::ExplicitFields::Leaf),
-                ("value".to_string(), crate::explicit::ExplicitFields::Leaf),
+                (
+                    "key".to_string(),
+                    crate::explicit::ExplicitFieldsViewNode::Leaf,
+                ),
+                (
+                    "value".to_string(),
+                    crate::explicit::ExplicitFieldsViewNode::Leaf,
+                ),
             ]),
         }],
     };
@@ -1347,6 +1356,8 @@ fn replace_carries_create_before_destroy_directives() {
             Value::Concrete(ConcreteValue::String("10.1.0.0/16".into())),
         );
     resource.directives.create_before_destroy = true;
+    // Settled E1 requires prefix provenance for an unchanged unique name.
+    resource.prefixes.insert("name".into(), "my-vpc-".into());
 
     let resources = vec![resource];
 
@@ -1401,9 +1412,16 @@ fn replace_carries_create_before_destroy_directives() {
         &[],
     );
 
+    assert!(!plan.has_errors(), "{:?}", plan.errors());
     assert_eq!(plan.effects().len(), 2);
     let metadata = replacement_metadata(&plan, &ResourceId::with_identity("ec2.Vpc", "my-vpc"));
     assert!(metadata.create_before_destroy);
+    let Effect::Create(target) = &plan.effects()[metadata.create_idx] else {
+        panic!("expected create")
+    };
+    assert!(matches!(target.get_attr("name"),
+        Some(Value::Deferred(crate::resource::DeferredValue::Unknown(crate::resource::ApplyTimeUnknown::PendingPrefixName(pending))))
+            if pending.prefix() == "my-vpc-"));
     assert_eq!(
         &metadata.changed_create_only[..],
         &["cidr_block".to_string()]

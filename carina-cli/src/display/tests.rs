@@ -151,7 +151,7 @@ fn format_plan_for_test<S: Clone, D: HistoricalDisplaySource<S> + ?Sized>(
     historical_display: &D,
     schemas: Option<&SchemaRegistry>,
     moved_origins: &HashMap<ResourceId, ResourceId>,
-    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFields>>,
+    prev_explicit: Option<&HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>>,
     expansion_trace: Option<&carina_core::resource::ExpansionTrace>,
 ) -> String {
     let provider = crate::fixture_plan::provider_router_for_plan(

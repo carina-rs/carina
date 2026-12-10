@@ -150,6 +150,8 @@ plan-wait-cert:
 	$(PLAN_FIXTURE) wait_cert
 plan-secret-values:
 	$(PLAN_FIXTURE) secret_values
+plan-pending-prefix-name:
+	$(PLAN_FIXTURE) pending_prefix_name
 plan-nested-write-only:
 	$(PLAN_FIXTURE) nested_write_only
 plan-ignore-changes-readable:
@@ -287,6 +289,9 @@ plan-fixtures:
 	@echo ""
 	@echo "=== secret_values ==="
 	@$(MAKE) plan-secret-values
+	@echo ""
+	@echo "=== pending_prefix_name ==="
+	@$(MAKE) plan-pending-prefix-name
 	@echo ""
 	@echo "=== nested_write_only ==="
 	@$(MAKE) plan-nested-write-only
@@ -458,7 +463,7 @@ plan-multi-instance-module:
         plan-enum-display plan-string-dot-suffix plan-destroy-full plan-destroy-orphans plan-read-only-attrs \
         plan-default-values plan-explicit plan-default-tags plan-default-tags-update-replace plan-postfix-access \
         plan-required-by-resources plan-required-by-deferred \
-        plan-state-blocks plan-removed-missing-identifier plan-secret-values plan-nested-write-only plan-moved-with-changes plan-moved-prev-keys plan-moved-pure \
+        plan-state-blocks plan-removed-missing-identifier plan-secret-values plan-pending-prefix-name plan-nested-write-only plan-moved-with-changes plan-moved-prev-keys plan-moved-pure \
         plan-moved-let-to-for-bound plan-moved-let-to-for-unbound \
         plan-moved-let-to-for-map plan-moved-let-to-for-unbound-reference \
         plan-moved-let-to-for-read-loop \

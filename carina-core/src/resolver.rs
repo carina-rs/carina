@@ -1058,6 +1058,18 @@ fn resolve_public_binding_selection<P: PlaceholderKind, B: BindingAddress>(
                 Err(error) => return Err(HistoricalSelectionError::Access(error)),
             };
     }
+    // Creation intent belongs to the producer. Keep the consumer's reference
+    // using the existing deferred-selection path until the producer publishes
+    // its value; copying this leaf would turn a consumer into another producer.
+    // PendingReRead remains an observed unknown with its existing semantics.
+    if matches!(
+        resolved,
+        Value::Deferred(DeferredValue::Unknown(
+            crate::resource::ApplyTimeUnknown::PendingPrefixName(_)
+        ))
+    ) {
+        return Ok(None);
+    }
     Ok(Some(
         project_public_binding_read(&resolved, &[], policy)
             .map_err(HistoricalSelectionError::Resolution)?,
@@ -1989,6 +2001,34 @@ mod tests {
             remote_bindings: &Default::default(),
             wait_aliases: &[],
         })
+    }
+
+    #[test]
+    fn pending_prefix_reference_retains_the_consumer_expression_until_publication() {
+        let reference = Value::root_resource_ref("source", "name", vec![]);
+        for (wire, expected) in [
+            (
+                serde_json::json!({"Unknown":{"PendingPrefixName":{"prefix":"a-"}}}),
+                serde_json::to_value(&reference).unwrap(),
+            ),
+            (
+                serde_json::json!({"String":"a-fixed"}),
+                serde_json::json!({"String":"a-fixed"}),
+            ),
+            (
+                serde_json::json!({"Unknown":{"PendingReRead":{"reason":{"kind":"not_found"}}}}),
+                serde_json::json!({"Unknown":{"PendingReRead":{"reason":{"kind":"not_found"}}}}),
+            ),
+        ] {
+            let value: Value = serde_json::from_value(wire).unwrap();
+            let bindings = bindings_from(vec![("source", vec![("name", value)])]);
+            let resolved = crate::validation::deferred_types::with_session_for_test(
+                &crate::parser::LoadedProviderContext::empty_for_test(),
+                |session| resolve_ref_value(&reference, &bindings, session),
+            )
+            .unwrap();
+            assert_eq!(serde_json::to_value(resolved).unwrap(), expected);
+        }
     }
 
     #[test]

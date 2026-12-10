@@ -97,11 +97,11 @@ pub use backends::{local_backend_for_test, s3_backend_for_test};
 pub use heartbeat::{HeartbeatGuard, LockHeartbeat, LockLost, LockedStateWriter};
 pub use lock::LockInfo;
 pub use state::{
-    ApplyDecision, CurrentInstance, DeposedAttributes, DeposedInstance, DeposedKey,
-    ImportTargetDisposition, LoadedOrphans, NameOverride, NotOutcomeUnknown, NotOutcomeUnknownKind,
+    CurrentInstance, DeposedAttributes, DeposedInstance, DeposedKey, ImportTargetDisposition,
+    LoadedOrphans, NameOverride, NotOutcomeUnknown, NotOutcomeUnknownKind,
     ObservationStateAuthority, ObservedStateFile, OutcomeUnknownRow, PublishedExports,
     ResourceState, ResourceStateEncodingError, ResourceStateWrite, RowBasis, StateFile, load_state,
-    load_state_bytes, should_apply_override,
+    load_state_bytes,
 };
 
 #[cfg(any(test, feature = "test-utils"))]

@@ -1,0 +1,6 @@
+let r = mock.test.resource {
+  name_prefix = "a-"
+  comment_prefix = "other2-"
+  replacement_key = "k1"
+}
+let d = mock.test.resource { name = "d" comment = r.name }
