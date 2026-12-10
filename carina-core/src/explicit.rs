@@ -4851,6 +4851,96 @@ mod tests {
         assert!(rebuilt.pending_removals.is_none());
     }
 
+    #[test]
+    fn stored_writer_v21_pending_path_crossing_nested_list_retries_until_removed() {
+        let sub = |id, has_x| {
+            let mut fields =
+                IndexMap::from([("id".to_string(), Value::Concrete(ConcreteValue::Int(id)))]);
+            if has_x {
+                fields.insert("x".to_string(), Value::Concrete(ConcreteValue::Int(1)));
+            }
+            Value::Concrete(ConcreteValue::Map(fields))
+        };
+        let rules = |removed_x_is_live, other_x_is_live| {
+            Value::Concrete(ConcreteValue::List(
+                [1, 2]
+                    .into_iter()
+                    .map(|id| {
+                        Value::Concrete(ConcreteValue::Map(IndexMap::from([
+                            ("id".to_string(), Value::Concrete(ConcreteValue::Int(id))),
+                            (
+                                "sub".to_string(),
+                                Value::Concrete(ConcreteValue::List(vec![
+                                    sub(10, removed_x_is_live),
+                                    sub(20, other_x_is_live),
+                                ])),
+                            ),
+                        ])))
+                    })
+                    .collect(),
+            ))
+        };
+        let desired: Resource = Resource::new("example.Listener", "listener")
+            .with_attribute("rules", rules(false, true));
+        let fresh = BTreeMap::from([("rules".to_string(), rules(true, true))]);
+        // A v21 outer whole-value with pending [["sub", "x"]] converts to
+        // a Leaf plus the resource-rooted pending path ["rules", "sub", "x"].
+        let prior = StoredExplicit {
+            explicit: ExplicitFields::Struct {
+                children: HashMap::from([("rules".to_string(), ExplicitFields::Leaf)]),
+            },
+            pending_removals: PendingRemovals::try_new([vec![
+                "rules".to_string(),
+                "sub".to_string(),
+                "x".to_string(),
+            ]]),
+        };
+        // D7 accepts a wider retry for v21-converted rows; a removal must
+        // never be lost. origin/main dropped this path because every outer
+        // element still contains sub[*].x and the outer occurrence counts
+        // are equal; the removal is visible only inside the nested list.
+        let carried = stored_writer(
+            &desired,
+            &fresh,
+            &prior,
+            &fresh,
+            DesiredAuthoringBasis::CarriedRead,
+        );
+        assert_eq!(
+            carried.pending_removals, prior.pending_removals,
+            "the nested removal must survive equal outer occurrence counts"
+        );
+        let current = fresh.clone().into_iter().collect();
+        let diff = pending_removal_view_diff(&desired, &current, &current, &carried.view().node);
+        assert!(
+            matches!(diff, crate::differ::Diff::Update { ref changed_attributes, .. }
+                if changed_attributes == &["rules".to_string()]),
+            "the pending nested removal must update the outer list: {diff:?}"
+        );
+
+        // Remove the remaining authored x occurrences too, then confirm the
+        // provider read contains no x anywhere under the pending path.
+        let desired = desired.with_attribute("rules", rules(false, false));
+        let absent = desired.attributes.clone().into_iter().collect();
+        let converged = stored_writer(
+            &desired,
+            &fresh,
+            &carried,
+            &absent,
+            DesiredAuthoringBasis::CarriedRead,
+        );
+        assert!(
+            converged.pending_removals.is_none(),
+            "a pending path absent from every inner element must clear"
+        );
+        let current = absent.into_iter().collect();
+        let diff = pending_removal_view_diff(&desired, &current, &current, &converged.view().node);
+        assert!(
+            matches!(diff, crate::differ::Diff::NoChange(_)),
+            "the converged read must stop retrying the outer list: {diff:?}"
+        );
+    }
+
     fn pending_items(paths: &[&[&str]]) -> Option<PendingRemovals> {
         PendingRemovals::try_new(paths.iter().map(|path| {
             std::iter::once("items".to_string())
