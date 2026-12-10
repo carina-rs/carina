@@ -2656,10 +2656,11 @@ fn deposed_saved_attrs(target: &DeposedRefreshTarget) -> RawSavedAttrs {
 /// display any changes, and update the state file accordingly.
 ///
 /// When `resource` is `Some`, current desired metadata such as directives and
-/// dependencies is rebuilt. Authoring for desired keys is realigned to the
-/// fresh values, while live pending removals at any authored depth are carried
-/// from the prior record. Ambiguous list-element removals remain whole-value
-/// comparisons rather than being assigned to guessed elements.
+/// dependencies is rebuilt. Authoring keeps the prior authored paths that the
+/// config still sets, plus config paths whose fresh value already equals the
+/// config. Pending removals stay while the fresh read still holds them or the
+/// config value at that position is not yet known. A removal inside a list is
+/// retried by comparing the whole list rather than a guessed element.
 /// When `None`, the existing orphan row keeps every host-owned field and only
 /// its provider-observed state is replaced.
 ///
