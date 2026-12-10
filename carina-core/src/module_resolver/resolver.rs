@@ -1272,13 +1272,9 @@ impl<'cfg, P: TypeResolutionPolicy> ModuleResolver<'cfg, P> {
     ) -> Result<RefCheckWitness, ModuleError> {
         let imported_modules = self.resolved_module_signatures();
         lift_module_attribute_handles(parsed, &imported_modules);
-        // Reuse the caller's discovery and admission policy. Imported modules
-        // and upstream source inference explicitly supply Unavailable.
-        let upstream_exports = match &upstream {
-            crate::upstream_exports::UpstreamTypeSource::Available(exports) => Some(*exports),
-            crate::upstream_exports::UpstreamTypeSource::Unavailable
-            | crate::upstream_exports::UpstreamTypeSource::DiscoveryUnavailable(_) => None,
-        };
+        // Discovery rejects uncheckable references during judgement. Declared
+        // upstream types retain their ordinary post-expansion validation;
+        // they must not introduce new expansion-boundary failures.
         crate::parser::retained::judge_configuration(parsed, self.schemas, self.config(), upstream);
         let report = parsed.expression_report();
         if let Some(rejection) = report.reported_rejection() {
@@ -1292,7 +1288,7 @@ impl<'cfg, P: TypeResolutionPolicy> ModuleResolver<'cfg, P> {
             return Err(ModuleError::Parse(error));
         }
         let bindings = crate::binding_index::BindingIndex::from_parsed_with_upstream_exports_and_module_signatures_in_session(
-            parsed, self.schemas, upstream_exports, &imported_modules, self.session,
+            parsed, self.schemas, None, &imported_modules, self.session,
         );
         crate::validation::validate_expansion_boundary_ref_types_with_bindings(
             parsed,

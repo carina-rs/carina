@@ -2555,6 +2555,41 @@ mod tests {
     }
 
     #[test]
+    fn discovery_preserves_declared_export_with_unavailable_value_type() {
+        let (context, schemas) = round4_discovery_authority();
+        for (producer, value) in [
+            ("let x = 'ok' as test.types.Identifier\n", "x"),
+            ("", "lookup({ a = 'ok' }, 'a', 'fallback')"),
+        ] {
+            let (directory, base) =
+                round4_directory(&format!("exports {{ v: String = {value} }}\n"));
+            write_crn(&directory.path().join("upstream"), "a.crn", producer);
+            let parsed = crate::config_loader::parse_directory_for_metadata(
+                &base,
+                &context,
+                &Default::default(),
+                &schemas,
+            )
+            .unwrap();
+            let tree = AnalysisTree::try_from_file(parsed.parsed()).unwrap();
+            let (exports, errors) =
+                crate::validation::deferred_types::with_session_for_test(&context, |session| {
+                    resolve_upstream_exports_report(&base, &tree, session, Some(&schemas)).unwrap()
+                });
+            assert!(errors.is_empty(), "{producer}{value}: {errors:?}");
+            let static_type = &exports["ups"]["v"].static_type;
+            assert!(
+                matches!(
+                    static_type,
+                    UpstreamExportType::Static(ExportStaticType::Declared(_))
+                ),
+                "{producer}{value}: {static_type:?}"
+            );
+            assert_eq!(static_type.declared_known(), Some(&TypeExpr::String));
+        }
+    }
+
+    #[test]
     fn discovery_records_unavailable_provider_schema_without_rejecting_unused_export() {
         let (context, _schemas) = round4_discovery_authority();
         let (exports, errors) = round4_directory_discovery(

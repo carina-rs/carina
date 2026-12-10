@@ -1,5 +1,7 @@
 //! Discovery can record unchecked exports; reading a reference cannot.
 
+use std::borrow::Cow;
+
 use super::{UpstreamExportEntries, UpstreamExportType};
 use crate::provider_text::DiagnosticText;
 use crate::static_type::{
@@ -135,14 +137,9 @@ impl<'a> UpstreamReferenceExports<'a> {
             UpstreamExportType::Static(ConsumerExportStaticType::Inferred(ty)) => {
                 return Ok(Some(UpstreamReferenceType::Inferred(ty)));
             }
-            UpstreamExportType::Uncheckable(
-                UntypeableExportReason::ProviderSchemaUnavailable { provider },
-            ) if !self.providers.declares(provider) => {
-                UntypeableExportReason::ProviderNotDeclared {
-                    provider: provider.clone(),
-                }
-            }
-            UpstreamExportType::Uncheckable(reason) => reason.clone(),
+            UpstreamExportType::Uncheckable(reason) => reason
+                .resolve_for_consumer(|provider| self.providers.declares(provider))
+                .into_owned(),
             UpstreamExportType::InferenceNotRun => UntypeableExportReason::InferenceNotRun,
         };
         Err(Box::new(UntypeableExportUse {
@@ -168,6 +165,23 @@ pub enum UntypeableExportReason {
     NotInferable(NotInferableReason),
     Unnameable(UnnameableInConsumer),
     InferenceNotRun,
+}
+
+impl UntypeableExportReason {
+    /// Classify missing schema evidence using the consumer's provider declarations.
+    pub fn resolve_for_consumer(
+        &self,
+        declares_provider: impl FnOnce(&str) -> bool,
+    ) -> Cow<'_, Self> {
+        match self {
+            Self::ProviderSchemaUnavailable { provider } if !declares_provider(provider) => {
+                Cow::Owned(Self::ProviderNotDeclared {
+                    provider: provider.clone(),
+                })
+            }
+            _ => Cow::Borrowed(self),
+        }
+    }
 }
 
 impl std::fmt::Display for UntypeableExportReason {

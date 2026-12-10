@@ -181,9 +181,9 @@ impl CompletionProvider {
         {
             return self.upstream_state_dot_completions(
                 &binding,
-                &partial,
                 &source,
-                position,
+                &text,
+                range_for_partial(position, &partial),
                 base_path,
                 provider_ctx,
             );

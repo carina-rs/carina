@@ -56,3 +56,94 @@ fn upstream_untypeable_exports_locate_each_reference() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn declared_upstream_function_mismatch_preserves_expanded_module_diagnostics() {
+    use carina_core::{config_loader::SourceOverrides, paths::ResolvedPath};
+
+    let directory = tempfile::tempdir().unwrap();
+    for name in ["up", "child"] {
+        std::fs::create_dir(directory.path().join(name)).unwrap();
+    }
+    std::fs::write(
+        directory.path().join("up/exports.crn"),
+        "exports { s: String = 'a' }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.path().join("child/main.crn"),
+        "arguments { unused: Int = 1 }\nmock.example.consumer { plain = 42 }\n",
+    )
+    .unwrap();
+    let source = "provider mock {}\nlet up = upstream_state { source = './up' }\nfn f(v: Int) { v }\nexports { y = f(up.s) }\nlet child = use { source = './child' }\nlet instance = child {}\n";
+    let path = directory.path().join("main.crn");
+    std::fs::write(&path, source).unwrap();
+    let engine = DiagnosticEngine::new(
+        loaded_providers_from_factories(vec![Box::new(ConfiguredBuiltinMock::new(
+            Default::default(),
+            MockScope::memory(),
+        ))]),
+        vec!["mock".into()],
+    );
+    // Main did not supply upstream types to the resolver. The declared
+    // mismatch was diagnosed after expansion, so it could not hide the
+    // independent slot error inside this module instance.
+    engine.with_run_for_test(|run| {
+        let base = ResolvedPath::new(directory.path()).unwrap();
+        let overrides = SourceOverrides::default();
+        let mut merged = run.parse_merged_with_buffer(&base, &overrides).unwrap();
+        let snapshot = Arc::clone(&merged.directory);
+        let tree =
+            carina_core::parser::AnalysisTree::try_from_file(snapshot.parsed.parsed()).unwrap();
+        run.resolve_merged_modules(
+            &mut merged,
+            &tree,
+            &base,
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+            &overrides,
+            &mut carina_core::test_utils::conversion_validation(),
+        );
+        assert!(
+            matches!(
+                merged.module_resolution,
+                checks::MergedModuleResolution::Expanded { .. }
+            ),
+            "main's resolver must expand the original buffer"
+        );
+    });
+    // Removing the mismatch isolates the diagnostic owned by the expanded
+    // graph. Compare the full diagnostic, including its range and severity.
+    let control = source.replace("f(up.s)", "f(1)");
+    let control_diagnostics =
+        engine.analyze(&create_document_at(&control, path.clone()), Some(&path));
+    let errors = |diagnostics: &[tower_lsp::lsp_types::Diagnostic]| {
+        let mut errors: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+            .cloned()
+            .collect();
+        errors.sort_by(|left, right| left.message.cmp(&right.message));
+        errors
+    };
+    let expected = errors(&control_diagnostics);
+    assert_eq!(expected.len(), 1, "{control_diagnostics:#?}");
+    assert!(
+        expected[0].message.contains("expected String, got Int"),
+        "{expected:?}"
+    );
+    let diagnostics = engine.analyze(&create_document_at(source, path.clone()), Some(&path));
+    println!("declared upstream mismatch: main={expected:?}, LSP={diagnostics:#?}");
+    let mismatch = diagnostics
+        .iter()
+        .find(|diagnostic| {
+            diagnostic.message
+                == "function 'f': argument 1: reference up.s: expected Int, got String (from up.s)"
+        })
+        .expect("main's declared function mismatch must remain visible");
+    assert_eq!(mismatch.severity, Some(DiagnosticSeverity::WARNING));
+    assert_eq!(
+        mismatch.range,
+        Range::new(Position::new(3, 16), Position::new(3, 20))
+    );
+    assert_eq!(errors(&diagnostics), expected);
+}
