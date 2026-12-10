@@ -120,7 +120,7 @@ pub fn consumer_static_type_label(static_type: &ConsumerStaticType) -> &TypeExpr
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum NotInferableReason {
     /// A valid expression whose type requires its resolved value.
     #[error("{reason}", reason = crate::provider_text::DiagnosticText::new(reason))]
@@ -139,6 +139,10 @@ pub enum NotInferableReason {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum InferenceError {
+    #[error(transparent)]
+    UntypeableUpstreamExport {
+        error: Box<crate::upstream_exports::UntypeableExportUse>,
+    },
     #[error("{}", crate::resource::INSIDE_SECRET_MESSAGE)]
     InsideSecret {},
     #[error("Type mismatch: {types} (from {})", crate::schema::SECRET_VALUE_MASK)]

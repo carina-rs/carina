@@ -966,6 +966,19 @@ pub(crate) struct ProviderDeclaration {
     pub(crate) attributes: Vec<ProviderAttributeLocations>,
 }
 
+/// Provider-kind membership without borrowing stage-specific configuration
+/// values. Only the merged syntax inventory can construct this view.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeclaredProviderKinds<'a>(&'a [Located<ProviderDeclaration>]);
+
+impl DeclaredProviderKinds<'_> {
+    pub(crate) fn declares(self, provider: &str) -> bool {
+        self.0
+            .iter()
+            .any(|declaration| declaration.name == provider)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProviderAttributeLocations {
     pub(crate) key: super::AttributeKey,
@@ -1107,6 +1120,9 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
     }
     pub(crate) fn providers(&self) -> &[Located<ProviderDeclaration>] {
         &self.providers
+    }
+    pub(crate) fn provider_kinds(&self) -> DeclaredProviderKinds<'_> {
+        DeclaredProviderKinds(&self.providers)
     }
     pub fn attribute_keys(&self) -> &[AttributeKeyLocation] {
         &self.attribute_keys

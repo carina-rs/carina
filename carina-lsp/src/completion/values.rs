@@ -54,6 +54,7 @@ enum UpstreamCompletionStaticType<'a> {
     DeclaredUnnameable(&'a UnnameableInConsumer),
     InferredUnnameable(&'a UnnameableInConsumer),
     NotInferable(&'a NotInferableReason),
+    Uncheckable(&'a carina_core::upstream_exports::UntypeableExportReason),
     InferenceNotRun,
 }
 
@@ -117,6 +118,9 @@ fn structural_type_for_completion(entry: &UpstreamExportEntry) -> UpstreamComple
         UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Unchecked(
             ConsumerInferredUncheckedReason::NotInferable(reason),
         ))) => UpstreamCompletionStaticType::NotInferable(reason),
+        UpstreamExportType::Uncheckable(reason) => {
+            UpstreamCompletionStaticType::Uncheckable(reason)
+        }
         UpstreamExportType::InferenceNotRun => UpstreamCompletionStaticType::InferenceNotRun,
     }
 }
@@ -128,7 +132,7 @@ impl<'a> UpstreamCompletionStaticType<'a> {
             Self::DeclaredUnnameable(reason) | Self::InferredUnnameable(reason) => {
                 Some(StructuralTypeForCompletion::Unnameable(reason.original()))
             }
-            Self::NotInferable(_reason) => None,
+            Self::NotInferable(_) | Self::Uncheckable(_) => None,
             Self::InferenceNotRun => None,
         }
     }
@@ -146,7 +150,7 @@ impl<'a> UpstreamCompletionStaticType<'a> {
                 type_expr_source_is_assignable_to(type_expr, target, schemas, provider_ctx)
             }
             Self::DeclaredUnnameable(_reason) | Self::InferredUnnameable(_reason) => true,
-            Self::NotInferable(_reason) => false,
+            Self::NotInferable(_) | Self::Uncheckable(_) => false,
             Self::InferenceNotRun => false,
         }
     }
@@ -170,6 +174,9 @@ impl<'a> UpstreamCompletionStaticType<'a> {
             ),
             Self::NotInferable(reason) => {
                 format!("export from upstream_state `{binding}` (type not inferable: {reason})")
+            }
+            Self::Uncheckable(reason) => {
+                format!("export from upstream_state `{binding}` (type unavailable: {reason})")
             }
             Self::InferenceNotRun => format!("export from upstream_state `{binding}`"),
         }
@@ -199,6 +206,9 @@ impl<'a> UpstreamCompletionStaticType<'a> {
             ),
             Self::NotInferable(reason) => {
                 format!("export from upstream_state `{binding}` (type not inferable: {reason})")
+            }
+            Self::Uncheckable(reason) => {
+                format!("export from upstream_state `{binding}` (type unavailable: {reason})")
             }
             Self::InferenceNotRun => format!("export from upstream_state `{binding}`"),
         }

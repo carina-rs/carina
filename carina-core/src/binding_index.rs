@@ -64,7 +64,7 @@ pub enum BindingTarget<'a, B: BindingAddress = RelativeBindingName> {
     LiveComposition(&'a LiveComposition<ParserPlaceholder, B>),
     ModuleCall(&'a crate::module_resolver::ResolvedModuleSignature),
     Argument(&'a crate::parser::TypeExpr),
-    UpstreamState(&'a crate::upstream_exports::UpstreamExportEntries),
+    UpstreamState(crate::upstream_exports::UpstreamReferenceExports<'a>),
 }
 
 impl<B: BindingAddress> Copy for BindingTarget<'_, B> {}
@@ -673,6 +673,9 @@ impl std::fmt::Display for RefTypeError {
 #[derive(Debug, Clone)]
 pub enum RefType {
     Typed(ResolvedRefType),
+    /// The authored reference judgement owns this error. It supplies no type
+    /// to downstream comparisons or additional sink diagnostics.
+    InvalidUpstreamExport(Box<crate::upstream_exports::UntypeableExportUse>),
     /// The binding exists but no sound schema type can be represented. This
     /// includes derived composition values and explicitly unchecked static
     /// types.
@@ -1063,7 +1066,12 @@ impl<'a, B: BindingAddress> BindingIndex<'a, B> {
                 entries
                     .entry(upstream.binding.to_string())
                     .or_insert(BindingEntry {
-                        target: BindingTarget::UpstreamState(exports),
+                        target: BindingTarget::UpstreamState(
+                            crate::upstream_exports::UpstreamReferenceExports::new(
+                                exports,
+                                parsed.parser_binding_metadata.syntax().provider_kinds(),
+                            ),
+                        ),
                     });
             } else {
                 unavailable_upstreams.insert(upstream.binding.to_string());
@@ -1363,7 +1371,8 @@ impl<'a, B: BindingAddress> BindingIndex<'a, B> {
                                                         )
                                                         .ok()
                                                         .flatten(),
-                                                    RefType::Unchecked
+                                                    RefType::InvalidUpstreamExport(_)
+                                                    | RefType::Unchecked
                                                     | RefType::UnknownBinding { .. }
                                                     | RefType::UnknownAttribute(_) => None,
                                                 }
@@ -1531,7 +1540,14 @@ impl<'a, B: BindingAddress> BindingIndex<'a, B> {
                         visiting.remove(&key);
                         return RefType::Unchecked;
                     };
-                    let Some(export) = exports.get(path.attribute()) else {
+                    let export = match exports.resolve(path.binding(), path.attribute()) {
+                        Ok(export) => export,
+                        Err(error) => {
+                            visiting.remove(&key);
+                            return RefType::InvalidUpstreamExport(error);
+                        }
+                    };
+                    let Some(export) = export else {
                         let mut known_exports: Vec<String> = exports.keys().cloned().collect();
                         known_exports.sort();
                         visiting.remove(&key);
@@ -1541,7 +1557,7 @@ impl<'a, B: BindingAddress> BindingIndex<'a, B> {
                             known_exports,
                         });
                     };
-                    let Some(type_expr) = export.static_type.declared_known() else {
+                    let Some(type_expr) = export.declared_known() else {
                         visiting.remove(&key);
                         return RefType::Unchecked;
                     };

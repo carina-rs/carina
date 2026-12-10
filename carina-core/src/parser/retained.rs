@@ -3287,8 +3287,8 @@ pub(crate) use judgement::{
 pub use judgement::{
     CollectionKind, ExpressionAdmission, ExpressionCheckOwner, ExpressionReport,
     FunctionBodyLoopScopeFinding, JudgedExpr, JudgedExprData, NoConversion, NoTypeProjection,
-    OrdinaryJudgedExpr, ProviderAuthorityUnavailable, SinkJudgedExpr, SlotAdmissionReport,
-    TypeProjection, admit_expression,
+    OrdinaryJudgedExpr, ProviderAuthorityUnavailable, ReportedExpressionRejection, SinkJudgedExpr,
+    SlotAdmissionReport, TypeProjection, admit_expression,
 };
 pub(crate) struct AuthoredForIterable<'a> {
     pub binding: &'a super::ForBinding,
@@ -4179,10 +4179,46 @@ mod judgement {
             Arc::make_mut(&mut self.data)
         }
     }
+    /// A terminal rejection whose diagnostic belongs to the expression driver.
+    /// Admission can retain failure through this witness without publishing a
+    /// second diagnostic or minting a successful assignment proof.
+    #[derive(Clone, Copy)]
+    pub(crate) struct OwnedRejection<'a> {
+        error: &'a InferenceError,
+    }
+
+    impl<'a> OwnedRejection<'a> {
+        pub(crate) fn error(self) -> &'a InferenceError {
+            self.error
+        }
+    }
+
+    /// Terminal expansion failure whose located diagnostic is already present
+    /// in the owning expression report. Only that report can mint this proof.
+    #[derive(Debug, thiserror::Error)]
+    #[error("{finding}")]
+    pub struct ReportedExpressionRejection {
+        finding: Box<Located<InferenceError>>,
+    }
+
+    impl ReportedExpressionRejection {
+        pub fn finding(&self) -> &Located<InferenceError> {
+            &self.finding
+        }
+    }
+
     impl JudgedExprData {
-        pub(crate) fn resource_slot_rejection(&self) -> Option<&InferenceError> {
+        pub(crate) fn owned_rejection(&self) -> Option<OwnedRejection<'_>> {
             self.failure().and_then(|(error, owner)| {
-                (owner == FailureOwner::ResourceAdmission).then_some(error)
+                matches!(
+                    (error, owner),
+                    (_, FailureOwner::ResourceAdmission)
+                        | (
+                            InferenceError::UntypeableUpstreamExport { .. },
+                            FailureOwner::Reported
+                        )
+                )
+                .then_some(OwnedRejection { error })
             })
         }
         pub(crate) fn iterable_shape_owner(&self) -> IterableShapeOwner {
@@ -5941,6 +5977,17 @@ mod judgement {
         pub fn first_inference_error(&self) -> Option<super::super::ParseError> {
             first_error(&self.inference_findings)
         }
+        pub(crate) fn reported_rejection(&self) -> Option<ReportedExpressionRejection> {
+            self.inference_findings.first().and_then(|finding| {
+                matches!(
+                    finding.detail(),
+                    InferenceError::UntypeableUpstreamExport { .. }
+                )
+                .then(|| ReportedExpressionRejection {
+                    finding: Box::new(finding.clone()),
+                })
+            })
+        }
     }
 
     fn first_error(findings: &[Located<InferenceError>]) -> Option<super::super::ParseError> {
@@ -6245,6 +6292,7 @@ mod judgement {
                 }
             },
             upstream,
+            provider_declarations: file.parser_binding_metadata.syntax().provider_kinds(),
         };
         let mut judged_bindings = IndexMap::new();
         for (name, expression) in &expressions.definitions {
@@ -6531,6 +6579,7 @@ mod judgement {
         operands: HashMap<ExpressionLocation, [JudgedExpr; 2]>,
         module_attributes: Option<&'a IndexMap<(B, String), JudgedExpr>>,
         upstream: crate::upstream_exports::UpstreamTypeSource<'a, B>,
+        provider_declarations: crate::parser::DeclaredProviderKinds<'a>,
         resource_source_demand: ResourceSourceDemand,
     }
 
@@ -7870,7 +7919,9 @@ mod judgement {
             }
             // Binding-index ownership belongs to authored ordinary references,
             // including the references stored in isolated functions.
-            if !result.is_enum_identifier() {
+            if !result.is_enum_identifier()
+                && result.check_owner() != ExpressionCheckOwner::Reported
+            {
                 result.report_at(FailureOwner::BindingIndex);
             }
             result
@@ -7887,7 +7938,12 @@ mod judgement {
             let group = match head {
                 ResolvedHead::LoopGroup(group) => group,
                 ResolvedHead::Binding { reference, .. } => {
-                    return self.unselected_reference(&reference.binding, attribute, segments);
+                    return self.unselected_reference(
+                        &reference.binding,
+                        attribute,
+                        segments,
+                        location,
+                    );
                 }
             };
             let selection = crate::eval_value::select_dot(group, attribute);
@@ -7937,6 +7993,7 @@ mod judgement {
             binding: &B,
             attribute: &str,
             segments: &[PathSegment],
+            location: &DeclarationLocation,
         ) -> InferredExpr {
             let steps = std::iter::once(PathSegment::Field {
                 name: attribute.to_owned(),
@@ -7961,16 +8018,24 @@ mod judgement {
                     binding.as_str(),
                 );
             }
-            let upstream = match self.demand {
-                JudgementDemand::IterableType => self.upstream.exports(),
-                JudgementDemand::Value
-                | JudgementDemand::PlacementSyntax
-                | JudgementDemand::ResourceSlot => None,
-            };
-            if let Some(ty) = upstream
-                .and_then(|exports| exports.get(binding))
-                .and_then(|fields| fields.get(attribute))
-                .and_then(|entry| entry.static_type.declared_known())
+            let upstream =
+                match self
+                    .upstream
+                    .reference_type(binding, attribute, self.provider_declarations)
+                {
+                    Ok(upstream) => upstream,
+                    Err(error) => {
+                        let error = InferenceError::UntypeableUpstreamExport { error };
+                        self.push_finding(location.clone(), error.clone());
+                        let mut result = declared(Err(error.into()), false);
+                        result.report_at(FailureOwner::Reported);
+                        return result;
+                    }
+                };
+            if self.demand == JudgementDemand::IterableType
+                && let Some(ty) = upstream
+                    .as_ref()
+                    .and_then(crate::upstream_exports::UpstreamReferenceType::declared_known)
             {
                 let mut source = declared(Ok(ty.clone()), false).owned_by_bindings();
                 source.data_mut().iterable_shape_owner = IterableShapeOwner::UpstreamOccurrence;

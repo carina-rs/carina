@@ -2738,7 +2738,7 @@ fn upstream_state_dot_completion_detail_distinguishes_static_type_states() {
     );
     assert_eq!(
         detail("not_inferable"),
-        "export from upstream_state `up` (type not inferable: binding `parent` is not inferable in this context)",
+        "export from upstream_state `up` (type unavailable: forwards 'parent.y' from another upstream_state)",
     );
 }
 

@@ -218,7 +218,7 @@ impl AdmittedUpstreamExports {
             // Unchecked declaration/inference result: InstalledWithoutSourceType.
             let expected = declaration.and_then(|entry| match &entry.static_type {
                 UpstreamExportType::Static(static_type) => static_type.known(),
-                UpstreamExportType::InferenceNotRun => None,
+                UpstreamExportType::Uncheckable(_) | UpstreamExportType::InferenceNotRun => None,
             });
             if let Some(expected) = expected
                 && let Err(error) = TypecheckProviderContext::for_session(context)

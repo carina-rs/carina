@@ -16,10 +16,15 @@
 
 use crate::paths::ResolvedPath;
 mod admission;
+mod reference_types;
 #[cfg(any(test, feature = "test-utils"))]
 pub use admission::remote_bindings_for_test;
 pub use admission::{
     AdmittedRemoteBindings, AdmittedUpstreamExports, UpstreamExportAdmissionError,
+};
+pub use reference_types::{
+    UntypeableExportReason, UntypeableExportUse, UpstreamReferenceExports, UpstreamReferenceType,
+    UpstreamReferenceTypes,
 };
 use std::collections::HashMap;
 #[cfg(test)]
@@ -42,6 +47,7 @@ use crate::static_type::StaticType;
 #[derive(Debug, Clone, PartialEq)]
 pub enum UpstreamExportType {
     Static(ConsumerExportStaticType),
+    Uncheckable(UntypeableExportReason),
     InferenceNotRun,
 }
 
@@ -49,7 +55,7 @@ impl UpstreamExportType {
     pub fn declared_known(&self) -> Option<&TypeExpr> {
         match self {
             Self::Static(static_type) => static_type.declared_known(),
-            Self::InferenceNotRun => None,
+            Self::Uncheckable(_) | Self::InferenceNotRun => None,
         }
     }
 }
@@ -409,11 +415,20 @@ pub enum UpstreamTypeSource<'a, B: BindingAddress = RelativeBindingName> {
     DiscoveryUnavailable(DiagnosticDiscoveryFailure),
 }
 
-impl<B: BindingAddress> UpstreamTypeSource<'_, B> {
-    pub(crate) fn exports(&self) -> Option<&UpstreamExports<B>> {
+impl<'a, B: BindingAddress> UpstreamTypeSource<'a, B> {
+    pub(crate) fn reference_type(
+        &self,
+        binding: &B,
+        export: &str,
+        providers: crate::parser::DeclaredProviderKinds<'a>,
+    ) -> Result<Option<UpstreamReferenceType<'a>>, Box<UntypeableExportUse>> {
         match self {
-            Self::Available(exports) => Some(exports),
-            Self::Unavailable | Self::DiscoveryUnavailable(_) => None,
+            Self::Available(exports) => match exports.get(binding) {
+                Some(entries) => UpstreamReferenceExports::new(entries, providers)
+                    .resolve(binding.as_str(), export),
+                None => Ok(None),
+            },
+            Self::Unavailable | Self::DiscoveryUnavailable(_) => Ok(None),
         }
     }
 }
@@ -1172,6 +1187,17 @@ pub fn resolve_upstream_exports_from_parsed(
     schemas: Option<&crate::schema::SchemaRegistry>,
     overrides: &crate::config_loader::SourceOverrides,
 ) -> Result<UpstreamExportEntries, UpstreamExportSourceError> {
+    resolve_upstream_exports_from_parsed_inner(parsed, source_abs, config, schemas, overrides, true)
+}
+
+fn resolve_upstream_exports_from_parsed_inner(
+    parsed: crate::config_loader::ParsedRootDirectory,
+    source_abs: &ResolvedPath,
+    config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+    schemas: Option<&crate::schema::SchemaRegistry>,
+    overrides: &crate::config_loader::SourceOverrides,
+    forwarded_type_hints: bool,
+) -> Result<UpstreamExportEntries, UpstreamExportSourceError> {
     let provider_context =
         crate::validation::typecheck::TypecheckProviderContext::for_session(config);
     let parsed = parsed.try_update(|parsed| {
@@ -1253,6 +1279,8 @@ pub fn resolve_upstream_exports_from_parsed(
     }
     let entries: UpstreamExportEntries = match schemas {
         Some(s) => {
+            let origins = crate::validation::inference::bindings_from_parsed(&parsed);
+            let upstreams = parsed.upstream_states.clone();
             let inferred = crate::validation::inference::infer_upstream_export_params(
                 parsed,
                 s,
@@ -1268,6 +1296,7 @@ pub fn resolve_upstream_exports_from_parsed(
                 .into_iter()
                 .map(|e| {
                     let location = e.name_location().clone();
+                    let value = e.value.map(crate::resource::PublicValue::into_value);
                     let static_type = crate::validation::resolve_export_static_type_for_consumer(
                         e.static_type,
                         config.catalog(),
@@ -1281,13 +1310,97 @@ pub fn resolve_upstream_exports_from_parsed(
                             },
                         )))
                     })?;
-                    Ok((
-                        e.name,
-                        UpstreamExportEntry {
-                            static_type: UpstreamExportType::Static(static_type),
-                            value: e.value.map(crate::resource::PublicValue::into_value),
+                    let static_type = match static_type {
+                        ConsumerExportStaticType::Inferred(
+                            crate::static_type::StaticType::Unchecked(
+                                crate::static_type::ConsumerInferredUncheckedReason::NotInferable(
+                                    crate::static_type::NotInferableReason::NonInferableBinding {
+                                        ref binding,
+                                    },
+                                ),
+                            ),
+                        ) if matches!(
+                            origins.get(binding),
+                            Some(crate::validation::inference::InferenceBinding::UpstreamState)
+                        ) =>
+                        {
+                            match value.as_ref() {
+                                Some(Value::Deferred(
+                                    crate::resource::DeferredValue::ResourceRef { path },
+                                )) if path.binding() == binding => {
+                                    let type_hint = forwarded_type_hints
+                                        .then(|| {
+                                            let upstream = upstreams.iter().find(|upstream| {
+                                                upstream.binding.as_str() == path.binding()
+                                            })?;
+                                            let source = source_abs.join(&upstream.source).ok()?;
+                                            let discovery = UpstreamDiscoveryContext {
+                                                context: config,
+                                                schemas,
+                                            };
+                                            let parsed =
+                                                discovery.parse_source(&source, overrides).ok()?;
+                                            // This is optional wording evidence, not transitive admission.
+                                            // A second hop never recursively asks for another hint.
+                                            let entries =
+                                                resolve_upstream_exports_from_parsed_inner(
+                                                    parsed, &source, config, schemas, overrides,
+                                                    false,
+                                                )
+                                                .ok()?;
+                                            let entry = entries.get(path.attribute())?;
+                                            match &entry.static_type {
+                                                UpstreamExportType::Static(ty) => ty
+                                                    .known()
+                                                    .and_then(|ty| {
+                                                        crate::validation::narrow_type_expr(
+                                                            ty,
+                                                            path.segments(),
+                                                            schemas,
+                                                        )
+                                                    })
+                                                    .map(|ty| ty.to_string()),
+                                                UpstreamExportType::Uncheckable(_)
+                                                | UpstreamExportType::InferenceNotRun => None,
+                                            }
+                                        })
+                                        .flatten();
+                                    UpstreamExportType::Uncheckable(
+                                        UntypeableExportReason::Forwarded {
+                                            reference: path.to_plaintext_dot_string(),
+                                            type_hint,
+                                        },
+                                    )
+                                }
+                                _ => UpstreamExportType::Static(static_type),
+                            }
+                        }
+                        ConsumerExportStaticType::Inferred(
+                            crate::static_type::StaticType::Unchecked(
+                                crate::static_type::ConsumerInferredUncheckedReason::NotInferable(
+                                    crate::static_type::NotInferableReason::SchemaUnavailable {
+                                        ref binding,
+                                    },
+                                ),
+                            ),
+                        ) => match origins.get(binding) {
+                            Some(crate::validation::inference::InferenceBinding::Resource {
+                                provider,
+                                ..
+                            }) => {
+                                // Whether the consumer declares this owner is decided
+                                // by reference resolution against its merged directory.
+                                UpstreamExportType::Uncheckable(
+                                    UntypeableExportReason::ProviderSchemaUnavailable {
+                                        provider: provider.clone(),
+                                    },
+                                )
+                            }
+                            _ => UpstreamExportType::Static(static_type),
                         },
-                    ))
+                        static_type => UpstreamExportType::Static(static_type),
+                    };
+                    Ok((e.name, UpstreamExportEntry { static_type, value }))
                 })
                 .collect::<Result<_, UpstreamExportSourceError>>()?
         }
@@ -1576,7 +1689,7 @@ impl UpstreamRefDiagnostic for UpstreamForIterableShapeError {
 /// one fires at expansion time off the *resolved* `Value`.
 pub fn check_upstream_state_for_iterable_shapes<D, B, E>(
     parsed: &UpstreamAnalysis<'_, D, B, E>,
-    exports: &UpstreamExports<B>,
+    exports: &UpstreamReferenceTypes<'_, B>,
 ) -> Vec<Located<UpstreamDiagnostic<UpstreamForIterableShapeError>>>
 where
     B: BindingAddress,
@@ -1590,10 +1703,11 @@ where
                 let Some(fields) = exports.get(path.binding_address()) else {
                     return;
                 };
-                let Some(entry) = fields.get(path.attribute()) else {
+                let Ok(Some(export_reference)) = fields.resolve(path.binding(), path.attribute())
+                else {
                     return;
                 };
-                let Some(export_type) = entry.static_type.declared_known() else {
+                let Some(export_type) = export_reference.declared_known() else {
                     return;
                 };
                 let export_kind = match export_type {
@@ -1769,7 +1883,7 @@ pub fn check_upstream_state_attribute_access_shapes<
     E,
 >(
     parsed: &UpstreamAnalysis<'_, D, B, E>,
-    exports: &UpstreamExports<B>,
+    exports: &UpstreamReferenceTypes<'_, B>,
 ) -> Vec<Located<UpstreamDiagnostic<UpstreamAttributeAccessShapeError>>> {
     check_upstream_state_attribute_access_shapes_inner(parsed, exports, true)
 }
@@ -1787,7 +1901,7 @@ pub fn check_upstream_state_attribute_access_shape_fallbacks<
     E,
 >(
     parsed: &UpstreamAnalysis<'_, D, B, E>,
-    exports: &UpstreamExports<B>,
+    exports: &UpstreamReferenceTypes<'_, B>,
 ) -> Vec<Located<UpstreamDiagnostic<UpstreamAttributeAccessShapeError>>> {
     check_upstream_state_attribute_access_shapes_inner(parsed, exports, false)
 }
@@ -1798,7 +1912,7 @@ fn check_upstream_state_attribute_access_shapes_inner<
     E,
 >(
     parsed: &UpstreamAnalysis<'_, D, B, E>,
-    exports: &UpstreamExports<B>,
+    exports: &UpstreamReferenceTypes<'_, B>,
     include_resolver_struct_errors: bool,
 ) -> Vec<Located<UpstreamDiagnostic<UpstreamAttributeAccessShapeError>>> {
     let mut errors: Vec<Located<UpstreamDiagnostic<UpstreamAttributeAccessShapeError>>> =
@@ -1838,7 +1952,7 @@ fn check_upstream_state_attribute_access_shapes_inner<
 /// `TypeExpr`.
 fn visit_attribute_access<B: BindingAddress>(
     reference: &AnalysisReference<B>,
-    exports: &UpstreamExports<B>,
+    exports: &UpstreamReferenceTypes<'_, B>,
     location: &str,
     include_resolver_struct_errors: bool,
     errors: &mut Vec<Located<UpstreamDiagnostic<UpstreamAttributeAccessShapeError>>>,
@@ -1853,10 +1967,10 @@ fn visit_attribute_access<B: BindingAddress>(
         let Some(fields) = exports.get(binding) else {
             return;
         };
-        let Some(entry) = fields.get(attribute) else {
+        let Ok(Some(export_reference)) = fields.resolve(path.binding(), attribute) else {
             return;
         };
-        let Some(export_type) = entry.static_type.declared_known() else {
+        let Some(export_type) = export_reference.declared_known() else {
             return;
         };
         let walk_result = walk_type_expr_fields(export_type, &leading);
@@ -1989,7 +2103,7 @@ pub fn check_upstream_state_subscript_shapes<
     E,
 >(
     parsed: &UpstreamAnalysis<'_, D, B, E>,
-    exports: &UpstreamExports<B>,
+    exports: &UpstreamReferenceTypes<'_, B>,
 ) -> Vec<Located<UpstreamDiagnostic<UpstreamSubscriptShapeError>>> {
     let mut errors: Vec<Located<UpstreamDiagnostic<UpstreamSubscriptShapeError>>> = Vec::new();
     for occurrence in parsed.project_value_references() {
@@ -2025,7 +2139,7 @@ pub fn check_upstream_state_subscript_shapes<
 /// upstream's declared `TypeExpr` at that depth.
 fn visit_subscript_access<B: BindingAddress>(
     reference: &AnalysisReference<B>,
-    exports: &UpstreamExports<B>,
+    exports: &UpstreamReferenceTypes<'_, B>,
     location: &str,
     errors: &mut Vec<Located<UpstreamDiagnostic<UpstreamSubscriptShapeError>>>,
 ) {
@@ -2047,10 +2161,10 @@ fn visit_subscript_access<B: BindingAddress>(
         let Some(fields) = exports.get(binding) else {
             return;
         };
-        let Some(entry) = fields.get(attribute) else {
+        let Ok(Some(export_reference)) = fields.resolve(path.binding(), attribute) else {
             return;
         };
-        let Some(export_type) = entry.static_type.declared_known() else {
+        let Some(export_type) = export_reference.declared_known() else {
             return;
         };
         // If the field path itself doesn't resolve, the
@@ -2169,6 +2283,41 @@ mod tests {
     };
 
     use super::*;
+    // Exercise the public checked-view APIs with directory-aware tree scope.
+    macro_rules! shape_check_fixture {
+        ($name:ident, $error:ty) => {
+            fn $name<D, B, E>(
+                tree: &UpstreamAnalysis<'_, D, B, E>,
+                exports: &UpstreamExports<B>,
+            ) -> Vec<Located<UpstreamDiagnostic<$error>>>
+            where
+                B: BindingAddress,
+                D: crate::parser::DeferredForPhaseTraversal<
+                        ParserPlaceholder,
+                        ParserPlaceholder,
+                        B,
+                    >,
+            {
+                super::$name(tree, &UpstreamReferenceTypes::for_analysis(tree, exports))
+            }
+        };
+    }
+    shape_check_fixture!(
+        check_upstream_state_for_iterable_shapes,
+        UpstreamForIterableShapeError
+    );
+    shape_check_fixture!(
+        check_upstream_state_attribute_access_shapes,
+        UpstreamAttributeAccessShapeError
+    );
+    shape_check_fixture!(
+        check_upstream_state_attribute_access_shape_fallbacks,
+        UpstreamAttributeAccessShapeError
+    );
+    shape_check_fixture!(
+        check_upstream_state_subscript_shapes,
+        UpstreamSubscriptShapeError
+    );
     use crate::parser::ParsedFile;
     use crate::resource::DeferredValue;
     use crate::schema::SchemaRegistry;
@@ -2283,7 +2432,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_keeps_unavailable_consumer_schema_unchecked() {
+    fn discovery_records_unavailable_provider_schema_without_rejecting_unused_export() {
         let (context, _schemas) = round4_discovery_authority();
         let (exports, errors) = round4_directory_discovery(
             "let item = test.Item {}\nexports { out = item.identifier }\n",
@@ -2293,11 +2442,7 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert!(matches!(
             &exports["ups"]["out"].static_type,
-            UpstreamExportType::Static(ExportStaticType::Inferred(StaticType::Unchecked(
-                crate::static_type::ConsumerInferredUncheckedReason::NotInferable(
-                    crate::static_type::NotInferableReason::SchemaUnavailable { binding }
-                )
-            ))) if binding == "item"
+            UpstreamExportType::Uncheckable(UntypeableExportReason::ProviderSchemaUnavailable { provider }) if provider == "test"
         ));
     }
 
@@ -3852,9 +3997,8 @@ mod tests {
     }
 
     #[test]
-    fn type_check_skips_exports_without_type_annotation() {
-        // Phase 2 requires an annotation on the export to compare against.
-        // Without one (export parsed with no `: T`), skip — don't false-flag.
+    fn type_check_rejects_exports_whose_inference_has_not_run() {
+        // Recording an export before inference does not authorize a used reference.
         let parsed = parse_project_with_provider(
             r#"
                 let orgs = upstream_state { source = "../organizations" }
@@ -3869,8 +4013,24 @@ mod tests {
         fields.insert("count".to_string(), inference_not_run_entry());
         exports.insert(RelativeBindingName::new("orgs"), fields);
         let schemas = schema_with_attr("name", PatternAttributeType::string());
+        let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let configuration = crate::test_utils::load_canonical_buffer_configuration(
+            &parsed,
+            &schemas,
+            &context,
+            UpstreamTypeSource::Available(&exports),
+        );
+        let findings = configuration.judged().report().inference_findings();
+        assert_eq!(findings.len(), 1, "unexpected findings: {findings:?}");
+        assert_eq!(
+            findings[0].detail().to_string(),
+            "upstream_state 'orgs': export 'count' has no type annotation and its type has not been inferred, so its type cannot be checked here. Declare its type in the upstream."
+        );
         let errs = check_upstream_ref_types_via_binding_index(&parsed, &exports, &schemas);
-        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        assert!(
+            errs.is_empty(),
+            "admission repeated the owned rejection: {errs:?}"
+        );
     }
 
     #[test]

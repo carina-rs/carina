@@ -7,10 +7,8 @@ use crate::binding_index::{
     BindingIndex, BindingTarget, RefType, ResolvedBindings, ResolvedRefType,
 };
 use crate::resource::{AccessPath, DeferredValue, ReferencePathRef};
-use crate::static_type::{
-    ConsumerExportStaticType, InferenceError, InferenceIssue, NotInferableReason, StaticType,
-};
-use crate::upstream_exports::UpstreamExportType;
+use crate::static_type::{InferenceError, InferenceIssue, NotInferableReason, StaticType};
+use crate::upstream_exports::UpstreamReferenceType;
 use crate::validation::admission::static_judgement::{
     StaticAssignmentError, StaticAssignmentSource, StaticAssignmentVerdict,
     judge_static_assignment, type_needs_schema,
@@ -624,20 +622,20 @@ impl<'a, 'index, B: BindingAddress> Evidence<'a, 'index, B> {
             }
             if let Some(entry) = bindings.get(path.binding())
                 && let BindingTarget::UpstreamState(exports) = entry.target
-                && let Some(export) = exports.get(path.attribute())
             {
-                match &export.static_type {
-                    UpstreamExportType::Static(ConsumerExportStaticType::Inferred(_)) => {
+                match exports.resolve(path.binding(), path.attribute()) {
+                    Ok(Some(UpstreamReferenceType::Inferred(_))) => {
                         return Source::Ready(ReadySource::UntypedExport(format!(
                             "{}.{}",
                             path.binding(),
                             path.attribute()
                         )));
                     }
-                    UpstreamExportType::Static(ConsumerExportStaticType::Declared(
-                        StaticType::Unchecked(_),
-                    )) => return Source::Deferred,
-                    _ => {}
+                    Err(_)
+                    | Ok(Some(UpstreamReferenceType::Declared(StaticType::Unchecked(_)))) => {
+                        return Source::Deferred;
+                    }
+                    Ok(None | Some(UpstreamReferenceType::Declared(StaticType::Known(_)))) => {}
                 }
             }
             return match bindings.ref_type(ReferencePathRef::Access(path)) {

@@ -440,6 +440,10 @@ fn module_error_diagnostics(
                     .map(|error| Diagnostic::new(error.to_string(), "error"))
                     .collect(),
                 ModuleError::AnalysisInvariant(error) => vec![analysis_invariant_diagnostic(error)],
+                ModuleError::ReportedExpression(rejection) => vec![Diagnostic::located(
+                    rejection.finding().detail().to_string(),
+                    rejection.finding().location(),
+                )],
                 error => vec![Diagnostic::new(error.to_string(), "error")],
             };
             for diagnostic in &mut diagnostics {

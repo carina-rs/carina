@@ -1189,9 +1189,9 @@ impl DiagnosticRun<'_> {
             }
         }
         macro_rules! render_references {
-            ($check:ident) => {
+            ($check:ident, $surface:expr) => {
                 diagnostics.extend(
-                    carina_core::upstream_exports::$check(tree, exports)
+                    carina_core::upstream_exports::$check(tree, $surface)
                         .iter()
                         .filter_map(|finding| {
                             render_merged(
@@ -1204,10 +1204,15 @@ impl DiagnosticRun<'_> {
                 );
             };
         }
-        render_references!(check_upstream_state_untyped_field_references);
-        render_references!(check_upstream_state_for_iterable_shapes);
-        render_references!(check_upstream_state_attribute_access_shape_fallbacks);
-        render_references!(check_upstream_state_subscript_shapes);
+        render_references!(check_upstream_state_untyped_field_references, exports);
+        let reference_types =
+            carina_core::upstream_exports::UpstreamReferenceTypes::for_analysis(tree, exports);
+        render_references!(check_upstream_state_for_iterable_shapes, &reference_types);
+        render_references!(
+            check_upstream_state_attribute_access_shape_fallbacks,
+            &reference_types
+        );
+        render_references!(check_upstream_state_subscript_shapes, &reference_types);
         diagnostics
     }
 

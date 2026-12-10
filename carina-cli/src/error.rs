@@ -1167,6 +1167,22 @@ fn validation_finding_display(prefix: Option<&str>, finding: &impl std::fmt::Dis
     }
 }
 
+fn expression_type_display(
+    finding: &carina_core::parser::Located<carina_core::static_type::InferenceError>,
+) -> String {
+    match finding.detail() {
+        carina_core::static_type::InferenceError::UntypeableUpstreamExport { .. } => {
+            finding.to_string()
+        }
+        _ => format!(
+            "{} at line {}\n{}",
+            finding.location().file().path().display(),
+            finding.location().span().start_line(),
+            finding.detail()
+        ),
+    }
+}
+
 /// Typed error enum for carina-cli operations
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -1613,7 +1629,7 @@ pub enum AppError {
     #[error(transparent)]
     AnalysisInvariant(#[from] carina_core::parser::AnalysisTreeError),
 
-    #[error("{} at line {}\n{}", .0.location().file().path().display(), .0.location().span().start_line(), .0.detail())]
+    #[error("{}", expression_type_display(.0))]
     ExpressionType(Box<carina_core::parser::Located<carina_core::static_type::InferenceError>>),
 
     #[error(transparent)]
@@ -1980,6 +1996,7 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
                 | ModuleError::UnexpandedModuleTemplate { .. }
                 | ModuleError::ReferenceType(_)
                 | ModuleError::Io(_)
+                | ModuleError::ReportedExpression(_)
                 | ModuleError::TypeResolution(_)
                 | ModuleError::UnknownArgument { .. }
                 | ModuleError::UnknownModule(_)

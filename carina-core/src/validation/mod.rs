@@ -1270,7 +1270,7 @@ fn reference_value_mismatch<B: BindingAddress>(
                 ) => Some(BindingResolutionError::CustomType(reason)),
             }
         }
-        RefType::Unchecked => None,
+        RefType::InvalidUpstreamExport(_) | RefType::Unchecked => None,
         RefType::UnknownBinding { binding, attribute } => {
             let reference = if attribute.is_empty() {
                 binding
@@ -3180,6 +3180,9 @@ pub fn check_deferred_access_type<B: BindingAddress>(
     // silently skipped by a copied `InferenceBinding` predicate.
     if let GenericValue::Deferred(crate::resource::DeferredValue::ResourceRef { path }) = value {
         return match binding_index.postfix_ref_type(path) {
+            RefType::InvalidUpstreamExport(error) => Err(DeferredAccessTypeError::InvalidAccess {
+                error: inference::InferenceError::UntypeableUpstreamExport { error },
+            }),
             RefType::Typed(source) => match source.is_assignable_to_sink(expected, binding_index) {
                 Ok(()) => Ok(()),
                 Err(RefTypeAssignabilityError::Unchecked(reason)) => {
@@ -3246,6 +3249,7 @@ fn check_inferred_assignment<P: PlaceholderKind, B: BindingAddress>(
         }
         Err(crate::static_type::InferenceIssue::Failed(
             error @ (inference::InferenceError::InsideSecret { .. }
+            | inference::InferenceError::UntypeableUpstreamExport { .. }
             | inference::InferenceError::SecretAssignmentMismatch { .. }
             | inference::InferenceError::InvalidIntegerArithmeticOperand { .. }
             | inference::InferenceError::HeterogeneousCollection { .. }
@@ -3811,7 +3815,7 @@ fn check_resource_reference<B: BindingAddress>(
     let finding = |kind| ReferenceFinding::new(&context.location, kind);
     let source = match context.bindings.ref_type(reference) {
         RefType::Typed(source) => source,
-        RefType::Unchecked => return None,
+        RefType::InvalidUpstreamExport(_) | RefType::Unchecked => return None,
         RefType::UnknownBinding { .. } => {
             return Some(finding(ReferenceFindingKind::UnknownBinding(
                 SecretDiagnosticError::Public(format!(
@@ -4464,7 +4468,9 @@ fn composition_ref_error_kind<B: BindingAddress>(
             UnknownReferencePolicy::Report => Some(ModuleCallRefErrorKind::UnknownAttribute(error)),
             UnknownReferencePolicy::Defer => None,
         },
-        RefType::Unchecked | RefType::UnknownBinding { .. } => None,
+        RefType::InvalidUpstreamExport(_) | RefType::Unchecked | RefType::UnknownBinding { .. } => {
+            None
+        }
     }
 }
 
@@ -6721,6 +6727,7 @@ fn validate_for_iterable_operand(
         }
         Err(crate::static_type::InferenceIssue::Failed(
             inference::InferenceError::UnknownType { .. }
+            | inference::InferenceError::UntypeableUpstreamExport { .. }
             | inference::InferenceError::SchemaResolution { .. }
             | inference::InferenceError::TypeResolution { .. }
             | inference::InferenceError::UnknownBinding { .. }
@@ -7012,7 +7019,10 @@ fn check_attribute_param_ref<B: BindingAddress>(
                 SecretDiagnosticError::Public(error),
             )));
         }
-        RefType::UnknownAttribute(_) | RefType::Unchecked | RefType::UnknownBinding { .. } => {}
+        RefType::UnknownAttribute(_)
+        | RefType::InvalidUpstreamExport(_)
+        | RefType::Unchecked
+        | RefType::UnknownBinding { .. } => {}
     }
 }
 
@@ -7301,7 +7311,10 @@ fn check_export_ref<B: BindingAddress>(
                 SecretDiagnosticError::Public(error),
             )));
         }
-        RefType::UnknownAttribute(_) | RefType::Unchecked | RefType::UnknownBinding { .. } => {}
+        RefType::UnknownAttribute(_)
+        | RefType::InvalidUpstreamExport(_)
+        | RefType::Unchecked
+        | RefType::UnknownBinding { .. } => {}
     }
 }
 
@@ -7832,9 +7845,10 @@ pub(crate) fn check_ref_type_for_handle_sink(
                 Err(HandleSinkError::reference_for_handle(expected, &actual))
             }
         }
-        RefType::Unchecked | RefType::UnknownBinding { .. } | RefType::UnknownAttribute(_) => {
-            Ok(false)
-        }
+        RefType::InvalidUpstreamExport(_)
+        | RefType::Unchecked
+        | RefType::UnknownBinding { .. }
+        | RefType::UnknownAttribute(_) => Ok(false),
     }
 }
 
