@@ -957,6 +957,161 @@ async fn removed_key_writeback_v21_whole_value_refresh_narrows_leaf_to_config() 
 }
 
 #[tokio::test]
+async fn removed_key_writeback_v21_deferred_list_refresh_keeps_pending_until_concrete() {
+    const DEFERRED: &str = "let igw = mock.ec2.InternetGateway { rules = producer.rules }\n";
+    const CONCRETE: &str = "let igw = mock.ec2.InternetGateway { rules = [{ port = 80 }] }\n";
+    let fixture = ApplyCancellationFixture::new();
+    let state_path = fixture.state_path().display().to_string();
+    let fixture = fixture.with_raw_config(format!(
+        "backend local {{ path = \"{state_path}\" }}\nprovider mock {{}}\n"
+    ));
+    let focus_path = fixture.config_path().join("focus.crn");
+    let producer_path = fixture.config_path().join("producer.crn");
+    std::fs::write(&focus_path, DEFERRED).unwrap();
+    std::fs::write(
+        &producer_path,
+        "let producer = mock.ec2.InternetGateway {}\n",
+    )
+    .unwrap();
+
+    let fresh_rules = serde_json::json!([{ "port": 80, "description": "old" }]);
+    let mut row = ResourceState::try_applied("ec2.InternetGateway", "igw", "mock", "mock-id")
+        .unwrap()
+        .with_attribute("rules", fresh_rules.clone());
+    row.binding = Some(absolute_binding("igw"));
+    let mut state = carina_state::StateFile::new();
+    state.upsert_resource(row).unwrap();
+    let mut document = serde_json::to_value(state).unwrap();
+    document["version"] = serde_json::json!(21);
+    document["resources"][0]["explicit"] = serde_json::json!({
+        "kind": "struct", "children": {
+            "rules": {"kind": "whole-value", "pending": [["description"]]}
+        }
+    });
+    std::fs::write(
+        fixture.state_path(),
+        serde_json::to_vec_pretty(&document).unwrap(),
+    )
+    .unwrap();
+    let pending = serde_json::json!([["rules", "description"]]);
+    let prior = saved_row(&fixture).await;
+    assert_eq!(prior["pending_removals"], pending);
+    assert_eq!(
+        prior["explicit"]["children"]["rules"],
+        serde_json::json!({"kind": "leaf"})
+    );
+
+    let shared = ApplyTimeReadShared::default();
+    shared.created_roles.lock().unwrap().insert(
+        "igw".to_string(),
+        HashMap::from([(
+            "rules".to_string(),
+            carina_core::value::json_to_dsl_value(&fresh_rules)
+                .unwrap()
+                .unwrap(),
+        )]),
+    );
+    let wiring = ValidatedWiring::from_factories_for_test(
+        fixture.runtime(),
+        vec![Box::new(ApplyTimeReadFactory {
+            shared: shared.clone(),
+        })],
+        &[],
+    );
+    for deferred in [true, false] {
+        if !deferred {
+            std::fs::write(&focus_path, CONCRETE).unwrap();
+            // The producer was never created; replace its apply-time output
+            // with concrete config for the second carried write.
+            std::fs::write(&producer_path, "").unwrap();
+        }
+        let loaded = load(&fixture);
+        let errors = validate_with_test_factories(
+            &loaded.parsed,
+            get_base_dir(fixture.config_path()),
+            false,
+            vec![Box::new(ApplyTimeReadFactory {
+                shared: shared.clone(),
+            })],
+            HashMap::new(),
+            &loaded.duplicate_declarations,
+        );
+        assert!(
+            errors.is_empty(),
+            "fixture must validate (deferred={deferred}): {errors:?}"
+        );
+        if deferred {
+            let focus = loaded
+                .parsed
+                .resources
+                .iter()
+                .find(|resource| resource.id.identity_str() == Some("igw"))
+                .unwrap();
+            assert!(
+                matches!(
+                    &focus.attributes["rules"],
+                    Value::Deferred(DeferredValue::ResourceRef { .. })
+                ),
+                "the list config must still be an apply-time reference"
+            );
+            assert!(
+                !shared
+                    .created_roles
+                    .lock()
+                    .unwrap()
+                    .contains_key("producer")
+            );
+        }
+        let config =
+            validated_apply_config_for_test(&wiring, &loaded.parsed, &loaded.unresolved_parsed);
+        let refresh_config =
+            ValidatedConfig::from_wiring_ref_for_test(&wiring, config.resources().parsed().clone());
+        let base_dir = carina_core::paths::ResolvedPath::new(fixture.config_path()).unwrap();
+        crate::commands::state::run_state_refresh_locked(
+            refresh_config,
+            fixture.backend_handle().as_ref(),
+            StateLock::disabled_for_test().as_ref(),
+            &base_dir,
+            fixture.provider_context(),
+            fixture.cancel_token(),
+        )
+        .await
+        .expect("refresh must carry the list without sending it");
+        let row = saved_row(&fixture).await;
+        assert_eq!(row["current"]["attributes"]["rules"], fresh_rules);
+        assert_eq!(
+            row["pending_removals"], pending,
+            "the read still has description (deferred={deferred}): {row:#}"
+        );
+        if deferred {
+            assert_eq!(
+                row["explicit"], prior["explicit"],
+                "deferred config must grant no new authoring"
+            );
+        } else {
+            assert_eq!(
+                row["explicit"]["children"]["rules"],
+                serde_json::json!({
+                    "kind": "list-elements", "elements": [
+                        {"kind": "struct", "children": {"port": {"kind": "leaf"}}}
+                    ]
+                })
+            );
+        }
+    }
+    assert!(shared.operations.lock().unwrap().is_empty());
+    assert!(shared.update_patches.lock().unwrap().is_empty());
+    let (output, has_changes) = plan(&fixture, &wiring).await;
+    assert!(
+        has_changes
+            && output.contains("rules")
+            && output.contains("description")
+            && output.contains("old"),
+        "after both carried writes the plan must still show the list removal:\n{output}"
+    );
+}
+
+#[tokio::test]
 async fn removed_key_writeback_missing_explicit_refresh_narrows_root_leaf_to_config() {
     assert_carried_leaf_refresh_narrows_to_config(false).await;
 }

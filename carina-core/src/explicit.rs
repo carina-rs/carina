@@ -11,6 +11,7 @@ use crate::diff_helpers::{list_element_type, map_entry_subtype};
 use crate::differ::{ComparisonContext, ReferenceEquality};
 use crate::effect::ReleaseListKeysEffect;
 use crate::provider::SentDesiredAttributes;
+use crate::resource::knowledge::{Classification, KnowledgeContext};
 use crate::resource::{
     CanonicalComparisonAttributes, ConcreteValue, ListElementPairing, MaskedComparisonAttributes,
     Resource, SnapshotValue, StateValueLeaf, Value, pair_list_elements,
@@ -2034,9 +2035,16 @@ fn pending_path_is_live<R: ReferenceEquality>(
     let Some(desired) = desired else {
         return true;
     };
+    let desired_is_known = || {
+        desired.to_value_at("authoring").is_ok_and(|value| {
+            value
+                .knowledge(&KnowledgeContext::validation())
+                .is_ok_and(|proof| matches!(proof.into_classification(), Classification::Known(_)))
+        })
+    };
     let Some((key, tail)) = path.split_first() else {
-        // The current config authors this exact position again.
-        return false;
+        // Only a known value reauthors this exact position.
+        return !desired_is_known();
     };
     if let (Some(desired_fields), Some(fresh_fields)) = (concrete_map(desired), concrete_map(fresh))
     {
@@ -2046,6 +2054,11 @@ fn pending_path_is_live<R: ReferenceEquality>(
             tail,
             context.child(key),
         );
+    }
+    // Unknown config grants no reauthoring evidence. In particular, a list
+    // with pending elements cannot prove the occurrence counts below yet.
+    if !desired_is_known() {
+        return true;
     }
     if let (Some(desired_items), Some(fresh_items)) = (concrete_list(desired), concrete_list(fresh))
     {
@@ -3919,6 +3932,121 @@ mod tests {
                 DesiredAuthoringBasis::CarriedRead,
             );
             assert_eq!(rebuilt, prior);
+        }
+    }
+
+    #[test]
+    fn stored_writer_carried_deferred_list_keeps_pending_until_concrete() {
+        let base: Resource = Resource::new("example.Listener", "listener").with_attribute(
+            "name",
+            Value::Concrete(ConcreteValue::String("after".into())),
+        );
+        let mut fresh = BTreeMap::from([(
+            "items".to_string(),
+            Value::Concrete(ConcreteValue::List(vec![rule(80, Some("old"))])),
+        )]);
+        fresh.insert("name".to_string(), base.attributes["name"].clone());
+        let concrete = base.clone().with_attribute(
+            "items",
+            Value::Concrete(ConcreteValue::List(vec![rule(80, None)])),
+        );
+        // The accepted request sent a sibling attribute, not the deferred list.
+        let accepted = crate::executor::AcceptedRequest::from_update_permit_for_test(
+            &crate::test_utils::prepared_write::update_permit(
+                &base,
+                crate::resource::SnapshotState::existing(base.id.clone(), BTreeMap::new()),
+                &["name"],
+            ),
+        );
+        for deferred in [
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                crate::resource::PendingReRead::not_found(),
+            ))),
+            Value::resource_ref("producer", "items", Vec::new()).resolve_root_for_test(),
+            Value::Deferred(DeferredValue::Interpolation(vec![
+                crate::resource::InterpolationPart::Literal("pending".into()),
+            ])),
+        ] {
+            let desired = base.clone().with_attribute("items", deferred);
+            let prior = pending_prior(&[&["description"]]);
+            for basis in [
+                DesiredAuthoringBasis::CarriedRead,
+                DesiredAuthoringBasis::Sent(accepted.sent_desired_attributes()),
+            ] {
+                let carried = stored_writer(&desired, &fresh, &prior, &fresh, basis);
+                assert_eq!(carried.pending_removals, prior.pending_removals);
+                assert_eq!(
+                    root_items_child(&carried),
+                    &ExplicitFields::Leaf,
+                    "a deferred desired list must grant no new authoring"
+                );
+
+                let carried = stored_writer(
+                    &concrete,
+                    &fresh,
+                    &carried,
+                    &fresh,
+                    DesiredAuthoringBasis::CarriedRead,
+                );
+                assert_eq!(carried.pending_removals, prior.pending_removals);
+                assert_eq!(carried.explicit, build_from_resource(&concrete));
+                let current = fresh.clone().into_iter().collect();
+                let diff =
+                    pending_removal_view_diff(&concrete, &current, &current, &carried.view().node);
+                assert!(
+                    matches!(diff, crate::differ::Diff::Update { ref changed_attributes, .. }
+                        if changed_attributes == &["items".to_string()]),
+                    "the removal must still update the list once desired is concrete: {diff:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stored_writer_carried_deferred_pending_position_grants_no_authoring() {
+        let deferred = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+            crate::resource::PendingReRead::not_found(),
+        )));
+        for (desired_value, fresh_value, path) in [
+            (deferred.clone(), rule(80, Some("old")), vec!["description"]),
+            (
+                Value::Concrete(ConcreteValue::Map(IndexMap::from([(
+                    "description".into(),
+                    deferred.clone(),
+                )]))),
+                rule(80, Some("old")),
+                vec!["description"],
+            ),
+            (
+                Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
+                    ConcreteValue::Map(IndexMap::from([("description".into(), deferred.clone())])),
+                )])),
+                Value::Concrete(ConcreteValue::List(vec![rule(80, Some("old"))])),
+                vec!["description"],
+            ),
+            (deferred, rule(80, Some("old")), vec![]),
+        ] {
+            let base: Resource = Resource::new("example.Listener", "listener");
+            let desired = base.clone().with_attribute("settings", desired_value);
+            let fresh = BTreeMap::from([("settings".to_string(), fresh_value)]);
+            let prior = StoredExplicit {
+                explicit: build_from_resource(&base),
+                pending_removals: PendingRemovals::try_new([std::iter::once("settings")
+                    .chain(path)
+                    .map(str::to_owned)
+                    .collect()]),
+            };
+            let carried = stored_writer(
+                &desired,
+                &fresh,
+                &prior,
+                &fresh,
+                DesiredAuthoringBasis::CarriedRead,
+            );
+            assert_eq!(
+                carried, prior,
+                "unknown positions must keep pending paths without authoring"
+            );
         }
     }
 
