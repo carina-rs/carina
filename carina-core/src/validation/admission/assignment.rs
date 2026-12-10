@@ -248,6 +248,15 @@ impl<B: BindingAddress> ReferenceCandidate<B> {
         };
         match source {
             RefType::Typed(source) => Ok(ReferenceSource::Typed(source)),
+            RefType::InvalidUpstreamExport(error) => {
+                Err(reference_error(AdmissionReferenceError::Computed(
+                    crate::validation::DeferredAccessTypeError::InvalidAccess {
+                        error: crate::static_type::InferenceError::UntypeableUpstreamExport {
+                            error,
+                        },
+                    },
+                )))
+            }
             RefType::Unchecked => Ok(ReferenceSource::Unchecked),
             RefType::UnknownBinding { binding, attribute } => {
                 Err(reference_error(AdmissionReferenceError::UnknownBinding {
@@ -514,7 +523,7 @@ pub(super) fn judge_with_findings<K: AssignmentKind, P: PlaceholderKind, B: Bind
     {
         return Err(error.into());
     }
-    if let Some(error) = cursor.resource_slot_rejection() {
+    if let Some(rejection) = cursor.owned_rejection() {
         // The configuration driver owns this typed rejection. Preserve failure
         // without issuing a second reference or value diagnostic for the slot.
         let path = destination.contract.as_deref().map_or_else(
@@ -526,7 +535,7 @@ pub(super) fn judge_with_findings<K: AssignmentKind, P: PlaceholderKind, B: Bind
                 path,
                 error: reference_error(AdmissionReferenceError::Computed(
                     crate::validation::DeferredAccessTypeError::InvalidAccess {
-                        error: error.clone(),
+                        error: rejection.error().clone(),
                     },
                 )),
             }],

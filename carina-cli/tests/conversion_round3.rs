@@ -69,6 +69,7 @@ fn round3_no_as_module_loop_plan_uses_the_resolver_root_and_identities() {
                     session,
                     &registry,
                     &[],
+                    carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
             })
             .publish(&mut Vec::new());

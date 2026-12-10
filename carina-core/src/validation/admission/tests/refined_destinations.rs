@@ -97,7 +97,13 @@ pub fn check(
         &root_bindings,
     )?;
     let parsed = with_session_for_test(snapshot.provider_context(), |session| {
-        crate::module_resolver::resolve_modules_with_config(loaded.parsed, &root, session, schemas)
+        crate::module_resolver::resolve_modules_with_config(
+            loaded.parsed,
+            &root,
+            session,
+            schemas,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        )
     })
     .map_err(|e| e.to_string())?;
     crate::test_utils::legacy_validate_resources(

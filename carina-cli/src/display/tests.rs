@@ -1180,6 +1180,7 @@ fn format_effect_unbound_deferred_for_uses_the_source_identity() {
                 carina_core::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                 &carina_core::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                 session,
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("root bindings resolve")
         },

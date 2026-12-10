@@ -203,6 +203,7 @@ fn secret_origin_4275_if_condition_diagnostic_has_no_source_literal() {
             &path,
             session,
             &SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
     })
     .unwrap_err();
@@ -391,6 +392,7 @@ fn secret_origin_4275_module_builtin_failure_is_redacted() {
             &path,
             session,
             &SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
     })
     .unwrap_err();

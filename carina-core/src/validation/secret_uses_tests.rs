@@ -1015,6 +1015,7 @@ fn expanded_fixture_report(fixture: &Fixture) -> SecretUseReport {
             &path,
             session,
             &schemas,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
     })
     .expect("resource handle argument expands");

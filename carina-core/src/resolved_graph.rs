@@ -3240,6 +3240,7 @@ mod for_value_keys_membership_tests {
                     &crate::paths::ResolvedPath::new(directory.path()).unwrap(),
                     session,
                     &SchemaRegistry::new(),
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
                 .map_err(Box::new)
             })

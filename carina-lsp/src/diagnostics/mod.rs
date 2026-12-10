@@ -2095,16 +2095,11 @@ impl DiagnosticRun<'_> {
         if let (Some(base), Some(result), Some(tree)) =
             (base_path, merged_result.as_mut(), merged_analysis.as_ref())
         {
-            let empty_exports = Default::default();
-            let exports = upstream_resolution
-                .as_ref()
-                .map(|(exports, _)| exports)
-                .unwrap_or(&empty_exports);
             self.resolve_merged_modules(
                 result,
                 tree,
                 base,
-                exports,
+                upstream_discovery.type_source(),
                 &overrides,
                 conversion_validation,
             );

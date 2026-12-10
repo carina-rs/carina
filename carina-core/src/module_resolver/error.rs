@@ -169,6 +169,11 @@ pub enum ModuleError {
     #[error(transparent)]
     TypeResolution(Box<crate::parser::Located<crate::validation::TypeResolutionDiagnostic>>),
 
+    /// A used upstream reference cannot cross the expansion witness boundary
+    /// without a checkable type. Preserve the expression driver's exact site.
+    #[error(transparent)]
+    ReportedExpression(crate::parser::retained::ReportedExpressionRejection),
+
     #[error("Unknown argument '{argument}' for module '{module}'")]
     UnknownArgument { module: String, argument: String },
 
@@ -313,6 +318,7 @@ impl ModuleError {
             | Self::UnexpandedModuleTemplate { .. }
             | Self::ReferenceType(_)
             | Self::AnalysisInvariant(_)
+            | Self::ReportedExpression(_)
             | Self::TypeResolution(_)
             | Self::Io(_)
             | Self::Parse(_)
@@ -368,6 +374,7 @@ impl ModuleError {
             | Self::UnexpandedModuleTemplate { context: _ }
             | Self::ReferenceType(_)
             | Self::AnalysisInvariant(_)
+            | Self::ReportedExpression(_)
             | Self::TypeResolution(_)
             | Self::Io(_)
             | Self::Parse(_)
@@ -438,6 +445,7 @@ impl ModuleError {
             | Self::UnexpandedModuleTemplate { .. }
             | Self::ReferenceType(_)
             | Self::AnalysisInvariant(_)
+            | Self::ReportedExpression(_)
             | Self::TypeResolution(_)
             | Self::Io(_)
             | Self::Parse(_)
@@ -549,6 +557,16 @@ impl ModuleError {
                 display_parse_error_relative_to(error, root),
             ),
             Self::AnalysisInvariant(error) => error.to_string(),
+            Self::ReportedExpression(rejection) => {
+                let diagnostic = rejection.finding();
+                format!(
+                    "{}:{}:{}: {}",
+                    display_source_path_relative_to(diagnostic.location().file().path(), root),
+                    diagnostic.location().span().start_line(),
+                    diagnostic.location().span().start_column(),
+                    diagnostic.detail()
+                )
+            }
             Self::TypeResolution(diagnostic) => format!(
                 "{}:{}:{}: {}",
                 display_source_path_relative_to(diagnostic.location().file().path(), root),
@@ -679,6 +697,9 @@ impl ModuleError {
                     format!("Parse error in {}: {message}", display_path(path))
                 })
             }
+            // The expression report owns publication. This error only prevents
+            // the resolver from authorizing expansion of rejected input.
+            Self::ReportedExpression(_) => Vec::new(),
             Self::AnalysisInvariant(_)
             | Self::NotFound(_)
             | Self::CircularImport(_)
@@ -731,6 +752,7 @@ impl ModuleError {
             | Self::UnexpandedModuleTemplate { .. }
             | Self::ReferenceType(_)
             | Self::AnalysisInvariant(_)
+            | Self::ReportedExpression(_)
             | Self::TypeResolution(_)
             | Self::Io(_)
             | Self::UnknownArgument { .. }

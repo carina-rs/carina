@@ -2605,6 +2605,7 @@ mod tests {
                     &carina_core::paths::ResolvedPath::new(&downstream).unwrap(),
                     session,
                     &carina_core::schema::SchemaRegistry::new(),
+                    carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
                 .expect("test fixture crosses module resolution")
             },

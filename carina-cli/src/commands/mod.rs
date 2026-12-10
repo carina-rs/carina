@@ -1180,6 +1180,7 @@ fn validate_and_resolve_configuration<'s>(
         enriched_context,
         ctx.schemas(),
         &authored_module_call_findings,
+        pre_expansion_upstream_types(),
     );
     let module_resolution = module_resolution.into_validation(errors);
     let upstream_exports = carina_core::upstream_exports::expand_root_upstream_exports(
@@ -1477,7 +1478,10 @@ fn validate_and_resolve_configuration<'s>(
         errors.extend(
             carina_core::upstream_exports::check_upstream_state_for_iterable_shapes(
                 analysis,
-                &upstream_exports,
+                &carina_core::upstream_exports::UpstreamReferenceTypes::for_analysis(
+                    analysis,
+                    &upstream_exports,
+                ),
             )
             .into_iter()
             .map(|finding| {
@@ -1625,11 +1629,17 @@ fn validate_and_resolve_configuration<'s>(
         let attribute_access_errors =
             carina_core::upstream_exports::check_upstream_state_attribute_access_shape_fallbacks(
                 &analysis,
-                &upstream_exports,
+                &carina_core::upstream_exports::UpstreamReferenceTypes::for_analysis(
+                    &analysis,
+                    &upstream_exports,
+                ),
             );
         let subscript_errors = carina_core::upstream_exports::check_upstream_state_subscript_shapes(
             &analysis,
-            &upstream_exports,
+            &carina_core::upstream_exports::UpstreamReferenceTypes::for_analysis(
+                &analysis,
+                &upstream_exports,
+            ),
         );
         use crate::error::UpstreamReferenceFailure;
         errors.extend(

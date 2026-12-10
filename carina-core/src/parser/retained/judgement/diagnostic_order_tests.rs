@@ -14,6 +14,7 @@ fn with_report(check: impl FnOnce(&ExpressionReport<crate::resource::AbsoluteBin
             &path,
             session,
             &crate::schema::SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .unwrap();
         check(file.expression_report());

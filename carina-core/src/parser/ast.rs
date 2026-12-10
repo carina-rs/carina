@@ -10764,6 +10764,7 @@ mod substitute_placeholder_tests {
                     crate::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                     &crate::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                     session,
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
                 .expect("deferred fixture crosses the module-resolution seam")
             },
@@ -11570,6 +11571,7 @@ mod substitute_placeholder_tests {
                     crate::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                     &crate::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                     session,
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
                 .expect("deferred fixture crosses the module-resolution seam")
             },

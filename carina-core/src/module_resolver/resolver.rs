@@ -265,6 +265,15 @@ impl ResidualModuleResolutionError {
         findings
     }
 
+    pub fn expression_diagnostic(
+        &self,
+    ) -> Option<&crate::parser::Located<crate::static_type::InferenceError>> {
+        match self.0.root_cause() {
+            ModuleError::ReportedExpression(rejection) => Some(rejection.finding()),
+            _ => None,
+        }
+    }
+
     pub fn analysis_invariant(&self) -> Option<&crate::parser::AnalysisTreeError> {
         match self.0.root_cause() {
             ModuleError::AnalysisInvariant(error) => Some(error),
@@ -278,7 +287,7 @@ impl ResidualModuleResolutionError {
 
     pub fn diagnostic(&self) -> Option<ResidualModuleResolutionDiagnostic<'_>> {
         match self.0.root_cause() {
-            ModuleError::AnalysisInvariant(_) => None,
+            ModuleError::AnalysisInvariant(_) | ModuleError::ReportedExpression(_) => None,
             ModuleError::WithProviderTypeWarnings { .. } => {
                 unreachable!("root_cause removes diagnostic wrappers")
             }
@@ -391,7 +400,7 @@ impl ResidualModuleResolutionError {
     fn is_covered_by(&self, findings: &[crate::validation::ModuleCallFinding]) -> bool {
         let root_cause = self.0.root_cause();
         match root_cause {
-            ModuleError::AnalysisInvariant(_) => false,
+            ModuleError::AnalysisInvariant(_) | ModuleError::ReportedExpression(_) => false,
             ModuleError::WithProviderTypeWarnings { .. } => {
                 unreachable!("root_cause removes diagnostic wrappers")
             }
@@ -562,6 +571,7 @@ fn without_covered_reference_type_members(
         | ModuleError::Parse(_)
         | ModuleError::ParseInFile { path: _, error: _ }
         | ModuleError::AnalysisInvariant(_)
+        | ModuleError::ReportedExpression(_)
         | ModuleError::TypeResolution(_)
         | ModuleError::UnknownArgument {
             module: _,
@@ -581,6 +591,271 @@ fn without_covered_reference_type_members(
 #[cfg(test)]
 mod diagnostic_status_tests {
     use super::*;
+
+    #[test]
+    fn declared_upstream_access_module_arguments_preserve_expansion() {
+        use crate::upstream_exports::UpstreamTypeSource;
+
+        let fixture = tempfile::tempdir().unwrap();
+        for directory in ["up", "down", "down/child"] {
+            std::fs::create_dir(fixture.path().join(directory)).unwrap();
+        }
+        for (path, source) in [
+            ("up/exports.crn", "exports { x: String = 'value' }\n"),
+            ("down/child/arguments.crn", "arguments { a: String }\n"),
+            ("down/child/main.crn", "let internal = a\n"),
+        ] {
+            std::fs::write(fixture.path().join(path), source).unwrap();
+        }
+        let base = ResolvedPath::new(fixture.path().join("down")).unwrap();
+        let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert(
+            "mock",
+            crate::schema::ResourceSchema::new("example.consumer")
+                .attribute(
+                    crate::schema::AttributeSchema::optional(
+                        "plain",
+                        crate::schema::AttributeType::string(),
+                    )
+                    .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
+        let mut failures = Vec::new();
+        for (argument, exports, before_call) in [
+            ("up.x.y", "exports { x: String = 'value' }\n", ""),
+            ("up.x[0]", "exports { x: String = 'value' }\n", ""),
+            (
+                "'valid'",
+                "exports { x: list(Int) = [1] }\n",
+                "let group = for (_, n) in up.x { mock.example.consumer { plain = n[0] } }\n",
+            ),
+        ] {
+            std::fs::write(fixture.path().join("up/exports.crn"), exports).unwrap();
+            std::fs::write(
+                fixture.path().join("down/main.crn"),
+                format!(
+                    "provider mock {{}}\nlet up = upstream_state {{ source = '../up' }}\n{before_call}let child = use {{ source = './child' }}\nlet c = child {{ a = {argument} }}\n"
+                ),
+            )
+            .unwrap();
+            let parsed = crate::config_loader::parse_directory_for_metadata(
+                &base,
+                &context,
+                &Default::default(),
+                &schemas,
+            )
+            .unwrap();
+            crate::validation::deferred_types::with_session_for_test(&context, |session| {
+                let tree = crate::parser::AnalysisTree::try_from_file(parsed.parsed()).unwrap();
+                let (upstream, errors) = crate::upstream_exports::resolve_upstream_exports_report(
+                    &base,
+                    &tree,
+                    session,
+                    Some(&schemas),
+                )
+                .unwrap();
+                assert!(errors.is_empty(), "{errors:?}");
+                // Main judged the expansion boundary without upstream types.
+                // Discovery must leave that expansion outcome unchanged.
+                for (phase, source) in [
+                    ("main", UpstreamTypeSource::Unavailable),
+                    ("discovered", UpstreamTypeSource::Available(&upstream)),
+                ] {
+                    let report = resolve_modules_with_diagnostics(
+                        &parsed,
+                        &base,
+                        session,
+                        &schemas,
+                        &[],
+                        source,
+                    );
+                    match report.into_validation(&mut crate::test_utils::conversion_validation::<
+                        std::convert::Infallible,
+                    >()) {
+                        ModuleResolutionDiagnosticResult::Expanded { graph } => {
+                            assert_eq!(graph.compositions.len(), 1);
+                        }
+                        ModuleResolutionDiagnosticResult::Unowned { errors } => {
+                            failures.push(format!(
+                                "{argument}, {phase}: {:?}",
+                                errors
+                                    .iter()
+                                    .map(|error| error.display_relative_to(&base.source_label()))
+                                    .collect::<Vec<_>>()
+                            ));
+                        }
+                        ModuleResolutionDiagnosticResult::ConstraintFailed { .. } => {
+                            panic!("{argument}: unexpected constraint failure");
+                        }
+                    }
+                }
+            });
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn upstream_reported_rejection_survives_an_earlier_inference_finding() {
+        let fixture = tempfile::tempdir().unwrap();
+        for directory in ["base", "up", "down"] {
+            std::fs::create_dir(fixture.path().join(directory)).unwrap();
+        }
+        for (path, source) in [
+            ("base/exports.crn", "exports { x = 5 }\n"),
+            (
+                "up/main.crn",
+                "let base = upstream_state { source = '../base' }\n",
+            ),
+            ("up/exports.crn", "exports { x = base.x }\n"),
+            (
+                "down/main.crn",
+                "let up = upstream_state { source = '../up' }\nfn unrelated(a: Int): String { a }\nexports { out: Int = up.x }\n",
+            ),
+        ] {
+            std::fs::write(fixture.path().join(path), source).unwrap();
+        }
+        let base = ResolvedPath::new(fixture.path().join("down")).unwrap();
+        let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let schemas = SchemaRegistry::new();
+        let parsed = crate::config_loader::parse_directory_for_metadata(
+            &base,
+            &context,
+            &Default::default(),
+            &schemas,
+        )
+        .unwrap();
+        crate::validation::deferred_types::with_session_for_test(&context, |session| {
+            let tree = crate::parser::AnalysisTree::try_from_file(parsed.parsed()).unwrap();
+            let (upstream, errors) = crate::upstream_exports::resolve_upstream_exports_report(
+                &base,
+                &tree,
+                session,
+                Some(&schemas),
+            )
+            .unwrap();
+            assert!(errors.is_empty(), "{errors:?}");
+            let judged = crate::parser::retained::JudgedFile::new(
+                parsed.parsed().clone(),
+                &schemas,
+                &context,
+                crate::upstream_exports::UpstreamTypeSource::Available(&upstream),
+            );
+            let findings = judged.report().inference_findings();
+            assert!(
+                findings[0]
+                    .detail()
+                    .to_string()
+                    .starts_with("function 'unrelated': return value"),
+                "{findings:?}"
+            );
+            assert!(findings.iter().skip(1).any(|finding| matches!(
+                finding.detail(),
+                crate::static_type::InferenceError::UntypeableUpstreamExport { .. }
+            )));
+            let rejection = judged.report().reported_rejection().expect(
+                "the report must find its owned upstream rejection after an unrelated finding",
+            );
+            assert!(matches!(
+                rejection.finding().detail(),
+                crate::static_type::InferenceError::UntypeableUpstreamExport { .. }
+            ));
+        });
+    }
+
+    #[test]
+    fn upstream_uncheckable_use_cannot_obtain_an_expansion_witness() {
+        let fixture = tempfile::tempdir().unwrap();
+        for directory in ["base", "up", "down", "down/child"] {
+            std::fs::create_dir(fixture.path().join(directory)).unwrap();
+        }
+        for (path, source) in [
+            ("base/exports.crn", "exports { x = 5 }\n"),
+            (
+                "up/main.crn",
+                "let base = upstream_state { source = '../base' }\n",
+            ),
+            ("up/exports.crn", "exports { x = base.x }\n"),
+            (
+                "down/upstream.crn",
+                "let up = upstream_state { source = '../up' }\n",
+            ),
+            (
+                "down/imports.crn",
+                "let child = use { source = './child' }\n",
+            ),
+            ("down/child/arguments.crn", "arguments { a: Int }\n"),
+            ("down/child/main.crn", "let internal = a\n"),
+        ] {
+            std::fs::write(fixture.path().join(path), source).unwrap();
+        }
+        let base = ResolvedPath::new(fixture.path().join("down")).unwrap();
+        let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let schemas = SchemaRegistry::new();
+        for used in [true, false] {
+            std::fs::write(
+                fixture.path().join("down/main.crn"),
+                if used {
+                    "let c = child { a = up.x }\n"
+                } else {
+                    "let c = child { a = 1 }\n"
+                },
+            )
+            .unwrap();
+            let parsed = crate::config_loader::parse_directory_for_metadata(
+                &base,
+                &context,
+                &Default::default(),
+                &schemas,
+            )
+            .unwrap();
+            crate::validation::deferred_types::with_session_for_test(&context, |session| {
+                let tree = crate::parser::AnalysisTree::try_from_file(parsed.parsed()).unwrap();
+                let (upstream, errors) = crate::upstream_exports::resolve_upstream_exports_report(
+                    &base,
+                    &tree,
+                    session,
+                    Some(&schemas),
+                )
+                .unwrap();
+                assert!(errors.is_empty(), "{errors:?}");
+                let result = resolve_modules_with_diagnostics(
+                    &parsed,
+                    &base,
+                    session,
+                    &schemas,
+                    &[],
+                    crate::upstream_exports::UpstreamTypeSource::Available(&upstream),
+                );
+                match result.into_validation(&mut crate::test_utils::conversion_validation::<
+                    std::convert::Infallible,
+                >()) {
+                    ModuleResolutionDiagnosticResult::Unowned { errors } if used => {
+                        assert_eq!(errors.len(), 1);
+                        let finding = errors[0]
+                            .expression_diagnostic()
+                            .expect("typed reference failure");
+                        assert_eq!(
+                            finding.detail().to_string(),
+                            "upstream_state 'up': export 'x' forwards 'base.x' from another upstream_state, so its type cannot be checked here. Declare its type in the upstream, for example 'x: Int = base.x'."
+                        );
+                        assert_eq!(finding.location().span().start_column(), 21);
+                        assert!(finding.location().file().path().ends_with("main.crn"));
+                        assert!(
+                            errors[0]
+                                .diagnostics_relative_to(&base.source_label())
+                                .is_empty(),
+                            "the expression report already owns publication"
+                        );
+                    }
+                    ModuleResolutionDiagnosticResult::Expanded { .. } if !used => {}
+                    _ => panic!("used={used}: wrong expansion outcome"),
+                }
+            });
+        }
+    }
 
     #[test]
     fn type_resolution_covers_nested_parser_context_in_parse_in_file() {
@@ -687,6 +962,7 @@ mod diagnostic_status_tests {
                 session,
                 &schemas,
                 &[],
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .into_validation(&mut crate::test_utils::conversion_validation::<
                 std::convert::Infallible,
@@ -836,22 +1112,30 @@ mod diagnostic_status_tests {
 /// caller cannot swap in a different parse at expansion time:
 ///
 /// ```compile_fail
-/// use std::path::Path;
 /// use carina_core::module_resolver::RefCheckedModuleGraph;
 /// use carina_core::parser::{ParsedFile, ProviderContext};
+/// use carina_core::paths::ResolvedPath;
 /// use carina_core::schema::SchemaRegistry;
+/// use carina_core::validation::deferred_types::TypeCheckSession;
 ///
-/// let mut first = ParsedFile::default();
-/// let mut second = ParsedFile::default();
 /// let config = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+/// let base_dir = ResolvedPath::new(".").unwrap();
+/// let first = carina_core::config_loader::parse_directory(&base_dir, &config).unwrap();
+/// let resolution = first.module_resolution_context();
+/// let mut first = first.into_parsed();
+/// let mut second = ParsedFile::default();
 /// let schemas = SchemaRegistry::new();
-/// let checked = RefCheckedModuleGraph::check(
-///     &mut first,
-///     Path::new("."),
-///     &config,
-///     &schemas,
-/// ).unwrap();
-/// checked.expand(&mut second).unwrap();
+/// TypeCheckSession::run(&config, |session| {
+///     let checked = RefCheckedModuleGraph::check(
+///         &mut first,
+///         &base_dir,
+///         session,
+///         &schemas,
+///         resolution,
+///         carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+///     ).unwrap();
+///     checked.expand(&mut second).unwrap();
+/// });
 /// ```
 pub(crate) struct RefCheckedModuleGraph<'parsed, 'cfg, E> {
     parsed: &'parsed mut crate::parser::File<E>,
@@ -1165,16 +1449,18 @@ impl<'cfg, P: TypeResolutionPolicy> ModuleResolver<'cfg, P> {
     >(
         &self,
         parsed: &mut crate::parser::File<E>,
+        upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
     ) -> Result<RefCheckWitness, ModuleError> {
         let imported_modules = self.resolved_module_signatures();
         lift_module_attribute_handles(parsed, &imported_modules);
-        crate::parser::retained::judge_configuration(
-            parsed,
-            self.schemas,
-            self.config(),
-            crate::upstream_exports::UpstreamTypeSource::Unavailable,
-        );
+        // Discovery rejects uncheckable references during judgement. Declared
+        // upstream types retain their ordinary post-expansion validation;
+        // they must not introduce new expansion-boundary failures.
+        crate::parser::retained::judge_configuration(parsed, self.schemas, self.config(), upstream);
         let report = parsed.expression_report();
+        if let Some(rejection) = report.reported_rejection() {
+            return Err(ModuleError::ReportedExpression(rejection));
+        }
         let first_error = match report.slot_admission() {
             Ok(report) => report.first_error(),
             Err(_) => report.first_inference_error(),
@@ -1270,7 +1556,10 @@ impl<'cfg, P: TypeResolutionPolicy> ModuleResolver<'cfg, P> {
                 let mut frame = frames.pop().expect("completed module import");
                 // This runs after all child imports have populated this scope,
                 // exactly as the recursive loader did.
-                let checked = self.validate_reference_types(&mut frame.parsed);
+                let checked = self.validate_reference_types(
+                    &mut frame.parsed,
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
+                );
                 self.resolving.remove(&frame.canonical);
                 self.restore_import_scope(frame.scope);
                 checked?;
@@ -1710,10 +1999,11 @@ impl<'parsed, 'cfg, E: crate::parser::ExportParamLike<ParserPlaceholder, Relativ
         config: &'cfg dyn crate::validation::deferred_types::ProviderTypeCheckContext,
         schemas: &'cfg SchemaRegistry,
         resolution: crate::config_loader::ModuleResolutionContext,
+        upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
     ) -> Result<Self, ModuleError> {
         let resolver =
             ModuleResolver::with_config_and_schemas(base_dir, config, schemas, resolution);
-        Self::check_with_resolver(parsed, resolver)
+        Self::check_with_resolver(parsed, resolver, upstream)
     }
 
     /// Bootstrap/editor variant that retains structural value checks while
@@ -1724,16 +2014,18 @@ impl<'parsed, 'cfg, E: crate::parser::ExportParamLike<ParserPlaceholder, Relativ
         config: &'cfg dyn crate::validation::deferred_types::ProviderTypeCheckContext,
         schemas: &'cfg SchemaRegistry,
         resolution: crate::config_loader::ModuleResolutionContext,
+        upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
     ) -> Result<Self, ModuleError> {
         let resolver = ModuleResolver::with_providerless_config_and_schemas(
             base_dir, config, schemas, resolution,
         );
-        Self::check_with_resolver(parsed, resolver)
+        Self::check_with_resolver(parsed, resolver, upstream)
     }
 
     fn check_with_resolver(
         parsed: &'parsed mut crate::parser::File<E>,
         mut resolver: ModuleResolver<'cfg, StrictTypeResolution>,
+        upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
     ) -> Result<Self, ModuleError> {
         StrictTypeResolution::resolve_file_type_exprs(parsed, resolver.session)?;
         let report = parsed.expression_report();
@@ -1749,9 +2041,11 @@ impl<'parsed, 'cfg, E: crate::parser::ExportParamLike<ParserPlaceholder, Relativ
             .map_err(|error| {
                 error.with_provider_type_warnings(resolver.provider_type_warnings())
             })?;
-        let root_witness = resolver.validate_reference_types(parsed).map_err(|error| {
-            error.with_provider_type_warnings(resolver.provider_type_warnings())
-        })?;
+        let root_witness = resolver
+            .validate_reference_types(parsed, upstream)
+            .map_err(|error| {
+                error.with_provider_type_warnings(resolver.provider_type_warnings())
+            })?;
         Ok(Self {
             parsed,
             resolver,
@@ -1804,7 +2098,10 @@ impl<'parsed, 'cfg, E: crate::parser::ExportParamLike<ParserPlaceholder, Relativ
         );
         resolver.source_overrides = overrides.clone();
         resolver.process_imports(&parsed.uses, &parsed.module_calls)?;
-        let root_witness = resolver.validate_reference_types(parsed)?;
+        let root_witness = resolver.validate_reference_types(
+            parsed,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        )?;
         Ok(Self {
             parsed,
             resolver,
@@ -1826,7 +2123,10 @@ impl<'parsed, 'cfg, E: crate::parser::ExportParamLike<ParserPlaceholder, Relativ
             );
         resolver.source_overrides = overrides.clone();
         resolver.process_imports(&parsed.uses, &parsed.module_calls)?;
-        let root_witness = resolver.validate_reference_types(parsed)?;
+        let root_witness = resolver.validate_reference_types(
+            parsed,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        )?;
         Ok(Self {
             parsed,
             resolver,
@@ -1936,7 +2236,7 @@ pub fn prepare_root_export_validation(
 ///
 /// let parsed = ParsedFile::default();
 /// let checks = TypeCheckSession::run(&ProviderContext::new(carina_core::EnvironmentSnapshot::empty()), |session| {
-///     resolve_modules_providerless(parsed, &ResolvedPath::new(".").unwrap(), session)
+///     resolve_modules_providerless(parsed, &ResolvedPath::new(".").unwrap(), session, carina_core::upstream_exports::UpstreamTypeSource::Unavailable)
 /// });
 /// checks.publish(&mut Vec::new());
 /// ```
@@ -1944,8 +2244,15 @@ pub fn resolve_modules_providerless(
     parsed: ParsedRootDirectory,
     base_dir: &ResolvedPath,
     session: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> Result<ModuleResolvedParsedFile, ModuleError> {
-    resolve_modules_with_providerless_config(parsed, base_dir, session, &SchemaRegistry::new())
+    resolve_modules_with_providerless_config(
+        parsed,
+        base_dir,
+        session,
+        &SchemaRegistry::new(),
+        upstream,
+    )
 }
 
 /// Resolve all modules in a parsed file with the given parser configuration.
@@ -1958,6 +2265,7 @@ pub fn resolve_modules_with_config<E: ResolveExportBindingPhase<ParserPlaceholde
     base_dir: &ResolvedPath,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &SchemaRegistry,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> Result<ModuleResolvedFile<E::Absolute>, ModuleError> {
     resolve_modules_with_config_and_overrides(
         parsed,
@@ -1965,6 +2273,7 @@ pub fn resolve_modules_with_config<E: ResolveExportBindingPhase<ParserPlaceholde
         config,
         schemas,
         &Default::default(),
+        upstream,
     )
 }
 
@@ -1979,13 +2288,15 @@ pub fn resolve_modules_with_config_and_overrides<
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &SchemaRegistry,
     overrides: &crate::config_loader::SourceOverrides,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> Result<ModuleResolvedFile<E::Absolute>, ModuleError> {
     let resolution = parsed.module_resolution_context();
     let mut parsed = parsed.into_parsed();
     let mut resolver =
         ModuleResolver::with_config_and_schemas(base_dir, config, schemas, resolution);
     resolver.source_overrides = overrides.clone();
-    let expanded = RefCheckedModuleGraph::check_with_resolver(&mut parsed, resolver)?.expand()?;
+    let expanded =
+        RefCheckedModuleGraph::check_with_resolver(&mut parsed, resolver, upstream)?.expand()?;
     ensure_expanded_root_graph(&expanded)?;
     finalize_deferred_for_bodies(expanded)
         .map(|graph| publish_authored_module_graph(graph, config.catalog()))
@@ -1998,6 +2309,7 @@ pub fn resolve_modules_with_providerless_config<E: ResolveExportBindingPhase<Par
     base_dir: &ResolvedPath,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &SchemaRegistry,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> Result<ModuleResolvedFile<E::Absolute>, ModuleError> {
     let resolution = parsed.module_resolution_context();
     let mut parsed = parsed.into_parsed();
@@ -2014,6 +2326,7 @@ pub fn resolve_modules_with_providerless_config<E: ResolveExportBindingPhase<Par
             config,
             schemas,
             resolution,
+            upstream,
         )?
         .expand()?;
         ensure_expanded_root_graph(&expanded)?;
@@ -2030,11 +2343,12 @@ pub fn resolve_module_template_with_config<E: ResolveExportBindingPhase<ParserPl
     base_dir: &ResolvedPath,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &SchemaRegistry,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> Result<ModuleResolvedFile<E::Absolute>, ModuleError> {
     let resolution = parsed.module_resolution_context();
     let mut parsed = parsed.into_parsed();
     let expanded =
-        RefCheckedModuleGraph::check(&mut parsed, base_dir, config, schemas, resolution)?
+        RefCheckedModuleGraph::check(&mut parsed, base_dir, config, schemas, resolution, upstream)?
             .expand()?;
     finalize_deferred_for_bodies(expanded)
         .map(|graph| publish_authored_module_graph(graph, config.catalog()))
@@ -2048,6 +2362,7 @@ pub fn resolve_module_template_with_providerless_config<
     base_dir: &ResolvedPath,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &SchemaRegistry,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> Result<ModuleResolvedFile<E::Absolute>, ModuleError> {
     let resolution = parsed.module_resolution_context();
     let mut parsed = parsed.into_parsed();
@@ -2064,6 +2379,7 @@ pub fn resolve_module_template_with_providerless_config<
             config,
             schemas,
             resolution,
+            upstream,
         )?
         .expand()?;
         finalize_deferred_for_bodies(expanded)
@@ -2136,6 +2452,7 @@ pub fn resolve_modules_with_diagnostics<E: ResolveExportBindingPhase<ParserPlace
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &SchemaRegistry,
     covered_findings: &[crate::validation::ModuleCallFinding],
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> ModuleResolutionReport<E::Absolute> {
     resolve_modules_with_diagnostics_and_overrides(
         parsed,
@@ -2144,6 +2461,7 @@ pub fn resolve_modules_with_diagnostics<E: ResolveExportBindingPhase<ParserPlace
         schemas,
         covered_findings,
         &Default::default(),
+        upstream,
     )
 }
 
@@ -2156,6 +2474,7 @@ pub fn resolve_modules_with_diagnostics_and_overrides<
     schemas: &SchemaRegistry,
     covered_findings: &[crate::validation::ModuleCallFinding],
     overrides: &crate::config_loader::SourceOverrides,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> ModuleResolutionReport<E::Absolute> {
     let mut resolver = ModuleResolver::with_constraint_reports(
         base_dir,
@@ -2164,7 +2483,12 @@ pub fn resolve_modules_with_diagnostics_and_overrides<
         parsed.module_resolution_context(),
     );
     resolver.source_overrides = overrides.clone();
-    resolve_modules_with_diagnostics_and_resolver(parsed.parsed(), resolver, covered_findings)
+    resolve_modules_with_diagnostics_and_resolver(
+        parsed.parsed(),
+        resolver,
+        covered_findings,
+        upstream,
+    )
 }
 
 /// Provider-value query result; this deliberately exposes no authored graph or
@@ -2184,6 +2508,7 @@ pub fn finalize_provider_metadata_with_module_overrides(
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &SchemaRegistry,
     overrides: &crate::config_loader::SourceOverrides,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> ProviderMetadataResolution {
     let report = resolve_modules_with_diagnostics_and_overrides(
         parsed,
@@ -2192,6 +2517,7 @@ pub fn finalize_provider_metadata_with_module_overrides(
         schemas,
         &[],
         overrides,
+        upstream,
     );
     match report.outcome {
         ModuleResolutionDiagnosticResult::Expanded { mut graph } => {
@@ -2220,6 +2546,7 @@ pub fn resolve_modules_with_providerless_diagnostics<
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &SchemaRegistry,
     covered_findings: &[crate::validation::ModuleCallFinding],
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> ModuleResolutionReport<E::Absolute> {
     let resolver = ModuleResolver::with_providerless_constraint_reports(
         base_dir,
@@ -2227,7 +2554,12 @@ pub fn resolve_modules_with_providerless_diagnostics<
         schemas,
         parsed.module_resolution_context(),
     );
-    resolve_modules_with_diagnostics_and_resolver(parsed.parsed(), resolver, covered_findings)
+    resolve_modules_with_diagnostics_and_resolver(
+        parsed.parsed(),
+        resolver,
+        covered_findings,
+        upstream,
+    )
 }
 
 fn resolve_modules_with_diagnostics_and_resolver<
@@ -2236,12 +2568,13 @@ fn resolve_modules_with_diagnostics_and_resolver<
     parsed: &crate::parser::File<E>,
     mut resolver: ModuleResolver<'_, StrictTypeResolution>,
     covered_findings: &[crate::validation::ModuleCallFinding],
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> ModuleResolutionReport<E::Absolute> {
     let mut graph = parsed.clone();
     let root = root_expansion_scope();
     let mut errors = resolver.process_imports_collecting(&graph.uses, &graph.module_calls);
     let mut contributions = Vec::new();
-    match resolver.validate_reference_types(&mut graph) {
+    match resolver.validate_reference_types(&mut graph, upstream) {
         Ok(root_witness) => {
             let (expanded, expansion_errors) = resolve_modules_with_resolver_collecting(
                 &graph,

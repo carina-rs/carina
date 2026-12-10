@@ -282,6 +282,7 @@ fn build_anonymous_deferred_for_plan() -> Plan {
                 carina_core::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                 &carina_core::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                 session,
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("resolve anonymous deferred-for target")
         },
@@ -435,6 +436,7 @@ fn snapshot_anonymous_loop_origin_effect_labels() {
                 carina_core::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                 &carina_core::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                 session,
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("resolve anonymous-loop fixture")
         },

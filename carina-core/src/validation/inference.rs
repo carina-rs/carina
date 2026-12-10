@@ -911,38 +911,37 @@ where
         .export_params
         .iter()
         .map(|parameter| {
-            let static_type = match parameter
-                .judgement()
-                .map(|expression| expression.type_projection())
-            {
-                Ok(crate::parser::retained::TypeProjection::NoProjection(_)) => {
-                    ExportStaticType::Inferred(StaticType::Unchecked(
-                        InferredUncheckedReason::NotInferable(NotInferableReason::ValueDependent {
-                            reason: "type unavailable for a conversion-carrying metadata query"
-                                .into(),
-                        }),
-                    ))
-                }
+            // An annotation requires judgement evidence, but not a value type
+            // projection. Handle values keep their existing boundary check.
+            let static_type = match parameter.judgement() {
                 Err(missing) => ExportStaticType::Inferred(StaticType::Unchecked(
                     InferredUncheckedReason::InferenceFailed(missing.clone().into()),
                 )),
-                Ok(crate::parser::retained::TypeProjection::Available(_)) => {
-                    match (&parameter.static_type, &parameter.value) {
-                        (
-                            Some(type_expr @ (TypeExpr::Ref(_) | TypeExpr::DottedUnresolved(_))),
-                            _,
-                        ) => ExportStaticType::Declared(type_expr.clone()),
-                        (_, Some(crate::parser::BoundaryExpression::Handle(handle))) => {
-                            ExportStaticType::Inferred(StaticType::Known(TypeExpr::Ref(
-                                handle.resource_type().clone(),
-                            )))
-                        }
-                        (Some(type_expr), _) => ExportStaticType::Declared(type_expr.clone()),
-                        (None, value) => match value {
-                            None => ExportStaticType::Inferred(StaticType::Unchecked(
+                Ok(expression) => match (&parameter.static_type, &parameter.value) {
+                    (Some(type_expr @ (TypeExpr::Ref(_) | TypeExpr::DottedUnresolved(_))), _) => {
+                        ExportStaticType::Declared(type_expr.clone())
+                    }
+                    (_, Some(crate::parser::BoundaryExpression::Handle(handle))) => {
+                        ExportStaticType::Inferred(StaticType::Known(TypeExpr::Ref(
+                            handle.resource_type().clone(),
+                        )))
+                    }
+                    (Some(type_expr), _) => ExportStaticType::Declared(type_expr.clone()),
+                    (None, value) => match expression.type_projection() {
+                        crate::parser::retained::TypeProjection::NoProjection(_) => {
+                            ExportStaticType::Inferred(StaticType::Unchecked(
                                 InferredUncheckedReason::NotInferable(
-                                    NotInferableReason::MissingValue,
+                                    NotInferableReason::ValueDependent {
+                                        reason:
+                                            "type unavailable for a conversion-carrying metadata query"
+                                                .into(),
+                                    },
                                 ),
+                            ))
+                        }
+                        crate::parser::retained::TypeProjection::Available(_) => match value {
+                            None => ExportStaticType::Inferred(StaticType::Unchecked(
+                                InferredUncheckedReason::NotInferable(NotInferableReason::MissingValue),
                             )),
                             Some(crate::parser::BoundaryExpression::Value(_value)) => {
                                 let inferred = parameter
@@ -969,19 +968,17 @@ where
                                             InferenceError::UnknownType { reason },
                                         ),
                                     )),
-                                    Err(issue) => ExportStaticType::Inferred(
-                                        StaticType::Unchecked(issue.into()),
-                                    ),
+                                    Err(issue) => {
+                                        ExportStaticType::Inferred(StaticType::Unchecked(issue.into()))
+                                    }
                                 }
                             }
                             Some(crate::parser::BoundaryExpression::Handle(_handle)) => {
-                                unreachable!(
-                                    "handle expressions are classified before value inference"
-                                )
+                                unreachable!("handle expressions are classified before value inference")
                             }
                         },
-                    }
-                }
+                    },
+                },
             };
             let value = parameter
                 .value
@@ -2480,6 +2477,7 @@ export 'annotated_value': inferred resource handle mock.test.Record cannot cross
                     &path,
                     session,
                     &schemas_with_vpc(),
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
             })
             .unwrap();

@@ -50,9 +50,8 @@ use crate::schema::{
     SchemaRegistry, Shape, TypeError, TypeIdentity,
 };
 use crate::static_type::{
-    ConsumerExportStaticType, ConsumerInferredUncheckedReason, ConsumerResolvedType,
-    ConsumerStaticType, ExportStaticType, StaticType, StaticTypeResolutionError,
-    UnnameableInConsumer,
+    ConsumerExportStaticType, ConsumerResolvedType, ConsumerStaticType, ExportStaticType,
+    StaticType, StaticTypeResolutionError, UnnameableInConsumer,
 };
 
 /// Lift a module-boundary [`TypeExpr`] into the schema type system.
@@ -1270,7 +1269,7 @@ fn reference_value_mismatch<B: BindingAddress>(
                 ) => Some(BindingResolutionError::CustomType(reason)),
             }
         }
-        RefType::Unchecked => None,
+        RefType::InvalidUpstreamExport(_) | RefType::Unchecked => None,
         RefType::UnknownBinding { binding, attribute } => {
             let reference = if attribute.is_empty() {
                 binding
@@ -3180,6 +3179,9 @@ pub fn check_deferred_access_type<B: BindingAddress>(
     // silently skipped by a copied `InferenceBinding` predicate.
     if let GenericValue::Deferred(crate::resource::DeferredValue::ResourceRef { path }) = value {
         return match binding_index.postfix_ref_type(path) {
+            RefType::InvalidUpstreamExport(error) => Err(DeferredAccessTypeError::InvalidAccess {
+                error: inference::InferenceError::UntypeableUpstreamExport { error },
+            }),
             RefType::Typed(source) => match source.is_assignable_to_sink(expected, binding_index) {
                 Ok(()) => Ok(()),
                 Err(RefTypeAssignabilityError::Unchecked(reason)) => {
@@ -3246,6 +3248,7 @@ fn check_inferred_assignment<P: PlaceholderKind, B: BindingAddress>(
         }
         Err(crate::static_type::InferenceIssue::Failed(
             error @ (inference::InferenceError::InsideSecret { .. }
+            | inference::InferenceError::UntypeableUpstreamExport { .. }
             | inference::InferenceError::SecretAssignmentMismatch { .. }
             | inference::InferenceError::InvalidIntegerArithmeticOperand { .. }
             | inference::InferenceError::HeterogeneousCollection { .. }
@@ -3811,7 +3814,7 @@ fn check_resource_reference<B: BindingAddress>(
     let finding = |kind| ReferenceFinding::new(&context.location, kind);
     let source = match context.bindings.ref_type(reference) {
         RefType::Typed(source) => source,
-        RefType::Unchecked => return None,
+        RefType::InvalidUpstreamExport(_) | RefType::Unchecked => return None,
         RefType::UnknownBinding { .. } => {
             return Some(finding(ReferenceFindingKind::UnknownBinding(
                 SecretDiagnosticError::Public(format!(
@@ -4464,7 +4467,9 @@ fn composition_ref_error_kind<B: BindingAddress>(
             UnknownReferencePolicy::Report => Some(ModuleCallRefErrorKind::UnknownAttribute(error)),
             UnknownReferencePolicy::Defer => None,
         },
-        RefType::Unchecked | RefType::UnknownBinding { .. } => None,
+        RefType::InvalidUpstreamExport(_) | RefType::Unchecked | RefType::UnknownBinding { .. } => {
+            None
+        }
     }
 }
 
@@ -6721,6 +6726,7 @@ fn validate_for_iterable_operand(
         }
         Err(crate::static_type::InferenceIssue::Failed(
             inference::InferenceError::UnknownType { .. }
+            | inference::InferenceError::UntypeableUpstreamExport { .. }
             | inference::InferenceError::SchemaResolution { .. }
             | inference::InferenceError::TypeResolution { .. }
             | inference::InferenceError::UnknownBinding { .. }
@@ -7012,7 +7018,10 @@ fn check_attribute_param_ref<B: BindingAddress>(
                 SecretDiagnosticError::Public(error),
             )));
         }
-        RefType::UnknownAttribute(_) | RefType::Unchecked | RefType::UnknownBinding { .. } => {}
+        RefType::UnknownAttribute(_)
+        | RefType::InvalidUpstreamExport(_)
+        | RefType::Unchecked
+        | RefType::UnknownBinding { .. } => {}
     }
 }
 
@@ -7301,7 +7310,10 @@ fn check_export_ref<B: BindingAddress>(
                 SecretDiagnosticError::Public(error),
             )));
         }
-        RefType::UnknownAttribute(_) | RefType::Unchecked | RefType::UnknownBinding { .. } => {}
+        RefType::UnknownAttribute(_)
+        | RefType::InvalidUpstreamExport(_)
+        | RefType::Unchecked
+        | RefType::UnknownBinding { .. } => {}
     }
 }
 
@@ -7832,9 +7844,10 @@ pub(crate) fn check_ref_type_for_handle_sink(
                 Err(HandleSinkError::reference_for_handle(expected, &actual))
             }
         }
-        RefType::Unchecked | RefType::UnknownBinding { .. } | RefType::UnknownAttribute(_) => {
-            Ok(false)
-        }
+        RefType::InvalidUpstreamExport(_)
+        | RefType::Unchecked
+        | RefType::UnknownBinding { .. }
+        | RefType::UnknownAttribute(_) => Ok(false),
     }
 }
 
@@ -8518,32 +8531,30 @@ pub fn resolve_file_type_exprs_best_effort<
 pub fn resolve_export_static_type_for_consumer(
     static_type: ExportStaticType,
     config: &ProviderContext,
-) -> Result<ConsumerExportStaticType, crate::static_type::InferenceError> {
-    let resolved = match static_type {
-        ExportStaticType::Declared(type_expr) => {
-            ConsumerExportStaticType::Declared(resolve_consumer_static_type(&type_expr, config))
-        }
+) -> Result<crate::upstream_exports::UpstreamExportType, crate::static_type::InferenceError> {
+    use crate::upstream_exports::{UntypeableExportReason, UpstreamExportType};
+
+    Ok(match static_type {
+        ExportStaticType::Declared(type_expr) => UpstreamExportType::Static(
+            ConsumerExportStaticType::Declared(resolve_consumer_static_type(&type_expr, config)),
+        ),
         ExportStaticType::Inferred(StaticType::Known(type_expr)) => {
-            let resolved = match resolve_consumer_static_type(&type_expr, config) {
-                StaticType::Known(resolved) => StaticType::Known(resolved),
-                StaticType::Unchecked(reason) => StaticType::Unchecked(
-                    ConsumerInferredUncheckedReason::UnnameableInConsumer(reason),
-                ),
-            };
-            ConsumerExportStaticType::Inferred(resolved)
+            match resolve_consumer_static_type(&type_expr, config) {
+                StaticType::Known(resolved) => {
+                    UpstreamExportType::Static(ConsumerExportStaticType::Inferred(resolved))
+                }
+                StaticType::Unchecked(reason) => {
+                    UpstreamExportType::Uncheckable(UntypeableExportReason::Unnameable(reason))
+                }
+            }
         }
         ExportStaticType::Inferred(StaticType::Unchecked(
             crate::static_type::InferredUncheckedReason::NotInferable(reason),
-        )) => ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::NotInferable(reason),
-        )),
+        )) => UpstreamExportType::Uncheckable(UntypeableExportReason::NotInferable(reason)),
         ExportStaticType::Inferred(StaticType::Unchecked(
             crate::static_type::InferredUncheckedReason::InferenceFailed(error),
-        )) => {
-            return Err(error);
-        }
-    };
-    Ok(resolved)
+        )) => return Err(error),
+    })
 }
 
 /// Return whether a merged configuration directory is a module definition.

@@ -390,6 +390,7 @@ fn module_instances_retain_substituted_judgements() {
             &path,
             session,
             &SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
     })
     .unwrap();
@@ -626,6 +627,7 @@ fn module_directive_findings_reach_root_resource_resolution_once() {
                 &path,
                 session,
                 &schemas,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .unwrap();
             let findings = resource_directive_findings(&file.parser_binding_metadata);
@@ -674,6 +676,7 @@ fn deferred_directive_consumes_judged_iterable_type() {
             &path,
             session,
             &schemas,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
     })
     .unwrap();
@@ -778,6 +781,7 @@ fn authored_expression_module_argument_substitution_cannot_erase_fallback() {
             &path,
             session,
             &SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
     });
     assert!(
@@ -1072,8 +1076,7 @@ fn consumer_resolution_is_distinct_from_parser_types_and_rejects_inference_failu
         ArgumentParameter, InferredExportParam, ResourceTypePath, ValidationBlock,
     };
     use crate::static_type::{
-        ConsumerExportStaticType, ConsumerInferredUncheckedReason, ExportStaticType,
-        InferenceError, InferredUncheckedReason, StaticType,
+        ExportStaticType, InferenceError, InferredUncheckedReason, StaticType,
     };
 
     let unknown = TypeExpr::DottedUnresolved(ResourceTypePath::new("missing", "Thing"));
@@ -1164,9 +1167,9 @@ fn consumer_resolution_is_distinct_from_parser_types_and_rejects_inference_failu
 
     assert!(matches!(
         resolved.next().expect("resolved inferred export"),
-        Ok(ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::UnnameableInConsumer(reason)
-        ))) if reason.original() == &unknown
+        Ok(crate::upstream_exports::UpstreamExportType::Uncheckable(
+            crate::upstream_exports::UntypeableExportReason::Unnameable(reason)
+        )) if reason.original() == &unknown
     ));
     assert_eq!(
         resolved.next().expect("resolved failed export"),
@@ -3581,6 +3584,7 @@ mock.test.Consumer { name = shared }
             &crate::paths::ResolvedPath::new(fixture.path()).unwrap(),
             session,
             &schemas,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .expect("expand nested module")
     });
@@ -12039,6 +12043,7 @@ fn module_argument_interpolation_cannot_bypass_substitution() {
                 &path,
                 session,
                 &SchemaRegistry::new(),
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
         });
     assert!(
@@ -12074,6 +12079,7 @@ fn instances_retain_each_authored_location() {
             &path,
             session,
             &SchemaRegistry::new(),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
         )
     })
     .unwrap();

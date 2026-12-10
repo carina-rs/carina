@@ -39,7 +39,7 @@ pub use diagnostics::{
 mod element_tests;
 mod elements;
 pub use dependencies::{UnexpandedDependencies, UnexpandedDependencyOperand};
-pub(crate) use elements::{AccessLocations, AccessProvenance};
+pub(crate) use elements::{AccessLocations, AccessProvenance, DeclaredProviderKinds};
 pub use elements::{
     AttributeKeyLocation, ConfigurationBlock, DeclarationAnnotation, DeclarationRecord,
     ReferenceLocations, ReferenceProvenance, SyntaxInventory,

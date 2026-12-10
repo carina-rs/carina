@@ -829,12 +829,20 @@ impl DiagnosticRun<'_> {
         result: &mut MergedParseResult,
         tree: &carina_core::parser::AnalysisTree<'_>,
         base_path: &carina_core::paths::ResolvedPath,
-        upstream_exports: &carina_core::upstream_exports::UpstreamExports,
+        upstream_types: carina_core::upstream_exports::UpstreamTypeSource<'_>,
         source_overrides: &carina_core::config_loader::SourceOverrides,
         conversion_validation: &mut carina_core::validation::ConversionValidation<
             super::OrdinaryDiagnostic,
         >,
     ) {
+        let empty_exports = Default::default();
+        let upstream_exports = match &upstream_types {
+            carina_core::upstream_exports::UpstreamTypeSource::Available(exports) => *exports,
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable
+            | carina_core::upstream_exports::UpstreamTypeSource::DiscoveryUnavailable(_) => {
+                &empty_exports
+            }
+        };
         let covered_findings = match carina_core::validation::check_module_calls_from_analysis(
             tree,
             base_path,
@@ -866,6 +874,7 @@ impl DiagnosticRun<'_> {
                 &self.schemas,
                 &covered_findings,
                 source_overrides,
+                upstream_types,
             );
         let module_resolution = match module_resolution.into_validation(conversion_validation) {
             carina_core::module_resolver::ModuleResolutionDiagnosticResult::Expanded {
@@ -915,7 +924,7 @@ impl DiagnosticRun<'_> {
                         &mut result,
                         &tree,
                         base_path,
-                        &exports,
+                        carina_core::upstream_exports::UpstreamTypeSource::Available(&exports),
                         &overrides,
                         &mut carina_core::test_utils::conversion_validation(),
                     ),
@@ -1066,6 +1075,7 @@ impl DiagnosticRun<'_> {
             self.provider_context,
             &self.schemas,
             overrides,
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
         ) {
             carina_core::module_resolver::ProviderMetadataResolution::Expanded(result) => {
                 return result.err();
@@ -1189,9 +1199,9 @@ impl DiagnosticRun<'_> {
             }
         }
         macro_rules! render_references {
-            ($check:ident) => {
+            ($check:ident, $surface:expr) => {
                 diagnostics.extend(
-                    carina_core::upstream_exports::$check(tree, exports)
+                    carina_core::upstream_exports::$check(tree, $surface)
                         .iter()
                         .filter_map(|finding| {
                             render_merged(
@@ -1204,10 +1214,15 @@ impl DiagnosticRun<'_> {
                 );
             };
         }
-        render_references!(check_upstream_state_untyped_field_references);
-        render_references!(check_upstream_state_for_iterable_shapes);
-        render_references!(check_upstream_state_attribute_access_shape_fallbacks);
-        render_references!(check_upstream_state_subscript_shapes);
+        render_references!(check_upstream_state_untyped_field_references, exports);
+        let reference_types =
+            carina_core::upstream_exports::UpstreamReferenceTypes::for_analysis(tree, exports);
+        render_references!(check_upstream_state_for_iterable_shapes, &reference_types);
+        render_references!(
+            check_upstream_state_attribute_access_shape_fallbacks,
+            &reference_types
+        );
+        render_references!(check_upstream_state_subscript_shapes, &reference_types);
         diagnostics
     }
 

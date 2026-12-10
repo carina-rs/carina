@@ -1218,6 +1218,7 @@ fn deferred_for_projection_evaluates_nested_env_from_the_caller_snapshot() {
                 &crate::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                 session,
                 &schemas,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("fixture crosses module resolution")
             .into_expanded(&schemas, &context)
@@ -1326,6 +1327,7 @@ where
                 &crate::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                 session,
                 &crate::schema::SchemaRegistry::new(),
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("deferred fixture crosses the module-resolution seam")
         },
@@ -5832,6 +5834,7 @@ fn resolve_provider_attributes_with_remote_uses_sibling_user_functions() {
                 &crate::paths::ResolvedPath::new(tmp.path()).unwrap(),
                 session,
                 &crate::schema::SchemaRegistry::new(),
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("provider config crosses the module-resolution seam")
         },
@@ -5895,6 +5898,7 @@ fn resolve_provider_attributes_with_remote_preserves_function_call_line() {
                 &crate::paths::ResolvedPath::new(tmp.path()).unwrap(),
                 session,
                 &crate::schema::SchemaRegistry::new(),
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("provider config crosses the module-resolution seam")
         },
@@ -16076,6 +16080,7 @@ fn bare_identifier_iterable_is_reported_as_undefined_not_string() {
                 crate::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                 &crate::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                 session,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect_err("finalization must reject the bare undefined iterable")
         },
@@ -17333,6 +17338,7 @@ fn parse_directory_preserves_module_arg_dotted_string_literal() {
                 parsed,
                 &crate::paths::ResolvedPath::new(tmp.path()).unwrap(),
                 session,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("module expansion must succeed")
         },

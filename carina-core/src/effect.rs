@@ -1303,6 +1303,7 @@ impl ResolvedMovePairs {
     ///     parser::ProviderContext,
     ///     paths::ResolvedPath,
     ///     schema::SchemaRegistry,
+    ///     upstream_exports::UpstreamTypeSource,
     /// };
     /// let project = tempfile::tempdir().unwrap();
     /// std::fs::write(project.path().join("main.crn"), "").unwrap();
@@ -1311,7 +1312,7 @@ impl ResolvedMovePairs {
     /// let parsed = parse_directory(&project_dir, &config).unwrap();
     /// let checks = carina_core::validation::deferred_types::TypeCheckSession::run(
     ///     &config,
-    ///     |session| resolve_modules_providerless(parsed, &project_dir, session)
+    ///     |session| resolve_modules_providerless(parsed, &project_dir, session, UpstreamTypeSource::Unavailable)
     ///         .unwrap()
     ///         .into_expanded(&SchemaRegistry::new(), session.catalog())
     ///         .unwrap(),

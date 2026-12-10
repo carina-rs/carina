@@ -244,6 +244,7 @@ pub(crate) fn composition_declaration_fixture() -> carina_core::parser::Declarat
             &project,
             session,
             &schemas,
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .unwrap()
         .compositions

@@ -16,11 +16,10 @@ use carina_core::schema::{
     AssignmentSink, CompiledAttributeType as AttributeType, EffectiveType, SchemaRegistry, Shape,
     TypeIdentity, TypeInSchema,
 };
-use carina_core::static_type::{
-    ConsumerExportStaticType, ConsumerInferredUncheckedReason, NotInferableReason, StaticType,
-    UnnameableInConsumer,
+use carina_core::static_type::{ConsumerExportStaticType, StaticType, UnnameableInConsumer};
+use carina_core::upstream_exports::{
+    UntypeableExportReason, UpstreamExportEntry, UpstreamExportType,
 };
-use carina_core::upstream_exports::{UpstreamExportEntry, UpstreamExportType};
 
 use crate::enclosing_block::SchemaSelector;
 
@@ -52,8 +51,7 @@ fn upstream_source_search_roots(
 enum UpstreamCompletionStaticType<'a> {
     Known(&'a TypeExpr),
     DeclaredUnnameable(&'a UnnameableInConsumer),
-    InferredUnnameable(&'a UnnameableInConsumer),
-    NotInferable(&'a NotInferableReason),
+    Uncheckable(&'a UntypeableExportReason),
     InferenceNotRun,
 }
 
@@ -105,18 +103,15 @@ fn structural_type_for_completion(entry: &UpstreamExportEntry) -> UpstreamComple
         UpstreamExportType::Static(ConsumerExportStaticType::Declared(StaticType::Known(
             resolved,
         )))
-        | UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Known(
-            resolved,
-        ))) => UpstreamCompletionStaticType::Known(resolved.type_expr()),
+        | UpstreamExportType::Static(ConsumerExportStaticType::Inferred(resolved)) => {
+            UpstreamCompletionStaticType::Known(resolved.type_expr())
+        }
         UpstreamExportType::Static(ConsumerExportStaticType::Declared(StaticType::Unchecked(
             reason,
         ))) => UpstreamCompletionStaticType::DeclaredUnnameable(reason),
-        UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::UnnameableInConsumer(reason),
-        ))) => UpstreamCompletionStaticType::InferredUnnameable(reason),
-        UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::NotInferable(reason),
-        ))) => UpstreamCompletionStaticType::NotInferable(reason),
+        UpstreamExportType::Uncheckable(reason) => {
+            UpstreamCompletionStaticType::Uncheckable(reason)
+        }
         UpstreamExportType::InferenceNotRun => UpstreamCompletionStaticType::InferenceNotRun,
     }
 }
@@ -125,16 +120,15 @@ impl<'a> UpstreamCompletionStaticType<'a> {
     fn structural_type(self) -> Option<StructuralTypeForCompletion<&'a TypeExpr>> {
         match self {
             Self::Known(type_expr) => Some(StructuralTypeForCompletion::Known(type_expr)),
-            Self::DeclaredUnnameable(reason) | Self::InferredUnnameable(reason) => {
+            Self::DeclaredUnnameable(reason) => {
                 Some(StructuralTypeForCompletion::Unnameable(reason.original()))
             }
-            Self::NotInferable(_reason) => None,
-            Self::InferenceNotRun => None,
+            Self::Uncheckable(_) | Self::InferenceNotRun => None,
         }
     }
 
-    /// Unnameable types are unchecked at the consumer boundary, so they are
-    /// eligible completion candidates without comparing their authored form.
+    /// Declared unnameable types retain their unchecked consumer policy.
+    /// Every uncheckable inferred export is rejected at the reference boundary.
     fn is_candidate_for_target(
         self,
         target: AssignmentSink<'_, carina_core::schema::Compiled>,
@@ -145,13 +139,12 @@ impl<'a> UpstreamCompletionStaticType<'a> {
             Self::Known(type_expr) => {
                 type_expr_source_is_assignable_to(type_expr, target, schemas, provider_ctx)
             }
-            Self::DeclaredUnnameable(_reason) | Self::InferredUnnameable(_reason) => true,
-            Self::NotInferable(_reason) => false,
-            Self::InferenceNotRun => false,
+            Self::DeclaredUnnameable(_reason) => true,
+            Self::Uncheckable(_) | Self::InferenceNotRun => false,
         }
     }
 
-    fn dot_detail(self, binding: &str) -> String {
+    fn dot_detail(self, binding: &str, consumer: DslSource<'_>) -> String {
         match self {
             Self::Known(type_expr) => {
                 format!("export from upstream_state `{binding}`: {type_expr}")
@@ -162,14 +155,20 @@ impl<'a> UpstreamCompletionStaticType<'a> {
                 reason.original(),
                 reason.resolution_error(),
             ),
-            Self::InferredUnnameable(reason) => format!(
+            Self::Uncheckable(UntypeableExportReason::Unnameable(reason)) => format!(
                 "export from upstream_state `{binding}`: {} \
                  (inferred type unavailable in consumer: {})",
                 reason.original(),
                 reason.resolution_error(),
             ),
-            Self::NotInferable(reason) => {
+            Self::Uncheckable(UntypeableExportReason::NotInferable(reason)) => {
                 format!("export from upstream_state `{binding}` (type not inferable: {reason})")
+            }
+            Self::Uncheckable(reason) => {
+                let reason = reason.resolve_for_consumer(|provider| {
+                    consumer_declares_provider(consumer, provider)
+                });
+                format!("export from upstream_state `{binding}` (type unavailable: {reason})")
             }
             Self::InferenceNotRun => format!("export from upstream_state `{binding}`"),
         }
@@ -178,6 +177,7 @@ impl<'a> UpstreamCompletionStaticType<'a> {
     fn reference_detail(
         self,
         binding: &str,
+        consumer: DslSource<'_>,
         format_type: impl FnOnce(&TypeExpr) -> String,
     ) -> String {
         match self {
@@ -191,18 +191,45 @@ impl<'a> UpstreamCompletionStaticType<'a> {
                 reason.original(),
                 reason.resolution_error(),
             ),
-            Self::InferredUnnameable(reason) => format!(
+            Self::Uncheckable(UntypeableExportReason::Unnameable(reason)) => format!(
                 "export from upstream_state `{binding}` ({}; \
                  inferred type unavailable in consumer: {})",
                 reason.original(),
                 reason.resolution_error(),
             ),
-            Self::NotInferable(reason) => {
+            Self::Uncheckable(UntypeableExportReason::NotInferable(reason)) => {
                 format!("export from upstream_state `{binding}` (type not inferable: {reason})")
+            }
+            Self::Uncheckable(reason) => {
+                let reason = reason.resolve_for_consumer(|provider| {
+                    consumer_declares_provider(consumer, provider)
+                });
+                format!("export from upstream_state `{binding}` (type unavailable: {reason})")
             }
             Self::InferenceNotRun => format!("export from upstream_state `{binding}`"),
         }
     }
+}
+
+/// Read declarations even when the edited expression cannot be parsed. Keep
+/// files lexically separate so comments and strings cannot declare providers.
+fn consumer_declares_provider(source: DslSource<'_>, provider: &str) -> bool {
+    source.file_texts().any(|text| {
+        let lexed = crate::lex::lex(text);
+        let code = lexed
+            .lines()
+            .iter()
+            .map(|line| line.masked_code().as_str().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace('{', " { ")
+            .replace('}', " } ")
+            .replace('=', " = ");
+        let tokens = code.split_whitespace().collect::<Vec<_>>();
+        tokens
+            .windows(3)
+            .any(|tokens| tokens == ["provider", provider, "{"])
+    })
 }
 
 /// Resolve authored declarations with the available schema evidence, then
@@ -608,7 +635,7 @@ impl CompletionProvider {
                     completions.push(CompletionItem {
                         label: full_ref.clone(),
                         kind: Some(CompletionItemKind::REFERENCE),
-                        detail: Some(completion_type.reference_detail(binding, |type_expr| {
+                        detail: Some(completion_type.reference_detail(binding, src, |type_expr| {
                             self.format_type_expr(type_expr)
                         })),
                         text_edit: Some(tower_lsp::lsp_types::CompletionTextEdit::Edit(TextEdit {
@@ -1512,9 +1539,9 @@ impl CompletionProvider {
     pub(super) fn upstream_state_dot_completions(
         &self,
         binding: &str,
-        partial: &str,
         source: &str,
-        position: Position,
+        text: &str,
+        range: Range,
         base_path: Option<&carina_core::paths::ResolvedPath>,
         provider_ctx: &dyn carina_core::validation::deferred_types::ProviderTypeCheckContext,
     ) -> Vec<CompletionItem> {
@@ -1524,17 +1551,8 @@ impl CompletionProvider {
             return Vec::new();
         };
 
-        // Replace just `<partial>` (the characters after the dot), so
-        // accepting a suggestion slots into the existing `<binding>.` prefix
-        // instead of duplicating it.
-        let partial_chars = crate::position::char_len(partial);
-        let range = Range {
-            start: Position {
-                line: position.line,
-                character: position.character.saturating_sub(partial_chars),
-            },
-            end: position,
-        };
+        let mut source_storage = DslSourceStorage::default();
+        let consumer = DslSource::resolve_directory(text, base_path, &mut source_storage);
 
         // Render the export's declared `TypeExpr` into the detail when it
         // exists so the user can see `map(aws_account_id)` at the popup
@@ -1546,7 +1564,7 @@ impl CompletionProvider {
             .map(|(key, entry)| CompletionItem {
                 label: key.clone(),
                 kind: Some(CompletionItemKind::FIELD),
-                detail: Some(structural_type_for_completion(entry).dot_detail(binding)),
+                detail: Some(structural_type_for_completion(entry).dot_detail(binding, consumer)),
                 text_edit: Some(tower_lsp::lsp_types::CompletionTextEdit::Edit(TextEdit {
                     range,
                     new_text: key.clone(),
@@ -1948,11 +1966,9 @@ impl CompletionProvider {
                 items.push(CompletionItem {
                     label: full_ref.clone(),
                     kind: Some(CompletionItemKind::REFERENCE),
-                    detail: Some(
-                        completion_type.reference_detail(binding, |type_expr| {
-                            self.format_type_expr(type_expr)
-                        }),
-                    ),
+                    detail: Some(completion_type.reference_detail(binding, src, |type_expr| {
+                        self.format_type_expr(type_expr)
+                    })),
                     insert_text: Some(full_ref),
                     ..Default::default()
                 });
@@ -2937,9 +2953,9 @@ mod return_type_fits_tests {
             carina_core::static_type::ExportStaticType::Declared(TypeExpr::DottedUnresolved(
                 carina_core::parser::ResourceTypePath::new("awscc", "ec2.VpcId"),
             ));
-        let Ok(carina_core::static_type::ConsumerExportStaticType::Declared(
+        let Ok(UpstreamExportType::Static(ConsumerExportStaticType::Declared(
             StaticType::Unchecked(reason),
-        )) = carina_core::validation::resolve_export_static_type_for_consumer(
+        ))) = carina_core::validation::resolve_export_static_type_for_consumer(
             declared,
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         )
@@ -2950,25 +2966,53 @@ mod return_type_fits_tests {
     }
 
     #[test]
+    fn upstream_completion_slot_excludes_consumer_unnameable_inferred_export() {
+        let export = UpstreamExportEntry {
+            static_type: UpstreamExportType::Uncheckable(
+                carina_core::upstream_exports::UntypeableExportReason::Unnameable(
+                    unnameable_reason(),
+                ),
+            ),
+            value: None,
+        };
+        let target = carina_core::validation::lift_type_expr(&TypeExpr::String).unwrap();
+        let schemas = SchemaRegistry::new();
+        let context =
+            carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+        carina_core::validation::deferred_types::with_session_for_test(&context, |session| {
+            assert!(
+                !structural_type_for_completion(&export).is_candidate_for_target(
+                    target.assignment_sink(&session.catalog().custom_types),
+                    &schemas,
+                    session,
+                ),
+                "up.id must not be offered for a slot: {export:?}"
+            );
+        });
+    }
+
+    #[test]
     fn unnameable_completion_details_include_resolution_error() {
         let reason = unnameable_reason();
         let declared = UpstreamCompletionStaticType::DeclaredUnnameable(&reason);
-        let inferred = UpstreamCompletionStaticType::InferredUnnameable(&reason);
+        let inferred_reason = UntypeableExportReason::Unnameable(reason.clone());
+        let inferred = UpstreamCompletionStaticType::Uncheckable(&inferred_reason);
+        let consumer = DslSource::BufferOnly("");
 
         assert_eq!(
-            declared.dot_detail("up"),
+            declared.dot_detail("up", consumer),
             "export from upstream_state `up`: awscc.ec2.VpcId (declared type unavailable in consumer: unknown custom type 'awscc.ec2.VpcId')",
         );
         assert_eq!(
-            inferred.dot_detail("up"),
+            inferred.dot_detail("up", consumer),
             "export from upstream_state `up`: awscc.ec2.VpcId (inferred type unavailable in consumer: unknown custom type 'awscc.ec2.VpcId')",
         );
         assert_eq!(
-            declared.reference_detail("up", ToString::to_string),
+            declared.reference_detail("up", consumer, ToString::to_string),
             "export from upstream_state `up` (awscc.ec2.VpcId; declared type unavailable in consumer: unknown custom type 'awscc.ec2.VpcId')",
         );
         assert_eq!(
-            inferred.reference_detail("up", ToString::to_string),
+            inferred.reference_detail("up", consumer, ToString::to_string),
             "export from upstream_state `up` (awscc.ec2.VpcId; inferred type unavailable in consumer: unknown custom type 'awscc.ec2.VpcId')",
         );
     }

@@ -858,6 +858,7 @@ fn binding_identity_collision_fixture() -> BindingIdentityCollisionFixture {
                 parsed,
                 &crate::paths::ResolvedPath::new(&directory).unwrap(),
                 session,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("multi-file collision fixture crosses root expansion")
         },

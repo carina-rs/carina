@@ -982,16 +982,14 @@ impl<B: BindingAddress> SourceReference<'_, B> {
 }
 
 impl<'s, B: BindingAddress> AuthoredCursor<'s, B> {
-    pub(crate) fn resource_slot_rejection(
-        &self,
-    ) -> Option<&crate::validation::inference::InferenceError> {
+    pub(crate) fn owned_rejection(&self) -> Option<super::judgement::OwnedRejection<'_>> {
         match &self.kind {
             CursorKind::Authored(usage) | CursorKind::CoveredBy(usage) => {
-                usage.node().judgement().resource_slot_rejection()
+                usage.node().judgement().owned_rejection()
             }
             CursorKind::Projected(ProjectionAuthority::Validation(projection)) => {
                 match &projection.source {
-                    ValidationSource::Judged(source) => source.resource_slot_rejection(),
+                    ValidationSource::Judged(source) => source.owned_rejection(),
                     ValidationSource::Checked(_) => None,
                 }
             }

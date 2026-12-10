@@ -1093,24 +1093,33 @@ fn all_module_publication_paths_retain_authored_rule_authority() {
             let graph =
                 crate::validation::deferred_types::with_session_for_test(&context, |session| {
                     match entry {
-                        0 => resolve_modules_with_config(parsed.clone(), &base, session, &schemas),
+                        0 => resolve_modules_with_config(
+                            parsed.clone(),
+                            &base,
+                            session,
+                            &schemas,
+                            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+                        ),
                         1 => resolve_modules_with_providerless_config(
                             parsed.clone(),
                             &base,
                             session,
                             &schemas,
+                            crate::upstream_exports::UpstreamTypeSource::Unavailable,
                         ),
                         2 => resolve_module_template_with_config(
                             parsed.clone(),
                             &base,
                             session,
                             &schemas,
+                            crate::upstream_exports::UpstreamTypeSource::Unavailable,
                         ),
                         3 => resolve_module_template_with_providerless_config(
                             parsed.clone(),
                             &base,
                             session,
                             &schemas,
+                            crate::upstream_exports::UpstreamTypeSource::Unavailable,
                         ),
                         4 => resolve_upstream_modules_with_config(
                             parsed.clone(),

@@ -520,6 +520,11 @@ entry whose declared or inferred type is a resource handle is rejected. Export
 an ID, ARN, or another resource attribute value instead; no handle is written
 to state.
 
+The consumer checks each export it uses against the export's type. If an
+unannotated export forwards another `upstream_state` value or comes from a
+provider the consumer does not declare, its type cannot be checked there, and
+using it is a validation error. Annotate the export in the upstream to fix it.
+
 `source` is required and resolved relative to the enclosing `.crn` file's directory. The upstream directory must contain a valid Carina configuration (one or more `.crn` files — no filename is privileged) with an `exports` block that publishes the values consumers need.
 
 ## State CLI commands
