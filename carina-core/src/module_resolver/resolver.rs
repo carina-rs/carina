@@ -1112,22 +1112,30 @@ mod diagnostic_status_tests {
 /// caller cannot swap in a different parse at expansion time:
 ///
 /// ```compile_fail
-/// use std::path::Path;
 /// use carina_core::module_resolver::RefCheckedModuleGraph;
 /// use carina_core::parser::{ParsedFile, ProviderContext};
+/// use carina_core::paths::ResolvedPath;
 /// use carina_core::schema::SchemaRegistry;
+/// use carina_core::validation::deferred_types::TypeCheckSession;
 ///
-/// let mut first = ParsedFile::default();
-/// let mut second = ParsedFile::default();
 /// let config = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+/// let base_dir = ResolvedPath::new(".").unwrap();
+/// let first = carina_core::config_loader::parse_directory(&base_dir, &config).unwrap();
+/// let resolution = first.module_resolution_context();
+/// let mut first = first.into_parsed();
+/// let mut second = ParsedFile::default();
 /// let schemas = SchemaRegistry::new();
-/// let checked = RefCheckedModuleGraph::check(
-///     &mut first,
-///     Path::new("."),
-///     &config,
-///     &schemas,
-/// ).unwrap();
-/// checked.expand(&mut second).unwrap();
+/// TypeCheckSession::run(&config, |session| {
+///     let checked = RefCheckedModuleGraph::check(
+///         &mut first,
+///         &base_dir,
+///         session,
+///         &schemas,
+///         resolution,
+///         carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+///     ).unwrap();
+///     checked.expand(&mut second).unwrap();
+/// });
 /// ```
 pub(crate) struct RefCheckedModuleGraph<'parsed, 'cfg, E> {
     parsed: &'parsed mut crate::parser::File<E>,
