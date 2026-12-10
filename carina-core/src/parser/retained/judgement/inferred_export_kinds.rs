@@ -70,16 +70,7 @@ impl Kind {
             AttrTypeKind::List { element_type, .. } => {
                 Self::List(Box::new(Self::schema(element_type)?))
             }
-            AttrTypeKind::Map { value, .. } => {
-                Self::schema(value)?;
-                Self::Object
-            }
-            AttrTypeKind::Struct { fields, .. } => {
-                for field in fields.iter() {
-                    Self::schema(&field.field_type)?;
-                }
-                Self::Object
-            }
+            AttrTypeKind::Map { .. } | AttrTypeKind::Struct { .. } => Self::Object,
             AttrTypeKind::Enum { .. }
             | AttrTypeKind::Union(_)
             | AttrTypeKind::Ref(_)
@@ -156,7 +147,10 @@ impl ExactInferredKind {
         Kind::schema(source.kind_declaration()?).map(Self)
     }
 
-    fn declaration(ty: &TypeExpr, config: &crate::parser::ProviderContext) -> Option<Self> {
+    pub(super) fn declaration(
+        ty: &TypeExpr,
+        config: &crate::parser::ProviderContext,
+    ) -> Option<Self> {
         let resolved = crate::validation::resolve_type_expr(ty, config).ok()?;
         let declaration = crate::validation::lift_type_expr(&resolved)?;
         Kind::schema(&declaration).map(Self)
@@ -182,7 +176,11 @@ impl ExactInferredKind {
                 _ => return None,
             }),
             ExprKind::Parameter(ty) | ExprKind::LoopSlot(ty) => Self::declaration(ty, config)?,
-            // Stringification has an exact result even when its operand is an enum.
+            ExprKind::Interpolation {
+                single_reference: true,
+            } => result.exact_kind.clone()?,
+            // Only inference's passthrough retains a sole reference's evidence.
+            // Literal text or multiple parts construct a new String.
             ExprKind::Interpolation { .. } | ExprKind::EmptyInterpolation => {
                 Self(Kind::String { made: true })
             }

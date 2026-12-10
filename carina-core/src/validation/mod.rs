@@ -9432,6 +9432,7 @@ impl std::error::Error for ModuleCallFinding {
             ModuleCallFindingMessage::ValueType { error, .. }
                 if error.inferred_reference_location().is_some() =>
             {
+                // Display already renders the located error; a source would repeat it.
                 None
             }
             ModuleCallFindingMessage::TypeResolution(error) => Some(error.detail()),

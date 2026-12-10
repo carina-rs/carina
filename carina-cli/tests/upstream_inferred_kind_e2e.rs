@@ -266,6 +266,20 @@ fn check(id: &str) {
 
 macro_rules! matrix_tests { ($($id:ident;)*) => { $(#[test] fn $id() { check(stringify!($id)); })* }; }
 matrix_tests! {
+    r1_selected_field_keeps_child_kind;
+    r1_selected_subscript_keeps_child_kind;
+    r1_access_coalesced_field_no_kind;
+    r1_access_coalesced_string_subscript_no_kind;
+    r1_access_coalesced_list_subscript_no_kind;
+    r1_single_reference_identity_passthrough;
+    r1_single_reference_schema_string_not_made;
+    r1_single_reference_inexact_no_kind;
+    r1_multiple_reference_interpolation_made;
+    r1_schema_struct_enum_is_object;
+    r1_schema_map_enum_is_object;
+    r1_module_declared_identity;
+    r1_module_declared_reference;
+    r1_module_unannotated_made_string;
     k01_s1_misfit;
     k01_s2_misfit;
     k01_s3_misfit;
@@ -516,6 +530,42 @@ matrix_tests! {
     no_exact_function_promise;
     coalesce_mixed_string_provenance;
     if_mixed_string_provenance;
+}
+
+#[test]
+fn r1_unresolved_sink_annotation_is_reported_once() {
+    let fixture = Fixture::new(&support::unresolved_sink_case());
+    let report = validate_diagnostics_with_factories(
+        &ResolvedPath::new(&fixture.down).unwrap(),
+        LoadedProviderFactory::for_test(schema::factories()),
+        Default::default(),
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_carina"))
+        .current_dir(&fixture.down)
+        .env("NO_COLOR", "1")
+        .env_remove("CLICOLOR_FORCE")
+        .args(["validate", "--json"])
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    for json in [&report.json, &json] {
+        assert_eq!(json["status"], "error", "{json:#}");
+        let errors = json["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{json:#}");
+        assert_eq!(
+            errors[0]["message"], "export 'y': unknown custom type 'bad.Type'",
+            "{json:#}"
+        );
+        assert_eq!(
+            errors[0]["location"]["range"],
+            serde_json::json!({
+                "start": { "line": 1, "column": 14 },
+                "end": { "line": 1, "column": 22 },
+            }),
+            "{json:#}"
+        );
+    }
+    assert!(!output.status.success());
 }
 
 #[test]

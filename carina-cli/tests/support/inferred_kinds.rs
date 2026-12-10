@@ -9,6 +9,7 @@ pub struct Case {
     pub parameter: String,
     pub expected: Option<String>,
     pub custom: bool,
+    pub files: Vec<(&'static str, &'static str)>,
 }
 
 pub struct Fixture {
@@ -39,6 +40,11 @@ impl Fixture {
         )
         .unwrap();
         fs::write(down.join("main.crn"), &case.source).unwrap();
+        for (path, source) in &case.files {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, source).unwrap();
+        }
         let body = if case.parameter == "Int" {
             "mock.iam.Role { role_name = 'child' max_session_duration = a }"
         } else {
@@ -96,11 +102,33 @@ fn site(site: &str, slot: &str, ty: &str, fallback: &str) -> String {
 pub fn extend_schemas(
     mut schemas: Vec<carina_core::schema::ValidatedResourceSchema>,
 ) -> Vec<carina_core::schema::ValidatedResourceSchema> {
-    use carina_core::schema::{AttributeSchema, AttributeType, ResourceSchema, StructField};
+    use carina_core::schema::{
+        AttributeSchema, AttributeType, ResourceSchema, StructField, TypeIdentity,
+    };
+    let choice = || {
+        AttributeType::enum_(
+            TypeIdentity::from_dotted("mock.KindSource.Choice"),
+            Some(vec!["repo".into()]),
+            Vec::new(),
+            None,
+            None,
+        )
+    };
     schemas.push(
         ResourceSchema::new("KindSource")
             .with_def("Text", AttributeType::string())
             .attribute(AttributeSchema::optional("ref_text", AttributeType::ref_("Text")).build())
+            .attribute(
+                AttributeSchema::optional(
+                    "enum_payload",
+                    AttributeType::struct_(
+                        "EnumPayload",
+                        vec![StructField::optional("choice", choice()).build()],
+                    ),
+                )
+                .build(),
+            )
+            .attribute(AttributeSchema::optional("enum_map", AttributeType::map(choice())).build())
             .attribute(
                 AttributeSchema::optional(
                     "payload",
@@ -223,6 +251,7 @@ pub fn cases() -> Vec<Case> {
                 parameter: ty.into(),
                 expected: Some(message),
                 custom: false,
+                files: Vec::new(),
             });
         }
         for s in ["s1", "s2", "s3", "s4", "s7_left", "s7_right", "s8"] {
@@ -233,6 +262,7 @@ pub fn cases() -> Vec<Case> {
                 parameter: fitting.into(),
                 expected: None,
                 custom: false,
+                files: Vec::new(),
             });
         }
         for s in ["s5", "s6"] {
@@ -254,6 +284,7 @@ pub fn cases() -> Vec<Case> {
                 parameter: "Int".into(),
                 expected,
                 custom: false,
+                files: Vec::new(),
             });
         }
     }
@@ -298,6 +329,7 @@ pub fn cases() -> Vec<Case> {
                     parameter: ty.into(),
                     expected: Some(message),
                     custom,
+                    files: Vec::new(),
                 });
             }
         }
@@ -430,6 +462,7 @@ pub fn cases() -> Vec<Case> {
             parameter: parameter.into(),
             expected: None,
             custom,
+            files: Vec::new(),
         });
     }
     for (id, upstream, source, expected, custom) in [
@@ -488,6 +521,7 @@ pub fn cases() -> Vec<Case> {
             parameter: "Int".into(),
             expected,
             custom,
+            files: Vec::new(),
         });
     }
     for s in ["s2", "s4"] {
@@ -505,6 +539,7 @@ pub fn cases() -> Vec<Case> {
                 "{context}expected 'dev' | 'prod', got resource reference"
             )),
             custom: false,
+            files: Vec::new(),
         });
     }
     for (identity, ty, slot, custom) in [
@@ -525,6 +560,7 @@ pub fn cases() -> Vec<Case> {
                 parameter: ty.into(),
                 expected: None,
                 custom,
+                files: Vec::new(),
             });
         }
     }
@@ -545,7 +581,7 @@ pub fn cases() -> Vec<Case> {
             "schema_union_has_no_kind",
             "let r = mock.KindSource { payload = { choice = 'v' } }\nexports { x = r.payload }",
             "exports { y: Int = up.x }",
-            None,
+            Some(assignment("export 'y': ", "y", "Int", "object")),
         ),
         (
             "list_of_enum_has_no_kind",
@@ -563,7 +599,7 @@ pub fn cases() -> Vec<Case> {
             "interpolation_always_string",
             "let selected = mock.actions.OidcSubject.ClaimKey.repo\nexports { x = \"${selected}\" }",
             "exports { y: Int = up.x }",
-            Some(assignment("export 'y': ", "y", "Int", "String")),
+            None,
         ),
         (
             "function_result_exact",
@@ -585,6 +621,7 @@ pub fn cases() -> Vec<Case> {
             parameter: "String".into(),
             expected,
             custom: true,
+            files: Vec::new(),
         });
     }
     cases.push(Case {
@@ -594,6 +631,7 @@ pub fn cases() -> Vec<Case> {
         parameter: "String".into(),
         expected: Some("function 'f': parameter 'v' is declared as String, but its argument comes from upstream export 'up.x', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type.".into()),
         custom: true,
+                files: Vec::new(),
     });
     // S7's resource attributes also exercise coalesce beneath the schema walk.
     // Keep the annotated-export coalesce rows above as separate coverage.
@@ -631,6 +669,7 @@ pub fn cases() -> Vec<Case> {
         })
         .collect();
     cases.extend(resource_coalesces);
+    cases.extend(round_one_cases());
     for case in &mut cases {
         // Source-less builtin mocks do not publish a named annotation catalog.
         // Native factories exercise the production CLI reporter with that catalog.
@@ -642,6 +681,130 @@ pub fn cases() -> Vec<Case> {
         }
     }
     cases
+}
+
+fn round_one_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    for (name, value, access, fallback) in [
+        ("field", "{ x = 'v' }", "m.x", "{ x = 's' }"),
+        ("string_subscript", "{ x = 'v' }", "m['x']", "{ x = 's' }"),
+        ("list_subscript", "['v']", "m[0]", "['s']"),
+    ] {
+        cases.push(Case {
+            id: format!("r1_access_coalesced_{name}_no_kind"),
+            upstream: format!("exports {{ x = {value} }}\n"),
+            source: format!(
+                "let m = up.x ?? {fallback}\nmock.example.consumer {{ plain = {access} }}\n"
+            ),
+            parameter: "String".into(),
+            expected: None,
+            custom: false,
+            files: Vec::new(),
+        });
+    }
+    for (id, upstream, source, expected) in [
+        (
+            "r1_selected_field_keeps_child_kind",
+            "let m = { value = 5 }\nexports { x = m.value }",
+            "mock.example.consumer { plain = up.x }",
+            Some(assignment("", "plain", "String", "Int")),
+        ),
+        (
+            "r1_selected_subscript_keeps_child_kind",
+            "let m = [5]\nexports { x = m[0] }",
+            "mock.example.consumer { plain = up.x }",
+            Some(assignment("", "plain", "String", "Int")),
+        ),
+        (
+            "r1_single_reference_identity_passthrough",
+            "let r = mock.test.reference { name = 'u' key = 'k-1' }\nexports { x = \"${r.key}\" }",
+            "mock.test.reference { name = 'd' key = up.x }",
+            None,
+        ),
+        (
+            "r1_single_reference_schema_string_not_made",
+            "let r = mock.test.resource { name = 'u' }\nexports { x = \"${r.name}\" }",
+            "mock.test.reference { name = 'd' key = up.x }",
+            None,
+        ),
+        (
+            "r1_single_reference_inexact_no_kind",
+            "let r = mock.KindSource { ref_text = 'v' }\nexports { x = \"${r.ref_text}\" }",
+            "exports { y: Int = up.x }",
+            None,
+        ),
+        (
+            "r1_multiple_reference_interpolation_made",
+            "let r = mock.test.reference { name = 'u' key = 'k-1' }\nexports { x = \"${r.key}${r.key}\" }",
+            "mock.test.reference { name = 'd' key = up.x }",
+            Some(assignment("", "key", "mock.keys.Key.Reference", "String")),
+        ),
+        (
+            "r1_schema_struct_enum_is_object",
+            "let r = mock.KindSource { enum_payload = { choice = mock.KindSource.Choice.repo } }\nexports { x = r.enum_payload }",
+            "exports { y: Int = up.x }",
+            Some(assignment("export 'y': ", "y", "Int", "object")),
+        ),
+        (
+            "r1_schema_map_enum_is_object",
+            "let r = mock.KindSource { enum_map = { a = mock.KindSource.Choice.repo } }\nexports { x = r.enum_map }",
+            "exports { y: Int = up.x }",
+            Some(assignment("export 'y': ", "y", "Int", "object")),
+        ),
+    ] {
+        cases.push(Case {
+            id: id.into(),
+            upstream: upstream.into(),
+            source: format!("{source}\n"),
+            parameter: "String".into(),
+            expected,
+            custom: upstream.contains("mock.KindSource"),
+            files: Vec::new(),
+        });
+    }
+    for (id, module, source, expected) in [
+        (
+            "r1_module_declared_identity",
+            "arguments { x: String }\nattributes { arn: mock.Name = \"arn:${x}\" }\n",
+            "mock.Sink { attr = up.x }",
+            None,
+        ),
+        (
+            "r1_module_declared_reference",
+            "arguments { x: String }\nattributes { arn: mock.keys.Key.Reference = \"arn:${x}\" }\n",
+            "mock.test.reference { name = 'd' key = up.x }",
+            None,
+        ),
+        (
+            "r1_module_unannotated_made_string",
+            "arguments { x: String }\nattributes { arn = \"arn:${x}\" }\n",
+            "mock.Sink { attr = up.x }",
+            Some(assignment("", "attr", "mock.Name", "String")),
+        ),
+    ] {
+        cases.push(Case {
+            id: id.into(),
+            upstream: "let module = use { source = './module' }\nlet m = module { x = 'id' }\nexports { x = m.arn }\n".into(),
+            source: format!("{source}\n"),
+            parameter: "String".into(),
+            expected,
+            custom: true,
+            files: vec![("up/module/main.crn", module)],
+        });
+    }
+    cases
+}
+
+pub fn unresolved_sink_case() -> Case {
+    Case {
+        id: "r1_unresolved_sink_annotation".into(),
+        upstream: "exports { x = 's' }\n".into(),
+        source: "exports { y: bad.Type = up.x }\n".into(),
+        parameter: "String".into(),
+        expected: None,
+        custom: false,
+        files: Vec::new(),
+    }
 }
 
 pub fn split_misfit_expectations(file: &std::path::Path) -> Vec<serde_json::Value> {

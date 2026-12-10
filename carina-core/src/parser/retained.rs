@@ -3784,6 +3784,7 @@ mod judgement {
     pub struct JudgedExprData {
         exact_kind: Option<ExactInferredKind>,
         inferred_reference: Option<InferredKindReference>,
+        module_output_declaration: Option<crate::static_type::ConsumerStaticType>,
         iterable_shape_owner: IterableShapeOwner,
         slot_type_origin: SlotTypeOrigin,
         diagnostic_scope: DiagnosticScope,
@@ -3827,6 +3828,7 @@ mod judgement {
         fn eq(&self, other: &Self) -> bool {
             self.exact_kind == other.exact_kind
                 && self.inferred_reference == other.inferred_reference
+                && self.module_output_declaration == other.module_output_declaration
                 && self.iterable_shape_owner == other.iterable_shape_owner
                 && self.slot_type_origin == other.slot_type_origin
                 && self.diagnostic_scope == other.diagnostic_scope
@@ -4147,7 +4149,23 @@ mod judgement {
                 };
             }
         }
+        fn apply_module_output_declaration(&mut self) {
+            if let Some(declaration) = &self.module_output_declaration {
+                let kind = if self.failed() {
+                    None
+                } else {
+                    declaration.known().and_then(|ty| {
+                        self.authority
+                            .as_deref()
+                            .and_then(|config| ExactInferredKind::declaration(ty, config))
+                    })
+                };
+                self.data_mut().exact_kind = kind;
+            }
+        }
         fn inherit_output_materialization(&mut self, previous: &JudgedExpr) {
+            self.data_mut().module_output_declaration = previous.module_output_declaration.clone();
+            self.apply_module_output_declaration();
             // Refresh carries an already-judged output fact. It neither
             // classifies a value nor constructs a new value-knowledge proof.
             if previous.concrete()
@@ -4855,10 +4873,11 @@ mod judgement {
                 Some(destination) => reference
                     .kind
                     .admission_to_schema(destination.declaration()),
-                None => reference
-                    .kind
-                    .admission_to_type(sink, config)
-                    .map_err(|error| InferenceError::TypeResolution { error })?,
+                None => match reference.kind.admission_to_type(sink, config) {
+                    Ok(admission) => admission,
+                    // The annotation owns an unresolved destination's diagnostic.
+                    Err(_) => return Ok(mode.value_check()),
+                },
             };
             match admission {
                 KindAdmission::Fits => return Ok(mode.value_check()),
@@ -5916,6 +5935,25 @@ mod judgement {
                         .cloned();
                     match evidence {
                         Ok(mut expression) => {
+                            expression.data_mut().module_output_declaration = file
+                                .compositions
+                                .iter()
+                                .filter(|_| {
+                                    matches!(
+                                        declaration.detail().annotation(),
+                                        crate::parser::DeclarationAnnotation::Authored(_)
+                                    )
+                                })
+                                .filter(|composition| composition.binding.as_ref() == Some(binding))
+                                .find_map(|composition| {
+                                    composition
+                                        .signature
+                                        .attributes
+                                        .get(declaration.detail().name())
+                                        .and_then(|attribute| attribute.declared_type())
+                                        .cloned()
+                                });
+                            expression.apply_module_output_declaration();
                             let _resolved = file
                                 .compositions
                                 .iter()
@@ -6591,6 +6629,39 @@ mod judgement {
         Body {
             function: Arc<(ExpressionInstance, String)>,
         },
+    }
+
+    // Only a selected child supplies evidence for the value after an access.
+    enum AccessResult<'a> {
+        Selected(&'a JudgedExpr),
+        Opaque(&'a JudgedExprData),
+        Derived(InferredExpr),
+    }
+
+    impl AccessResult<'_> {
+        fn into_inferred(self) -> InferredExpr {
+            let (mut result, child) = match self {
+                Self::Selected(child) => (InferredExpr::from(child), Some(child)),
+                Self::Derived(result) => (result, None),
+                Self::Opaque(base) => {
+                    let mut result = declared(base.static_type().cloned(), base.concrete());
+                    let data = result.data_mut();
+                    data.judgement = base.judgement.clone();
+                    data.authority = base.authority.clone();
+                    data.diagnostic_scope = base.diagnostic_scope;
+                    data.boundary_owner = base.boundary_owner.clone();
+                    data.iterable_shape_owner = base.iterable_shape_owner;
+                    data.slot_type_origin = base.slot_type_origin;
+                    // The base's alternatives and fields describe its container,
+                    // not the unproven value reached through this suffix.
+                    (result, None)
+                }
+            };
+            let data = result.data_mut();
+            data.exact_kind = child.and_then(|child| child.exact_kind.clone());
+            data.inferred_reference = child.and_then(|child| child.inferred_reference.clone());
+            result
+        }
     }
 
     struct Judge<'a, B: BindingAddress> {
@@ -7610,28 +7681,30 @@ mod judgement {
             step: Option<&PathSegment>,
             binding: &str,
         ) -> InferredExpr {
+            self.access_result(base, step, binding).into_inferred()
+        }
+
+        fn access_result<'b>(
+            &self,
+            base: &'b JudgedExprData,
+            step: Option<&PathSegment>,
+            binding: &str,
+        ) -> AccessResult<'b> {
             if base.inferred_reference.is_some() && !base.failed() {
                 // No field/index proof is supplied for inferred exports. Keep
                 // main's suffix policy rather than reuse the export root kind.
-                let mut result = InferredExpr {
-                    data: Arc::new(base.clone()),
-                };
-                result.data_mut().exact_kind = None;
-                result.data_mut().inferred_reference = None;
-                return result;
+                return AccessResult::Opaque(base);
             }
             if base.is_value_dependent()
                 || base.failed()
                 || matches!(base.judgement, ExprJudgement::AuthorityUnavailable(_))
                 || base.is_enum_identifier()
             {
-                return InferredExpr {
-                    data: Arc::new(base.clone()),
-                };
+                return AccessResult::Opaque(base);
             }
             let Some(step) = step else {
                 if let Some(member) = &base.member {
-                    return InferredExpr::from(member.as_ref());
+                    return AccessResult::Selected(member.as_ref());
                 }
                 let candidates: Vec<_> = base
                     .elements
@@ -7640,7 +7713,7 @@ mod judgement {
                     .cloned()
                     .collect();
                 let Some(first) = candidates.first() else {
-                    return incomplete("dynamic access element");
+                    return AccessResult::Derived(incomplete("dynamic access element"));
                 };
                 let ty = first.static_type();
                 if ty.is_err()
@@ -7648,9 +7721,11 @@ mod judgement {
                         .iter()
                         .any(|candidate| candidate.static_type() != ty)
                 {
-                    return value_dependent("dynamic access depends on the selected element");
+                    return AccessResult::Derived(value_dependent(
+                        "dynamic access depends on the selected element",
+                    ));
                 }
-                return alternatives(ty.cloned(), &candidates);
+                return AccessResult::Derived(alternatives(ty.cloned(), &candidates));
             };
             let shape = base.value_shape();
             let selected = match shape {
@@ -7698,7 +7773,7 @@ mod judgement {
                 },
             };
             if let Some(selected) = selected {
-                return InferredExpr::from(selected);
+                return AccessResult::Selected(selected);
             }
             let ty = match shape {
                 Some(ValueShape::KeyedGroup) => Err(InferenceError::InvalidAccess {
@@ -7737,7 +7812,7 @@ mod judgement {
             ) {
                 result.set_kind(InferredKind::Reference);
             }
-            result
+            AccessResult::Derived(result)
         }
 
         fn head_for_handle(
@@ -9304,6 +9379,7 @@ mod judgement {
             data: Arc::new(JudgedExprData {
                 exact_kind: None,
                 inferred_reference: None,
+                module_output_declaration: None,
                 iterable_shape_owner: IterableShapeOwner::Expression,
                 slot_type_origin: SlotTypeOrigin::Ordinary,
                 diagnostic_scope: DiagnosticScope::Public,
