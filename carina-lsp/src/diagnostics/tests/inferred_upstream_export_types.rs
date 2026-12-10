@@ -8,7 +8,7 @@ use carina_provider_mock::{ConfiguredBuiltinMock, MockScope};
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range};
 
 #[path = "../../../../carina-cli/tests/support/conversion_factory.rs"]
-mod enum_schema;
+pub(super) mod enum_schema;
 
 fn case_diagnostics(case: &str) -> (Vec<Diagnostic>, serde_json::Value) {
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -125,7 +125,7 @@ fn assert_warning_cli_parity(case: &str, message: &str) {
 }
 
 #[test]
-fn inferred_consumer_sites_match_main_acceptance() {
+fn inferred_struct_and_list_struct_consumer_sites_match_acceptance() {
     assert_cli_acceptance_parity("inferred_consumer_sites");
 }
 
@@ -169,11 +169,8 @@ fn inferred_operator_keeps_main_messages_and_locations() {
 }
 
 #[test]
-fn inferred_function_parameter_matches_main_error() {
-    assert_cli_parity(
-        "function_inferred_string_to_string",
-        "function 'f': parameter 'x' is declared as String, but its argument comes from upstream export 'up.raw', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type.",
-    );
+fn inferred_schema_scalar_function_parameter_matches_acceptance() {
+    assert_cli_acceptance_parity("function_inferred_string_to_string");
 }
 
 #[test]

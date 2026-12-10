@@ -586,6 +586,10 @@ fn extend_module_resolution_errors(
             errors.extend([AppError::AnalysisInvariant(error.clone())]);
             continue;
         }
+        if let Some(finding) = residual.unreported_expression_diagnostic() {
+            errors.extend([AppError::ExpressionType(Box::new(finding.clone()))]);
+            continue;
+        }
         errors.extend([AppError::ModuleResolution(Box::new(
             crate::error::ModuleResolutionFailure::new(residual, base_dir.clone()),
         ))]);
@@ -1096,7 +1100,7 @@ fn validate_and_resolve_configuration<'s>(
         };
         carina_core::validation::check_module_calls(carina_core::validation::ModuleCallCheckInput {
             authored: parsed.parsed(),
-            semantic: Some(parsed.parsed()),
+            semantic: Some(binding_configuration.parsed()),
             base_dir: Some(base_dir),
             imported_signatures: &imported_module_signatures,
             provider_context: enriched_context,

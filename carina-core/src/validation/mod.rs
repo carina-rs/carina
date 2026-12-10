@@ -3249,6 +3249,7 @@ fn check_inferred_assignment<P: PlaceholderKind, B: BindingAddress>(
         Err(crate::static_type::InferenceIssue::Failed(
             error @ (inference::InferenceError::InsideSecret { .. }
             | inference::InferenceError::UntypeableUpstreamExport { .. }
+            | inference::InferenceError::InferredUpstreamKind { .. }
             | inference::InferenceError::SecretAssignmentMismatch { .. }
             | inference::InferenceError::InvalidIntegerArithmeticOperand { .. }
             | inference::InferenceError::HeterogeneousCollection { .. }
@@ -6727,6 +6728,7 @@ fn validate_for_iterable_operand(
         Err(crate::static_type::InferenceIssue::Failed(
             inference::InferenceError::UnknownType { .. }
             | inference::InferenceError::UntypeableUpstreamExport { .. }
+            | inference::InferenceError::InferredUpstreamKind { .. }
             | inference::InferenceError::SchemaResolution { .. }
             | inference::InferenceError::TypeResolution { .. }
             | inference::InferenceError::UnknownBinding { .. }
@@ -8541,7 +8543,7 @@ pub fn resolve_export_static_type_for_consumer(
         ExportStaticType::Inferred(StaticType::Known(type_expr)) => {
             match resolve_consumer_static_type(&type_expr, config) {
                 StaticType::Known(resolved) => {
-                    UpstreamExportType::Static(ConsumerExportStaticType::Inferred(resolved))
+                    UpstreamExportType::Static(ConsumerExportStaticType::Inferred(resolved.into()))
                 }
                 StaticType::Unchecked(reason) => {
                     UpstreamExportType::Uncheckable(UntypeableExportReason::Unnameable(reason))
@@ -9115,7 +9117,8 @@ impl std::fmt::Display for ModuleCallFindingMessage {
                 error,
             } => write!(
                 formatter,
-                "module call '{call_label}': argument '{argument}': {error}"
+                "module call '{call_label}': argument '{argument}': {}",
+                error.at_assignment(argument)
             ),
             Self::HandleSink {
                 call_label,
@@ -9214,6 +9217,13 @@ impl ModuleCallFinding {
             owners: vec![owner],
             anchor: ModuleCallFindingAnchor::new(
                 match &message {
+                    ModuleCallFindingMessage::ValueType { error, .. }
+                        if error.inferred_reference_location().is_some() =>
+                    {
+                        error
+                            .inferred_reference_location()
+                            .expect("kind error carries its source")
+                    }
                     ModuleCallFindingMessage::ValueType { argument, .. }
                     | ModuleCallFindingMessage::HandleSink { argument, .. }
                     | ModuleCallFindingMessage::BindingUse { argument, .. } => call
@@ -9405,6 +9415,11 @@ impl ModuleCallFinding {
 
 impl std::fmt::Display for ModuleCallFinding {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let ModuleCallFindingMessage::ValueType { error, .. } = &self.message
+            && let Some(location) = error.inferred_reference_location()
+        {
+            return crate::parser::Located::new(location.clone(), &self.message).fmt(formatter);
+        }
         let source_file = crate::utils::normalize_source_path(self.anchor.source_file.path());
         write!(
             formatter,
@@ -9418,6 +9433,11 @@ impl std::fmt::Display for ModuleCallFinding {
 impl std::error::Error for ModuleCallFinding {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.message {
+            ModuleCallFindingMessage::ValueType { error, .. }
+                if error.inferred_reference_location().is_some() =>
+            {
+                None
+            }
             ModuleCallFindingMessage::TypeResolution(error) => Some(error.detail()),
             ModuleCallFindingMessage::AttributeReference(error) => Some(error.as_ref()),
             ModuleCallFindingMessage::UnknownArgument {
@@ -10516,8 +10536,10 @@ fn module_use_anchor(import: &crate::parser::UseStatement) -> ModuleCallFindingA
     ModuleCallFindingAnchor::new(import.declaration_location().clone())
 }
 
-fn module_call_label(call: &ModuleCall) -> String {
-    crate::resource::CompositionCall::<RelativeBindingName>::display_label_for_module_call(call)
+pub(crate) fn module_call_label<B: BindingAddress>(
+    call: &ModuleCall<ParserPlaceholder, B>,
+) -> String {
+    crate::resource::CompositionCall::<B>::display_label_for_module_call(call)
 }
 
 fn module_call_value_is_context_free(value: &Value) -> bool {
@@ -10653,7 +10675,7 @@ pub fn check_module_calls_from_analysis(
     check_module_calls_with_overrides(
         ModuleCallCheckInput {
             authored: parsed,
-            semantic: Some(parsed),
+            semantic: Some(judged.parsed()),
             base_dir: Some(base),
             imported_signatures: &signatures,
             provider_context,

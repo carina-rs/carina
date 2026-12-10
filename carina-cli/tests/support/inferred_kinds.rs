@@ -1,0 +1,683 @@
+//! Directory fixtures and the issue #4655 admission matrix, shared with LSP.
+use std::{fs, path::PathBuf};
+
+#[derive(Clone, Debug)]
+pub struct Case {
+    pub id: String,
+    pub upstream: String,
+    pub source: String,
+    pub parameter: String,
+    pub expected: Option<String>,
+    pub custom: bool,
+}
+
+pub struct Fixture {
+    pub root: tempfile::TempDir,
+    pub down: PathBuf,
+}
+
+impl Fixture {
+    pub fn new(case: &Case) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let down = root.path().join("down");
+        for name in ["up", "down", "down/child"] {
+            let directory = root.path().join(name);
+            fs::create_dir_all(&directory).unwrap();
+            if name != "down/child" {
+                fs::write(directory.join("providers.crn"), "provider mock {}\n").unwrap();
+                fs::write(
+                    directory.join("backend.crn"),
+                    "backend local { path = 'carina.state.json' }\n",
+                )
+                .unwrap();
+            }
+        }
+        fs::write(root.path().join("up/main.crn"), &case.upstream).unwrap();
+        fs::write(
+            down.join("upstream.crn"),
+            "let up = upstream_state { source = '../up' }\n",
+        )
+        .unwrap();
+        fs::write(down.join("main.crn"), &case.source).unwrap();
+        let body = if case.parameter == "Int" {
+            "mock.iam.Role { role_name = 'child' max_session_duration = a }"
+        } else {
+            "mock.example.consumer { plain = 'child' }"
+        };
+        fs::write(
+            down.join("child/main.crn"),
+            format!("arguments {{ a: {} }}\n{body}\n", case.parameter),
+        )
+        .unwrap();
+        Self { root, down }
+    }
+}
+
+impl Case {
+    pub fn location(&self, file: PathBuf) -> serde_json::Value {
+        if self.id == "no_exact_function_promise" {
+            return serde_json::json!({ "file": file, "range": { "start": { "line": 2, "column": 15 }, "end": { "line": 2, "column": 22 } } });
+        }
+        if self.id == "literal_union_s4" {
+            return serde_json::json!({ "file": file, "range": { "start": { "line": 1, "column": 14 }, "end": { "line": 1, "column": 28 } } });
+        }
+        let offset = self.source.find("up.x").unwrap();
+        let prefix = &self.source[..offset];
+        let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+        let column = prefix.rsplit('\n').next().unwrap().len() + 1;
+        serde_json::json!({ "file": file, "range": {
+            "start": { "line": line, "column": column },
+            "end": { "line": line, "column": column + 4 }
+        } })
+    }
+}
+
+fn assignment(context: &str, slot: &str, expected: &str, actual: &str) -> String {
+    format!(
+        "{context}cannot assign {actual} to '{slot}': expected {expected}, got {actual} (from up.x, which is inferred as {actual})"
+    )
+}
+
+fn site(site: &str, slot: &str, ty: &str, fallback: &str) -> String {
+    match site {
+        "s1" => format!("{slot}\n"),
+        "s2" => "let child = use { source = './child' }\nchild { a = up.x }\n".into(),
+        "s3" => format!("fn f(v: {ty}): {ty} {{ v }}\nexports {{ y = f(up.x) }}\n"),
+        "s4" => format!("exports {{ y: {ty} = up.x }}\n"),
+        "s7_left" => format!("exports {{ y: {ty} = up.x ?? {fallback} }}\n"),
+        "s7_right" => format!("exports {{ y: {ty} = {fallback} ?? up.x }}\n"),
+        "s5" => "mock.example.consumer { plain = \"v-${up.x}\" }\n".into(),
+        "s6" => "let c = for v in up.x { mock.example.consumer { plain = v } }\n".into(),
+        "s8" => "exports { y = up.x }\n".into(),
+        _ => panic!("unknown site {site}"),
+    }
+}
+
+pub fn extend_schemas(
+    mut schemas: Vec<carina_core::schema::ValidatedResourceSchema>,
+) -> Vec<carina_core::schema::ValidatedResourceSchema> {
+    use carina_core::schema::{AttributeSchema, AttributeType, ResourceSchema, StructField};
+    schemas.push(
+        ResourceSchema::new("KindSource")
+            .with_def("Text", AttributeType::string())
+            .attribute(AttributeSchema::optional("ref_text", AttributeType::ref_("Text")).build())
+            .attribute(
+                AttributeSchema::optional(
+                    "payload",
+                    AttributeType::struct_(
+                        "Payload",
+                        vec![
+                            StructField::optional(
+                                "choice",
+                                AttributeType::union(vec![
+                                    AttributeType::string(),
+                                    AttributeType::int(),
+                                ]),
+                            )
+                            .build(),
+                        ],
+                    ),
+                )
+                .build(),
+            )
+            .validate()
+            .unwrap(),
+    );
+    schemas
+}
+
+pub fn cases() -> Vec<Case> {
+    let upstreams = [
+        (
+            "k01",
+            "exports { x = \"text\" }",
+            "String",
+            "String",
+            "mock.example.consumer { plain = up.x }",
+            "'fallback'",
+        ),
+        (
+            "k02",
+            "exports { x = 5 }",
+            "Int",
+            "Int",
+            "mock.iam.Role { role_name = 'd' max_session_duration = up.x }",
+            "1",
+        ),
+        (
+            "k03",
+            "exports { x = [\"a\", \"b\"] }",
+            "list(String)",
+            "list(String)",
+            "mock.example.consumer { list = up.x }",
+            "['fallback']",
+        ),
+        (
+            "k04",
+            "exports { x = { a = \"b\" } }",
+            "object",
+            "map(String)",
+            "mock.example.consumer { nested = up.x }",
+            "{ a = 'fallback' }",
+        ),
+        (
+            "k05",
+            "let r = mock.test.reference { name = 'u' key = 'k-1' }\nexports { x = r.key }",
+            "String",
+            "mock.keys.Key.Reference",
+            "mock.test.reference { name = 'd' key = up.x }",
+            "'k-2'",
+        ),
+        (
+            "k06",
+            "exports { x = 'dev' }",
+            "String",
+            "String",
+            "mock.example.consumer { plain = up.x }",
+            "'fallback'",
+        ),
+        (
+            "k10",
+            "let r = mock.test.resource { name = 'u' }\nexports { x = r.identifier }",
+            "String",
+            "String",
+            "mock.example.consumer { plain = up.x }",
+            "'fallback'",
+        ),
+    ];
+    let mut cases = Vec::new();
+    for (key, upstream, actual, fitting, fit_slot, fallback) in upstreams {
+        for s in ["s1", "s2", "s3", "s4", "s7_left", "s7_right"] {
+            let (ty, slot, label) = if key == "k02" || (s == "s1" && key == "k03") {
+                ("String", "mock.example.consumer { plain = up.x }", "plain")
+            } else if s == "s1" && key == "k04" {
+                (
+                    "list(String)",
+                    "mock.example.consumer { list = up.x }",
+                    "list",
+                )
+            } else {
+                (
+                    "Int",
+                    "mock.iam.Role { role_name = 'd' max_session_duration = up.x }",
+                    "max_session_duration",
+                )
+            };
+            let message = match s {
+                "s1" => assignment("", label, ty, actual),
+                "s2" => assignment(
+                    "module call 'child (anonymous call)': argument 'a': ",
+                    "a",
+                    ty,
+                    actual,
+                ),
+                "s3" => format!(
+                    "function 'f': parameter 'v' is declared as {ty}, but upstream export 'up.x' is inferred as {actual}"
+                ),
+                _ => assignment("export 'y': ", "y", ty, actual),
+            };
+            cases.push(Case {
+                id: format!("{key}_{s}_misfit"),
+                upstream: upstream.into(),
+                source: site(s, slot, ty, if ty == "String" { "'fallback'" } else { "1" }),
+                parameter: ty.into(),
+                expected: Some(message),
+                custom: false,
+            });
+        }
+        for s in ["s1", "s2", "s3", "s4", "s7_left", "s7_right", "s8"] {
+            cases.push(Case {
+                id: format!("{key}_{s}_fit"),
+                upstream: upstream.into(),
+                source: site(s, fit_slot, fitting, fallback),
+                parameter: fitting.into(),
+                expected: None,
+                custom: false,
+            });
+        }
+        for s in ["s5", "s6"] {
+            let expected = if s == "s5" && ["k03", "k04"].contains(&key) {
+                Some(format!(
+                    "string interpolation expected scalar value but up.x is inferred as {actual}"
+                ))
+            } else if s == "s6" && key != "k03" {
+                Some(format!(
+                    "for binding expected list iterable but up.x is inferred as {actual}"
+                ))
+            } else {
+                None
+            };
+            cases.push(Case {
+                id: format!("{key}_{s}"),
+                upstream: upstream.into(),
+                source: site(s, "", "", ""),
+                parameter: "Int".into(),
+                expected,
+                custom: false,
+            });
+        }
+    }
+    for (name, upstream) in [
+        ("literal", "exports { x = \"text\" }"),
+        ("quoted", "exports { x = 'dev' }"),
+        ("interpolation", "let y = 'b'\nexports { x = \"a-${y}\" }"),
+        ("join", "exports { x = join(',', ['a']) }"),
+        ("cidr", "exports { x = cidr_subnet('10.0.0.0/16', 8, 1) }"),
+    ] {
+        for (identity, ty, slot, label, custom) in [
+            (
+                "reference",
+                "mock.keys.Key.Reference",
+                "mock.test.reference { name = 'd' key = up.x }",
+                "key",
+                false,
+            ),
+            (
+                "refinement",
+                "mock.Name",
+                "mock.Sink { attr = up.x }",
+                "attr",
+                true,
+            ),
+        ] {
+            for s in ["s1", "s2", "s4", "s7_left", "s7_right"] {
+                let message = match s {
+                    "s1" => assignment("", label, ty, "String"),
+                    "s2" => assignment(
+                        "module call 'child (anonymous call)': argument 'a': ",
+                        "a",
+                        ty,
+                        "String",
+                    ),
+                    _ => assignment("export 'y': ", "y", ty, "String"),
+                };
+                cases.push(Case {
+                    id: format!("made_{name}_{identity}_{s}"),
+                    upstream: upstream.into(),
+                    source: site(s, slot, ty, "'k-2'"),
+                    parameter: ty.into(),
+                    expected: Some(message),
+                    custom,
+                });
+            }
+        }
+    }
+    for (id, upstream, source, parameter, custom) in [
+        (
+            "schema_string_into_reference",
+            "let r = mock.test.resource { name = 'u' }\nexports { x = r.name }",
+            "mock.test.reference { name = 'd' key = up.x }",
+            "String",
+            false,
+        ),
+        (
+            "schema_string_into_refinement",
+            "let r = mock.test.resource { name = 'u' }\nexports { x = r.name }",
+            "mock.Sink { attr = up.x }",
+            "String",
+            true,
+        ),
+        (
+            "coalesce_mixed_string_provenance",
+            "let r = mock.test.resource { name = 'u' }\nexports { x = r.name ?? 'fallback' }",
+            "mock.test.reference { name = 'd' key = up.x }",
+            "String",
+            false,
+        ),
+        (
+            "if_mixed_string_provenance",
+            "let r = mock.test.resource { name = 'u' }\nexports { x = if true { r.name } else { 'fallback' } }",
+            "mock.test.reference { name = 'd' key = up.x }",
+            "String",
+            false,
+        ),
+        (
+            "map_key_value_for",
+            "exports { x = { a = 'b' } }",
+            "let c = for (k, v) in up.x { mock.example.consumer { plain = v } }",
+            "String",
+            false,
+        ),
+        (
+            "map_into_struct",
+            "exports { x = { storage_class = 'GLACIER' } }",
+            "mock.test.resource { name = 'd' lifecycle_configuration = { transition = up.x } }",
+            "String",
+            false,
+        ),
+        (
+            "list_map_into_list_struct",
+            "exports { x = [{ action = 'allow' }] }",
+            "mock.test.resource { name = 'd' rules = up.x }",
+            "String",
+            false,
+        ),
+        (
+            "map_into_module_struct",
+            "exports { x = { storage_class = 'GLACIER' } }",
+            "let child = use { source = './child' }\nchild { a = up.x }",
+            "struct { storage_class: String }",
+            false,
+        ),
+        (
+            "list_map_into_module_list_struct",
+            "exports { x = [{ action = 'allow' }] }",
+            "let child = use { source = './child' }\nchild { a = up.x }",
+            "list(struct { action: String })",
+            false,
+        ),
+        (
+            "schema_union_passthrough",
+            "let r = mock.KindSource { payload = { choice = 'v' } }\nexports { x = r.payload }",
+            "mock.KindSource { payload = up.x }",
+            "String",
+            true,
+        ),
+        (
+            "schema_ref_passthrough",
+            "let r = mock.KindSource { ref_text = 'v' }\nexports { x = r.ref_text }",
+            "mock.KindSource { ref_text = up.x }",
+            "String",
+            true,
+        ),
+        (
+            "schema_enum_passthrough",
+            "let r = mock.actions.OidcSubject { claim_keys = [mock.actions.OidcSubject.ClaimKey.repo] }\nexports { x = r.claim_keys }",
+            "mock.actions.OidcSubject { claim_keys = up.x }",
+            "String",
+            true,
+        ),
+        (
+            "int_widens_float",
+            "exports { x = 5 }",
+            "exports { y: Float = up.x }",
+            "Float",
+            false,
+        ),
+        (
+            "bool_fit",
+            "exports { x = true }",
+            "exports { y: Bool = up.x }",
+            "Bool",
+            false,
+        ),
+        (
+            "float_fit",
+            "exports { x = 1.5 }",
+            "exports { y: Float = up.x }",
+            "Float",
+            false,
+        ),
+        (
+            "inexact_list_no_kind",
+            "let selected = mock.actions.OidcSubject.ClaimKey.repo\nexports { x = [selected] }",
+            "exports { y: list(String) = up.x }",
+            "String",
+            true,
+        ),
+        (
+            "inexact_map_no_kind",
+            "let selected = mock.actions.OidcSubject.ClaimKey.repo\nexports { x = { a = selected } }",
+            "exports { y: map(String) = up.x }",
+            "String",
+            true,
+        ),
+    ] {
+        cases.push(Case {
+            id: id.into(),
+            upstream: upstream.into(),
+            source: format!("{source}\n"),
+            parameter: parameter.into(),
+            expected: None,
+            custom,
+        });
+    }
+    for (id, upstream, source, expected, custom) in [
+        (
+            "recursive_list_misfit",
+            "exports { x = [5] }",
+            "mock.example.consumer { list = up.x }",
+            Some(assignment("", "list", "list(String)", "list(Int)")),
+            false,
+        ),
+        (
+            "nested_list_misfit",
+            "exports { x = [[5]] }",
+            "exports { y: list(list(String)) = up.x }",
+            Some(assignment(
+                "export 'y': ",
+                "y",
+                "list(list(String))",
+                "list(list(Int))",
+            )),
+            false,
+        ),
+        (
+            "bool_misfit",
+            "exports { x = true }",
+            "exports { y: Int = up.x }",
+            Some(assignment("export 'y': ", "y", "Int", "Bool")),
+            false,
+        ),
+        (
+            "float_misfit",
+            "exports { x = 1.5 }",
+            "exports { y: Int = up.x }",
+            Some(assignment("export 'y': ", "y", "Int", "Float")),
+            false,
+        ),
+        (
+            "inexact_coalesce_no_kind",
+            "let selected = mock.actions.OidcSubject.ClaimKey.repo\nexports { x = selected ?? 'repo' }",
+            "mock.iam.Role { role_name = 'd' max_session_duration = up.x }",
+            None,
+            true,
+        ),
+        (
+            "inexact_builtin_no_kind",
+            "let selected = mock.actions.OidcSubject.ClaimKey.repo\nexports { x = join(',', [selected]) }",
+            "mock.test.reference { name = 'd' key = up.x }",
+            None,
+            true,
+        ),
+    ] {
+        cases.push(Case {
+            id: id.into(),
+            upstream: upstream.into(),
+            source: format!("{source}\n"),
+            parameter: "Int".into(),
+            expected,
+            custom,
+        });
+    }
+    for s in ["s2", "s4"] {
+        let context = if s == "s2" {
+            "module call 'child (anonymous call)': argument 'a': "
+        } else {
+            "export 'y': "
+        };
+        cases.push(Case {
+            id: format!("literal_union_{s}"),
+            upstream: "exports { x = 'dev' }".into(),
+            source: site(s, "", "'dev' | 'prod'", ""),
+            parameter: "'dev' | 'prod'".into(),
+            expected: Some(format!(
+                "{context}expected 'dev' | 'prod', got resource reference"
+            )),
+            custom: false,
+        });
+    }
+    for (identity, ty, slot, custom) in [
+        (
+            "reference",
+            "mock.keys.Key.Reference",
+            "mock.test.reference { name = 'd' key = up.x }",
+            false,
+        ),
+        ("refinement", "mock.Name", "mock.Sink { attr = up.x }", true),
+    ] {
+        for s in ["s2", "s4", "s7_left", "s7_right"] {
+            cases.push(Case {
+                id: format!("schema_string_{identity}_{s}"),
+                upstream: "let r = mock.test.resource { name = 'u' }\nexports { x = r.name }"
+                    .into(),
+                source: site(s, slot, ty, "'u'"),
+                parameter: ty.into(),
+                expected: None,
+                custom,
+            });
+        }
+    }
+    for (id, upstream, source, expected) in [
+        (
+            "enum_identifier_has_no_kind",
+            "exports { x = mock.actions.OidcSubject.ClaimKey.repo }",
+            "exports { y: Int = up.x }",
+            None,
+        ),
+        (
+            "schema_ref_has_no_kind",
+            "let r = mock.KindSource { ref_text = 'v' }\nexports { x = r.ref_text }",
+            "exports { y: Int = up.x }",
+            None,
+        ),
+        (
+            "schema_union_has_no_kind",
+            "let r = mock.KindSource { payload = { choice = 'v' } }\nexports { x = r.payload }",
+            "exports { y: Int = up.x }",
+            None,
+        ),
+        (
+            "list_of_enum_has_no_kind",
+            "let selected = mock.actions.OidcSubject.ClaimKey.repo\nexports { x = [selected] }",
+            "exports { y: Int = up.x }",
+            None,
+        ),
+        (
+            "map_of_enum_has_no_kind",
+            "let selected = mock.actions.OidcSubject.ClaimKey.repo\nexports { x = { a = selected } }",
+            "exports { y: Int = up.x }",
+            None,
+        ),
+        (
+            "interpolation_always_string",
+            "let selected = mock.actions.OidcSubject.ClaimKey.repo\nexports { x = \"${selected}\" }",
+            "exports { y: Int = up.x }",
+            Some(assignment("export 'y': ", "y", "Int", "String")),
+        ),
+        (
+            "function_result_exact",
+            "fn f(v: Int): Int { v }\nexports { x = f(5) }",
+            "exports { y: String = up.x }",
+            Some(assignment("export 'y': ", "y", "String", "Int")),
+        ),
+        (
+            "function_inexact_child",
+            "let selected = mock.actions.OidcSubject.ClaimKey.repo\nfn f(v: String): Int { 5 }\nexports { x = f(selected) }",
+            "exports { y: String = up.x }",
+            None,
+        ),
+    ] {
+        cases.push(Case {
+            id: id.into(),
+            upstream: upstream.into(),
+            source: format!("{source}\n"),
+            parameter: "String".into(),
+            expected,
+            custom: true,
+        });
+    }
+    cases.push(Case {
+        id: "no_exact_function_promise".into(),
+        upstream: "exports { x = mock.actions.OidcSubject.ClaimKey.repo }".into(),
+        source: "fn f(v: String): String { v }\nexports { y = f(up.x) }\n".into(),
+        parameter: "String".into(),
+        expected: Some("function 'f': parameter 'v' is declared as String, but its argument comes from upstream export 'up.x', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type.".into()),
+        custom: true,
+    });
+    // S7's resource attributes also exercise coalesce beneath the schema walk.
+    // Keep the annotated-export coalesce rows above as separate coverage.
+    let resource_coalesces: Vec<_> = cases
+        .iter()
+        .filter(|case| case.id.contains("_s7_"))
+        .map(|case| {
+            let mut row = case.clone();
+            let (head, label) = match row.parameter.as_str() {
+                "String" => ("mock.example.consumer { ", "plain"),
+                "Int" => ("mock.iam.Role { role_name = 'd' ", "max_session_duration"),
+                "list(String)" => ("mock.example.consumer { ", "list"),
+                "map(String)" => ("mock.example.consumer { ", "nested"),
+                "mock.keys.Key.Reference" => ("mock.test.reference { name = 'd' ", "key"),
+                "mock.Name" => ("mock.Sink { ", "attr"),
+                ty => panic!("unmapped S7 resource type {ty}"),
+            };
+            let prefix = format!("exports {{ y: {} = ", row.parameter);
+            let expression = row
+                .source
+                .strip_prefix(&prefix)
+                .unwrap()
+                .strip_suffix(" }\n")
+                .unwrap();
+            row.source = format!("{head}{label} = {expression} }}\n");
+            row.id.push_str("_resource");
+            row.custom = row.parameter == "mock.Name";
+            row.expected = row.expected.map(|message| {
+                message
+                    .strip_prefix("export 'y': ")
+                    .unwrap()
+                    .replace("to 'y'", &format!("to '{label}'"))
+            });
+            row
+        })
+        .collect();
+    cases.extend(resource_coalesces);
+    for case in &mut cases {
+        // Source-less builtin mocks do not publish a named annotation catalog.
+        // Native factories exercise the production CLI reporter with that catalog.
+        if case.source.contains("mock.keys.Key.Reference")
+            || (case.source.contains("child {")
+                && case.parameter.contains("mock.keys.Key.Reference"))
+        {
+            case.custom = true;
+        }
+    }
+    cases
+}
+
+pub fn split_misfit_expectations(file: &std::path::Path) -> Vec<serde_json::Value> {
+    let source = std::fs::read_to_string(file).unwrap();
+    let rows = [
+        (3, "up.i", assignment("", "plain", "String", "Int")),
+        (
+            4,
+            "up.map",
+            assignment("", "list", "list(String)", "object"),
+        ),
+        (5, "up.i", assignment("", "nested", "map(String)", "Int")),
+        (
+            7,
+            "up.s",
+            assignment("", "max_session_duration", "Int", "String"),
+        ),
+        (
+            8,
+            "up.s",
+            "for binding expected list iterable but up.x is inferred as String".into(),
+        ),
+        (
+            10,
+            "up.s",
+            assignment(
+                "module call 'child (anonymous call)': argument 'a': ",
+                "a",
+                "Int",
+                "String",
+            ),
+        ),
+    ];
+    rows.into_iter().map(|(line, reference, message)| {
+        let column = source.lines().nth(line - 1).unwrap().find(reference).unwrap() + 1;
+        serde_json::json!({ "code": null, "severity": "error", "message": message.replace("up.x", reference),
+            "location": { "file": file, "range": { "start": { "line": line, "column": column }, "end": { "line": line, "column": column + reference.len() } } } })
+    }).collect()
+}

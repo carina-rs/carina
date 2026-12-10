@@ -475,18 +475,33 @@ fn inferred_scalar_kind(
     })
 }
 
-pub(crate) fn infer_declared_reference_type(
+/// The raw schema leaf precedes the lossy export TypeExpr projection. Only
+/// this resolver can mint the receipt consumed by exact-kind inference.
+pub(crate) struct SchemaReferenceEvidence<'a> {
+    ty: TypeExpr,
+    kind_declaration: Option<&'a AttributeType>,
+}
+impl SchemaReferenceEvidence<'_> {
+    pub(crate) fn into_type_expr(self) -> TypeExpr {
+        self.ty
+    }
+    pub(crate) fn kind_declaration(&self) -> Option<&AttributeType> {
+        self.kind_declaration
+    }
+}
+
+pub(crate) fn infer_declared_reference_type<'a>(
     binding: &str,
     attribute: &str,
     segments: &[crate::resource::PathSegment],
     bindings: &InferenceBindings,
-    schemas: &SchemaRegistry,
-) -> Result<TypeExpr, InferenceIssue> {
+    schemas: &'a SchemaRegistry,
+) -> Result<SchemaReferenceEvidence<'a>, InferenceIssue> {
     match bindings.get(binding) {
         Some(InferenceBinding::Resource {
             provider,
             resource_type,
-        }) => infer_schema_reference(
+        }) => infer_schema_reference_evidence(
             binding,
             attribute,
             segments,
@@ -506,14 +521,14 @@ pub(crate) fn infer_declared_reference_type(
     }
 }
 
-fn infer_schema_reference(
+fn infer_schema_reference_evidence<'a>(
     binding: &str,
     attribute: &str,
     segments: &[crate::resource::PathSegment],
     provider: &str,
     resource_type: &str,
-    schemas: &SchemaRegistry,
-) -> Result<TypeExpr, InferenceIssue> {
+    schemas: &'a SchemaRegistry,
+) -> Result<SchemaReferenceEvidence<'a>, InferenceIssue> {
     let Some(schema) = lookup_schema(schemas, provider, resource_type) else {
         return Err(InferenceIssue::NotInferable(
             NotInferableReason::SchemaUnavailable {
@@ -535,12 +550,14 @@ fn infer_schema_reference(
     // rather than silently dropping the path.
     use crate::resource::{PathSegment, Subscript};
     let mut current = &attr_schema.attr_type;
+    let mut crossed_ref = false;
     for seg in segments {
         // Resolve a `Ref` chain at each step so Subscript arms below
         // see the underlying List / Map / Struct shape instead of the
         // opaque `Ref` (carina#3340). `descend_struct_field` already
         // resolves internally for the Field arm; pre-resolving here
         // also keeps the Subscript arms shape-matched.
+        crossed_ref |= matches!(current.kind(), AttrTypeKind::Ref(_));
         let resolved = current.resolve_refs_with_defs(&schema.defs).as_attr();
         current = match (seg, &resolved.kind) {
             (PathSegment::Field { name }, AttrTypeKind::Struct { .. }) => {
@@ -597,6 +614,7 @@ fn infer_schema_reference(
     // accessing, not for one buried inside a transferred value.
     // Resolve any trailing `Ref` so the Union check and the
     // TypeExpr projection see the underlying shape (carina#3340).
+    let kind_declaration = (!crossed_ref).then_some(current);
     let current = current.resolve_refs_with_defs(&schema.defs).as_attr();
     if matches!(&current.kind, AttrTypeKind::Union(_)) {
         return Err(InferenceError::UnknownType {
@@ -607,7 +625,10 @@ fn infer_schema_reference(
         }
         .into());
     }
-    Ok(attribute_type_to_type_expr(current, provider))
+    Ok(SchemaReferenceEvidence {
+        ty: attribute_type_to_type_expr(current, provider),
+        kind_declaration,
+    })
 }
 
 fn lookup_schema<'a>(

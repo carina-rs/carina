@@ -49,6 +49,10 @@ enum Source<'a> {
 }
 
 enum ReadySource<'a> {
+    InferredExport {
+        kind: ExactInferredKind,
+        reference: String,
+    },
     Reference(ResolvedRefType),
     Element(ResolvedRefType),
     Expression(&'a TypeExpr),
@@ -69,6 +73,7 @@ struct Finding {
 impl ReadySource<'_> {
     fn assignment(&self) -> StaticAssignmentSource<'_> {
         match self {
+            Self::InferredExport { kind, .. } => StaticAssignmentSource::InferredKind(kind),
             Self::Reference(reference) => StaticAssignmentSource::Reference(reference),
             Self::Element(reference) => StaticAssignmentSource::Element(reference),
             Self::Expression(ty) => StaticAssignmentSource::Expression(ty),
@@ -81,6 +86,7 @@ impl ReadySource<'_> {
 
     fn diagnostic_source(&self, declared: &TypeExpr) -> FunctionTypeSource<'_> {
         match self {
+            Self::InferredExport { reference, .. } => FunctionTypeSource::UntypedExport(reference),
             Self::UntypedExport(export) => FunctionTypeSource::UntypedExport(export),
             Self::UntypedParameter {
                 function,
@@ -624,6 +630,14 @@ impl<'a, 'index, B: BindingAddress> Evidence<'a, 'index, B> {
                 && let BindingTarget::UpstreamState(exports) = entry.target
             {
                 match exports.resolve(path.binding(), path.attribute()) {
+                    Ok(Some(UpstreamReferenceType::Inferred(Some(kind))))
+                        if path.segments().is_empty() =>
+                    {
+                        return Source::Ready(ReadySource::InferredExport {
+                            kind: kind.clone(),
+                            reference: format!("{}.{}", path.binding(), path.attribute()),
+                        });
+                    }
                     Ok(Some(UpstreamReferenceType::Inferred(_))) => {
                         return Source::Ready(ReadySource::UntypedExport(format!(
                             "{}.{}",

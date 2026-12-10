@@ -102,8 +102,8 @@ fn structural_type_for_completion(entry: &UpstreamExportEntry) -> UpstreamComple
     match &entry.static_type {
         UpstreamExportType::Static(ConsumerExportStaticType::Declared(StaticType::Known(
             resolved,
-        )))
-        | UpstreamExportType::Static(ConsumerExportStaticType::Inferred(resolved)) => {
+        ))) => UpstreamCompletionStaticType::Known(resolved.type_expr()),
+        UpstreamExportType::Static(ConsumerExportStaticType::Inferred(resolved)) => {
             UpstreamCompletionStaticType::Known(resolved.type_expr())
         }
         UpstreamExportType::Static(ConsumerExportStaticType::Declared(StaticType::Unchecked(

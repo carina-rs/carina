@@ -5,12 +5,12 @@ use std::borrow::Cow;
 use super::{UpstreamExportEntries, UpstreamExportType};
 use crate::provider_text::DiagnosticText;
 use crate::static_type::{
-    ConsumerExportStaticType, ConsumerResolvedType, ConsumerStaticType, NotInferableReason,
-    UnnameableInConsumer,
+    ConsumerExportStaticType, ConsumerStaticType, NotInferableReason, UnnameableInConsumer,
 };
 
-/// A used inferred export always has a consumer-resolved type. Explicit
-/// declarations retain their existing best-effort consumer resolution policy.
+/// A used inferred export has passed consumer resolution. Reference users get
+/// only exact kind evidence: the lossy inferred TypeExpr is not exposed here.
+/// Explicit declarations retain their existing consumer resolution policy.
 ///
 /// ```compile_fail,E0308
 /// use carina_core::static_type::{StaticType, NotInferableReason};
@@ -20,7 +20,7 @@ use crate::static_type::{
 #[derive(Debug, Clone, Copy)]
 pub enum UpstreamReferenceType<'a> {
     Declared(&'a ConsumerStaticType),
-    Inferred(&'a ConsumerResolvedType),
+    Inferred(Option<&'a crate::parser::retained::ExactInferredKind>),
 }
 
 impl UpstreamReferenceType<'_> {
@@ -135,7 +135,7 @@ impl<'a> UpstreamReferenceExports<'a> {
                 return Ok(Some(UpstreamReferenceType::Declared(ty)));
             }
             UpstreamExportType::Static(ConsumerExportStaticType::Inferred(ty)) => {
-                return Ok(Some(UpstreamReferenceType::Inferred(ty)));
+                return Ok(Some(UpstreamReferenceType::Inferred(ty.exact_kind())));
             }
             UpstreamExportType::Uncheckable(reason) => reason
                 .resolve_for_consumer(|provider| self.providers.declares(provider))
@@ -492,7 +492,7 @@ mod tests {
                 "inferred".into(),
                 super::super::UpstreamExportEntry {
                     static_type: UpstreamExportType::Static(ConsumerExportStaticType::Inferred(
-                        ty.clone(),
+                        ty.clone().into(),
                     )),
                     value: None,
                 },

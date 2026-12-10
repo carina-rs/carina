@@ -32,7 +32,9 @@ use std::path::Path;
 
 #[cfg(test)]
 use crate::config_loader::parse_directory;
-use crate::parser::{AnalysisReference, AnalysisTree, Located, TypeExpr, UpstreamState};
+use crate::parser::{
+    AnalysisReference, AnalysisTree, ExportParamLike, Located, TypeExpr, UpstreamState,
+};
 #[cfg(test)]
 use crate::parser::{LoadedProviderContext, ProviderContext};
 use crate::resource::{
@@ -1324,6 +1326,11 @@ fn resolve_upstream_exports_from_parsed_inner(
                 .into_iter()
                 .map(|e| {
                     let location = e.name_location().clone();
+                    let exact_kind = e
+                        .judgement()
+                        .ok()
+                        .and_then(|expression| expression.exact_export_kind())
+                        .cloned();
                     let value = e.value.map(crate::resource::PublicValue::into_value);
                     let static_type = crate::validation::resolve_export_static_type_for_consumer(
                         e.static_type,
@@ -1338,6 +1345,14 @@ fn resolve_upstream_exports_from_parsed_inner(
                             },
                         )))
                     })?;
+                    let static_type = match static_type {
+                        UpstreamExportType::Static(ConsumerExportStaticType::Inferred(ty)) => {
+                            UpstreamExportType::Static(ConsumerExportStaticType::Inferred(
+                                ty.with_exact_kind(exact_kind),
+                            ))
+                        }
+                        other => other,
+                    };
                     let static_type = match static_type {
                         UpstreamExportType::Uncheckable(UntypeableExportReason::NotInferable(
                             crate::static_type::NotInferableReason::NonInferableBinding {
@@ -2771,9 +2786,9 @@ mod tests {
         )
     }
 
-    fn consumer_inferred_type(type_expr: TypeExpr) -> crate::static_type::ConsumerResolvedType {
+    fn consumer_inferred_type(type_expr: TypeExpr) -> crate::static_type::ConsumerInferredType {
         match consumer_type(type_expr) {
-            crate::static_type::StaticType::Known(resolved) => resolved,
+            crate::static_type::StaticType::Known(resolved) => resolved.into(),
             crate::static_type::StaticType::Unchecked(reason) => {
                 panic!("inferred fixture type must resolve: {reason:?}")
             }
@@ -6522,11 +6537,15 @@ mod tests {
             .get("ups")
             .and_then(|m| m.get("region"))
             .expect("region should be inferred");
+        let UpstreamExportType::Static(ExportStaticType::Inferred(inferred)) =
+            &region_entry.static_type
+        else {
+            panic!("region must retain its inferred metadata origin");
+        };
+        // This pin predates kind evidence and checks the metadata projection.
         assert_eq!(
-            region_entry.static_type,
-            UpstreamExportType::Static(ExportStaticType::Inferred(consumer_inferred_type(
-                TypeExpr::String,
-            )))
+            inferred.type_expr(),
+            consumer_inferred_type(TypeExpr::String).type_expr(),
         );
     }
 
@@ -6590,13 +6609,17 @@ mod tests {
 
         assert!(errors.is_empty(), "unexpected resolve errors: {errors:?}");
         for name in ["out", "reversed"] {
+            let UpstreamExportType::Static(ExportStaticType::Inferred(inferred)) =
+                &exports["ups"][name].static_type
+            else {
+                panic!("{name} must retain its inferred metadata origin");
+            };
             assert_eq!(
-                exports["ups"][name].static_type,
-                UpstreamExportType::Static(ExportStaticType::Inferred(consumer_inferred_type(
-                    TypeExpr::List(Box::new(TypeExpr::SchemaType {
-                        owned: owned.clone().unbounded_witness_for_test(),
-                    })),
-                ))),
+                inferred.type_expr(),
+                consumer_inferred_type(TypeExpr::List(Box::new(TypeExpr::SchemaType {
+                    owned: owned.clone().unbounded_witness_for_test(),
+                })),)
+                .type_expr(),
                 "annotation and attribute reads share one identity-level value type"
             );
         }

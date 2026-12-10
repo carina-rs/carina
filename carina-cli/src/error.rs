@@ -1171,7 +1171,8 @@ fn expression_type_display(
     finding: &carina_core::parser::Located<carina_core::static_type::InferenceError>,
 ) -> String {
     match finding.detail() {
-        carina_core::static_type::InferenceError::UntypeableUpstreamExport { .. } => {
+        carina_core::static_type::InferenceError::UntypeableUpstreamExport { .. }
+        | carina_core::static_type::InferenceError::InferredUpstreamKind { .. } => {
             finding.to_string()
         }
         _ => format!(

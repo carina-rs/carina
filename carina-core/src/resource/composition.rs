@@ -894,9 +894,9 @@ impl<B: BindingAddress> CompositionCall<B> {
     /// Project an authored parser call onto this display authority. Fields
     /// unrelated to labels are intentionally empty and never escape this call.
     pub(crate) fn display_label_for_module_call(
-        call: &crate::parser::ModuleCall<ParserPlaceholder, RelativeBindingName>,
+        call: &crate::parser::ModuleCall<ParserPlaceholder, B>,
     ) -> String {
-        CompositionCall::<RelativeBindingName> {
+        CompositionCall::<B> {
             id: call.id().clone(),
             module_name: call.module_name.clone(),
             binding: call.binding_name.clone(),

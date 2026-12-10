@@ -1511,12 +1511,12 @@ fn judge_configuration_with_type_context<
         if let (Some(sink), Some(location)) =
             (parameter.type_expr_opt(), parameter.value_location())
         {
-            report.admit_sink(location, sink);
+            report.admit_sink(location, sink, parameter.name(), "export");
         }
     }
     for parameter in &file.attribute_params {
         if let (Some(sink), Some(location)) = (&parameter.static_type, parameter.value_location()) {
-            report.admit_sink(location, sink);
+            report.admit_sink(location, sink, &parameter.name, "attribute");
         }
     }
     for parameter in &mut file.export_params {
@@ -3279,16 +3279,18 @@ fn access_step(pair: Pair<'_, Rule>) -> Option<PathSegment> {
 use judgement::ConversionEvidence;
 /// One authored loop's iterable evidence, independent of expansion timing.
 pub(crate) use judgement::IterableShapeOwner;
+pub(crate) use judgement::KindAdmission;
 pub(crate) use judgement::judge_expressions;
 pub(in crate::parser) use judgement::unjudged as missing_judgement;
 pub(crate) use judgement::{
     AdmissionContext, OrdinarySinkJudgedExpr, admit_ordinary_with_context, admit_with_context,
 };
 pub use judgement::{
-    CollectionKind, ExpressionAdmission, ExpressionCheckOwner, ExpressionReport,
-    FunctionBodyLoopScopeFinding, JudgedExpr, JudgedExprData, NoConversion, NoTypeProjection,
-    OrdinaryJudgedExpr, ProviderAuthorityUnavailable, ReportedExpressionRejection, SinkJudgedExpr,
-    SlotAdmissionReport, TypeProjection, admit_expression,
+    CollectionKind, ExactInferredKind, ExpressionAdmission, ExpressionCheckOwner, ExpressionReport,
+    FunctionBodyLoopScopeFinding, InferredUpstreamKindError, JudgedExpr, JudgedExprData,
+    NoConversion, NoTypeProjection, OrdinaryJudgedExpr, ProviderAuthorityUnavailable,
+    ReportedExpressionRejection, SinkJudgedExpr, SlotAdmissionReport, TypeProjection,
+    admit_expression,
 };
 pub(crate) struct AuthoredForIterable<'a> {
     pub binding: &'a super::ForBinding,
@@ -3308,6 +3310,10 @@ pub(crate) fn value_dependent_judgement_for_test() -> JudgedExpr {
 // particular, the syntax compiler and provisional evaluators cannot mint it.
 pub use conversion::flow::{ConversionRejection, SinkRejection};
 mod judgement {
+    mod inferred_export_kinds;
+    pub(crate) use inferred_export_kinds::KindAdmission;
+    pub use inferred_export_kinds::{ExactInferredKind, InferredUpstreamKindError};
+    use inferred_export_kinds::{InferredKindReference, KindUse};
     #[cfg(test)]
     mod diagnostic_order_tests;
     #[cfg(test)]
@@ -3776,6 +3782,8 @@ mod judgement {
     #[doc(hidden)]
     #[derive(Clone)]
     pub struct JudgedExprData {
+        exact_kind: Option<ExactInferredKind>,
+        inferred_reference: Option<InferredKindReference>,
         iterable_shape_owner: IterableShapeOwner,
         slot_type_origin: SlotTypeOrigin,
         diagnostic_scope: DiagnosticScope,
@@ -3817,7 +3825,9 @@ mod judgement {
 
     impl PartialEq for JudgedExprData {
         fn eq(&self, other: &Self) -> bool {
-            self.iterable_shape_owner == other.iterable_shape_owner
+            self.exact_kind == other.exact_kind
+                && self.inferred_reference == other.inferred_reference
+                && self.iterable_shape_owner == other.iterable_shape_owner
                 && self.slot_type_origin == other.slot_type_origin
                 && self.diagnostic_scope == other.diagnostic_scope
                 && self.origin == other.origin
@@ -4000,6 +4010,9 @@ mod judgement {
     }
 
     impl JudgedExprData {
+        pub(crate) fn exact_export_kind(&self) -> Option<&ExactInferredKind> {
+            self.exact_kind.as_ref()
+        }
         /// Interpret builtin evidence as an ordinary result at other sinks.
         /// This also preserves the original collection diagnostic granularity.
         pub fn for_sink<'a>(
@@ -4214,7 +4227,8 @@ mod judgement {
                     (error, owner),
                     (_, FailureOwner::ResourceAdmission)
                         | (
-                            InferenceError::UntypeableUpstreamExport { .. },
+                            InferenceError::UntypeableUpstreamExport { .. }
+                                | InferenceError::InferredUpstreamKind { .. },
                             FailureOwner::Reported
                         )
                 )
@@ -4836,6 +4850,27 @@ mod judgement {
         let Some(expression) = checked_source.data() else {
             return Ok(mode.value_check());
         };
+        if let Some(reference) = &expression.inferred_reference {
+            let admission = match &declaration {
+                Some(destination) => reference
+                    .kind
+                    .admission_to_schema(destination.declaration()),
+                None => reference
+                    .kind
+                    .admission_to_type(sink, config)
+                    .map_err(|error| InferenceError::TypeResolution { error })?,
+            };
+            match admission {
+                KindAdmission::Fits => return Ok(mode.value_check()),
+                KindAdmission::Mismatch => {
+                    return Err(InferenceError::InferredUpstreamKind {
+                        error: Box::new(reference.mismatch(sink)),
+                    }
+                    .into());
+                }
+                KindAdmission::Deferred => {}
+            }
+        }
         let expression = expression.for_sink(sink, config);
         let (ty, kind, concrete) = match &expression.judgement {
             ExprJudgement::Failed { error, .. } => {
@@ -5654,11 +5689,23 @@ mod judgement {
             self.authored
         }
         fn record_finding(&mut self, finding: Located<InferenceError>) {
+            let (location, error) = finding.into_parts();
+            let location = error
+                .inferred_reference_location()
+                .cloned()
+                .unwrap_or(location);
+            let finding = Located::new(location, error);
             Arc::make_mut(&mut self.source_findings).push(finding.clone());
             Arc::make_mut(&mut self.findings).push(finding);
         }
 
-        pub(super) fn admit_sink(&mut self, location: &DeclarationLocation, sink: &TypeExpr) {
+        pub(super) fn admit_sink(
+            &mut self,
+            location: &DeclarationLocation,
+            sink: &TypeExpr,
+            label: &str,
+            boundary: &str,
+        ) {
             let expression = match self.expression(location) {
                 Ok(expression) => expression,
                 Err(error) => {
@@ -5682,6 +5729,16 @@ mod judgement {
                             Arc::make_mut(&mut self.placements).append(rejection.into_channel());
                             return;
                         }
+                    };
+                    let error = match error {
+                        InferenceError::InferredUpstreamKind { error } => {
+                            InferenceError::InferredUpstreamKind {
+                                error: Box::new(
+                                    error.boundary(label, format!("{boundary} '{label}': ")),
+                                ),
+                            }
+                        }
+                        other => other,
                     };
                     let owner = expression.sink_owner(sink);
                     let owner = if owner == FailureOwner::Expression {
@@ -7173,6 +7230,16 @@ mod judgement {
             } else {
                 self.infer(expression, &children, selected_if_branch)
             };
+            let function = match &root.kind {
+                ExprKind::Call(name) => self
+                    .functions
+                    .get(&(root.location.instance.clone(), name.clone()))
+                    .map(AsRef::as_ref),
+                _ => None,
+            };
+            let exact_kind =
+                ExactInferredKind::expression(root, &children, &result, function, self.config);
+            result.data_mut().exact_kind = exact_kind;
             // Upstream inference classifies named leaves with consumer authority;
             // authored judgements retain their declaration and sink owners.
             result.resolve_static_type(self.types);
@@ -7422,11 +7489,22 @@ mod judgement {
             if expression.failed() {
                 return Some(InferredExpr::from(expression));
             }
-            let finding = Located::new(
-                location.clone(),
-                InferenceError::UnknownType {
-                    reason: format!("{context}: {error}"),
+            let error = match error {
+                InferenceError::InferredUpstreamKind { error } => {
+                    InferenceError::InferredUpstreamKind {
+                        error: Box::new(error.function(context)),
+                    }
+                }
+                other => InferenceError::UnknownType {
+                    reason: format!("{context}: {other}"),
                 },
+            };
+            let finding = Located::new(
+                error
+                    .inferred_reference_location()
+                    .cloned()
+                    .unwrap_or_else(|| location.clone()),
+                error,
             );
             let finding = if self.scope.is_secret() {
                 let (location, error) = finding.into_parts();
@@ -7466,6 +7544,10 @@ mod judgement {
             } else {
                 error
             };
+            let location = error
+                .inferred_reference_location()
+                .cloned()
+                .unwrap_or(location);
             if !self
                 .findings
                 .iter()
@@ -7528,6 +7610,16 @@ mod judgement {
             step: Option<&PathSegment>,
             binding: &str,
         ) -> InferredExpr {
+            if base.inferred_reference.is_some() && !base.failed() {
+                // No field/index proof is supplied for inferred exports. Keep
+                // main's suffix policy rather than reuse the export root kind.
+                let mut result = InferredExpr {
+                    data: Arc::new(base.clone()),
+                };
+                result.data_mut().exact_kind = None;
+                result.data_mut().inferred_reference = None;
+                return result;
+            }
             if base.is_value_dependent()
                 || base.failed()
                 || matches!(base.judgement, ExprJudgement::AuthorityUnavailable(_))
@@ -7919,7 +8011,8 @@ mod judgement {
             }
             // Binding-index ownership belongs to authored ordinary references,
             // including the references stored in isolated functions.
-            if !result.is_enum_identifier()
+            if result.inferred_reference.is_none()
+                && !result.is_enum_identifier()
                 && result.check_owner() != ExpressionCheckOwner::Reported
             {
                 result.report_at(FailureOwner::BindingIndex);
@@ -8032,6 +8125,19 @@ mod judgement {
                         return result;
                     }
                 };
+            let inferred_reference = match upstream {
+                Some(crate::upstream_exports::UpstreamReferenceType::Inferred(Some(kind)))
+                    if segments.is_empty() =>
+                {
+                    Some(InferredKindReference::new(
+                        kind,
+                        binding.as_str(),
+                        attribute,
+                        location,
+                    ))
+                }
+                _ => None,
+            };
             if self.demand == JudgementDemand::IterableType
                 && let Some(ty) = upstream
                     .as_ref()
@@ -8055,6 +8161,10 @@ mod judgement {
                     shape: None,
                     owner: FailureOwner::Expression,
                 };
+                result.data_mut().exact_kind = inferred_reference
+                    .as_ref()
+                    .map(|reference| reference.kind.clone());
+                result.data_mut().inferred_reference = inferred_reference;
                 return result;
             }
             if let Some(InferenceBinding::Virtual { attributes }) =
@@ -8071,16 +8181,23 @@ mod judgement {
                 );
             }
             if self.bindings.contains_key(binding.as_str()) {
-                declared(
-                    inference::infer_declared_reference_type(
-                        binding.as_str(),
-                        attribute,
-                        segments,
-                        self.bindings,
-                        self.schemas,
-                    ),
+                let evidence = inference::infer_declared_reference_type(
+                    binding.as_str(),
+                    attribute,
+                    segments,
+                    self.bindings,
+                    self.schemas,
+                );
+                let exact_kind = evidence
+                    .as_ref()
+                    .ok()
+                    .and_then(ExactInferredKind::schema_reference);
+                let mut result = declared(
+                    evidence.map(inference::SchemaReferenceEvidence::into_type_expr),
                     false,
-                )
+                );
+                result.data_mut().exact_kind = exact_kind;
+                result
             } else if let Some(definition) = self.expressions.definitions.get(binding) {
                 let base = self.judge(definition);
                 self.access_path(InferredExpr::from(&base), &steps, binding.as_str())
@@ -8097,6 +8214,32 @@ mod judgement {
         ) -> InferredExpr {
             let root = &expression.authored;
             let ordinary = declared;
+            let usage = match &root.kind {
+                ExprKind::Interpolation { .. } => Some(KindUse::Interpolation),
+                ExprKind::For {
+                    binding: super::super::ForBinding::Simple(_),
+                    ..
+                } => Some(KindUse::ListIterable),
+                ExprKind::For { .. } => Some(KindUse::Iterable),
+                _ => None,
+            };
+            if let Some(usage) = usage {
+                let operands = if matches!(root.kind, ExprKind::For { .. }) {
+                    &children[..children.len().min(1)]
+                } else {
+                    children
+                };
+                if let Some(error) = operands
+                    .iter()
+                    .filter_map(|child| child.inferred_reference.as_ref())
+                    .find_map(|reference| reference.use_error(usage))
+                {
+                    self.push_finding(expression.location().clone(), error.clone());
+                    let mut rejected = ordinary(Err(error.into()), false);
+                    rejected.report_at(FailureOwner::Reported);
+                    return rejected;
+                }
+            }
             if matches!(root.kind, ExprKind::Reference { .. } | ExprKind::Access(_))
                 && let Some(failure) = self.body_loop_scope_failure(expression)
             {
@@ -8876,6 +9019,7 @@ mod judgement {
                                     | ExpressionAdmission::ProviderPending(_),
                                 ) => {}
                                 Err(error) => {
+                                    let error = error.at_assignment(name.transport_identity());
                                     // Preserve main's diagnostic owner for existing
                                     // source checks. Only newly discovered element
                                     // types belong to deferred-body slot admission.
@@ -9158,6 +9302,8 @@ mod judgement {
         };
         InferredExpr {
             data: Arc::new(JudgedExprData {
+                exact_kind: None,
+                inferred_reference: None,
                 iterable_shape_owner: IterableShapeOwner::Expression,
                 slot_type_origin: SlotTypeOrigin::Ordinary,
                 diagnostic_scope: DiagnosticScope::Public,

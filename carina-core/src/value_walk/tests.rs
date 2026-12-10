@@ -1254,7 +1254,7 @@ fn config_and_all_declaration_sources_get_typed_roots_without_a_syntactic_fallba
     );
     let inferred_upstream = crate::upstream_exports::UpstreamExportType::Static(
         crate::static_type::ConsumerExportStaticType::Inferred(
-            crate::static_type::ConsumerResolvedType::new(declared_type),
+            crate::static_type::ConsumerResolvedType::new(declared_type).into(),
         ),
     );
     assert!(inferred_upstream.declared_known().is_none());

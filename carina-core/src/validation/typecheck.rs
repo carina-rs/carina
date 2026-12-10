@@ -775,6 +775,23 @@ pub enum TypeExprValueError {
 }
 
 impl TypeExprValueError {
+    pub(crate) fn inferred_reference_location(
+        &self,
+    ) -> Option<&crate::parser::DeclarationLocation> {
+        match self {
+            Self::InvalidAccess { error } => error.inferred_reference_location(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn at_assignment(&self, label: &str) -> Self {
+        match self {
+            Self::InvalidAccess { error } => Self::InvalidAccess {
+                error: error.clone().at_assignment(label),
+            },
+            other => other.clone(),
+        }
+    }
     /// Upstream values are not authored in the consumer directory. Keep the
     /// checker-produced path/type/kind, discarding value-bearing validator text.
     pub(crate) fn into_upstream_diagnostic(self) -> Self {
@@ -1101,6 +1118,7 @@ fn check_admitted_type_expr_value<'s, P: PlaceholderKind, B: BindingAddress>(
             if matches!(
                 error,
                 crate::static_type::InferenceError::MissingEvidence(_)
+                    | crate::static_type::InferenceError::InferredUpstreamKind { .. }
             ) || (!retains_children
                 && matches!(
                     error,

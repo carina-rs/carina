@@ -10,6 +10,7 @@ use crate::schema::{
 };
 
 pub(crate) enum StaticAssignmentSource<'a> {
+    InferredKind(&'a crate::parser::retained::ExactInferredKind),
     Reference(&'a ResolvedRefType),
     Element(&'a ResolvedRefType),
     Expression(&'a TypeExpr),
@@ -63,6 +64,17 @@ pub(crate) fn judge_static_assignment<B: BindingAddress>(
         return Ok(NeedsSchema);
     }
     let expected = super::super::resolve_type_expr(expected, config).map_err(|_| Resolution)?;
+    if let StaticAssignmentSource::InferredKind(kind) = source {
+        use crate::parser::retained::KindAdmission;
+        return match kind
+            .admission_to_type(&expected, config)
+            .map_err(|_| Resolution)?
+        {
+            KindAdmission::Fits => Ok(StaticAssignmentVerdict::Proven),
+            KindAdmission::Mismatch => Err(Mismatch),
+            KindAdmission::Deferred => Ok(NeedsLocal),
+        };
+    }
     if let StaticAssignmentSource::Judged(expression) = source {
         if known(expression) {
             return Ok(StaticAssignmentVerdict::Proven);
@@ -168,7 +180,9 @@ pub(crate) fn judge_static_assignment<B: BindingAddress>(
             let source = TypeInSchema::schemaless(&source);
             return classify(source.reference_relation_to(sink));
         }
-        StaticAssignmentSource::Judged(_) => unreachable!("authored children were consumed"),
+        StaticAssignmentSource::Judged(_) | StaticAssignmentSource::InferredKind(_) => {
+            unreachable!("authored children and inferred kinds were consumed")
+        }
         StaticAssignmentSource::Unknown => return Ok(NeedsLocal),
     };
     classify(relation)
