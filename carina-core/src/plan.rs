@@ -746,8 +746,11 @@ pub struct SatisfiedWait {
 }
 
 impl SatisfiedWait {
-    pub(crate) fn from_cached_state(scheduler_id: ResolvedResourceId) -> Self {
-        Self { scheduler_id }
+    pub(crate) fn from_cached_state(
+        scheduler_id: ResolvedResourceId,
+        _authority: &crate::differ::SatisfiedWaitAuthority,
+    ) -> Self {
+        Self::from_recorded(scheduler_id).expect("the differ must supply a wait scheduler id")
     }
 
     fn from_recorded(scheduler_id: ResolvedResourceId) -> Result<Self, &'static str> {
@@ -795,7 +798,7 @@ where
 #[serde(bound(serialize = "S: Serialize + Clone, V: PlanValueKind"))]
 pub struct Plan<S = ModuleSource, V: PlanValueKind = NoPlaceholder> {
     effects: Vec<EffectWithSource<S, V>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     satisfied_waits: Vec<SatisfiedWait>,
     #[serde(skip)]
     pub(crate) observation_identity: std::sync::Arc<()>,
@@ -1497,7 +1500,11 @@ impl<S, V: PlanValueKind> Plan<S, V> {
         &self.satisfied_waits
     }
 
-    pub(crate) fn record_satisfied_wait(&mut self, wait: SatisfiedWait) {
+    pub(crate) fn record_satisfied_wait(
+        &mut self,
+        wait: SatisfiedWait,
+        _authority: &crate::differ::SatisfiedWaitAuthority,
+    ) {
         self.satisfied_waits.push(wait);
     }
 

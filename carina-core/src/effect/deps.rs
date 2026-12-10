@@ -1037,9 +1037,7 @@ mod tests {
         let unproven = crate::resolved_graph::wait_scheduler_id(&absolute_binding("unproven"));
         for update in [false, true] {
             let mut plan = crate::plan::Plan::new();
-            plan.record_satisfied_wait(crate::plan::SatisfiedWait::from_cached_state(
-                ready.clone(),
-            ));
+            crate::differ::record_satisfied_wait_for_test(&mut plan, ready.clone());
             for (name, wait) in [("consumer", &ready), ("other_consumer", &unproven)] {
                 let resource = Resource::new("test", name).with_root_binding(name);
                 let previous = state_for(&resource.id).to_snapshot();

@@ -1701,7 +1701,11 @@ impl PlanBuild {
                 })
                 .unwrap_or(true);
             if !wait_has_work {
-                plan.record_satisfied_wait(SatisfiedWait::from_cached_state(wb.id.clone()));
+                let authority = super::SatisfiedWaitAuthority(());
+                plan.record_satisfied_wait(
+                    SatisfiedWait::from_cached_state(wb.id.clone(), &authority),
+                    &authority,
+                );
                 continue;
             }
             let mut explicit_dependencies = wb.explicit_dependencies.clone();

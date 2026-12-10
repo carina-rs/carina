@@ -146,6 +146,90 @@ fn wait_consumer_in_place_update() {
 }
 
 #[test]
+fn wait_consumer_cascaded_update_from_direct_dependency_replacement() {
+    let initial = format!(
+        "let x = mock.test.resource {{\n  name = \"x\"\n}}\n\n{}",
+        INITIAL_CONFIG.replace(
+            "  comment = ready.identifier",
+            "  comment = ready.identifier\n  tags = { up = x.identifier }",
+        ),
+    );
+    let scenario = Scenario::applied(&initial);
+    scenario.write_main(&initial.replace(
+        "  name = \"x\"",
+        "  name = \"x\"\n  replacement_key = \"x\"",
+    ));
+
+    let plan = scenario.carina(&["plan", "."]);
+    assert_success("carina plan with replaced direct dependency", &plan);
+    let stdout = String::from_utf8_lossy(&plan.stdout);
+    assert!(
+        stdout.lines().any(|line| {
+            line.contains("+/- mock.test.resource x") && line.contains("create before destroy")
+        }),
+        "the direct dependency must be replaced with create before destroy; stdout:\n{stdout}",
+    );
+    assert!(
+        stdout.contains("~ mock.test.resource e"),
+        "the replacement must cascade an update to the consumer; stdout:\n{stdout}",
+    );
+
+    let apply = scenario.apply();
+    assert_success("second carina apply with cascaded consumer update", &apply);
+    let stdout = String::from_utf8_lossy(&apply.stdout);
+    assert!(
+        stdout.contains("✓ Update mock.test.resource e"),
+        "the cascaded consumer update must complete; stdout:\n{stdout}",
+    );
+    scenario.assert_no_changes();
+}
+
+#[test]
+fn satisfied_wait_is_omitted_when_depends_on_target_is_replaced() {
+    let initial = format!(
+        "let v = mock.test.resource {{\n  name = \"v\"\n}}\n\n{}",
+        INITIAL_CONFIG.replace(
+            "  until = r.comment == \"ready\"",
+            "  until = r.comment == \"ready\"\n  depends_on = [v]",
+        ),
+    );
+    let scenario = Scenario::applied(&initial);
+    scenario.write_main(
+        &initial
+            .replace(
+                "  name = \"v\"",
+                "  name = \"v\"\n  replacement_key = \"x\"",
+            )
+            .replace("  name = \"e\"", "  name = \"e\"\n  tags = { a = \"b\" }"),
+    );
+
+    let plan = scenario.carina(&["plan", "."]);
+    assert_success("carina plan with replaced wait depends_on target", &plan);
+    let stdout = String::from_utf8_lossy(&plan.stdout);
+    // carina#4708 tracks whether changing depends_on should rerun a satisfied wait.
+    assert!(
+        !stdout.contains("> ready"),
+        "the satisfied wait with an unchanged target must be omitted; stdout:\n{stdout}",
+    );
+
+    let apply = scenario.apply();
+    assert_success(
+        "second carina apply with replaced wait depends_on target",
+        &apply,
+    );
+    let stdout = String::from_utf8_lossy(&apply.stdout);
+    assert!(
+        stdout.contains("✓ Update mock.test.resource e"),
+        "the consumer update must complete; stdout:\n{stdout}",
+    );
+    assert!(
+        !stdout.contains("✓ Wait ready"),
+        "the omitted wait must not execute; stdout:\n{stdout}",
+    );
+    scenario.assert_no_changes();
+}
+
+#[test]
 fn wait_consumer_replacement_with_wait_depends_on() {
     let initial = format!(
         "let v = mock.test.resource {{ name = \"v\" }}\n\n{}",
