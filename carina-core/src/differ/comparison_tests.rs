@@ -1589,6 +1589,7 @@ struct OidcListenerListFixtureOptions {
     secret_value: bool,
     read_forward_config: bool,
     read_api_spelling: bool,
+    read_reversed: bool,
 }
 
 impl Default for OidcListenerListFixtureOptions {
@@ -1598,6 +1599,7 @@ impl Default for OidcListenerListFixtureOptions {
             secret_value: true,
             read_forward_config: true,
             read_api_spelling: true,
+            read_reversed: false,
         }
     }
 }
@@ -1754,10 +1756,13 @@ fn oidc_listener_list_write_only_fixture(
             .expect("forward action is valid provider JSON")
             .expect("forward action is not null")
     };
-    let actions = |oidc_action: Value, with_forward_config: bool| {
+    let actions = |oidc_action: Value, with_forward_config: bool, read_reversed: bool| {
         let mut actions = vec![oidc_action];
         if options.two_elements {
             actions.push(forward_action(with_forward_config));
+            if read_reversed {
+                actions.reverse();
+            }
         }
         Value::Concrete(ConcreteValue::List(actions))
     };
@@ -1775,6 +1780,7 @@ fn oidc_listener_list_write_only_fixture(
             Value::Concrete(ConcreteValue::enum_identifier("authenticate_oidc")),
         ),
         false,
+        false,
     );
     let current = actions(
         oidc_action(
@@ -1786,9 +1792,11 @@ fn oidc_listener_list_write_only_fixture(
             }),
         ),
         options.read_forward_config,
+        options.read_reversed,
     );
     let resolved_desired = actions(
         oidc_action(Some(client_secret), string_value("authenticate-oidc")),
+        false,
         false,
     );
 
@@ -1956,6 +1964,43 @@ fn oidc_listener_list_write_only_no_update_after_apply() {
     assert!(
         !fixture.nested_write_only_should_enter_patch(),
         "two actions, secret(), provider forward_config and API spelling must converge"
+    );
+}
+
+#[test]
+fn oidc_listener_list_write_only_no_update_after_apply_when_read_reorders() {
+    // carina#4714: CloudControl read returned [forward (order 2, with forward_config),
+    // OIDC (order 1, no client_secret)] for authored [OIDC (order 1), forward (order 2)].
+    let fixture = oidc_listener_list_write_only_fixture(OidcListenerListFixtureOptions {
+        read_reversed: true,
+        ..Default::default()
+    });
+    assert!(
+        !fixture.nested_write_only_should_enter_patch(),
+        "reordered provider-read actions must converge after apply without adding client_secret"
+    );
+}
+
+#[test]
+fn oidc_listener_list_write_only_saved_forward_has_no_oidc_config_when_read_reorders() {
+    let fixture = oidc_listener_list_write_only_fixture(OidcListenerListFixtureOptions {
+        read_reversed: true,
+        ..Default::default()
+    });
+    // The fixture decodes the state writer's persisted actions into fixture.saved.
+    let crate::resource::SnapshotValue::Concrete(crate::resource::ConcreteValue::List(actions)) =
+        &fixture.saved
+    else {
+        panic!("saved default actions must be a list");
+    };
+    let forward_type = string_value("forward").to_snapshot();
+    let forward = actions
+        .iter()
+        .find(|action| action.get("type") == Some(&forward_type))
+        .expect("saved default actions must contain a forward action");
+    assert!(
+        forward.get("authenticate_oidc_config").is_none(),
+        "the state writer must not graft the OIDC config or client_secret hash onto the forward action"
     );
 }
 
