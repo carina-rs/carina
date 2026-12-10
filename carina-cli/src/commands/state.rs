@@ -3022,6 +3022,7 @@ mod tests {
                     base_dir,
                     session,
                     &SchemaRegistry::new(),
+                    carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
                 .expect("test fixture crosses module resolution")
             },

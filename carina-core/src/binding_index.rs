@@ -4234,19 +4234,11 @@ mod tests {
         )
     }
 
-    fn consumer_inferred_type(
-        type_expr: TypeExpr,
-    ) -> crate::static_type::ConsumerInferredStaticType {
+    fn consumer_inferred_type(type_expr: TypeExpr) -> crate::static_type::ConsumerResolvedType {
         match consumer_type(type_expr) {
-            crate::static_type::StaticType::Known(resolved) => {
-                crate::static_type::StaticType::Known(resolved)
-            }
+            crate::static_type::StaticType::Known(resolved) => resolved,
             crate::static_type::StaticType::Unchecked(reason) => {
-                crate::static_type::StaticType::Unchecked(
-                    crate::static_type::ConsumerInferredUncheckedReason::UnnameableInConsumer(
-                        reason,
-                    ),
-                )
+                panic!("inferred fixture type must resolve: {reason:?}")
             }
         }
     }
@@ -5480,7 +5472,11 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         let parsed = crate::config_loader::parse_directory(&root, &context).unwrap();
         crate::validation::deferred_types::with_session_for_test(&context, |session| {
             let graph = crate::module_resolver::resolve_modules_with_providerless_config(
-                parsed, &root, session, &schemas,
+                parsed,
+                &root,
+                session,
+                &schemas,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .unwrap();
             let mut file = crate::validation::resolve_bare_binding_uses_in_session(

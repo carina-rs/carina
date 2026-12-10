@@ -8880,6 +8880,7 @@ fn resolver_module_call_error_without_covering_finding_falls_back_to_root_call()
                         session,
                         &engine.schemas,
                         &[],
+                        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
                     )
                     .into_validation(
                         &mut carina_core::test_utils::conversion_validation::<
@@ -8899,6 +8900,7 @@ fn resolver_module_call_error_without_covering_finding_falls_back_to_root_call()
                         session,
                         &engine.schemas,
                         &[],
+                        carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
                     )
                     .into_validation(
                         &mut carina_core::test_utils::conversion_validation::<

@@ -41,8 +41,6 @@ use crate::resource::{
 };
 use crate::schema::{SECRET_VALUE_MASK, suggest_similar_name};
 use crate::static_type::ConsumerExportStaticType;
-#[cfg(test)]
-use crate::static_type::StaticType;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum UpstreamExportType {
@@ -72,6 +70,10 @@ pub struct UpstreamExportEntry {
 
 /// Exports for a single `upstream_state` binding: export name → entry.
 pub type UpstreamExportEntries = HashMap<String, UpstreamExportEntry>;
+
+// Optional wording evidence is shared by every first-hop source in one run.
+// Cache failures too, and never request further hints from a second hop.
+type ForwardedTypeHints = HashMap<crate::paths::CanonicalPath, Option<UpstreamExportEntries>>;
 
 /// Backend loading and cycle discovery have bootstrap authority only. Copy the
 /// command's runtime hooks, never its installed provider catalog; admission
@@ -127,6 +129,12 @@ impl UpstreamDiscoveryContext<'_> {
         crate::config_loader::ParsedRootDirectory,
         crate::config_loader::DirectoryParseFailure,
     > {
+        #[cfg(test)]
+        tests::SOURCE_PARSE_COUNTS.with_borrow_mut(|counts| {
+            if let Some(count) = counts.get_mut(&source.identity()) {
+                *count += 1;
+            }
+        });
         crate::config_loader::parse_directory_for_metadata_report(
             source,
             self.context.catalog(),
@@ -994,6 +1002,7 @@ where
 {
     let mut exports = HashMap::new();
     let mut findings = Vec::new();
+    let mut forwarded_type_hints = ForwardedTypeHints::new();
     for state in tree.upstream_states() {
         let (resolved, errors) = resolve_upstream_exports_context_report(
             base_dir,
@@ -1001,6 +1010,7 @@ where
             config,
             schemas,
             overrides,
+            &mut forwarded_type_hints,
         )?;
         exports.extend(resolved);
         findings.extend(
@@ -1070,16 +1080,24 @@ fn resolve_upstream_exports_with_context<B: BindingAddress>(
     schemas: Option<&crate::schema::SchemaRegistry>,
     overrides: &crate::config_loader::SourceOverrides,
 ) -> Result<(UpstreamExports<B>, Vec<UpstreamResolveError>), crate::parser::AnalysisTreeError> {
-    resolve_upstream_exports_context_report(base_dir, upstream_states, config, schemas, overrides)
-        .map(|(exports, errors)| {
-            (
-                exports,
-                errors
-                    .into_iter()
-                    .map(UpstreamResolveFailure::into_legacy)
-                    .collect(),
-            )
-        })
+    let mut forwarded_type_hints = ForwardedTypeHints::new();
+    resolve_upstream_exports_context_report(
+        base_dir,
+        upstream_states,
+        config,
+        schemas,
+        overrides,
+        &mut forwarded_type_hints,
+    )
+    .map(|(exports, errors)| {
+        (
+            exports,
+            errors
+                .into_iter()
+                .map(UpstreamResolveFailure::into_legacy)
+                .collect(),
+        )
+    })
 }
 
 fn resolve_upstream_exports_context_report<B: BindingAddress>(
@@ -1088,6 +1106,7 @@ fn resolve_upstream_exports_context_report<B: BindingAddress>(
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: Option<&crate::schema::SchemaRegistry>,
     overrides: &crate::config_loader::SourceOverrides,
+    forwarded_type_hints: &mut ForwardedTypeHints,
 ) -> Result<(UpstreamExports<B>, Vec<UpstreamResolveFailure>), crate::parser::AnalysisTreeError> {
     let mut out: UpstreamExports<B> = HashMap::new();
     let mut errors: Vec<UpstreamResolveFailure> = Vec::new();
@@ -1116,12 +1135,13 @@ fn resolve_upstream_exports_context_report<B: BindingAddress>(
             continue;
         }
         match discovery.parse_source(&source_abs, overrides) {
-            Ok(parsed) => match resolve_upstream_exports_from_parsed(
+            Ok(parsed) => match resolve_upstream_exports_from_parsed_inner(
                 parsed,
                 &source_abs,
                 config,
                 schemas,
                 overrides,
+                Some(&mut *forwarded_type_hints),
             ) {
                 Ok(entries) => {
                     out.insert(us.binding.clone(), entries);
@@ -1187,7 +1207,15 @@ pub fn resolve_upstream_exports_from_parsed(
     schemas: Option<&crate::schema::SchemaRegistry>,
     overrides: &crate::config_loader::SourceOverrides,
 ) -> Result<UpstreamExportEntries, UpstreamExportSourceError> {
-    resolve_upstream_exports_from_parsed_inner(parsed, source_abs, config, schemas, overrides, true)
+    let mut forwarded_type_hints = ForwardedTypeHints::new();
+    resolve_upstream_exports_from_parsed_inner(
+        parsed,
+        source_abs,
+        config,
+        schemas,
+        overrides,
+        Some(&mut forwarded_type_hints),
+    )
 }
 
 fn resolve_upstream_exports_from_parsed_inner(
@@ -1196,7 +1224,7 @@ fn resolve_upstream_exports_from_parsed_inner(
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: Option<&crate::schema::SchemaRegistry>,
     overrides: &crate::config_loader::SourceOverrides,
-    forwarded_type_hints: bool,
+    mut forwarded_type_hints: Option<&mut ForwardedTypeHints>,
 ) -> Result<UpstreamExportEntries, UpstreamExportSourceError> {
     let provider_context =
         crate::validation::typecheck::TypecheckProviderContext::for_session(config);
@@ -1311,15 +1339,11 @@ fn resolve_upstream_exports_from_parsed_inner(
                         )))
                     })?;
                     let static_type = match static_type {
-                        ConsumerExportStaticType::Inferred(
-                            crate::static_type::StaticType::Unchecked(
-                                crate::static_type::ConsumerInferredUncheckedReason::NotInferable(
-                                    crate::static_type::NotInferableReason::NonInferableBinding {
-                                        ref binding,
-                                    },
-                                ),
-                            ),
-                        ) if matches!(
+                        UpstreamExportType::Uncheckable(UntypeableExportReason::NotInferable(
+                            crate::static_type::NotInferableReason::NonInferableBinding {
+                                ref binding,
+                            },
+                        )) if matches!(
                             origins.get(binding),
                             Some(crate::validation::inference::InferenceBinding::UpstreamState)
                         ) =>
@@ -1328,26 +1352,30 @@ fn resolve_upstream_exports_from_parsed_inner(
                                 Some(Value::Deferred(
                                     crate::resource::DeferredValue::ResourceRef { path },
                                 )) if path.binding() == binding => {
-                                    let type_hint = forwarded_type_hints
-                                        .then(|| {
+                                    let type_hint =
+                                        forwarded_type_hints.as_deref_mut().and_then(|cache| {
                                             let upstream = upstreams.iter().find(|upstream| {
                                                 upstream.binding.as_str() == path.binding()
                                             })?;
                                             let source = source_abs.join(&upstream.source).ok()?;
-                                            let discovery = UpstreamDiscoveryContext {
-                                                context: config,
-                                                schemas,
-                                            };
-                                            let parsed =
-                                                discovery.parse_source(&source, overrides).ok()?;
-                                            // This is optional wording evidence, not transitive admission.
-                                            // A second hop never recursively asks for another hint.
-                                            let entries =
-                                                resolve_upstream_exports_from_parsed_inner(
-                                                    parsed, &source, config, schemas, overrides,
-                                                    false,
-                                                )
-                                                .ok()?;
+                                            let entries = cache
+                                                .entry(source.identity())
+                                                .or_insert_with(|| {
+                                                    let discovery = UpstreamDiscoveryContext {
+                                                        context: config,
+                                                        schemas,
+                                                    };
+                                                    let parsed = discovery
+                                                        .parse_source(&source, overrides)
+                                                        .ok()?;
+                                                    // A second hop never recursively requests another hint.
+                                                    resolve_upstream_exports_from_parsed_inner(
+                                                        parsed, &source, config, schemas,
+                                                        overrides, None,
+                                                    )
+                                                    .ok()
+                                                })
+                                                .as_ref()?;
                                             let entry = entries.get(path.attribute())?;
                                             match &entry.static_type {
                                                 UpstreamExportType::Static(ty) => ty
@@ -1363,8 +1391,7 @@ fn resolve_upstream_exports_from_parsed_inner(
                                                 UpstreamExportType::Uncheckable(_)
                                                 | UpstreamExportType::InferenceNotRun => None,
                                             }
-                                        })
-                                        .flatten();
+                                        });
                                     UpstreamExportType::Uncheckable(
                                         UntypeableExportReason::Forwarded {
                                             reference: path.to_plaintext_dot_string(),
@@ -1372,33 +1399,27 @@ fn resolve_upstream_exports_from_parsed_inner(
                                         },
                                     )
                                 }
-                                _ => UpstreamExportType::Static(static_type),
+                                _ => static_type,
                             }
                         }
-                        ConsumerExportStaticType::Inferred(
-                            crate::static_type::StaticType::Unchecked(
-                                crate::static_type::ConsumerInferredUncheckedReason::NotInferable(
-                                    crate::static_type::NotInferableReason::SchemaUnavailable {
-                                        ref binding,
-                                    },
-                                ),
-                            ),
-                        ) => match origins.get(binding) {
+                        UpstreamExportType::Uncheckable(UntypeableExportReason::NotInferable(
+                            crate::static_type::NotInferableReason::SchemaUnavailable {
+                                ref binding,
+                            },
+                        )) => match origins.get(binding) {
                             Some(crate::validation::inference::InferenceBinding::Resource {
                                 provider,
                                 ..
-                            }) => {
-                                // Whether the consumer declares this owner is decided
-                                // by reference resolution against its merged directory.
-                                UpstreamExportType::Uncheckable(
-                                    UntypeableExportReason::ProviderSchemaUnavailable {
-                                        provider: provider.clone(),
-                                    },
-                                )
-                            }
-                            _ => UpstreamExportType::Static(static_type),
+                            }) => UpstreamExportType::Uncheckable(
+                                // The consumer's merged declarations decide whether this owner
+                                // is missing or has an unavailable schema at reference resolution.
+                                UntypeableExportReason::ProviderSchemaUnavailable {
+                                    provider: provider.clone(),
+                                },
+                            ),
+                            _ => static_type,
                         },
-                        static_type => UpstreamExportType::Static(static_type),
+                        static_type => static_type,
                     };
                     Ok((e.name, UpstreamExportEntry { static_type, value }))
                 })
@@ -2410,6 +2431,108 @@ mod tests {
         })
     }
 
+    thread_local! {
+        pub(super) static SOURCE_PARSE_COUNTS: std::cell::RefCell<HashMap<crate::paths::CanonicalPath, usize>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+
+    #[test]
+    fn discovery_normalizes_unchecked_inferred_exports() {
+        let (exports, errors) = round4_directory_discovery(
+            "let base = upstream_state { source = '../base' }\nexports { collection = [base.x] }\n",
+            &ctx(),
+            &SchemaRegistry::new(),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            matches!(
+                &exports["ups"]["collection"].static_type,
+                UpstreamExportType::Uncheckable(UntypeableExportReason::NotInferable(
+                    crate::static_type::NotInferableReason::NonInferableBinding { binding }
+                )) if binding == "base"
+            ),
+            "{exports:?}"
+        );
+    }
+
+    #[test]
+    fn forwarded_type_hints_parse_each_source_once_per_discovery() {
+        let (directory, base) = round4_directory(
+            "let base = upstream_state { source = '../base' }\nlet alias = upstream_state { source = '../base' }\nlet bad = upstream_state { source = '../broken' }\nexports { first = base.x second = base.y aliased = alias.x bad_x = bad.x bad_y = bad.y }\n",
+        );
+        let second_hop = directory.path().join("base");
+        let broken = directory.path().join("broken");
+        fs::create_dir(&second_hop).unwrap();
+        fs::create_dir(&broken).unwrap();
+        write_crn(
+            &second_hop,
+            "main.crn",
+            "let far = upstream_state { source = '../far' }\nexports { x = 5 y = far.x }\n",
+        );
+        write_crn(&broken, "main.crn", "exports { x = }\n");
+        let another = directory.path().join("another");
+        fs::create_dir(&another).unwrap();
+        write_crn(
+            &another,
+            "main.crn",
+            "let base = upstream_state { source = '../base' }\nexports { x = base.x }\n",
+        );
+        write_crn(
+            &base.source_label(),
+            "main.crn",
+            "let ups = upstream_state { source = '../upstream' }\nlet another = upstream_state { source = '../another' }\n",
+        );
+        let sources = [second_hop, broken, directory.path().join("far")]
+            .map(|path| ResolvedPath::new(path).unwrap().identity());
+        SOURCE_PARSE_COUNTS.with_borrow_mut(|counts| {
+            counts.extend(sources.iter().cloned().map(|source| (source, 0)));
+        });
+        let context = ctx();
+        let schemas = SchemaRegistry::new();
+        let parsed = crate::config_loader::parse_directory_for_metadata(
+            &base,
+            &context,
+            &Default::default(),
+            &schemas,
+        )
+        .unwrap();
+        let tree = AnalysisTree::try_from_file(parsed.parsed()).unwrap();
+        for run in 1..=2 {
+            let (exports, errors) =
+                crate::validation::deferred_types::with_session_for_test(&context, |session| {
+                    resolve_upstream_exports_report(&base, &tree, session, Some(&schemas)).unwrap()
+                });
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(matches!(
+                &exports["another"]["x"].static_type,
+                UpstreamExportType::Uncheckable(UntypeableExportReason::Forwarded {
+                    type_hint: Some(hint), ..
+                }) if hint == "Int"
+            ));
+            for (export, expected_hint) in [
+                ("first", Some("Int")),
+                ("second", None),
+                ("aliased", Some("Int")),
+                ("bad_x", None),
+                ("bad_y", None),
+            ] {
+                let UpstreamExportType::Uncheckable(UntypeableExportReason::Forwarded {
+                    type_hint,
+                    ..
+                }) = &exports["ups"][export].static_type
+                else {
+                    panic!("expected forwarded export: {exports:?}");
+                };
+                assert_eq!(type_hint.as_deref(), expected_hint, "{export}");
+            }
+            SOURCE_PARSE_COUNTS.with_borrow(|counts| {
+                assert_eq!(counts[&sources[0]], run, "successful second-hop source");
+                assert_eq!(counts[&sources[1]], run, "failed second-hop source");
+                assert_eq!(counts[&sources[2]], 0, "hints must not recurse");
+            });
+        }
+    }
+
     #[test]
     fn round4_discovery_preserves_known_schema_export_types() {
         let (context, schemas) = round4_discovery_authority();
@@ -2515,14 +2638,10 @@ mod tests {
                 assert!(
                     matches!(
                         static_type,
-                        UpstreamExportType::Static(ExportStaticType::Inferred(
-                            StaticType::Unchecked(
-                                crate::static_type::ConsumerInferredUncheckedReason::NotInferable(
-                                    crate::static_type::NotInferableReason::CustomTypeSchemaUnavailable {
-                                        identity: missing
-                                    }
-                                )
-                            )
+                        UpstreamExportType::Uncheckable(UntypeableExportReason::NotInferable(
+                            crate::static_type::NotInferableReason::CustomTypeSchemaUnavailable {
+                                identity: missing
+                            }
                         )) if missing == &identity
                     ),
                     "{static_type:?}",
@@ -2581,7 +2700,7 @@ mod tests {
         });
         let (exports, errors) = round4_directory_discovery(source, &context, &schemas);
         assert!(errors.is_empty(), "{errors:?}");
-        let UpstreamExportType::Static(ExportStaticType::Inferred(StaticType::Known(known))) =
+        let UpstreamExportType::Static(ExportStaticType::Inferred(known)) =
             &exports["ups"]["identifier"].static_type
         else {
             panic!("resource argument member must be inferable: {exports:?}");
@@ -2617,14 +2736,12 @@ mod tests {
         )
     }
 
-    fn consumer_inferred_type(
-        type_expr: TypeExpr,
-    ) -> crate::static_type::ConsumerInferredStaticType {
+    fn consumer_inferred_type(type_expr: TypeExpr) -> crate::static_type::ConsumerResolvedType {
         match consumer_type(type_expr) {
-            StaticType::Known(resolved) => StaticType::Known(resolved),
-            StaticType::Unchecked(reason) => StaticType::Unchecked(
-                crate::static_type::ConsumerInferredUncheckedReason::UnnameableInConsumer(reason),
-            ),
+            crate::static_type::StaticType::Known(resolved) => resolved,
+            crate::static_type::StaticType::Unchecked(reason) => {
+                panic!("inferred fixture type must resolve: {reason:?}")
+            }
         }
     }
 
@@ -2893,6 +3010,7 @@ mod tests {
                     session,
                     Some(&SchemaRegistry::new()),
                     &Default::default(),
+                    &mut ForwardedTypeHints::new(),
                 )
                 .unwrap()
             });

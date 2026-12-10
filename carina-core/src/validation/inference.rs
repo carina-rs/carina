@@ -2480,6 +2480,7 @@ export 'annotated_value': inferred resource handle mock.test.Record cannot cross
                     &path,
                     session,
                     &schemas_with_vpc(),
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
             })
             .unwrap();

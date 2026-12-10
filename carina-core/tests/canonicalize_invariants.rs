@@ -120,6 +120,7 @@ fn parse_root_and_resolve(source: &str) -> carina_core::parser::ExpandedParsedFi
                 parsed,
                 &carina_core::paths::ResolvedPath::new(root.path()).unwrap(),
                 session,
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("module-resolution boundary should succeed")
         },

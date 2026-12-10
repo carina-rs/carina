@@ -1180,6 +1180,7 @@ fn validate_and_resolve_configuration<'s>(
         enriched_context,
         ctx.schemas(),
         &authored_module_call_findings,
+        pre_expansion_upstream_types(),
     );
     let module_resolution = module_resolution.into_validation(errors);
     let upstream_exports = carina_core::upstream_exports::expand_root_upstream_exports(

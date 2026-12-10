@@ -1216,6 +1216,7 @@ mod producer_tests {
                         &crate::paths::ResolvedPath::new(directory.path()).unwrap(),
                         context,
                         &schemas,
+                        crate::upstream_exports::UpstreamTypeSource::Unavailable,
                     );
                 resolution.map_err(Box::new)
             },
@@ -1262,6 +1263,7 @@ mod producer_tests {
                             &crate::paths::ResolvedPath::new(directory.path()).unwrap(),
                             context,
                             &schemas,
+                            crate::upstream_exports::UpstreamTypeSource::Unavailable,
                         );
                     resolution.map_err(Box::new)
                 },

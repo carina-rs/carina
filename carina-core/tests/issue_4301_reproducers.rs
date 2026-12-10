@@ -317,7 +317,13 @@ fn r5_bootstrap_phase_survives_providerless_module_resolution() {
         carina_core::config_loader::parse_directory_for_bootstrap(&path, &context).unwrap();
     let expanded =
         carina_core::validation::deferred_types::with_session_for_test(&context, |session| {
-            resolve_modules_with_providerless_config(loaded, &path, session, &SchemaRegistry::new())
+            resolve_modules_with_providerless_config(
+                loaded,
+                &path,
+                session,
+                &SchemaRegistry::new(),
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+            )
         })
         .unwrap();
     assert_eq!(expanded.resources.len(), 1);

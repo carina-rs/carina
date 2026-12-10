@@ -639,8 +639,23 @@ mod diagnostic_status_tests {
             )
             .unwrap();
             crate::validation::deferred_types::with_session_for_test(&context, |session| {
-                let result =
-                    resolve_modules_with_diagnostics(&parsed, &base, session, &schemas, &[]);
+                let tree = crate::parser::AnalysisTree::try_from_file(parsed.parsed()).unwrap();
+                let (upstream, errors) = crate::upstream_exports::resolve_upstream_exports_report(
+                    &base,
+                    &tree,
+                    session,
+                    Some(&schemas),
+                )
+                .unwrap();
+                assert!(errors.is_empty(), "{errors:?}");
+                let result = resolve_modules_with_diagnostics(
+                    &parsed,
+                    &base,
+                    session,
+                    &schemas,
+                    &[],
+                    crate::upstream_exports::UpstreamTypeSource::Available(&upstream),
+                );
                 match result.into_validation(&mut crate::test_utils::conversion_validation::<
                     std::convert::Infallible,
                 >()) {
@@ -774,6 +789,7 @@ mod diagnostic_status_tests {
                 session,
                 &schemas,
                 &[],
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .into_validation(&mut crate::test_utils::conversion_validation::<
                 std::convert::Infallible,
@@ -967,16 +983,6 @@ pub(super) struct RefCheckWitness {
 
 /// Compile-time policy for resolving type annotations in loaded modules.
 pub(crate) trait TypeResolutionPolicy {
-    fn discover_reference_exports<
-        E: crate::parser::ExportParamLike<ParserPlaceholder, RelativeBindingName>,
-    >(
-        parsed: &crate::parser::File<E>,
-        base: &ResolvedPath,
-        config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
-        schemas: &SchemaRegistry,
-        overrides: &crate::config_loader::SourceOverrides,
-    ) -> Result<Option<crate::upstream_exports::UpstreamExports>, crate::parser::AnalysisTreeError>;
-
     fn resolve_file_type_exprs<
         E: crate::parser::ExportParamLike<ParserPlaceholder, RelativeBindingName>,
     >(
@@ -994,27 +1000,6 @@ pub(crate) trait TypeResolutionPolicy {
 pub(crate) struct StrictTypeResolution;
 
 impl TypeResolutionPolicy for StrictTypeResolution {
-    fn discover_reference_exports<
-        E: crate::parser::ExportParamLike<ParserPlaceholder, RelativeBindingName>,
-    >(
-        parsed: &crate::parser::File<E>,
-        base: &ResolvedPath,
-        config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
-        schemas: &SchemaRegistry,
-        overrides: &crate::config_loader::SourceOverrides,
-    ) -> Result<Option<crate::upstream_exports::UpstreamExports>, crate::parser::AnalysisTreeError>
-    {
-        let tree = crate::parser::AnalysisTree::try_from_file(parsed)?;
-        crate::upstream_exports::resolve_upstream_exports_report_with_overrides(
-            base,
-            &tree,
-            config,
-            Some(schemas),
-            overrides,
-        )
-        .map(|(exports, _source_diagnostics)| Some(exports))
-    }
-
     fn resolve_file_type_exprs<
         E: crate::parser::ExportParamLike<ParserPlaceholder, RelativeBindingName>,
     >(
@@ -1041,21 +1026,6 @@ impl TypeResolutionPolicy for StrictTypeResolution {
 struct DeferredUpstreamTypeResolution;
 
 impl TypeResolutionPolicy for DeferredUpstreamTypeResolution {
-    fn discover_reference_exports<
-        E: crate::parser::ExportParamLike<ParserPlaceholder, RelativeBindingName>,
-    >(
-        _parsed: &crate::parser::File<E>,
-        _base: &ResolvedPath,
-        _config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
-        _schemas: &SchemaRegistry,
-        _overrides: &crate::config_loader::SourceOverrides,
-    ) -> Result<Option<crate::upstream_exports::UpstreamExports>, crate::parser::AnalysisTreeError>
-    {
-        // Source discovery records re-exports without recursively admitting
-        // their own upstream references as consumer uses.
-        Ok(None)
-    }
-
     fn resolve_file_type_exprs<
         E: crate::parser::ExportParamLike<ParserPlaceholder, RelativeBindingName>,
     >(
@@ -1298,25 +1268,18 @@ impl<'cfg, P: TypeResolutionPolicy> ModuleResolver<'cfg, P> {
     >(
         &self,
         parsed: &mut crate::parser::File<E>,
+        upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
     ) -> Result<RefCheckWitness, ModuleError> {
         let imported_modules = self.resolved_module_signatures();
         lift_module_attribute_handles(parsed, &imported_modules);
-        let upstream = P::discover_reference_exports(
-            parsed,
-            &self.io_base_dir,
-            self.session,
-            self.schemas,
-            &self.source_overrides,
-        )?;
-        crate::parser::retained::judge_configuration(
-            parsed,
-            self.schemas,
-            self.config(),
-            upstream.as_ref().map_or(
-                crate::upstream_exports::UpstreamTypeSource::Unavailable,
-                crate::upstream_exports::UpstreamTypeSource::Available,
-            ),
-        );
+        // Reuse the caller's discovery and admission policy. Imported modules
+        // and upstream source inference explicitly supply Unavailable.
+        let upstream_exports = match &upstream {
+            crate::upstream_exports::UpstreamTypeSource::Available(exports) => Some(*exports),
+            crate::upstream_exports::UpstreamTypeSource::Unavailable
+            | crate::upstream_exports::UpstreamTypeSource::DiscoveryUnavailable(_) => None,
+        };
+        crate::parser::retained::judge_configuration(parsed, self.schemas, self.config(), upstream);
         let report = parsed.expression_report();
         if let Some(rejection) = report.reported_rejection() {
             return Err(ModuleError::ReportedExpression(rejection));
@@ -1329,7 +1292,7 @@ impl<'cfg, P: TypeResolutionPolicy> ModuleResolver<'cfg, P> {
             return Err(ModuleError::Parse(error));
         }
         let bindings = crate::binding_index::BindingIndex::from_parsed_with_upstream_exports_and_module_signatures_in_session(
-            parsed, self.schemas, upstream.as_ref(), &imported_modules, self.session,
+            parsed, self.schemas, upstream_exports, &imported_modules, self.session,
         );
         crate::validation::validate_expansion_boundary_ref_types_with_bindings(
             parsed,
@@ -1416,7 +1379,10 @@ impl<'cfg, P: TypeResolutionPolicy> ModuleResolver<'cfg, P> {
                 let mut frame = frames.pop().expect("completed module import");
                 // This runs after all child imports have populated this scope,
                 // exactly as the recursive loader did.
-                let checked = self.validate_reference_types(&mut frame.parsed);
+                let checked = self.validate_reference_types(
+                    &mut frame.parsed,
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
+                );
                 self.resolving.remove(&frame.canonical);
                 self.restore_import_scope(frame.scope);
                 checked?;
@@ -1856,10 +1822,11 @@ impl<'parsed, 'cfg, E: crate::parser::ExportParamLike<ParserPlaceholder, Relativ
         config: &'cfg dyn crate::validation::deferred_types::ProviderTypeCheckContext,
         schemas: &'cfg SchemaRegistry,
         resolution: crate::config_loader::ModuleResolutionContext,
+        upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
     ) -> Result<Self, ModuleError> {
         let resolver =
             ModuleResolver::with_config_and_schemas(base_dir, config, schemas, resolution);
-        Self::check_with_resolver(parsed, resolver)
+        Self::check_with_resolver(parsed, resolver, upstream)
     }
 
     /// Bootstrap/editor variant that retains structural value checks while
@@ -1870,16 +1837,18 @@ impl<'parsed, 'cfg, E: crate::parser::ExportParamLike<ParserPlaceholder, Relativ
         config: &'cfg dyn crate::validation::deferred_types::ProviderTypeCheckContext,
         schemas: &'cfg SchemaRegistry,
         resolution: crate::config_loader::ModuleResolutionContext,
+        upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
     ) -> Result<Self, ModuleError> {
         let resolver = ModuleResolver::with_providerless_config_and_schemas(
             base_dir, config, schemas, resolution,
         );
-        Self::check_with_resolver(parsed, resolver)
+        Self::check_with_resolver(parsed, resolver, upstream)
     }
 
     fn check_with_resolver(
         parsed: &'parsed mut crate::parser::File<E>,
         mut resolver: ModuleResolver<'cfg, StrictTypeResolution>,
+        upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
     ) -> Result<Self, ModuleError> {
         StrictTypeResolution::resolve_file_type_exprs(parsed, resolver.session)?;
         let report = parsed.expression_report();
@@ -1895,9 +1864,11 @@ impl<'parsed, 'cfg, E: crate::parser::ExportParamLike<ParserPlaceholder, Relativ
             .map_err(|error| {
                 error.with_provider_type_warnings(resolver.provider_type_warnings())
             })?;
-        let root_witness = resolver.validate_reference_types(parsed).map_err(|error| {
-            error.with_provider_type_warnings(resolver.provider_type_warnings())
-        })?;
+        let root_witness = resolver
+            .validate_reference_types(parsed, upstream)
+            .map_err(|error| {
+                error.with_provider_type_warnings(resolver.provider_type_warnings())
+            })?;
         Ok(Self {
             parsed,
             resolver,
@@ -1950,7 +1921,10 @@ impl<'parsed, 'cfg, E: crate::parser::ExportParamLike<ParserPlaceholder, Relativ
         );
         resolver.source_overrides = overrides.clone();
         resolver.process_imports(&parsed.uses, &parsed.module_calls)?;
-        let root_witness = resolver.validate_reference_types(parsed)?;
+        let root_witness = resolver.validate_reference_types(
+            parsed,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        )?;
         Ok(Self {
             parsed,
             resolver,
@@ -1972,7 +1946,10 @@ impl<'parsed, 'cfg, E: crate::parser::ExportParamLike<ParserPlaceholder, Relativ
             );
         resolver.source_overrides = overrides.clone();
         resolver.process_imports(&parsed.uses, &parsed.module_calls)?;
-        let root_witness = resolver.validate_reference_types(parsed)?;
+        let root_witness = resolver.validate_reference_types(
+            parsed,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        )?;
         Ok(Self {
             parsed,
             resolver,
@@ -2082,7 +2059,7 @@ pub fn prepare_root_export_validation(
 ///
 /// let parsed = ParsedFile::default();
 /// let checks = TypeCheckSession::run(&ProviderContext::new(carina_core::EnvironmentSnapshot::empty()), |session| {
-///     resolve_modules_providerless(parsed, &ResolvedPath::new(".").unwrap(), session)
+///     resolve_modules_providerless(parsed, &ResolvedPath::new(".").unwrap(), session, carina_core::upstream_exports::UpstreamTypeSource::Unavailable)
 /// });
 /// checks.publish(&mut Vec::new());
 /// ```
@@ -2090,8 +2067,15 @@ pub fn resolve_modules_providerless(
     parsed: ParsedRootDirectory,
     base_dir: &ResolvedPath,
     session: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> Result<ModuleResolvedParsedFile, ModuleError> {
-    resolve_modules_with_providerless_config(parsed, base_dir, session, &SchemaRegistry::new())
+    resolve_modules_with_providerless_config(
+        parsed,
+        base_dir,
+        session,
+        &SchemaRegistry::new(),
+        upstream,
+    )
 }
 
 /// Resolve all modules in a parsed file with the given parser configuration.
@@ -2104,6 +2088,7 @@ pub fn resolve_modules_with_config<E: ResolveExportBindingPhase<ParserPlaceholde
     base_dir: &ResolvedPath,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &SchemaRegistry,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> Result<ModuleResolvedFile<E::Absolute>, ModuleError> {
     resolve_modules_with_config_and_overrides(
         parsed,
@@ -2111,6 +2096,7 @@ pub fn resolve_modules_with_config<E: ResolveExportBindingPhase<ParserPlaceholde
         config,
         schemas,
         &Default::default(),
+        upstream,
     )
 }
 
@@ -2125,13 +2111,15 @@ pub fn resolve_modules_with_config_and_overrides<
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &SchemaRegistry,
     overrides: &crate::config_loader::SourceOverrides,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> Result<ModuleResolvedFile<E::Absolute>, ModuleError> {
     let resolution = parsed.module_resolution_context();
     let mut parsed = parsed.into_parsed();
     let mut resolver =
         ModuleResolver::with_config_and_schemas(base_dir, config, schemas, resolution);
     resolver.source_overrides = overrides.clone();
-    let expanded = RefCheckedModuleGraph::check_with_resolver(&mut parsed, resolver)?.expand()?;
+    let expanded =
+        RefCheckedModuleGraph::check_with_resolver(&mut parsed, resolver, upstream)?.expand()?;
     ensure_expanded_root_graph(&expanded)?;
     finalize_deferred_for_bodies(expanded)
         .map(|graph| publish_authored_module_graph(graph, config.catalog()))
@@ -2144,6 +2132,7 @@ pub fn resolve_modules_with_providerless_config<E: ResolveExportBindingPhase<Par
     base_dir: &ResolvedPath,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &SchemaRegistry,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> Result<ModuleResolvedFile<E::Absolute>, ModuleError> {
     let resolution = parsed.module_resolution_context();
     let mut parsed = parsed.into_parsed();
@@ -2160,6 +2149,7 @@ pub fn resolve_modules_with_providerless_config<E: ResolveExportBindingPhase<Par
             config,
             schemas,
             resolution,
+            upstream,
         )?
         .expand()?;
         ensure_expanded_root_graph(&expanded)?;
@@ -2176,11 +2166,12 @@ pub fn resolve_module_template_with_config<E: ResolveExportBindingPhase<ParserPl
     base_dir: &ResolvedPath,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &SchemaRegistry,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> Result<ModuleResolvedFile<E::Absolute>, ModuleError> {
     let resolution = parsed.module_resolution_context();
     let mut parsed = parsed.into_parsed();
     let expanded =
-        RefCheckedModuleGraph::check(&mut parsed, base_dir, config, schemas, resolution)?
+        RefCheckedModuleGraph::check(&mut parsed, base_dir, config, schemas, resolution, upstream)?
             .expand()?;
     finalize_deferred_for_bodies(expanded)
         .map(|graph| publish_authored_module_graph(graph, config.catalog()))
@@ -2194,6 +2185,7 @@ pub fn resolve_module_template_with_providerless_config<
     base_dir: &ResolvedPath,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &SchemaRegistry,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> Result<ModuleResolvedFile<E::Absolute>, ModuleError> {
     let resolution = parsed.module_resolution_context();
     let mut parsed = parsed.into_parsed();
@@ -2210,6 +2202,7 @@ pub fn resolve_module_template_with_providerless_config<
             config,
             schemas,
             resolution,
+            upstream,
         )?
         .expand()?;
         finalize_deferred_for_bodies(expanded)
@@ -2282,6 +2275,7 @@ pub fn resolve_modules_with_diagnostics<E: ResolveExportBindingPhase<ParserPlace
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &SchemaRegistry,
     covered_findings: &[crate::validation::ModuleCallFinding],
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> ModuleResolutionReport<E::Absolute> {
     resolve_modules_with_diagnostics_and_overrides(
         parsed,
@@ -2290,6 +2284,7 @@ pub fn resolve_modules_with_diagnostics<E: ResolveExportBindingPhase<ParserPlace
         schemas,
         covered_findings,
         &Default::default(),
+        upstream,
     )
 }
 
@@ -2302,6 +2297,7 @@ pub fn resolve_modules_with_diagnostics_and_overrides<
     schemas: &SchemaRegistry,
     covered_findings: &[crate::validation::ModuleCallFinding],
     overrides: &crate::config_loader::SourceOverrides,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> ModuleResolutionReport<E::Absolute> {
     let mut resolver = ModuleResolver::with_constraint_reports(
         base_dir,
@@ -2310,7 +2306,12 @@ pub fn resolve_modules_with_diagnostics_and_overrides<
         parsed.module_resolution_context(),
     );
     resolver.source_overrides = overrides.clone();
-    resolve_modules_with_diagnostics_and_resolver(parsed.parsed(), resolver, covered_findings)
+    resolve_modules_with_diagnostics_and_resolver(
+        parsed.parsed(),
+        resolver,
+        covered_findings,
+        upstream,
+    )
 }
 
 /// Provider-value query result; this deliberately exposes no authored graph or
@@ -2330,6 +2331,7 @@ pub fn finalize_provider_metadata_with_module_overrides(
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &SchemaRegistry,
     overrides: &crate::config_loader::SourceOverrides,
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> ProviderMetadataResolution {
     let report = resolve_modules_with_diagnostics_and_overrides(
         parsed,
@@ -2338,6 +2340,7 @@ pub fn finalize_provider_metadata_with_module_overrides(
         schemas,
         &[],
         overrides,
+        upstream,
     );
     match report.outcome {
         ModuleResolutionDiagnosticResult::Expanded { mut graph } => {
@@ -2366,6 +2369,7 @@ pub fn resolve_modules_with_providerless_diagnostics<
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     schemas: &SchemaRegistry,
     covered_findings: &[crate::validation::ModuleCallFinding],
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> ModuleResolutionReport<E::Absolute> {
     let resolver = ModuleResolver::with_providerless_constraint_reports(
         base_dir,
@@ -2373,7 +2377,12 @@ pub fn resolve_modules_with_providerless_diagnostics<
         schemas,
         parsed.module_resolution_context(),
     );
-    resolve_modules_with_diagnostics_and_resolver(parsed.parsed(), resolver, covered_findings)
+    resolve_modules_with_diagnostics_and_resolver(
+        parsed.parsed(),
+        resolver,
+        covered_findings,
+        upstream,
+    )
 }
 
 fn resolve_modules_with_diagnostics_and_resolver<
@@ -2382,12 +2391,13 @@ fn resolve_modules_with_diagnostics_and_resolver<
     parsed: &crate::parser::File<E>,
     mut resolver: ModuleResolver<'_, StrictTypeResolution>,
     covered_findings: &[crate::validation::ModuleCallFinding],
+    upstream: crate::upstream_exports::UpstreamTypeSource<'_>,
 ) -> ModuleResolutionReport<E::Absolute> {
     let mut graph = parsed.clone();
     let root = root_expansion_scope();
     let mut errors = resolver.process_imports_collecting(&graph.uses, &graph.module_calls);
     let mut contributions = Vec::new();
-    match resolver.validate_reference_types(&mut graph) {
+    match resolver.validate_reference_types(&mut graph, upstream) {
         Ok(root_witness) => {
             let (expanded, expansion_errors) = resolve_modules_with_resolver_collecting(
                 &graph,

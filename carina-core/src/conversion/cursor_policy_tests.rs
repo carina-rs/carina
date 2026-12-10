@@ -1348,7 +1348,11 @@ fn conversion_no_as_directory_inventory_is_vacuous_without_any_walk_evidence() {
         }
         crate::validation::deferred_types::with_session_for_test(&catalog, |session| {
             match crate::module_resolver::resolve_modules_with_providerless_config(
-                parsed, &path, session, &schemas,
+                parsed,
+                &path,
+                session,
+                &schemas,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             ) {
                 Ok(graph) => {
                     assert_eq!(case["expected"]["status"], "ok", "{}", case["name"]);

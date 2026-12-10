@@ -65,6 +65,84 @@ fn run(fixture: &Fixture, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "status={}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn prepare_recovery(source: &str) -> Fixture {
+    let fixture = Fixture::new(Kind::Reexport, source);
+    prepare_plan(&fixture, Kind::Reexport);
+    fs::write(
+        fixture.down.join("main.crn"),
+        "let r = mock.test.resource { name = 'd' comment = 'original' }\n",
+    )
+    .unwrap();
+    assert_success(&run(&fixture, &["apply", "--auto-approve"]));
+    fs::write(fixture.down.join("main.crn"), &fixture.source).unwrap();
+    assert_eq!(state(&fixture)["resources"].as_array().unwrap().len(), 1);
+    fixture
+}
+
+fn state(fixture: &Fixture) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(fixture.down.join("carina.state.json")).unwrap()).unwrap()
+}
+
+fn check_recovery_destroy(source: &str) {
+    let fixture = prepare_recovery(source);
+    assert_success(&run(&fixture, &["destroy", "--auto-approve"]));
+    assert_eq!(state(&fixture)["resources"], serde_json::json!([]));
+    let provider: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.down.join("mock-state.json")).unwrap()).unwrap();
+    assert_eq!(provider["states"], serde_json::json!({}));
+}
+
+#[test]
+fn destroy_accepts_untypeable_reexport_in_recovery() {
+    check_recovery_destroy("let r = mock.test.resource { name = 'd' comment = up.x }\n");
+}
+
+#[test]
+fn destroy_skips_ordinary_slot_mismatch_with_upstream_in_recovery() {
+    for source in [
+        "let n = mock.iam.Role { role_name = 'n' max_session_duration = 3600 }\nlet r = mock.test.resource { name = 'd' comment = n.max_session_duration }\n",
+        "fn number(): Int { 5 }\nlet r = mock.test.resource { name = 'd' }\nexports { ordinary: String = number() }\n",
+    ] {
+        check_recovery_destroy(source);
+    }
+}
+
+#[test]
+fn state_refresh_accepts_untypeable_reexport_in_recovery() {
+    let fixture = prepare_recovery("let r = mock.test.resource { name = 'd' comment = up.x }\n");
+    let before = state(&fixture);
+    let provider_path = fixture.down.join("mock-state.json");
+    let mut provider: serde_json::Value =
+        serde_json::from_slice(&fs::read(&provider_path).unwrap()).unwrap();
+    let resource = provider["states"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap();
+    resource["comment"] = serde_json::json!("refreshed");
+    fs::write(&provider_path, serde_json::to_vec(&provider).unwrap()).unwrap();
+
+    assert_success(&run(&fixture, &["state", "refresh"]));
+    let after = state(&fixture);
+    assert!(after["serial"].as_u64().unwrap() > before["serial"].as_u64().unwrap());
+    assert_eq!(after["resources"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        after["resources"][0]["current"]["attributes"]["comment"],
+        "refreshed"
+    );
+}
+
 fn assert_json(fixture: &Fixture, json: &serde_json::Value, message: &str, export: &str) {
     let offset = fixture.source.find(&format!("up.{export}")).unwrap();
     let prefix = &fixture.source[..offset];
@@ -272,6 +350,7 @@ fn annotated_reexport_retains_main_fit_and_misfit() {
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(output.status.success(), expected.is_none(), "{json}");
         if let Some(message) = expected {
+            assert_eq!(json["errors"].as_array().unwrap().len(), 1, "{json}");
             assert_eq!(json["errors"][0]["message"], message, "{json}");
         }
     }

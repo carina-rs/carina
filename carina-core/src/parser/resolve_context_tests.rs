@@ -536,6 +536,7 @@ fn share_fn_retained_module_counts(
                     &root,
                     session,
                     &schemas,
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
                 .unwrap()
             });

@@ -3,8 +3,8 @@
 use super::{UpstreamExportEntries, UpstreamExportType};
 use crate::provider_text::DiagnosticText;
 use crate::static_type::{
-    ConsumerExportStaticType, ConsumerInferredUncheckedReason, ConsumerResolvedType,
-    ConsumerStaticType, NotInferableReason, StaticType, StaticTypeResolutionError,
+    ConsumerExportStaticType, ConsumerResolvedType, ConsumerStaticType, NotInferableReason,
+    UnnameableInConsumer,
 };
 
 /// A used inferred export always has a consumer-resolved type. Explicit
@@ -132,12 +132,9 @@ impl<'a> UpstreamReferenceExports<'a> {
             UpstreamExportType::Static(ConsumerExportStaticType::Declared(ty)) => {
                 return Ok(Some(UpstreamReferenceType::Declared(ty)));
             }
-            UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Known(
-                ty,
-            ))) => return Ok(Some(UpstreamReferenceType::Inferred(ty))),
-            UpstreamExportType::Static(ConsumerExportStaticType::Inferred(
-                StaticType::Unchecked(reason),
-            )) => UntypeableExportReason::from_inference(reason),
+            UpstreamExportType::Static(ConsumerExportStaticType::Inferred(ty)) => {
+                return Ok(Some(UpstreamReferenceType::Inferred(ty)));
+            }
             UpstreamExportType::Uncheckable(
                 UntypeableExportReason::ProviderSchemaUnavailable { provider },
             ) if !self.providers.declares(provider) => {
@@ -156,7 +153,7 @@ impl<'a> UpstreamReferenceExports<'a> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UntypeableExportReason {
     Forwarded {
         reference: String,
@@ -169,25 +166,8 @@ pub enum UntypeableExportReason {
         provider: String,
     },
     NotInferable(NotInferableReason),
-    Unnameable {
-        type_label: String,
-        error: StaticTypeResolutionError,
-    },
+    Unnameable(UnnameableInConsumer),
     InferenceNotRun,
-}
-
-impl UntypeableExportReason {
-    fn from_inference(reason: &ConsumerInferredUncheckedReason) -> Self {
-        match reason {
-            ConsumerInferredUncheckedReason::NotInferable(reason) => {
-                Self::NotInferable(reason.clone())
-            }
-            ConsumerInferredUncheckedReason::UnnameableInConsumer(reason) => Self::Unnameable {
-                type_label: reason.original().to_string(),
-                error: reason.resolution_error().clone(),
-            },
-        }
-    }
 }
 
 impl std::fmt::Display for UntypeableExportReason {
@@ -233,10 +213,11 @@ impl std::fmt::Display for UntypeableExportReason {
                     DiagnosticText::new(identity.to_string())
                 )
             }
-            Self::Unnameable { type_label, error } => write!(
+            Self::Unnameable(reason) => write!(
                 f,
-                "has type '{}', which cannot be resolved in this configuration ({error})",
-                DiagnosticText::new(type_label)
+                "has type '{}', which cannot be resolved in this configuration ({})",
+                DiagnosticText::new(reason.original().to_string()),
+                reason.resolution_error(),
             ),
             Self::InferenceNotRun => {
                 f.write_str("has no type annotation and its type has not been inferred")
@@ -245,7 +226,7 @@ impl std::fmt::Display for UntypeableExportReason {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UntypeableExportUse {
     binding: String,
     export: String,
@@ -286,21 +267,13 @@ impl std::fmt::Display for UntypeableExportUse {
     }
 }
 
-impl std::error::Error for UntypeableExportUse {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match &self.reason {
-            UntypeableExportReason::NotInferable(reason) => Some(reason),
-            UntypeableExportReason::Unnameable { error, .. } => Some(error),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for UntypeableExportUse {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::parser::{ProviderContext, ResourceTypePath, TypeExpr};
-    use crate::static_type::UnnameableInConsumer;
+    use crate::static_type::{StaticType, StaticTypeResolutionError};
 
     fn reject(static_type: UpstreamExportType) -> Box<UntypeableExportUse> {
         let entries = std::collections::HashMap::from([(
@@ -321,6 +294,29 @@ mod tests {
         )
         .resolve("up", "x")
         .unwrap_err()
+    }
+
+    #[test]
+    fn upstream_export_display_embeds_cause_without_duplicating_error_chain() {
+        for reason in [
+            UntypeableExportReason::NotInferable(NotInferableReason::ValueDependent {
+                reason: "runtime metadata".into(),
+            }),
+            UntypeableExportReason::Unnameable(UnnameableInConsumer::new(
+                TypeExpr::DottedUnresolved(ResourceTypePath::new("missing", "Thing.Id")),
+                StaticTypeResolutionError::UnknownCustomType {
+                    name: "missing.Thing.Id".into(),
+                },
+            )),
+        ] {
+            let error = crate::static_type::InferenceError::UntypeableUpstreamExport {
+                error: reject(UpstreamExportType::Uncheckable(reason)),
+            };
+            assert!(
+                std::error::Error::source(&error).is_none(),
+                "Display already includes the cause: {error}"
+            );
+        }
     }
 
     #[test]
@@ -358,10 +354,8 @@ mod tests {
             ),
         ];
         for (reason, text) in reasons {
-            let error = reject(UpstreamExportType::Static(
-                ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-                    ConsumerInferredUncheckedReason::NotInferable(reason),
-                )),
+            let error = reject(UpstreamExportType::Uncheckable(
+                UntypeableExportReason::NotInferable(reason),
             ));
             assert_eq!(
                 error.to_string(),
@@ -369,7 +363,7 @@ mod tests {
                     "upstream_state 'up': export 'x' {text}, so its type cannot be checked here. Declare its type in the upstream."
                 )
             );
-            assert!(std::error::Error::source(&error).is_some());
+            assert!(std::error::Error::source(&error).is_none());
         }
         for (reason, text, advice) in [
             (
@@ -447,10 +441,8 @@ mod tests {
                 TypeExpr::DottedUnresolved(ResourceTypePath::new("missing", "Thing.Id")),
                 error.clone(),
             );
-            let rejected = reject(UpstreamExportType::Static(
-                ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-                    ConsumerInferredUncheckedReason::UnnameableInConsumer(reason),
-                )),
+            let rejected = reject(UpstreamExportType::Uncheckable(
+                UntypeableExportReason::Unnameable(reason),
             ));
             assert_eq!(
                 rejected.to_string(),
@@ -458,12 +450,7 @@ mod tests {
                     "upstream_state 'up': export 'x' has type 'missing.Thing.Id', which cannot be resolved in this configuration ({cause}), so its type cannot be checked here. Declare its type in the upstream."
                 )
             );
-            assert_eq!(
-                std::error::Error::source(&rejected)
-                    .unwrap()
-                    .downcast_ref::<StaticTypeResolutionError>(),
-                Some(&error)
-            );
+            assert!(std::error::Error::source(&rejected).is_none());
         }
     }
 
@@ -491,7 +478,7 @@ mod tests {
                 "inferred".into(),
                 super::super::UpstreamExportEntry {
                     static_type: UpstreamExportType::Static(ConsumerExportStaticType::Inferred(
-                        StaticType::Known(ty.clone()),
+                        ty.clone(),
                     )),
                     value: None,
                 },

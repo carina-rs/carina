@@ -50,9 +50,8 @@ use crate::schema::{
     SchemaRegistry, Shape, TypeError, TypeIdentity,
 };
 use crate::static_type::{
-    ConsumerExportStaticType, ConsumerInferredUncheckedReason, ConsumerResolvedType,
-    ConsumerStaticType, ExportStaticType, StaticType, StaticTypeResolutionError,
-    UnnameableInConsumer,
+    ConsumerExportStaticType, ConsumerResolvedType, ConsumerStaticType, ExportStaticType,
+    StaticType, StaticTypeResolutionError, UnnameableInConsumer,
 };
 
 /// Lift a module-boundary [`TypeExpr`] into the schema type system.
@@ -8532,32 +8531,30 @@ pub fn resolve_file_type_exprs_best_effort<
 pub fn resolve_export_static_type_for_consumer(
     static_type: ExportStaticType,
     config: &ProviderContext,
-) -> Result<ConsumerExportStaticType, crate::static_type::InferenceError> {
-    let resolved = match static_type {
-        ExportStaticType::Declared(type_expr) => {
-            ConsumerExportStaticType::Declared(resolve_consumer_static_type(&type_expr, config))
-        }
+) -> Result<crate::upstream_exports::UpstreamExportType, crate::static_type::InferenceError> {
+    use crate::upstream_exports::{UntypeableExportReason, UpstreamExportType};
+
+    Ok(match static_type {
+        ExportStaticType::Declared(type_expr) => UpstreamExportType::Static(
+            ConsumerExportStaticType::Declared(resolve_consumer_static_type(&type_expr, config)),
+        ),
         ExportStaticType::Inferred(StaticType::Known(type_expr)) => {
-            let resolved = match resolve_consumer_static_type(&type_expr, config) {
-                StaticType::Known(resolved) => StaticType::Known(resolved),
-                StaticType::Unchecked(reason) => StaticType::Unchecked(
-                    ConsumerInferredUncheckedReason::UnnameableInConsumer(reason),
-                ),
-            };
-            ConsumerExportStaticType::Inferred(resolved)
+            match resolve_consumer_static_type(&type_expr, config) {
+                StaticType::Known(resolved) => {
+                    UpstreamExportType::Static(ConsumerExportStaticType::Inferred(resolved))
+                }
+                StaticType::Unchecked(reason) => {
+                    UpstreamExportType::Uncheckable(UntypeableExportReason::Unnameable(reason))
+                }
+            }
         }
         ExportStaticType::Inferred(StaticType::Unchecked(
             crate::static_type::InferredUncheckedReason::NotInferable(reason),
-        )) => ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::NotInferable(reason),
-        )),
+        )) => UpstreamExportType::Uncheckable(UntypeableExportReason::NotInferable(reason)),
         ExportStaticType::Inferred(StaticType::Unchecked(
             crate::static_type::InferredUncheckedReason::InferenceFailed(error),
-        )) => {
-            return Err(error);
-        }
-    };
-    Ok(resolved)
+        )) => return Err(error),
+    })
 }
 
 /// Return whether a merged configuration directory is a module definition.

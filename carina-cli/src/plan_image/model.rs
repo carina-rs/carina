@@ -1779,6 +1779,7 @@ mod tests {
                     parsed,
                     &carina_core::paths::ResolvedPath::new(fixture.path()).unwrap(),
                     session,
+                    carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
                 .expect("cross the deferred-body resolution seam")
             },

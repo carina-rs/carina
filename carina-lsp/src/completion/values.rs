@@ -17,8 +17,7 @@ use carina_core::schema::{
     TypeIdentity, TypeInSchema,
 };
 use carina_core::static_type::{
-    ConsumerExportStaticType, ConsumerInferredUncheckedReason, NotInferableReason, StaticType,
-    UnnameableInConsumer,
+    ConsumerExportStaticType, NotInferableReason, StaticType, UnnameableInConsumer,
 };
 use carina_core::upstream_exports::{UpstreamExportEntry, UpstreamExportType};
 
@@ -106,18 +105,18 @@ fn structural_type_for_completion(entry: &UpstreamExportEntry) -> UpstreamComple
         UpstreamExportType::Static(ConsumerExportStaticType::Declared(StaticType::Known(
             resolved,
         )))
-        | UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Known(
-            resolved,
-        ))) => UpstreamCompletionStaticType::Known(resolved.type_expr()),
+        | UpstreamExportType::Static(ConsumerExportStaticType::Inferred(resolved)) => {
+            UpstreamCompletionStaticType::Known(resolved.type_expr())
+        }
         UpstreamExportType::Static(ConsumerExportStaticType::Declared(StaticType::Unchecked(
             reason,
         ))) => UpstreamCompletionStaticType::DeclaredUnnameable(reason),
-        UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::UnnameableInConsumer(reason),
-        ))) => UpstreamCompletionStaticType::InferredUnnameable(reason),
-        UpstreamExportType::Static(ConsumerExportStaticType::Inferred(StaticType::Unchecked(
-            ConsumerInferredUncheckedReason::NotInferable(reason),
-        ))) => UpstreamCompletionStaticType::NotInferable(reason),
+        UpstreamExportType::Uncheckable(
+            carina_core::upstream_exports::UntypeableExportReason::Unnameable(reason),
+        ) => UpstreamCompletionStaticType::InferredUnnameable(reason),
+        UpstreamExportType::Uncheckable(
+            carina_core::upstream_exports::UntypeableExportReason::NotInferable(reason),
+        ) => UpstreamCompletionStaticType::NotInferable(reason),
         UpstreamExportType::Uncheckable(reason) => {
             UpstreamCompletionStaticType::Uncheckable(reason)
         }
@@ -2947,9 +2946,9 @@ mod return_type_fits_tests {
             carina_core::static_type::ExportStaticType::Declared(TypeExpr::DottedUnresolved(
                 carina_core::parser::ResourceTypePath::new("awscc", "ec2.VpcId"),
             ));
-        let Ok(carina_core::static_type::ConsumerExportStaticType::Declared(
+        let Ok(UpstreamExportType::Static(ConsumerExportStaticType::Declared(
             StaticType::Unchecked(reason),
-        )) = carina_core::validation::resolve_export_static_type_for_consumer(
+        ))) = carina_core::validation::resolve_export_static_type_for_consumer(
             declared,
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         )

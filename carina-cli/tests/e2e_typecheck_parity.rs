@@ -2160,6 +2160,7 @@ fn assert_module_resolution_expands(base_dir: &std::path::Path, schemas: &Schema
             session,
             schemas,
             &covered_findings,
+            carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
         )
         .into_validation(&mut carina_core::test_utils::conversion_validation::<
             std::convert::Infallible,
@@ -5309,6 +5310,7 @@ awscc.cloudfront.Distribution {
                 &carina_core::paths::ResolvedPath::new(fixture.path()).unwrap(),
                 session,
                 &schemas,
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("expand module call without panicking")
         });

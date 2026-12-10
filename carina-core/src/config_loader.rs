@@ -3709,6 +3709,7 @@ for account_id in orgs.accounts {
                     &crate::paths::ResolvedPath::new(&dir).unwrap(),
                     session,
                     &SchemaRegistry::new(),
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
                 .expect("directory fixture crosses the module-resolution seam")
             },
@@ -3898,6 +3899,7 @@ let orgs = upstream_state {
                     &crate::paths::ResolvedPath::new(fixture.path()).unwrap(),
                     session,
                     &SchemaRegistry::new(),
+                    crate::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
                 .map_err(Box::new)
             },

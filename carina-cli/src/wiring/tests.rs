@@ -200,15 +200,13 @@ fn round1_4_chained_upstream_diagnostics_are_rendered_once() {
     let declarations = HashMap::from([(
         "count".into(),
         carina_core::upstream_exports::UpstreamExportEntry {
-            static_type: carina_core::upstream_exports::UpstreamExportType::Static(
-                carina_core::validation::resolve_export_static_type_for_consumer(
-                    carina_core::static_type::ExportStaticType::Declared(
-                        carina_core::parser::TypeExpr::Int,
-                    ),
-                    &context,
-                )
-                .unwrap(),
-            ),
+            static_type: carina_core::validation::resolve_export_static_type_for_consumer(
+                carina_core::static_type::ExportStaticType::Declared(
+                    carina_core::parser::TypeExpr::Int,
+                ),
+                &context,
+            )
+            .unwrap(),
             value: None,
         },
     )]);
@@ -257,20 +255,18 @@ fn round1_4_chained_upstream_diagnostics_are_rendered_once() {
 #[test]
 fn review_6_settlement_keeps_typed_admission_error_with_diagnostics() {
     use carina_core::static_type::ExportStaticType;
-    use carina_core::upstream_exports::{UpstreamExportEntry, UpstreamExportType};
+    use carina_core::upstream_exports::UpstreamExportEntry;
     let runtime = crate::test_support::TestCommandRuntime::new();
     let wiring = WiringContext::new_for_test(&runtime, vec![], &[]);
     let context = wiring.provider_context().as_provider_context();
     let declarations = HashMap::from([(
         "count".into(),
         UpstreamExportEntry {
-            static_type: UpstreamExportType::Static(
-                carina_core::validation::resolve_export_static_type_for_consumer(
-                    ExportStaticType::Declared(carina_core::parser::TypeExpr::Int),
-                    context,
-                )
-                .unwrap(),
-            ),
+            static_type: carina_core::validation::resolve_export_static_type_for_consumer(
+                ExportStaticType::Declared(carina_core::parser::TypeExpr::Int),
+                context,
+            )
+            .unwrap(),
             value: None,
         },
     )]);
@@ -738,6 +734,7 @@ fn retained_deferred_warnings_match_source_location_for_both_file_owners() {
                 &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
                 session,
                 &SchemaRegistry::new(),
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .unwrap()
         },
@@ -1512,6 +1509,7 @@ fn anonymous_to_named_fixed_point_uses_state_origin_after_undeclared_hash_projec
                 &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
                 session,
                 &SchemaRegistry::new(),
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("test fixture crosses module resolution")
         },
@@ -1852,6 +1850,7 @@ query {}
                 &carina_core::paths::ResolvedPath::new(&root_dir).unwrap(),
                 session,
                 &SchemaRegistry::new(),
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("anonymous calls must expand")
         });
@@ -1951,6 +1950,7 @@ outer {{}}
                 &carina_core::paths::ResolvedPath::new(&root_dir).unwrap(),
                 session,
                 &SchemaRegistry::new(),
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("nested calls must expand")
         });
@@ -2770,6 +2770,7 @@ where
                 &carina_core::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                 session,
                 &carina_core::schema::SchemaRegistry::new(),
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("test fixture crosses module resolution")
         },
@@ -8442,6 +8443,7 @@ async fn prelude_multifile_plan_migrates_legacy_and_renames_named_orphan() {
                 &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
                 session,
                 &SchemaRegistry::new(),
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("test fixture crosses module resolution")
         },
@@ -8633,6 +8635,7 @@ async fn late_multifile_plan_migrates_legacy_and_renames_named_orphan() {
                 &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
                 session,
                 &SchemaRegistry::new(),
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("test fixture crosses module resolution")
         },
@@ -13321,6 +13324,7 @@ mod expand_same_config_deferred_for_tests {
                     carina_core::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                     &carina_core::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                     session,
+                    carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
                 .map_err(Box::<dyn std::error::Error>::from)
             },

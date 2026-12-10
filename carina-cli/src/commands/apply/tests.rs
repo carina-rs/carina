@@ -171,6 +171,7 @@ where
                 &carina_core::paths::ResolvedPath::new(&base_dir).unwrap(),
                 session,
                 &carina_core::schema::SchemaRegistry::new(),
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("test fixture crosses module resolution")
         },
@@ -1087,6 +1088,7 @@ for account_id in orgs.accounts {
                 carina_core::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                 &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
                 session,
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
             )
             .expect("cross the deferred-body resolution seam")
         },
@@ -10378,6 +10380,7 @@ mod apply_deferred_for_parity {
                     carina_core::config_loader::ParsedRootDirectory::from_parsed_for_test(parsed),
                     &carina_core::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
                     session,
+                    carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
                 )
                 .expect("cross the deferred-body resolution seam")
             },

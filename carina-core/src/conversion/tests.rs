@@ -1122,6 +1122,7 @@ fn conversion_module_instances_are_isolated() -> TestResult {
                 &path,
                 session,
                 &fixture.schemas,
+                crate::upstream_exports::UpstreamTypeSource::Unavailable,
             )
         })
         .map_err(|e| format!("normal module parse/expansion rejected authored source: {e}"))?;
