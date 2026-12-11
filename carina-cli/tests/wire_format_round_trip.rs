@@ -111,7 +111,8 @@ fn completed_read_mixed_base_saved_plan_round_trips_every_byte() {
         .join("tests/fixtures/plan_display/reads_mixed");
     let fixture = include_str!("fixtures/plan_display/reads_mixed/carina.v52.plan.json")
         .replace("<TIMESTAMP>", "2026-12-07T00:00:00Z")
-        .replace("<SOURCE>", source.to_str().unwrap());
+        .replace("<SOURCE>", source.to_str().unwrap())
+        .replace("<VERSION>", env!("CARGO_PKG_VERSION"));
     let wire = assert_json_value_round_trip::<PlanFile>(&fixture);
     assert_eq!(wire["version"], 52);
     assert_eq!(

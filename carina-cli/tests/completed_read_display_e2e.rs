@@ -379,7 +379,7 @@ fn completed_reads_mixed_plan_keeps_one_deferred_action_and_exact_base_wire_byte
 }
 
 fn normalize_plan_bytes(text: &str) -> String {
-    // Rewrite only the three permitted top-level values; preserve all other bytes.
+    // Rewrite only the four permitted top-level values; preserve all other bytes.
     let mut normalized = String::new();
     for line in text.split_inclusive('\n') {
         if line.starts_with("  \"timestamp\": ") {
@@ -388,6 +388,8 @@ fn normalize_plan_bytes(text: &str) -> String {
             normalized.push_str("  \"source_path\": \"<SOURCE>\",\n");
         } else if line.starts_with("  \"source_identity\": ") {
             normalized.push_str("  \"source_identity\": \"<SOURCE>\",\n");
+        } else if line.starts_with("  \"carina_version\": ") {
+            normalized.push_str("  \"carina_version\": \"<VERSION>\",\n");
         } else {
             normalized.push_str(line);
         }
