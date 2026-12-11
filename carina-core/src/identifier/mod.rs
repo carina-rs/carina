@@ -3927,6 +3927,7 @@ fn resolve_deferred_create_only_value(
         | Err(
             crate::resolver::ResolutionError::Message(_)
             | crate::resolver::ResolutionError::SecretInPublicPosition(_)
+            | crate::resolver::ResolutionError::Decrypt(_)
             | crate::resolver::ResolutionError::CollectionPayload(_)
             | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
             | crate::resolver::ResolutionError::Knowledge(_)

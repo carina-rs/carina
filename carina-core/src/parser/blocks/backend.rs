@@ -58,7 +58,7 @@ pub(in crate::parser) fn parse_backend_block(
 pub(in crate::parser) fn parse_upstream_state_expr(
     pair: pest::iterators::Pair<Rule>,
     binding_name: &str,
-    ctx: &ParseContext,
+    preprocessed_file: &PreprocessedFile,
 ) -> Result<UpstreamState, ParseError> {
     let (block_line, _) = pair.as_span().start_pos().line_col();
     let inner = pair.into_inner();
@@ -70,11 +70,14 @@ pub(in crate::parser) fn parse_upstream_state_expr(
         }
         let (attr_line, _) = attr_pair.as_span().start_pos().line_col();
         let mut attr_inner = attr_pair.into_inner();
-        let key = ctx.authored_key(next_pair(
-            &mut attr_inner,
-            "attribute name",
-            "upstream_state expression",
-        )?);
+        let key = crate::parser::AttributeKey::authored_in_file(
+            next_pair(
+                &mut attr_inner,
+                "attribute name",
+                "upstream_state expression",
+            )?,
+            preprocessed_file,
+        );
         let value_pair = next_pair(
             &mut attr_inner,
             "attribute value",

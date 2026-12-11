@@ -1005,7 +1005,7 @@ where
 }
 
 fn record_with_test_context(contents: PlanFileContents) -> PlanFile {
-    let ctx = ValidatedConfig::from_factories_for_test_with_provider_phase(
+    let ctx = ValidatedConfig::from_factories_for_test_loading(
         &crate::test_support::TestCommandRuntime::new(),
         (),
         Vec::new(),
@@ -1026,7 +1026,7 @@ fn record_with_test_schemas(contents: PlanFileContents, schemas: &SchemaRegistry
         .iter()
         .map(|(provider, _resource_type, _kind, schema)| (provider.to_string(), schema.clone()))
         .collect::<Vec<_>>();
-    let ctx = ValidatedConfig::from_factories_with_additional_schemas_for_test(
+    let ctx = ValidatedConfig::from_factories_with_additional_schemas_loading_for_test(
         &crate::test_support::TestCommandRuntime::new(),
         (),
         Vec::new(),
@@ -4969,7 +4969,7 @@ async fn saved_plan_provider_validation_preserves_typed_source_and_replan_hint()
         .iter()
         .map(carina_core::parser::ProviderConfig::loading_projection)
         .collect::<Vec<_>>();
-    let context = ValidatedConfig::from_factories_for_test_with_provider_phase(
+    let context = ValidatedConfig::from_factories_for_test_loading(
         fixture.runtime(),
         (),
         vec![Box::new(
@@ -4991,7 +4991,7 @@ async fn saved_plan_provider_validation_preserves_typed_source_and_replan_hint()
     )
     .expect("saved plan must round-trip through its on-disk representation");
     let source = ResolvedPath::new(tmp.path()).unwrap();
-    let providers = ProviderLoad::for_test_with_provider_phase(
+    let providers = ProviderLoad::for_test_loading(
         fixture.runtime(),
         crate::wiring::LoadedProviderFactory::for_test(vec![Box::new(
             crate::test_support::ConfigurableMockFactory::with_string_setting("target"),

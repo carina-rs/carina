@@ -625,7 +625,7 @@ fn parse_primary_inner_with_resource_or_module(
         }
         Rule::upstream_state_expr => {
             let line = ctx.original_position(&inner)?.line();
-            let us = parse_upstream_state_expr(inner, binding_name_str, ctx)?;
+            let us = parse_upstream_state_expr(inner, binding_name_str, preprocessed_file)?;
             if ctx.upstream_states.contains_key(us.binding.as_str()) {
                 return Err(ParseError::Leaf(ParseErrorLeaf::DuplicateBinding {
                     name: us.binding.to_string(),

@@ -7117,6 +7117,12 @@ impl<P: crate::resource::PlaceholderKind, B: crate::resource::BindingAddress>
     }
 }
 
+impl From<&crate::parser::ProviderLoadingConfig> for ProviderInstanceKey {
+    fn from(config: &crate::parser::ProviderLoadingConfig) -> Self {
+        Self::new(config.name(), config.binding().map(str::to_owned))
+    }
+}
+
 impl From<&ResourceId> for ProviderInstanceKey {
     fn from(id: &ResourceId) -> Self {
         Self::new(id.provider.clone(), id.provider_instance.clone())

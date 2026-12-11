@@ -1370,7 +1370,7 @@ fn expected_provider_artifacts(
         .filter_map(|config| {
             provider_factory_source(config).map(|source| {
                 (
-                    config.name.clone(),
+                    config.name().to_owned(),
                     ExpectedProviderArtifact::Wasm {
                         origin: ExpectedRecordedArtifactOrigin::from_source(source),
                     },

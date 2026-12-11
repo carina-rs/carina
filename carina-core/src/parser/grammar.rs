@@ -216,9 +216,11 @@ impl PreprocessedFile {
                     super::FailedFileText::Public(_) => {
                         ParseError::Leaf(ParseErrorLeaf::Syntax(SyntaxDiagnostic(error)))
                     }
-                    super::FailedFileText::Protected => ParseError::Leaf(
-                        ParseErrorLeaf::ProtectedFile(super::ProtectedParseFailure::syntax(&error)),
-                    ),
+                    super::FailedFileText::Protected => {
+                        ParseError::Leaf(ParseErrorLeaf::ProtectedFile(Box::new(
+                            super::ProtectedParseFailure::syntax(&error),
+                        )))
+                    }
                 }
             })?;
         for statement in pairs

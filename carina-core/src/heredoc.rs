@@ -689,7 +689,7 @@ impl HeredocError {
                 })
             }
             HeredocDiagnostic::Protected(failure) => {
-                crate::parser::ParseError::Leaf(ParseErrorLeaf::ProtectedFile(failure))
+                crate::parser::ParseError::Leaf(ParseErrorLeaf::ProtectedFile(Box::new(failure)))
             }
         }
     }

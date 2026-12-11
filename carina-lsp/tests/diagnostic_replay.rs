@@ -289,7 +289,7 @@ fn replay_artifact_selection_rejects_ambiguity_and_preserves_relative_source_aut
     use carina_core::parser::ProviderConfig;
     let root = tempfile::tempdir().unwrap();
     let artifacts = tempfile::tempdir().unwrap();
-    let config = ProviderConfig {
+    let config = ProviderConfig::<carina_core::resource::NoPlaceholder> {
         name: "mock".into(),
         attributes: Default::default(),
         default_tags: Default::default(),
@@ -299,11 +299,11 @@ fn replay_artifact_selection_rejects_ambiguity_and_preserves_relative_source_aut
         unresolved_attributes: Default::default(),
         binding: None,
     };
-    let configs = vec![(root.path().to_path_buf(), config)];
+    let configs = vec![(root.path().to_path_buf(), config.loading_projection())];
     let selected =
         replay::artifacts::project(&configs, root.path(), Some(artifacts.path())).unwrap();
     assert_eq!(
-        selected[0].1.source.as_ref().unwrap().to_string(),
+        selected[0].1.source().unwrap().to_string(),
         format!("file://{}/./original.wasm", root.path().display())
     );
     for name in ["mock.wasm", "carina_provider_mock.wasm"] {
@@ -517,7 +517,7 @@ fn replay_supports_each_flat_name_and_both_installed_layouts_without_rewriting_c
     let fixture = control();
     let project = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(project.path().join(".carina/providers")).unwrap();
-    let config = ProviderConfig {
+    let config = ProviderConfig::<carina_core::resource::NoPlaceholder> {
         name: "mock".into(),
         source: Some("example/mock".parse().unwrap()),
         version: Some(carina_core::version_constraint::VersionConstraint::parse("^1.0").unwrap()),
@@ -527,7 +527,7 @@ fn replay_supports_each_flat_name_and_both_installed_layouts_without_rewriting_c
         unresolved_attributes: Default::default(),
         binding: None,
     };
-    let configs = vec![(fixture.path().to_path_buf(), config.clone())];
+    let configs = vec![(fixture.path().to_path_buf(), config.loading_projection())];
     for directory in [
         project.path().to_path_buf(),
         project.path().join(".carina/providers"),
@@ -535,8 +535,8 @@ fn replay_supports_each_flat_name_and_both_installed_layouts_without_rewriting_c
         let projected =
             replay::artifacts::project(&configs, fixture.path(), Some(&directory)).unwrap();
         assert_eq!(projected[0].0, project.path());
-        assert_eq!(projected[0].1.source, config.source);
-        assert_eq!(projected[0].1.version, config.version);
+        assert_eq!(projected[0].1.source(), config.source.as_ref());
+        assert_eq!(projected[0].1.version(), config.version.as_ref());
     }
     let flat = tempfile::tempdir().unwrap();
     for name in [
@@ -549,27 +549,27 @@ fn replay_supports_each_flat_name_and_both_installed_layouts_without_rewriting_c
         let projected =
             replay::artifacts::project(&configs, fixture.path(), Some(flat.path())).unwrap();
         assert_eq!(
-            projected[0].1.source.as_ref().unwrap().to_string(),
+            projected[0].1.source().unwrap().to_string(),
             format!("file://{}", artifact.display())
         );
-        assert!(projected[0].1.version.is_none());
+        assert!(projected[0].1.version().is_none());
         std::fs::remove_file(artifact).unwrap();
     }
-    assert_eq!(configs[0].1.source, config.source);
-    assert_eq!(configs[0].1.version, config.version);
+    assert_eq!(configs[0].1.source(), config.source.as_ref());
+    assert_eq!(configs[0].1.version(), config.version.as_ref());
     let mut named = config;
     named.binding = Some("alias".into());
     named.source = None;
     named.version = None;
     std::fs::write(flat.path().join("mock.wasm"), b"fixture").unwrap();
     let projected = replay::artifacts::project(
-        &[(fixture.path().to_path_buf(), named)],
+        &[(fixture.path().to_path_buf(), named.loading_projection())],
         fixture.path(),
         Some(flat.path()),
     )
     .unwrap();
     assert!(
-        projected[0].1.source.is_none(),
+        projected[0].1.source().is_none(),
         "named instances inherit rather than acquire a kind source"
     );
 }
@@ -605,7 +605,7 @@ fn replay_fingerprint_observes_the_same_projected_artifact_as_factory_loading() 
     let artifacts = tempfile::tempdir().unwrap();
     let artifact = artifacts.path().join("aws.wasm");
     std::fs::write(&artifact, b"first").unwrap();
-    let config = carina_core::parser::ProviderConfig {
+    let config = carina_core::parser::ProviderConfig::<carina_core::resource::NoPlaceholder> {
         name: "aws".into(),
         source: Some("example/aws".parse().unwrap()),
         version: None,
@@ -623,13 +623,13 @@ fn replay_fingerprint_observes_the_same_projected_artifact_as_factory_loading() 
         Some(artifacts.path().to_path_buf()),
     );
     let prober = replay::provider_prober(&manifest);
-    let before = prober(fixture.path(), &config);
+    let before = prober(fixture.path(), &config.loading_projection());
     assert!(
         before.artifact.is_some(),
         "replay fingerprints must describe the selected artifact"
     );
     std::fs::write(artifact, b"replacement with different metadata").unwrap();
-    assert_ne!(before, prober(fixture.path(), &config));
+    assert_ne!(before, prober(fixture.path(), &config.loading_projection()));
 }
 
 #[test]

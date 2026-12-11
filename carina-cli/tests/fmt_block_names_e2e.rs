@@ -102,7 +102,7 @@ fn formatting_factory_builder() -> FactoryBuilder {
             .iter()
             .map(|(_, config)| {
                 (
-                    config.name.clone(),
+                    config.name().to_owned(),
                     carina_provider_resolver::ProviderArtifactFingerprint::default(),
                 )
             })

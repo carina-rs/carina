@@ -247,7 +247,7 @@ fn replay_once(manifest: &Manifest, output: &Path) {
                         vec![],
                         configs
                             .iter()
-                            .map(|(_, config)| (config.name.clone(), error.clone()))
+                            .map(|(_, config)| (config.name().to_owned(), error.clone()))
                             .collect(),
                         vec![],
                     );
@@ -256,7 +256,7 @@ fn replay_once(manifest: &Manifest, output: &Path) {
             {
                 let mut loads = loads.lock().unwrap();
                 for ((directory, original), (base, projected)) in configs.iter().zip(&projected) {
-                    loads.projections.push(json!({"directory":directory,"provider":original.name,"configured_source":original.source.as_ref().map(ToString::to_string),"configured_version":original.version.as_ref().map(ToString::to_string),"configured_revision":original.revision,"load_directory":base,"loading_source":projected.source.as_ref().map(ToString::to_string)}));
+                    loads.projections.push(json!({"directory":directory,"provider":original.name(),"configured_source":original.source().map(ToString::to_string),"configured_version":original.version().map(ToString::to_string),"configured_revision":original.revision(),"load_directory":base,"loading_source":projected.source().map(ToString::to_string)}));
                 }
             }
             let dirs = UserDirs::under(&home);
@@ -271,7 +271,7 @@ fn replay_once(manifest: &Manifest, output: &Path) {
                         vec![],
                         configs
                             .iter()
-                            .map(|(_, config)| (config.name.clone(), error.clone()))
+                            .map(|(_, config)| (config.name().to_owned(), error.clone()))
                             .collect(),
                         vec![],
                     );

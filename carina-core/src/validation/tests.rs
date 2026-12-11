@@ -874,7 +874,6 @@ fn authored_expression_reference_authority_is_lexical() {
 #[test]
 fn authored_expression_structural_consumers_keep_unselected_operands() {
     for source in [
-        "provider mock { version = '1.0.0' ?? 42 }",
         "provider mock { default_tags = { key = 'value' } ?? 42 }",
         "backend local { path = 'state.json' ?? 42 }",
         "if (true ?? 42) { mock.test.resource { name = 'selected' } }",

@@ -293,7 +293,7 @@ fn module_parameter_completion_uses_environment_snapshot() {
     std::fs::create_dir(&module).unwrap();
     std::fs::write(
         module.join("main.crn"),
-        "fn version() { env('MODE') }\nprovider mock { version = version() }\narguments { name: String }\n",
+        "fn version() { env('MODE') }\nprovider mock { x = version() }\narguments { name: String }\n",
     )
     .unwrap();
     let context = ProviderContext::new(carina_core::EnvironmentSnapshot::new([(

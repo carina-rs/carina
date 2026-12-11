@@ -55,6 +55,11 @@ mod functions;
 mod grammar;
 pub(crate) use grammar::is_wait_enum_identifier;
 mod let_binding;
+mod loading;
+pub use loading::{BackendValueNotKnown, DepsConfiguration, InitConfiguration};
+pub(crate) use loading::{
+    DepsParseFailure, InitParseFailure, parse_deps_configuration, parse_init_loading_configuration,
+};
 mod resolve;
 pub mod retained;
 mod scalar_constraints;
@@ -124,13 +129,13 @@ pub use ast::{
     ModuleResolvedInferredFile, ModuleResolvedParsedFile, MovedAddresses, ParsedBindingUses,
     ParsedDeferredForExpression, ParsedDeferredForPhase, ParsedExportParam, ParsedFile,
     ParserBindingMetadata, ParserDeferredForPhaseAudit, ParserPlaceholderBoundary,
-    PendingValueSlot, ProtectedPathKind, ProviderConfig, RequireBlock, ResolveExportBindingPhase,
-    ResolvedDeferredForExpressions, ResolvedDeferredForPhase, ResourceAddress, ResourceContext,
-    ResourceMut, ResourceRef, ResourceTypePath, RootBindingResolvedFile,
-    RootBindingResolvedInferredFile, RootBindingResolvedParsedFile, SavedDeferredForExpression,
-    ShapeMismatch, SourceFileId, SourceSpan, StateBlock, StateBlockAddress, TopLevelResourceRef,
-    TypeExpr, UntilPredicateAst, UpstreamState, UseStatement, UserFunction, UserFunctionBody,
-    ValidateExpr, ValidationBlock, WaitBinding,
+    PendingValueSlot, ProtectedPathKind, ProviderConfig, ProviderLoadingConfig, RequireBlock,
+    ResolveExportBindingPhase, ResolvedDeferredForExpressions, ResolvedDeferredForPhase,
+    ResourceAddress, ResourceContext, ResourceMut, ResourceRef, ResourceTypePath,
+    RootBindingResolvedFile, RootBindingResolvedInferredFile, RootBindingResolvedParsedFile,
+    SavedDeferredForExpression, ShapeMismatch, SourceFileId, SourceSpan, StateBlock,
+    StateBlockAddress, TopLevelResourceRef, TypeExpr, UntilPredicateAst, UpstreamState,
+    UseStatement, UserFunction, UserFunctionBody, ValidateExpr, ValidationBlock, WaitBinding,
 };
 pub(crate) use ast::{
     BareBindingSource, DeclarationSource, DeferredForResourceExpressionError, ParsedBareBindingUse,
@@ -139,9 +144,10 @@ pub(crate) use ast::{
 pub(crate) use config::ProviderCustomTypeSource;
 pub use config::{
     CustomTypeResolver, CustomTypeValidationError, CustomTypeValidationTarget,
-    CustomTypeValidatorFn, DecryptorFn, IdentifiedCustomTypeDeclaration, LoadedProviderContext,
-    NonEmptySchemaTypeOwners, OwnedTypeIdentity, ProviderContext, ProviderCustomTypes,
-    ResolvedSchemaType, SchemaTypeOwner, unavailable_provider_kinds, validate_custom_type_value,
+    CustomTypeValidatorFn, DecryptError, DecryptorFn, IdentifiedCustomTypeDeclaration,
+    LoadedProviderContext, NonEmptySchemaTypeOwners, OwnedTypeIdentity, ProviderContext,
+    ProviderCustomTypes, ResolvedSchemaType, SchemaTypeOwner, unavailable_provider_kinds,
+    validate_custom_type_value,
 };
 #[cfg(test)]
 pub(crate) use config::{fixture_custom_type_rejection, fixture_invalid_custom_type_value};
@@ -226,6 +232,8 @@ pub use expressions::validate_expr::CompareOp;
 pub(crate) use let_binding::{LetBindingKind, LetBindingRhs, if_structural_handle};
 pub(crate) use static_eval::{decide_if_condition, evaluate_static_value, is_static_eval};
 
+#[cfg(test)]
+mod decrypt_tests;
 #[cfg(test)]
 mod tests;
 

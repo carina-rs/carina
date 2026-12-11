@@ -6238,6 +6238,164 @@ fn provider_loading_attributes_reject_values_that_would_be_silently_dropped() {
     }
 }
 
+fn assert_provider_loading_attribute_requires_literal(input: &str, attribute: &str, line: usize) {
+    let context = ProviderContext::new(crate::EnvironmentSnapshot::new([(
+        "PROBE_VER".to_string(),
+        "0.1.0".into(),
+    )]));
+    let error = parse(input, &context)
+        .expect_err("provider loading attributes must reject evaluated strings");
+    match error {
+        ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+            line: actual_line,
+            message,
+        }) => {
+            assert_eq!(actual_line, line, "{input}");
+            assert_eq!(
+                message,
+                format!("Provider 'mock': '{attribute}' must be a string literal"),
+                "{input}",
+            );
+        }
+        other => panic!("unexpected error for {input}: {other}"),
+    }
+}
+
+#[test]
+fn provider_version_v2_rejects_same_file_variable() {
+    assert_provider_loading_attribute_requires_literal(
+        "let v = \"0.1.0\"\nprovider mock {\n  version = v\n}\n",
+        "version",
+        3,
+    );
+}
+
+#[test]
+fn provider_version_v3_rejects_aliased_variable() {
+    assert_provider_loading_attribute_requires_literal(
+        "let a = \"0.1.0\"\nlet b = a\nprovider mock {\n  version = b\n}\n",
+        "version",
+        4,
+    );
+}
+
+#[test]
+fn provider_version_v4_rejects_user_function() {
+    assert_provider_loading_attribute_requires_literal(
+        "fn v() { \"0.1.0\" }\nprovider mock {\n  version = v()\n}\n",
+        "version",
+        3,
+    );
+}
+
+#[test]
+fn provider_version_v5_rejects_environment_function() {
+    assert_provider_loading_attribute_requires_literal(
+        "fn v() { env('PROBE_VER') }\nprovider mock {\n  version = v()\n}\n",
+        "version",
+        3,
+    );
+}
+
+#[test]
+fn provider_revision_r1_rejects_same_file_variable() {
+    assert_provider_loading_attribute_requires_literal(
+        "let r = \"abc123\"\nprovider mock {\n  revision = r\n}\n",
+        "revision",
+        3,
+    );
+}
+
+#[test]
+fn provider_revision_r2_rejects_user_function() {
+    assert_provider_loading_attribute_requires_literal(
+        "fn r() { \"abc123\" }\nprovider mock {\n  revision = r()\n}\n",
+        "revision",
+        3,
+    );
+}
+
+#[test]
+fn provider_loading_attributes_reject_secret_calls_before_literal_checks() {
+    for attribute in ["source", "version", "revision"] {
+        for expression in ["secret('LOADING_CANARY')", "decrypt('LOADING_CANARY')"] {
+            let mut context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+            context.decryptor = Some(std::sync::Arc::new(|_, _| {
+                panic!("a provider loading header must not invoke the decryptor")
+            }));
+            let input = format!("provider mock {{\n  {attribute} = {expression}\n}}\n");
+            let error = parse(&input, &context).expect_err("configuration secret position");
+            let message = error.to_string();
+            assert!(
+                message.contains("[secret-position] secret() and decrypt() cannot be used in provider or backend configuration."),
+                "{attribute}: {message}",
+            );
+            assert!(!message.contains("must be a string literal"), "{message}");
+            assert!(!message.contains("LOADING_CANARY"), "{message}");
+            assert_eq!(
+                error.secret_position_report().unwrap().findings()[0]
+                    .location()
+                    .span()
+                    .start_line(),
+                2,
+            );
+        }
+    }
+}
+
+#[test]
+fn provider_loading_projection_preserves_metadata_and_instance_identity() {
+    let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    let parsed = parse(
+        "provider mock { source = 'example/mock' version = '^1.0' region = 'public' default_tags = { Team = 'core' } }\nlet secondary = provider mock { region = 'other' }\n",
+        &context,
+    ).unwrap();
+    for config in &parsed.providers {
+        let loading: ProviderLoadingConfig = config.loading_projection();
+        assert_eq!(loading.name(), config.name);
+        assert_eq!(loading.binding(), config.binding.as_deref());
+        assert_eq!(loading.source(), config.source.as_ref());
+        assert_eq!(loading.version(), config.version.as_ref());
+        assert_eq!(loading.revision(), config.revision.as_deref());
+        assert_eq!(loading.is_default(), config.is_default());
+        assert_eq!(
+            crate::provider::ProviderInstanceKey::from(&loading),
+            crate::provider::ProviderInstanceKey::from(config),
+        );
+    }
+    let parsed = parse("provider mock { revision = 'main' }", &context).unwrap();
+    assert_eq!(
+        parsed.providers[0].loading_projection().revision(),
+        Some("main")
+    );
+}
+
+// guard: unchanged by case C
+#[test]
+fn provider_version_rejects_sibling_file_variable_with_attribute_line() {
+    let directory = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        ("providers.crn", "provider mock {\n  version = v\n}\n"),
+        ("vars.crn", "let v = \"0.1.0\"\n"),
+    ] {
+        std::fs::write(directory.path().join(name), source).unwrap();
+    }
+    let result = crate::config_loader::load_configuration_with_config(
+        &crate::paths::ResolvedPath::new(directory.path()).unwrap(),
+        &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+        &crate::schema::SchemaRegistry::new(),
+    );
+    let Err(error) = result else {
+        panic!("a sibling variable must not become a literal loading attribute")
+    };
+    assert!(
+        error.ends_with(
+            "providers.crn: Invalid expression at line 2: Provider 'mock': 'version' must be a string literal"
+        ),
+        "{error}",
+    );
+}
+
 #[test]
 fn provider_source_serde_uses_validated_string_wire_form() {
     use crate::provider_source::ProviderSource;
@@ -12644,8 +12802,8 @@ fn parse_env_resource_keeps_runtime_plan_and_state_plaintext() {
 }
 
 #[test]
-fn env_derived_provider_version_error_shows_plaintext() {
-    let variable = "CARINA_3849_PROVIDER_VERSION";
+fn env_derived_provider_attribute_error_shows_plaintext() {
+    let variable = "CARINA_3849_PROVIDER_ATTRIBUTE";
     let plaintext = "hunter2SECRET";
     let config = ProviderContext::new(crate::EnvironmentSnapshot::new([(
         variable.to_string(),
@@ -12655,15 +12813,18 @@ fn env_derived_provider_version_error_shows_plaintext() {
         r#"
         fn version() {{ env('{variable}') }}
         provider mock {{
-            version = version()
+            x = {{ available = 1 }}[version()]
         }}
     "#
     );
 
-    let error = parse(&input, &config).expect_err("invalid version");
+    let error = parse(&input, &config).expect_err("missing provider attribute map key");
     let message = error.to_string();
 
-    assert!(message.contains(plaintext), "message={message}");
+    assert!(
+        message.contains(&format!("key '{plaintext}' not found in map")),
+        "message={message}"
+    );
     assert!(
         !message.contains(crate::schema::SECRET_VALUE_MASK),
         "message={message}"

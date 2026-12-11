@@ -113,7 +113,6 @@ impl AuthoredExpressionText {
         deferred.header.clone()
     }
 
-    /// The sole admission seam. Walk grammar nodes, never diagnostic strings.
     /// `original` selects the existing heredoc-aware presentation where the
     /// caller previously used authored rather than preprocessed source.
     pub(in crate::parser) fn redact(
@@ -121,10 +120,34 @@ impl AuthoredExpressionText {
         original: Option<&PreprocessedFile>,
     ) -> Self {
         let span = pair.as_span();
+        Self::redact_span(pair, span.start()..span.end(), original)
+    }
+
+    pub(in crate::parser) fn redact_reference(pair: Pair<'_, Rule>) -> Self {
+        let span = pair.as_span();
+        // Repeated accesses can consume whitespace/comments after the final
+        // token. The last identifier, field or index owns the reference end.
+        let end = pair
+            .clone()
+            .into_inner()
+            .next_back()
+            .expect("reference token")
+            .as_span()
+            .end();
+        Self::redact_span(pair, span.start()..end, None)
+    }
+
+    /// The sole admission seam. Walk grammar nodes, never diagnostic strings.
+    fn redact_span(
+        pair: Pair<'_, Rule>,
+        span: Range<usize>,
+        original: Option<&PreprocessedFile>,
+    ) -> Self {
+        let input = pair.as_span().get_input();
         let regions = SecretOwnedRanges::from_pair(pair);
-        Self::admit(span.start()..span.end(), regions, |range| match original {
+        Self::admit(span, regions, |range| match original {
             Some(file) => file.original_slice(range).to_string(),
-            None => span.get_input()[range].to_string(),
+            None => input[range].to_string(),
         })
     }
 

@@ -41,6 +41,21 @@ impl Fixture {
         dir
     }
 
+    fn source_only_project(&self, main: &str) {
+        let project = self.root().join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("providers.crn"), "provider mock {}\n").unwrap();
+        fs::write(project.join("main.crn"), main).unwrap();
+
+        let upstream = self.root().join("up");
+        fs::create_dir(&upstream).unwrap();
+        fs::write(
+            upstream.join("main.crn"),
+            "backend local { path = \"up.json\" }\nprovider mock {}\nexports { s = \"text\" }\n",
+        )
+        .unwrap();
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         self.run_in(self.root(), args)
     }
@@ -62,6 +77,7 @@ impl Fixture {
             .env("AWS_EC2_METADATA_DISABLED", "true")
             .env_remove("DEPS_UNUSED_BACKEND")
             .env_remove("DEPS_UNUSED_VALUE")
+            .env_remove("PROBE_MISSING")
             .env(
                 "CARINA_MOCK_STATE_FILE",
                 self.root().join("mock-state.json"),
@@ -184,6 +200,116 @@ fn deps_two_bindings_keep_the_same_source() {
         vec![
             json!({"directory":"c","upstreams":[{"binding":"first","source":"a"},{"binding":"second","source":"a"}]})
         ]
+    );
+}
+
+#[test]
+fn deps_rejects_duplicate_upstream_bindings_across_files() {
+    let f = Fixture::new();
+    f.source_only_project("");
+    for file in ["b.crn", "a.crn"] {
+        fs::write(
+            f.root().join("project").join(file),
+            "let up = upstream_state { source = '../up' }\n",
+        )
+        .unwrap();
+    }
+    f.project("down", &[("project", "../project")]);
+    for directories in [
+        &["project"][..],
+        &["down"][..],
+        &["project", "down"][..],
+        &["down", "project"][..],
+    ] {
+        let mut args = vec!["deps"];
+        args.extend_from_slice(directories);
+        args.push("--json");
+        f.assert_deps_error(
+            &args,
+            &["duplicate binding 'up': declared in a.crn and b.crn"],
+        );
+    }
+}
+
+#[test]
+fn deps_duplicate_in_upstream_directory_names_that_directory() {
+    let f = Fixture::new();
+    f.project("r", &[("x", "../b")]);
+    let upstream = f.project("b", &[]);
+    f.project("up", &[]);
+    for file in ["main.crn", "other.crn"] {
+        fs::write(
+            upstream.join(file),
+            "let up = upstream_state { source = '../up' }\n",
+        )
+        .unwrap();
+    }
+    f.assert_deps_error(
+        &["deps", "--json", "r"],
+        &[
+            "upstream_state 'x': b/main.crn: duplicate binding 'up': declared in main.crn and other.crn",
+        ],
+    );
+}
+
+#[test]
+fn deps_rejects_duplicate_upstream_bindings_in_one_file() {
+    let f = Fixture::new();
+    f.source_only_project(
+        "let up = upstream_state { source = '../up' }\nlet up = upstream_state { source = '../up' }\n",
+    );
+    f.assert_deps_error(
+        &["deps", "project", "--json"],
+        &["Duplicate binding at line 2: up"],
+    );
+}
+
+#[test]
+fn deps_rejects_upstream_state_outside_a_top_level_let_value() {
+    for (source, line) in [
+        ("let up = (upstream_state { source = '../up' })", 1),
+        ("let m = { a = upstream_state { source = '../up' } }", 1),
+        ("let l = [upstream_state { source = '../up' }]", 1),
+        ("exports { x = upstream_state { source = '../up' } }", 1),
+        ("fn g() {\n  upstream_state { source = '../up' }\n}", 2),
+        ("let up = upstream_state { source = '../up' } ?? 1", 1),
+        (
+            "fn g() {\n  let up = upstream_state { source = '../up' }\n  1\n}",
+            2,
+        ),
+        (
+            "mock.test.Thing {\n  let up = upstream_state { source = '../up' }\n}",
+            2,
+        ),
+        ("let _ = [upstream_state { source = '../up' }]", 1),
+        (
+            "let up = upstream_state {\n  source = '../up'\n  nested = upstream_state { source = '../up' }\n}",
+            3,
+        ),
+    ] {
+        for file in ["main.crn", "other.crn"] {
+            let f = Fixture::new();
+            f.source_only_project("");
+            fs::write(f.root().join("project").join(file), source).unwrap();
+            f.assert_deps_error(
+                &["deps", "project", "--json"],
+                &[&format!(
+                    "project/{file}: Invalid expression at line {line}: upstream_state must be the whole value of a top-level let"
+                )],
+            );
+        }
+    }
+}
+
+#[test]
+fn deps_ignores_discarded_upstream_state_bindings() {
+    let f = Fixture::new();
+    f.source_only_project(
+        "let up = upstream_state { source = '../up' }\nlet _ = upstream_state { source = '../missing' }\n",
+    );
+    assert_eq!(
+        rows(&f.run(&["deps", "project", "--json"])),
+        vec![json!({"directory":"project","upstreams":[{"binding":"up","source":"up"}]})]
     );
 }
 
@@ -556,5 +682,262 @@ fn deps_upstream_syntax_error_preserves_loader_diagnostic() {
     f.assert_deps_error(
         &["deps", "bad/d", "--json"],
         &["upstream_state 'u':", "bad/u/oops.crn", "Syntax error"],
+    );
+}
+
+// D-decrypt
+#[test]
+fn deps_skips_decrypt_in_resource_tags() {
+    let f = Fixture::new();
+    f.source_only_project(
+        r#"let up = upstream_state { source = "../up" }
+mock.test.Thing {
+  name = "a"
+  tags = { T = decrypt("Y2lwaGVy") }
+}
+"#,
+    );
+    let output = f.run(&["deps", "project", "--json"]);
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("decrypt() requires"),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(
+        rows(&output),
+        vec![json!({"directory":"project","upstreams":[{"binding":"up","source":"up"}]})]
+    );
+}
+
+// D-undeffn
+#[test]
+fn deps_skips_unknown_function_in_resource_attribute() {
+    let f = Fixture::new();
+    f.source_only_project(
+        r#"let up = upstream_state { source = "../up" }
+mock.test.Thing { name = nofunc("x") }
+"#,
+    );
+    assert_eq!(
+        rows(&f.run(&["deps", "project", "--json"])),
+        vec![json!({"directory":"project","upstreams":[{"binding":"up","source":"up"}]})]
+    );
+}
+
+// D-typeerr
+#[test]
+fn deps_skips_invalid_arithmetic_in_resource_attribute() {
+    let f = Fixture::new();
+    f.source_only_project(
+        r#"let up = upstream_state { source = "../up" }
+mock.test.Thing { name = 1 + "x" }
+"#,
+    );
+    assert_eq!(
+        rows(&f.run(&["deps", "project", "--json"])),
+        vec![json!({"directory":"project","upstreams":[{"binding":"up","source":"up"}]})]
+    );
+}
+
+// D-dup-unrelated
+#[test]
+fn deps_skips_duplicate_unrelated_bindings() {
+    let f = Fixture::new();
+    f.source_only_project(
+        r#"let up = upstream_state { source = "../up" }
+let z = "a"
+let z = "b"
+"#,
+    );
+    assert_eq!(
+        rows(&f.run(&["deps", "project", "--json"])),
+        vec![json!({"directory":"project","upstreams":[{"binding":"up","source":"up"}]})]
+    );
+}
+
+#[test]
+fn deps_skips_duplicate_unrelated_functions_and_resources_across_files() {
+    let f = Fixture::new();
+    f.source_only_project(
+        r#"let up = upstream_state { source = "../up" }
+fn unused() { "a" }
+fn unused() { "b" }
+let item = mock.test.Thing { name = "a" }
+let item = mock.test.Thing { name = "b" }
+"#,
+    );
+    fs::write(
+        f.root().join("project/sibling.crn"),
+        "fn unused() { nofunc('x') }\nlet item = mock.test.Thing { name = 1 + 'x' }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&f.run(&["deps", "project", "--json"])),
+        vec![json!({"directory":"project","upstreams":[{"binding":"up","source":"up"}]})]
+    );
+}
+
+#[test]
+fn deps_skips_unrelated_evaluation_and_duplicates_in_transitive_directories() {
+    let f = Fixture::new();
+    f.source_only_project("let up = upstream_state { source = '../up' }\n");
+    f.project("leaf", &[]);
+    fs::write(
+        f.root().join("up/upstream.crn"),
+        "let leaf = upstream_state { source = '../leaf' }\n",
+    )
+    .unwrap();
+    for source in [
+        "fn unused() { 'a' }\nfn unused() { nofunc('x') }\n",
+        "provider unavailable { source = nofunc('x') version = env('DEPS_UNUSED_VALUE') }\n",
+        "provider unavailable { region = nofunc('x') }\n",
+        "backend local { path = 1 + 'x' }\n",
+        "backend local { path = decrypt('Y2lwaGVy') }\n",
+        "let unused = secret('text')\nexports { unused = nofunc('x') }\n",
+    ] {
+        fs::write(f.root().join("up/unrelated.crn"), source).unwrap();
+        assert_eq!(
+            rows(&f.run(&["deps", "project", "up", "--json"])),
+            vec![
+                json!({"directory":"project","upstreams":[{"binding":"up","source":"up"}]}),
+                json!({"directory":"up","upstreams":[{"binding":"leaf","source":"leaf"}]}),
+            ],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn deps_skips_imported_module_directories() {
+    let f = Fixture::new();
+    f.source_only_project(
+        "let up = upstream_state { source = '../up' }\nlet ignored = use { source = './module' }\n",
+    );
+    fs::create_dir(f.root().join("project/module")).unwrap();
+    fs::write(f.root().join("project/module/main.crn"), "let =\n").unwrap();
+    assert_eq!(
+        rows(&f.run(&["deps", "project", "--json"])),
+        vec![json!({"directory":"project","upstreams":[{"binding":"up","source":"up"}]})]
+    );
+}
+
+// D-upstream-decrypt
+#[test]
+fn deps_skips_decrypt_in_upstream_resource_tags() {
+    let f = Fixture::new();
+    f.source_only_project("let up = upstream_state { source = \"../up\" }\n");
+    fs::write(
+        f.root().join("up/main.crn"),
+        r#"backend local { path = "up.json" }
+provider mock {}
+exports { s = "text" }
+mock.test.Thing { name = "a"
+ tags = { T = decrypt("Y2lwaGVy") } }
+"#,
+    )
+    .unwrap();
+    let output = f.run(&["deps", "project", "--json"]);
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("decrypt() requires"),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(
+        rows(&output),
+        vec![json!({"directory":"project","upstreams":[{"binding":"up","source":"up"}]})]
+    );
+}
+
+// D-ok
+// guard: unchanged by #3920
+#[test]
+fn deps_reads_upstream_source_with_resource_reference() {
+    let f = Fixture::new();
+    f.source_only_project(
+        r#"let up = upstream_state { source = "../up" }
+mock.test.Thing { name = up.s }
+"#,
+    );
+    assert_eq!(
+        rows(&f.run(&["deps", "project", "--json"])),
+        vec![json!({"directory":"project","upstreams":[{"binding":"up","source":"up"}]})]
+    );
+}
+
+// D-noup
+// guard: unchanged by #3920
+#[test]
+fn deps_resource_without_upstream_has_no_edges() {
+    let f = Fixture::new();
+    f.source_only_project("mock.test.Thing { name = \"a\" }\n");
+    assert_eq!(
+        rows(&f.run(&["deps", "project", "--json"])),
+        vec![json!({"directory":"project","upstreams":[]})]
+    );
+}
+
+// D-undefref
+// guard: unchanged by #3920
+#[test]
+fn deps_skips_undefined_resource_reference() {
+    let f = Fixture::new();
+    f.source_only_project(
+        r#"let up = upstream_state { source = "../up" }
+mock.test.Thing { name = nope.x }
+"#,
+    );
+    assert_eq!(
+        rows(&f.run(&["deps", "project", "--json"])),
+        vec![json!({"directory":"project","upstreams":[{"binding":"up","source":"up"}]})]
+    );
+}
+
+// D-envmiss
+// guard: unchanged by #3920
+#[test]
+fn deps_skips_missing_env_in_unused_binding_and_resource() {
+    let f = Fixture::new();
+    f.source_only_project(
+        r#"let up = upstream_state { source = "../up" }
+let unused = env("PROBE_MISSING")
+mock.test.Thing { name = env("PROBE_MISSING") }
+"#,
+    );
+    assert_eq!(
+        rows(&f.run(&["deps", "project", "--json"])),
+        vec![json!({"directory":"project","upstreams":[{"binding":"up","source":"up"}]})]
+    );
+}
+
+// D-syntax
+// guard: unchanged by #3920
+#[test]
+fn deps_still_parses_resource_syntax() {
+    let f = Fixture::new();
+    f.source_only_project(
+        "let up = upstream_state { source = \"../up\" }\nmock.test.Thing { name = \"a\" ",
+    );
+    let output = f.run(&["deps", "project", "--json"]);
+    assert!(
+        output.status.code().is_some_and(|code| code != 0),
+        "{}",
+        text(&output)
+    );
+    assert!(output.stdout.is_empty(), "{}", text(&output));
+}
+
+// D-nonlit
+// guard: unchanged by #3920
+#[test]
+fn deps_rejects_nonliteral_upstream_source() {
+    let f = Fixture::new();
+    f.source_only_project(
+        r#"let s = "../up"
+let up = upstream_state { source = s }
+"#,
+    );
+    f.assert_deps_error(
+        &["deps", "project", "--json"],
+        &["upstream_state 'up': 'source' must be a string literal"],
     );
 }

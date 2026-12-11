@@ -66,10 +66,10 @@ impl Diagnostics {
                                 let mut seen = BTreeSet::new();
                                 let mut factories = Vec::new();
                                 for (_, config) in configs {
-                                    let name = &config.name;
-                                    if providers.contains(name) && seen.insert(name.clone()) {
+                                    let name = config.name();
+                                    if providers.contains(name) && seen.insert(name.to_owned()) {
                                         factories.push(Box::new(SnapshotFactory {
-                                            name: name.clone(),
+                                            name: name.to_owned(),
                                             snapshot: snapshot.clone(),
                                         })
                                             as Box<dyn ProviderFactory>);

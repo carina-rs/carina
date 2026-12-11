@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use carina_core::parser::ProviderConfig;
+use carina_core::parser::ProviderLoadingConfig;
 use carina_core::provider::ProviderFactory;
 use carina_core::provider_source::ProviderSource;
 use carina_provider_resolver::ProviderArtifactFingerprint;
@@ -36,12 +36,9 @@ impl std::fmt::Display for InstallRejection {
 /// never hashes provider WASM bytes.
 fn resolve_install(
     source_dir: &carina_core::paths::ResolvedPath,
-    config: &ProviderConfig,
+    config: &ProviderLoadingConfig,
 ) -> Result<carina_provider_resolver::InstalledProvider, InstallRejection> {
-    let source = config
-        .source
-        .as_ref()
-        .ok_or(InstallRejection::MissingSource)?;
+    let source = config.source().ok_or(InstallRejection::MissingSource)?;
     let installed = match source {
         ProviderSource::File(_) => {
             carina_provider_resolver::find_file_provider_source(source_dir, config)
@@ -73,7 +70,7 @@ pub fn install_prober() -> crate::backend::ProviderInstallProber {
 /// in the directory containing the `.crn` file, not at the workspace root.
 pub fn build_factories(
     user_dirs: Result<&carina_core::UserDirs, &str>,
-    providers: &[(PathBuf, ProviderConfig)],
+    providers: &[(PathBuf, ProviderLoadingConfig)],
     grants: &carina_provider_resolver::TrustedLocalGrants,
 ) -> FactoryBuildResult {
     build_factories_with_loader(user_dirs, providers, grants, &load_wasm_factory)
@@ -129,7 +126,7 @@ mod loader {
 
     pub fn build_factories_with_loader(
         user_dirs: Result<&carina_core::UserDirs, &str>,
-        providers: &[(PathBuf, ProviderConfig)],
+        providers: &[(PathBuf, ProviderLoadingConfig)],
         grants: &carina_provider_resolver::TrustedLocalGrants,
         loader: &VerifiedFactoryLoader,
     ) -> FactoryBuildResult {
@@ -142,12 +139,12 @@ mod loader {
             let project = match carina_core::paths::ResolvedPath::new(source_dir) {
                 Ok(project) => project,
                 Err(error) => {
-                    errors.insert(config.name.clone(), error.to_string());
+                    errors.insert(config.name().to_owned(), error.to_string());
                     continue;
                 }
             };
             fingerprint.push((
-                config.name.clone(),
+                config.name().to_owned(),
                 carina_provider_resolver::provider_artifact_fingerprint(&project, config),
             ));
             let installed = match resolve_install(&project, config) {
@@ -165,7 +162,7 @@ mod loader {
                     if !uses_builtin_mock
                         && (config.is_default() || rejection != InstallRejection::MissingSource)
                     {
-                        errors.insert(config.name.clone(), rejection.to_string());
+                        errors.insert(config.name().to_owned(), rejection.to_string());
                     }
                     continue;
                 }
@@ -174,10 +171,10 @@ mod loader {
                 Ok(user_dirs) => user_dirs,
                 Err(error) => {
                     errors.insert(
-                        config.name.clone(),
+                        config.name().to_owned(),
                         format!(
                             "Could not resolve user directories required to load provider '{}': {error}",
-                            config.name
+                            config.name()
                         ),
                     );
                     continue;
@@ -197,7 +194,7 @@ mod loader {
                     log::info!(
                         target: "carina_lsp",
                         "LSP: loaded provider '{}' from {}",
-                        config.name,
+                        config.name(),
                         installed.path().display()
                     );
                     factories.push(factory);
@@ -205,7 +202,7 @@ mod loader {
                 Err(error) => {
                     // Final LSP-diagnostic boundary. The structured host chain is
                     // rendered first and resolver provenance follows it.
-                    errors.insert(config.name.clone(), error.to_string());
+                    errors.insert(config.name().to_owned(), error.to_string());
                 }
             }
         }
@@ -276,10 +273,14 @@ mod tests {
         );
     }
 
-    fn cfg(name: &str, source: Option<&str>, binding: Option<&str>) -> (PathBuf, ProviderConfig) {
+    fn cfg(
+        name: &str,
+        source: Option<&str>,
+        binding: Option<&str>,
+    ) -> (PathBuf, ProviderLoadingConfig) {
         (
             PathBuf::from("/tmp"),
-            ProviderConfig {
+            ProviderConfig::<carina_core::resource::NoPlaceholder> {
                 name: name.to_string(),
                 attributes: Default::default(),
                 default_tags: Default::default(),
@@ -288,7 +289,8 @@ mod tests {
                 revision: None,
                 unresolved_attributes: Default::default(),
                 binding: binding.map(String::from),
-            },
+            }
+            .loading_projection(),
         )
     }
 
@@ -615,6 +617,7 @@ mod tests {
 #[cfg(test)]
 mod load_logging_tests {
     use super::*;
+    use carina_core::parser::ProviderConfig;
     use std::sync::Mutex;
 
     struct Capture(Mutex<Vec<(String, String)>>);
@@ -640,7 +643,7 @@ mod load_logging_tests {
         let fixture = tempfile::tempdir().unwrap();
         let artifact = fixture.path().join("mock.wasm");
         std::fs::write(&artifact, b"resolver-verified fixture bytes").unwrap();
-        let config = ProviderConfig {
+        let config = ProviderConfig::<carina_core::resource::NoPlaceholder> {
             name: "mock".into(),
             source: Some(format!("file://{}", artifact.display()).parse().unwrap()),
             attributes: Default::default(),
@@ -649,7 +652,8 @@ mod load_logging_tests {
             revision: None,
             unresolved_attributes: Default::default(),
             binding: None,
-        };
+        }
+        .loading_projection();
         let dirs = carina_core::UserDirs::under(&fixture.path().join("home"));
         let loader: Box<VerifiedFactoryLoader> = Box::new(|_, _, _| {
             Box::pin(async {

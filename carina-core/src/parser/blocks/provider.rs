@@ -5,71 +5,23 @@
 use crate::parser::ParseErrorLeaf;
 use crate::parser::ParsedValue as Value;
 use crate::parser::ParserProviderConfig as ProviderConfig;
+use crate::parser::ProviderLoadingConfig;
 use crate::parser::Rule;
-use crate::parser::context::{ParseContext, next_pair};
+use crate::parser::context::{ParseContext, first_inner, next_pair};
 use crate::parser::error::ParseError;
+use crate::parser::expressions::string_literal::parse_string_literal;
 use crate::parser::grammar::{ParserBindingName, ProviderKindAttribute, ProviderSyntaxIssue};
 use crate::parser::parse_expression;
-use crate::parser::util::expression_is_plain_string_literal;
-use crate::resource::{ConcreteValue, ValueString};
+use crate::parser::util::{expression_is_plain_string_literal, unwrap_to_primary};
+use crate::resource::ConcreteValue;
 use crate::version_constraint::VersionConstraint;
 use indexmap::IndexMap;
 
-fn take_provider_string_attribute(
-    attributes: &mut crate::parser::ConfigurationAttributes<Value>,
-    attribute_lines: &IndexMap<crate::parser::AttributeKey, usize>,
-    provider_name: &str,
-    attribute: &str,
-) -> Result<Option<(ValueString, usize)>, ParseError> {
-    let Some(value) = attributes.shift_remove(attribute) else {
-        return Ok(None);
-    };
-    let line = attribute_lines.get(attribute).copied().ok_or_else(|| {
-        ParseError::Leaf(ParseErrorLeaf::InternalError {
-            expected: format!("source line for provider attribute '{attribute}'"),
-            context: format!("provider '{provider_name}' block"),
-        })
-    })?;
-
-    let known = value
-        .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
-        .map(|proof| proof.into_classification())
-        .ok()
-        .and_then(|value| value.into_known().ok());
-    known
-        .as_ref()
-        .and_then(provider_string)
-        .map(|value| Some((value, line)))
-        .ok_or_else(|| {
-            ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
-                line,
-                message: format!(
-                    "Provider '{provider_name}': '{attribute}' must be a string literal"
-                ),
-            })
-        })
-}
-
-fn provider_string(
-    value: &crate::resource::knowledge::KnownValue<
-        '_,
-        crate::resource::ParserPlaceholder,
-        crate::resource::RelativeBindingName,
-    >,
-) -> Option<ValueString> {
-    value.visit(
-        |value| match value {
-            crate::resource::knowledge::KnownView::String(value) => Some(value.clone()),
-            _ => None,
-        },
-        |_| None,
-    )
-}
-
-pub(in crate::parser) fn parse_provider_block(
+pub(in crate::parser) fn parse_provider_loading_header(
     pair: pest::iterators::Pair<Rule>,
     ctx: &ParseContext,
-) -> Result<ProviderConfig, ParseError> {
+    binding_name: Option<&ParserBindingName>,
+) -> Result<ProviderLoadingConfig, ParseError> {
     let mut inner = pair.into_inner();
     let provider = ParserBindingName::from_identifier_pair(next_pair(
         &mut inner,
@@ -78,8 +30,7 @@ pub(in crate::parser) fn parse_provider_block(
     )?);
     let name = provider.as_str().to_owned();
 
-    let mut attributes = crate::parser::ConfigurationAttributes::new();
-    let mut attribute_lines: IndexMap<crate::parser::AttributeKey, usize> = IndexMap::new();
+    let mut literals = IndexMap::new();
     for attr_pair in inner {
         if attr_pair.as_rule() == Rule::attribute {
             let (attr_line, _) = attr_pair.as_span().start_pos().line_col();
@@ -90,28 +41,127 @@ pub(in crate::parser) fn parse_provider_block(
                 "provider block",
             )?);
             let value_pair = next_pair(&mut attr_inner, "attribute value", "provider block")?;
-            // Source classification is syntactic. Version and revision retain
-            // evaluated-string support, but non-string results are rejected below.
-            if key.matches("source") && !expression_is_plain_string_literal(value_pair.clone()) {
+            if !key.matches("source") && !key.matches("version") && !key.matches("revision") {
+                continue;
+            }
+            if !expression_is_plain_string_literal(value_pair.clone()) {
+                let location = ctx.declaration_location(&value_pair);
+                let span = location.span();
+                let report = ctx.secret_position_report().within(&location);
+                if report.findings().iter().any(|finding| {
+                    finding.position_kind()
+                        == Some(crate::validation::secret_uses::SecretPositionKind::ConfigurationAttribute)
+                        && span.contains(finding.location().span())
+                }) {
+                    return Err(ParseError::Leaf(ParseErrorLeaf::ProtectedFile(
+                        Box::new(crate::parser::ProtectedParseFailure::secret_positions(report)),
+                    )));
+                }
                 return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
                     line: attr_line,
                     message: format!("Provider '{name}': '{key}' must be a string literal"),
                 }));
             }
-            let value = parse_expression(value_pair, ctx)?
-                .projection()
-                .expect("materialized parser expression")
-                .clone();
-            attribute_lines.insert(key.clone(), attr_line);
+            let primary = unwrap_to_primary(value_pair).expect("plain string literal primary");
+            let string = first_inner(primary, "string literal", "provider loading attribute")?;
+            literals.insert(key, (parse_string_literal(string)?, attr_line));
+        }
+    }
+
+    let source = match literals.shift_remove("source") {
+        Some((source, line)) => Some(source.parse().map_err(|error| {
+            ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                line,
+                message: format!("Provider '{name}': {error}"),
+            })
+        })?),
+        None => None,
+    };
+
+    let version = match literals.shift_remove("version") {
+        Some((version, line)) => Some(VersionConstraint::parse(&version).map_err(|error| {
+            let message = format!("Provider '{name}': {error}");
+            ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line, message })
+        })?),
+        None => None,
+    };
+
+    let revision = literals
+        .shift_remove("revision")
+        .map(|(revision, _line)| revision);
+
+    // Validate that version and revision are mutually exclusive
+    if version.is_some() && revision.is_some() {
+        return Err(ProviderSyntaxIssue::VersionAndRevision {
+            provider: &provider,
+        }
+        .into_parse_error());
+    }
+
+    if let Some(binding) = binding_name {
+        for (field, present) in [
+            (ProviderKindAttribute::Source, source.is_some()),
+            (ProviderKindAttribute::Version, version.is_some()),
+            (ProviderKindAttribute::Revision, revision.is_some()),
+        ] {
+            if present {
+                return Err(ProviderSyntaxIssue::NamedKindAttribute {
+                    field,
+                    binding,
+                    provider: &provider,
+                }
+                .into_parse_error());
+            }
+        }
+    }
+
+    Ok(ProviderLoadingConfig::from_header_parts(
+        name,
+        binding_name.map(|binding| binding.as_str().to_owned()),
+        source,
+        version,
+        revision,
+    ))
+}
+
+pub(in crate::parser) fn parse_provider_block(
+    pair: pest::iterators::Pair<Rule>,
+    ctx: &ParseContext,
+) -> Result<ProviderConfig, ParseError> {
+    parse_provider_config(pair, ctx, None)
+}
+
+fn parse_provider_config(
+    pair: pest::iterators::Pair<Rule>,
+    ctx: &ParseContext,
+    binding_name: Option<&ParserBindingName>,
+) -> Result<ProviderConfig, ParseError> {
+    let loading = parse_provider_loading_header(pair.clone(), ctx, binding_name)?;
+    let mut inner = pair.into_inner();
+    next_pair(&mut inner, "provider name", "provider block")?;
+    let mut attributes = crate::parser::ConfigurationAttributes::new();
+    for attr_pair in inner {
+        if attr_pair.as_rule() == Rule::attribute {
+            let mut attr_inner = attr_pair.into_inner();
+            let key = ctx.authored_key(next_pair(
+                &mut attr_inner,
+                "attribute name",
+                "provider block",
+            )?);
+            if key.matches("source") || key.matches("version") || key.matches("revision") {
+                continue;
+            }
+            let value = parse_expression(
+                next_pair(&mut attr_inner, "attribute value", "provider block")?,
+                ctx,
+            )?
+            .projection()
+            .expect("materialized parser expression")
+            .clone();
             attributes.insert(key, value);
         }
     }
 
-    // `shift_remove` keeps the surviving attributes in source order.
-    // Extract default_tags from attributes if present. Non-literal values
-    // cannot be peeled at parse time — route them into `unresolved_attributes`
-    // for the post-resolver finalize step. Otherwise they would silently
-    // fall through to an empty map (#2717).
     let mut unresolved_attributes = crate::parser::ConfigurationAttributes::new();
     let default_tags = match attributes.shift_remove("default_tags") {
         Some(Value::Concrete(ConcreteValue::Map(tags))) => {
@@ -124,57 +174,16 @@ pub(in crate::parser) fn parse_provider_block(
         None => crate::parser::ConfigurationAttributes::new(),
     };
 
-    // Extract source from attributes if present
-    let source =
-        match take_provider_string_attribute(&mut attributes, &attribute_lines, &name, "source")? {
-            Some((source, line)) => Some(source.into_plaintext().parse().map_err(|error| {
-                ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
-                    line,
-                    message: format!("Provider '{name}': {error}"),
-                })
-            })?),
-            None => None,
-        };
-
-    // Extract version from attributes if present
-    let version = match take_provider_string_attribute(
-        &mut attributes,
-        &attribute_lines,
-        &name,
-        "version",
-    )? {
-        Some((version, line)) => Some(
-            VersionConstraint::parse(version.expose_plaintext()).map_err(|error| {
-                let message = format!("Provider '{name}': {error}");
-                ParseError::Leaf(ParseErrorLeaf::InvalidExpression { line, message })
-            })?,
-        ),
-        None => None,
-    };
-
-    // Extract revision from attributes if present
-    let revision =
-        take_provider_string_attribute(&mut attributes, &attribute_lines, &name, "revision")?
-            .map(|(revision, _)| revision.into_plaintext());
-
-    // Validate that version and revision are mutually exclusive
-    if version.is_some() && revision.is_some() {
-        return Err(ProviderSyntaxIssue::VersionAndRevision {
-            provider: &provider,
-        }
-        .into_parse_error());
-    }
-
     Ok(ProviderConfig {
-        name,
+        name: loading.name().to_owned(),
+        binding: loading.binding().map(str::to_owned),
+        source: loading.source().cloned(),
+        version: loading.version().cloned(),
+        revision: loading.revision().map(str::to_owned),
         attributes: attributes.into_try_map(crate::resource::PublicValue::admit)?,
         default_tags: default_tags.into_try_map(crate::resource::PublicValue::admit)?,
-        source,
-        version,
-        revision,
         unresolved_attributes: unresolved_attributes
             .into_try_map(crate::resource::PublicValue::admit)?,
-        binding: None,
     })
 }
 
@@ -189,29 +198,5 @@ pub(in crate::parser) fn parse_provider_expr(
     ctx: &ParseContext,
     binding_name: &ParserBindingName,
 ) -> Result<ProviderConfig, ParseError> {
-    let provider = ParserBindingName::from_identifier_pair(next_pair(
-        &mut pair.clone().into_inner(),
-        "provider name",
-        "provider expression",
-    )?);
-    let mut config = parse_provider_block(pair, ctx)?;
-
-    let kind_level_present = [
-        (ProviderKindAttribute::Source, config.source.is_some()),
-        (ProviderKindAttribute::Version, config.version.is_some()),
-        (ProviderKindAttribute::Revision, config.revision.is_some()),
-    ];
-    for (field, present) in kind_level_present {
-        if present {
-            return Err(ProviderSyntaxIssue::NamedKindAttribute {
-                field,
-                binding: binding_name,
-                provider: &provider,
-            }
-            .into_parse_error());
-        }
-    }
-
-    config.binding = Some(binding_name.as_str().to_owned());
-    Ok(config)
+    parse_provider_config(pair, ctx, Some(binding_name))
 }

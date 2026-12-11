@@ -222,17 +222,8 @@ exports { x: String = inst.out }
         }
         let init = run(fixture.path(), "unused", &["init", "."]);
         let text = output_text(&init);
-        if case.name == "resource attribute" {
-            assert!(init.status.success(), "{text}");
-        } else {
-            assert_eq!(init.status.code(), Some(1), "{text}");
-            assert!(
-                text.contains(
-                    carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
-                ),
-                "{text}"
-            );
-        }
+        assert_eq!(init.status.code(), Some(0), "{text}");
+        assert!(text.contains("Initialized successfully."), "{text}");
         assert!(!text.contains("hunter2SECRET"), "init leaked plaintext");
 
         let commands: &[&[&str]] = &[

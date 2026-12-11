@@ -836,7 +836,7 @@ pub struct DiagnosticEngine {
 
 struct DirectoryProviderDeclarations {
     directory: PathBuf,
-    providers: Vec<ProviderConfig>,
+    providers: Vec<ProviderConfig<ParserPlaceholder>>,
 }
 
 struct LspTypeCheckSink<'a> {
@@ -3498,7 +3498,7 @@ impl DiagnosticEngine {
     pub(crate) fn with_directory_providers(
         mut self,
         directory: PathBuf,
-        providers: Vec<ProviderConfig>,
+        providers: Vec<ProviderConfig<ParserPlaceholder>>,
     ) -> Self {
         self.directory_providers = Some(DirectoryProviderDeclarations {
             directory,

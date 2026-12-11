@@ -806,6 +806,7 @@ fn parse_error_is_deferred_for_body_rejection(error: &ParseError) -> bool {
             ParseErrorLeaf::DeferredForBodyUnsupported(_)
             | ParseErrorLeaf::UndefinedDeferredIterable { .. } => true,
             ParseErrorLeaf::RetainedEvidence(_)
+            | ParseErrorLeaf::Decrypt { .. }
             | ParseErrorLeaf::InsideSecret { .. }
             | ParseErrorLeaf::SecretInConstraint { .. }
             | ParseErrorLeaf::InterpolationInConstraintString { .. }
@@ -826,6 +827,7 @@ fn parse_error_is_deferred_for_body_rejection(error: &ParseError) -> bool {
             | ParseErrorLeaf::UnresolvedDeclarationType { .. }
             | ParseErrorLeaf::UnknownFunction { .. }
             | ParseErrorLeaf::ReservedResourceAttribute { .. }
+            | ParseErrorLeaf::BackendValueNotKnown(_)
             | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
             | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
             | ParseErrorLeaf::InvalidResourceIdentity { .. }

@@ -270,9 +270,10 @@ fn failed_secret_position_plan_displays_carried_findings() {
 }
 
 #[test]
-fn failed_secret_position_init_displays_carried_findings() {
+fn failed_secret_position_validate_displays_carried_findings_in_loading_files() {
+    // These file names do not put the unrelated let in init's loading slice.
     for file in ["backend.crn", "providers.crn"] {
-        assert_failed_secret_position(&["init", "."], file);
+        assert_failed_secret_position(&["validate", "."], file);
     }
 }
 

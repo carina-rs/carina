@@ -8,6 +8,28 @@ use tower_lsp::lsp_types::{Position, Range, TextDocumentContentChangeEvent};
 mod secret_origin_fixture;
 
 #[test]
+fn provider_version_v2_directory_diagnostic_requires_string_literal() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = "let v = \"0.1.0\"\nprovider mock {\n  version = v\n}\n";
+    std::fs::write(directory.path().join("providers.crn"), source).unwrap();
+    std::fs::write(
+        directory.path().join("backend.crn"),
+        "backend local { path = \"state.json\" }\n",
+    )
+    .unwrap();
+    let diagnostics =
+        analyze_with_buffer(&test_engine(), directory.path(), "providers.crn", source);
+    let finding = diagnostics
+        .iter()
+        .find(|diagnostic| {
+            diagnostic.message == "Provider 'mock': 'version' must be a string literal"
+        })
+        .unwrap_or_else(|| panic!("expected the provider literal diagnostic: {diagnostics:#?}"));
+    assert_eq!(finding.severity, Some(DiagnosticSeverity::ERROR));
+    assert_eq!(finding.range.start.line, 2, "{finding:?}");
+}
+
+#[test]
 fn parsed_secret_schema_candidates_preserve_wrapper_diagnostics() {
     for (body, expected) in [
         (
