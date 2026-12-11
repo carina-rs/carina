@@ -15,6 +15,9 @@ use carina_core::schema::{
 };
 use tempfile::TempDir;
 
+#[path = "support/inferred_kind_parity.rs"]
+mod kind_parity;
+
 struct AwsTestFactory;
 
 impl ProviderFactory for AwsTestFactory {
@@ -1147,7 +1150,7 @@ let bad = aws.ec2.SecurityGroup {
 }
 
 #[test]
-fn unannotated_upstream_export_remains_unchecked_at_module_call_boundary() {
+fn made_string_upstream_export_is_rejected_at_module_reference_argument() {
     let fixture = Fixture::module_with_upstream(
         &[(
             "arguments.crn",
@@ -1163,12 +1166,12 @@ let instance = m { vpc_id = up.opaque }
         &[("exports.crn", "exports {\n  opaque = \"not-a-vpc-id\"\n}\n")],
     );
 
-    let diagnostics = fixture.validate();
-    assert!(
-        diagnostics
-            .iter()
-            .all(|diagnostic| !diagnostic.contains("argument 'vpc_id'")),
-        "an inferred type must not replace an explicit upstream contract: {diagnostics:#?}",
+    kind_parity::assert_rejection(
+        &fixture.root,
+        || vec![Box::new(AwsTestFactory)],
+        "up.opaque",
+        serde_json::json!("vpc-0123456789abcdef0"),
+        "module call 'instance': argument 'vpc_id': cannot assign String to 'vpc_id': expected aws.ec2.Vpc.Id, got String (from up.opaque, which is inferred as String)",
     );
 }
 

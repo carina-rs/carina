@@ -438,7 +438,7 @@ fn repeated_references_each_have_one_diagnostic() {
 }
 
 #[test]
-fn typable_inferred_export_retains_main_function_promise() {
+fn exact_inferred_export_fits_function_parameter() {
     let fixture = Fixture::new(Kind::Reexport, SITES[2].1);
     fs::write(
         fixture.root.path().join("up/exports.crn"),
@@ -447,12 +447,35 @@ fn typable_inferred_export_retains_main_function_promise() {
     .unwrap();
     let output = run(&fixture, &["validate", "--json"]);
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let errors = json["errors"].as_array().unwrap();
-    assert_eq!(errors.len(), 1, "{json}");
-    assert_eq!(
-        errors[0]["message"],
-        "function 'f': parameter 'v' is declared as Int, but its argument comes from upstream export 'up.x', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type.",
+    assert!(output.status.success(), "{json}");
+    assert!(
+        json["errors"].as_array().is_none_or(Vec::is_empty),
         "{json}"
+    );
+}
+
+#[test]
+fn inexact_inferred_export_retains_main_function_promise() {
+    let fixture = Fixture::new(Kind::Reexport, SITES[2].1);
+    fs::write(
+        fixture.root.path().join("up/main.crn"),
+        "let selected = mock.actions.OidcSubject.ClaimKey.repo\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.path().join("up/exports.crn"),
+        "exports { x = selected }\n",
+    )
+    .unwrap();
+    let output = run(&fixture, &["validate", "--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json["errors"],
+        serde_json::json!([{
+            "code": null, "severity": "error",
+            "message": "function 'f': parameter 'v' is declared as Int, but its argument comes from upstream export 'up.x', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type.",
+            "location": { "file": "main.crn", "range": { "start": { "line": 2, "column": 15 }, "end": { "line": 2, "column": 22 } } }
+        }])
     );
 }
 

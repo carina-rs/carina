@@ -1,0 +1,7 @@
+arguments {
+  a: Int
+  b: struct { storage_class: String }
+  c: list(struct { action: String })
+}
+mock.iam.Role { role_name = "child" max_session_duration = a }
+mock.test.resource { name = "child" lifecycle_configuration = { transition = b } }

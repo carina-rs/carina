@@ -555,7 +555,7 @@ mod tests {
             ConsumerExportStaticType::Declared(StaticType::Known(ConsumerResolvedType::new(
                 TypeExpr::Int,
             ))),
-            ConsumerExportStaticType::Inferred(ConsumerResolvedType::new(TypeExpr::Int)),
+            ConsumerExportStaticType::Inferred(ConsumerResolvedType::new(TypeExpr::Int).into()),
         ] {
             let installed = install_number(UpstreamExportType::Static(static_type));
             assert_eq!(installed["number"], Value::Concrete(ConcreteValue::Int(73)));

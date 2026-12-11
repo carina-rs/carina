@@ -3,6 +3,9 @@
 #[path = "support/fn_type_promise.rs"]
 mod fixture;
 
+#[path = "support/inferred_kind_parity.rs"]
+mod kind_parity;
+
 #[path = "fn_type_promise/review_round1.rs"]
 mod review_round1;
 
@@ -213,6 +216,29 @@ fn assert_untyped_return(directory: &Directory, declared: &str) {
     );
 }
 
+fn assert_inferred_string_misfit(directory: &Directory, scope: Scope, declared: &str) {
+    let message = if matches!(scope, Scope::Module) {
+        format!(
+            "module call 'child (anonymous call)': argument 'upstream_value': cannot assign String to 'upstream_value': expected {declared}, got String (from upstream.untyped, which is inferred as String)"
+        )
+    } else {
+        format!(
+            "function 'promise': parameter 'value' is declared as {declared}, but upstream export 'upstream.untyped' is inferred as String"
+        )
+    };
+    kind_parity::assert_rejection(
+        directory.root(),
+        || vec![Box::new(PromiseFactory)],
+        "upstream.untyped",
+        match declared {
+            "Int" => serde_json::json!(7),
+            "list(String)" => serde_json::json!(["dev"]),
+            _ => panic!("unexpected inferred String misfit target: {declared}"),
+        },
+        &message,
+    );
+}
+
 fn case_directory(
     scope: Scope,
     position: Position,
@@ -273,7 +299,12 @@ macro_rules! rule3_case {
         #[test]
         fn $name() {
             let directory = case_directory($scope, $position, $ty, $setup, $expression);
-            if matches!($position, Position::Return) && $expression == "upstream.untyped" {
+            if $expression == "upstream.untyped"
+                && matches!($ty, "Int" | "list(String)")
+                && (matches!($scope, Scope::Module) || matches!($position, Position::Parameter))
+            {
+                assert_inferred_string_misfit(&directory, $scope, $ty);
+            } else if matches!($position, Position::Return) && $expression == "upstream.untyped" {
                 assert_untyped_return(&directory, $ty);
             } else {
                 let actual = if matches!($scope, Scope::Module) && $expression == "upstream.untyped"
@@ -577,7 +608,7 @@ mod tp1_rule2 {
                 "",
                 "upstream.untyped",
             );
-            assert_accepted(&directory);
+            assert_inferred_string_misfit(&directory, Scope::Module, "Int");
         }
 
         #[test]
@@ -589,7 +620,7 @@ mod tp1_rule2 {
                 "",
                 "upstream.untyped",
             );
-            assert_accepted(&directory);
+            assert_inferred_string_misfit(&directory, Scope::Module, "list(String)");
         }
     }
 }
@@ -1096,13 +1127,13 @@ fn tp2_approved_untyped_export_diagnostic() {
 }
 
 #[test]
-fn tp2_captured_untyped_export_return() {
+fn tp2_captured_inferred_string_fits_string_return() {
     let directory = Directory::new(Scope::Root);
     directory.write_source(&format!(
         "{}fn promise(): String {{ upstream.untyped }}\ntest.Sink {{ name = 'sink' value = promise() }}\n",
         directory.upstream_binding(),
     ));
-    assert_rule3(&directory, Position::Return, "String", "no declared type");
+    assert_accepted(&directory);
 }
 
 #[test]

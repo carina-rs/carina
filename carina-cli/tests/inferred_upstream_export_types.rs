@@ -65,9 +65,9 @@ fn check_errors(case: &str, expected: &[&str]) {
 }
 
 #[test]
-fn inferred_exports_stay_unchecked_at_consumer_sites() {
-    // Attributes, collection/struct arguments, interpolation, field
-    // access, subscripts and for iterables all retain main's acceptance.
+fn inferred_struct_and_list_struct_consumer_sites_remain_accepted() {
+    // Preserve every genuine fit from the mixed pre-4655 fixture.
+    // Its kind misfits are pinned separately in upstream_inferred_kind_e2e.
     check_errors("inferred_consumer_sites", &[]);
 }
 
@@ -111,11 +111,10 @@ rejects!(
     "inferred_operator",
     "operator '+': left operand must be Int, got unproven type (binding `up` is not inferable in this context)"
 );
-rejects!(
-    inferred_function_parameter_keeps_no_declared_type_error,
-    "function_inferred_string_to_string",
-    "function 'f': parameter 'x' is declared as String, but its argument comes from upstream export 'up.raw', which has no declared type, so validate cannot prove it fits. Pass a value known at validate, or declare the export's type."
-);
+#[test]
+fn inferred_schema_scalar_function_parameter_is_accepted() {
+    check_errors("function_inferred_string_to_string", &[]);
+}
 rejects!(
     declared_int_to_string_keeps_main_error,
     "row01_declared_int_to_string",

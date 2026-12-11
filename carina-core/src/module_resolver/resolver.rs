@@ -270,6 +270,17 @@ impl ResidualModuleResolutionError {
     ) -> Option<&crate::parser::Located<crate::static_type::InferenceError>> {
         match self.0.root_cause() {
             ModuleError::ReportedExpression(rejection) => Some(rejection.finding()),
+            _ => self.unreported_expression_diagnostic(),
+        }
+    }
+
+    /// ReportedExpression carries a publication receipt: its source report
+    /// already owns the diagnostic. Only newly retained failures need rendering.
+    pub fn unreported_expression_diagnostic(
+        &self,
+    ) -> Option<&crate::parser::Located<crate::static_type::InferenceError>> {
+        match self.0.root_cause() {
+            ModuleError::InvalidArgumentType { mismatch, .. } => mismatch.expression_diagnostic(),
             _ => None,
         }
     }
@@ -286,6 +297,9 @@ impl ResidualModuleResolutionError {
     }
 
     pub fn diagnostic(&self) -> Option<ResidualModuleResolutionDiagnostic<'_>> {
+        if self.expression_diagnostic().is_some() {
+            return None;
+        }
         match self.0.root_cause() {
             ModuleError::AnalysisInvariant(_) | ModuleError::ReportedExpression(_) => None,
             ModuleError::WithProviderTypeWarnings { .. } => {
@@ -417,7 +431,7 @@ impl ResidualModuleResolutionError {
                 self.finding_owns_error(finding)
                     && finding
                         .message()
-                        .covers_invalid_argument_type(argument, mismatch)
+                        .covers_invalid_argument_type(argument, mismatch.value_error())
             }),
             ModuleError::BareStructuralHandleArgument {
                 module: _,

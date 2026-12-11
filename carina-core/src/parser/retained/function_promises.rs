@@ -49,6 +49,10 @@ enum Source<'a> {
 }
 
 enum ReadySource<'a> {
+    InferredExport {
+        kind: ExactInferredKind,
+        reference: String,
+    },
     Reference(ResolvedRefType),
     Element(ResolvedRefType),
     Expression(&'a TypeExpr),
@@ -69,10 +73,17 @@ struct Finding {
 impl ReadySource<'_> {
     fn assignment(&self) -> StaticAssignmentSource<'_> {
         match self {
+            Self::InferredExport { kind, .. } => StaticAssignmentSource::InferredKind(kind),
             Self::Reference(reference) => StaticAssignmentSource::Reference(reference),
             Self::Element(reference) => StaticAssignmentSource::Element(reference),
             Self::Expression(ty) => StaticAssignmentSource::Expression(ty),
-            Self::Authored(expression) => StaticAssignmentSource::Judged(expression),
+            Self::Authored(expression) => match (
+                expression.inferred_reference_location(),
+                expression.exact_export_kind(),
+            ) {
+                (Some(_), Some(kind)) => StaticAssignmentSource::InferredKind(kind),
+                _ => StaticAssignmentSource::Judged(expression),
+            },
             Self::UntypedExport(_) | Self::UntypedParameter { .. } | Self::Unknown => {
                 StaticAssignmentSource::Unknown
             }
@@ -81,6 +92,7 @@ impl ReadySource<'_> {
 
     fn diagnostic_source(&self, declared: &TypeExpr) -> FunctionTypeSource<'_> {
         match self {
+            Self::InferredExport { reference, .. } => FunctionTypeSource::UntypedExport(reference),
             Self::UntypedExport(export) => FunctionTypeSource::UntypedExport(export),
             Self::UntypedParameter {
                 function,
@@ -540,6 +552,13 @@ impl<'a, 'index, B: BindingAddress> Evidence<'a, 'index, B> {
             && ty.is_none()
             && let Some(collection) = node.children.first()
         {
+            // A singleton can retain the upstream occurrence even when its
+            // collection has no ordinary TypeExpr. Keep that exact evidence.
+            if let Some(judged) = judged
+                && judged.inferred_reference_location().is_some()
+            {
+                return Source::Ready(ReadySource::Authored(judged));
+            }
             return match self.evidence(collection) {
                 Source::Ready(ReadySource::Reference(reference)) => {
                     Source::Ready(ReadySource::Element(reference))
@@ -624,6 +643,14 @@ impl<'a, 'index, B: BindingAddress> Evidence<'a, 'index, B> {
                 && let BindingTarget::UpstreamState(exports) = entry.target
             {
                 match exports.resolve(path.binding(), path.attribute()) {
+                    Ok(Some(UpstreamReferenceType::Inferred(Some(kind))))
+                        if path.segments().is_empty() =>
+                    {
+                        return Source::Ready(ReadySource::InferredExport {
+                            kind: kind.clone(),
+                            reference: format!("{}.{}", path.binding(), path.attribute()),
+                        });
+                    }
                     Ok(Some(UpstreamReferenceType::Inferred(_))) => {
                         return Source::Ready(ReadySource::UntypedExport(format!(
                             "{}.{}",

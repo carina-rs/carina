@@ -946,6 +946,16 @@ impl DiagnosticRun<'_> {
         if let Some(error) = residual.analysis_invariant() {
             return render_analysis_invariant(doc, error).into_iter().collect();
         }
+        if let Some(finding) = residual.unreported_expression_diagnostic() {
+            return render_merged(
+                doc,
+                finding,
+                DiagnosticSeverity::ERROR,
+                finding.detail().to_string(),
+            )
+            .into_iter()
+            .collect();
+        }
         use carina_core::parser::ParseDiagnostic;
         residual
             .diagnostics_relative_to(&base.source_label())

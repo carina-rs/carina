@@ -580,6 +580,7 @@ pub(crate) enum ScalarSource<'a> {
 pub(crate) enum CompatibleScalar<'a> {
     Judged(&'a TypeExpr),
     Declaration(crate::schema::ResolvedAttrType<'a, crate::schema::Compiled>),
+    InferredKind,
 }
 
 pub(crate) struct ConversionContext<'a> {
@@ -625,7 +626,18 @@ pub(crate) fn check_scalar_kind<'a>(
         }
         ScalarSource::Judged(judgement) => {
             let Some(source) = judgement.assignment_source_type() else {
-                return ScalarKindCheck::NoStaticJudgement;
+                let Some(kind) = judgement.exact_export_kind() else {
+                    return ScalarKindCheck::NoStaticJudgement;
+                };
+                let Some(actual) = kind.conversion_scalar_kind() else {
+                    return ScalarKindCheck::NotScalar;
+                };
+                return match scalar_kind_fit(expected, actual) {
+                    ScalarKindFit::Exact | ScalarKindFit::IntToFloat => {
+                        ScalarKindCheck::Compatible(CompatibleScalar::InferredKind)
+                    }
+                    ScalarKindFit::Rejected => ScalarKindCheck::WrongScalarKind,
+                };
             };
             let actual = match source {
                 TypeExpr::String | TypeExpr::StringLiteral(_) => RefinedScalarKind::String,

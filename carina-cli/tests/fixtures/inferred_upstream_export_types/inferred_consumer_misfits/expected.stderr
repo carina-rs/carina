@@ -1,0 +1,6 @@
+Error: ./main.crn:3:11: cannot assign Int to 'plain': expected String, got Int (from up.i, which is inferred as Int)
+Error: ./main.crn:4:10: cannot assign object to 'list': expected list(String), got object (from up.map, which is inferred as object)
+Error: ./main.crn:5:12: cannot assign Int to 'nested': expected map(String), got Int (from up.i, which is inferred as Int)
+Error: ./main.crn:7:62: cannot assign String to 'max_session_duration': expected Int, got String (from up.s, which is inferred as String)
+Error: ./main.crn:8:10: for binding expected list iterable but up.s is inferred as String
+Error: ./main.crn:10:13: module call 'child (anonymous call)': argument 'a': cannot assign String to 'a': expected Int, got String (from up.s, which is inferred as String)

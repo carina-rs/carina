@@ -95,6 +95,14 @@ fn check_case(id: &str) {
     );
     if case["status"] == "new_rejection" {
         assert_eq!(plan.stderr, validate.stderr, "{id} plan stderr");
+    } else if case["status"] == "inferred_kind_fit" {
+        assert!(plan.stderr.is_empty(), "{id}: {plan:?}");
+        for line in expected["plan_sink_lines"].as_array().unwrap() {
+            assert!(
+                String::from_utf8_lossy(&plan.stdout).contains(line.as_str().unwrap()),
+                "{id}: {plan:?}"
+            );
+        }
     } else {
         let goldens: serde_json::Value = serde_json::from_str(include_str!(
             "fixtures/module_boundary_type_promises/unchanged-main.json"
@@ -728,7 +736,7 @@ table_case!(unchanged_3_4, "3-4");
 table_case!(unchanged_3_9, "3-9");
 table_case!(unchanged_3_5, "3-5");
 table_case!(unchanged_3_6, "3-6");
-table_case!(unchanged_3_8, "3-8");
+table_case!(inferred_schema_string_fits_function_cidr_parameter, "3-8");
 table_case!(unchanged_4_1, "4-1");
 table_case!(new_rejection_4_2, "4-2");
 table_case!(new_rejection_4_3, "4-3");

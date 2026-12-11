@@ -848,7 +848,9 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
                 .map_err(|mismatch| ModuleError::InvalidArgumentType {
                     module: call.module_name.clone(),
                     argument: arg.name.clone(),
-                    mismatch: Box::new(mismatch),
+                    mismatch: Box::new(super::error::ModuleArgumentTypeError::at_call(
+                        call, &arg.name, mismatch,
+                    )),
                 })?;
         }
 

@@ -4302,9 +4302,9 @@ mod tests {
         )
     }
 
-    fn consumer_inferred_type(type_expr: TypeExpr) -> crate::static_type::ConsumerResolvedType {
+    fn consumer_inferred_type(type_expr: TypeExpr) -> crate::static_type::ConsumerInferredType {
         match consumer_type(type_expr) {
-            crate::static_type::StaticType::Known(resolved) => resolved,
+            crate::static_type::StaticType::Known(resolved) => resolved.into(),
             crate::static_type::StaticType::Unchecked(reason) => {
                 panic!("inferred fixture type must resolve: {reason:?}")
             }

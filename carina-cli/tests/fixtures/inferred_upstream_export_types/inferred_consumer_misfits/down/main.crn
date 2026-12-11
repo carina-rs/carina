@@ -1,0 +1,10 @@
+let up = upstream_state { source = "../up" }
+mock.example.consumer {
+  plain = up.i
+  list = up.map
+  nested = up.i
+}
+mock.iam.Role { role_name = "integer" max_session_duration = up.s }
+for v in up.s { mock.example.consumer { plain = v } }
+let child = use { source = "./child" }
+child { a = up.s b = up.transition c = up.rules }

@@ -9,6 +9,86 @@ use std::path::{Path, PathBuf};
 
 use super::validation::ModuleConstraintDiagnostic;
 
+/// Expansion preserves reference-owned findings instead of reducing them to a
+/// call-wide value mismatch. Only the call-aware constructor selects the case.
+#[derive(Debug)]
+pub struct ModuleArgumentTypeError(ArgumentTypeFailure);
+
+#[derive(Debug)]
+enum ArgumentTypeFailure {
+    Value(TypeExprValueError),
+    Reference {
+        original: TypeExprValueError,
+        finding: Box<crate::parser::Located<crate::static_type::InferenceError>>,
+    },
+}
+
+impl ModuleArgumentTypeError {
+    pub(crate) fn at_call<B: crate::resource::BindingAddress>(
+        call: &crate::parser::ModuleCall<crate::resource::ParserPlaceholder, B>,
+        argument: &str,
+        mismatch: TypeExprValueError,
+    ) -> Self {
+        let failure = match &mismatch {
+            TypeExprValueError::InvalidAccess {
+                error: crate::static_type::InferenceError::InferredUpstreamKind { error },
+            } => {
+                let error = error.clone().boundary(
+                    argument,
+                    format!(
+                        "module call '{}': argument '{argument}': ",
+                        crate::validation::module_call_label(call),
+                    ),
+                );
+                let location = error.location().clone();
+                ArgumentTypeFailure::Reference {
+                    original: mismatch,
+                    finding: Box::new(crate::parser::Located::new(
+                        location,
+                        crate::static_type::InferenceError::InferredUpstreamKind {
+                            error: Box::new(error),
+                        },
+                    )),
+                }
+            }
+            _ => ArgumentTypeFailure::Value(mismatch),
+        };
+        Self(failure)
+    }
+
+    pub(crate) fn expression_diagnostic(
+        &self,
+    ) -> Option<&crate::parser::Located<crate::static_type::InferenceError>> {
+        match &self.0 {
+            ArgumentTypeFailure::Reference { finding, .. } => Some(finding),
+            ArgumentTypeFailure::Value(_) => None,
+        }
+    }
+
+    pub(crate) fn value_error(&self) -> &TypeExprValueError {
+        match &self.0 {
+            ArgumentTypeFailure::Value(error)
+            | ArgumentTypeFailure::Reference {
+                original: error, ..
+            } => error,
+        }
+    }
+}
+
+fn display_argument_type(
+    module: &str,
+    argument: &str,
+    mismatch: &ModuleArgumentTypeError,
+) -> String {
+    match mismatch.expression_diagnostic() {
+        Some(finding) => finding.to_string(),
+        None => format!(
+            "Invalid argument type for '{argument}' in module '{module}': {}",
+            mismatch.value_error()
+        ),
+    }
+}
+
 /// Two or more resolver failures retained by a non-collecting API.
 ///
 /// The field is private and construction is centralized in
@@ -96,11 +176,11 @@ pub enum ModuleError {
     #[error("Missing required argument '{argument}' for module '{module}'")]
     MissingArgument { module: String, argument: String },
 
-    #[error("Invalid argument type for '{argument}' in module '{module}': {mismatch}")]
+    #[error("{}", display_argument_type(module, argument, mismatch))]
     InvalidArgumentType {
         module: String,
         argument: String,
-        mismatch: Box<TypeExprValueError>,
+        mismatch: Box<ModuleArgumentTypeError>,
     },
 
     #[error(

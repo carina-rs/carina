@@ -140,6 +140,10 @@ pub enum NotInferableReason {
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum InferenceError {
     #[error(transparent)]
+    InferredUpstreamKind {
+        error: Box<crate::parser::retained::InferredUpstreamKindError>,
+    },
+    #[error(transparent)]
     UntypeableUpstreamExport {
         error: Box<crate::upstream_exports::UntypeableExportUse>,
     },
@@ -234,6 +238,26 @@ impl From<InferenceIssue> for InferredUncheckedReason {
 
 pub type InferredStaticType = StaticType<InferredUncheckedReason>;
 
+impl InferenceError {
+    pub(crate) fn inferred_reference_location(
+        &self,
+    ) -> Option<&crate::parser::DeclarationLocation> {
+        match self {
+            Self::InferredUpstreamKind { error } => Some(error.location()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn at_assignment(self, label: &str) -> Self {
+        match self {
+            Self::InferredUpstreamKind { error } => Self::InferredUpstreamKind {
+                error: Box::new(error.assignment(label)),
+            },
+            other => other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExportStaticType {
     Declared(TypeExpr),
@@ -275,7 +299,42 @@ impl ExportStaticType {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConsumerExportStaticType {
     Declared(ConsumerStaticType),
-    Inferred(ConsumerResolvedType),
+    Inferred(ConsumerInferredType),
+}
+
+/// Metadata and exact evidence have different authorities. Reference resolution
+/// exposes only `exact_kind`, never this possibly lossy type projection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConsumerInferredType {
+    resolved: ConsumerResolvedType,
+    exact_kind: Option<crate::parser::retained::ExactInferredKind>,
+}
+
+impl From<ConsumerResolvedType> for ConsumerInferredType {
+    fn from(resolved: ConsumerResolvedType) -> Self {
+        Self {
+            resolved,
+            exact_kind: None,
+        }
+    }
+}
+
+impl ConsumerInferredType {
+    pub fn type_expr(&self) -> &TypeExpr {
+        self.resolved.type_expr()
+    }
+
+    pub(crate) fn exact_kind(&self) -> Option<&crate::parser::retained::ExactInferredKind> {
+        self.exact_kind.as_ref()
+    }
+
+    pub(crate) fn with_exact_kind(
+        mut self,
+        kind: Option<crate::parser::retained::ExactInferredKind>,
+    ) -> Self {
+        self.exact_kind = kind;
+        self
+    }
 }
 
 impl ConsumerExportStaticType {
