@@ -230,6 +230,11 @@ fn assert_inferred_string_misfit(directory: &Directory, scope: Scope, declared: 
         directory.root(),
         || vec![Box::new(PromiseFactory)],
         "upstream.untyped",
+        match declared {
+            "Int" => serde_json::json!(7),
+            "list(String)" => serde_json::json!(["dev"]),
+            _ => panic!("unexpected inferred String misfit target: {declared}"),
+        },
         &message,
     );
 }

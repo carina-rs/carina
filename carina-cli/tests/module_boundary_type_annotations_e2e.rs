@@ -1170,6 +1170,7 @@ let instance = m { vpc_id = up.opaque }
         &fixture.root,
         || vec![Box::new(AwsTestFactory)],
         "up.opaque",
+        serde_json::json!("vpc-0123456789abcdef0"),
         "module call 'instance': argument 'vpc_id': cannot assign String to 'vpc_id': expected aws.ec2.Vpc.Id, got String (from up.opaque, which is inferred as String)",
     );
 }

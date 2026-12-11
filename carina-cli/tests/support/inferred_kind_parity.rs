@@ -14,6 +14,7 @@ pub fn assert_rejection(
     root: &Path,
     factories: impl Fn() -> Vec<Box<dyn ProviderFactory>>,
     reference: &str,
+    export_value: serde_json::Value,
     message: &str,
 ) {
     let path = root.join("main.crn");
@@ -77,10 +78,12 @@ pub fn assert_rejection(
             .save(&ResolvedPath::new(directory).unwrap())
             .unwrap();
     }
+    // The stored value fits the destination; source inference must reject
+    // independently of the value that plan would read at runtime.
     let mut state = carina_state::StateFile::new();
     state.exports.insert(
         reference.split_once('.').unwrap().1.into(),
-        serde_json::from_value(serde_json::json!("not-a-vpc-id")).unwrap(),
+        serde_json::from_value(export_value).unwrap(),
     );
     std::fs::write(
         root.parent().unwrap().join("upstream/carina.state.json"),

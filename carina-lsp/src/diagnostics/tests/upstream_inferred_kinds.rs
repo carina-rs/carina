@@ -65,7 +65,6 @@ fn check(id: &str) {
         Default::default(),
     )
     .json;
-    eprintln!("MATRIX {id} CLI {cli} LSP {diagnostics:#?}");
     let errors: Vec<_> = diagnostics
         .iter()
         .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
@@ -128,6 +127,7 @@ fn r2_declared_coalesced_access_keeps_diagnostics() {
 }
 
 matrix_tests! {
+    r3_multi_member_upstream_loop_defers_kind_checks;
     r2_lower_schema_reference_not_made;
     r2_upper_schema_reference_not_made;
     r2_trim_schema_reference_not_made;

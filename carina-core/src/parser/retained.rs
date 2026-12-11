@@ -6639,7 +6639,7 @@ mod judgement {
     // Only a selected child supplies evidence for the value after an access.
     enum AccessResult<'a> {
         Selected(&'a JudgedExpr),
-        Opaque(&'a JudgedExprData),
+        Opaque(&'a Arc<JudgedExprData>),
         Derived(InferredExpr),
     }
 
@@ -6648,19 +6648,34 @@ mod judgement {
         // the new kind evidence is inapplicable, including evidence reachable
         // through the base's alternatives. Memoize shared judgement subgraphs.
         fn opaque_data(
-            base: &JudgedExprData,
+            base: &Arc<JudgedExprData>,
             seen: &mut HashMap<*const JudgedExprData, Arc<JudgedExprData>>,
         ) -> Arc<JudgedExprData> {
-            let key = std::ptr::from_ref(base);
+            let key = Arc::as_ptr(base);
             if let Some(data) = seen.get(&key) {
                 return data.clone();
             }
-            let mut data = base.clone();
+            if base.exact_kind.is_none()
+                && base.inferred_reference.is_none()
+                && base
+                    .coalesce
+                    .iter()
+                    .flat_map(|branches| branches.iter())
+                    .chain(base.alternatives.iter())
+                    .chain(base.member.as_deref())
+                    .chain(base.elements.iter())
+                    .chain(base.fields.values())
+                    .all(|child| Arc::ptr_eq(&child.data, &Self::opaque_data(&child.data, seen)))
+            {
+                seen.insert(key, base.clone());
+                return base.clone();
+            }
+            let mut data = base.as_ref().clone();
             data.exact_kind = None;
             data.inferred_reference = None;
             let mut child = |base: &JudgedExpr| {
                 let mut child = base.clone();
-                child.data = Self::opaque_data(base, seen);
+                child.data = Self::opaque_data(&base.data, seen);
                 child
             };
             data.coalesce = base
@@ -6682,20 +6697,18 @@ mod judgement {
         }
 
         fn into_inferred(self) -> InferredExpr {
-            let (mut result, child) = match self {
-                Self::Selected(child) => (InferredExpr::from(child), Some(child)),
-                Self::Derived(result) => (result, None),
-                Self::Opaque(base) => {
-                    let result = InferredExpr {
-                        data: Self::opaque_data(base, &mut HashMap::new()),
-                    };
-                    (result, None)
+            match self {
+                Self::Selected(child) => InferredExpr::from(child),
+                Self::Derived(mut result) => {
+                    let data = result.data_mut();
+                    data.exact_kind = None;
+                    data.inferred_reference = None;
+                    result
                 }
-            };
-            let data = result.data_mut();
-            data.exact_kind = child.and_then(|child| child.exact_kind.clone());
-            data.inferred_reference = child.and_then(|child| child.inferred_reference.clone());
-            result
+                Self::Opaque(base) => InferredExpr {
+                    data: Self::opaque_data(base, &mut HashMap::new()),
+                },
+            }
         }
     }
 
@@ -7712,7 +7725,7 @@ mod judgement {
         // the authored children of heterogeneous records.
         fn access(
             &self,
-            base: &JudgedExprData,
+            base: &Arc<JudgedExprData>,
             step: Option<&PathSegment>,
             binding: &str,
         ) -> InferredExpr {
@@ -7721,7 +7734,7 @@ mod judgement {
 
         fn access_result<'b>(
             &self,
-            base: &'b JudgedExprData,
+            base: &'b Arc<JudgedExprData>,
             step: Option<&PathSegment>,
             binding: &str,
         ) -> AccessResult<'b> {
@@ -8012,9 +8025,9 @@ mod judgement {
             steps: &[PathSegment],
             binding: &str,
         ) -> InferredExpr {
-            steps
-                .iter()
-                .fold(base, |base, step| self.access(&base, Some(step), binding))
+            steps.iter().fold(base, |base, step| {
+                self.access(&base.data, Some(step), binding)
+            })
         }
 
         fn body_loop_scope_reference(
@@ -8162,7 +8175,7 @@ mod judgement {
                 Ok(child) => child,
                 Err(rejected) => return Self::loop_dot_failure(rejected, &base, location),
             };
-            let selected = self.access(&base, Some(&child.step()), binding.as_str());
+            let selected = self.access(&base.data, Some(&child.step()), binding.as_str());
             if let Some((PathSegment::Field { name }, rest)) = segments.split_first() {
                 let child_head = self.resolve_head(child.binding());
                 if self.module_attributes.is_some_and(|outputs| {
@@ -8364,7 +8377,6 @@ mod judgement {
             match &root.kind {
                 ExprKind::Convert { .. } => {
                     let mut result = authored_child(children.first());
-                    result.data_mut().exact_kind = None;
                     result.data_mut().inferred_reference = None;
                     result
                 }
@@ -8650,7 +8662,7 @@ mod judgement {
                                     &root.location.authored,
                                 ) {
                                     Ok(child) => {
-                                        self.access(&children[0], Some(&child.step()), binding)
+                                        self.access(&children[0].data, Some(&child.step()), binding)
                                     }
                                     Err(failure) => failure,
                                 };
@@ -8688,7 +8700,7 @@ mod judgement {
                             }
                         }
                     }
-                    self.access(&children[0], Some(step), "access base")
+                    self.access(&children[0].data, Some(step), "access base")
                 }
                 ExprKind::Integer { op, location } => {
                     let operands = [children[0].clone(), children[1].clone()];
@@ -8784,10 +8796,20 @@ mod judgement {
                     if !members.is_empty() {
                         let mut element = InferredExpr::from(&members[0]);
                         element.data_mut().exact_kind = ExactInferredKind::alternatives(&members);
+                        let defer_inferred_kind = members.len() > 1
+                            && members
+                                .iter()
+                                .any(|member| member.inferred_reference.is_some());
                         if members.len() > 1 {
                             element.data_mut().inferred_reference = None;
                         }
                         element.data_mut().alternatives = Arc::new(members);
+                        if defer_inferred_kind {
+                            // No single upstream occurrence owns this element.
+                            // Its alternatives must also defer extra kind checks.
+                            element.data =
+                                AccessResult::opaque_data(&element.data, &mut HashMap::new());
+                        }
                         return loop_element(element);
                     }
                     match child_type(0) {
@@ -8965,7 +8987,9 @@ mod judgement {
                     result.data_mut().member = Some(Arc::new(body.clone()));
                     result
                 }
-                ExprKind::DynamicAccess => self.access(&children[0], None, "dynamic access base"),
+                ExprKind::DynamicAccess => {
+                    self.access(&children[0].data, None, "dynamic access base")
+                }
                 ExprKind::Boolean => {
                     let mut result = ordinary(
                         Ok(TypeExpr::Bool),

@@ -99,7 +99,6 @@ fn check(id: &str) {
         factories(),
         Default::default(),
     );
-    eprintln!("MATRIX {} JSON {}", case.id, report.json);
     // CLI subprocesses also pin the actual text/JSON presenters. The two native
     // fixture-only schema types use the same in-process diagnostic presenter.
     let run = |args: &[&str]| {
@@ -125,15 +124,6 @@ fn check(id: &str) {
             ("text", run(&["validate"])),
         ]
     };
-    for (format, output) in &outputs {
-        eprintln!(
-            "MATRIX {} {format} exit={} stdout={} stderr={}",
-            case.id,
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
     let backend: carina_state::BackendLock = serde_json::from_value(
         serde_json::json!({"backend_type": "local", "attributes": {"path": "carina.state.json"}}),
     )
@@ -179,24 +169,6 @@ fn check(id: &str) {
             ))
             .map_err(Box::new)
     });
-    if let Some(plan) = &plan {
-        eprintln!(
-            "MATRIX {} PLAN {plan:?} calls={}",
-            case.id,
-            calls.load(Ordering::SeqCst)
-        );
-    }
-    if let Ok(directory) = std::env::var("CARINA_KIND_EVIDENCE_DIR") {
-        fs::create_dir_all(&directory).unwrap();
-        fs::write(std::path::Path::new(&directory).join(format!("{}.json", case.id)), serde_json::to_vec_pretty(&serde_json::json!({ "id": case.id, "source": case.source, "upstream": case.upstream, "expected": case.expected, "validate": report.json, "plan": plan.as_ref().map(|r| format!("{r:?}")),
-            "plan_text": plan.as_ref().map(|result| match result {
-                Ok(changes) => format!("ok (changes={changes})"),
-                Err(error) => carina_cli::error::format_error_with_source_chain(error.as_ref()),
-            }),
-            "provider_initializations": calls.load(Ordering::SeqCst),
-            "validate_text": report.errors.iter().map(|error| carina_cli::error::format_error_with_source_chain(error)).collect::<Vec<_>>(),
-            "subprocess_outputs": outputs.iter().map(|(format, output)| serde_json::json!({ "format": format, "exit": output.status.code(), "stdout": String::from_utf8_lossy(&output.stdout), "stderr": String::from_utf8_lossy(&output.stderr) })).collect::<Vec<_>>() })).unwrap()).unwrap();
-    }
     assert_json(&case, &fixture, &report.json);
     for (format, output) in outputs {
         assert_eq!(
@@ -290,6 +262,7 @@ fn r2_declared_coalesced_access_keeps_diagnostics() {
 }
 
 matrix_tests! {
+    r3_multi_member_upstream_loop_defers_kind_checks;
     r2_lower_schema_reference_not_made;
     r2_upper_schema_reference_not_made;
     r2_trim_schema_reference_not_made;

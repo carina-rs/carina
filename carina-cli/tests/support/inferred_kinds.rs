@@ -114,10 +114,20 @@ pub fn extend_schemas(
             None,
         )
     };
+    let name = || {
+        AttributeType::refined_string(
+            Some(TypeIdentity::from_dotted("mock.Name")),
+            None,
+            Some((Some(1), Some(8))),
+            None,
+        )
+    };
     schemas.push(
         ResourceSchema::new("KindSource")
             .with_def("Text", AttributeType::string())
             .attribute(AttributeSchema::optional("ref_text", AttributeType::ref_("Text")).build())
+            .attribute(AttributeSchema::optional("ref_attr", name()).build())
+            .attribute(AttributeSchema::optional("converted_attr", name()).build())
             .attribute(
                 AttributeSchema::optional(
                     "enum_payload",
@@ -671,6 +681,15 @@ pub fn cases() -> Vec<Case> {
     cases.extend(resource_coalesces);
     cases.extend(round_one_cases());
     cases.extend(round_two_cases());
+    cases.push(Case {
+        id: "r3_multi_member_upstream_loop_defers_kind_checks".into(),
+        upstream: "exports { a = 'k-1' b = 'k-2' }\n".into(),
+        source: "let sinks = for v in [up.a, up.b] {\n  mock.KindSource {\n    converted_attr = v as mock.Name\n    ref_attr = v\n  }\n}\n".into(),
+        parameter: "String".into(),
+        expected: None,
+        custom: true,
+        files: Vec::new(),
+    });
     for case in &mut cases {
         // Source-less builtin mocks do not publish a named annotation catalog.
         // Native factories exercise the production CLI reporter with that catalog.

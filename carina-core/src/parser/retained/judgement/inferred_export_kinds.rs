@@ -458,7 +458,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upstream_loop_element_merges_all_exact_kinds_as_alternatives() {
+    fn loop_element_merges_literal_and_schema_kinds_as_alternatives() {
         use crate::schema::{AttributeSchema, AttributeType, ResourceSchema, SchemaRegistry};
 
         let mut schemas = SchemaRegistry::new();
