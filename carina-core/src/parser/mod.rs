@@ -56,8 +56,10 @@ mod grammar;
 pub(crate) use grammar::is_wait_enum_identifier;
 mod let_binding;
 mod loading;
-pub use loading::DepsConfiguration;
-pub(crate) use loading::{DepsParseFailure, parse_deps_configuration};
+pub use loading::{BackendValueNotKnown, DepsConfiguration, InitConfiguration};
+pub(crate) use loading::{
+    DepsParseFailure, InitParseFailure, parse_deps_configuration, parse_init_loading_configuration,
+};
 mod resolve;
 pub mod retained;
 mod scalar_constraints;

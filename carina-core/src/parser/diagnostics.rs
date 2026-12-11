@@ -333,6 +333,7 @@ impl ParseError {
             | ParseErrorLeaf::ForIterableShape { .. }
             | ParseErrorLeaf::UnboundLoopRead { .. }
             | ParseErrorLeaf::DeferredForBodyUnsupported(_)
+            | ParseErrorLeaf::BackendValueNotKnown(_)
             | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
             | ParseErrorLeaf::InvalidResourceType(_)
             | ParseErrorLeaf::UndefinedIdentifier { .. }
@@ -407,6 +408,7 @@ impl ParseError {
                 | ParseErrorLeaf::UnresolvedDeclarationType { .. }
                 | ParseErrorLeaf::UnknownFunction { .. }
                 | ParseErrorLeaf::ReservedResourceAttribute { .. }
+                | ParseErrorLeaf::BackendValueNotKnown(_)
                 | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
                 | ParseErrorLeaf::InvalidResourceType(_)
                 | ParseErrorLeaf::UndefinedDeferredIterable { .. }

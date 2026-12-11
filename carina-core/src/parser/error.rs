@@ -397,6 +397,9 @@ pub enum ParseErrorLeaf {
         end_column: usize,
     },
 
+    #[error(transparent)]
+    BackendValueNotKnown(Box<super::BackendValueNotKnown>),
+
     #[error(
         "Invalid expression at line {line}: interpolation is not allowed in this string literal"
     )]
@@ -659,6 +662,7 @@ impl ParseError {
                 | ParseErrorLeaf::UnresolvedDeclarationType { .. }
                 | ParseErrorLeaf::UnknownFunction { .. }
                 | ParseErrorLeaf::ReservedResourceAttribute { .. }
+                | ParseErrorLeaf::BackendValueNotKnown(_)
                 | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
                 | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
                 | ParseErrorLeaf::InvalidResourceIdentity { .. }
@@ -703,6 +707,7 @@ impl ParseError {
                 | ParseErrorLeaf::UnresolvedDeclarationType { .. }
                 | ParseErrorLeaf::UnknownFunction { .. }
                 | ParseErrorLeaf::ReservedResourceAttribute { .. }
+                | ParseErrorLeaf::BackendValueNotKnown(_)
                 | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
                 | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
                 | ParseErrorLeaf::InvalidResourceIdentity { .. }
@@ -762,6 +767,7 @@ impl ParseError {
                 end_line: *line,
                 end_column: *end_column,
             }),
+            ParseErrorLeaf::BackendValueNotKnown(error) => Some(from_span(error.location().span())),
             ParseErrorLeaf::SecretDerivedBackendAttribute {
                 line,
                 start_column,
@@ -900,6 +906,7 @@ impl ParseError {
                 | ParseErrorLeaf::UnboundLoopRead { .. }
                 | ParseErrorLeaf::DeferredForBodyUnsupported(_)
                 | ParseErrorLeaf::ReservedResourceAttribute { .. }
+                | ParseErrorLeaf::BackendValueNotKnown(_)
                 | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
                 | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
                 | ParseErrorLeaf::InvalidResourceIdentity { .. }
@@ -1004,6 +1011,7 @@ impl ParseError {
             ParseErrorLayer::AtElement { finding, .. } => Some(finding.location().file().path()),
             ParseErrorLayer::DeferredForBodyTemplate { .. } => None,
             ParseErrorLayer::Leaf(leaf) => match leaf {
+                ParseErrorLeaf::BackendValueNotKnown(error) => Some(error.location().file().path()),
                 ParseErrorLeaf::ProtectedFile(failure) => failure
                     .secret_position_report()
                     .and_then(|report| report.findings().first())

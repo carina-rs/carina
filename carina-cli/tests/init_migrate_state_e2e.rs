@@ -47,24 +47,34 @@ fn carina_in(args: &[&str], current_dir: &std::path::Path) -> std::process::Outp
     Command::new(env!("CARGO_BIN_EXE_carina"))
         .args(args)
         .current_dir(current_dir)
+        .env("INIT_MIGRATE_TEST_PREFIX", "")
         .output()
         .expect("failed to execute carina")
 }
 
-/// Write the two-file project: a no-provider config plus a backend file
-/// pointing at `state_file` (relative to the project dir).
+/// Exercise migration with a sibling let/function/env backend chain and an
+/// unrelated invalid value. Init must finish the slice before selecting locks.
 fn write_project(project: &std::path::Path, state_file: &str) {
     fs::write(
         project.join("main.crn"),
         // No providers ⇒ init does not need to download plugins.
-        "exports {\n}\n",
+        "exports {}\nlet unrelated = 1 + 'not-an-integer'\n",
     )
     .unwrap();
     fs::write(
         project.join("backend.crn"),
-        format!("backend local {{ path = \"{state_file}\" }}\n"),
+        "backend local { path = backend_path() }\n",
     )
     .unwrap();
+    fs::write(
+        project.join("values.crn"),
+        format!("let state_leaf = '{state_file}'\n"),
+    )
+    .unwrap();
+    fs::write(
+        project.join("paths.crn"),
+        "let state_path = state_leaf\nfn backend_path() { \"${env('INIT_MIGRATE_TEST_PREFIX')}${state_path}\" }\n",
+    ).unwrap();
 }
 
 #[test]

@@ -35,12 +35,30 @@ impl<'a> FunctionBodyContext<'a> {
     }
 }
 
+/// Full parsing keeps its existing isolated declaration contexts. The checked
+/// init slice can instead capture its already ordered, value-only bindings.
+#[derive(Clone, Copy)]
+pub(super) enum FunctionValueScope {
+    Isolated,
+    SelectedValues,
+}
+
+impl FunctionValueScope {
+    fn seed(self, target: &mut ParseContext<'_>, source: &ParseContext<'_>) {
+        match self {
+            Self::Isolated => {}
+            Self::SelectedValues => target.bindings.clone_from(&source.bindings),
+        }
+    }
+}
+
 fn parse_fn_params(
     pair: pest::iterators::Pair<Rule>,
     name: &str,
     ctx: &ParseContext,
     warnings: &mut Vec<ParseWarning>,
     preprocessed_file: &super::PreprocessedFile,
+    value_scope: FunctionValueScope,
 ) -> Result<Vec<FnParam>, ParseError> {
     let mut params = Vec::new();
     for param_pair in pair.into_inner() {
@@ -66,6 +84,7 @@ fn parse_fn_params(
                     }
                     _ => {
                         let mut default_ctx = ctx.isolated();
+                        value_scope.seed(&mut default_ctx, ctx);
                         default_ctx.replace_shared_user_functions(Arc::clone(&ctx.user_functions));
                         default_ctx
                             .seeded_user_functions
@@ -108,6 +127,24 @@ pub(super) fn parse_fn_def(
     warnings: &mut Vec<ParseWarning>,
     preprocessed_file: &super::PreprocessedFile,
 ) -> Result<UserFunction, ParseError> {
+    parse_fn_def_in_scope(
+        pair,
+        ctx,
+        loop_headers,
+        warnings,
+        preprocessed_file,
+        FunctionValueScope::Isolated,
+    )
+}
+
+pub(super) fn parse_fn_def_in_scope(
+    pair: pest::iterators::Pair<Rule>,
+    ctx: &ParseContext,
+    loop_headers: &FunctionBodyLoopHeaders,
+    warnings: &mut Vec<ParseWarning>,
+    preprocessed_file: &super::PreprocessedFile,
+    value_scope: FunctionValueScope,
+) -> Result<UserFunction, ParseError> {
     let type_annotations =
         super::elements::function_type_annotations(&pair, preprocessed_file, ctx.source_file());
     let mut inner = pair.into_inner();
@@ -119,7 +156,7 @@ pub(super) fn parse_fn_def(
     let mut params = Vec::new();
     let next = next_pair(&mut inner, "fn_params or fn_body", "fn_def")?;
     let next_token = if next.as_rule() == Rule::fn_params {
-        params = parse_fn_params(next, &name, ctx, warnings, preprocessed_file)?;
+        params = parse_fn_params(next, &name, ctx, warnings, preprocessed_file, value_scope)?;
         next_pair(&mut inner, "type_expr or fn_body", "fn_def")?
     } else {
         next
@@ -144,6 +181,7 @@ pub(super) fn parse_fn_def(
     // so that param references in the body are resolved as variable refs
     let body_context = FunctionBodyContext::new(loop_headers);
     let mut body_ctx = ctx.for_function_body(&body_context);
+    value_scope.seed(&mut body_ctx, ctx);
     body_ctx.replace_shared_user_functions(Arc::clone(&ctx.user_functions));
     body_ctx
         .seeded_user_functions
@@ -1353,6 +1391,7 @@ pub(crate) fn validate_pending_function_type_check(
                             | ParseErrorLeaf::UnresolvedDeclarationType { .. }
                             | ParseErrorLeaf::UnknownFunction { .. }
                             | ParseErrorLeaf::ReservedResourceAttribute { .. }
+                            | ParseErrorLeaf::BackendValueNotKnown(_)
                             | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
                             | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
                             | ParseErrorLeaf::InvalidResourceIdentity { .. }
@@ -1450,6 +1489,7 @@ pub(crate) fn evaluate_user_function<Source: super::context::EvaluationSource>(
                 | ParseErrorLeaf::UnresolvedDeclarationType { .. }
                 | ParseErrorLeaf::UnknownFunction { .. }
                 | ParseErrorLeaf::ReservedResourceAttribute { .. }
+                | ParseErrorLeaf::BackendValueNotKnown(_)
                 | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
                 | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
                 | ParseErrorLeaf::InvalidResourceIdentity { .. }

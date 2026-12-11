@@ -579,6 +579,7 @@ pub(crate) fn same_parse_error(
         | ParseErrorLeaf::ReservedResourceAttribute { .. }
         | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
         | ParseErrorLeaf::InvalidResourceIdentity { .. }
+        | ParseErrorLeaf::BackendValueNotKnown(_)
         | ParseErrorLeaf::InvalidResourceType(_)
         | ParseErrorLeaf::DuplicateBinding { .. }
         | ParseErrorLeaf::InternalError { .. }

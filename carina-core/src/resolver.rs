@@ -265,6 +265,7 @@ impl From<crate::parser::ParseError> for ResolutionError {
             | ParseErrorLeaf::UnresolvedDeclarationType { .. }
             | ParseErrorLeaf::UnknownFunction { .. }
             | ParseErrorLeaf::ReservedResourceAttribute { .. }
+            | ParseErrorLeaf::BackendValueNotKnown(_)
             | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
             | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
             | ParseErrorLeaf::InvalidResourceIdentity { .. }

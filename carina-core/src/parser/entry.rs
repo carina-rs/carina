@@ -797,18 +797,32 @@ pub(crate) fn top_level_user_functions_in_files(
     resolve_top_level_user_functions(&sources, config)
 }
 
+/// An already syntax-parsed function, selected by the caller's declaration scope.
+pub(super) struct FunctionSyntaxDeclaration<'a> {
+    pub(super) name: String,
+    pub(super) path: &'a Path,
+    pub(super) file: Arc<super::PreprocessedFile>,
+    pub(super) pair: pest::iterators::Pair<'a, Rule>,
+}
+
 fn resolve_top_level_user_functions(
     sources: &[(&Path, &str)],
     config: &ProviderContext,
 ) -> Result<FunctionParseScope, ParseError> {
-    // Preserve the old directory behavior for duplicate names: a later file
-    // owns the seed, while two declarations in the same file are an error.
-    let mut owners = IndexMap::<String, usize>::new();
+    let files = sources
+        .iter()
+        .map(|(path, input)| {
+            super::preprocess_file(input)
+                .map(|file| (*path, Arc::new(file)))
+                .map_err(|error| locate_function_error(error, path))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // Preserve the full parser's existing duplicate policy: later sibling
+    // definitions own the seed, while same-file duplicates are errors.
+    let mut owners = IndexMap::new();
     let mut loop_headers = FunctionBodyLoopHeaders::default();
-    for (source_index, (path, input)) in sources.iter().enumerate() {
-        let preprocessed_file =
-            super::preprocess_file(input).map_err(|error| locate_function_error(error, path))?;
-        let pairs = preprocessed_file
+    for (path, file) in &files {
+        let pairs = file
             .parse()
             .map_err(|error| locate_function_error(error, path))?;
         loop_headers.extend(
@@ -816,143 +830,145 @@ fn resolve_top_level_user_functions(
                 .map_err(|error| locate_function_error(error, path))?,
         );
         let mut local_names = HashSet::new();
-        for pair in pairs {
-            if pair.as_rule() != Rule::file {
-                continue;
-            }
-            for statement in pair
+        for pair in pairs
+            .filter(|pair| pair.as_rule() == Rule::file)
+            .flat_map(|file| file.into_inner())
+            .filter(|pair| pair.as_rule() == Rule::statement)
+            .flat_map(|statement| statement.into_inner())
+            .filter(|pair| pair.as_rule() == Rule::fn_def)
+        {
+            let name = pair
+                .clone()
                 .into_inner()
-                .flat_map(|statement| statement.into_inner())
-            {
-                if statement.as_rule() != Rule::fn_def {
-                    continue;
-                }
-                let name = statement
-                    .clone()
-                    .into_inner()
-                    .next()
-                    .expect("fn_def always starts with an identifier")
-                    .as_str()
-                    .to_string();
-                if !local_names.insert(name.clone()) {
-                    return Err(locate_function_error(
-                        ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
-                            "duplicate function definition in one file".to_string(),
-                        )),
-                        path,
-                    ));
-                }
-                owners.insert(name, source_index);
+                .next()
+                .expect("function name")
+                .as_str()
+                .to_owned();
+            if !local_names.insert(name.clone()) {
+                return Err(locate_function_error(
+                    ParseError::Leaf(ParseErrorLeaf::UserFunctionError(
+                        "duplicate function definition in one file".to_string(),
+                    )),
+                    path,
+                ));
             }
+            owners.insert(
+                name.clone(),
+                FunctionSyntaxDeclaration {
+                    name,
+                    path,
+                    file: Arc::clone(file),
+                    pair,
+                },
+            );
         }
     }
-
-    let mut pending = owners.keys().cloned().collect::<HashSet<_>>();
-    let Some((initial_path, initial_input)) = sources.first() else {
+    let Some((initial_path, initial_file)) = files.first() else {
         return Ok(FunctionParseScope {
             functions: IndexMap::new(),
             loop_headers,
         });
     };
-    let initial_file = Arc::new(
-        super::preprocess_file(initial_input)
-            .map_err(|error| locate_function_error(error, initial_path))?,
-    );
-    let mut ctx = ParseContext::new(config, initial_path, initial_file);
-    let mut functions = HashMap::new();
+    let mut ctx = ParseContext::new(config, initial_path, Arc::clone(initial_file));
+    let names = owners.keys().cloned().collect::<Vec<_>>();
+    let mut declarations = owners.into_values().collect::<Vec<_>>();
+    // Parse in the original source/statement order, including when a later
+    // duplicate owns an earlier name's output slot.
+    declarations.sort_by_key(|declaration| {
+        (
+            sources
+                .iter()
+                .position(|(path, _)| *path == declaration.path)
+                .expect("function source"),
+            declaration.pair.as_span().start(),
+        )
+    });
+    let mut resolved = resolve_user_function_declarations(
+        &declarations,
+        &mut ctx,
+        &loop_headers,
+        super::functions::FunctionValueScope::Isolated,
+    )?;
+    let functions = names
+        .into_iter()
+        .map(|name| {
+            let function = resolved
+                .shift_remove(&name)
+                .expect("resolved function seed");
+            (name, function)
+        })
+        .collect();
+    Ok(FunctionParseScope {
+        functions,
+        loop_headers,
+    })
+}
 
+/// Resolve only the supplied declarations. Init calls this after its syntax
+/// closure has checked names and ordered let/function dependencies; full parsing
+/// supplies its complete function prepass with the original isolated semantics.
+pub(super) fn resolve_user_function_declarations(
+    declarations: &[FunctionSyntaxDeclaration<'_>],
+    ctx: &mut ParseContext<'_>,
+    loop_headers: &FunctionBodyLoopHeaders,
+    value_scope: super::functions::FunctionValueScope,
+) -> Result<IndexMap<String, UserFunction>, ParseError> {
+    let mut pending = declarations
+        .iter()
+        .map(|declaration| declaration.name.clone())
+        .collect::<HashSet<_>>();
+    let mut functions = HashMap::new();
     while !pending.is_empty() {
         let mut made_progress = false;
-        for (source_index, (path, input)) in sources.iter().enumerate() {
-            let preprocessed_file = Arc::new(
-                super::preprocess_file(input)
-                    .map_err(|error| locate_function_error(error, path))?,
-            );
-            let pairs = preprocessed_file
-                .parse()
-                .map_err(|error| locate_function_error(error, path))?;
-            ctx.set_source_scope(path, Arc::clone(&preprocessed_file));
-            for pair in pairs {
-                if pair.as_rule() != Rule::file {
-                    continue;
+        for declaration in declarations {
+            if !pending.contains(&declaration.name) {
+                continue;
+            }
+            ctx.set_source_scope(declaration.path, Arc::clone(&declaration.file));
+            ctx.set_preprocessed_file(&declaration.file);
+            let mut warnings = Vec::new();
+            match super::functions::parse_fn_def_in_scope(
+                declaration.pair.clone(),
+                ctx,
+                loop_headers,
+                &mut warnings,
+                &declaration.file,
+                value_scope,
+            ) {
+                Ok(mut function) => {
+                    function.body.source_file = Some(declaration.path.to_path_buf());
+                    ctx.insert_user_function(declaration.name.clone(), function.clone());
+                    ctx.seeded_user_functions.insert(declaration.name.clone());
+                    functions.insert(declaration.name.clone(), function);
+                    pending.remove(&declaration.name);
+                    made_progress = true;
                 }
-                for statement in pair
-                    .into_inner()
-                    .flat_map(|statement| statement.into_inner())
-                {
-                    if statement.as_rule() != Rule::fn_def {
-                        continue;
-                    }
-                    let name = statement
-                        .clone()
-                        .into_inner()
-                        .next()
-                        .expect("fn_def always starts with an identifier")
-                        .as_str()
-                        .to_string();
-                    if !pending.contains(&name) || owners.get(&name) != Some(&source_index) {
-                        continue;
-                    }
-
-                    let mut warnings = Vec::new();
-                    ctx.set_preprocessed_file(&preprocessed_file);
-                    match parse_fn_def(
-                        statement,
-                        &ctx,
-                        &loop_headers,
-                        &mut warnings,
-                        &preprocessed_file,
-                    ) {
-                        Ok(mut function) => {
-                            function.body.source_file = Some((*path).to_path_buf());
-                            ctx.insert_user_function(name.clone(), function.clone());
-                            // Calls made while parsing another declaration must
-                            // remain deferred until the complete table exists.
-                            ctx.seeded_user_functions.insert(name.clone());
-                            functions.insert(name.clone(), function);
-                            pending.remove(&name);
-                            made_progress = true;
-                        }
-                        Err(ParseError::Leaf(ParseErrorLeaf::UnknownFunction {
-                            name: dependency,
-                            ..
-                        })) if owners.contains_key(&dependency) => {
-                            // The dependency is declared but has not been parsed
-                            // yet. A later pass will retry this body.
-                        }
-                        Err(error) => return Err(locate_function_error(error, path)),
-                    }
-                }
+                Err(ParseError::Leaf(ParseErrorLeaf::UnknownFunction { name, .. }))
+                    if pending.contains(&name) => {}
+                Err(error) => return Err(locate_function_error(error, declaration.path)),
             }
         }
-
         if !made_progress {
-            let mut cycle = pending.iter().cloned().collect::<Vec<_>>();
-            cycle.sort_unstable();
-            let name = cycle
-                .into_iter()
-                .next()
-                .expect("non-empty pending function set");
-            let source_index = owners[&name];
+            let declaration = declarations
+                .iter()
+                .filter(|declaration| pending.contains(&declaration.name))
+                .min_by(|left, right| left.name.cmp(&right.name))
+                .expect("pending function declaration");
             return Err(locate_function_error(
-                ParseError::Leaf(ParseErrorLeaf::RecursiveFunction(name)),
-                sources[source_index].0,
+                ParseError::Leaf(ParseErrorLeaf::RecursiveFunction(declaration.name.clone())),
+                declaration.path,
             ));
         }
     }
-
-    // Resolution follows dependencies. Each name keeps its first declaration's
-    // slot in sorted-file order; duplicates use the later file's definition.
-    Ok(FunctionParseScope {
-        functions: owners
-            .into_keys()
-            .map(|name| {
-                let function = functions.remove(&name).expect("resolved function");
-                (name, function)
-            })
-            .collect(),
-        loop_headers,
-    })
+    Ok(declarations
+        .iter()
+        .map(|declaration| {
+            let function = functions
+                .remove(&declaration.name)
+                .expect("resolved function");
+            (declaration.name.clone(), function)
+        })
+        .collect())
 }
 
 fn locate_function_error(error: ParseError, path: &Path) -> ParseError {

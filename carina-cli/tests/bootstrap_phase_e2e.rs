@@ -146,7 +146,7 @@ fn bootstrap_multifile_metadata_commands_defer_plain_and_secret_lets() {
             vec!["fmt", "."],
             vec!["module", "list", "."],
         ] {
-            let accepts = !secret || arguments[0] == "fmt";
+            let accepts = !secret || matches!(arguments[0], "fmt" | "init");
             let output = project.run(&arguments);
             let message = rendered(&output);
             assert_eq!(

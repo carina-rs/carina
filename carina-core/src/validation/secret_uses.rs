@@ -179,6 +179,16 @@ impl SecretUseReport {
         &self.findings
     }
 
+    pub(crate) fn within(&self, location: &DeclarationLocation) -> Self {
+        Self::from_findings(
+            self.findings
+                .iter()
+                .filter(|finding| contains_location(location, finding.location()))
+                .cloned()
+                .collect(),
+        )
+    }
+
     fn from_findings(mut findings: Vec<SecretUseFinding>) -> Self {
         let mut seen = HashSet::new();
         findings.retain(|finding| seen.insert(finding.clone()));
@@ -200,6 +210,33 @@ impl SecretUseReport {
         });
         Self { findings }
     }
+}
+
+fn contains_location(outer: &DeclarationLocation, inner: &DeclarationLocation) -> bool {
+    outer.file() == inner.file() && outer.span().contains(inner.span())
+}
+
+/// Judge only configuration declarations and the complete syntactic backend
+/// closure. Unselected branches/defaults remain in that closure; no payload is
+/// evaluated and unrelated declarations cannot contribute findings.
+pub(crate) fn judge_init_secret_positions<'a>(
+    inventories: impl IntoIterator<Item = &'a crate::parser::SyntaxInventory>,
+    configuration: &[DeclarationLocation],
+    backend_closure: &[DeclarationLocation],
+) -> SecretUseReport {
+    SecretUseReport::from_findings(
+        inventories
+            .into_iter()
+            .flat_map(|inventory| &inventory.secret_uses().positions)
+            .filter(|finding| {
+                configuration
+                    .iter()
+                    .chain(backend_closure)
+                    .any(|location| contains_location(location, finding.location()))
+            })
+            .cloned()
+            .collect(),
+    )
 }
 
 impl std::fmt::Display for SecretUseReport {

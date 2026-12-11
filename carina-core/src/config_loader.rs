@@ -96,8 +96,16 @@ pub struct DeclarationOccurrence {
 
 impl DeclarationOccurrence {
     pub(crate) fn binding(file: &Path, location: parser::DeclarationLocation) -> Self {
+        Self::for_loading(DeclarationKind::Binding, file, location)
+    }
+
+    pub(crate) fn for_loading(
+        kind: DeclarationKind,
+        file: &Path,
+        location: parser::DeclarationLocation,
+    ) -> Self {
         Self {
-            kind: DeclarationKind::Binding,
+            kind,
             file: file.to_path_buf(),
             location,
         }
@@ -177,6 +185,7 @@ impl DuplicateDeclaration {
             | parser::ParseErrorLeaf::UnresolvedDeclarationType { .. }
             | parser::ParseErrorLeaf::UnknownFunction { .. }
             | parser::ParseErrorLeaf::ReservedResourceAttribute { .. }
+            | parser::ParseErrorLeaf::BackendValueNotKnown(_)
             | parser::ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
             | parser::ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
             | parser::ParseErrorLeaf::InvalidResourceIdentity { .. }
@@ -1137,6 +1146,53 @@ pub fn load_configuration_report(
 pub fn load_deps_configuration_report(
     path: &ResolvedPath,
 ) -> Result<parser::DepsConfiguration, ConfigurationLoadFailure> {
+    let sources = read_loading_sources(path)?;
+    let path_label = path.source_label();
+    let directory = path_label.as_path();
+    parser::parse_deps_configuration(&sources).map_err(|failure| match failure {
+        parser::DepsParseFailure::Parse(error) => {
+            ConfigurationLoadFailure::located(LocatedParseError::directory_wide(error), directory)
+        }
+        parser::DepsParseFailure::Duplicate(duplicate) => ConfigurationLoadFailure::file(
+            duplicate.to_string(),
+            &directory.join(duplicate.first_file().expect("duplicate has a source")),
+        ),
+    })
+}
+
+/// Read provider headers and evaluate only the backend's checked reference
+/// closure. There is no schema catalog, decryptor, module or upstream loader.
+pub fn load_init_configuration_report(
+    path: &ResolvedPath,
+    environment: &crate::EnvironmentSnapshot,
+) -> Result<parser::InitConfiguration, ConfigurationLoadFailure> {
+    let sources = read_loading_sources(path)?;
+    let path_label = path.source_label();
+    let directory = path_label.as_path();
+    parser::parse_init_loading_configuration(&sources, environment).map_err(|failure| match failure
+    {
+        parser::InitParseFailure::Configuration(error) => {
+            ConfigurationLoadFailure::located(LocatedParseError::directory_wide(*error), directory)
+        }
+        parser::InitParseFailure::Backend(error) => {
+            let mut located = LocatedParseError::directory_wide(*error);
+            located.backend = true;
+            ConfigurationLoadFailure::located(located, directory)
+        }
+        parser::InitParseFailure::Duplicate(declaration) => {
+            let mut failure = ConfigurationLoadFailure::file(
+                declaration.to_string(),
+                &directory.join(declaration.first_file().expect("duplicate has a source")),
+            );
+            failure.kind = ConfigurationLoadFailureKind::BackendInput;
+            failure
+        }
+    })
+}
+
+fn read_loading_sources(
+    path: &ResolvedPath,
+) -> Result<Vec<(PathBuf, String)>, ConfigurationLoadFailure> {
     let path_label = path.source_label();
     let directory = path_label.as_path();
     if path.is_file() {
@@ -1164,20 +1220,11 @@ pub fn load_deps_configuration_report(
     let inputs = files
         .read_all(&overrides)
         .map_err(|failure| ConfigurationLoadFailure::file(failure.to_string(), &failure.file))?;
-    let sources = inputs
+    Ok(inputs
         .sources
         .into_iter()
         .map(|(file, source)| (file.source_label(), source))
-        .collect::<Vec<_>>();
-    parser::parse_deps_configuration(&sources).map_err(|failure| match failure {
-        parser::DepsParseFailure::Parse(error) => {
-            ConfigurationLoadFailure::located(LocatedParseError::directory_wide(error), directory)
-        }
-        parser::DepsParseFailure::Duplicate(duplicate) => ConfigurationLoadFailure::file(
-            duplicate.to_string(),
-            &directory.join(duplicate.first_file().expect("duplicate has a source")),
-        ),
-    })
+        .collect())
 }
 
 /// Load installation/discovery metadata, deferring unconsumed value roots.

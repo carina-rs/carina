@@ -8067,6 +8067,7 @@ impl<'a> TypeResolutionParserError<'a> {
                             | ParseErrorLeaf::DeferredForBodyUnsupported(_)
                             | ParseErrorLeaf::UnknownFunction { .. }
                             | ParseErrorLeaf::ReservedResourceAttribute { .. }
+                            | ParseErrorLeaf::BackendValueNotKnown(_)
                             | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
                             | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
                             | ParseErrorLeaf::InvalidResourceIdentity { .. }

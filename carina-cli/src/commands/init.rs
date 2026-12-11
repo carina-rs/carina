@@ -2,9 +2,10 @@ use std::path::Path;
 
 use crate::output_style::Colorize;
 
-use carina_core::config_loader::load_configuration_for_bootstrap_report;
 #[cfg(test)]
 use carina_core::config_loader::load_configuration_with_config;
+use carina_core::config_loader::load_init_configuration_report;
+#[cfg(test)]
 use carina_core::parser::ProviderContext;
 
 use carina_provider_resolver::{self, LockMode, ProviderInstallLock};
@@ -98,13 +99,8 @@ async fn run_init_with_provider_resolver(
 
     let base_dir = path;
 
-    let provider_context = ProviderContext::new(environment);
-    let loaded = load_configuration_for_bootstrap_report(
-        path,
-        &provider_context,
-        &carina_core::schema::SchemaRegistry::new(),
-    )
-    .map_err(|error| InitError::ConfigurationLoad(Box::new(error)))?;
+    let loaded = load_init_configuration_report(path, &environment)
+        .map_err(|error| InitError::ConfigurationLoad(Box::new(error)))?;
 
     // `source` is a kind-level property — only the kind's default
     // instance carries it. Named instances declared as
@@ -112,7 +108,7 @@ async fn run_init_with_provider_resolver(
     // parser rejects them). Restrict the pre-resolution check to
     // default instances so a named instance's deliberate absence
     // of `source` does not surface as a user error (carina#3023).
-    let provider_configs = crate::wiring::provider_loading_configs(&loaded.parsed.providers);
+    let provider_configs = loaded.providers();
     let missing_source: Vec<String> = provider_configs
         .iter()
         .filter(|provider| {
@@ -128,7 +124,7 @@ async fn run_init_with_provider_resolver(
         return Err(InitError::Other(missing_source.join("\n")));
     }
 
-    if !loaded.parsed.providers.is_empty() {
+    if !provider_configs.is_empty() {
         let action = match mode {
             LockMode::Upgrade => "Upgrading",
             LockMode::Locked => "Verifying locked",
@@ -136,12 +132,7 @@ async fn run_init_with_provider_resolver(
         };
         println!(
             "{}",
-            format!(
-                "{} {} provider(s)...",
-                action,
-                loaded.parsed.providers.len()
-            )
-            .cyan(color_mode)
+            format!("{} {} provider(s)...", action, provider_configs.len()).cyan(color_mode)
         );
 
         let install_lock = ProviderInstallLock::acquire(base_dir).map_err(|error| {
@@ -150,7 +141,7 @@ async fn run_init_with_provider_resolver(
                 base_dir.display()
             )
         })?;
-        let resolved_count = resolve_providers(&install_lock, &provider_configs, mode)?;
+        let resolved_count = resolve_providers(&install_lock, provider_configs, mode)?;
 
         println!(
             "{}",
@@ -162,14 +153,7 @@ async fn run_init_with_provider_resolver(
         );
     }
 
-    let backend_config = loaded
-        .parsed
-        .backend
-        .clone()
-        .map(carina_core::parser::BackendConfig::into_expanded)
-        .transpose()
-        .map_err(|error| error.to_string())?;
-    let backend_config = backend_config.as_ref();
+    let backend_config = loaded.backend();
     let mut migration_pending = false;
 
     match inspect_backend_drift(base_dir, backend_config).map_err(|e| e.to_string())? {
@@ -331,6 +315,50 @@ mod tests {
             .iter()
             .filter(|requested| requested.as_str() == url)
             .count()
+    }
+
+    #[tokio::test]
+    async fn loading_errors_precede_provider_resolution_and_all_lock_artifacts() {
+        for invalid in [
+            "let broken = [",
+            "provider other { source = not_literal }",
+            "let value = 'a' let value = 'b' backend local { path = value }",
+            "fn location() { 'a' } fn location() { 'b' } backend local { path = location() }",
+            "let target = mock.test.Thing { name = 'literal' } backend local { path = target.name }",
+            "backend local { path = missing }",
+            "backend local { path = decrypt('PRIVATE_CANARY') }",
+            "fn location() { decrypt('PRIVATE_CANARY') } backend local { path = location() }",
+        ] {
+            for mode in [LockMode::Normal, LockMode::Upgrade, LockMode::Locked] {
+                let project = tempfile::tempdir().unwrap();
+                fs::write(project.path().join("providers.crn"), "provider mock {}").unwrap();
+                fs::write(project.path().join("backend.crn"), invalid).unwrap();
+                let called = std::cell::Cell::new(false);
+                let error = run_init_with_provider_resolver(
+                    crate::output_style::ColorMode::Plain,
+                    carina_core::EnvironmentSnapshot::empty(),
+                    &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
+                    matches!(mode, LockMode::Upgrade),
+                    matches!(mode, LockMode::Locked),
+                    false,
+                    false,
+                    |_, _, _| {
+                        called.set(true);
+                        Ok(0)
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(!called.get(), "{invalid}: {error}");
+                assert!(!error.to_string().contains("PRIVATE_CANARY"), "{error}");
+                for artifact in [".carina", "carina-providers.lock", "carina-backend.lock"] {
+                    assert!(
+                        !project.path().join(artifact).exists(),
+                        "{invalid}: created {artifact}"
+                    );
+                }
+            }
+        }
     }
 
     async fn run_init_with_fixture(

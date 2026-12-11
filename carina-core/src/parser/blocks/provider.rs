@@ -45,8 +45,9 @@ pub(in crate::parser) fn parse_provider_loading_header(
                 continue;
             }
             if !expression_is_plain_string_literal(value_pair.clone()) {
-                let span = ctx.declaration_location(&value_pair).span();
-                let report = ctx.secret_position_report();
+                let location = ctx.declaration_location(&value_pair);
+                let span = location.span();
+                let report = ctx.secret_position_report().within(&location);
                 if report.findings().iter().any(|finding| {
                     finding.position_kind()
                         == Some(crate::validation::secret_uses::SecretPositionKind::ConfigurationAttribute)

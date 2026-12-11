@@ -46,6 +46,24 @@ fn assert_init_rejected(files: &[(&str, &str)], expected: &[&str]) {
             output_text(&output),
         );
     }
+    assert_no_loading_artifacts(&project, &output);
+}
+
+fn assert_no_loading_artifacts(project: &Project, output: &Output) {
+    for action in ["Resolving", "Upgrading", "Verifying locked"] {
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains(action),
+            "{}",
+            output_text(output)
+        );
+    }
+    for artifact in ["carina-providers.lock", "carina-backend.lock", ".carina"] {
+        assert!(
+            !project.path.join(artifact).exists(),
+            "{artifact} must not be created: {}",
+            output_text(output)
+        );
+    }
 }
 
 fn assert_backend_reference_rejected(files: &[(&str, &str)], reference: &str) {
@@ -82,6 +100,7 @@ fn assert_backend_reference_rejected(files: &[(&str, &str)], reference: &str) {
             output_text(&output),
         );
     }
+    assert_no_loading_artifacts(&project, &output);
 }
 
 fn assert_backend_duplicate_rejected(files: &[(&str, &str)], expected: &str) {
@@ -107,6 +126,56 @@ fn assert_backend_duplicate_rejected(files: &[(&str, &str)], expected: &str) {
         "carina-backend.lock must not be created for a duplicate backend binding: {}",
         output_text(&output),
     );
+    assert_no_loading_artifacts(&project, &output);
+}
+
+#[test]
+fn init_skips_unconsumed_provider_values_and_same_file_resource_duplicates() {
+    let project = init_project(&[
+        (
+            "providers.crn",
+            "provider mock { region = env('PROBE_MISSING') default_tags = invalid('x') ordinary = 1 + 'bad' } let named = provider mock { region = nofunc('x') default_tags = env('PROBE_MISSING') }",
+        ),
+        (
+            "a.crn",
+            "let item = mock.test.Thing { name = 'a' } let item = mock.test.Thing { name = nofunc('b') }",
+        ),
+        ("backend.crn", "backend local { path = 'state.json' }"),
+    ]);
+    assert_backend_lock_path(&project, "state.json");
+}
+
+#[test]
+fn init_rejects_reached_duplicate_functions_before_provider_resolution() {
+    assert_backend_duplicate_rejected(
+        &[
+            ("providers.crn", "provider mock {}"),
+            ("backend.crn", "backend local { path = location() }"),
+            ("a.crn", "fn location() { 'a.json' }"),
+            ("b.crn", "fn location() { 'b.json' }"),
+        ],
+        "duplicate function 'location': declared in a.crn and b.crn",
+    );
+}
+
+#[test]
+fn init_preserves_terminal_references_through_lets_and_functions() {
+    for declaration in [
+        "let target = mock.test.Thing { name = 'literal' }",
+        "let target = read mock.test.Thing { name = 'literal' }",
+        "let target = provider mock {}",
+    ] {
+        assert_backend_reference_rejected(
+            &[
+                ("providers.crn", "provider mock {}"),
+                ("backend.crn", "backend local { path = final_value }"),
+                ("value.crn", "let final_value = location()"),
+                ("function.crn", "fn location() { target.name }"),
+                ("target.crn", declaration),
+            ],
+            "target.name",
+        );
+    }
 }
 
 fn assert_backend_lock_path(project: &Project, expected: &str) {

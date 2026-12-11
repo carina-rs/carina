@@ -1,7 +1,11 @@
-//! Command-specific syntax readers that do not evaluate configuration values.
+//! Command-specific loading readers. Deps is syntax-only; init evaluates only
+//! its checked backend slice.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use pest::iterators::Pairs;
 
 use crate::config_loader::{DeclarationOccurrence, DuplicateDeclaration};
 use crate::resource::RelativeBindingName;
@@ -12,6 +16,43 @@ use super::util::unwrap_to_primary;
 use super::{
     DeclarationLocation, ParseError, ParseErrorLeaf, Rule, UpstreamState, preprocess_file,
 };
+
+mod init;
+pub use init::{BackendValueNotKnown, InitConfiguration};
+pub(crate) use init::{InitParseFailure, parse_init_loading_configuration};
+
+fn preprocess_loading_sources(
+    sources: &[(PathBuf, String)],
+) -> Result<Vec<(&Path, Arc<super::PreprocessedFile>)>, ParseError> {
+    sources
+        .iter()
+        .map(|(path, source)| {
+            preprocess_file(source)
+                .map(|file| (path.as_path(), Arc::new(file)))
+                .map_err(|error| error.in_file(path))
+        })
+        .collect()
+}
+
+struct LoadingSyntaxFile<'a> {
+    path: &'a Path,
+    file: &'a Arc<super::PreprocessedFile>,
+    pairs: Pairs<'a, Rule>,
+}
+
+fn parse_loading_syntax<'a>(
+    files: &'a [(&Path, Arc<super::PreprocessedFile>)],
+) -> Result<Vec<LoadingSyntaxFile<'a>>, ParseError> {
+    // Complete the syntax pass before decoding any command-specific metadata.
+    files
+        .iter()
+        .map(|(path, file)| {
+            file.parse()
+                .map(|pairs| LoadingSyntaxFile { path, file, pairs })
+                .map_err(|error| error.in_file(*path))
+        })
+        .collect()
+}
 
 /// Only literal upstream sources, admitted from all immediate directory files.
 /// Construction is restricted to the deps syntax reader.
@@ -45,28 +86,12 @@ impl From<ParseError> for DepsParseFailure {
 pub(crate) fn parse_deps_configuration(
     sources: &[(PathBuf, String)],
 ) -> Result<DepsConfiguration, DepsParseFailure> {
-    let files = sources
-        .iter()
-        .map(|(path, source)| {
-            preprocess_file(source)
-                .map(|file| (path, file))
-                .map_err(|error| error.in_file(path))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    // Retain borrowing pairs until every file passes syntax parsing, then
-    // decode only the upstream declarations.
-    let syntax = files
-        .iter()
-        .map(|(path, file)| {
-            file.parse()
-                .map(|pairs| (path.as_path(), file, pairs))
-                .map_err(|error| error.in_file(path.as_path()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let files = preprocess_loading_sources(sources)?;
+    let syntax = parse_loading_syntax(&files)?;
 
     let mut upstreams = Vec::new();
     let mut occurrences: BTreeMap<String, Vec<DeclarationOccurrence>> = BTreeMap::new();
-    for (path, file, pairs) in syntax {
+    for LoadingSyntaxFile { path, file, pairs } in syntax {
         let mut bindings = HashSet::new();
         for declaration in pairs
             .flat_map(|pair| pair.into_inner())
