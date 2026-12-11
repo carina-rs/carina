@@ -1,6 +1,6 @@
 {
   "version": 52,
-  "carina_version": "0.17.0",
+  "carina_version": "<VERSION>",
   "timestamp": "<TIMESTAMP>",
   "source_path": "<SOURCE>",
   "source_identity": "<SOURCE>",
