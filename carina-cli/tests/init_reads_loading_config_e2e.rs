@@ -169,12 +169,58 @@ fn init_preserves_terminal_references_through_lets_and_functions() {
             &[
                 ("providers.crn", "provider mock {}"),
                 ("backend.crn", "backend local { path = final_value }"),
-                ("value.crn", "let final_value = location()"),
-                ("function.crn", "fn location() { target.name }"),
+                ("value.crn", "let final_value = location(target.name)"),
+                ("function.crn", "fn location(value) { value }"),
                 ("target.crn", declaration),
             ],
             "target.name",
         );
+    }
+}
+
+#[test]
+fn function_scope_rejects_root_let_capture() {
+    for (declarations, expression, expected, init_expected) in [
+        (
+            "let base = 'b'\nfn f() { base }",
+            "f()",
+            "Invalid attribute 'path' for backend type 'local': Validation failed: unresolved enum identifier `base` survived canonicalization",
+            None,
+        ),
+        (
+            "fn location(value = fallback) { value }\nlet fallback = 'default.json'",
+            "location()",
+            "Invalid attribute 'path' for backend type 'local': Validation failed: unresolved enum identifier `fallback` survived canonicalization",
+            None,
+        ),
+        (
+            "fn outer() { inner(prefix) }\nfn inner(value) { \"${value}.json\" }\nlet prefix = 'functions'",
+            "outer()",
+            "Invalid attribute 'path' for backend type 'local': Type mismatch: expected String, got Interpolation",
+            Some(
+                "backend local attribute 'path': the backend value must be known and public before init",
+            ),
+        ),
+    ] {
+        let project = Project::new(&[(
+            "main.crn",
+            &format!("{declarations}\nbackend local {{ path = {expression} }}\n"),
+        )]);
+        for command in ["init", "validate", "plan"] {
+            let expected = if command == "init" {
+                init_expected.unwrap_or(expected)
+            } else {
+                expected
+            };
+            let output = project.run(&[command, "."]);
+            assert!(!output.status.success(), "{}", output_text(&output));
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(expected),
+                "expected {expected:?}: {}",
+                output_text(&output),
+            );
+            assert_no_loading_artifacts(&project, &output);
+        }
     }
 }
 

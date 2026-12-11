@@ -883,12 +883,7 @@ fn resolve_top_level_user_functions(
             declaration.pair.as_span().start(),
         )
     });
-    let mut resolved = resolve_user_function_declarations(
-        &declarations,
-        &mut ctx,
-        &loop_headers,
-        super::functions::FunctionValueScope::Isolated,
-    )?;
+    let mut resolved = resolve_user_function_declarations(&declarations, &mut ctx, &loop_headers)?;
     let functions = names
         .into_iter()
         .map(|name| {
@@ -911,7 +906,6 @@ pub(super) fn resolve_user_function_declarations(
     declarations: &[FunctionSyntaxDeclaration<'_>],
     ctx: &mut ParseContext<'_>,
     loop_headers: &FunctionBodyLoopHeaders,
-    value_scope: super::functions::FunctionValueScope,
 ) -> Result<IndexMap<String, UserFunction>, ParseError> {
     let mut pending = declarations
         .iter()
@@ -927,13 +921,12 @@ pub(super) fn resolve_user_function_declarations(
             ctx.set_source_scope(declaration.path, Arc::clone(&declaration.file));
             ctx.set_preprocessed_file(&declaration.file);
             let mut warnings = Vec::new();
-            match super::functions::parse_fn_def_in_scope(
+            match super::functions::parse_fn_def(
                 declaration.pair.clone(),
                 ctx,
                 loop_headers,
                 &mut warnings,
                 &declaration.file,
-                value_scope,
             ) {
                 Ok(mut function) => {
                     function.body.source_file = Some(declaration.path.to_path_buf());

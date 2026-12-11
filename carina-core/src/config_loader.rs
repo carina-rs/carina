@@ -1188,6 +1188,15 @@ pub fn load_init_configuration_report(
             failure.kind = ConfigurationLoadFailureKind::BackendInput;
             failure
         }
+        parser::InitParseFailure::MultipleBackends(file) => {
+            let mut failure = ConfigurationLoadFailure::file_diagnostic(
+                format!("{}: multiple backend blocks defined", file.display()),
+                "multiple backend blocks defined".to_owned(),
+                &file,
+            );
+            failure.kind = ConfigurationLoadFailureKind::BackendInput;
+            failure
+        }
     })
 }
 

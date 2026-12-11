@@ -213,15 +213,50 @@ fn backend_let_chain_crosses_four_files_in_reverse_dependency_order() {
 }
 
 #[test]
-fn backend_function_captures_let_and_calls_sibling_function() {
+fn backend_function_calls_sibling_function_with_literal_argument() {
     assert_path(
+        &[
+            ("backend.crn", "backend local { path = outer() }"),
+            ("outer.crn", "fn outer() { inner('functions') }"),
+            ("inner.crn", "fn inner(value) { \"${value}.json\" }"),
+        ],
+        "functions.json",
+    );
+}
+
+#[test]
+fn backend_function_body_does_not_see_root_lets() {
+    assert_backend_validation_error(
+        &[
+            ("backend.crn", "backend local { path = f() }"),
+            ("function.crn", "fn f() { base }"),
+            ("values.crn", "let base = 'b'"),
+        ],
+        "Invalid attribute 'path' for backend type 'local': Validation failed: unresolved enum identifier `base` survived canonicalization",
+    );
+}
+
+#[test]
+fn backend_sibling_function_argument_does_not_see_root_lets() {
+    assert_backend_error(
         &[
             ("backend.crn", "backend local { path = outer() }"),
             ("outer.crn", "fn outer() { inner(prefix) }"),
             ("inner.crn", "fn inner(value) { \"${value}.json\" }"),
             ("values.crn", "let prefix = 'functions'"),
         ],
-        "functions.json",
+        "backend local attribute 'path': the backend value must be known and public before init",
+    );
+}
+
+#[test]
+fn backend_call_resolves_function_before_same_named_let() {
+    assert_path(
+        &[(
+            "main.crn",
+            "let f = 'x' fn f() { 'a.json' } backend local { path = f() }",
+        )],
+        "a.json",
     );
 }
 
@@ -319,6 +354,76 @@ fn assert_backend_error(files: &[(&str, &str)], expected: &str) {
     assert!(!directory.path().join("carina-backend.lock").exists());
 }
 
+fn assert_backend_validation_error(files: &[(&str, &str)], expected: &str) {
+    use carina_core::{
+        config_loader::load_configuration_for_bootstrap_report, parser::ProviderContext,
+        schema::SchemaRegistry, validation::admission::configuration::backend,
+    };
+
+    let directory = project(files);
+    let path = ResolvedPath::new(directory.path()).unwrap();
+    let environment = EnvironmentSnapshot::empty();
+    let init = load_init_configuration_report(&path, &environment).unwrap();
+    let whole = load_configuration_for_bootstrap_report(
+        &path,
+        &ProviderContext::new(environment),
+        &SchemaRegistry::new(),
+    )
+    .unwrap();
+    // Init admits the evaluated backend through the same boundary as validate/plan.
+    for error in [
+        backend::admit(init.backend().unwrap()).unwrap_err(),
+        backend::admit(whole.parsed.backend.as_ref().unwrap()).unwrap_err(),
+    ] {
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
+#[test]
+fn backend_direct_env_error_keeps_the_attribute_location_and_builtin_prefix() {
+    let directory = project(&[("main.crn", "backend local { path = env('ZZ_UNSET_X') }")]);
+    let error = load_init_configuration_report(
+        &ResolvedPath::new(directory.path()).unwrap(),
+        &EnvironmentSnapshot::empty(),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ConfigurationLoadFailureKind::BackendInput);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{}:1:17: Invalid expression at line 1: env(): environment variable 'ZZ_UNSET_X' is not set",
+            directory.path().join("main.crn").display(),
+        ),
+    );
+}
+
+#[test]
+fn backend_let_env_error_is_reported_once_at_the_backend_attribute() {
+    let directory = project(&[
+        ("backend.crn", "backend local { path = p }"),
+        ("paths.crn", "\n            let p = env('P')\n"),
+    ]);
+    let error = load_init_configuration_report(
+        &ResolvedPath::new(directory.path()).unwrap(),
+        &EnvironmentSnapshot::empty(),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ConfigurationLoadFailureKind::BackendInput);
+    let rendered = error.to_string();
+    assert!(
+        rendered.starts_with(&format!(
+            "{}:1:17: ",
+            directory.path().join("backend.crn").display(),
+        )),
+        "{rendered}",
+    );
+    assert!(
+        rendered.contains("env(): environment variable 'P' is not set"),
+        "{rendered}",
+    );
+    assert!(!rendered.contains("paths.crn"), "{rendered}");
+}
+
 #[test]
 fn inline_provider_expressions_are_rejected_in_the_backend_closure() {
     for source in [
@@ -378,7 +483,6 @@ fn closure_checks_duplicates_and_secrets_even_in_unselected_syntax() {
     for expression in [
         "if true { 'selected.json' } else { duplicate }",
         "'selected.json' ?? duplicate",
-        "choose('selected.json')",
     ] {
         assert_backend_error(
             &[
@@ -386,7 +490,6 @@ fn closure_checks_duplicates_and_secrets_even_in_unselected_syntax() {
                     "backend.crn",
                     &format!("backend local {{ path = {expression} }}"),
                 ),
-                ("functions.crn", "fn choose(value = duplicate) { value }"),
                 ("a.crn", "let duplicate = 'a'"),
                 ("b.crn", "let duplicate = 'b'"),
             ],
@@ -396,7 +499,6 @@ fn closure_checks_duplicates_and_secrets_even_in_unselected_syntax() {
     for expression in [
         "if true { 'selected.json' } else { protected }",
         "'selected.json' ?? protected",
-        "choose('selected.json')",
     ] {
         assert_backend_error(
             &[
@@ -404,7 +506,6 @@ fn closure_checks_duplicates_and_secrets_even_in_unselected_syntax() {
                     "backend.crn",
                     &format!("backend local {{ path = {expression} }}"),
                 ),
-                ("functions.crn", "fn choose(value = protected) { value }"),
                 ("values.crn", "let protected = decrypt('PRIVATE_CANARY')"),
             ],
             "[secret-position]",
@@ -665,28 +766,59 @@ fn optional_defaults_are_checked_but_unconsumed_env_calls_are_not_demanded() {
 }
 
 #[test]
-fn reached_function_defaults_capture_root_values() {
-    assert_path(
+fn function_defaults_do_not_see_root_lets() {
+    assert_backend_validation_error(
         &[
             ("backend.crn", "backend local { path = location() }"),
             ("function.crn", "fn location(value = fallback) { value }"),
             ("values.crn", "let fallback = 'default.json'"),
         ],
-        "default.json",
+        "Invalid attribute 'path' for backend type 'local': Validation failed: unresolved enum identifier `fallback` survived canonicalization",
     );
+}
+
+#[test]
+fn function_defaults_do_not_select_unrelated_root_lets() {
+    for root_lets in [
+        vec![
+            ("a.crn", "let duplicate = 'a'"),
+            ("b.crn", "let duplicate = 'b'"),
+        ],
+        vec![("values.crn", "let duplicate = decrypt('PRIVATE_CANARY')")],
+    ] {
+        let mut files = vec![
+            (
+                "backend.crn",
+                "backend local { path = choose('selected.json') }",
+            ),
+            ("functions.crn", "fn choose(value = duplicate) { value }"),
+        ];
+        files.extend(root_lets);
+        assert_path(&files, "selected.json");
+    }
 }
 
 #[test]
 fn unclassified_callable_values_and_root_arguments_fail_closed() {
     for source in [
         "let operation = replace('x', 'y') backend local { path = operation('x') }",
-        "fn call(operation) { operation('x') } backend local { path = call('value') }",
         "arguments { path: String = 'default.json' } backend local { path = path }",
         "fn location() { 'value' } backend local { path = location }",
         "backend local { path = \"${}\" }",
     ] {
         assert_backend_error(&[("main.crn", source)], "known before apply");
     }
+}
+
+#[test]
+fn function_parameter_calls_report_unknown_function() {
+    assert_backend_error(
+        &[(
+            "main.crn",
+            "fn f(h) { h('a') } backend local { path = f('value') }",
+        )],
+        "Unknown function 'h'",
+    );
 }
 
 #[test]
@@ -847,12 +979,22 @@ fn last_backend_in_one_file_wins_but_backends_across_files_conflict() {
         )],
         "last.json",
     );
-    assert_backend_error(
-        &[
-            ("a.crn", "backend local { path = 'a.json' }"),
-            ("b.crn", "backend local { path = 'b.json' }"),
-        ],
-        "multiple backend blocks defined",
+    let directory = project(&[
+        ("a.crn", "backend local { path = 'a.json' }"),
+        ("b.crn", "backend local { path = 'b.json' }"),
+    ]);
+    let error = load_init_configuration_report(
+        &ResolvedPath::new(directory.path()).unwrap(),
+        &EnvironmentSnapshot::empty(),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ConfigurationLoadFailureKind::BackendInput);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{}: multiple backend blocks defined",
+            directory.path().join("b.crn").display()
+        ),
     );
     assert_backend_error(
         &[(

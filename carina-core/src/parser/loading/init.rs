@@ -17,7 +17,6 @@ use crate::parser::blocks::backend::parse_backend_block;
 use crate::parser::blocks::provider::parse_provider_loading_header;
 use crate::parser::context::{FunctionBodyLoopHeaders, ParseContext};
 use crate::parser::entry::{FunctionSyntaxDeclaration, resolve_user_function_declarations};
-use crate::parser::functions::FunctionValueScope;
 use crate::parser::grammar::ParserBindingName;
 use crate::parser::util::unwrap_to_primary;
 use crate::parser::{
@@ -80,6 +79,7 @@ pub(crate) enum InitParseFailure {
     Configuration(Box<ParseError>),
     Backend(Box<ParseError>),
     Duplicate(DuplicateDeclaration),
+    MultipleBackends(PathBuf),
 }
 
 impl InitParseFailure {
@@ -228,6 +228,15 @@ struct BackendClosureChecker<'a, 'b> {
 }
 
 impl<'a, 'b> BackendClosureChecker<'a, 'b> {
+    fn in_function(&self) -> bool {
+        self.visiting.last().is_some_and(|id| {
+            matches!(
+                self.inventory.declarations[id.0].form,
+                DeclarationForm::Function(_)
+            )
+        })
+    }
+
     fn reject(&self, file: usize, pair: &Pair<'_, Rule>, reference: String) -> InitParseFailure {
         let source = &self.inventory.files[file];
         // Structural syntax and unrecognized rules also reach this path.
@@ -253,7 +262,21 @@ impl<'a, 'b> BackendClosureChecker<'a, 'b> {
         if locals.contains(name) {
             return Ok(());
         }
-        let Some(ids) = self.inventory.bindings.get(name) else {
+        let in_function = self.in_function();
+        let ids = if in_function {
+            None
+        } else {
+            self.inventory.bindings.get(name)
+        };
+        let Some(ids) = ids else {
+            // Isolated functions classify an unbound bare name as an enum
+            // identifier. Leave its value to ordinary backend validation.
+            if in_function
+                && pair.as_rule() == Rule::variable_ref
+                && pair.clone().into_inner().count() == 1
+            {
+                return Ok(());
+            }
             // Match the evaluator's enum classification only after lexical
             // bindings have had precedence. Subscripted names remain binding
             // reads, even when their dotted prefix resembles an enum literal.
@@ -261,8 +284,7 @@ impl<'a, 'b> BackendClosureChecker<'a, 'b> {
             {
                 return Ok(());
             }
-            // An unresolved bare name is never guessed to be an enum,
-            // provider type, function value or other implicit constant.
+            // Root expressions still require a checked binding.
             return Err(self.reject(file, pair, authored_reference(pair)));
         };
         if let Some(error) = self.inventory.duplicate(name, ids) {
@@ -292,17 +314,7 @@ impl<'a, 'b> BackendClosureChecker<'a, 'b> {
         if matches!(name, "secret" | "decrypt") {
             return Ok(());
         }
-        // Calls through lexical values can depend on partial application or
-        // higher-order substitution. Do not guess their callable identity.
-        if locals.contains(name) {
-            return Err(self.reject(file, &name_pair, name.to_owned()));
-        }
-        if let Some(ids) = self.inventory.bindings.get(name) {
-            if let Some(error) = self.inventory.duplicate(name, ids) {
-                return Err(error);
-            }
-            return Err(self.reject(file, &name_pair, name.to_owned()));
-        }
+        // Calls resolve declared functions before ordinary value bindings.
         if let Some(ids) = self.inventory.functions.get(name) {
             if let Some(error) = self.inventory.duplicate(name, ids) {
                 return Err(error);
@@ -316,8 +328,25 @@ impl<'a, 'b> BackendClosureChecker<'a, 'b> {
                 ));
             }
             self.declaration(ids[0], file, &name_pair)?;
-        } else if !crate::builtins::is_known_builtin(name) {
-            return Err(self.reject(file, &name_pair, name.to_owned()));
+        } else {
+            // Root callable values can depend on partial application. Keep
+            // rejecting them when no declared function owns the call.
+            if !self.in_function() {
+                if locals.contains(name) {
+                    return Err(self.reject(file, &name_pair, name.to_owned()));
+                }
+                if let Some(ids) = self.inventory.bindings.get(name) {
+                    if let Some(error) = self.inventory.duplicate(name, ids) {
+                        return Err(error);
+                    }
+                    return Err(self.reject(file, &name_pair, name.to_owned()));
+                }
+            }
+            // The isolated parser reports UnknownFunction for calls through
+            // function parameters and local values.
+            if !crate::builtins::is_known_builtin(name) && !locals.contains(name) {
+                return Err(self.reject(file, &name_pair, name.to_owned()));
+            }
         }
         for argument in inner {
             self.walk(file, argument, locals)?;
@@ -399,8 +428,8 @@ impl<'a, 'b> BackendClosureChecker<'a, 'b> {
                     for parameter in part.into_inner() {
                         let mut parts = parameter.into_inner();
                         let name = parts.next().expect("parameter name");
-                        // Existing defaults use the root context, not earlier
-                        // parameters. Inventory all defaults even when supplied.
+                        // Defaults are isolated from root values and earlier
+                        // parameters. Check them even when an argument is supplied.
                         for default in parts.filter(|part| part.as_rule() == Rule::expression) {
                             self.walk(file, default, &HashSet::new())?;
                         }
@@ -725,8 +754,14 @@ impl BackendEvaluationSlice<'_> {
             match &declaration.form {
                 DeclarationForm::Value(expression) => {
                     debug_assert!(self.value_declarations.contains(id));
-                    let value = parse_expression_eval(expression.clone(), &ctx)
-                        .map_err(|error| error.at(&declaration.location))?;
+                    let value =
+                        parse_expression_eval(expression.clone(), &ctx).map_err(|error| {
+                            if error.source_file().is_some() {
+                                error
+                            } else {
+                                error.at(&declaration.location)
+                            }
+                        })?;
                     ctx.set_variable_at_line(
                         declaration.name.clone(),
                         value,
@@ -744,7 +779,6 @@ impl BackendEvaluationSlice<'_> {
                         }],
                         &mut ctx,
                         &FunctionBodyLoopHeaders::default(),
-                        FunctionValueScope::SelectedValues,
                     )?;
                 }
                 DeclarationForm::AfterApply | DeclarationForm::Argument => {
@@ -935,16 +969,7 @@ pub(crate) fn parse_init_loading_configuration(
     inventory.secret_positions(&[])?;
     if backends.len() > 1 {
         let file = &syntax[backends[1].file];
-        return Err(InitParseFailure::backend(
-            ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
-                line: file
-                    .file
-                    .original_position(backends[1].pair.as_span().start())
-                    .line(),
-                message: "multiple backend blocks defined".to_owned(),
-            })
-            .in_file(file.path),
-        ));
+        return Err(InitParseFailure::MultipleBackends(file.path.to_path_buf()));
     }
     // Backend positions are checked only after rejecting multiple backends.
     inventory

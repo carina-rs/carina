@@ -63,7 +63,7 @@ fn write_project(project: &std::path::Path, state_file: &str) {
     .unwrap();
     fs::write(
         project.join("backend.crn"),
-        "backend local { path = backend_path() }\n",
+        "backend local { path = backend_path(state_path) }\n",
     )
     .unwrap();
     fs::write(
@@ -73,7 +73,7 @@ fn write_project(project: &std::path::Path, state_file: &str) {
     .unwrap();
     fs::write(
         project.join("paths.crn"),
-        "let state_path = state_leaf\nfn backend_path() { \"${env('INIT_MIGRATE_TEST_PREFIX')}${state_path}\" }\n",
+        "let state_path = state_leaf\nfn backend_path(leaf) { \"${env('INIT_MIGRATE_TEST_PREFIX')}${leaf}\" }\n",
     ).unwrap();
 }
 
