@@ -4567,7 +4567,10 @@ mod judgement {
                 proof,
             };
             let view = self.for_sink(expected.unwrap_or(fallback), config);
-            if view.is_interpolation()
+            // Exact upstream kinds belong to their authored reference occurrence.
+            // Binding prechecks must leave the labelled sink rejection to that owner.
+            if self.inferred_reference.is_some()
+                || view.is_interpolation()
                 || (view.is_single_string_construction()
                     && expected.is_some_and(|sink| match admit_expression(self, sink) {
                         Ok(

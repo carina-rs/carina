@@ -77,7 +77,13 @@ impl ReadySource<'_> {
             Self::Reference(reference) => StaticAssignmentSource::Reference(reference),
             Self::Element(reference) => StaticAssignmentSource::Element(reference),
             Self::Expression(ty) => StaticAssignmentSource::Expression(ty),
-            Self::Authored(expression) => StaticAssignmentSource::Judged(expression),
+            Self::Authored(expression) => match (
+                expression.inferred_reference_location(),
+                expression.exact_export_kind(),
+            ) {
+                (Some(_), Some(kind)) => StaticAssignmentSource::InferredKind(kind),
+                _ => StaticAssignmentSource::Judged(expression),
+            },
             Self::UntypedExport(_) | Self::UntypedParameter { .. } | Self::Unknown => {
                 StaticAssignmentSource::Unknown
             }
@@ -546,6 +552,13 @@ impl<'a, 'index, B: BindingAddress> Evidence<'a, 'index, B> {
             && ty.is_none()
             && let Some(collection) = node.children.first()
         {
+            // A singleton can retain the upstream occurrence even when its
+            // collection has no ordinary TypeExpr. Keep that exact evidence.
+            if let Some(judged) = judged
+                && judged.inferred_reference_location().is_some()
+            {
+                return Source::Ready(ReadySource::Authored(judged));
+            }
             return match self.evidence(collection) {
                 Source::Ready(ReadySource::Reference(reference)) => {
                     Source::Ready(ReadySource::Element(reference))

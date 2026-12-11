@@ -262,6 +262,15 @@ fn r2_declared_coalesced_access_keeps_diagnostics() {
 }
 
 matrix_tests! {
+    r5_upstream_list_named_sink;
+    r5_upstream_list_fits;
+    r5_upstream_map_named_sink;
+    r5_upstream_map_fits;
+    r5_single_member_module_argument_mismatch;
+    r5_single_member_module_argument_fits;
+    r5_single_member_function_parameter_mismatch;
+    r5_single_member_function_parameter_fits;
+    r4_single_member_upstream_loop_keeps_kind_check;
     r3_multi_member_upstream_loop_defers_kind_checks;
     r2_lower_schema_reference_not_made;
     r2_upper_schema_reference_not_made;

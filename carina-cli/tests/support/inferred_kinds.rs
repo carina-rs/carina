@@ -61,19 +61,26 @@ impl Fixture {
 
 impl Case {
     pub fn location(&self, file: PathBuf) -> serde_json::Value {
+        if self.id == "r4_single_member_upstream_loop_keeps_kind_check" {
+            return serde_json::json!({ "file": file, "range": { "start": { "line": 1, "column": 11 }, "end": { "line": 1, "column": 15 } } });
+        }
         if self.id == "no_exact_function_promise" {
             return serde_json::json!({ "file": file, "range": { "start": { "line": 2, "column": 15 }, "end": { "line": 2, "column": 22 } } });
         }
         if self.id == "literal_union_s4" {
             return serde_json::json!({ "file": file, "range": { "start": { "line": 1, "column": 14 }, "end": { "line": 1, "column": 28 } } });
         }
-        let offset = self.source.find("up.x").unwrap();
+        let offset = self.source.find("up.").unwrap();
+        let reference_len = self.source[offset..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+            .count();
         let prefix = &self.source[..offset];
         let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
         let column = prefix.rsplit('\n').next().unwrap().len() + 1;
         serde_json::json!({ "file": file, "range": {
             "start": { "line": line, "column": column },
-            "end": { "line": line, "column": column + 4 }
+            "end": { "line": line, "column": column + reference_len }
         } })
     }
 }
@@ -690,6 +697,16 @@ pub fn cases() -> Vec<Case> {
         custom: true,
         files: Vec::new(),
     });
+    cases.push(Case {
+        id: "r4_single_member_upstream_loop_keeps_kind_check".into(),
+        upstream: "exports { a = 'k-1' }\n".into(),
+        source: "for v in [up.a] { mock.KindSource { ref_attr = v } }\n".into(),
+        parameter: "String".into(),
+        expected: Some(assignment("", "ref_attr", "mock.Name", "String").replace("up.x", "up.a")),
+        custom: true,
+        files: Vec::new(),
+    });
+    cases.extend(round_five_cases());
     for case in &mut cases {
         // Source-less builtin mocks do not publish a named annotation catalog.
         // Native factories exercise the production CLI reporter with that catalog.
@@ -699,6 +716,74 @@ pub fn cases() -> Vec<Case> {
         {
             case.custom = true;
         }
+    }
+    cases
+}
+
+fn round_five_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    for (shape, upstream, source) in [
+        (
+            "upstream_list",
+            "exports { xs = ['k-1'] }\n",
+            "for v in up.xs { mock.KindSource { ref_attr = v } }\n",
+        ),
+        (
+            "upstream_map",
+            "exports { m = { a = 'k-1' } }\n",
+            "for k, v in up.m { mock.KindSource { ref_attr = v } }\n",
+        ),
+    ] {
+        for fits in [false, true] {
+            cases.push(Case {
+                id: format!("r5_{shape}_{}", if fits { "fits" } else { "named_sink" }),
+                upstream: upstream.into(),
+                source: if fits {
+                    source.replace("ref_attr", "ref_text")
+                } else {
+                    source.into()
+                },
+                parameter: "String".into(),
+                expected: None,
+                custom: true,
+                files: Vec::new(),
+            });
+        }
+    }
+    for fits in [false, true] {
+        let ty = if fits { "String" } else { "mock.Name" };
+        let suffix = if fits { "fits" } else { "mismatch" };
+        cases.push(Case {
+            id: format!("r5_single_member_module_argument_{suffix}"),
+            upstream: "exports { a = 'k-1' }\n".into(),
+            source: "let child = use { source = './child' }\nfor v in [up.a] { child { a = v } }\n"
+                .into(),
+            parameter: ty.into(),
+            expected: (!fits).then(|| {
+                assignment(
+                    "module call 'child (anonymous call)': argument 'a': ",
+                    "a",
+                    ty,
+                    "String",
+                )
+                .replace("up.x", "up.a")
+            }),
+            custom: true,
+            files: Vec::new(),
+        });
+        cases.push(Case {
+            id: format!("r5_single_member_function_parameter_{suffix}"),
+            upstream: "exports { a = 'k-1' }\n".into(),
+            source: format!(
+                "fn f(v: {ty}): {ty} {{ v }}\nfor v in [up.a] {{ mock.KindSource {{ ref_text = f(v) }} }}\n"
+            ),
+            parameter: "String".into(),
+            expected: (!fits).then(|| {
+                "function 'f': parameter 'v' is declared as mock.Name, but upstream export 'up.a' is inferred as String".into()
+            }),
+            custom: true,
+            files: Vec::new(),
+        });
     }
     cases
 }
