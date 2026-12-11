@@ -154,6 +154,16 @@ fn check(id: &str) {
     state
         .exports
         .insert("x".into(), serde_json::from_value(upstream_value).unwrap());
+    if case.id.starts_with("r6_") {
+        state.exports.insert(
+            "n".into(),
+            serde_json::from_value(serde_json::json!(5)).unwrap(),
+        );
+        state.exports.insert(
+            "a".into(),
+            serde_json::from_value(serde_json::json!("k-1")).unwrap(),
+        );
+    }
     fs::write(
         fixture.root.path().join("up/carina.state.json"),
         serde_json::to_vec(&state).unwrap(),
@@ -190,7 +200,9 @@ fn check(id: &str) {
             let location = case.location(fixture.down.join("main.crn"));
             let start = &location["range"]["start"];
             let expected = match case.id.as_str() {
-                "literal_union_s2" => format!("Error: main.crn at line 2\nError: {message}\n"),
+                "literal_union_s2" | "r6_let_coalesce_fitting_kind_bad_default" => {
+                    format!("Error: main.crn at line 2\nError: {message}\n")
+                }
                 "literal_union_s4" => format!("Error: {message}\n"),
                 _ => format!(
                     "Error: ./main.crn:{}:{}: {message}\n",
@@ -215,12 +227,20 @@ fn check(id: &str) {
             .expect_err("plan must reject before provider initialization");
         let rendered = carina_cli::error::format_error_with_source_chain(plan_error.as_ref());
         assert_eq!(rendered.matches(message).count(), 1, "{rendered}");
-        if !case.id.starts_with("literal_union_") {
+        if case.id == "r6_let_coalesce_fitting_kind_bad_default" {
+            assert_eq!(
+                rendered.matches("main.crn at line 2").count(),
+                1,
+                "{rendered}"
+            );
+        } else if !case.id.starts_with("literal_union_") {
             assert_eq!(rendered.matches("main.crn:").count(), 1, "{rendered}");
         }
         let location = case.location(fixture.down.join("main.crn"));
         let start = &location["range"]["start"];
-        if !case.id.starts_with("literal_union_") {
+        if !case.id.starts_with("literal_union_")
+            && case.id != "r6_let_coalesce_fitting_kind_bad_default"
+        {
             assert!(
                 rendered.contains(&format!("main.crn:{}:{}:", start["line"], start["column"])),
                 "{rendered}"
@@ -262,6 +282,17 @@ fn r2_declared_coalesced_access_keeps_diagnostics() {
 }
 
 matrix_tests! {
+    r6_let_coalesce_fitting_kind_bad_default;
+    r6_let_coalesce_int_string_resource;
+    r6_let_coalesce_string_int_resource;
+    r6_let_coalesce_two_references_resource;
+    r6_let_coalesce_int_int_resource;
+    r6_let_coalesce_made_string_reference;
+    r6_let_coalesce_module_argument;
+    r6_let_coalesce_function_parameter;
+    r6_let_coalesce_annotated_export;
+    r6_let_coalesce_attribute;
+    r6_binding_conversion_receipt;
     r5_upstream_list_named_sink;
     r5_upstream_list_fits;
     r5_upstream_map_named_sink;

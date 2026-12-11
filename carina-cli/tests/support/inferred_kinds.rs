@@ -61,6 +61,9 @@ impl Fixture {
 
 impl Case {
     pub fn location(&self, file: PathBuf) -> serde_json::Value {
+        if self.id == "r6_let_coalesce_fitting_kind_bad_default" {
+            return serde_json::json!({ "file": file, "range": { "start": { "line": 2, "column": 56 }, "end": { "line": 2, "column": 57 } } });
+        }
         if self.id == "r4_single_member_upstream_loop_keeps_kind_check" {
             return serde_json::json!({ "file": file, "range": { "start": { "line": 1, "column": 11 }, "end": { "line": 1, "column": 15 } } });
         }
@@ -707,6 +710,7 @@ pub fn cases() -> Vec<Case> {
         files: Vec::new(),
     });
     cases.extend(round_five_cases());
+    cases.extend(round_six_cases());
     for case in &mut cases {
         // Source-less builtin mocks do not publish a named annotation catalog.
         // Native factories exercise the production CLI reporter with that catalog.
@@ -717,6 +721,57 @@ pub fn cases() -> Vec<Case> {
             case.custom = true;
         }
     }
+    cases
+}
+
+fn round_six_cases() -> Vec<Case> {
+    let resource_string = "mock.example.consumer { name = 'c' plain = v }";
+    let resource_int = "mock.iam.Role { role_name = 'r' max_session_duration = v }";
+    let mut cases: Vec<_> = [
+        ("int_string_resource", "up.n ?? 'x'", resource_string, "", "plain", "String", "Int", "up.n"),
+        ("string_int_resource", "up.a ?? 5", resource_int, "", "max_session_duration", "Int", "String", "up.a"),
+        ("two_references_resource", "up.n ?? up.a", resource_string, "", "plain", "String", "Int", "up.n"),
+        ("int_int_resource", "up.n ?? 7", resource_string, "", "plain", "String", "Int", "up.n"),
+        ("made_string_reference", "up.a ?? 'lit'", "mock.test.reference { name = 'd' key = v }", "", "key", "mock.keys.Key.Reference", "String", "up.a"),
+        ("module_argument", "up.a ?? 5", "let child = use { source = './child' }\nchild { a = v }", "module call 'child (anonymous call)': argument 'a': ", "a", "Int", "String", "up.a"),
+        ("function_parameter", "up.n ?? 'x'", "fn f(v: String): String { v }\nexports { y = f(v) }", "", "", "String", "Int", "up.n"),
+        ("annotated_export", "up.n ?? 'x'", "exports { y: String = v }", "export 'y': ", "y", "String", "Int", "up.n"),
+        ("attribute", "up.n ?? 'x'", "attributes { y: String = v }", "attribute 'y': ", "y", "String", "Int", "up.n"),
+        ("conversion_receipt", "['x' as mock.Name, up.n]", "mock.Sink { items = v }", "", "items", "mock.Name", "Int", "up.n"),
+    ]
+    .into_iter()
+    .map(|(name, value, sink, context, slot, expected, actual, reference)| Case {
+        id: if name == "conversion_receipt" {
+            "r6_binding_conversion_receipt".into()
+        } else {
+            format!("r6_let_coalesce_{name}")
+        },
+        upstream: "exports { n = 5  a = 'k-1' }\n".into(),
+        source: format!("let v = {value}\n{sink}\n"),
+        parameter: "Int".into(),
+        expected: Some(if name == "function_parameter" {
+            "function 'f': parameter 'v' is declared as String, but upstream export 'up.n' is inferred as Int".into()
+        } else {
+            assignment(context, slot, expected, actual).replace("up.x", reference)
+        }),
+        custom: name == "conversion_receipt",
+        files: if name == "attribute" {
+            // An attributes configuration is a module, which cannot declare a backend.
+            vec![("down/backend.crn", "")]
+        } else {
+            Vec::new()
+        },
+    })
+    .collect();
+    cases.push(Case {
+        id: "r6_let_coalesce_fitting_kind_bad_default".into(),
+        upstream: "exports { n = 5  a = 'k-1' }\n".into(),
+        source: format!("let v = up.n ?? 'lit'\n{resource_int}\n"),
+        parameter: "Int".into(),
+        expected: Some("expected Int, got String".into()),
+        custom: false,
+        files: Vec::new(),
+    });
     cases
 }
 

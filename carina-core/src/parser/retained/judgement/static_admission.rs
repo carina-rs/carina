@@ -100,6 +100,9 @@ impl<'d> ResourceDestination<'d> {
 pub(super) trait StaticSourceMode<'d>: Sized {
     type Fields: SourceFields;
     type Error: From<InferenceError> + From<MissingEvidence>;
+    fn owner(&self) -> SourceAdmissionOwner {
+        SourceAdmissionOwner::AuthoredSink
+    }
     fn inference_failure(
         &mut self,
         expression: &JudgedExprData,
@@ -152,10 +155,17 @@ pub(super) trait StaticSourceMode<'d>: Sized {
         fallback: InferenceError,
     ) -> Self::Error;
 }
-pub(super) struct OrdinarySourceMode<F = CanonicalFields>(pub(super) NoConversion, pub(super) F);
+pub(super) struct OrdinarySourceMode<F = CanonicalFields>(
+    pub(super) NoConversion,
+    pub(super) F,
+    pub(super) SourceAdmissionOwner,
+);
 impl<'d, F: SourceFields> StaticSourceMode<'d> for OrdinarySourceMode<F> {
     type Fields = F;
     type Error = InferenceError;
+    fn owner(&self) -> SourceAdmissionOwner {
+        self.2
+    }
     fn inference_failure(
         &mut self,
         _expression: &JudgedExprData,
@@ -197,7 +207,7 @@ impl<'d, F: SourceFields> StaticSourceMode<'d> for OrdinarySourceMode<F> {
         Ok(ExpressionAdmission::UnprovenValueCheck)
     }
     fn probe(&self) -> Self {
-        Self(self.0, self.1)
+        Self(self.0, self.1, self.2)
     }
     fn commit(&mut self, _probe: Self) {}
     fn failed_union(
@@ -212,11 +222,15 @@ impl<'d, F: SourceFields> StaticSourceMode<'d> for OrdinarySourceMode<F> {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum JudgeSourceError {
     Ordinary(InferenceError),
+    ReferenceOwned(Box<InferredUpstreamKindError>),
     Conversion,
 }
 impl From<InferenceError> for JudgeSourceError {
     fn from(error: InferenceError) -> Self {
-        Self::Ordinary(error)
+        match error {
+            InferenceError::InferredUpstreamKind { error } => Self::ReferenceOwned(error),
+            error => Self::Ordinary(error),
+        }
     }
 }
 impl From<MissingEvidence> for JudgeSourceError {
@@ -243,7 +257,7 @@ impl<'d> StaticSourceMode<'d> for JudgeSourceMode<'d> {
         _config: &super::super::super::ProviderContext,
         _destination: Option<ResourceDestination<'d>>,
     ) -> Self::Error {
-        JudgeSourceError::Ordinary(error.clone())
+        error.clone().into()
     }
     fn enter<'a>(
         &mut self,
@@ -363,7 +377,7 @@ impl<'d> StaticSourceMode<'d> for JudgeSourceMode<'d> {
                     self.commit(probe);
                     return JudgeSourceError::Conversion;
                 }
-                JudgeSourceError::Ordinary(_) => {}
+                JudgeSourceError::Ordinary(_) | JudgeSourceError::ReferenceOwned(_) => {}
             }
         }
         JudgeSourceError::Ordinary(fallback)
@@ -627,7 +641,7 @@ fn admit_judged_resource_source<F: SourceFields>(
             sink,
             AdmissionContext::Resource,
             config,
-            &mut OrdinarySourceMode(proof, F::default()),
+            &mut OrdinarySourceMode(proof, F::default(), SourceAdmissionOwner::AuthoredSink),
             Some(ResourceDestination(destination)),
         ));
     }
@@ -660,6 +674,9 @@ fn admit_judged_resource_source<F: SourceFields>(
         ResourceSourceAdmission::WalkOwned(match result {
             Ok(admission) => Ok(admission),
             Err(JudgeSourceError::Ordinary(error)) => Err(error),
+            Err(JudgeSourceError::ReferenceOwned(error)) => {
+                Err(InferenceError::InferredUpstreamKind { error })
+            }
             Err(JudgeSourceError::Conversion) => {
                 Err(MissingEvidence::new("static conversion verdict evidence").into())
             }
@@ -728,6 +745,9 @@ mod tests {
             }
             JudgeSourceError::Conversion => {
                 panic!("ordinary schema lookup must not be conversion finding")
+            }
+            JudgeSourceError::ReferenceOwned(_) => {
+                panic!("ordinary schema lookup must not own an upstream reference")
             }
         }
     }

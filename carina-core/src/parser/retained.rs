@@ -3606,6 +3606,14 @@ mod judgement {
     pub struct OrdinaryJudgedExpr<'a> {
         data: &'a JudgedExprData,
         proof: NoConversion,
+        owner: SourceAdmissionOwner,
+    }
+    /// Only sink admission can reject an authored upstream reference. Binding
+    /// prechecks retain ordinary source types without that diagnostic authority.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SourceAdmissionOwner {
+        AuthoredSink,
+        BindingPrecheck,
     }
     impl std::ops::Deref for OrdinaryJudgedExpr<'_> {
         type Target = JudgedExprData;
@@ -3618,24 +3626,28 @@ mod judgement {
             self.data.element(index).map(|child| Self {
                 data: &child.data,
                 proof: self.proof,
+                owner: self.owner,
             })
         }
         pub(crate) fn field(self, key: &str) -> Result<Self, MissingEvidence> {
             self.data.field(key).map(|child| Self {
                 data: &child.data,
                 proof: self.proof,
+                owner: self.owner,
             })
         }
         pub(crate) fn branch(self, index: usize) -> Result<Self, MissingEvidence> {
             self.data.branch(index).map(|child| Self {
                 data: &child.data,
                 proof: self.proof,
+                owner: self.owner,
             })
         }
         pub(crate) fn coalesce_operand(self, index: usize) -> Result<Self, MissingEvidence> {
             self.data.coalesce_operand(index).map(|child| Self {
                 data: &child.data,
                 proof: self.proof,
+                owner: self.owner,
             })
         }
         pub(crate) fn for_sink<'s>(
@@ -3646,12 +3658,14 @@ mod judgement {
             OrdinarySinkJudgedExpr {
                 expression: self.data.for_sink(sink, config),
                 proof: self.proof,
+                owner: self.owner,
             }
         }
     }
     pub(crate) struct OrdinarySinkJudgedExpr<'a> {
         expression: SinkJudgedExpr<'a>,
         proof: NoConversion,
+        owner: SourceAdmissionOwner,
     }
     impl<'a> std::ops::Deref for OrdinarySinkJudgedExpr<'a> {
         type Target = SinkJudgedExpr<'a>;
@@ -3664,6 +3678,7 @@ mod judgement {
             OrdinaryJudgedExpr {
                 data: &self.expression.expression,
                 proof: self.proof,
+                owner: self.owner,
             }
         }
     }
@@ -3931,6 +3946,7 @@ mod judgement {
                 ConversionEvidence::Free(proof) => TypeProjection::Available(OrdinaryJudgedExpr {
                     data: &self.data,
                     proof,
+                    owner: SourceAdmissionOwner::AuthoredSink,
                 }),
                 ConversionEvidence::Carried(_) => {
                     TypeProjection::NoProjection(NoTypeProjection { _private: () })
@@ -3945,6 +3961,7 @@ mod judgement {
             OrdinaryJudgedExpr {
                 data: &self.data,
                 proof: NoConversion::operational(phase),
+                owner: SourceAdmissionOwner::AuthoredSink,
             }
         }
         pub fn ordinary(&self) -> Result<OrdinaryJudgedExpr<'_>, ConversionRejection> {
@@ -3952,6 +3969,7 @@ mod judgement {
                 Some(proof) => Ok(OrdinaryJudgedExpr {
                     data: &self.data,
                     proof,
+                    owner: SourceAdmissionOwner::AuthoredSink,
                 }),
                 None => Err(ConversionRejection::at_sink(self)),
             }
@@ -4526,7 +4544,12 @@ mod judgement {
                     | ExpressionAdmission::UnprovenInterpolation
                     | ExpressionAdmission::ProviderPending(_),
                 )
-                | Err(static_admission::JudgeSourceError::Conversion) => Ok(()),
+                // These failures belong to their authored occurrence. A
+                // binding receipt cannot publish them at the binding use.
+                | Err(
+                    static_admission::JudgeSourceError::Conversion
+                    | static_admission::JudgeSourceError::ReferenceOwned(_),
+                ) => Ok(()),
                 Err(static_admission::JudgeSourceError::Ordinary(error)) => Err(error.clone()),
             }
         }
@@ -4562,15 +4585,29 @@ mod judgement {
                     None => BindingDiagnosticOwner::WalkOwnedConversion,
                 };
             };
+            // An untyped choice such as `up.n ?? 7` into String can fail both
+            // at the upstream reference and at its concrete default. Only an
+            // inferred-kind rejection gives the authored expression ownership;
+            // ordinary default failures still belong to the binding precheck.
+            if matches!(self.static_type(), Err(InferenceIssue::NotInferable(_)))
+                && expected.is_some_and(|sink| {
+                    matches!(
+                        admit_expression(self, sink),
+                        Err(SinkRejection::Ordinary(
+                            InferenceError::InferredUpstreamKind { .. }
+                        ))
+                    )
+                })
+            {
+                return BindingDiagnosticOwner::AuthoredExpression;
+            }
             let ordinary = OrdinaryJudgedExpr {
                 data: &self.data,
                 proof,
+                owner: SourceAdmissionOwner::BindingPrecheck,
             };
             let view = self.for_sink(expected.unwrap_or(fallback), config);
-            // Exact upstream kinds belong to their authored reference occurrence.
-            // Binding prechecks must leave the labelled sink rejection to that owner.
-            if self.inferred_reference.is_some()
-                || view.is_interpolation()
+            if view.is_interpolation()
                 || (view.is_single_string_construction()
                     && expected.is_some_and(|sink| match admit_expression(self, sink) {
                         Ok(
@@ -4831,7 +4868,7 @@ mod judgement {
         context: AdmissionContext,
         config: &super::super::ProviderContext,
     ) -> Result<ExpressionAdmission, InferenceError> {
-        admit_ordinary_data(source.data, source.proof, sink, context, config)
+        admit_ordinary_data(source, sink, context, config)
     }
     mod static_admission;
     use static_admission::{
@@ -4839,18 +4876,17 @@ mod judgement {
         StaticSourceMode, StructFieldMatching,
     };
     fn admit_ordinary_data(
-        expression: &JudgedExprData,
-        no_conversion: NoConversion,
+        source: OrdinaryJudgedExpr<'_>,
         sink: &TypeExpr,
         context: AdmissionContext,
         config: &super::super::ProviderContext,
     ) -> Result<ExpressionAdmission, InferenceError> {
         admit_source_data(
-            expression,
+            source.data,
             sink,
             context,
             config,
-            &mut OrdinarySourceMode(no_conversion, CanonicalFields),
+            &mut OrdinarySourceMode(source.proof, CanonicalFields, source.owner),
             None,
         )
     }
@@ -4876,7 +4912,13 @@ mod judgement {
         let Some(expression) = checked_source.data() else {
             return Ok(mode.value_check());
         };
-        if let Some(reference) = &expression.inferred_reference {
+        let reference = match mode.owner() {
+            SourceAdmissionOwner::AuthoredSink => expression.inferred_reference.as_ref(),
+            // Only inferred-kind admission belongs to the authored sink.
+            // Ordinary alternatives and defaults keep their precheck errors.
+            SourceAdmissionOwner::BindingPrecheck => None,
+        };
+        if let Some(reference) = reference {
             let admission = match &declaration {
                 Some(destination) => reference
                     .kind
@@ -9150,6 +9192,11 @@ mod judgement {
                                         Err(static_admission::JudgeSourceError::Ordinary(
                                             error,
                                         )) => Err(error),
+                                        Err(
+                                            static_admission::JudgeSourceError::ReferenceOwned(
+                                                error,
+                                            ),
+                                        ) => Err(InferenceError::InferredUpstreamKind { error }),
                                         Err(static_admission::JudgeSourceError::Conversion) => {
                                             continue;
                                         }
@@ -9181,6 +9228,17 @@ mod judgement {
                                         FailureOwner::BindingIndex
                                     } else {
                                         judged.sink_owner(&expected)
+                                    };
+                                    // An inferred-kind rejection carries the actual
+                                    // reference owner through conversions and branches.
+                                    // An unrelated branch cannot move it to a value check.
+                                    let owner = match owner {
+                                        FailureOwner::Reported
+                                        | FailureOwner::ResourceAdmission => owner,
+                                        _ if error.inferred_reference_location().is_some() => {
+                                            FailureOwner::Expression
+                                        }
+                                        _ => owner,
                                     };
                                     if owner == FailureOwner::Expression {
                                         self.push_finding(value.location().clone(), error.clone());

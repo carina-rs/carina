@@ -72,22 +72,22 @@ fn check(id: &str) {
     match case.expected {
         Some(ref message) => {
             let location = case.location(path);
-            assert_eq!(cli["errors"].as_array().unwrap().len(), 1, "{id}: {cli}");
-            assert_eq!(cli["errors"][0]["message"], *message);
-            assert_eq!(cli["errors"][0]["location"], location);
             // This pre-existing CLI export-value rejection is not published by
             // LSP. Union admission still defers; #4655 must not change it.
             if id == "literal_union_s4" {
                 assert!(diagnostics.is_empty(), "{id}: {diagnostics:#?}");
-                return;
+            } else {
+                assert_eq!(errors.len(), 1, "{id}: {diagnostics:#?}");
+                assert_eq!(errors[0].message, *message, "{id}");
+                let range = errors[0].range;
+                assert_eq!(
+                    location["range"],
+                    serde_json::json!({ "start": {"line": range.start.line + 1, "column": range.start.character + 1}, "end": {"line": range.end.line + 1, "column": range.end.character + 1} })
+                );
             }
-            assert_eq!(errors.len(), 1, "{id}: {diagnostics:#?}");
-            assert_eq!(errors[0].message, *message, "{id}");
-            let range = errors[0].range;
-            assert_eq!(
-                location["range"],
-                serde_json::json!({ "start": {"line": range.start.line + 1, "column": range.start.character + 1}, "end": {"line": range.end.line + 1, "column": range.end.character + 1} })
-            );
+            assert_eq!(cli["errors"].as_array().unwrap().len(), 1, "{id}: {cli}");
+            assert_eq!(cli["errors"][0]["message"], *message);
+            assert_eq!(cli["errors"][0]["location"], location);
         }
         None => {
             assert!(errors.is_empty(), "{id}: {diagnostics:#?}");
@@ -127,6 +127,17 @@ fn r2_declared_coalesced_access_keeps_diagnostics() {
 }
 
 matrix_tests! {
+    r6_let_coalesce_fitting_kind_bad_default;
+    r6_let_coalesce_int_string_resource;
+    r6_let_coalesce_string_int_resource;
+    r6_let_coalesce_two_references_resource;
+    r6_let_coalesce_int_int_resource;
+    r6_let_coalesce_made_string_reference;
+    r6_let_coalesce_module_argument;
+    r6_let_coalesce_function_parameter;
+    r6_let_coalesce_annotated_export;
+    r6_let_coalesce_attribute;
+    r6_binding_conversion_receipt;
     r5_upstream_list_named_sink;
     r5_upstream_list_fits;
     r5_upstream_map_named_sink;
