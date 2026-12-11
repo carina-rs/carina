@@ -84,6 +84,31 @@ fn assert_backend_reference_rejected(files: &[(&str, &str)], reference: &str) {
     }
 }
 
+fn assert_backend_duplicate_rejected(files: &[(&str, &str)], expected: &str) {
+    let project = Project::new(files);
+    let output = project.run(&["init", "."]);
+    assert!(
+        output.status.code().is_some_and(|code| code != 0),
+        "{}",
+        output_text(&output),
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(expected),
+        "expected {expected:?}: {}",
+        output_text(&output),
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("Resolving"),
+        "duplicate backend bindings must be rejected before provider resolution: {}",
+        output_text(&output),
+    );
+    assert!(
+        !project.path.join("carina-backend.lock").exists(),
+        "carina-backend.lock must not be created for a duplicate backend binding: {}",
+        output_text(&output),
+    );
+}
+
 fn assert_backend_lock_path(project: &Project, expected: &str) {
     let lock: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(project.path.join("carina-backend.lock")).unwrap(),
@@ -184,6 +209,102 @@ fn s9_init_skips_decrypt_function_in_ordinary_provider_attribute() {
     init_project(&[(
         "main.crn",
         "fn c() { decrypt(\"Y2lwaGVy\") }\nprovider mock { x = c() }\n",
+    )]);
+}
+
+#[test]
+fn x1_init_rejects_cross_file_duplicate_let_referenced_by_backend() {
+    assert_backend_duplicate_rejected(
+        &[
+            ("providers.crn", "provider mock {}\n"),
+            ("backend.crn", "backend local { path = p }\n"),
+            ("a.crn", "let p = \"a.json\"\n"),
+            ("b.crn", "let p = \"b.json\"\n"),
+        ],
+        "duplicate binding 'p': declared in a.crn and b.crn",
+    );
+}
+
+#[test]
+fn x1b_init_rejects_cross_file_duplicate_let_indirectly_referenced_by_backend() {
+    assert_backend_duplicate_rejected(
+        &[
+            ("providers.crn", "provider mock {}\n"),
+            ("backend.crn", "backend local { path = c }\n"),
+            ("vars.crn", "let c = p\n"),
+            ("a.crn", "let p = \"a.json\"\n"),
+            ("b.crn", "let p = \"b.json\"\n"),
+        ],
+        "duplicate binding 'p': declared in a.crn and b.crn",
+    );
+}
+
+// guard: unchanged by case C
+#[test]
+fn x2_init_rejects_same_file_duplicate_let_referenced_by_backend() {
+    let project = Project::new(&[(
+        "main.crn",
+        "let p = \"a.json\"\nlet p = \"b.json\"\nbackend local { path = p }\nprovider mock {}\n",
+    )]);
+    let output = project.run(&["init", "."]);
+    assert!(
+        output.status.code().is_some_and(|code| code != 0),
+        "{}",
+        output_text(&output),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.to_ascii_lowercase().contains("duplicate binding"),
+        "{}",
+        output_text(&output),
+    );
+    assert!(
+        stderr.contains("'p'") || stderr.contains(": p"),
+        "expected the duplicate binding name p: {}",
+        output_text(&output),
+    );
+    assert!(
+        !project.path.join("carina-backend.lock").exists(),
+        "carina-backend.lock must not be created for a duplicate backend binding: {}",
+        output_text(&output),
+    );
+}
+
+// guard: unchanged by case C
+#[test]
+fn x3_init_skips_unused_cross_file_duplicate_let() {
+    init_project(&[
+        ("providers.crn", "provider mock {}\n"),
+        ("a.crn", "let z = \"a\"\n"),
+        ("b.crn", "let z = \"b\"\n"),
+    ]);
+}
+
+#[test]
+fn x4_init_skips_unused_same_file_duplicate_let() {
+    init_project(&[(
+        "main.crn",
+        "provider mock {}\nlet z = \"a\"\nlet z = \"b\"\n",
+    )]);
+}
+
+// guard: unchanged by case C
+#[test]
+fn x5_init_skips_unused_cross_file_duplicate_resource_binding() {
+    init_project(&[
+        ("providers.crn", "provider mock {}\n"),
+        ("a.crn", "let r = mock.test.Thing { name = \"a\" }\n"),
+        ("b.crn", "let r = mock.test.Thing { name = \"b\" }\n"),
+    ]);
+}
+
+#[test]
+fn x6_init_skips_unused_same_file_duplicate_function() {
+    // This asserts the intended init behavior even if the parser currently rejects
+    // duplicate function declarations.
+    init_project(&[(
+        "main.crn",
+        "provider mock {}\nfn f() { \"a\" }\nfn f() { \"b\" }\n",
     )]);
 }
 
