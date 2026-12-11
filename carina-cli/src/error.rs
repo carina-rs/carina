@@ -2262,6 +2262,59 @@ mod tests {
     use carina_core::provider::HostError as ProviderError;
 
     #[test]
+    fn injected_decrypt_failures_render_once_through_the_cli_error_chain() {
+        use carina_core::parser::{DecryptError, ParseDiagnosticStyle, ProviderContext};
+        for (failure, expected) in [
+            (
+                DecryptError::CredentialsUnavailable,
+                "decrypt() failed: AWS credentials are not available for KMS",
+            ),
+            (
+                DecryptError::AccessDenied,
+                "decrypt() failed: KMS denied access to the key",
+            ),
+            (
+                DecryptError::KeyNotFoundOrDisabled,
+                "decrypt() failed: KMS key not found or disabled",
+            ),
+            (
+                DecryptError::InvalidBase64,
+                "decrypt() failed: ciphertext is not valid base64",
+            ),
+            (
+                DecryptError::InvalidUtf8,
+                "decrypt() failed: the decrypted value is not valid UTF-8",
+            ),
+            (
+                DecryptError::Other,
+                "decrypt() failed: KMS request failed (other)",
+            ),
+        ] {
+            let mut context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+            context.decryptor = Some(std::sync::Arc::new(move |_, _| Err(failure)));
+            let error = carina_core::parser::parse_file(
+                "mock.Resource { tags = { Name = decrypt('CIPHERTEXT_CANARY', 'KEY_CANARY') } }",
+                std::path::Path::new("main.crn"),
+                &context,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            let diagnostics = error.diagnostics(None, ParseDiagnosticStyle::Machine);
+            assert_eq!(diagnostics[0].message(), expected);
+            let error = AppError::Parse(Box::new(error));
+            let rendered = format_error_with_source_chain(&error);
+            assert_eq!(rendered.matches(expected).count(), 1, "{rendered}");
+            assert!(!rendered.contains("caused by"));
+            assert!(!rendered.contains("invalid value inside secret(...)"));
+            let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+            while let Some(current) = source {
+                assert!(!format!("{current:?} {current}").contains("CANARY"));
+                source = current.source();
+            }
+        }
+    }
+
+    #[test]
     fn resource_analysis_invariant_cli_text_is_rendered_once() {
         let context =
             carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty());

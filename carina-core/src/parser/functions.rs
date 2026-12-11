@@ -421,7 +421,7 @@ fn function_argument_must_remain_deferred(argument: &FunctionArgument) -> bool {
     })
 }
 
-fn contains_deferred_user_function_call(value: &Value) -> bool {
+pub(in crate::parser) fn contains_deferred_user_function_call(value: &Value) -> bool {
     match value {
         Value::Deferred(DeferredValue::ModuleIf(deferred)) => deferred
             .values()
@@ -1333,6 +1333,7 @@ pub(crate) fn validate_pending_function_type_check(
                                     }
                                 }
                                 leaf @ (ParseErrorLeaf::RetainedEvidence(_)
+                            | ParseErrorLeaf::Decrypt { .. }
                             | ParseErrorLeaf::InsideSecret { .. }
                             | ParseErrorLeaf::SecretInConstraint { .. }
                             | ParseErrorLeaf::InterpolationInConstraintString { .. }
@@ -1353,6 +1354,7 @@ pub(crate) fn validate_pending_function_type_check(
                             | ParseErrorLeaf::UnresolvedDeclarationType { .. }
                             | ParseErrorLeaf::UnknownFunction { .. }
                             | ParseErrorLeaf::ReservedResourceAttribute { .. }
+                            | ParseErrorLeaf::BackendValueNotKnown(_)
                             | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
                             | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
                             | ParseErrorLeaf::InvalidResourceIdentity { .. }
@@ -1429,6 +1431,7 @@ pub(crate) fn evaluate_user_function<Source: super::context::EvaluationSource>(
                     message,
                 },
                 leaf @ (ParseErrorLeaf::RetainedEvidence(_)
+                | ParseErrorLeaf::Decrypt { .. }
                 | ParseErrorLeaf::InsideSecret { .. }
                 | ParseErrorLeaf::SecretInConstraint { .. }
                 | ParseErrorLeaf::InterpolationInConstraintString { .. }
@@ -1450,6 +1453,7 @@ pub(crate) fn evaluate_user_function<Source: super::context::EvaluationSource>(
                 | ParseErrorLeaf::UnresolvedDeclarationType { .. }
                 | ParseErrorLeaf::UnknownFunction { .. }
                 | ParseErrorLeaf::ReservedResourceAttribute { .. }
+                | ParseErrorLeaf::BackendValueNotKnown(_)
                 | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
                 | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
                 | ParseErrorLeaf::InvalidResourceIdentity { .. }

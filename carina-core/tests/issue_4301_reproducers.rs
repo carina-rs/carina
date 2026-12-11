@@ -137,7 +137,9 @@ fn issue_3979_validate_strict_rejects_secret_missing_env_and_decrypt() {
                 ("providers.crn", "provider mock {}\n"),
             ]);
             let mut context = ProviderContext::new(EnvironmentSnapshot::empty());
-            context.decryptor = Some(Arc::new(|_, _| Err("private-decrypt-error".into())));
+            context.decryptor = Some(Arc::new(|_, _| {
+                Err(carina_core::parser::DecryptError::Other)
+            }));
             match load_configuration(&ResolvedPath::new(dir.path()).unwrap(), &context) {
                 Ok(_) => failures.push(format!(
                     "{label}/secret={protected}: strict validation accepted failing builtin"
@@ -189,7 +191,7 @@ fn issue_3979_retained_coalesce_does_not_execute_during_strict_resolution() {
     let mut context = ProviderContext::new(EnvironmentSnapshot::empty());
     context.decryptor = Some(Arc::new(move |_, _| {
         decrypt_calls.fetch_add(1, Ordering::SeqCst);
-        Err("private-decrypt-error".into())
+        Err(carina_core::parser::DecryptError::Other)
     }));
     let loaded = load_configuration(&ResolvedPath::new(dir.path()).unwrap(), &context)
         .expect("a retained fallback is not required yet");

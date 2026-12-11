@@ -18,12 +18,11 @@ use time::format_description::well_known::Rfc3339;
 
 use carina_core::UserDirs;
 use carina_core::hint::ProjectCommand;
-use carina_core::parser::ProviderConfig;
+use carina_core::parser::ProviderLoadingConfig;
 use carina_core::paths::{DisplayPath, PersistedPath, ResolvedPath};
 use carina_core::provider_source::{
     FileSource, GithubSource, ProviderSource, RegistrySource, RemoteSource, RemoteSourceKey,
 };
-use carina_core::resource::{BindingAddress, PlaceholderKind};
 use carina_core::version_constraint::VersionConstraint;
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -2961,9 +2960,9 @@ impl LockFile {
             .find(|e| Self::sources_match(&e.source(), source))
     }
 
-    fn find_by_remote_config<P: PlaceholderKind, B: BindingAddress>(
+    fn find_by_remote_config(
         &self,
-        config: &ProviderConfig<P, B>,
+        config: &ProviderLoadingConfig,
         source: &RemoteSource,
     ) -> Option<&LockEntry<RegistryLock>> {
         let source_key = source.source_key();
@@ -7379,10 +7378,18 @@ where
 /// Resolve a single provider config with lock file management.
 ///
 /// Handles version validation, lock file load/save, and delegation to `resolve_provider`.
+///
+/// ```compile_fail
+/// use carina_core::{UserDirs, parser::ProviderConfig};
+/// use carina_provider_resolver::{ProviderInstallLock, resolve_single_config};
+/// fn load(dirs: &UserDirs, lock: &ProviderInstallLock, full: &ProviderConfig) {
+///     let _ = resolve_single_config(dirs, lock, full);
+/// }
+/// ```
 pub fn resolve_single_config(
     user_dirs: &UserDirs,
     install_lock: &ProviderInstallLock,
-    config: &ProviderConfig,
+    config: &ProviderLoadingConfig,
 ) -> Result<WasmArtifactPath, String> {
     resolve_single_config_with_http(user_dirs, install_lock, config, &UreqRegistryHttp)
 }
@@ -7390,13 +7397,12 @@ pub fn resolve_single_config(
 fn resolve_single_config_with_http<H: RegistryHttp>(
     user_dirs: &UserDirs,
     install_lock: &ProviderInstallLock,
-    config: &ProviderConfig,
+    config: &ProviderLoadingConfig,
     http: &H,
 ) -> Result<WasmArtifactPath, String> {
     let source = config
-        .source
-        .as_ref()
-        .ok_or_else(|| format!("Provider '{}' has no source", config.name))?;
+        .source()
+        .ok_or_else(|| format!("Provider '{}' has no source", config.name()))?;
 
     let mut lock_file = install_lock
         .load_lock_file_or_default()
@@ -7420,7 +7426,7 @@ fn resolve_single_config_with_http<H: RegistryHttp>(
 
 fn resolve_config_with_http<H: RegistryHttp>(
     user_dirs: &UserDirs,
-    config: &ProviderConfig,
+    config: &ProviderLoadingConfig,
     source: &ProviderSource,
     lock_file: &mut GuardedLockFile<'_>,
     mode: LockMode,
@@ -7434,7 +7440,7 @@ fn resolve_config_with_http<H: RegistryHttp>(
 
 fn resolve_config_with_clients<R, G>(
     user_dirs: &UserDirs,
-    config: &ProviderConfig,
+    config: &ProviderLoadingConfig,
     source: &ProviderSource,
     lock_file: &mut GuardedLockFile<'_>,
     mode: LockMode,
@@ -7446,16 +7452,16 @@ where
     G: GithubHttp + ?Sized,
 {
     let install_lock = lock_file.install_lock();
-    match (source, config.revision.as_deref()) {
+    match (source, config.revision()) {
         (ProviderSource::File(file_source), _) => {
-            resolve_file_provider(install_lock, &config.name, file_source, lock_file)
+            resolve_file_provider(install_lock, config.name(), file_source, lock_file)
         }
         (ProviderSource::Remote(RemoteSource::Registry(registry_source)), Some(revision)) => {
             resolve_registry_revision_with_http(
                 user_dirs,
                 registry_source,
                 revision,
-                &config.name,
+                config.name(),
                 lock_file,
                 mode,
                 registry_http,
@@ -7467,7 +7473,7 @@ where
                 lock_file,
                 github_source,
                 revision,
-                &config.name,
+                config.name(),
                 mode,
                 github,
             )?;
@@ -7476,7 +7482,7 @@ where
         (ProviderSource::Remote(RemoteSource::Registry(registry_source)), None) => {
             let source_key = registry_source.source_key();
             let version = if mode != LockMode::Upgrade {
-                try_reuse_locked_registry_version(&source_key, config.version.as_ref(), lock_file)
+                try_reuse_locked_registry_version(&source_key, config.version(), lock_file)
             } else {
                 None
             }
@@ -7485,8 +7491,8 @@ where
                 resolve_registry_version_with_http(
                     registry_source,
                     &source_key,
-                    &config.name,
-                    config.version.as_ref(),
+                    config.name(),
+                    config.version(),
                     lock_file,
                     registry_http,
                 )
@@ -7496,19 +7502,19 @@ where
                 registry_source,
                 &source_key,
                 &version,
-                &config.name,
+                config.name(),
                 lock_file,
                 registry_http,
             )?;
-            annotate_version_lock_entry(&source_key, &version, config.version.as_ref(), lock_file);
+            annotate_version_lock_entry(&source_key, &version, config.version(), lock_file);
             Ok(path)
         }
         (ProviderSource::Remote(RemoteSource::GithubDirect(github_source)), None) => {
             let source_key = github_source.source_key();
             let release = resolve_github_release(
                 github_source,
-                &config.name,
-                config.version.as_ref(),
+                config.name(),
+                config.version(),
                 lock_file,
                 mode,
                 github,
@@ -7517,15 +7523,15 @@ where
                 user_dirs,
                 github_source,
                 &release,
-                config.version.as_ref(),
-                &config.name,
+                config.version(),
+                config.name(),
                 lock_file,
                 github,
             )?;
             annotate_github_release_lock_entry(
                 &source_key,
                 release.version(),
-                config.version.as_ref(),
+                config.version(),
                 lock_file,
             );
             Ok(path)
@@ -7597,18 +7603,17 @@ fn file_provider_cache_path(
 /// file it loads, while still retaining typed file provenance.
 pub fn find_file_provider_source(
     base_dir: &ResolvedPath,
-    config: &ProviderConfig,
+    config: &ProviderLoadingConfig,
 ) -> Result<InstalledProvider, String> {
     let source = config
-        .source
-        .as_ref()
-        .ok_or_else(|| format!("Provider '{}' has no source", config.name))?;
+        .source()
+        .ok_or_else(|| format!("Provider '{}' has no source", config.name()))?;
     let file_source = match source {
         ProviderSource::File(file_source) => file_source.clone(),
         ProviderSource::Remote(_) => {
             return Err(format!(
                 "Provider '{}' is not a file:// source",
-                config.name
+                config.name()
             ));
         }
     };
@@ -7623,27 +7628,25 @@ pub fn find_file_provider_source(
     {
         return Err(format!("file not found: {file_path}"));
     }
-    let path = WasmArtifactPath::new(path, &config.name)?;
-    InstalledProvider::file_source(path, config.name.clone(), file_source, base_dir)
+    let path = WasmArtifactPath::new(path, config.name())?;
+    InstalledProvider::file_source(path, config.name().to_owned(), file_source, base_dir)
 }
 
-fn lock_entry_matches_remote_config<P: PlaceholderKind, B: BindingAddress>(
+fn lock_entry_matches_remote_config(
     entry: &LockEntry<RegistryLock>,
-    config: &ProviderConfig<P, B>,
+    config: &ProviderLoadingConfig,
 ) -> bool {
-    match (config.revision.as_deref(), &entry.kind) {
+    match (config.revision(), &entry.kind) {
         (
             Some(requested),
             LockEntryKind::RegistryRevision { revision, .. }
             | LockEntryKind::Revision { revision, .. },
         ) => revision == requested,
         (None, LockEntryKind::Version { version, .. }) => config
-            .version
-            .as_ref()
+            .version()
             .is_none_or(|constraint| constraint.matches(version).unwrap_or(false)),
         (None, LockEntryKind::GithubRelease { version, .. }) => config
-            .version
-            .as_ref()
+            .version()
             .is_none_or(|constraint| constraint.req.matches(version)),
         (Some(_), LockEntryKind::Version { .. } | LockEntryKind::GithubRelease { .. })
         | (None, LockEntryKind::Revision { .. } | LockEntryKind::RegistryRevision { .. })
@@ -7651,15 +7654,15 @@ fn lock_entry_matches_remote_config<P: PlaceholderKind, B: BindingAddress>(
     }
 }
 
-fn select_locked_artifact<'lock, P: PlaceholderKind, B: BindingAddress>(
+fn select_locked_artifact<'lock>(
     base_dir: &ResolvedPath,
-    config: &ProviderConfig<P, B>,
+    config: &ProviderLoadingConfig,
     remote_source: &RemoteSource,
     lock_file: &'lock LockFile,
 ) -> Result<Option<LockArtifactSelection<'lock>>, String> {
     lock_file
         .find_by_remote_config(config, remote_source)
-        .map(|lock_entry| lock_artifact_selection(base_dir, lock_entry, &config.name))
+        .map(|lock_entry| lock_artifact_selection(base_dir, lock_entry, config.name()))
         .transpose()
 }
 
@@ -7720,15 +7723,15 @@ fn file_metadata_fingerprint(path: &ResolvedPath) -> Option<FileMetadataFingerpr
 /// [`find_installed_provider`] and lock-pin verification.
 pub fn provider_artifact_fingerprint(
     base_dir: &ResolvedPath,
-    config: &ProviderConfig,
+    config: &ProviderLoadingConfig,
 ) -> ProviderArtifactFingerprint {
     let lock_file = base_dir
         .join(PROVIDER_LOCK_FILE_NAME)
         .ok()
         .and_then(|path| file_metadata_fingerprint(&path));
-    let artifact = match config.source.as_ref() {
+    let artifact = match config.source() {
         Some(ProviderSource::File(file_source)) => {
-            WasmArtifactPath::new(PathBuf::from(file_source.path()), &config.name)
+            WasmArtifactPath::new(PathBuf::from(file_source.path()), config.name())
                 .ok()
                 .and_then(|path| {
                     carina_core::paths::DisplayPath::new(path.as_path())
@@ -7764,21 +7767,20 @@ pub fn provider_artifact_fingerprint(
 /// provenance that selected it. This is used by the LSP to avoid
 /// editor-triggered downloads as well as by CLI load paths after `carina init`
 /// has installed the artifact.
-pub fn find_installed_provider<P: PlaceholderKind, B: BindingAddress>(
+pub fn find_installed_provider(
     base_dir: &ResolvedPath,
-    config: &ProviderConfig<P, B>,
+    config: &ProviderLoadingConfig,
 ) -> Result<InstalledProvider, String> {
     let io_base = base_dir.clone();
     let base_dir = &io_base;
     let source = config
-        .source
-        .as_ref()
-        .ok_or_else(|| format!("Provider '{}' has no source", config.name))?;
+        .source()
+        .ok_or_else(|| format!("Provider '{}' has no source", config.name()))?;
 
     let remote_source = match source {
         ProviderSource::File(file_source) => {
-            let src = WasmArtifactPath::new(PathBuf::from(file_source.path()), &config.name)?;
-            let dest = file_provider_cache_path(base_dir, &src, &config.name)?;
+            let src = WasmArtifactPath::new(PathBuf::from(file_source.path()), config.name())?;
+            let dest = file_provider_cache_path(base_dir, &src, config.name())?;
             if dest
                 .resolve(&io_base)
                 .map_err(|error| error.to_string())?
@@ -7786,7 +7788,7 @@ pub fn find_installed_provider<P: PlaceholderKind, B: BindingAddress>(
             {
                 return InstalledProvider::file_source(
                     dest,
-                    config.name.clone(),
+                    config.name().to_owned(),
                     file_source.clone(),
                     &io_base,
                 );
@@ -7809,16 +7811,16 @@ pub fn find_installed_provider<P: PlaceholderKind, B: BindingAddress>(
     // local install yet (issue #2018).
     if let Some(selection) = select_locked_artifact(base_dir, config, remote_source, &lock_file)? {
         if selection.path.exists() {
-            return installed_provider_from_lock(&config.name, selection, &io_base);
+            return installed_provider_from_lock(config.name(), selection, &io_base);
         }
         return Err(missing_locked_artifact_error(
             &base_dir.source_label(),
             &selection.pin,
-            config.revision.as_deref(),
+            config.revision(),
         ));
     }
 
-    if let Some(revision) = &config.revision {
+    if let Some(revision) = config.revision() {
         return Err(format!(
             "not installed. Run `{}` to install (revision: {revision})",
             ProjectCommand::for_display_path("init", base_dir.display())
@@ -8106,7 +8108,7 @@ impl std::error::Error for EgressInitializationError {
 /// `project_dir` is the user-facing project argument rendered in any mismatch
 /// remediation.
 pub fn check_lock_mismatch(
-    providers: &[ProviderConfig],
+    providers: &[ProviderLoadingConfig],
     lock_file: &LockFile,
     mode: LockMode,
     project_dir: &ResolvedPath,
@@ -8118,7 +8120,7 @@ pub fn check_lock_mismatch(
         |name, lock_shape, crn_shape| mismatch_error(name, lock_shape, crn_shape, project_dir);
 
     for config in providers {
-        let remote_source = match &config.source {
+        let remote_source = match config.source() {
             Some(ProviderSource::Remote(source)) => source,
             // No source or file source — either the resolver skips it or the
             // sha256 is refreshed every run, so there's nothing to mismatch.
@@ -8136,7 +8138,7 @@ pub fn check_lock_mismatch(
                         "provider '{}' is declared in .crn but missing from carina-providers.lock\n\
                          hint: running with --locked requires the lock to be committed up-to-date;\n\
                                re-run without --locked (or `{}`) to populate it.",
-                        config.name,
+                        config.name(),
                         ProjectCommand::for_display_path("init --upgrade", project_dir.display())
                     ));
                 }
@@ -8144,7 +8146,7 @@ pub fn check_lock_mismatch(
             }
         };
 
-        match (&config.revision, &config.version, &lock_entry.kind) {
+        match (config.revision(), config.version(), &lock_entry.kind) {
             // .crn has both revision and version (parser should reject this);
             // treat as accept and let the resolver surface its own error.
             (
@@ -8200,7 +8202,7 @@ pub fn check_lock_mismatch(
             ) => {
                 if crn_rev != locked_rev {
                     return Err(mismatch_error(
-                        &config.name,
+                        config.name(),
                         &format!("revision = '{locked_rev}'"),
                         &format!("revision = '{crn_rev}'"),
                     ));
@@ -8218,7 +8220,7 @@ pub fn check_lock_mismatch(
             ) => {
                 if crn_rev != locked_rev {
                     return Err(mismatch_error(
-                        &config.name,
+                        config.name(),
                         &format!("revision = '{locked_rev}'"),
                         &format!("revision = '{crn_rev}'"),
                     ));
@@ -8235,7 +8237,7 @@ pub fn check_lock_mismatch(
                 },
             ) => {
                 return Err(mismatch_error(
-                    &config.name,
+                    config.name(),
                     &format!("version  = '{locked_ver}'"),
                     &format!("revision = '{crn_rev}'"),
                 ));
@@ -8252,7 +8254,7 @@ pub fn check_lock_mismatch(
                 },
             ) => {
                 return Err(mismatch_error(
-                    &config.name,
+                    config.name(),
                     &format!("version = '{locked_ver}', tag = '{locked_tag}'"),
                     &format!("revision = '{crn_rev}'"),
                 ));
@@ -8269,7 +8271,7 @@ pub fn check_lock_mismatch(
             ) => {
                 if !constraint.matches(locked_ver).unwrap_or(false) {
                     return Err(mismatch_error(
-                        &config.name,
+                        config.name(),
                         &format!("version = '{locked_ver}'"),
                         &format!("constraint = '{}'", constraint.raw),
                     ));
@@ -8288,7 +8290,7 @@ pub fn check_lock_mismatch(
             ) => {
                 if !constraint.req.matches(locked_ver) {
                     return Err(mismatch_error(
-                        &config.name,
+                        config.name(),
                         &format!("version = '{locked_ver}'"),
                         &format!("constraint = '{}'", constraint.raw),
                     ));
@@ -8306,7 +8308,7 @@ pub fn check_lock_mismatch(
                 },
             ) => {
                 return Err(mismatch_error(
-                    &config.name,
+                    config.name(),
                     &format!("revision = '{locked_rev}'"),
                     &format!("version constraint = '{}'", constraint.raw),
                 ));
@@ -8322,7 +8324,7 @@ pub fn check_lock_mismatch(
                 },
             ) => {
                 return Err(mismatch_error(
-                    &config.name,
+                    config.name(),
                     &format!("revision = '{locked_rev}'"),
                     &format!("constraint = '{}'", constraint.raw),
                 ));
@@ -8342,7 +8344,7 @@ pub fn check_lock_mismatch(
                 },
             ) => {
                 return Err(mismatch_error(
-                    &config.name,
+                    config.name(),
                     &format!("revision = '{locked_rev}'"),
                     "(no revision, no version constraint — version mode)",
                 ));
@@ -8378,7 +8380,7 @@ pub fn check_lock_mismatch(
                 },
             ) => {
                 return Err(mismatch_error(
-                    &config.name,
+                    config.name(),
                     &format!("revision = '{locked_rev}'"),
                     "(no revision, no version constraint — version mode)",
                 ));
@@ -8413,7 +8415,7 @@ fn mismatch_error(
 pub fn resolve_all(
     user_dirs: &UserDirs,
     install_lock: &ProviderInstallLock,
-    providers: &[ProviderConfig],
+    providers: &[ProviderLoadingConfig],
     mode: LockMode,
     notices: &mut impl FnMut(ProviderLoadNotice),
 ) -> Result<HashMap<String, WasmArtifactPath>, ResolveAllError> {
@@ -8436,7 +8438,7 @@ pub fn resolve_all(
 pub fn resolve_all_with_egress(
     user_dirs: &UserDirs,
     install_lock: &ProviderInstallLock,
-    providers: &[ProviderConfig],
+    providers: &[ProviderLoadingConfig],
     mode: LockMode,
     accepted_sources: &crate::AcceptedEgressSources,
     notices: &mut impl FnMut(ProviderLoadNotice),
@@ -8460,7 +8462,7 @@ pub fn resolve_all_with_egress(
 pub fn resolve_all_with_fixture_registry(
     user_dirs: &UserDirs,
     install_lock: &ProviderInstallLock,
-    providers: &[ProviderConfig],
+    providers: &[ProviderLoadingConfig],
     mode: LockMode,
     http: &FixtureRegistryHttp,
     notices: &mut impl FnMut(ProviderLoadNotice),
@@ -8483,7 +8485,7 @@ pub fn resolve_all_with_fixture_registry(
 pub fn resolve_all_with_fixture_clients(
     user_dirs: &UserDirs,
     install_lock: &ProviderInstallLock,
-    providers: &[ProviderConfig],
+    providers: &[ProviderLoadingConfig],
     mode: LockMode,
     registry_http: &FixtureRegistryHttp,
     github_http: &FixtureGithubHttp,
@@ -8504,7 +8506,7 @@ pub fn resolve_all_with_fixture_clients(
 fn resolve_all_with_http<R, G>(
     user_dirs: &UserDirs,
     install_lock: &ProviderInstallLock,
-    providers: &[ProviderConfig],
+    providers: &[ProviderLoadingConfig],
     mode: LockMode,
     registry_http: &R,
     github: &GithubApi<'_, G>,
@@ -8536,7 +8538,7 @@ enum ResolveEgress<'a> {
 fn resolve_all_with_http_and_egress<R, G>(
     user_dirs: &UserDirs,
     install_lock: &ProviderInstallLock,
-    providers: &[ProviderConfig],
+    providers: &[ProviderLoadingConfig],
     mode: LockMode,
     registry_http: &R,
     github: &GithubApi<'_, G>,
@@ -8564,7 +8566,7 @@ where
     let mut initialized_egress = InitializedEgressDeclarations::default();
 
     for config in providers {
-        let source = match &config.source {
+        let source = match config.source() {
             Some(source) => source,
             None => continue,
         };
@@ -8602,7 +8604,7 @@ where
             }
         }
 
-        resolved.insert(config.name.clone(), artifact_path);
+        resolved.insert(config.name().to_owned(), artifact_path);
     }
 
     if !resolved.is_empty() {
@@ -8814,7 +8816,7 @@ fn explicit_consent_given(
 
 fn installed_provider_from_resolved(
     install_lock: &ProviderInstallLock,
-    config: &ProviderConfig,
+    config: &ProviderLoadingConfig,
     source: &ProviderSource,
     artifact_path: &WasmArtifactPath,
     lock_file: &LockFile,
@@ -8823,7 +8825,7 @@ fn installed_provider_from_resolved(
     match source {
         ProviderSource::File(file_source) => InstalledProvider::file_source_at(
             artifact_path.clone(),
-            config.name.clone(),
+            config.name().to_owned(),
             file_source.clone(),
             base_dir,
             &install_lock
@@ -8840,11 +8842,11 @@ fn installed_provider_from_resolved(
                         remote_source.source_key()
                     ))
                 })?;
-            let verified = VerifiedArtifact::from_existing(entry, &config.name, install_lock)
+            let verified = VerifiedArtifact::from_existing(entry, config.name(), install_lock)
                 .map_err(|error| ResolveAllError::Other(error.to_string()))?;
             Ok(InstalledProvider::from_verified(
                 verified,
-                config.name.clone(),
+                config.name().to_owned(),
             ))
         }
     }
@@ -8929,9 +8931,9 @@ fn print_any_depth_warning(patterns: &BTreeSet<crate::HostPattern>) {
 ///
 /// Called before plan/apply to catch cases where the lock file and constraints have
 /// drifted out of sync (e.g., the user tightened a constraint after last `carina init`).
-pub fn validate_lock_constraints<P: PlaceholderKind, B: BindingAddress>(
+pub fn validate_lock_constraints(
     base_dir: &ResolvedPath,
-    providers: &[ProviderConfig<P, B>],
+    providers: &[ProviderLoadingConfig],
 ) -> Result<(), LockConstraintError> {
     let lock_file = match LockFile::load(base_dir)? {
         Some(lf) => lf,
@@ -8939,7 +8941,7 @@ pub fn validate_lock_constraints<P: PlaceholderKind, B: BindingAddress>(
     };
 
     for config in providers {
-        let remote_source = match &config.source {
+        let remote_source = match config.source() {
             Some(ProviderSource::Remote(source)) => source,
             Some(ProviderSource::File(_)) | None => continue,
         };
@@ -8954,11 +8956,11 @@ pub fn validate_lock_constraints<P: PlaceholderKind, B: BindingAddress>(
             });
 
         // Revision-based providers do not use semver constraints.
-        if config.revision.is_some() {
+        if config.revision().is_some() {
             continue;
         }
 
-        let constraint = match &config.version {
+        let constraint = match config.version() {
             Some(c) => c,
             None => continue,
         };
@@ -8994,7 +8996,7 @@ pub fn validate_lock_constraints<P: PlaceholderKind, B: BindingAddress>(
                 && !constraint.matches(&version).unwrap_or(false)
             {
                 return Err(LockConstraintError::ConstraintMismatch {
-                    provider: config.name.clone(),
+                    provider: config.name().to_owned(),
                     locked_version: version,
                     constraint: constraint.raw.clone(),
                     project_dir: base_dir.source_label(),
@@ -9008,6 +9010,14 @@ pub fn validate_lock_constraints<P: PlaceholderKind, B: BindingAddress>(
 
 #[cfg(test)]
 mod tests {
+    use carina_core::parser::ProviderConfig;
+
+    fn loading_configs(configs: &[ProviderConfig]) -> Vec<ProviderLoadingConfig> {
+        configs
+            .iter()
+            .map(ProviderConfig::loading_projection)
+            .collect()
+    }
 
     fn test_file_source(value: &str) -> carina_core::provider_source::FileSource {
         use carina_core::provider_source::ProviderSource;
@@ -9253,7 +9263,7 @@ sha256 = "abc"
         let error = resolve_all_with_github_in(
             &user_dirs,
             project.path(),
-            &[versioned_config(source, "^0.1")],
+            &loading_configs(&[versioned_config(source, "^0.1")]),
             LockMode::Normal,
             &FixtureRegistryHttp::default(),
             &github,
@@ -9392,7 +9402,7 @@ sha256 = "abc"
     fn resolve_single_config_with_http<H: RegistryHttp>(
         user_dirs: &UserDirs,
         base_dir: &Path,
-        config: &ProviderConfig,
+        config: &ProviderLoadingConfig,
         http: &H,
     ) -> Result<WasmArtifactPath, String> {
         let install_lock =
@@ -9404,9 +9414,8 @@ sha256 = "abc"
             .load_lock_file_or_default()
             .map_err(|error| error.to_string())?;
         let source = config
-            .source
-            .as_ref()
-            .ok_or_else(|| format!("Provider '{}' has no source", config.name))?;
+            .source()
+            .ok_or_else(|| format!("Provider '{}' has no source", config.name()))?;
         let path = super::resolve_config_with_clients(
             user_dirs,
             config,
@@ -9425,7 +9434,7 @@ sha256 = "abc"
     fn resolve_all_with_http<H: RegistryHttp>(
         user_dirs: &UserDirs,
         base_dir: &Path,
-        providers: &[ProviderConfig],
+        providers: &[ProviderLoadingConfig],
         mode: LockMode,
         http: &H,
     ) -> Result<HashMap<String, WasmArtifactPath>, String> {
@@ -9449,7 +9458,7 @@ sha256 = "abc"
     fn resolve_all_with_github<R: RegistryHttp, G: GithubHttp + ?Sized>(
         user_dirs: &UserDirs,
         base_dir: &Path,
-        providers: &[ProviderConfig],
+        providers: &[ProviderLoadingConfig],
         mode: LockMode,
         registry_http: &R,
         github: &GithubApi<'_, G>,
@@ -9460,7 +9469,7 @@ sha256 = "abc"
     fn resolve_all_with_github_in<R: RegistryHttp, G: GithubHttp + ?Sized>(
         user_dirs: &UserDirs,
         base_dir: &Path,
-        providers: &[ProviderConfig],
+        providers: &[ProviderLoadingConfig],
         mode: LockMode,
         registry_http: &R,
         github: &GithubApi<'_, G>,
@@ -9562,7 +9571,7 @@ sha256 = "abc"
     }
 
     fn check_lock_mismatch(
-        providers: &[ProviderConfig],
+        providers: &[ProviderLoadingConfig],
         lock_file: &LockFile,
         mode: LockMode,
     ) -> Result<(), String> {
@@ -10675,7 +10684,7 @@ sha256 = "malformed"
     }
 
     fn provider_config(source: &str, revision: Option<&str>) -> ProviderConfig {
-        ProviderConfig {
+        ProviderConfig::<carina_core::resource::NoPlaceholder> {
             name: "awscc".into(),
             source: Some(source.parse().unwrap()),
             version: None,
@@ -10718,10 +10727,10 @@ sha256 = "malformed"
 
     fn select_from_listing(
         versions: &[RegistryVersion],
-        config: &ProviderConfig,
+        config: &ProviderLoadingConfig,
     ) -> Result<String, String> {
         let candidates = SelectableRegistryVersions::from_listing(versions);
-        select_registry_version(&candidates, &config.name, config.version.as_ref())
+        select_registry_version(&candidates, config.name(), config.version())
     }
 
     #[test]
@@ -10732,7 +10741,10 @@ sha256 = "malformed"
             listed_version("2.0.0", true),
         ];
 
-        assert_eq!(select_from_listing(&versions, &config).unwrap(), "1.0.0");
+        assert_eq!(
+            select_from_listing(&versions, &config.loading_projection()).unwrap(),
+            "1.0.0"
+        );
     }
 
     #[test]
@@ -10743,7 +10755,10 @@ sha256 = "malformed"
             listed_version("2.0.0", true),
         ];
 
-        assert_eq!(select_from_listing(&versions, &config).unwrap(), "1.0.0");
+        assert_eq!(
+            select_from_listing(&versions, &config.loading_projection()).unwrap(),
+            "1.0.0"
+        );
     }
 
     #[test]
@@ -10756,7 +10771,7 @@ sha256 = "malformed"
             listed_version("2.0.0", true),
         ];
 
-        let error = select_from_listing(&versions, &config).unwrap_err();
+        let error = select_from_listing(&versions, &config.loading_projection()).unwrap_err();
 
         assert!(error.contains("yanked"), "{error}");
         assert!(error.contains("1.1.0"), "{error}");
@@ -10770,7 +10785,7 @@ sha256 = "malformed"
         let config = provider_config("carina-rs/aws", None);
         let versions = [listed_version("1.0.0", true), listed_version("2.0.0", true)];
 
-        let error = select_from_listing(&versions, &config).unwrap_err();
+        let error = select_from_listing(&versions, &config.loading_projection()).unwrap_err();
 
         assert!(error.contains("yanked"), "{error}");
         assert!(error.contains("1.0.0"), "{error}");
@@ -11358,7 +11373,7 @@ hosts = ["z.example.com", "**.example.com", "a.example.com"]
             let remote_source = provider_source(source);
             let selection = select_locked_artifact(
                 &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-                &config,
+                &config.loading_projection(),
                 &remote_source,
                 &lock,
             )
@@ -12416,7 +12431,7 @@ sha256 = "abc"
             resolve_all_with_http(
                 &user_dirs,
                 project.path(),
-                &[primary, alias],
+                &loading_configs(&[primary, alias]),
                 LockMode::Normal,
                 &http,
             )
@@ -13407,7 +13422,7 @@ sha256 = "3bd19254ba60717dabdc12c663ef96e0be72e5a2fbc192cf3a5d15ef6578f14f"
         let rendered = resolve_all(
             &user_dirs,
             &install_lock,
-            &[],
+            &loading_configs(&[]),
             LockMode::Normal,
             &mut |_| {},
         )
@@ -15938,7 +15953,7 @@ transparency_log_present = true
         fs::write(&wasm_path, b"fake wasm content").unwrap();
 
         let source = format!("file://{}", wasm_path.display());
-        let providers = vec![ProviderConfig {
+        let providers = vec![ProviderConfig::<carina_core::resource::NoPlaceholder> {
             name: "test".into(),
             source: Some(source.parse().unwrap()),
             version: None,
@@ -15956,7 +15971,7 @@ transparency_log_present = true
         let result = resolve_all(
             &user_dirs,
             &install_lock,
-            &providers,
+            &loading_configs(&providers),
             LockMode::Normal,
             &mut |_| {},
         )
@@ -16012,7 +16027,7 @@ hosts = ["api.example.com"]
         resolve_all(
             &user_dirs,
             &install_lock,
-            &[config],
+            &loading_configs(&[config]),
             LockMode::Upgrade,
             &mut |_| {},
         )
@@ -16042,7 +16057,7 @@ hosts = ["api.example.com"]
         resolve_all(
             &user_dirs,
             &install_lock,
-            &[config],
+            &loading_configs(&[config]),
             LockMode::Locked,
             &mut |_| {},
         )
@@ -16094,7 +16109,7 @@ hosts = ["api.example.com"]
         resolve_all_with_http(
             &user_dirs,
             project.path(),
-            &[provider_config("carina-rs/aws", None)],
+            &loading_configs(&[provider_config("carina-rs/aws", None)]),
             LockMode::Locked,
             &signed_registry_http(SIGNED_FIXTURE_BUNDLE, 200),
         )
@@ -16134,7 +16149,7 @@ hosts = ["api.example.com"]
         let first = resolve_all(
             &user_dirs,
             &install_lock,
-            std::slice::from_ref(&config),
+            &loading_configs(std::slice::from_ref(&config)),
             LockMode::Normal,
             &mut |_| {},
         )
@@ -16146,7 +16161,7 @@ hosts = ["api.example.com"]
         let second = resolve_all(
             &user_dirs,
             &install_lock,
-            &[config],
+            &loading_configs(&[config]),
             LockMode::Normal,
             &mut |_| {},
         )
@@ -16165,7 +16180,7 @@ hosts = ["api.example.com"]
     fn resolve_all_errors_on_missing_file_provider() {
         let user_dirs = carina_core::TestUserDirs::new();
         let tmp = tempfile::tempdir().unwrap();
-        let providers = vec![ProviderConfig {
+        let providers = vec![ProviderConfig::<carina_core::resource::NoPlaceholder> {
             name: "test".into(),
             source: Some("file:///nonexistent/path.wasm".parse().unwrap()),
             version: None,
@@ -16182,7 +16197,7 @@ hosts = ["api.example.com"]
         let err = resolve_all(
             &user_dirs,
             &install_lock,
-            &providers,
+            &loading_configs(&providers),
             LockMode::Normal,
             &mut |_| {},
         )
@@ -16201,14 +16216,14 @@ hosts = ["api.example.com"]
 
         let direct_error = find_file_provider_source(
             &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .expect_err("a direct file lookup must reject native binaries");
         assert_eq!(direct_error, expected);
 
         let installed_error = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .expect_err("an installed file lookup must reject native binaries");
         assert_eq!(installed_error.to_string(), expected);
@@ -16220,7 +16235,7 @@ hosts = ["api.example.com"]
         let error = resolve_all(
             &user_dirs,
             &install_lock,
-            std::slice::from_ref(&config),
+            &loading_configs(std::slice::from_ref(&config)),
             LockMode::Normal,
             &mut |_| {},
         )
@@ -16724,7 +16739,7 @@ hosts = ["api.example.com"]
         resolve_single_config_with_http(
             &user_dirs,
             dir.path(),
-            &config,
+            &config.loading_projection(),
             &signed_registry_http(SIGNED_FIXTURE_BUNDLE, 200),
         )
         .unwrap();
@@ -16761,9 +16776,14 @@ hosts = ["api.example.com"]
         let config = provider_config("carina-rs/aws", None);
         let http = signed_registry_http(SIGNED_FIXTURE_BUNDLE, 200);
 
-        let resolved =
-            resolve_all_with_http(&user_dirs, dir.path(), &[config], LockMode::Normal, &http)
-                .expect("signed provider resolution should succeed inside a Tokio runtime");
+        let resolved = resolve_all_with_http(
+            &user_dirs,
+            dir.path(),
+            &loading_configs(&[config]),
+            LockMode::Normal,
+            &http,
+        )
+        .expect("signed provider resolution should succeed inside a Tokio runtime");
 
         assert_eq!(
             fs::read(resolved.get("awscc").unwrap().as_path()).unwrap(),
@@ -16785,7 +16805,7 @@ hosts = ["api.example.com"]
         resolve_single_config_with_http(
             &user_dirs,
             dir.path(),
-            &config,
+            &config.loading_projection(),
             &signed_registry_http(SIGNED_FIXTURE_BUNDLE, 200),
         )
         .unwrap();
@@ -16809,8 +16829,13 @@ hosts = ["api.example.com"]
             &shasum,
             r#"{"sequence":10000000,"valid_until":"2999-01-01T00:00:00Z","versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
-        let path = resolve_single_config_with_http(&user_dirs, dir.path(), &config, &unsigned_http)
-            .expect("manual entry deletion demonstrates why recovery must preserve ratchets");
+        let path = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &unsigned_http,
+        )
+        .expect("manual entry deletion demonstrates why recovery must preserve ratchets");
 
         assert_eq!(fs::read(path.as_path()).unwrap(), SIGNED_FIXTURE_ARTIFACT);
         assert_eq!(
@@ -16835,7 +16860,7 @@ hosts = ["api.example.com"]
             let path = resolve_single_config_with_http(
                 &user_dirs,
                 dir.path(),
-                &provider_config("carina-rs/aws", None),
+                &provider_config("carina-rs/aws", None).loading_projection(),
                 &http,
             )
             .unwrap_or_else(|error| {
@@ -16862,7 +16887,13 @@ hosts = ["api.example.com"]
             &shasum,
             r#"{"sequence":0,"versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
-        resolve_single_config_with_http(&user_dirs, dir.path(), &config, &baseline_http).unwrap();
+        resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &baseline_http,
+        )
+        .unwrap();
         assert_eq!(
             saved_registry_sequence_anchor(dir.path()),
             Some(RegistrySequenceAnchor::Established(0))
@@ -16873,8 +16904,13 @@ hosts = ["api.example.com"]
             r#"{{"sequence":{hostile_sequence},"versions":[{{"version":"0.5.0","protocols":["1"]}}]}}"#
         );
         let hostile_http = registry_http_with_listing(ARTIFACT, &shasum, &listing);
-        let error = resolve_single_config_with_http(&user_dirs, dir.path(), &config, &hostile_http)
-            .unwrap_err();
+        let error = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &hostile_http,
+        )
+        .unwrap_err();
 
         assert!(error.contains("sequence fast-forward"), "{error}");
         assert_eq!(
@@ -16924,8 +16960,13 @@ hosts = ["api.example.com"]
             )
             .json(REGISTRY_VERSIONS_URL, &hostile_listing);
 
-        let error = resolve_single_config_with_http(&user_dirs, dir.path(), &config, &hostile_http)
-            .unwrap_err();
+        let error = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &hostile_http,
+        )
+        .unwrap_err();
         assert_eq!(
             saved_registry_ratchets(dir.path()).sequence.value(),
             Some(hostile_sequence),
@@ -16945,8 +16986,13 @@ hosts = ["api.example.com"]
             &shasum,
             r#"{"sequence":42,"versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
-        let path = resolve_single_config_with_http(&user_dirs, dir.path(), &config, &honest_http)
-            .expect("an unpinned observation must not become a rollback floor");
+        let path = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &honest_http,
+        )
+        .expect("an unpinned observation must not become a rollback floor");
         assert_eq!(fs::read(path.as_path()).unwrap(), ARTIFACT);
         assert_eq!(
             saved_registry_sequence_anchor(dir.path()),
@@ -16993,16 +17039,33 @@ hosts = ["api.example.com"]
             )
             .json(REGISTRY_VERSIONS_URL, listing);
 
-        let error = resolve_single_config_with_http(&user_dirs, dir.path(), &config, &failed_http)
-            .unwrap_err();
+        let error = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &failed_http,
+        )
+        .unwrap_err();
         assert!(error.contains("unexpected test URL"), "{error}");
         assert_eq!(failed_http.request_count(REGISTRY_VERSIONS_URL), 2);
         assert!(saved_registry_ratchets(dir.path()).valid_until_present);
 
         let shasum = sha256_bytes(ARTIFACT);
         let successful_http = registry_http_with_listing(ARTIFACT, &shasum, listing);
-        resolve_single_config_with_http(&user_dirs, dir.path(), &config, &successful_http).unwrap();
-        resolve_single_config_with_http(&user_dirs, dir.path(), &config, &successful_http).unwrap();
+        resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &successful_http,
+        )
+        .unwrap();
+        resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &successful_http,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -17018,7 +17081,13 @@ hosts = ["api.example.com"]
             &shasum,
             r#"{"sequence":7,"versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
-        resolve_single_config_with_http(&user_dirs, dir.path(), &config, &baseline_http).unwrap();
+        resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &baseline_http,
+        )
+        .unwrap();
 
         let mut lock = load_lock_file_for_test(&lock_path).unwrap().unwrap();
         lock.prepare_registry_rebootstrap("carina-rs/aws")
@@ -17040,8 +17109,13 @@ hosts = ["api.example.com"]
                 REGISTRY_VERSIONS_URL,
                 r#"{"sequence":11,"versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
             );
-        let error = resolve_single_config_with_http(&user_dirs, dir.path(), &config, &failed_http)
-            .unwrap_err();
+        let error = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &failed_http,
+        )
+        .unwrap_err();
 
         assert!(error.contains("unexpected test URL"), "{error}");
         assert_eq!(
@@ -17067,7 +17141,13 @@ hosts = ["api.example.com"]
             &shasum,
             r#"{"sequence":10,"versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
-        resolve_single_config_with_http(&user_dirs, dir.path(), &config, &baseline_http).unwrap();
+        resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &baseline_http,
+        )
+        .unwrap();
 
         let accepted_sequence = 10 + MAX_SEQUENCE_FAST_FORWARD;
         let accepted_listing = format!(
@@ -17076,9 +17156,13 @@ hosts = ["api.example.com"]
         let hostile_shasum = sha256_bytes(b"hostile accepted observation");
         let accepted_http =
             registry_http_with_listing(ARTIFACT, &hostile_shasum, &accepted_listing);
-        let error =
-            resolve_single_config_with_http(&user_dirs, dir.path(), &config, &accepted_http)
-                .unwrap_err();
+        let error = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &accepted_http,
+        )
+        .unwrap_err();
         assert!(error.contains("shasum pin mismatch"), "{error}");
 
         for attempt in 1..=4 {
@@ -17088,9 +17172,13 @@ hosts = ["api.example.com"]
             );
             let hostile_http = registry_http_with_listing(ARTIFACT, &hostile_shasum, &listing);
 
-            let error =
-                resolve_single_config_with_http(&user_dirs, dir.path(), &config, &hostile_http)
-                    .unwrap_err();
+            let error = resolve_single_config_with_http(
+                &user_dirs,
+                dir.path(),
+                &config.loading_projection(),
+                &hostile_http,
+            )
+            .unwrap_err();
             assert!(
                 error.contains("sequence fast-forward"),
                 "attempt {attempt}: {error}"
@@ -17121,7 +17209,13 @@ hosts = ["api.example.com"]
             &shasum,
             r#"{"sequence":10,"versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
-        resolve_single_config_with_http(&user_dirs, dir.path(), &config, &baseline_http).unwrap();
+        resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &baseline_http,
+        )
+        .unwrap();
 
         let accepted_sequence = 10 + MAX_SEQUENCE_FAST_FORWARD;
         let first_listing = format!(
@@ -17129,8 +17223,13 @@ hosts = ["api.example.com"]
         );
         let hostile_shasum = sha256_bytes(b"hostile cumulative shasum");
         let first_http = registry_http_with_listing(ARTIFACT, &hostile_shasum, &first_listing);
-        let error = resolve_single_config_with_http(&user_dirs, dir.path(), &config, &first_http)
-            .unwrap_err();
+        let error = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &first_http,
+        )
+        .unwrap_err();
         assert!(error.contains("shasum pin mismatch"), "{error}");
         assert_eq!(
             saved_registry_ratchets(dir.path()).sequence.value(),
@@ -17148,8 +17247,13 @@ hosts = ["api.example.com"]
             r#"{{"sequence":{walked_sequence},"versions":[{{"version":"0.5.0","protocols":["1"]}}]}}"#
         );
         let second_http = registry_http_with_listing(ARTIFACT, &hostile_shasum, &second_listing);
-        let error = resolve_single_config_with_http(&user_dirs, dir.path(), &config, &second_http)
-            .unwrap_err();
+        let error = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &second_http,
+        )
+        .unwrap_err();
         assert!(error.contains("sequence fast-forward"), "{error}");
         assert_eq!(
             saved_registry_ratchets(dir.path()).sequence.value(),
@@ -17174,9 +17278,13 @@ hosts = ["api.example.com"]
             &shasum,
             r#"{"sequence":100,"valid_until":"2999-01-01T00:00:00Z","versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
-        let cached_path =
-            resolve_single_config_with_http(&user_dirs, dir.path(), &config, &baseline_http)
-                .unwrap();
+        let cached_path = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &baseline_http,
+        )
+        .unwrap();
         fs::remove_file(cached_path.as_path()).unwrap();
 
         let failed_http = registry_http_with_listing(
@@ -17185,8 +17293,13 @@ hosts = ["api.example.com"]
             r#"{"sequence":101,"valid_until":"2999-01-01T00:00:00Z","versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
 
-        let error = resolve_single_config_with_http(&user_dirs, dir.path(), &config, &failed_http)
-            .unwrap_err();
+        let error = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &failed_http,
+        )
+        .unwrap_err();
         assert!(error.contains("SHA256 mismatch"), "{error}");
         assert_eq!(
             saved_registry_ratchets(dir.path()).sequence.value(),
@@ -17204,9 +17317,13 @@ hosts = ["api.example.com"]
             &shasum,
             r#"{"sequence":99,"valid_until":"2999-01-01T00:00:00Z","versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
-        let error =
-            resolve_single_config_with_http(&user_dirs, dir.path(), &config, &rollback_http)
-                .unwrap_err();
+        let error = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &rollback_http,
+        )
+        .unwrap_err();
 
         assert!(error.contains("sequence rollback"), "{error}");
         assert!(error.contains("previous 100, got 99"), "{error}");
@@ -17222,15 +17339,26 @@ hosts = ["api.example.com"]
             REGISTRY_VERSIONS_URL,
             r#"{"sequence":100,"valid_until":"2999-01-01T00:00:00Z","versions":[{"version":"0.0.0-main.1","protocols":["1"]}]}"#,
         );
-        resolve_single_config_with_http(&user_dirs, dir.path(), &config, &baseline_http).unwrap();
+        resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &baseline_http,
+        )
+        .unwrap();
 
         let failed_http = signed_registry_http(b"bundle unavailable", 503).json(
             REGISTRY_VERSIONS_URL,
             r#"{"sequence":101,"valid_until":"2999-01-01T00:00:00Z","versions":[{"version":"0.0.0-main.1","protocols":["1"]}]}"#,
         );
 
-        let error = resolve_single_config_with_http(&user_dirs, dir.path(), &config, &failed_http)
-            .unwrap_err();
+        let error = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &failed_http,
+        )
+        .unwrap_err();
         assert!(error.contains("HTTP 503"), "{error}");
         assert_eq!(
             saved_registry_ratchets(dir.path()).sequence.value(),
@@ -17249,9 +17377,13 @@ hosts = ["api.example.com"]
             &shasum,
             r#"{"sequence":99,"valid_until":"2999-01-01T00:00:00Z","versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
-        let error =
-            resolve_single_config_with_http(&user_dirs, dir.path(), &config, &rollback_http)
-                .unwrap_err();
+        let error = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &rollback_http,
+        )
+        .unwrap_err();
 
         assert!(error.contains("sequence rollback"), "{error}");
         assert!(error.contains("previous 100, got 99"), "{error}");
@@ -17269,15 +17401,26 @@ hosts = ["api.example.com"]
             &shasum,
             r#"{"sequence":100,"valid_until":"2999-01-01T00:00:00Z","versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
-        resolve_single_config_with_http(&user_dirs, dir.path(), &config, &baseline_http).unwrap();
+        resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &baseline_http,
+        )
+        .unwrap();
 
         let hostile_sequence = 100 + MAX_SEQUENCE_FAST_FORWARD + 1;
         let hostile_listing = format!(
             r#"{{"sequence":{hostile_sequence},"valid_until":"2999-01-01T00:00:00Z","versions":[{{"version":"0.5.0","protocols":["1"]}}]}}"#
         );
         let hostile_http = registry_http_with_listing(ARTIFACT, &shasum, &hostile_listing);
-        let error = resolve_single_config_with_http(&user_dirs, dir.path(), &config, &hostile_http)
-            .unwrap_err();
+        let error = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &hostile_http,
+        )
+        .unwrap_err();
         assert!(error.contains("sequence fast-forward"), "{error}");
 
         let lock_path = dir.path().join("carina-providers.lock");
@@ -17295,7 +17438,13 @@ hosts = ["api.example.com"]
             &shasum,
             r#"{"sequence":101,"valid_until":"2999-01-01T00:00:00Z","versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
-        resolve_single_config_with_http(&user_dirs, dir.path(), &config, &legitimate_http).unwrap();
+        resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &legitimate_http,
+        )
+        .unwrap();
         let lock_file = load_lock_file_for_test(&lock_path).unwrap().unwrap();
         let registry = lock_file
             .find_by_source("carina-rs/aws")
@@ -17318,7 +17467,13 @@ hosts = ["api.example.com"]
             &shasum,
             r#"{"sequence":100,"versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
-        resolve_single_config_with_http(&user_dirs, dir.path(), &config, &baseline_http).unwrap();
+        resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &baseline_http,
+        )
+        .unwrap();
 
         let rollback_with_valid_until = registry_http_with_listing(
             ARTIFACT,
@@ -17328,7 +17483,7 @@ hosts = ["api.example.com"]
         let error = resolve_single_config_with_http(
             &user_dirs,
             dir.path(),
-            &config,
+            &config.loading_projection(),
             &rollback_with_valid_until,
         )
         .unwrap_err();
@@ -17356,7 +17511,7 @@ hosts = ["api.example.com"]
         resolve_single_config_with_http(
             &user_dirs,
             dir.path(),
-            &config,
+            &config.loading_projection(),
             &accepted_sequence_missing_valid_until,
         )
         .expect("the rejected listing must not install valid_until presence");
@@ -17391,7 +17546,7 @@ hosts = ["api.example.com"]
         let error = resolve_single_config_with_http(
             &user_dirs,
             dir.path(),
-            &provider_config("carina-rs/aws", None),
+            &provider_config("carina-rs/aws", None).loading_projection(),
             &initial_http,
         )
         .unwrap_err();
@@ -17409,7 +17564,7 @@ hosts = ["api.example.com"]
         let error = resolve_single_config_with_http(
             &user_dirs,
             dir.path(),
-            &provider_config("carina-rs/aws", None),
+            &provider_config("carina-rs/aws", None).loading_projection(),
             &missing_http,
         )
         .unwrap_err();
@@ -17435,7 +17590,7 @@ hosts = ["api.example.com"]
         let error = resolve_single_config_with_http(
             &user_dirs,
             dir.path(),
-            &provider_config("carina-rs/aws", None),
+            &provider_config("carina-rs/aws", None).loading_projection(),
             &malformed_http,
         )
         .unwrap_err();
@@ -17468,9 +17623,13 @@ hosts = ["api.example.com"]
             r#"{"valid_until":"not-a-timestamp","versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
 
-        let error =
-            resolve_single_config_with_http(&user_dirs, dir.path(), &config, &malformed_http)
-                .unwrap_err();
+        let error = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &malformed_http,
+        )
+        .unwrap_err();
         assert!(
             error.contains("Invalid registry valid_until timestamp"),
             "{error}"
@@ -17481,8 +17640,13 @@ hosts = ["api.example.com"]
             &shasum,
             r#"{"versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
-        let path = resolve_single_config_with_http(&user_dirs, dir.path(), &config, &honest_http)
-            .expect("the malformed timestamp must not poison the next listing");
+        let path = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &honest_http,
+        )
+        .expect("the malformed timestamp must not poison the next listing");
         assert_eq!(fs::read(path.as_path()).unwrap(), ARTIFACT);
     }
 
@@ -17501,7 +17665,7 @@ hosts = ["api.example.com"]
         let error = resolve_single_config_with_http(
             &user_dirs,
             dir.path(),
-            &provider_config("carina-rs/aws", None),
+            &provider_config("carina-rs/aws", None).loading_projection(),
             &expired_http,
         )
         .unwrap_err();
@@ -17519,7 +17683,7 @@ hosts = ["api.example.com"]
         resolve_single_config_with_http(
             &user_dirs,
             dir.path(),
-            &provider_config("carina-rs/aws", None),
+            &provider_config("carina-rs/aws", None).loading_projection(),
             &honest_http,
         )
         .expect("the expired listing must not poison an honest listing without valid_until");
@@ -17544,7 +17708,7 @@ hosts = ["api.example.com"]
         let error = resolve_single_config_with_http(
             &user_dirs,
             dir.path(),
-            &provider_config("carina-rs/aws", None),
+            &provider_config("carina-rs/aws", None).loading_projection(),
             &initial_http,
         )
         .unwrap_err();
@@ -17562,7 +17726,7 @@ hosts = ["api.example.com"]
         let error = resolve_single_config_with_http(
             &user_dirs,
             dir.path(),
-            &provider_config("carina-rs/aws", None),
+            &provider_config("carina-rs/aws", None).loading_projection(),
             &missing_http,
         )
         .unwrap_err();
@@ -17588,7 +17752,13 @@ hosts = ["api.example.com"]
             &shasum,
             r#"{"sequence":10,"versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
-        resolve_single_config_with_http(&user_dirs, dir.path(), &config, &baseline_http).unwrap();
+        resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &baseline_http,
+        )
+        .unwrap();
 
         let hostile_shasum = sha256_bytes(b"hostile transparency-log shasum");
         let hostile_download = format!(
@@ -17600,8 +17770,13 @@ hosts = ["api.example.com"]
             r#"{"sequence":11,"versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         )
         .json(REGISTRY_DOWNLOAD_URL, &hostile_download);
-        let error = resolve_single_config_with_http(&user_dirs, dir.path(), &config, &hostile_http)
-            .unwrap_err();
+        let error = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &hostile_http,
+        )
+        .unwrap_err();
         assert!(error.contains("shasum pin mismatch"), "{error}");
         let ratchets = saved_registry_ratchets(dir.path());
         assert_eq!(ratchets.sequence.value(), Some(11));
@@ -17615,8 +17790,13 @@ hosts = ["api.example.com"]
             &shasum,
             r#"{"sequence":11,"versions":[{"version":"0.5.0","protocols":["1"]}]}"#,
         );
-        let path = resolve_single_config_with_http(&user_dirs, dir.path(), &config, &honest_http)
-            .expect("the rejected download response must not poison the honest registry");
+        let path = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &honest_http,
+        )
+        .expect("the rejected download response must not poison the honest registry");
         assert_eq!(fs::read(path.as_path()).unwrap(), ARTIFACT);
     }
 
@@ -17760,7 +17940,7 @@ hosts = ["api.example.com"]
             let path = resolve_single_config_with_http(
                 &user_dirs,
                 dir.path(),
-                &provider_config("carina-rs/aws", None),
+                &provider_config("carina-rs/aws", None).loading_projection(),
                 &http,
             )
             .unwrap();
@@ -18073,7 +18253,7 @@ hosts = ["api.example.com"]
         config.name = "aws".into();
         let installed = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
         let loader_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -19518,7 +19698,7 @@ transparency_log_present = false
             )
             .bytes("https://downloads.example.test/aws-main.wasm", body)
             .downloadable_bytes("https://downloads.example.test/aws-main.wasm", body);
-        let config = ProviderConfig {
+        let config = ProviderConfig::<carina_core::resource::NoPlaceholder> {
             name: "aws".into(),
             source: Some("carina-rs/aws".parse().unwrap()),
             version: None,
@@ -19529,7 +19709,13 @@ transparency_log_present = false
             binding: None,
         };
 
-        let path = resolve_single_config_with_http(&user_dirs, dir.path(), &config, &http).unwrap();
+        let path = resolve_single_config_with_http(
+            &user_dirs,
+            dir.path(),
+            &config.loading_projection(),
+            &http,
+        )
+        .unwrap();
 
         assert_eq!(fs::read(path.as_path()).unwrap(), body);
         assert!(http.was_requested("/.well-known/carina.json"));
@@ -19603,7 +19789,7 @@ transparency_log_present = false
             )
             .bytes("https://downloads.example.test/aws-main-10.wasm", new_body)
             .downloadable_bytes("https://downloads.example.test/aws-main-10.wasm", new_body);
-        let config = ProviderConfig {
+        let config = ProviderConfig::<carina_core::resource::NoPlaceholder> {
             name: "aws".into(),
             source: Some("carina-rs/aws".parse().unwrap()),
             version: None,
@@ -19614,9 +19800,14 @@ transparency_log_present = false
             binding: None,
         };
 
-        let resolved =
-            resolve_all_with_http(&user_dirs, dir.path(), &[config], LockMode::Upgrade, &http)
-                .unwrap();
+        let resolved = resolve_all_with_http(
+            &user_dirs,
+            dir.path(),
+            &loading_configs(&[config]),
+            LockMode::Upgrade,
+            &http,
+        )
+        .unwrap();
 
         assert_eq!(
             fs::read(resolved.get("aws").unwrap().as_path()).unwrap(),
@@ -19686,7 +19877,7 @@ transparency_log_present = false
             )
             .bytes("https://downloads.example.test/aws-main-1.wasm", body)
             .downloadable_bytes("https://downloads.example.test/aws-main-1.wasm", body);
-            let config = ProviderConfig {
+            let config = ProviderConfig::<carina_core::resource::NoPlaceholder> {
                 name: "aws".into(),
                 source: Some("carina-rs/aws".parse().unwrap()),
                 version: None,
@@ -19697,8 +19888,14 @@ transparency_log_present = false
                 binding: None,
             };
 
-            let resolved =
-                resolve_all_with_http(&user_dirs, dir.path(), &[config], mode, &http).unwrap();
+            let resolved = resolve_all_with_http(
+                &user_dirs,
+                dir.path(),
+                &loading_configs(&[config]),
+                mode,
+                &http,
+            )
+            .unwrap();
 
             assert_eq!(
                 fs::read(resolved.get("aws").unwrap().as_path()).unwrap(),
@@ -19764,7 +19961,7 @@ transparency_log_present = false
                 "https://downloads.example.test/replacement.wasm",
                 replacement_body,
             );
-        let config = ProviderConfig {
+        let config = ProviderConfig::<carina_core::resource::NoPlaceholder> {
             name: "aws".into(),
             source: Some("carina-rs/aws".parse().unwrap()),
             version: None,
@@ -19775,9 +19972,14 @@ transparency_log_present = false
             binding: None,
         };
 
-        let error =
-            resolve_all_with_http(&user_dirs, dir.path(), &[config], LockMode::Normal, &http)
-                .expect_err("the locked version's registry shasum must remain pinned");
+        let error = resolve_all_with_http(
+            &user_dirs,
+            dir.path(),
+            &loading_configs(&[config]),
+            LockMode::Normal,
+            &http,
+        )
+        .expect_err("the locked version's registry shasum must remain pinned");
 
         assert!(error.contains("registry shasum pin mismatch"), "{error}");
         assert!(error.contains(&locked_shasum), "{error}");
@@ -19833,7 +20035,7 @@ transparency_log_present = false
             )
             .bytes("https://downloads.example.test/aws-main-1.wasm", body)
             .downloadable_bytes("https://downloads.example.test/aws-main-1.wasm", body);
-        let config = ProviderConfig {
+        let config = ProviderConfig::<carina_core::resource::NoPlaceholder> {
             name: "aws".into(),
             source: Some("carina-rs/aws".parse().unwrap()),
             version: None,
@@ -19844,9 +20046,14 @@ transparency_log_present = false
             binding: None,
         };
 
-        let error =
-            resolve_all_with_http(&user_dirs, dir.path(), &[config], LockMode::Upgrade, &http)
-                .expect_err("an unsigned branch response must return the highest listed build");
+        let error = resolve_all_with_http(
+            &user_dirs,
+            dir.path(),
+            &loading_configs(&[config]),
+            LockMode::Upgrade,
+            &http,
+        )
+        .expect_err("an unsigned branch response must return the highest listed build");
 
         assert!(error.contains("highest listed build"), "{error}");
         assert!(http.was_requested("/revisions/main/download"));
@@ -20444,7 +20651,7 @@ transparency_log_present = false
 
             let found_path = find_installed_provider(
                 &carina_core::paths::ResolvedPath::new(dir.path()).unwrap(),
-                &provider_config(requested_source, None),
+                &provider_config(requested_source, None).loading_projection(),
             )
             .unwrap();
 
@@ -20493,7 +20700,7 @@ transparency_log_present = false
             let resolved_path = resolve_single_config_with_http(
                 &user_dirs,
                 dir.path(),
-                &versioned_config(requested_source, "~0.5.0"),
+                &versioned_config(requested_source, "~0.5.0").loading_projection(),
                 &http,
             )
             .unwrap();
@@ -20545,7 +20752,7 @@ transparency_log_present = false
             let resolved = resolve_all_with_http(
                 &user_dirs,
                 dir.path(),
-                &[versioned_config(requested_source, "~0.5.0")],
+                &loading_configs(&[versioned_config(requested_source, "~0.5.0")]),
                 LockMode::Normal,
                 &http,
             )
@@ -20867,7 +21074,7 @@ transparency_log_present = false
         let resolved = resolve_all_with_github_in(
             &user_dirs,
             project.path(),
-            &[versioned_config(source, "^0.1")],
+            &loading_configs(&[versioned_config(source, "^0.1")]),
             LockMode::Normal,
             &FixtureRegistryHttp::default(),
             &github,
@@ -20985,7 +21192,7 @@ transparency_log_present = false
         let resolved = resolve_all_with_github(
             &user_dirs,
             project.path(),
-            &[versioned_config(source, "^0.1")],
+            &loading_configs(&[versioned_config(source, "^0.1")]),
             LockMode::Normal,
             &FixtureRegistryHttp::default(),
             &github,
@@ -21014,7 +21221,7 @@ transparency_log_present = false
             let error = resolve_all_with_github(
                 &user_dirs,
                 project.path(),
-                &[provider_config(source, Some(revision))],
+                &loading_configs(&[provider_config(source, Some(revision))]),
                 LockMode::Normal,
                 &FixtureRegistryHttp::default(),
                 &github,
@@ -21069,7 +21276,7 @@ transparency_log_present = false
         resolve_all_with_github_in(
             &user_dirs,
             project.path(),
-            &[versioned_config(source, "^0.1")],
+            &loading_configs(&[versioned_config(source, "^0.1")]),
             LockMode::Normal,
             &FixtureRegistryHttp::default(),
             &github,
@@ -21138,7 +21345,7 @@ transparency_log_present = false
         super::resolve_all_with_http(
             &user_dirs,
             &install_lock,
-            &[provider_config(source, None)],
+            &[provider_config(source, None).loading_projection()],
             LockMode::Normal,
             &FixtureRegistryHttp::default(),
             &github,
@@ -21170,7 +21377,7 @@ transparency_log_present = false
         let resolved = resolve_all_with_github_in(
             &user_dirs,
             project.path(),
-            &[provider_config(source, None)],
+            &loading_configs(&[provider_config(source, None)]),
             LockMode::Normal,
             &FixtureRegistryHttp::default(),
             &github,
@@ -21226,7 +21433,7 @@ transparency_log_present = false
         let resolved = resolve_all_with_github_in(
             &user_dirs,
             project.path(),
-            &[versioned_config(source, "^0.1")],
+            &loading_configs(&[versioned_config(source, "^0.1")]),
             LockMode::Normal,
             &FixtureRegistryHttp::default(),
             &github,
@@ -21293,7 +21500,7 @@ transparency_log_present = false
         resolve_all_with_github_in(
             &user_dirs,
             project.path(),
-            &[versioned_config(source, "^1")],
+            &loading_configs(&[versioned_config(source, "^1")]),
             LockMode::Upgrade,
             &FixtureRegistryHttp::default(),
             &github,
@@ -21361,7 +21568,7 @@ transparency_log_present = false
         let error = resolve_all_with_github_in(
             &user_dirs,
             project.path(),
-            &[versioned_config(source, "^0.1")],
+            &loading_configs(&[versioned_config(source, "^0.1")]),
             LockMode::Upgrade,
             &FixtureRegistryHttp::default(),
             &github,
@@ -21427,7 +21634,7 @@ transparency_log_present = false
         let error = resolve_all_with_http(
             &user_dirs,
             project.path(),
-            &[provider_config(source, None)],
+            &loading_configs(&[provider_config(source, None)]),
             LockMode::Normal,
             &FakeRegistryHttp::default(),
         )
@@ -21461,7 +21668,7 @@ transparency_log_present = false
         let rerun = resolve_all_with_github(
             &user_dirs,
             project.path(),
-            &[provider_config(source, None)],
+            &loading_configs(&[provider_config(source, None)]),
             LockMode::Normal,
             &FixtureRegistryHttp::default(),
             &github,
@@ -21506,7 +21713,7 @@ transparency_log_present = false
         config.name = "aws".into();
         let installed = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
         let class = block_on(installed.load_with(
@@ -21682,7 +21889,7 @@ transparency_log_present = false
         let error = resolve_all_with_github(
             &user_dirs,
             project.path(),
-            &[config],
+            &loading_configs(&[config]),
             LockMode::Normal,
             &FixtureRegistryHttp::default(),
             &github,
@@ -21830,7 +22037,7 @@ transparency_log_present = false
         let resolved = resolve_all_with_github_in(
             &user_dirs,
             project.path(),
-            &[provider_config(source, None)],
+            &loading_configs(&[provider_config(source, None)]),
             LockMode::Normal,
             &FixtureRegistryHttp::default(),
             &github,
@@ -22106,7 +22313,7 @@ transparency_log_present = false
         let config = provider_config(source, Some("main"));
         let err = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(base).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .expect_err("missing local .carina/ must not be masked by a global-cache hit");
         assert!(err.to_string().contains("carina init"), "got: {err}");
@@ -22137,7 +22344,7 @@ transparency_log_present = false
         let config = provider_config(source, None);
         let err = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(base).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .expect_err("missing local .carina/ must not be masked by a global-cache hit");
         assert!(err.to_string().contains("carina init"), "got: {err}");
@@ -22173,7 +22380,7 @@ transparency_log_present = false
 
         let fingerprint = provider_artifact_fingerprint(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &provider_config(source, None),
+            &provider_config(source, None).loading_projection(),
         );
         assert!(
             fingerprint.artifact.is_some(),
@@ -22185,7 +22392,7 @@ transparency_log_present = false
         );
         let error = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &provider_config(source, None),
+            &provider_config(source, None).loading_projection(),
         )
         .expect_err("the runtime loader must verify lock-controlled provider bytes");
 
@@ -22213,7 +22420,7 @@ transparency_log_present = false
         assert!(
             provider_artifact_fingerprint(
                 &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-                &provider_config(&format!("file://{}", wasm.display()), None)
+                &provider_config(&format!("file://{}", wasm.display()), None).loading_projection()
             )
             .artifact
             .is_some()
@@ -22222,6 +22429,7 @@ transparency_log_present = false
             provider_artifact_fingerprint(
                 &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
                 &provider_config(&format!("file://{}", native.display()), None)
+                    .loading_projection()
             )
             .artifact
             .is_none()
@@ -22230,7 +22438,7 @@ transparency_log_present = false
         assert!(
             provider_artifact_fingerprint(
                 &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-                &provider_config(&format!("file://{}", wasm.display()), None)
+                &provider_config(&format!("file://{}", wasm.display()), None).loading_projection()
             )
             .artifact
             .is_none()
@@ -22321,7 +22529,8 @@ transparency_log_present = false
                 });
                 lock.save(&provider_lock_path(&directory)).unwrap();
 
-                let installed = find_installed_provider(&project, &config).unwrap();
+                let installed =
+                    find_installed_provider(&project, &config.loading_projection()).unwrap();
                 assert_eq!(installed.artifact_bytes().as_bytes(), bytes);
                 assert_eq!(installed.path().as_path(), artifact.as_path());
                 assert_eq!(
@@ -22394,10 +22603,10 @@ transparency_log_present = false
         lock.save(&provider_lock_path(&directory)).unwrap();
         let config = provider_config(source, None);
 
-        let installed = find_installed_provider(&project, &config)
+        let installed = find_installed_provider(&project, &config.loading_projection())
             .expect("a complete cache locator must not be joined to infra again");
         assert_eq!(installed.path().as_path(), artifact.as_path());
-        let fingerprint = provider_artifact_fingerprint(&project, &config);
+        let fingerprint = provider_artifact_fingerprint(&project, &config.loading_projection());
         assert!(
             fingerprint.artifact.is_some(),
             "drift polling must inspect the same artifact"
@@ -22435,7 +22644,7 @@ transparency_log_present = false
 
         let installed = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &provider_config(source, None),
+            &provider_config(source, None).loading_projection(),
         )
         .expect("the lock-matching provider should be loadable");
 
@@ -22486,7 +22695,7 @@ transparency_log_present = false
 
         let installed = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &provider_config(source, None),
+            &provider_config(source, None).loading_projection(),
         )
         .expect("the lock-matching provider should be loadable");
         fs::write(&wasm_path, swapped_bytes).unwrap();
@@ -22528,7 +22737,7 @@ transparency_log_present = false
 
         let installed = find_file_provider_source(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .expect("the file provider should be loadable at lookup");
         fs::write(&source_path, swapped_bytes).unwrap();
@@ -22557,7 +22766,7 @@ transparency_log_present = false
         fs::write(&source, b"owned provider bytes").unwrap();
         let project = ResolvedPath::new(directory.path()).unwrap();
         let config = provider_config(&format!("file://{}", source.display()), None);
-        let installed = find_file_provider_source(&project, &config).unwrap();
+        let installed = find_file_provider_source(&project, &config.loading_projection()).unwrap();
         let grants =
             TrustedLocalGrants::parse(&[format!("{}=aws", source.display())], None).unwrap();
         let mut notices = Vec::<ProviderLoadNotice>::new();
@@ -22599,7 +22808,7 @@ transparency_log_present = false
         resolve_all(
             &user_dirs,
             &install_lock,
-            std::slice::from_ref(&config),
+            &loading_configs(std::slice::from_ref(&config)),
             LockMode::Normal,
             &mut |_| {},
         )
@@ -22610,7 +22819,7 @@ transparency_log_present = false
         fs::rename(&rebuilt_path, &source_path).unwrap();
         let installed = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
         let loaded = installed
@@ -22644,7 +22853,7 @@ transparency_log_present = false
         resolve_all(
             &user_dirs,
             &install_lock,
-            std::slice::from_ref(&config),
+            &loading_configs(std::slice::from_ref(&config)),
             LockMode::Normal,
             &mut |_| {},
         )
@@ -22655,7 +22864,7 @@ transparency_log_present = false
         fs::rename(replacement, &source_path).unwrap();
         let installed = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
         let grants =
@@ -22689,7 +22898,7 @@ transparency_log_present = false
         let config = provider_config(&format!("file://{}", source_path.display()), None);
         let installed = find_file_provider_source(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
         fs::write(&source_path, b"different bytes after lookup").unwrap();
@@ -22791,9 +23000,14 @@ transparency_log_present = false
                         .unwrap();
                 }
 
-                let installed =
-                    installed_provider_from_resolved(&guard, &config, source, &artifact, &lock)
-                        .unwrap();
+                let installed = installed_provider_from_resolved(
+                    &guard,
+                    &config.loading_projection(),
+                    source,
+                    &artifact,
+                    &lock,
+                )
+                .unwrap();
 
                 assert_eq!(
                     installed.artifact_bytes().as_bytes(),
@@ -22915,8 +23129,9 @@ transparency_log_present = false
         fs::write(&source, b"replacement provider").unwrap();
 
         assert!(LockFile::load(&pinned).unwrap().is_none());
-        validate_lock_constraints(&pinned, std::slice::from_ref(&config)).unwrap();
-        let installed = find_installed_provider(&pinned, &config).unwrap();
+        validate_lock_constraints(&pinned, &loading_configs(std::slice::from_ref(&config)))
+            .unwrap();
+        let installed = find_installed_provider(&pinned, &config.loading_projection()).unwrap();
         let load = installed
             .load_with(&user_dirs, &grants, &mut |_| {}, |verified| async {
                 Ok::<_, std::convert::Infallible>(verified)
@@ -22939,7 +23154,7 @@ transparency_log_present = false
         let config = provider_config(&format!("file://{}", source_path.display()), None);
         let installed = find_file_provider_source(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
         let grants =
@@ -22971,7 +23186,7 @@ transparency_log_present = false
         let config = provider_config(&format!("file://{}", source_path.display()), None);
         let installed = find_file_provider_source(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
 
@@ -23072,7 +23287,7 @@ transparency_log_present = false
         let config = provider_config(&format!("file://{}", source_path.display()), None);
         let installed = find_file_provider_source(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
         let grants =
@@ -23116,7 +23331,7 @@ transparency_log_present = false
         let config = provider_config(&format!("file://{}", link.display()), None);
         let installed = find_file_provider_source(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
         let grants =
@@ -23152,7 +23367,7 @@ transparency_log_present = false
         let config = provider_config(&format!("file://./{}", relative_source.display()), None);
         let installed = find_file_provider_source(
             &carina_core::paths::ResolvedPath::new(relative_root.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
         let grants =
@@ -23219,7 +23434,7 @@ transparency_log_present = false
         config.name = "foo".into();
         let installed = find_file_provider_source(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
         let grants =
@@ -23278,7 +23493,7 @@ transparency_log_present = false
         lock.save(&provider_lock_path(project.path())).unwrap();
         let installed = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &provider_config(source, None),
+            &provider_config(source, None).loading_projection(),
         )
         .unwrap();
         let loader_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -23334,7 +23549,7 @@ transparency_log_present = false
         config.name = "aws".into();
         let installed = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
         let loader_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -23411,7 +23626,7 @@ transparency_log_present = false
         config.name = "aws".into();
         let installed = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
         let loader_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -23492,7 +23707,7 @@ transparency_log_present = false
         config.name = "aws".into();
         let installed = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
         let loader_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -23565,7 +23780,7 @@ transparency_log_present = false
         config.name = "aws".into();
         let installed = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
         let loader_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -23628,7 +23843,7 @@ transparency_log_present = false
         config.name = "aws".into();
         let installed = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
         let loader_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -23687,7 +23902,7 @@ transparency_log_present = false
         config.name = "widget".into();
         let installed = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config,
+            &config.loading_projection(),
         )
         .unwrap();
 
@@ -23726,7 +23941,7 @@ transparency_log_present = false
 
         let error = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(base).unwrap(),
-            &provider_config(source, None),
+            &provider_config(source, None).loading_projection(),
         )
         .expect_err("a stale native cache entry must not count as an installed provider");
 
@@ -23748,7 +23963,7 @@ transparency_log_present = false
 
         let error = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(base).unwrap(),
-            &provider_config(source, Some(revision)),
+            &provider_config(source, Some(revision)).loading_projection(),
         )
         .expect_err("the locked revision artifact was deliberately not installed");
         let rendered = error.to_string();
@@ -23822,7 +24037,7 @@ transparency_log_present = false
 
         let error = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(base).unwrap(),
-            &provider_config(source, None),
+            &provider_config(source, None).loading_projection(),
         )
         .expect_err("the locked version artifact was deliberately not installed");
         let rendered = error.to_string();
@@ -23917,7 +24132,7 @@ transparency_log_present = false
         assert_eq!(
             find_installed_provider(
                 &carina_core::paths::ResolvedPath::new(base).unwrap(),
-                &config
+                &config.loading_projection()
             )
             .unwrap()
             .path()
@@ -23950,7 +24165,7 @@ transparency_log_present = false
 
         let installed = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(base).unwrap(),
-            &provider_config(source, Some(revision)),
+            &provider_config(source, Some(revision)).loading_projection(),
         )
         .expect("revision provider should resolve");
         assert_eq!(installed.path().as_path(), wasm_path.as_path());
@@ -24019,7 +24234,7 @@ transparency_log_present = false
 
         let installed = find_installed_provider(
             &carina_core::paths::ResolvedPath::new(base).unwrap(),
-            &provider_config(&source, None),
+            &provider_config(&source, None).loading_projection(),
         )
         .expect("file provider should resolve");
         assert_eq!(installed.path().as_path(), installed_path);
@@ -24037,7 +24252,7 @@ transparency_log_present = false
     // --- Issue #2026: lock vs .crn mismatch must error without --upgrade ---
 
     fn versioned_config(source: &str, constraint: &str) -> ProviderConfig {
-        ProviderConfig {
+        ProviderConfig::<carina_core::resource::NoPlaceholder> {
             name: "awscc".into(),
             source: Some(source.parse().unwrap()),
             version: Some(
@@ -24060,7 +24275,7 @@ transparency_log_present = false
         let cfg = versioned_config(SRC, "~0.6.0");
 
         let err = super::check_lock_mismatch(
-            &[cfg],
+            &[cfg.loading_projection()],
             &lock,
             LockMode::Normal,
             &carina_core::paths::ResolvedPath::new(Path::new("infra/foo")).unwrap(),
@@ -24083,7 +24298,7 @@ transparency_log_present = false
         lock.upsert(github_release_entry(SRC, "0.5.2"));
         let cfg = provider_config(SRC, Some("main"));
 
-        let err = check_lock_mismatch(&[cfg], &lock, LockMode::Normal)
+        let err = check_lock_mismatch(&loading_configs(&[cfg]), &lock, LockMode::Normal)
             .expect_err(".crn revision vs lock version must error");
         assert!(err.to_string().contains("awscc"), "{err}");
         assert!(err.to_string().contains("revision"), "{err}");
@@ -24107,7 +24322,7 @@ transparency_log_present = false
         });
         let cfg = provider_config(source, Some("main"));
 
-        assert!(check_lock_mismatch(&[cfg], &lock, LockMode::Normal).is_ok());
+        assert!(check_lock_mismatch(&loading_configs(&[cfg]), &lock, LockMode::Normal).is_ok());
     }
 
     #[test]
@@ -24126,7 +24341,7 @@ transparency_log_present = false
         });
         let cfg = provider_config(source, Some("main"));
 
-        let err = check_lock_mismatch(&[cfg], &lock, LockMode::Normal)
+        let err = check_lock_mismatch(&loading_configs(&[cfg]), &lock, LockMode::Normal)
             .expect_err(".crn registry revision changed vs lock — must error");
         assert!(err.to_string().contains("revision = 'dev'"), "{err}");
         assert!(err.to_string().contains("revision = 'main'"), "{err}");
@@ -24148,7 +24363,7 @@ transparency_log_present = false
         });
         let cfg = provider_config(source, None);
 
-        let err = check_lock_mismatch(&[cfg], &lock, LockMode::Normal)
+        let err = check_lock_mismatch(&loading_configs(&[cfg]), &lock, LockMode::Normal)
             .expect_err(".crn dropped registry revision but lock still has one - must error");
         assert!(err.to_string().contains("aws"), "{err}");
         assert!(err.to_string().contains("revision = 'main'"), "{err}");
@@ -24167,7 +24382,7 @@ transparency_log_present = false
         lock.upsert(version_entry(source, "0.5.0"));
         let cfg = provider_config(source, None);
 
-        assert!(check_lock_mismatch(&[cfg], &lock, LockMode::Normal).is_ok());
+        assert!(check_lock_mismatch(&loading_configs(&[cfg]), &lock, LockMode::Normal).is_ok());
     }
 
     #[test]
@@ -24176,7 +24391,7 @@ transparency_log_present = false
         lock.upsert(revision_entry(SRC, "main", TEST_COMMIT_SHA));
         let cfg = versioned_config(SRC, "~0.5.0");
 
-        let err = check_lock_mismatch(&[cfg], &lock, LockMode::Normal)
+        let err = check_lock_mismatch(&loading_configs(&[cfg]), &lock, LockMode::Normal)
             .expect_err(".crn version vs lock revision must error");
         assert!(err.to_string().contains("awscc"), "{err}");
         assert!(err.to_string().contains("--upgrade"), "{err}");
@@ -24188,7 +24403,7 @@ transparency_log_present = false
         lock.upsert(revision_entry(SRC, "main", TEST_COMMIT_SHA));
         let cfg = provider_config(SRC, Some("develop"));
 
-        let err = check_lock_mismatch(&[cfg], &lock, LockMode::Normal)
+        let err = check_lock_mismatch(&loading_configs(&[cfg]), &lock, LockMode::Normal)
             .expect_err(".crn revision changed vs lock — must error");
         assert!(err.to_string().contains("awscc"), "{err}");
         assert!(err.to_string().contains("main"), "{err}");
@@ -24202,7 +24417,7 @@ transparency_log_present = false
     fn check_mismatch_allows_new_provider_in_normal_mode() {
         let lock = LockFile::default();
         let cfg = provider_config(SRC, Some("main"));
-        assert!(check_lock_mismatch(&[cfg], &lock, LockMode::Normal).is_ok());
+        assert!(check_lock_mismatch(&loading_configs(&[cfg]), &lock, LockMode::Normal).is_ok());
     }
 
     /// In `--locked` mode, a provider missing from the lock is an error (the
@@ -24212,7 +24427,7 @@ transparency_log_present = false
         let lock = LockFile::default();
         let cfg = provider_config(SRC, Some("main"));
 
-        let err = check_lock_mismatch(&[cfg], &lock, LockMode::Locked)
+        let err = check_lock_mismatch(&loading_configs(&[cfg]), &lock, LockMode::Locked)
             .expect_err("--locked must error when a provider is missing from the lock");
         assert!(err.to_string().contains("awscc"), "{err}");
         assert!(err.to_string().contains("locked"), "{err}");
@@ -24225,7 +24440,7 @@ transparency_log_present = false
         lock.upsert(github_release_entry(SRC, "0.5.2"));
         let cfg = versioned_config(SRC, "~0.5.0");
 
-        assert!(check_lock_mismatch(&[cfg], &lock, LockMode::Normal).is_ok());
+        assert!(check_lock_mismatch(&loading_configs(&[cfg]), &lock, LockMode::Normal).is_ok());
     }
 
     #[test]
@@ -24234,7 +24449,7 @@ transparency_log_present = false
         lock.upsert(revision_entry(SRC, "main", TEST_COMMIT_SHA));
         let cfg = provider_config(SRC, Some("main"));
 
-        assert!(check_lock_mismatch(&[cfg], &lock, LockMode::Normal).is_ok());
+        assert!(check_lock_mismatch(&loading_configs(&[cfg]), &lock, LockMode::Normal).is_ok());
     }
 
     /// .crn without a version constraint and lock with a pinned version is OK
@@ -24245,7 +24460,7 @@ transparency_log_present = false
         lock.upsert(github_release_entry(SRC, "0.5.2"));
         let cfg = provider_config(SRC, None);
 
-        assert!(check_lock_mismatch(&[cfg], &lock, LockMode::Normal).is_ok());
+        assert!(check_lock_mismatch(&loading_configs(&[cfg]), &lock, LockMode::Normal).is_ok());
     }
 
     /// .crn without revision but lock in revision mode is a mismatch — the
@@ -24257,7 +24472,7 @@ transparency_log_present = false
         lock.upsert(revision_entry(SRC, "main", TEST_COMMIT_SHA));
         let cfg = provider_config(SRC, None); // no revision, no version
 
-        let err = check_lock_mismatch(&[cfg], &lock, LockMode::Normal)
+        let err = check_lock_mismatch(&loading_configs(&[cfg]), &lock, LockMode::Normal)
             .expect_err(".crn lost its revision but lock still has one — must error");
         assert!(err.to_string().contains("awscc"), "{err}");
         assert!(err.to_string().contains("main"), "{err}");
@@ -24289,7 +24504,7 @@ transparency_log_present = false
         let err = resolve_all(
             &user_dirs,
             &install_lock,
-            &providers,
+            &loading_configs(&providers),
             LockMode::Normal,
             &mut |_| {},
         )
@@ -24313,7 +24528,7 @@ transparency_log_present = false
             sha256: "abc".into(),
             registry: None,
         });
-        let cfg = ProviderConfig {
+        let cfg = ProviderConfig::<carina_core::resource::NoPlaceholder> {
             name: "test".into(),
             source: Some("file:///tmp/provider.wasm".parse().unwrap()),
             version: None,
@@ -24323,6 +24538,6 @@ transparency_log_present = false
             attributes: Default::default(),
             default_tags: Default::default(),
         };
-        assert!(check_lock_mismatch(&[cfg], &lock, LockMode::Normal).is_ok());
+        assert!(check_lock_mismatch(&loading_configs(&[cfg]), &lock, LockMode::Normal).is_ok());
     }
 }

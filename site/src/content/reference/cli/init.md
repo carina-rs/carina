@@ -2,9 +2,13 @@
 title: init
 ---
 
-Resolve and download the provider plugins declared in `providers.crn`. Carina caches WASM plugin binaries locally and writes a lock file so subsequent runs use the same versions.
+Resolve and download the provider plugins declared in the directory's `.crn` files. Carina caches WASM plugin binaries locally and writes a lock file so subsequent runs use the same versions.
 
 `init` also owns the backend lock (`carina-backend.lock`). It records which backend the directory was last initialized against, and is the single command that migrates state when the configured backend changes.
+
+`init` checks the syntax of every immediate `.crn` file and reads provider loading attributes (`source`, `version`, and `revision`) as string literals. It evaluates backend attributes and the lets and functions they reference, including sibling files. As in `validate`, a function body or parameter default sees only its parameters, its own local lets and other functions, not top-level lets. Ordinary provider attributes, resource values, exports, module arguments, and unrelated lets and functions are left unevaluated. Module directories and upstream state are not loaded.
+
+Backend values must be public and known before apply. References to resources, reads, upstream exports, module outputs, or named provider instances are rejected before provider resolution or lock creation. Duplicate declarations and forbidden `secret()`/`decrypt()` positions are checked throughout the backend's syntactic reference closure, including unselected branches and optional function defaults. Direct `secret()`/`decrypt()` calls in provider or backend configuration are also rejected.
 
 ## Usage
 

@@ -1197,7 +1197,7 @@ fn load_artifacts(
     }
     let (factories, errors) = super::build_schema_only_factories_from_providers(
         runtime,
-        &effective,
+        &super::provider_loading_configs(&effective),
         &base,
         &mut ProviderNoticeSink::new(|_| {}),
     )?;

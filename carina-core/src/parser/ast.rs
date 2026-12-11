@@ -2018,6 +2018,7 @@ impl DeferredForExpansionError {
                 error,
             },
             error @ (crate::resolver::ResolutionError::SecretInPublicPosition(_)
+            | crate::resolver::ResolutionError::Decrypt(_)
             | crate::resolver::ResolutionError::CollectionPayload(_)
             | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
             | crate::resolver::ResolutionError::DeferredForExpansion(_)
@@ -5964,6 +5965,72 @@ impl ParserBindingMetadata<AbsoluteBindingAddress> {
     }
 }
 
+/// Metadata used to select a provider artifact, without configuration values.
+///
+/// ```compile_fail
+/// use carina_core::parser::ProviderLoadingConfig;
+/// fn attributes(config: &ProviderLoadingConfig) {
+///     let _ = &config.attributes;
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use carina_core::parser::ProviderLoadingConfig;
+/// fn default_tags(config: &ProviderLoadingConfig) {
+///     let _ = &config.default_tags;
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderLoadingConfig {
+    name: String,
+    binding: Option<String>,
+    source: Option<ProviderSource>,
+    version: Option<VersionConstraint>,
+    revision: Option<String>,
+}
+
+impl ProviderLoadingConfig {
+    pub(in crate::parser) fn from_header_parts(
+        name: String,
+        binding: Option<String>,
+        source: Option<ProviderSource>,
+        version: Option<VersionConstraint>,
+        revision: Option<String>,
+    ) -> Self {
+        Self {
+            name,
+            binding,
+            source,
+            version,
+            revision,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn binding(&self) -> Option<&str> {
+        self.binding.as_deref()
+    }
+
+    pub fn source(&self) -> Option<&ProviderSource> {
+        self.source.as_ref()
+    }
+
+    pub fn version(&self) -> Option<&VersionConstraint> {
+        self.version.as_ref()
+    }
+
+    pub fn revision(&self) -> Option<&str> {
+        self.revision.as_deref()
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.binding.is_none()
+    }
+}
+
 /// Provider configuration
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(bound(
@@ -6065,7 +6132,7 @@ impl<P: ValueKind, B: BindingAddress> ProviderConfig<P, B> {
     /// deliberately excluded: factories read source/version/revision and
     /// binding identity, while configured values are consumed later by the
     /// provider instance.
-    pub fn loading_projection(&self) -> ProviderConfig<NoPlaceholder, B> {
+    pub fn loading_projection(&self) -> ProviderLoadingConfig {
         let Self {
             name,
             attributes,
@@ -6077,16 +6144,13 @@ impl<P: ValueKind, B: BindingAddress> ProviderConfig<P, B> {
             binding,
         } = self;
         let _configuration_values = (attributes, default_tags, unresolved_attributes);
-        ProviderConfig {
-            name: name.clone(),
-            attributes: super::ConfigurationAttributes::new(),
-            default_tags: super::ConfigurationAttributes::new(),
-            source: source.clone(),
-            version: version.clone(),
-            revision: revision.clone(),
-            unresolved_attributes: super::ConfigurationAttributes::new(),
-            binding: binding.clone(),
-        }
+        ProviderLoadingConfig::from_header_parts(
+            name.clone(),
+            binding.clone(),
+            source.clone(),
+            version.clone(),
+            revision.clone(),
+        )
     }
 }
 

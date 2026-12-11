@@ -8049,6 +8049,7 @@ impl<'a> TypeResolutionParserError<'a> {
                                 source_file.map(|file| (file, token))
                             }
                             ParseErrorLeaf::RetainedEvidence(_)
+                            | ParseErrorLeaf::Decrypt { .. }
                             | ParseErrorLeaf::InsideSecret { .. }
                             | ParseErrorLeaf::SecretInConstraint { .. }
                             | ParseErrorLeaf::InterpolationInConstraintString { .. }
@@ -8069,6 +8070,7 @@ impl<'a> TypeResolutionParserError<'a> {
                             | ParseErrorLeaf::DeferredForBodyUnsupported(_)
                             | ParseErrorLeaf::UnknownFunction { .. }
                             | ParseErrorLeaf::ReservedResourceAttribute { .. }
+                            | ParseErrorLeaf::BackendValueNotKnown(_)
                             | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
                             | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
                             | ParseErrorLeaf::InvalidResourceIdentity { .. }

@@ -171,12 +171,16 @@ impl std::fmt::Display for ParseDiagnostic {
 }
 
 impl ParseError {
-    /// Omit outer text context only when every diagnostic is a position finding.
+    /// Omit outer text context for position findings and fixed decrypt reasons.
     /// Empty sets and non-parse diagnostics still need their enclosing context.
     pub fn omit_display_context<'a>(errors: impl IntoIterator<Item = Option<&'a Self>>) -> bool {
         let mut errors = errors.into_iter().peekable();
         errors.peek().is_some()
-            && errors.all(|error| error.is_some_and(Self::is_secret_position_failure))
+            && errors.all(|error| {
+                error.is_some_and(|error| {
+                    error.is_secret_position_failure() || error.decrypt_error().is_some()
+                })
+            })
     }
 
     pub(crate) fn display_in_file<'a>(&'a self, file: &'a Path) -> impl std::fmt::Display + 'a {
@@ -190,6 +194,7 @@ impl ParseError {
         file: Option<&Path>,
         style: ParseDiagnosticStyle<'_>,
     ) -> Vec<ParseDiagnostic> {
+        let contextual = style.contextual() && self.decrypt_error().is_none();
         let leaf = match self.layer() {
             super::ParseErrorLayer::Located { path, inner } => {
                 let mut diagnostics = inner.diagnostics(Some(path), style);
@@ -197,7 +202,7 @@ impl ParseError {
                     match diagnostic {
                         ParseDiagnostic::Finding(_) => {}
                         ParseDiagnostic::Parser(parser) => {
-                            if style.contextual() {
+                            if contextual {
                                 parser.map_message(|message| {
                                     format!("{}: {message}", style.display_path(path))
                                 });
@@ -220,7 +225,7 @@ impl ParseError {
                             | ParseDiagnosticStyle::Editor
                             | ParseDiagnosticStyle::Display
                             | ParseDiagnosticStyle::ErrorChain { .. } => {
-                                if style.contextual() {
+                                if contextual {
                                     let location = finding.location();
                                     let span = location.span();
                                     parser.map_message(|message| {
@@ -247,6 +252,9 @@ impl ParseError {
                 inner,
                 ..
             } => {
+                if self.decrypt_error().is_some() {
+                    return inner.diagnostics(file, style);
+                }
                 // This wrapper historically embeds its cause's Display text,
                 // including absolute paths, without exposing its source chain.
                 let mut diagnostics = inner.diagnostics(file, ParseDiagnosticStyle::Display);
@@ -286,6 +294,7 @@ impl ParseError {
                 ParseFailureKind::Syntax => "Syntax error".to_string(),
                 ParseFailureKind::UnterminatedHeredoc => "Unterminated heredoc".to_string(),
                 ParseFailureKind::InvalidExpression => "Invalid expression".to_string(),
+                ParseFailureKind::Decrypt(error) => error.to_string(),
             },
             ParseErrorLeaf::Syntax(error) => match style {
                 ParseDiagnosticStyle::Machine => {
@@ -302,6 +311,7 @@ impl ParseError {
             ParseErrorLeaf::InsideSecret { .. } => {
                 crate::resource::INSIDE_SECRET_MESSAGE.to_string()
             }
+            ParseErrorLeaf::Decrypt { error, .. } => error.to_string(),
             ParseErrorLeaf::InterpolationInConstraintString { kind, .. } => {
                 format!("interpolation is not supported in a {kind}")
             }
@@ -333,6 +343,7 @@ impl ParseError {
             | ParseErrorLeaf::ForIterableShape { .. }
             | ParseErrorLeaf::UnboundLoopRead { .. }
             | ParseErrorLeaf::DeferredForBodyUnsupported(_)
+            | ParseErrorLeaf::BackendValueNotKnown(_)
             | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
             | ParseErrorLeaf::InvalidResourceType(_)
             | ParseErrorLeaf::UndefinedIdentifier { .. }
@@ -360,6 +371,7 @@ impl ParseError {
                     }
                 }
                 ParseErrorLeaf::InsideSecret { line }
+                | ParseErrorLeaf::Decrypt { line, .. }
                 | ParseErrorLeaf::SecretInConstraint { line }
                 | ParseErrorLeaf::InvalidExpression { line, .. }
                 | ParseErrorLeaf::InvalidAuthoredExpression { line, .. }
@@ -407,6 +419,7 @@ impl ParseError {
                 | ParseErrorLeaf::UnresolvedDeclarationType { .. }
                 | ParseErrorLeaf::UnknownFunction { .. }
                 | ParseErrorLeaf::ReservedResourceAttribute { .. }
+                | ParseErrorLeaf::BackendValueNotKnown(_)
                 | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
                 | ParseErrorLeaf::InvalidResourceType(_)
                 | ParseErrorLeaf::UndefinedDeferredIterable { .. }
@@ -435,6 +448,9 @@ struct ParseErrorInFile<'a> {
 
 impl std::fmt::Display for ParseErrorInFile<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(error) = self.error.decrypt_error() {
+            return std::fmt::Display::fmt(&error, f);
+        }
         if ParseError::omit_display_context([Some(self.error)]) {
             for (index, diagnostic) in self
                 .error

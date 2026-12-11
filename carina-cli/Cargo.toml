@@ -31,6 +31,7 @@ carina-provider-resolver = { path = "../carina-provider-resolver" }
 carina-state = { path = "../carina-state" }
 carina-tui = { path = "../carina-tui" }
 aws-config = "1"
+aws-credential-types = "1"
 aws-sdk-iam = "1"
 aws-sdk-kms = "1"
 aws-sdk-s3 = "1"
@@ -57,6 +58,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "io-
 tokio-util = "0.7"
 
 [dev-dependencies]
+aws-smithy-runtime-api = "1"
+aws-smithy-types = "1"
 proc-macro2 = "1"
 syn = { version = "3", features = ["full", "visit"] }
 carina-provider-protocol = { path = "../carina-provider-protocol" }

@@ -1,10 +1,11 @@
-//! Metadata-only traversal of `upstream_state` directory dependencies.
+//! Syntax-only traversal of `upstream_state` directory dependencies.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use crate::config_loader::load_deps_configuration_report;
 use crate::paths::{CanonicalPath, ResolvedPath};
-use crate::upstream_exports::{UpstreamBootstrapContext, UpstreamSourceIdentity};
+use crate::upstream_exports::UpstreamSourceIdentity;
 
 /// Direct edges published only after every reachable directory passes the walk.
 #[derive(Debug)]
@@ -80,15 +81,13 @@ impl UpstreamGraphError {
     }
 }
 
-/// Load roots and transitive upstream metadata without providers or backend I/O.
+/// Read roots and transitive upstream sources without evaluating configuration.
 /// `base` is the canonical cwd used solely for normalized diagnostic labels.
 pub fn walk_upstream_graph(
     roots: &[ResolvedPath],
-    bootstrap: &UpstreamBootstrapContext,
     base: Option<&CanonicalPath>,
 ) -> Result<UpstreamGraph, Vec<UpstreamGraphError>> {
     let mut walk = Walk {
-        bootstrap,
         base,
         edges: HashMap::new(),
         visited: HashSet::new(),
@@ -107,7 +106,6 @@ pub fn walk_upstream_graph(
 }
 
 struct Walk<'a> {
-    bootstrap: &'a UpstreamBootstrapContext,
     base: Option<&'a CanonicalPath>,
     edges: HashMap<CanonicalPath, Vec<UpstreamSourceIdentity>>,
     visited: HashSet<CanonicalPath>,
@@ -132,19 +130,19 @@ impl Walk<'_> {
             return;
         }
         let directory = directory.with_diagnostic_base(self.base);
-        let loaded = match self.bootstrap.load_metadata(&directory) {
+        let loaded = match load_deps_configuration_report(&directory) {
             Ok(loaded) => loaded,
-            Err(message) => {
+            Err(error) => {
                 self.errors.push(UpstreamGraphError::Load {
                     binding: binding.map(str::to_owned),
-                    message,
+                    message: error.to_string(),
                 });
                 return;
             }
         };
         self.stack.push(identity.clone());
         let mut edges = Vec::new();
-        for declaration in &loaded.parsed.upstream_states {
+        for declaration in loaded.upstreams() {
             match resolve_directory(declaration, &directory) {
                 Ok(edge) => {
                     self.visit(edge.source(), Some(edge.binding()));

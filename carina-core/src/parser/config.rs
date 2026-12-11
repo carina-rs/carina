@@ -1740,11 +1740,34 @@ impl CustomTypeResolver for ProviderCustomTypes {
     }
 }
 
+/// A decryption failure that cannot retain ciphertext, plaintext, or SDK causes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DecryptError {
+    #[error("decrypt() failed: AWS credentials are not available for KMS")]
+    CredentialsUnavailable,
+    #[error("decrypt() failed: KMS denied access to the key")]
+    AccessDenied,
+    #[error("decrypt() failed: KMS key not found or disabled")]
+    KeyNotFoundOrDisabled,
+    #[error("decrypt() failed: ciphertext is not valid base64")]
+    InvalidBase64,
+    #[error("decrypt() failed: the decrypted value is not valid UTF-8")]
+    InvalidUtf8,
+    #[error("decrypt() failed: KMS request failed (other)")]
+    Other,
+}
+
+impl crate::resource::InsideSecret for DecryptError {
+    fn inside_secret(self) -> Self {
+        self
+    }
+}
+
 /// Signature for a decryptor function.
 ///
 /// Takes `(ciphertext, optional_key)` and returns the decrypted plaintext or an error.
 pub type DecryptorFn =
-    std::sync::Arc<dyn Fn(&str, Option<&str>) -> Result<String, String> + Send + Sync>;
+    std::sync::Arc<dyn Fn(&str, Option<&str>) -> Result<String, DecryptError> + Send + Sync>;
 
 /// Configuration for the parser, allowing providers to inject behavior.
 ///

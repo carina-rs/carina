@@ -36,6 +36,8 @@ pub(crate) fn with_runtime_function_definition_walk_count<T>(
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ResolutionError {
     #[error(transparent)]
+    Decrypt(#[from] crate::parser::DecryptError),
+    #[error(transparent)]
     SecretInPublicPosition(#[from] crate::resource::SecretInPublicPosition),
     #[error(transparent)]
     CollectionPayload(#[from] crate::resource::CollectionPayload),
@@ -63,6 +65,33 @@ pub enum ResolutionError {
 }
 
 impl ResolutionError {
+    pub(crate) fn decrypt_error(&self) -> Option<crate::parser::DecryptError> {
+        match self {
+            Self::Decrypt(error) => Some(*error),
+            Self::Context { error, .. } => error.decrypt_error(),
+            Self::DeferredForExpansion(error) => match error.as_ref() {
+                crate::parser::DeferredForExpansionError::Evaluation { error, .. } => {
+                    error.decrypt_error()
+                }
+                crate::parser::DeferredForExpansionError::Knowledge { .. }
+                | crate::parser::DeferredForExpansionError::UnavailableSecret(_)
+                | crate::parser::DeferredForExpansionError::ForKey(_)
+                | crate::parser::DeferredForExpansionError::ShapeMismatch(_)
+                | crate::parser::DeferredForExpansionError::Directives(_)
+                | crate::parser::DeferredForExpansionError::ValueAccess { .. }
+                | crate::parser::DeferredForExpansionError::Resolution { .. } => None,
+            },
+            Self::SecretInPublicPosition(_)
+            | Self::CollectionPayload(_)
+            | Self::InsideSecret {}
+            | Self::UnavailableSecret(_)
+            | Self::MissingUpstreamExport { .. }
+            | Self::Message(_)
+            | Self::Knowledge(_)
+            | Self::AdmissionConstraints(_) => None,
+        }
+    }
+
     fn is_missing_upstream_export(&self) -> bool {
         match self {
             Self::MissingUpstreamExport { .. } => true,
@@ -106,6 +135,9 @@ impl ResolutionError {
         self
     }
     pub(crate) fn with_context(self, context: impl Into<String>) -> Self {
+        if let Some(error) = self.decrypt_error() {
+            return Self::Decrypt(error);
+        }
         let context = context.into();
         match self {
             Self::Message(message) => Self::Message(format!("{context}{message}")),
@@ -130,14 +162,23 @@ impl<B: BindingAddress> From<crate::resource::knowledge::KnowledgeError<B>> for 
 
 impl crate::resource::InsideSecret for ResolutionError {
     fn inside_secret(self) -> Self {
+        if let Some(error) = self.decrypt_error() {
+            return Self::Decrypt(error);
+        }
         match self {
+            Self::Decrypt(error) => Self::Decrypt(error),
             Self::UnavailableSecret(error) => Self::UnavailableSecret(error.inside_secret()),
             error @ (Self::SecretInPublicPosition(_) | Self::CollectionPayload(_)) => error,
             error @ Self::Context { .. } if error.is_public_boundary_error() => error,
             Self::AdmissionConstraints(findings) => {
                 Self::AdmissionConstraints(Box::new((*findings).inside_secret()))
             }
-            _ => Self::InsideSecret {},
+            Self::InsideSecret {}
+            | Self::MissingUpstreamExport { .. }
+            | Self::Message(_)
+            | Self::Knowledge(_)
+            | Self::DeferredForExpansion(_)
+            | Self::Context { .. } => Self::InsideSecret {},
         }
     }
 }
@@ -197,6 +238,10 @@ impl From<crate::parser::ParseError> for ResolutionError {
     fn from(error: crate::parser::ParseError) -> Self {
         use crate::parser::{ParseError, ParseErrorLeaf};
 
+        if let Some(error) = error.decrypt_error() {
+            return Self::Decrypt(error);
+        }
+
         let leaf = match error {
             ParseError::Located { path, error } => {
                 return match Self::from(*error) {
@@ -210,9 +255,9 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     | Self::AdmissionConstraints(_)
                     | Self::DeferredForExpansion(_)
                     | Self::Context { .. }) => error.with_context(format!("{}: ", path.display())),
-                    unavailable @ (Self::UnavailableSecret(_) | Self::InsideSecret { .. }) => {
-                        unavailable
-                    }
+                    unavailable @ (Self::Decrypt(_)
+                    | Self::UnavailableSecret(_)
+                    | Self::InsideSecret { .. }) => unavailable,
                 };
             }
             ParseError::AtElement(finding) => {
@@ -230,9 +275,9 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     | Self::Context { .. }) => {
                         error.with_context(crate::parser::Located::new(location, "").to_string())
                     }
-                    unavailable @ (Self::UnavailableSecret(_) | Self::InsideSecret { .. }) => {
-                        unavailable
-                    }
+                    unavailable @ (Self::Decrypt(_)
+                    | Self::UnavailableSecret(_)
+                    | Self::InsideSecret { .. }) => unavailable,
                 };
             }
             error @ ParseError::DeferredForBodyTemplate { .. } => {
@@ -241,6 +286,7 @@ impl From<crate::parser::ParseError> for ResolutionError {
             ParseError::Leaf(leaf) => leaf,
         };
         match leaf {
+            ParseErrorLeaf::Decrypt { error, .. } => Self::Decrypt(error),
             ParseErrorLeaf::UnavailableSecret(error) => Self::UnavailableSecret(error),
             ParseErrorLeaf::InsideSecret { .. } => Self::InsideSecret {},
             ParseErrorLeaf::Evaluation { line, error } => {
@@ -265,6 +311,7 @@ impl From<crate::parser::ParseError> for ResolutionError {
             | ParseErrorLeaf::UnresolvedDeclarationType { .. }
             | ParseErrorLeaf::UnknownFunction { .. }
             | ParseErrorLeaf::ReservedResourceAttribute { .. }
+            | ParseErrorLeaf::BackendValueNotKnown(_)
             | ParseErrorLeaf::SecretDerivedBackendAttribute { .. }
             | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
             | ParseErrorLeaf::InvalidResourceIdentity { .. }
@@ -703,11 +750,16 @@ pub fn resolve_value_for_plan(
 ) -> Result<Value, ResolutionError> {
     let resolved = match resolve_ref_value(value, bindings, config) {
         Ok(value) => value,
-        Err(error) if error.is_public_boundary_error() || error.is_missing_upstream_export() => {
+        Err(error)
+            if error.is_public_boundary_error()
+                || error.is_missing_upstream_export()
+                || error.decrypt_error().is_some() =>
+        {
             return Err(error);
         }
         Err(
-            error @ (ResolutionError::UnavailableSecret(_)
+            error @ (ResolutionError::Decrypt(_)
+            | ResolutionError::UnavailableSecret(_)
             | ResolutionError::SecretInPublicPosition(_)
             | ResolutionError::CollectionPayload(_)
             | ResolutionError::MissingUpstreamExport { .. }),
@@ -1962,6 +2014,46 @@ mod tests {
     use crate::parser::ParseErrorLeaf;
     use crate::resource::ResourceId;
     use std::collections::HashSet;
+
+    #[test]
+    fn fixed_decrypt_errors_discard_context_and_remain_terminal_resolution_failures() {
+        use crate::resource::InsideSecret;
+        use std::error::Error;
+        for failure in [
+            crate::parser::DecryptError::CredentialsUnavailable,
+            crate::parser::DecryptError::AccessDenied,
+            crate::parser::DecryptError::KeyNotFoundOrDisabled,
+            crate::parser::DecryptError::InvalidBase64,
+            crate::parser::DecryptError::InvalidUtf8,
+            crate::parser::DecryptError::Other,
+        ] {
+            let expected = ResolutionError::Decrypt(failure);
+            let contextual = ResolutionError::Context {
+                context: "OUTER_CONTEXT_CANARY".into(),
+                error: Box::new(ResolutionError::Context {
+                    context: "INNER_CONTEXT_CANARY".into(),
+                    error: Box::new(expected.clone()),
+                }),
+            };
+            assert_eq!(contextual.clone().inside_secret(), expected);
+            assert_eq!(
+                contextual.with_context("ADDITIONAL_CONTEXT_CANARY"),
+                expected
+            );
+            let expansion = crate::parser::DeferredForExpansionError::resolution(
+                7,
+                "EXPRESSION_CANARY".into(),
+                expected.clone(),
+            );
+            assert_eq!(ResolutionError::from(expansion), expected);
+            assert!(expected.source().is_none());
+            assert_eq!(
+                crate::executor::render_error_chain(&expected),
+                failure.to_string()
+            );
+            assert!(!format!("{expected:?}").contains("CANARY"));
+        }
+    }
 
     type Value = crate::resource::ExpandedValue;
     type ConcreteValue = crate::resource::ExpandedConcreteValue;

@@ -5,7 +5,7 @@ use std::process::{Command, Output, Stdio};
 
 use carina_core::UserDirs;
 use carina_core::hint::ProjectCommand;
-use carina_core::parser::ProviderConfig;
+use carina_core::parser::{ProviderConfig, ProviderLoadingConfig};
 use carina_provider_resolver::{
     FixtureRegistryHttp, LockMode, ProviderInstallLock, resolve_all,
     resolve_all_with_fixture_registry, sha256_file,
@@ -150,8 +150,8 @@ transparency_log_present = true
     .unwrap();
 }
 
-fn registry_provider_config() -> ProviderConfig {
-    ProviderConfig {
+fn registry_provider_config() -> ProviderLoadingConfig {
+    ProviderConfig::<carina_core::resource::NoPlaceholder> {
         name: "aws".into(),
         source: Some("carina-rs/aws".parse().unwrap()),
         version: None,
@@ -161,6 +161,7 @@ fn registry_provider_config() -> ProviderConfig {
         attributes: Default::default(),
         default_tags: Default::default(),
     }
+    .loading_projection()
 }
 
 fn fixture_artifact_sha256() -> String {

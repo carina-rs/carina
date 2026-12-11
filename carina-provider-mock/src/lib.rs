@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use carina_core::effect::PlanOp;
-use carina_core::parser::ProviderConfig;
+use carina_core::parser::ProviderLoadingConfig;
 use carina_core::provider::{
     AppliedIdentifier, AppliedState, BoxFuture, CreateAttempt, CreateFailure, CreateOutcome,
     CreateRequest, Observation, PartialReadDiagnostic, PatchOp, PendingToken, Provider,
@@ -20,8 +20,7 @@ use carina_core::provider::{
     InFlightCreate, InFlightPersistence, ResumeFailureKind, ResumeOutcomeKind,
 };
 use carina_core::resource::{
-    BindingAddress, ConcreteValue, PlaceholderKind, Resource, ResourceId, SnapshotValue, State,
-    StateValueLeaf, Value,
+    ConcreteValue, Resource, ResourceId, SnapshotValue, State, StateValueLeaf, Value,
 };
 use carina_core::schema::{
     AttributeSchema, AttributeType, ResourceSchema, StructField, ValidatedConfigSchema,
@@ -129,8 +128,8 @@ impl std::error::Error for MockStateValueDecodeError {
 /// `provider mock {}` whose provider factory was not loaded. A sourced mock
 /// always belongs to the plugin path, including when that plugin failed to
 /// load.
-pub fn uses_builtin_provider<'a, P: PlaceholderKind + 'a, B: BindingAddress + 'a>(
-    provider_configs: impl IntoIterator<Item = &'a ProviderConfig<P, B>>,
+pub fn uses_builtin_provider<'a>(
+    provider_configs: impl IntoIterator<Item = &'a ProviderLoadingConfig>,
     provider_is_loaded: impl FnOnce(&str) -> bool,
 ) -> bool {
     let mut provider_configs = provider_configs.into_iter().peekable();
@@ -139,7 +138,7 @@ pub fn uses_builtin_provider<'a, P: PlaceholderKind + 'a, B: BindingAddress + 'a
     }
 
     provider_configs.any(|config| {
-        config.is_default() && config.name == BUILTIN_PROVIDER_NAME && config.source.is_none()
+        config.is_default() && config.name() == BUILTIN_PROVIDER_NAME && config.source().is_none()
     }) && !provider_is_loaded(BUILTIN_PROVIDER_NAME)
 }
 
@@ -3519,25 +3518,34 @@ mod tests {
 
     #[test]
     fn builtin_provider_selection_is_shared_by_implicit_and_explicit_mock_paths() {
-        assert!(uses_builtin_provider::<
-            NoPlaceholder,
-            carina_core::resource::AbsoluteBindingAddress,
-        >(&[], |_| {
+        assert!(uses_builtin_provider(&[], |_| {
             panic!("the implicit fallback does not depend on loaded factories")
         }));
 
         let source_less = mock_provider_config();
-        assert!(uses_builtin_provider([&source_less], |_| false));
-        assert!(!uses_builtin_provider([&source_less], |_| true));
+        assert!(uses_builtin_provider(
+            [&source_less.loading_projection()],
+            |_| false
+        ));
+        assert!(!uses_builtin_provider(
+            [&source_less.loading_projection()],
+            |_| true
+        ));
 
         let mut sourced = source_less.clone();
         sourced.source = Some("file:///missing/mock.wasm".parse().unwrap());
-        assert!(!uses_builtin_provider([&sourced], |_| false));
+        assert!(!uses_builtin_provider(
+            [&sourced.loading_projection()],
+            |_| false
+        ));
 
         let mut named = source_less.clone();
         named.binding = Some("secondary".to_string());
         assert!(
-            !uses_builtin_provider([&sourced, &named], |_| false),
+            !uses_builtin_provider(
+                [&sourced.loading_projection(), &named.loading_projection()],
+                |_| false
+            ),
             "a named instance's absent source must not override its sourced kind default",
         );
     }

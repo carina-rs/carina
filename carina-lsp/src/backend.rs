@@ -125,10 +125,12 @@ impl ProviderState {
             .map(|id| id.to_string())
             .collect();
         for (_, config) in &configs {
-            let provider = &config.factory_config().name;
-            if config.factory_config().is_default() && !provider_names.contains(provider) {
+            let provider = config.factory_config().name();
+            if config.factory_config().is_default()
+                && !provider_names.iter().any(|name| name == provider)
+            {
                 provider_errors
-                    .entry(provider.clone())
+                    .entry(provider.to_owned())
                     .or_insert_with(|| format!("Provider '{provider}' schemas are unavailable"));
             }
         }
@@ -139,7 +141,7 @@ impl ProviderState {
                 directory.clone(),
                 configs
                     .iter()
-                    .map(|(_, config)| config.factory_config().clone())
+                    .map(|(_, config)| config.comparison_key().clone())
                     .collect(),
             );
         }
@@ -178,7 +180,7 @@ impl ProviderState {
 /// Injected from `main.rs` so the poller and factory builder share resolver
 /// path-selection behavior.
 pub type ProviderInstallProber = Arc<
-    dyn Fn(&Path, &carina_core::parser::ProviderConfig) -> ProviderArtifactFingerprint
+    dyn Fn(&Path, &carina_core::parser::ProviderLoadingConfig) -> ProviderArtifactFingerprint
         + Send
         + Sync,
 >;
@@ -193,7 +195,7 @@ fn probe_install_fingerprint(
         .iter()
         .map(|(dir, cfg)| {
             let cfg = cfg.factory_config();
-            (cfg.name.clone(), prober(dir, cfg))
+            (cfg.name().to_owned(), prober(dir, cfg))
         })
         .collect()
 }
@@ -283,7 +285,9 @@ pub type FactoryBuildResult = (
 /// `.crn` file defining the provider was found, used for installing providers in the
 /// correct location rather than at the workspace root.
 pub type FactoryBuilder = Arc<
-    dyn Fn(&[(PathBuf, carina_core::parser::ProviderConfig)]) -> FactoryBuildResult + Send + Sync,
+    dyn Fn(&[(PathBuf, carina_core::parser::ProviderLoadingConfig)]) -> FactoryBuildResult
+        + Send
+        + Sync,
 >;
 
 pub struct Backend {
@@ -2495,10 +2499,10 @@ mod reload_skip_tests {
                 .contains_key("region"),
             "the discovery key must retain concrete attributes too",
         );
-        assert!(
-            placeholder[0].1.factory_config().attributes.is_empty(),
-            "provider loading reads only identity/source metadata and must receive no attributes",
-        );
+        let loading: &carina_core::parser::ProviderLoadingConfig =
+            placeholder[0].1.factory_config();
+        assert_eq!(loading.name(), "awscc");
+        assert!(loading.is_default());
 
         std::fs::write(
             &provider_file,

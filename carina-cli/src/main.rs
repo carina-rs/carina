@@ -493,8 +493,7 @@ async fn main() {
         let result: Result<(), error::AppError> = async {
             match cli.command {
                 Commands::Deps { directories, .. } => {
-                    let output =
-                        commands::deps::run_deps(&directories, inputs.environment().clone())?;
+                    let output = commands::deps::run_deps(&directories)?;
                     print!("{output}");
                     Ok(())
                 }

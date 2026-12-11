@@ -59,9 +59,9 @@ mod tests {
         ] {
             let called = Arc::new(AtomicBool::new(false));
             let called_by_decryptor = Arc::clone(&called);
-            let config = mock_config(Arc::new(move |ciphertext, key| {
+            let config = mock_config(Arc::new(move |_, _| {
                 called_by_decryptor.store(true, Ordering::Relaxed);
-                Err(format!("decryptor rejected {ciphertext}; key={key:?}"))
+                Err(crate::parser::DecryptError::Other)
             }));
             let error = crate::parser::parse_file(
                 &format!("let value = {expression}"),

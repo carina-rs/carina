@@ -551,11 +551,13 @@ pub struct SavedProviderConfigs<P: crate::resource::PlanValueKind = crate::resou
 enum ProviderConfigSection {
     Attribute,
     DefaultTag,
+    UnresolvedAttribute,
 }
 
-const PROVIDER_CONFIG_SECTIONS: [ProviderConfigSection; 2] = [
+const PROVIDER_CONFIG_SECTIONS: [ProviderConfigSection; 3] = [
     ProviderConfigSection::Attribute,
     ProviderConfigSection::DefaultTag,
+    ProviderConfigSection::UnresolvedAttribute,
 ];
 
 fn provider_config_section<P: crate::resource::ValueKind>(
@@ -565,6 +567,7 @@ fn provider_config_section<P: crate::resource::ValueKind>(
     match section {
         ProviderConfigSection::Attribute => &config.attributes,
         ProviderConfigSection::DefaultTag => &config.default_tags,
+        ProviderConfigSection::UnresolvedAttribute => &config.unresolved_attributes,
     }
 }
 
@@ -575,6 +578,7 @@ fn provider_config_section_mut<P: crate::resource::ValueKind>(
     match section {
         ProviderConfigSection::Attribute => &mut config.attributes,
         ProviderConfigSection::DefaultTag => &mut config.default_tags,
+        ProviderConfigSection::UnresolvedAttribute => &mut config.unresolved_attributes,
     }
 }
 
@@ -584,7 +588,7 @@ fn provider_config_secret_location<P: crate::resource::ValueKind>(
     key: &super::AttributeKey,
 ) -> String {
     match section {
-        ProviderConfigSection::Attribute => {
+        ProviderConfigSection::Attribute | ProviderConfigSection::UnresolvedAttribute => {
             format!("provider {}.{key}", config.name)
         }
         ProviderConfigSection::DefaultTag => {
@@ -641,7 +645,16 @@ impl SavedProviderConfigs {
                 let candidate = evaluated.0.iter().find(|candidate| {
                     candidate.name == saved.name && candidate.binding == saved.binding
                 });
-                let mut out = saved.loading_projection();
+                let mut out = ProviderConfig {
+                    name: saved.name.clone(),
+                    binding: saved.binding.clone(),
+                    source: saved.source.clone(),
+                    version: saved.version.clone(),
+                    revision: saved.revision.clone(),
+                    attributes: super::ConfigurationAttributes::new(),
+                    default_tags: super::ConfigurationAttributes::new(),
+                    unresolved_attributes: super::ConfigurationAttributes::new(),
+                };
                 for section in PROVIDER_CONFIG_SECTIONS {
                     for (key, value) in provider_config_section(saved, section) {
                         let location = provider_config_secret_location(saved, section, key);
@@ -901,6 +914,23 @@ mod saved_provider_config_secret_tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn rehydrate_secrets_reconstructs_all_provider_sections() {
+        let mut config = provider("public-token");
+        config.source = Some("example/mock".parse().unwrap());
+        config.version = Some(crate::version_constraint::VersionConstraint::parse("^1.0").unwrap());
+        config.unresolved_attributes.insert(
+            DEFAULT_TAGS_ATTRIBUTE,
+            crate::resource::PublicValue::admit(RuntimeValue::Concrete(
+                GenericConcreteValue::String("unresolved-public-value".into()),
+            ))
+            .unwrap(),
+        );
+        let saved = snapshot_configs(&SavedProviderConfigs(vec![config.clone()]));
+        let restored = saved.rehydrate_secrets(&saved).unwrap();
+        assert_eq!(restored.as_provider_configs(), &[config]);
     }
 }
 
@@ -3084,6 +3114,20 @@ fn resolve_directive_function_calls(
         })?;
         Ok(())
     })
+}
+
+/// Retain user-function error locations before runtime resolution renders them.
+pub(in crate::parser) fn resolve_backend_user_function_calls(
+    value: &Value,
+    session: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+) -> Result<Value, ParseError> {
+    resolve_function_calls_only::<ParserPlaceholder, _>(
+        value,
+        &HashMap::new(),
+        session.catalog(),
+        Some(session),
+        crate::config_loader::backend_resolution_context(strict_resolution_context()),
+    )
 }
 
 /// Walk a value tree and finalize any `Value::Deferred(DeferredValue::FunctionCall)` placeholder

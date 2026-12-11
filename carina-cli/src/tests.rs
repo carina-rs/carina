@@ -240,7 +240,7 @@ fn record_test_plan(contents: PlanFileContents, providers: &[&str]) -> PlanFile 
             }) as Box<dyn ProviderFactory>
         })
         .collect();
-    let ctx = ValidatedConfig::from_factories_for_test_with_provider_phase(
+    let ctx = ValidatedConfig::from_factories_for_test_loading(
         &crate::test_support::TestCommandRuntime::new(),
         (),
         factories,

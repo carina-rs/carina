@@ -26,7 +26,12 @@
 use aws_sdk_kms::Client;
 use aws_sdk_kms::primitives::Blob;
 use base64::Engine;
-use carina_cli::kms::build_kms_decryptor;
+use carina_cli::kms::{build_kms_decryptor, decrypt_one};
+use carina_core::parser::DecryptError;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use winterbaume_core::MockAws;
 use winterbaume_kms::KmsService;
 
@@ -69,6 +74,7 @@ async fn seed_ciphertext_base64(client: &Client, plaintext: &[u8]) -> String {
 
 struct DecryptProject {
     directory: tempfile::TempDir,
+    ciphertext: String,
     runtime: carina_cli::test_support::TestCommandRuntime,
     context: carina_core::parser::ProviderContext,
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -105,6 +111,7 @@ impl DecryptProject {
         }));
         Self {
             directory,
+            ciphertext,
             runtime,
             context,
             calls,
@@ -366,6 +373,7 @@ async fn validate_decrypts_literal_tag_from_multifile_configuration() {
 async fn plan_does_not_report_missing_decryptor_for_configured_kms_failure() {
     let mut project = DecryptProject::new().await;
     // A fresh KMS realm does not contain the key that encrypted this fixture.
+    // Winterbaume returns InvalidCiphertextException for that missing key.
     let decryptor = build_kms_decryptor(mock_kms_client().await);
     let calls = project.calls.clone();
     project.context.decryptor = Some(std::sync::Arc::new(move |ciphertext, key| {
@@ -382,6 +390,11 @@ async fn plan_does_not_report_missing_decryptor_for_configured_kms_failure() {
         !rendered.contains("requires a configured provider"),
         "a configured decryptor's KMS failure must not become a missing-decryptor error"
     );
+    let expected = DecryptError::Other.to_string();
+    assert_eq!(rendered.matches(&expected).count(), 1, "{rendered}");
+    assert!(!rendered.contains("invalid value inside secret(...)"));
+    assert!(!rendered.contains(&project.ciphertext));
+    assert!(!rendered.contains(std::str::from_utf8(TEST_PLAINTEXT).unwrap()));
     project.assert_decrypted();
 }
 
@@ -516,9 +529,8 @@ async fn decryptor_round_trips_with_matching_key_id() {
 async fn decryptor_rejects_wrong_key_id_with_incorrect_key_exception() {
     // `Some(key)` branch, mismatched ciphertext key: real KMS returns
     // `IncorrectKeyException` per the `KMS:Decrypt` API docs. winterbaume
-    // 0.2.1 enforces the same. The decryptor must propagate this as a
-    // `decrypt(): KMS decrypt failed:` error rather than silently
-    // returning the wrong-key plaintext.
+    // 0.2.1 enforces the same. IncorrectKeyException maps to Other;
+    // it establishes neither a missing/disabled key nor invalid base64.
     let client = mock_kms_client().await;
     let key_a = client.create_key().send().await.expect("create_key a");
     let key_a_id = key_a.key_metadata().unwrap().key_id().to_string();
@@ -539,32 +551,26 @@ async fn decryptor_rejects_wrong_key_id_with_incorrect_key_exception() {
 
     let err = decryptor(&ciphertext_b64, Some(&key_b_id))
         .expect_err("decrypt with a KeyId that does not match the ciphertext must fail");
-    assert!(
-        err.starts_with("decrypt(): KMS decrypt failed:"),
-        "wrong-KeyId failure must be surfaced via the KMS error label, got: {err}",
+    assert_eq!(err, DecryptError::Other);
+    assert_eq!(
+        err.to_string(),
+        "decrypt() failed: KMS request failed (other)"
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn decryptor_rejects_invalid_base64_with_named_error() {
-    // Base64 decoding happens before any KMS call, so an invalid blob
-    // surfaces as a base64-flavoured error string. This asserts the
-    // error shape (`decrypt():` prefix + `base64` mention); it does not
-    // independently observe that the KMS client was never invoked —
-    // that follows from `decrypt_one`'s straight-line code (decode → send).
-    let client = mock_kms_client().await;
+    let (client, calls) = fixture_kms_client(None, fixture_credentials());
     let decryptor = build_kms_decryptor(client);
 
     let err = decryptor("not%%%base64!", None)
         .expect_err("invalid base64 must surface as a decryptor error");
-    assert!(
-        err.starts_with("decrypt():"),
-        "error message must be prefixed with the `decrypt():` builtin label, got: {err}",
+    assert_eq!(err, DecryptError::InvalidBase64);
+    assert_eq!(
+        err.to_string(),
+        "decrypt() failed: ciphertext is not valid base64"
     );
-    assert!(
-        err.contains("base64"),
-        "error message must mention base64, got: {err}",
-    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -579,8 +585,212 @@ async fn decryptor_surfaces_kms_failure_for_valid_base64_garbage() {
 
     let err = decryptor(&garbage_b64, None)
         .expect_err("KMS must reject a non-ciphertext blob even though base64 parses");
-    assert!(
-        err.starts_with("decrypt(): KMS decrypt failed:"),
-        "error message must be prefixed with the `decrypt(): KMS decrypt failed:` label, got: {err}",
+    assert_eq!(err, DecryptError::Other);
+    assert_eq!(
+        err.to_string(),
+        "decrypt() failed: KMS request failed (other)"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decryptor_rejects_missing_and_disabled_keys() {
+    // Winterbaume 0.2.1 returns InvalidCiphertextException when the key in the
+    // ciphertext header is absent. Inject AWS's NotFoundException response to
+    // exercise the real SDK deserializer and missing-key classification.
+    let (client, calls) = fixture_kms_client(
+        Some((
+            400,
+            r#"{"__type":"NotFoundException","message":"SDK_MESSAGE_CANARY"}"#.into(),
+        )),
+        fixture_credentials(),
+    );
+    let error = decrypt_one(&client, "Q0lQSEVSVEVYVF9DQU5BUlk=", Some("KEY_CANARY"))
+        .await
+        .unwrap_err();
+    assert_eq!(error, DecryptError::KeyNotFoundOrDisabled);
+    assert_eq!(
+        error.to_string(),
+        "decrypt() failed: KMS key not found or disabled"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!format!("{error:?} {error}").contains("CANARY"));
+
+    let client = mock_kms_client().await;
+    let key = client.create_key().send().await.unwrap();
+    let key_id = key.key_metadata().unwrap().key_id();
+    let encrypted = client
+        .encrypt()
+        .key_id(key_id)
+        .plaintext(Blob::new(TEST_PLAINTEXT.to_vec()))
+        .send()
+        .await
+        .unwrap();
+    let ciphertext = base64::engine::general_purpose::STANDARD
+        .encode(encrypted.ciphertext_blob().unwrap().as_ref());
+    client.disable_key().key_id(key_id).send().await.unwrap();
+    let error = decrypt_one(&client, &ciphertext, None).await.unwrap_err();
+    assert_eq!(error, DecryptError::KeyNotFoundOrDisabled);
+    assert_eq!(
+        error.to_string(),
+        "decrypt() failed: KMS key not found or disabled"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decryptor_discards_invalid_plaintext_bytes() {
+    let client = mock_kms_client().await;
+    let ciphertext = seed_ciphertext_base64(&client, b"\xffPLAINTEXT_BYTES_CANARY").await;
+    let error = build_kms_decryptor(client)(&ciphertext, None).unwrap_err();
+    assert_eq!(error, DecryptError::InvalidUtf8);
+    assert_eq!(
+        error.to_string(),
+        "decrypt() failed: the decrypted value is not valid UTF-8"
+    );
+    assert!(!format!("{error:?} {error}").contains("CANARY"));
+    assert!(!format!("{error:?} {error}").contains(&ciphertext));
+    assert!(std::error::Error::source(&error).is_none());
+}
+
+// A transport with no sockets, profiles, or real credentials. None means that
+// reaching transport is a test failure, not merely an unexpected response.
+#[derive(Clone)]
+struct FixtureTransport {
+    response: Option<(u16, String)>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Debug for FixtureTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FixtureTransport")
+    }
+}
+
+impl aws_smithy_runtime_api::client::http::HttpConnector for FixtureTransport {
+    fn call(
+        &self,
+        _: aws_smithy_runtime_api::client::orchestrator::HttpRequest,
+    ) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let (status, body) = self
+            .response
+            .as_ref()
+            .expect("transport must not be invoked");
+        let mut response = aws_smithy_runtime_api::http::Response::new(
+            (*status).try_into().unwrap(),
+            aws_smithy_types::body::SdkBody::from(body.clone()),
+        );
+        response
+            .headers_mut()
+            .insert("content-type", "application/x-amz-json-1.1");
+        aws_smithy_runtime_api::client::http::HttpConnectorFuture::ready(Ok(response))
+    }
+}
+
+impl aws_smithy_runtime_api::client::http::HttpClient for FixtureTransport {
+    fn http_connector(
+        &self,
+        _: &aws_smithy_runtime_api::client::http::HttpConnectorSettings,
+        _: &aws_smithy_runtime_api::client::runtime_components::RuntimeComponents,
+    ) -> aws_smithy_runtime_api::client::http::SharedHttpConnector {
+        aws_smithy_runtime_api::client::http::SharedHttpConnector::new(self.clone())
+    }
+}
+
+fn fixture_credentials() -> aws_credential_types::Credentials {
+    aws_credential_types::Credentials::new("fixture", "fixture", None, None, "fixture")
+}
+
+fn fixture_kms_client(
+    response: Option<(u16, String)>,
+    credentials: impl aws_credential_types::provider::ProvideCredentials + 'static,
+) -> (Client, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let config = aws_sdk_kms::config::Builder::new()
+        .behavior_version_latest()
+        .region(aws_sdk_kms::config::Region::new(TEST_REGION))
+        .credentials_provider(credentials)
+        .retry_config(aws_sdk_kms::config::retry::RetryConfig::standard().with_max_attempts(1))
+        .http_client(FixtureTransport {
+            response,
+            calls: calls.clone(),
+        })
+        .build();
+    (Client::from_conf(config), calls)
+}
+
+#[derive(Debug)]
+struct MissingCredentials;
+
+impl aws_credential_types::provider::ProvideCredentials for MissingCredentials {
+    fn provide_credentials<'a>(
+        &'a self,
+    ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+    where
+        Self: 'a,
+    {
+        aws_credential_types::provider::future::ProvideCredentials::ready(Err(
+            aws_credential_types::provider::error::CredentialsError::not_loaded(
+                "CREDENTIAL_MESSAGE_CANARY",
+            ),
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decryptor_reports_injected_missing_credentials_without_transport() {
+    let (client, calls) = fixture_kms_client(None, MissingCredentials);
+    let error = decrypt_one(&client, "Y2lwaGVy", None).await.unwrap_err();
+    assert_eq!(error, DecryptError::CredentialsUnavailable);
+    assert_eq!(
+        error.to_string(),
+        "decrypt() failed: AWS credentials are not available for KMS"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(std::error::Error::source(&error).is_none());
+    assert!(!format!("{error:?} {error}").contains("CANARY"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decryptor_reports_missing_plaintext_without_response_details() {
+    let (client, calls) = fixture_kms_client(Some((200, "{}".into())), fixture_credentials());
+    let error = decrypt_one(&client, "Y2lwaGVy", None).await.unwrap_err();
+    assert_eq!(error, DecryptError::Other);
+    assert_eq!(
+        error.to_string(),
+        "decrypt() failed: KMS request failed (other)"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kms_service_message_never_enters_parser_or_cli_diagnostics() {
+    let (client, calls) = fixture_kms_client(
+        Some((
+            400,
+            r#"{
+        "__type": "AccessDeniedException", "message": "SDK_MESSAGE_CANARY"
+    }"#
+            .into(),
+        )),
+        fixture_credentials(),
+    );
+    let mut context =
+        carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+    context.decryptor = Some(build_kms_decryptor(client));
+    let error = carina_core::parser::parse_file(
+        "mock.Resource { comment = decrypt('Q0lQSEVSVEVYVF9DQU5BUlk=', 'KEY_CANARY') }",
+        std::path::Path::new("main.crn"),
+        &context,
+    )
+    .unwrap_err();
+    assert_eq!(error.decrypt_error(), Some(DecryptError::AccessDenied));
+    assert_eq!(
+        error.to_string(),
+        "decrypt() failed: KMS denied access to the key"
+    );
+    let rendered = carina_cli::error::format_error_with_source_chain(&error);
+    assert_eq!(rendered, "decrypt() failed: KMS denied access to the key");
+    assert!(!format!("{error:?} {rendered}").contains("CANARY"));
+    assert!(!rendered.contains("Q0lQSEVSVEVYVF9DQU5BUlk="));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

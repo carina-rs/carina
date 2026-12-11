@@ -110,7 +110,7 @@ async fn exercise(deferred: bool) {
         .iter()
         .map(carina_core::parser::ProviderConfig::loading_projection)
         .collect::<Vec<_>>();
-    let providers = ProviderLoad::for_test_with_provider_phase(
+    let providers = ProviderLoad::for_test_loading(
         fixture.runtime(),
         crate::wiring::LoadedProviderFactory::for_test(vec![Box::new(EchoFactory(failure))]),
         &loading_configs,

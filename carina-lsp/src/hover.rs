@@ -1402,7 +1402,7 @@ mod tests {
         std::fs::write(module.join("arguments.crn"), "arguments { name: String }\n").unwrap();
         std::fs::write(
             module.join("provider.crn"),
-            "fn version() { env('MODE') }\nprovider mock { version = version() }\n",
+            "fn version() { env('MODE') }\nprovider mock { x = version() }\n",
         )
         .unwrap();
         let context = ProviderContext::new(carina_core::EnvironmentSnapshot::new([(

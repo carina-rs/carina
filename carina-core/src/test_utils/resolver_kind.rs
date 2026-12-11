@@ -567,6 +567,7 @@ pub(crate) fn same_parse_error(
         }
         // Presentation and typed identity above already compare these leaves.
         ParseErrorLeaf::RetainedEvidence(_)
+        | ParseErrorLeaf::Decrypt { .. }
         | ParseErrorLeaf::InsideSecret { .. }
         | ParseErrorLeaf::SecretInConstraint { .. }
         | ParseErrorLeaf::ValueWalk(_)
@@ -579,6 +580,7 @@ pub(crate) fn same_parse_error(
         | ParseErrorLeaf::ReservedResourceAttribute { .. }
         | ParseErrorLeaf::InterpolationNotAllowedInLiteralString { .. }
         | ParseErrorLeaf::InvalidResourceIdentity { .. }
+        | ParseErrorLeaf::BackendValueNotKnown(_)
         | ParseErrorLeaf::InvalidResourceType(_)
         | ParseErrorLeaf::DuplicateBinding { .. }
         | ParseErrorLeaf::InternalError { .. }

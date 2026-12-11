@@ -1,11 +1,14 @@
 use std::fs;
 use std::sync::{Arc, Barrier};
 
-use carina_core::{UserDirs, parser::ProviderConfig};
+use carina_core::{
+    UserDirs,
+    parser::{ProviderConfig, ProviderLoadingConfig},
+};
 use carina_provider_resolver::{LockFile, LockMode, ProviderInstallLock, resolve_all};
 
-fn file_provider(name: &str, path: &std::path::Path) -> ProviderConfig {
-    ProviderConfig {
+fn file_provider(name: &str, path: &std::path::Path) -> ProviderLoadingConfig {
+    ProviderConfig::<carina_core::resource::NoPlaceholder> {
         name: name.to_string(),
         source: Some(format!("file://{}", path.display()).parse().unwrap()),
         version: None,
@@ -15,6 +18,7 @@ fn file_provider(name: &str, path: &std::path::Path) -> ProviderConfig {
         attributes: Default::default(),
         default_tags: Default::default(),
     }
+    .loading_projection()
 }
 
 #[test]
