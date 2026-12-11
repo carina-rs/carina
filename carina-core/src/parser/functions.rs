@@ -1371,6 +1371,7 @@ pub(crate) fn validate_pending_function_type_check(
                                     }
                                 }
                                 leaf @ (ParseErrorLeaf::RetainedEvidence(_)
+                            | ParseErrorLeaf::Decrypt { .. }
                             | ParseErrorLeaf::InsideSecret { .. }
                             | ParseErrorLeaf::SecretInConstraint { .. }
                             | ParseErrorLeaf::InterpolationInConstraintString { .. }
@@ -1468,6 +1469,7 @@ pub(crate) fn evaluate_user_function<Source: super::context::EvaluationSource>(
                     message,
                 },
                 leaf @ (ParseErrorLeaf::RetainedEvidence(_)
+                | ParseErrorLeaf::Decrypt { .. }
                 | ParseErrorLeaf::InsideSecret { .. }
                 | ParseErrorLeaf::SecretInConstraint { .. }
                 | ParseErrorLeaf::InterpolationInConstraintString { .. }

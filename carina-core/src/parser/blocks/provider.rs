@@ -54,7 +54,7 @@ pub(in crate::parser) fn parse_provider_loading_header(
                         && span.contains(finding.location().span())
                 }) {
                     return Err(ParseError::Leaf(ParseErrorLeaf::ProtectedFile(
-                        crate::parser::ProtectedParseFailure::secret_positions(report),
+                        Box::new(crate::parser::ProtectedParseFailure::secret_positions(report)),
                     )));
                 }
                 return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {

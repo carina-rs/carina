@@ -164,6 +164,7 @@ impl DuplicateDeclaration {
                         .any(|occurrence| occurrence.kind == DeclarationKind::UserFunction)
             }
             parser::ParseErrorLeaf::RetainedEvidence(_)
+            | parser::ParseErrorLeaf::Decrypt { .. }
             | parser::ParseErrorLeaf::InsideSecret { .. }
             | parser::ParseErrorLeaf::SecretInConstraint { .. }
             | parser::ParseErrorLeaf::InterpolationInConstraintString { .. }

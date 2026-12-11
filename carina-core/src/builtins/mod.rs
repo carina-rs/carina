@@ -72,9 +72,9 @@ impl Builtin {
     ) -> Result<Value<P, B>, crate::parser::ParseError> {
         let Self::Function(name) = self else {
             return Err(crate::parser::ParseError::Leaf(
-                ParseErrorLeaf::ProtectedFile(
+                ParseErrorLeaf::ProtectedFile(Box::new(
                     crate::parser::ProtectedParseFailure::secret_positions(rejected_positions()),
-                ),
+                )),
             ));
         };
         Ok(Value::Deferred(DeferredValue::FunctionCall {

@@ -8047,6 +8047,7 @@ impl<'a> TypeResolutionParserError<'a> {
                                 source_file.map(|file| (file, token))
                             }
                             ParseErrorLeaf::RetainedEvidence(_)
+                            | ParseErrorLeaf::Decrypt { .. }
                             | ParseErrorLeaf::InsideSecret { .. }
                             | ParseErrorLeaf::SecretInConstraint { .. }
                             | ParseErrorLeaf::InterpolationInConstraintString { .. }

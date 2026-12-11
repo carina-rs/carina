@@ -53,6 +53,7 @@ pub enum ParseFailureKind {
     Syntax,
     UnterminatedHeredoc,
     InvalidExpression,
+    Decrypt(super::DecryptError),
     SecretPositions(crate::validation::secret_uses::SecretUseReport),
 }
 /// Protected failures retain only a static kind, parser coordinates, or fixed
@@ -63,6 +64,27 @@ pub struct ProtectedParseFailure {
     range: ParseWarningSpan,
 }
 impl ProtectedParseFailure {
+    pub(super) fn decrypt(error: super::DecryptError, range: ParseWarningSpan) -> Self {
+        Self {
+            kind: ParseFailureKind::Decrypt(error),
+            range,
+        }
+    }
+
+    pub(super) fn with_decrypt(self, error: super::DecryptError) -> Self {
+        Self::decrypt(error, self.range)
+    }
+
+    pub(crate) fn decrypt_error(&self) -> Option<super::DecryptError> {
+        match self.kind() {
+            ParseFailureKind::Decrypt(error) => Some(*error),
+            ParseFailureKind::Syntax
+            | ParseFailureKind::UnterminatedHeredoc
+            | ParseFailureKind::InvalidExpression
+            | ParseFailureKind::SecretPositions(_) => None,
+        }
+    }
+
     pub(crate) fn secret_positions(
         report: crate::validation::secret_uses::SecretUseReport,
     ) -> Self {
@@ -132,6 +154,7 @@ impl ProtectedParseFailure {
         match &self.kind {
             ParseFailureKind::SecretPositions(report) => Some(report),
             ParseFailureKind::Syntax
+            | ParseFailureKind::Decrypt(_)
             | ParseFailureKind::UnterminatedHeredoc
             | ParseFailureKind::InvalidExpression => None,
         }
@@ -141,7 +164,8 @@ impl std::fmt::Display for ProtectedParseFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let label = match &self.kind {
             ParseFailureKind::SecretPositions(_) => {
-                let error = super::ParseError::Leaf(ParseErrorLeaf::ProtectedFile(self.clone()));
+                let error =
+                    super::ParseError::Leaf(ParseErrorLeaf::ProtectedFile(Box::new(self.clone())));
                 for (index, diagnostic) in error
                     .diagnostics(None, super::ParseDiagnosticStyle::Machine)
                     .iter()
@@ -155,6 +179,7 @@ impl std::fmt::Display for ProtectedParseFailure {
                 return Ok(());
             }
             ParseFailureKind::Syntax => "Syntax error",
+            ParseFailureKind::Decrypt(error) => return std::fmt::Display::fmt(error, f),
             ParseFailureKind::UnterminatedHeredoc => "Unterminated heredoc",
             ParseFailureKind::InvalidExpression => "Invalid expression",
         };
@@ -170,6 +195,25 @@ impl std::error::Error for ProtectedParseFailure {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn protected_decrypt_failures_retain_only_the_reason_and_coordinates() {
+        use std::error::Error;
+        for (error, message) in super::super::decrypt_tests::FAILURES {
+            let range = ParseWarningSpan {
+                start_line: 3,
+                start_column: 5,
+                end_line: 3,
+                end_column: 29,
+            };
+            let failure = ProtectedParseFailure::decrypt(error, range.clone());
+            assert_eq!(failure.decrypt_error(), Some(error));
+            assert_eq!(failure.to_string(), message);
+            assert_eq!(failure.range(), &range);
+            assert!(failure.secret_position_report().is_none());
+            assert!(failure.source().is_none());
+            assert!(!format!("{failure:?}").contains("CANARY"));
+        }
+    }
     #[test]
     fn failed_file_decision_has_only_the_canonical_right_boundary() {
         for source in [

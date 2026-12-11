@@ -196,9 +196,9 @@ impl<'a> LoadingInventory<'a> {
         if report.findings().is_empty() {
             Ok(())
         } else {
-            Err(ParseError::Leaf(ParseErrorLeaf::ProtectedFile(
+            Err(ParseError::Leaf(ParseErrorLeaf::ProtectedFile(Box::new(
                 crate::parser::ProtectedParseFailure::secret_positions(report),
-            )))
+            ))))
         }
     }
 }

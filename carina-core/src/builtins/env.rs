@@ -274,8 +274,8 @@ mod tests {
     #[test]
     fn env_diagnostic_consumers_show_public_strings() {
         let config = ProviderContext {
-            decryptor: Some(std::sync::Arc::new(|ciphertext, key| {
-                Err(format!("decrypt failed: {ciphertext}, key={key:?}"))
+            decryptor: Some(std::sync::Arc::new(|_, _| {
+                Err(crate::parser::DecryptError::Other)
             })),
             ..ProviderContext::new(EnvironmentSnapshot::new([
                 ("VALUE".to_string(), "env-diagnostic-value".into()),

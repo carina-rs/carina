@@ -198,8 +198,8 @@ impl crate::validation::secret_uses::AllowedSecretPosition {
                 "decrypt() requires a configured provider with encryption support",
             )
         })?;
-        let plaintext =
-            decryptor(strings[0], strings.get(1).copied()).map_err(InsideSecret::inside_secret)?;
+        let plaintext = decryptor(strings[0], strings.get(1).copied())
+            .map_err(crate::resolver::ResolutionError::Decrypt)?;
         self.seal(super::PublicValue::admit(Value::Concrete(
             ConcreteValue::String(plaintext.into()),
         ))?)
