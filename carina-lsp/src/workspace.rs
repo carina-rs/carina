@@ -362,7 +362,7 @@ mod tests {
         fs::create_dir(&module).unwrap();
         fs::write(
             dir.path().join("main.crn"),
-            "fn version() { env('MODE') }\nprovider mock { version = version() }\nlet module = use { source = './module' }\n",
+            "fn version() { env('MODE') }\nprovider mock { x = version() }\nlet module = use { source = './module' }\n",
         )
         .unwrap();
         let environment =

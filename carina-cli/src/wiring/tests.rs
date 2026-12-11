@@ -536,7 +536,7 @@ fn static_validation_walks_multifile_modules_using_environment_snapshot() {
     std::fs::write(module.join("arguments.crn"), "arguments { name: String }\n").unwrap();
     std::fs::write(
         module.join("provider.crn"),
-        "fn module_version() { env('MODULE_VERSION') }\nprovider mock { version = module_version() }\n",
+        "fn module_version() { env('MODULE_VERSION') }\nprovider mock { x = module_version() }\n",
     )
     .unwrap();
     let project_path = carina_core::paths::ResolvedPath::new(project.path()).unwrap();

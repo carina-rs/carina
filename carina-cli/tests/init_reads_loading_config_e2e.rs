@@ -1,0 +1,349 @@
+//! carina#3920 case C: init evaluates only provider loading and backend inputs.
+
+#[path = "support/init_loading_project.rs"]
+mod fixture;
+
+use std::{fs, process::Output};
+
+use fixture::{Project, output_text};
+
+const SECRET_POSITION: &str =
+    "[secret-position] secret() and decrypt() cannot be used in provider or backend configuration.";
+
+fn assert_initialized(output: &Output) {
+    assert!(output.status.success(), "{}", output_text(output));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Initialized successfully."),
+        "{}",
+        output_text(output),
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("decrypt() requires"),
+        "{}",
+        output_text(output),
+    );
+}
+
+fn init_project(files: &[(&str, &str)]) -> Project {
+    let project = Project::new(files);
+    assert_initialized(&project.run(&["init", "."]));
+    project
+}
+
+fn assert_init_rejected(files: &[(&str, &str)], expected: &[&str]) {
+    let project = Project::new(files);
+    let output = project.run(&["init", "."]);
+    assert!(
+        output.status.code().is_some_and(|code| code != 0),
+        "{}",
+        output_text(&output),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for message in expected {
+        assert!(
+            stderr.contains(message),
+            "expected {message:?}: {}",
+            output_text(&output),
+        );
+    }
+}
+
+fn assert_backend_reference_rejected(files: &[(&str, &str)], reference: &str) {
+    let project = Project::new(files);
+    let output = project.run(&["init", "."]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.code().is_some_and(|code| code != 0),
+        "{}",
+        output_text(&output),
+    );
+    assert!(
+        !stdout.contains("Resolving"),
+        "backend references must be rejected before provider resolution: {}",
+        output_text(&output),
+    );
+    for expected in ["backend", "path", reference] {
+        assert!(
+            stderr.contains(expected),
+            "expected {expected:?}: {}",
+            output_text(&output),
+        );
+    }
+    assert!(
+        !stderr.contains("ResourceRef("),
+        "the error must identify the authored reference: {}",
+        output_text(&output),
+    );
+    for artifact in ["carina-backend.lock", ".carina"] {
+        assert!(
+            !project.path.join(artifact).exists(),
+            "{artifact} must not be created for an invalid backend: {}",
+            output_text(&output),
+        );
+    }
+}
+
+fn assert_backend_lock_path(project: &Project, expected: &str) {
+    let lock: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(project.path.join("carina-backend.lock")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(lock["attributes"]["path"], expected, "{lock}");
+}
+
+#[test]
+fn u1_init_skips_decrypt_in_resource_tags() {
+    init_project(&[
+        ("providers.crn", "provider mock {}\n"),
+        (
+            "main.crn",
+            "mock.test.Thing {\n  name = \"a\"\n  tags = { T = decrypt(\"Y2lwaGVy\") }\n}\n",
+        ),
+    ]);
+}
+
+#[test]
+fn u2_init_skips_decrypt_in_exports() {
+    init_project(&[
+        ("providers.crn", "provider mock {}\n"),
+        ("exports.crn", "exports { t = decrypt(\"Y2lwaGVy\") }\n"),
+    ]);
+}
+
+#[test]
+fn u3_init_skips_decrypt_in_module_arguments() {
+    init_project(&[
+        ("providers.crn", "provider mock {}\n"),
+        ("m/main.crn", "arguments { x: String }\n"),
+        (
+            "main.crn",
+            "let mod = use { source = \"./m\" }\nmod { x = decrypt(\"Y2lwaGVy\") }\n",
+        ),
+    ]);
+}
+
+#[test]
+fn u4_init_skips_decrypt_in_unused_let() {
+    init_project(&[
+        ("providers.crn", "provider mock {}\n"),
+        ("main.crn", "let unused = decrypt(\"Y2lwaGVy\")\n"),
+    ]);
+}
+
+#[test]
+fn u5_init_skips_decrypt_in_unused_function() {
+    init_project(&[
+        ("providers.crn", "provider mock {}\n"),
+        ("main.crn", "fn unused() { decrypt(\"Y2lwaGVy\") }\n"),
+    ]);
+}
+
+#[test]
+fn u6_init_skips_unknown_function_in_resource_attribute() {
+    init_project(&[
+        ("providers.crn", "provider mock {}\n"),
+        ("main.crn", "mock.test.Thing { name = nofunc(\"x\") }\n"),
+    ]);
+}
+
+#[test]
+fn u7_init_skips_unknown_function_in_unused_function() {
+    init_project(&[
+        ("providers.crn", "provider mock {}\n"),
+        ("main.crn", "fn unused() { nofunc(\"x\") }\n"),
+    ]);
+}
+
+#[test]
+fn u8_init_skips_invalid_arithmetic_in_resource_attribute() {
+    init_project(&[
+        ("providers.crn", "provider mock {}\n"),
+        ("main.crn", "mock.test.Thing { name = 1 + \"x\" }\n"),
+    ]);
+}
+
+#[test]
+fn u9_init_skips_invalid_arithmetic_in_unused_let() {
+    init_project(&[
+        ("providers.crn", "provider mock {}\n"),
+        ("main.crn", "let unused = 1 + \"x\"\n"),
+    ]);
+}
+
+#[test]
+fn s8_init_skips_decrypt_referenced_by_ordinary_provider_attribute() {
+    init_project(&[(
+        "main.crn",
+        "let c = decrypt(\"Y2lwaGVy\")\nprovider mock { x = c }\n",
+    )]);
+}
+
+#[test]
+fn s9_init_skips_decrypt_function_in_ordinary_provider_attribute() {
+    init_project(&[(
+        "main.crn",
+        "fn c() { decrypt(\"Y2lwaGVy\") }\nprovider mock { x = c() }\n",
+    )]);
+}
+
+#[test]
+fn d5_init_rejects_resource_backend_reference_before_provider_resolution() {
+    assert_backend_reference_rejected(
+        &[(
+            "main.crn",
+            "provider mock {}\nlet r = mock.test.Thing { name = \"a\" }\nbackend local { path = r.name }\n",
+        )],
+        "r.name",
+    );
+}
+
+#[test]
+fn d6_init_rejects_upstream_backend_reference_before_provider_resolution() {
+    assert_backend_reference_rejected(
+        &[
+            (
+                "../up/main.crn",
+                "backend local { path = \"up.json\" }\nprovider mock {}\nexports { s = \"text\" }\n",
+            ),
+            (
+                "main.crn",
+                "let up = upstream_state { source = \"../up\" }\nbackend local { path = up.s }\nprovider mock {}\n",
+            ),
+        ],
+        "up.s",
+    );
+}
+
+#[test]
+fn d7_init_rejects_module_backend_reference_before_provider_resolution() {
+    assert_backend_reference_rejected(
+        &[
+            ("m/main.crn", "attributes { out: String = \"v\" }\n"),
+            (
+                "main.crn",
+                "let mod = use { source = \"./m\" }\nlet c = mod {}\nbackend local { path = c.out }\nprovider mock {}\n",
+            ),
+        ],
+        "c.out",
+    );
+}
+
+// guard: unchanged by case C
+#[test]
+fn b5_init_resolves_backend_path_from_sibling_let() {
+    let project = init_project(&[
+        ("providers.crn", "provider mock {}\n"),
+        ("backend.crn", "backend local { path = p }\n"),
+        ("vars.crn", "let p = \"sibling.json\"\n"),
+    ]);
+    assert_backend_lock_path(&project, "sibling.json");
+}
+
+// guard: unchanged by case C
+#[test]
+fn b4_init_resolves_backend_path_from_environment() {
+    let project = Project::new(&[
+        ("providers.crn", "provider mock {}\n"),
+        (
+            "backend.crn",
+            "backend local { path = env('PROBE_PATH') }\n",
+        ),
+    ]);
+    let output = project.run_with_env(&["init", "."], &[("PROBE_PATH", "env.json")]);
+    assert_initialized(&output);
+    assert_backend_lock_path(&project, "env.json");
+}
+
+// guard: unchanged by case C
+#[test]
+fn e1_init_rejects_missing_backend_environment_variable() {
+    assert_init_rejected(
+        &[
+            ("providers.crn", "provider mock {}\n"),
+            (
+                "backend.crn",
+                "backend local { path = env('PROBE_MISSING') }\n",
+            ),
+        ],
+        &["PROBE_MISSING", "is not set"],
+    );
+}
+
+// guard: unchanged by case C
+#[test]
+fn s1_init_rejects_direct_decrypt_in_provider_configuration() {
+    assert_init_rejected(
+        &[(
+            "providers.crn",
+            "provider mock { x = decrypt(\"Y2lwaGVy\") }\n",
+        )],
+        &[SECRET_POSITION],
+    );
+}
+
+// guard: unchanged by case C
+#[test]
+fn s5_init_rejects_direct_decrypt_in_backend_configuration() {
+    assert_init_rejected(
+        &[
+            ("providers.crn", "provider mock {}\n"),
+            (
+                "backend.crn",
+                "backend local { path = decrypt(\"Y2lwaGVy\") }\n",
+            ),
+        ],
+        &[SECRET_POSITION],
+    );
+}
+
+// guard: unchanged by case C
+#[test]
+fn s7_init_rejects_secret_let_referenced_by_backend_path() {
+    assert_init_rejected(
+        &[(
+            "main.crn",
+            "let p = decrypt(\"Y2lwaGVy\")\nbackend local { path = p }\nprovider mock {}\n",
+        )],
+        &["[secret-position]"],
+    );
+}
+
+// guard: unchanged by case C
+#[test]
+fn u15_init_still_parses_resource_syntax() {
+    assert_init_rejected(
+        &[
+            ("providers.crn", "provider mock {}\n"),
+            ("main.crn", "mock.test.Thing { name = \"a\" "),
+        ],
+        &[],
+    );
+}
+
+// guard: unchanged by case C
+#[test]
+fn p2_init_rejects_non_literal_provider_source() {
+    assert_init_rejected(
+        &[(
+            "main.crn",
+            "let s = \"file:///nonexistent/x.wasm\"\nprovider mock { source = s }\n",
+        )],
+        &["'source' must be a string literal"],
+    );
+}
+
+// guard: unchanged by case C
+#[test]
+fn n5_init_does_not_fetch_module_providers() {
+    init_project(&[
+        (
+            "m/main.crn",
+            "provider mock { source = \"file:///nonexistent/inmodule.wasm\" }\n",
+        ),
+        (
+            "main.crn",
+            "provider mock {}\nlet mod = use { source = \"./m\" }\nmod {}\n",
+        ),
+    ]);
+}

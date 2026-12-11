@@ -371,8 +371,8 @@ mod tests {
         ));
         for (label, source) in [
             (
-                "provider version",
-                "fn version() { env('VALUE') }\nprovider mock { version = version() }",
+                "provider attribute",
+                "fn version() { env('VALUE') }\nprovider mock { x = { available = 1 }[version()] }",
             ),
             (
                 "for iterable",
@@ -424,7 +424,7 @@ mod tests {
             ("map", "map(): field 'env-diagnostic-field' not found in map element"),
             ("provider text", "provider saw env-diagnostic-value"),
             ("provider string-list text", "provider saw env-diagnostic-value"),
-            ("provider version", "Invalid expression at line 2: Provider 'mock': Invalid version constraint 'env-diagnostic-value': unexpected character 'e' while parsing major version number"),
+            ("provider attribute", "Invalid expression at line 2: key 'env-diagnostic-value' not found in map; available keys: 'available'"),
             ("for iterable", "Invalid expression at line 1: `for v in ...` — iterable is string 'env-diagnostic-value' (expected list)"),
             ("missing binding", "cannot serialize at JSON conversion: unresolved reference missing['env-diagnostic-value']"),
             ("reference subscript", "cannot serialize at JSON conversion: unresolved reference missing.value['env-diagnostic-value']"),

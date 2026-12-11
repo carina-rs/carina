@@ -138,7 +138,7 @@ fn formatting_discovery_uses_environment_snapshot() {
     let directory = tempfile::tempdir().unwrap();
     fs::write(
         directory.path().join("main.crn"),
-        "fn version() { env('MODE') }\nprovider mock { version = version() }\n",
+        "fn version() { env('MODE') }\nprovider mock { x = version() }\n",
     )
     .unwrap();
     let environment = carina_core::EnvironmentSnapshot::new([("MODE".to_string(), "1.0.0".into())]);
