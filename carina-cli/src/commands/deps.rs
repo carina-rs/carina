@@ -1,10 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use carina_core::EnvironmentSnapshot;
-use carina_core::parser::ProviderContext;
 use carina_core::paths::{CanonicalPath, ResolvedPath};
-use carina_core::upstream_exports::UpstreamBootstrapContext;
 use carina_core::upstream_graph::walk_upstream_graph;
 use serde::Serialize;
 
@@ -22,7 +19,7 @@ struct Upstream {
     source: String,
 }
 
-pub fn run_deps(paths: &[PathBuf], environment: EnvironmentSnapshot) -> Result<String, AppError> {
+pub fn run_deps(paths: &[PathBuf]) -> Result<String, AppError> {
     let base = CanonicalPath::new(".").ok();
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
@@ -49,8 +46,7 @@ pub fn run_deps(paths: &[PathBuf], environment: EnvironmentSnapshot) -> Result<S
         }
     }
     // No runtime, installed provider catalog, user directories, or backend.
-    let bootstrap = UpstreamBootstrapContext::from_runtime(&ProviderContext::new(environment));
-    let graph = match walk_upstream_graph(&roots, &bootstrap, base.as_ref()) {
+    let graph = match walk_upstream_graph(&roots, base.as_ref()) {
         Ok(graph) => graph,
         Err(findings) => {
             errors.extend(findings.iter().map(|error| error.render(base.as_ref())));

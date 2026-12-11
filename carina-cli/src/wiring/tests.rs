@@ -2462,7 +2462,7 @@ async fn factory_building_parses_grants_lazily_and_threads_matching_trust() {
     let called = Arc::clone(&loader_called);
     let (factories, errors) = build_factories_from_providers_impl_using_for_test(
         &user_dirs,
-        &[] as &[carina_core::parser::ExpandedProviderConfig],
+        &provider_loading_configs(&[] as &[carina_core::parser::ExpandedProviderConfig]),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
         false,
         &invalid,
@@ -2484,7 +2484,7 @@ async fn factory_building_parses_grants_lazily_and_threads_matching_trust() {
     let called = Arc::clone(&loader_called);
     let result = build_factories_from_providers_impl_using_for_test(
         &user_dirs,
-        std::slice::from_ref(&config),
+        &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
         false,
         &invalid,
@@ -2514,7 +2514,7 @@ async fn factory_building_parses_grants_lazily_and_threads_matching_trust() {
     let observed = Arc::clone(&saw_aws);
     let (factories, errors) = build_factories_from_providers_impl_using_for_test(
         &user_dirs,
-        &[config],
+        &provider_loading_configs(&[config]),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
         false,
         &valid,
@@ -2572,7 +2572,7 @@ async fn duplicate_sourced_default_provider_kind_stops_before_a_second_load() {
 
     let result = build_factories_from_providers_impl_using_for_test(
         &user_dirs,
-        &configs,
+        &provider_loading_configs(&configs),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
         true,
         &inputs,
@@ -2600,7 +2600,7 @@ async fn duplicate_sourced_default_provider_kind_stops_before_a_second_load() {
     let observed = Arc::clone(&formatting_loads);
     let (factories, errors) = build_factories_from_providers_impl_using_for_test(
         &user_dirs,
-        &configs,
+        &provider_loading_configs(&configs),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
         false,
         &inputs,
@@ -2650,7 +2650,7 @@ async fn aws_credential_load_error_maps_to_typed_startup_error() {
     let grants = TrustedLocalGrantInputs::new(vec![format!("{}=aws", source_path.display())], None);
     let result = build_factories_from_providers_impl_using_for_test(
         &user_dirs,
-        &[config],
+        &provider_loading_configs(&[config]),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
         true,
         &grants,
@@ -3224,7 +3224,7 @@ async fn typed_provider_name_mismatches_map_to_fatal_source_errors() {
     let wasm_path = tmp.path().join("provider.wasm");
     std::fs::write(&wasm_path, b"fixture").unwrap();
     let source: ProviderSource = format!("file://{}", wasm_path.display()).parse().unwrap();
-    let config = ProviderConfig {
+    let config = ProviderConfig::<NoPlaceholder> {
         name: "configured".into(),
         source: Some(source.clone()),
         version: None,
@@ -3236,7 +3236,7 @@ async fn typed_provider_name_mismatches_map_to_fatal_source_errors() {
     };
     let installed = carina_provider_resolver::find_file_provider_source(
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        &config,
+        &config.loading_projection(),
     )
     .unwrap();
 
@@ -3286,7 +3286,7 @@ async fn typed_provider_name_mismatches_map_to_fatal_source_errors() {
     let inputs = TrustedLocalGrantInputs::new(Vec::new(), None);
     let result = build_factories_from_providers_impl_using_for_test(
         &user_dirs,
-        std::slice::from_ref(&config),
+        &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
         true,
         &inputs,
@@ -3309,7 +3309,7 @@ async fn typed_provider_name_mismatches_map_to_fatal_source_errors() {
         TrustedLocalGrantInputs::new(vec![format!("{}=aws", wasm_path.display())], None);
     let result = build_factories_from_providers_impl_using_for_test(
         &user_dirs,
-        std::slice::from_ref(&config),
+        &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
         true,
         &trusted_inputs,
@@ -3326,7 +3326,7 @@ async fn typed_provider_name_mismatches_map_to_fatal_source_errors() {
 
     let (factories, errors) = build_factories_from_providers_impl_using_for_test(
         &user_dirs,
-        std::slice::from_ref(&config),
+        &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
         false,
         &inputs,
@@ -3410,7 +3410,7 @@ async fn unverified_official_factory_load_case() {
 
     let result = build_factories_from_providers_impl_using_for_test(
         &user_dirs,
-        std::slice::from_ref(&config),
+        &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
         false,
         &inputs,
@@ -3528,7 +3528,7 @@ where
     let user_dirs = crate::test_support::TestCommandRuntime::new();
     let (mut factories, _) = build_factories_from_providers(
         &user_dirs,
-        provider_configs.as_provider_configs(),
+        &provider_loading_configs(provider_configs.as_provider_configs()),
         &carina_core::paths::ResolvedPath::new(base_dir).unwrap(),
         &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
     )?;
@@ -14864,7 +14864,7 @@ async fn installed_revision_instantiation_error_includes_lock_provenance() {
 
     let (factories, errors) = build_factories_from_providers_impl_using_for_test(
         &user_dirs,
-        &[config],
+        &provider_loading_configs(&[config]),
         &carina_core::paths::ResolvedPath::new(base).unwrap(),
         false,
         &inputs,
@@ -14936,7 +14936,7 @@ fn missing_locked_revision_artifact_reaches_cli_with_pin_and_init_hint() {
 
     let (factories, errors) = build_factories_from_providers(
         &user_dirs,
-        &[config],
+        &provider_loading_configs(&[config]),
         &carina_core::paths::ResolvedPath::new(base).unwrap(),
         &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
     )
@@ -15006,7 +15006,7 @@ async fn registry_source_reaches_cli_artifact_loader() {
 
     let (factories, errors) = build_factories_from_providers(
         &user_dirs,
-        &[config],
+        &provider_loading_configs(&[config]),
         &carina_core::paths::ResolvedPath::new(base).unwrap(),
         &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
     )
@@ -15067,7 +15067,7 @@ async fn registry_source_reaches_plan_apply_provider_loader() {
     };
     let (factories, errors) = build_factories_from_providers(
         &user_dirs,
-        std::slice::from_ref(&config),
+        &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(base).unwrap(),
         &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
     )
@@ -15112,7 +15112,7 @@ fn runtime_instantiation_error_retains_installed_artifact_provenance() {
     };
     let installed = carina_provider_resolver::find_file_provider_source(
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        &config,
+        &config.loading_projection(),
     )
     .unwrap();
 
@@ -15172,7 +15172,7 @@ fn formatting_factory_loader_returns_lock_constraint_errors() {
 
     let (factories, load_errors) = build_factories_from_providers_for_formatting(
         &user_dirs,
-        &[config],
+        &provider_loading_configs(&[config]),
         &carina_core::paths::ResolvedPath::new(base).unwrap(),
         &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
     )
@@ -15221,7 +15221,7 @@ sha256 = "3bd19254ba60717dabdc12c663ef96e0be72e5a2fbc192cf3a5d15ef6578f14f"
 
     let runtime_error = match build_factories_from_providers(
         &user_dirs,
-        std::slice::from_ref(&config),
+        &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(base).unwrap(),
         &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
     ) {
@@ -15257,7 +15257,7 @@ sha256 = "3bd19254ba60717dabdc12c663ef96e0be72e5a2fbc192cf3a5d15ef6578f14f"
 
     let (factories, load_errors) = build_factories_from_providers_for_formatting(
         &user_dirs,
-        &[config],
+        &provider_loading_configs(&[config]),
         &carina_core::paths::ResolvedPath::new(base).unwrap(),
         &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
     )
@@ -15330,7 +15330,7 @@ fn runtime_factory_loader_returns_lock_constraint_error_instead_of_exiting() {
 
     let result = build_factories_from_providers(
         &user_dirs,
-        &[config],
+        &provider_loading_configs(&[config]),
         &carina_core::paths::ResolvedPath::new(base).unwrap(),
         &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
     );

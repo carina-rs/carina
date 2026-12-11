@@ -55,6 +55,9 @@ mod functions;
 mod grammar;
 pub(crate) use grammar::is_wait_enum_identifier;
 mod let_binding;
+mod loading;
+pub use loading::DepsConfiguration;
+pub(crate) use loading::{DepsParseFailure, parse_deps_configuration};
 mod resolve;
 pub mod retained;
 mod scalar_constraints;
@@ -124,13 +127,13 @@ pub use ast::{
     ModuleResolvedInferredFile, ModuleResolvedParsedFile, MovedAddresses, ParsedBindingUses,
     ParsedDeferredForExpression, ParsedDeferredForPhase, ParsedExportParam, ParsedFile,
     ParserBindingMetadata, ParserDeferredForPhaseAudit, ParserPlaceholderBoundary,
-    PendingValueSlot, ProtectedPathKind, ProviderConfig, RequireBlock, ResolveExportBindingPhase,
-    ResolvedDeferredForExpressions, ResolvedDeferredForPhase, ResourceAddress, ResourceContext,
-    ResourceMut, ResourceRef, ResourceTypePath, RootBindingResolvedFile,
-    RootBindingResolvedInferredFile, RootBindingResolvedParsedFile, SavedDeferredForExpression,
-    ShapeMismatch, SourceFileId, SourceSpan, StateBlock, StateBlockAddress, TopLevelResourceRef,
-    TypeExpr, UntilPredicateAst, UpstreamState, UseStatement, UserFunction, UserFunctionBody,
-    ValidateExpr, ValidationBlock, WaitBinding,
+    PendingValueSlot, ProtectedPathKind, ProviderConfig, ProviderLoadingConfig, RequireBlock,
+    ResolveExportBindingPhase, ResolvedDeferredForExpressions, ResolvedDeferredForPhase,
+    ResourceAddress, ResourceContext, ResourceMut, ResourceRef, ResourceTypePath,
+    RootBindingResolvedFile, RootBindingResolvedInferredFile, RootBindingResolvedParsedFile,
+    SavedDeferredForExpression, ShapeMismatch, SourceFileId, SourceSpan, StateBlock,
+    StateBlockAddress, TopLevelResourceRef, TypeExpr, UntilPredicateAst, UpstreamState,
+    UseStatement, UserFunction, UserFunctionBody, ValidateExpr, ValidationBlock, WaitBinding,
 };
 pub(crate) use ast::{
     BareBindingSource, DeclarationSource, DeferredForResourceExpressionError, ParsedBareBindingUse,

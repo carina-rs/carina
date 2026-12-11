@@ -79,7 +79,7 @@ async fn run_init_with_provider_resolver(
     force: bool,
     resolve_providers: impl FnOnce(
         &ProviderInstallLock,
-        &[carina_core::parser::ProviderConfig],
+        &[carina_core::parser::ProviderLoadingConfig],
         LockMode,
     ) -> Result<usize, carina_provider_resolver::ResolveAllError>,
 ) -> Result<(), InitError> {
@@ -112,18 +112,17 @@ async fn run_init_with_provider_resolver(
     // parser rejects them). Restrict the pre-resolution check to
     // default instances so a named instance's deliberate absence
     // of `source` does not surface as a user error (carina#3023).
-    let missing_source: Vec<String> = loaded
-        .parsed
-        .providers
+    let provider_configs = crate::wiring::provider_loading_configs(&loaded.parsed.providers);
+    let missing_source: Vec<String> = provider_configs
         .iter()
         .filter(|provider| {
             provider.is_default()
-                && provider.source.is_none()
+                && provider.source().is_none()
                 && !carina_provider_mock::uses_builtin_provider(std::iter::once(*provider), |_| {
                     false
                 })
         })
-        .map(|p| crate::commands::missing_provider_source_message(&p.name))
+        .map(|p| crate::commands::missing_provider_source_message(p.name()))
         .collect();
     if !missing_source.is_empty() {
         return Err(InitError::Other(missing_source.join("\n")));
@@ -151,7 +150,6 @@ async fn run_init_with_provider_resolver(
                 base_dir.display()
             )
         })?;
-        let provider_configs = crate::wiring::provider_loading_configs(&loaded.parsed.providers);
         let resolved_count = resolve_providers(&install_lock, &provider_configs, mode)?;
 
         println!(
@@ -407,7 +405,7 @@ mod tests {
         let config = loaded.parsed.providers.first().unwrap();
         let installed = carina_provider_resolver::find_installed_provider(
             &carina_core::paths::ResolvedPath::new(project).unwrap(),
-            config,
+            &config.loading_projection(),
         )
         .unwrap();
         let grants = TrustedLocalGrants::parse(&[], None).unwrap();

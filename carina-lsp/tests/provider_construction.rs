@@ -66,7 +66,7 @@ async fn factory_loader_receives_resolver_verified_bytes_and_retains_error_prove
     let fixture = tempfile::tempdir().unwrap();
     let artifact = fixture.path().join("local.wasm");
     std::fs::write(&artifact, b"resolver-owned test bytes").unwrap();
-    let config = carina_core::parser::ProviderConfig {
+    let config = carina_core::parser::ProviderConfig::<carina_core::resource::NoPlaceholder> {
         name: "local".into(),
         source: Some(format!("file://{}", artifact.display()).parse().unwrap()),
         attributes: Default::default(),
@@ -75,7 +75,8 @@ async fn factory_loader_receives_resolver_verified_bytes_and_retains_error_prove
         revision: None,
         unresolved_attributes: Default::default(),
         binding: None,
-    };
+    }
+    .loading_projection();
     let calls = Arc::new(AtomicUsize::new(0));
     let loader: Box<VerifiedFactoryLoader> = Box::new({
         let calls = Arc::clone(&calls);

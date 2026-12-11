@@ -6315,6 +6315,61 @@ fn provider_revision_r2_rejects_user_function() {
     );
 }
 
+#[test]
+fn provider_loading_attributes_reject_secret_calls_before_literal_checks() {
+    for attribute in ["source", "version", "revision"] {
+        for expression in ["secret('LOADING_CANARY')", "decrypt('LOADING_CANARY')"] {
+            let mut context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+            context.decryptor = Some(std::sync::Arc::new(|_, _| {
+                panic!("a provider loading header must not invoke the decryptor")
+            }));
+            let input = format!("provider mock {{\n  {attribute} = {expression}\n}}\n");
+            let error = parse(&input, &context).expect_err("configuration secret position");
+            let message = error.to_string();
+            assert!(
+                message.contains("[secret-position] secret() and decrypt() cannot be used in provider or backend configuration."),
+                "{attribute}: {message}",
+            );
+            assert!(!message.contains("must be a string literal"), "{message}");
+            assert!(!message.contains("LOADING_CANARY"), "{message}");
+            assert_eq!(
+                error.secret_position_report().unwrap().findings()[0]
+                    .location()
+                    .span()
+                    .start_line(),
+                2,
+            );
+        }
+    }
+}
+
+#[test]
+fn provider_loading_projection_preserves_metadata_and_instance_identity() {
+    let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    let parsed = parse(
+        "provider mock { source = 'example/mock' version = '^1.0' region = 'public' default_tags = { Team = 'core' } }\nlet secondary = provider mock { region = 'other' }\n",
+        &context,
+    ).unwrap();
+    for config in &parsed.providers {
+        let loading: ProviderLoadingConfig = config.loading_projection();
+        assert_eq!(loading.name(), config.name);
+        assert_eq!(loading.binding(), config.binding.as_deref());
+        assert_eq!(loading.source(), config.source.as_ref());
+        assert_eq!(loading.version(), config.version.as_ref());
+        assert_eq!(loading.revision(), config.revision.as_deref());
+        assert_eq!(loading.is_default(), config.is_default());
+        assert_eq!(
+            crate::provider::ProviderInstanceKey::from(&loading),
+            crate::provider::ProviderInstanceKey::from(config),
+        );
+    }
+    let parsed = parse("provider mock { revision = 'main' }", &context).unwrap();
+    assert_eq!(
+        parsed.providers[0].loading_projection().revision(),
+        Some("main")
+    );
+}
+
 // guard: unchanged by case C
 #[test]
 fn provider_version_rejects_sibling_file_variable_with_attribute_line() {

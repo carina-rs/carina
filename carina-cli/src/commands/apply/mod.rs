@@ -3695,7 +3695,7 @@ async fn run_apply_from_plan_with_observer_factory(
         cancel,
         observer_factory,
         |runtime, providers, directory| {
-            ProviderLoad::load(
+            ProviderLoad::load_loading(
                 runtime,
                 providers,
                 directory,
@@ -3726,7 +3726,7 @@ pub async fn run_saved_apply_with_factories_for_test(
         ShutdownToken::running(),
         &cli_observer_factory,
         |runtime, providers, _| {
-            Ok(ProviderLoad::for_test_with_provider_phase(
+            Ok(ProviderLoad::for_test_loading(
                 runtime, factories, providers,
             ))
         },
@@ -3747,10 +3747,7 @@ async fn run_apply_from_plan_using(
     observer_factory: &ObserverFactory<'_, SavedModuleSource>,
     load_providers: impl FnOnce(
         &crate::runtime::CommandRuntime,
-        &[carina_core::parser::ProviderConfig<
-            carina_core::resource::NoPlaceholder,
-            carina_core::resource::AbsoluteBindingAddress,
-        >],
+        &[carina_core::parser::ProviderLoadingConfig],
         &ResolvedPath,
     ) -> Result<ProviderLoad, AppError>,
 ) -> Result<(), AppError> {
@@ -4651,7 +4648,7 @@ async fn run_apply_from_plan_locked(
         .iter()
         .map(carina_core::parser::ProviderConfig::loading_projection)
         .collect::<Vec<_>>();
-    let inspected_plan = match ProviderLoad::load(
+    let inspected_plan = match ProviderLoad::load_loading(
         runtime,
         &loading_configs,
         &source,

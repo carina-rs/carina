@@ -7,7 +7,7 @@ use fixture::{Project, output_text};
 
 fn assert_rejected_by_all_commands(files: &[(&str, &str)], attribute: &str) {
     let expected = format!("Provider 'mock': '{attribute}' must be a string literal");
-    for command in ["init", "validate", "plan"] {
+    for command in ["init", "validate", "plan", "apply"] {
         let project = Project::new(files);
         let output = project.run(&[command, "."]);
         assert!(
@@ -24,7 +24,7 @@ fn assert_rejected_by_all_commands(files: &[(&str, &str)], attribute: &str) {
 }
 
 #[test]
-fn v2_version_variable_is_rejected_by_init_validate_and_plan() {
+fn v2_version_variable_is_rejected_by_init_validate_plan_and_apply() {
     assert_rejected_by_all_commands(
         &[
             (
@@ -38,7 +38,7 @@ fn v2_version_variable_is_rejected_by_init_validate_and_plan() {
 }
 
 #[test]
-fn r1_revision_variable_is_rejected_by_init_validate_and_plan() {
+fn r1_revision_variable_is_rejected_by_init_validate_plan_and_apply() {
     assert_rejected_by_all_commands(
         &[
             (
@@ -53,7 +53,7 @@ fn r1_revision_variable_is_rejected_by_init_validate_and_plan() {
 
 // guard: unchanged by case C
 #[test]
-fn sibling_version_variable_is_rejected_by_init_validate_and_plan() {
+fn sibling_version_variable_is_rejected_by_init_validate_plan_and_apply() {
     assert_rejected_by_all_commands(
         &[
             ("providers.crn", "provider mock {\n  version = v\n}\n"),

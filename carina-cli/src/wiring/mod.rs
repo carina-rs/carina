@@ -128,7 +128,8 @@ use carina_core::name_override::{NameOverride, NameOverrideSource};
 use carina_core::parser::{
     ExpandedFile, ExpandedInferredExportParam, ExpandedInferredFile, ExpandedProviderConfig,
     IntoExpandedExportParam, ProviderConfig, ProviderConfiguration, ProviderConfigurations,
-    ReadOnlyProviderConfigs, ResolvedProviderConfigs, StateBlock, StateBlockAddress, WarningKind,
+    ProviderLoadingConfig, ReadOnlyProviderConfigs, ResolvedProviderConfigs, StateBlock,
+    StateBlockAddress, WarningKind,
 };
 #[cfg(test)]
 use carina_core::parser::{MovedAddresses, ParseWarning};
@@ -1968,10 +1969,24 @@ impl ProviderLoad {
         base_dir: &ResolvedPath,
         notices: &mut ProviderNoticeSink,
     ) -> Result<Self, AppError> {
+        Self::load_loading(
+            runtime,
+            &provider_loading_configs(providers),
+            base_dir,
+            notices,
+        )
+    }
+
+    pub(crate) fn load_loading(
+        runtime: &CommandRuntime,
+        providers: &[ProviderLoadingConfig],
+        base_dir: &ResolvedPath,
+        notices: &mut ProviderNoticeSink,
+    ) -> Result<Self, AppError> {
         let (factories, load_errors) =
             build_factories_from_providers(runtime, providers, base_dir, notices)?;
         Ok(Self {
-            context: WiringContext::new(runtime, factories, providers)?,
+            context: WiringContext::from_loading(runtime, factories, providers)?,
             load_errors,
         })
     }
@@ -1987,18 +2002,19 @@ impl ProviderLoad {
         base_dir: &ResolvedPath,
         notices: &mut ProviderNoticeSink,
     ) -> Result<(ReportingProviderLoad, Option<AppError>), AppError> {
+        let providers = provider_loading_configs(providers);
         Ok(
-            match build_schema_factories_from_providers(runtime, providers, base_dir, notices) {
+            match build_schema_factories_from_providers(runtime, &providers, base_dir, notices) {
                 Ok((factories, load_errors)) => (
                     ReportingProviderLoad {
-                        context: WiringContext::new(runtime, factories, providers)?,
+                        context: WiringContext::from_loading(runtime, factories, &providers)?,
                         load_errors,
                     },
                     None,
                 ),
                 Err(error) => (
                     ReportingProviderLoad {
-                        context: WiringContext::new(runtime, Vec::new(), providers)?,
+                        context: WiringContext::from_loading(runtime, Vec::new(), &providers)?,
                         load_errors: HashMap::new(),
                     },
                     Some(error),
@@ -2185,6 +2201,19 @@ impl ProviderLoad {
     ) -> Self {
         Self {
             context: WiringContext::new(runtime, factories, provider_configs)
+                .expect("test mock inputs must be valid"),
+            load_errors: HashMap::new(),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test_loading(
+        runtime: &CommandRuntime,
+        factories: Vec<LoadedProviderFactory>,
+        provider_configs: &[ProviderLoadingConfig],
+    ) -> Self {
+        Self {
+            context: WiringContext::from_loading(runtime, factories, provider_configs)
                 .expect("test mock inputs must be valid"),
             load_errors: HashMap::new(),
         }
@@ -2540,6 +2569,50 @@ impl ValidatedWiring {
 }
 
 impl<R> ValidatedConfig<R> {
+    #[cfg(test)]
+    pub(crate) fn from_factories_for_test_loading(
+        runtime: &CommandRuntime,
+        resources: R,
+        factories: Vec<Box<dyn ProviderFactory>>,
+        provider_configs: &[ProviderLoadingConfig],
+    ) -> Self {
+        Self::from_wiring_for_test(
+            ValidatedWiring {
+                load: ProviderLoad::for_test_loading(
+                    runtime,
+                    LoadedProviderFactory::for_test(factories),
+                    provider_configs,
+                )
+                .into_complete()
+                .expect("test provider load must be complete"),
+            },
+            resources,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_factories_with_additional_schemas_loading_for_test(
+        runtime: &CommandRuntime,
+        resources: R,
+        factories: Vec<Box<dyn ProviderFactory>>,
+        provider_configs: &[ProviderLoadingConfig],
+        additional_schemas: impl IntoIterator<Item = (String, ValidatedResourceSchema)>,
+    ) -> Self {
+        let context = WiringContext::from_loading_with_additional_schemas(
+            runtime,
+            LoadedProviderFactory::for_test(factories),
+            provider_configs,
+            additional_schemas,
+        )
+        .expect("test mock inputs must be valid");
+        Self::from_wiring_for_test(
+            ValidatedWiring {
+                load: CompleteProviderLoad { context },
+            },
+            resources,
+        )
+    }
+
     /// Borrow the exact provider context that validated this configuration.
     pub fn context(&self) -> &WiringContext {
         self.wiring.context()
@@ -3111,9 +3184,10 @@ impl FormattingProviderLoad {
         base_dir: &ResolvedPath,
         notices: &mut ProviderNoticeSink,
     ) -> Result<Self, AppError> {
+        let providers = provider_loading_configs(providers);
         let (factories, load_errors) =
-            build_factories_from_providers_for_formatting(runtime, providers, base_dir, notices)?;
-        let context = WiringContext::new(runtime, factories, providers)?;
+            build_factories_from_providers_for_formatting(runtime, &providers, base_dir, notices)?;
+        let context = WiringContext::from_loading(runtime, factories, &providers)?;
         Ok(Self {
             schemas: context.schemas().clone(),
             load_errors,
@@ -3144,10 +3218,8 @@ impl FormattingProviderLoad {
 ///
 /// A source-less named instance reuses its kind's default factory later during
 /// provider routing; it does not cause a factory to be loaded on its own.
-pub(crate) fn provider_factory_source<P: PlaceholderKind, B: BindingAddress>(
-    config: &ProviderConfig<P, B>,
-) -> Option<&ProviderSource> {
-    config.source.as_ref()
+pub(crate) fn provider_factory_source(config: &ProviderLoadingConfig) -> Option<&ProviderSource> {
+    config.source()
 }
 
 impl WiringContext {
@@ -3156,7 +3228,24 @@ impl WiringContext {
         factories: Vec<LoadedProviderFactory>,
         provider_configs: &[ProviderConfig<P, B>],
     ) -> Result<Self, AppError> {
-        Self::new_with_schema_registry(runtime, factories, provider_configs, SchemaRegistry::new())
+        Self::from_loading(
+            runtime,
+            factories,
+            &provider_loading_configs(provider_configs),
+        )
+    }
+
+    fn from_loading(
+        runtime: &CommandRuntime,
+        factories: Vec<LoadedProviderFactory>,
+        provider_configs: &[ProviderLoadingConfig],
+    ) -> Result<Self, AppError> {
+        Self::from_loading_with_schema_registry(
+            runtime,
+            factories,
+            provider_configs,
+            SchemaRegistry::new(),
+        )
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -3166,17 +3255,37 @@ impl WiringContext {
         provider_configs: &[ProviderConfig<P, B>],
         additional_schemas: impl IntoIterator<Item = (String, ValidatedResourceSchema)>,
     ) -> Result<Self, AppError> {
+        Self::from_loading_with_additional_schemas(
+            runtime,
+            loaded_factories,
+            &provider_loading_configs(provider_configs),
+            additional_schemas,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    fn from_loading_with_additional_schemas(
+        runtime: &CommandRuntime,
+        loaded_factories: Vec<LoadedProviderFactory>,
+        provider_configs: &[ProviderLoadingConfig],
+        additional_schemas: impl IntoIterator<Item = (String, ValidatedResourceSchema)>,
+    ) -> Result<Self, AppError> {
         let mut schemas = SchemaRegistry::new();
         for (provider, schema) in additional_schemas {
             schemas.insert(provider, schema);
         }
-        Self::new_with_schema_registry(runtime, loaded_factories, provider_configs, schemas)
+        Self::from_loading_with_schema_registry(
+            runtime,
+            loaded_factories,
+            provider_configs,
+            schemas,
+        )
     }
 
-    fn new_with_schema_registry<P: PlaceholderKind, B: BindingAddress>(
+    fn from_loading_with_schema_registry(
         runtime: &CommandRuntime,
         loaded_factories: Vec<LoadedProviderFactory>,
-        provider_configs: &[ProviderConfig<P, B>],
+        provider_configs: &[ProviderLoadingConfig],
         mut schemas: SchemaRegistry,
     ) -> Result<Self, AppError> {
         let uses_builtin_mock =
@@ -3392,25 +3501,24 @@ impl WiringContext {
 /// lock constraint is returned to the supervised command rather than exiting.
 pub(crate) fn provider_loading_configs<P: PlaceholderKind, B: BindingAddress>(
     providers: &[ProviderConfig<P, B>],
-) -> Vec<ProviderConfig<carina_core::resource::NoPlaceholder, B>> {
+) -> Vec<ProviderLoadingConfig> {
     providers
         .iter()
         .map(ProviderConfig::loading_projection)
         .collect()
 }
 
-fn build_factories_from_providers<P: PlaceholderKind, B: BindingAddress>(
+fn build_factories_from_providers(
     runtime: &CommandRuntime,
-    providers: &[ProviderConfig<P, B>],
+    providers: &[ProviderLoadingConfig],
     base_dir: &ResolvedPath,
     notices: &mut ProviderNoticeSink,
 ) -> Result<ProviderFactoryLoad, AppError> {
-    let providers = provider_loading_configs(providers);
-    carina_provider_resolver::validate_lock_constraints(base_dir, &providers)?;
+    carina_provider_resolver::validate_lock_constraints(base_dir, providers)?;
 
     build_factories_from_providers_impl(
         runtime,
-        &providers,
+        providers,
         base_dir,
         true,
         ProviderFactoryNetwork::Runtime,
@@ -3418,18 +3526,17 @@ fn build_factories_from_providers<P: PlaceholderKind, B: BindingAddress>(
     )
 }
 
-fn build_schema_factories_from_providers<P: PlaceholderKind, B: BindingAddress>(
+fn build_schema_factories_from_providers(
     runtime: &CommandRuntime,
-    providers: &[ProviderConfig<P, B>],
+    providers: &[ProviderLoadingConfig],
     base_dir: &ResolvedPath,
     notices: &mut ProviderNoticeSink,
 ) -> Result<ProviderFactoryLoad, AppError> {
-    let providers = provider_loading_configs(providers);
-    carina_provider_resolver::validate_lock_constraints(base_dir, &providers)?;
+    carina_provider_resolver::validate_lock_constraints(base_dir, providers)?;
 
     build_factories_from_providers_impl(
         runtime,
-        &providers,
+        providers,
         base_dir,
         true,
         ProviderFactoryNetwork::SchemaOnly,
@@ -3444,14 +3551,13 @@ fn build_schema_factories_from_providers<P: PlaceholderKind, B: BindingAddress>(
 /// `carina fmt` fail or emit a hard provider error.
 /// Suppressed provider and lock-constraint failures are returned as load errors
 /// so `--check` can report degraded conversion without failing formatting.
-fn build_factories_from_providers_for_formatting<P: PlaceholderKind, B: BindingAddress>(
+fn build_factories_from_providers_for_formatting(
     runtime: &CommandRuntime,
-    providers: &[ProviderConfig<P, B>],
+    providers: &[ProviderLoadingConfig],
     base_dir: &ResolvedPath,
     notices: &mut ProviderNoticeSink,
 ) -> Result<FormattingFactoryLoad, AppError> {
-    let providers = provider_loading_configs(providers);
-    if let Err(error) = carina_provider_resolver::validate_lock_constraints(base_dir, &providers) {
+    if let Err(error) = carina_provider_resolver::validate_lock_constraints(base_dir, providers) {
         return Ok((
             Vec::new(),
             HashMap::from([(
@@ -3463,7 +3569,7 @@ fn build_factories_from_providers_for_formatting<P: PlaceholderKind, B: BindingA
 
     let (factories, load_errors) = build_factories_from_providers_impl(
         runtime,
-        &providers,
+        providers,
         base_dir,
         false,
         ProviderFactoryNetwork::SchemaOnly,
@@ -3478,9 +3584,9 @@ fn build_factories_from_providers_for_formatting<P: PlaceholderKind, B: BindingA
     ))
 }
 
-fn build_factories_from_providers_impl<B: BindingAddress>(
+fn build_factories_from_providers_impl(
     runtime: &CommandRuntime,
-    providers: &[ProviderConfig<carina_core::resource::NoPlaceholder, B>],
+    providers: &[ProviderLoadingConfig],
     base_dir: &ResolvedPath,
     report_errors: bool,
     network: ProviderFactoryNetwork,
@@ -3544,9 +3650,9 @@ fn build_factories_from_providers_impl<B: BindingAddress>(
 }
 
 #[cfg(test)]
-fn build_factories_from_providers_impl_using_for_test<B: BindingAddress, L, Fut>(
+fn build_factories_from_providers_impl_using_for_test<L, Fut>(
     runtime: &CommandRuntime,
-    providers: &[ProviderConfig<carina_core::resource::NoPlaceholder, B>],
+    providers: &[ProviderLoadingConfig],
     base_dir: &ResolvedPath,
     report_errors: bool,
     grant_inputs: &TrustedLocalGrantInputs,
@@ -3576,9 +3682,9 @@ where
     )
 }
 
-fn build_factories_from_providers_impl_using<B: BindingAddress, L, Fut>(
+fn build_factories_from_providers_impl_using<L, Fut>(
     runtime: &CommandRuntime,
-    providers: &[ProviderConfig<carina_core::resource::NoPlaceholder, B>],
+    providers: &[ProviderLoadingConfig],
     base_dir: &ResolvedPath,
     report_errors: bool,
     grant_inputs: &TrustedLocalGrantInputs,
@@ -3605,26 +3711,27 @@ where
         let Some(source) = provider_factory_source(config) else {
             continue;
         };
-        if config.is_default() && !attempted_default_sources.insert(config.name.clone()) {
+        if config.is_default() && !attempted_default_sources.insert(config.name().to_owned()) {
             let reason = format!(
                 "Provider kind '{}' is declared more than once with a source; declare exactly one top-level `provider {}` block.",
-                config.name, config.name
+                config.name(),
+                config.name()
             );
             if report_errors {
                 return Err(AppError::Validation(reason));
             }
-            load_errors.insert(config.name.clone(), reason);
+            load_errors.insert(config.name().to_owned(), reason);
             continue;
         }
 
         let installed = match carina_provider_resolver::find_installed_provider(base_dir, config) {
             Ok(installed) => installed,
             Err(e) => {
-                let reason = format!("Provider '{}' {}", config.name, e);
+                let reason = format!("Provider '{}' {}", config.name(), e);
                 if report_errors {
                     notices.emit(ProviderLoadEvent::Failure(reason.clone()));
                 }
-                load_errors.insert(config.name.clone(), reason);
+                load_errors.insert(config.name().to_owned(), reason);
                 continue;
             }
         };
@@ -3654,7 +3761,7 @@ where
 
         match factory_result {
             Ok((factory, artifact)) => {
-                if let Some(constraint) = &config.version
+                if let Some(constraint) = config.version()
                     && let Err(message) = factory.verify_version(&constraint.raw)
                 {
                     let reason = installed
@@ -3665,7 +3772,7 @@ where
                     if report_errors {
                         notices.emit(ProviderLoadEvent::Failure(reason.clone()));
                     }
-                    load_errors.insert(config.name.clone(), reason);
+                    load_errors.insert(config.name().to_owned(), reason);
                     continue;
                 }
                 let runtime_artifact = installed.clone();
@@ -3707,7 +3814,7 @@ where
                 if report_errors {
                     notices.emit(ProviderLoadEvent::Failure(reason.clone()));
                 }
-                load_errors.insert(config.name.clone(), reason);
+                load_errors.insert(config.name().to_owned(), reason);
             }
         }
     }
@@ -11227,7 +11334,7 @@ fn schema_check_provider_configs(
 #[cfg(feature = "test-utils")]
 fn build_schema_only_factories_from_providers(
     runtime: &CommandRuntime,
-    providers: &[ProviderConfig<ParserPlaceholder, carina_core::resource::RelativeBindingName>],
+    providers: &[ProviderLoadingConfig],
     base_dir: &ResolvedPath,
     notices: &mut ProviderNoticeSink,
 ) -> Result<ProviderFactoryLoad, AppError> {
@@ -11243,22 +11350,21 @@ fn build_schema_only_factories_from_providers(
         let Some(source) = provider_factory_source(config) else {
             continue;
         };
-        if config.is_default() && !attempted_default_sources.insert(config.name.clone()) {
+        if config.is_default() && !attempted_default_sources.insert(config.name().to_owned()) {
             load_errors.insert(
-                config.name.clone(),
+                config.name().to_owned(),
                 format!(
                     "Provider kind '{}' is declared more than once with a source; declare exactly one top-level `provider {}` block.",
-                    config.name, config.name
+                    config.name(), config.name()
                 ),
             );
             continue;
         }
 
         let installed = match source {
-            ProviderSource::File(_) => carina_provider_resolver::find_file_provider_source(
-                base_dir,
-                &config.loading_projection(),
-            ),
+            ProviderSource::File(_) => {
+                carina_provider_resolver::find_file_provider_source(base_dir, config)
+            }
             ProviderSource::Remote(_) => {
                 carina_provider_resolver::find_installed_provider(base_dir, config)
             }
@@ -11267,8 +11373,8 @@ fn build_schema_only_factories_from_providers(
             Ok(installed) => installed,
             Err(error) => {
                 load_errors.insert(
-                    config.name.clone(),
-                    format!("Provider '{}' {error}", config.name),
+                    config.name().to_owned(),
+                    format!("Provider '{}' {error}", config.name()),
                 );
                 continue;
             }
@@ -11298,10 +11404,10 @@ fn build_schema_only_factories_from_providers(
         });
         match loaded {
             Ok((factory, artifact)) => {
-                if let Some(constraint) = &config.version
+                if let Some(constraint) = config.version()
                     && let Err(message) = factory.verify_version(&constraint.raw)
                 {
-                    load_errors.insert(config.name.clone(), message);
+                    load_errors.insert(config.name().to_owned(), message);
                     continue;
                 }
                 factories.push(LoadedProviderFactory::new(Box::new(factory), artifact));
@@ -11316,7 +11422,7 @@ fn build_schema_only_factories_from_providers(
                 {
                     return Err(mismatch);
                 }
-                load_errors.insert(config.name.clone(), error.to_string());
+                load_errors.insert(config.name().to_owned(), error.to_string());
             }
         }
     }

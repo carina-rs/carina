@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use carina_core::parser::{self, ProviderConfig, ProviderContext};
+use carina_core::parser::{self, ProviderConfig, ProviderContext, ProviderLoadingConfig};
 use carina_core::paths::{CanonicalPath, PathIdentity, ResolvedPath};
 use carina_core::resource::ParserPlaceholder;
 
@@ -91,7 +91,7 @@ impl DiscoveryScope {
 #[derive(Debug, Clone)]
 pub(crate) struct DiscoveredProviderConfig {
     comparison_key: ProviderConfig<ParserPlaceholder>,
-    factory_config: ProviderConfig,
+    factory_config: ProviderLoadingConfig,
 }
 
 impl DiscoveredProviderConfig {
@@ -107,7 +107,7 @@ impl DiscoveredProviderConfig {
         &self.comparison_key
     }
 
-    pub(crate) fn factory_config(&self) -> &ProviderConfig {
+    pub(crate) fn factory_config(&self) -> &ProviderLoadingConfig {
         &self.factory_config
     }
 }

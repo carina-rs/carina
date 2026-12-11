@@ -95,6 +95,14 @@ pub struct DeclarationOccurrence {
 }
 
 impl DeclarationOccurrence {
+    pub(crate) fn binding(file: &Path, location: parser::DeclarationLocation) -> Self {
+        Self {
+            kind: DeclarationKind::Binding,
+            file: file.to_path_buf(),
+            location,
+        }
+    }
+
     pub fn location(&self) -> &parser::DeclarationLocation {
         &self.location
     }
@@ -1123,6 +1131,53 @@ pub fn load_configuration_report(
     schemas: &SchemaRegistry,
 ) -> Result<LoadedConfig, ConfigurationLoadFailure> {
     load_configuration_in_context(path, config, schemas, strict_resolution_context())
+}
+
+/// Read literal upstream sources without evaluating any configuration values.
+pub fn load_deps_configuration_report(
+    path: &ResolvedPath,
+) -> Result<parser::DepsConfiguration, ConfigurationLoadFailure> {
+    let path_label = path.source_label();
+    let directory = path_label.as_path();
+    if path.is_file() {
+        return Err(ConfigurationLoadFailure::file(
+            format!("expected directory, got file: {}", directory.display()),
+            directory,
+        ));
+    }
+    if !path.is_dir() {
+        return Err(format!("Path not found: {}", directory.display()).into());
+    }
+    let overrides = SourceOverrides::new();
+    let files = DirectoryFiles::discover(path, &overrides).map_err(|error| {
+        ConfigurationLoadFailure::file(
+            format!("Failed to read directory {}: {error}", path.display()),
+            directory,
+        )
+    })?;
+    if files.is_empty() {
+        return Err(ConfigurationLoadFailure::file(
+            format!("No .crn files found in {}", directory.display()),
+            directory,
+        ));
+    }
+    let inputs = files
+        .read_all(&overrides)
+        .map_err(|failure| ConfigurationLoadFailure::file(failure.to_string(), &failure.file))?;
+    let sources = inputs
+        .sources
+        .into_iter()
+        .map(|(file, source)| (file.source_label(), source))
+        .collect::<Vec<_>>();
+    parser::parse_deps_configuration(&sources).map_err(|failure| match failure {
+        parser::DepsParseFailure::Parse(error) => {
+            ConfigurationLoadFailure::located(LocatedParseError::directory_wide(error), directory)
+        }
+        parser::DepsParseFailure::Duplicate(duplicate) => ConfigurationLoadFailure::file(
+            duplicate.to_string(),
+            &directory.join(duplicate.first_file().expect("duplicate has a source")),
+        ),
+    })
 }
 
 /// Load installation/discovery metadata, deferring unconsumed value roots.
