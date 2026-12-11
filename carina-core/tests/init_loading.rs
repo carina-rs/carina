@@ -398,6 +398,44 @@ fn backend_direct_env_error_keeps_the_attribute_location_and_builtin_prefix() {
 }
 
 #[test]
+fn backend_function_env_error_keeps_the_function_location() {
+    use carina_core::{
+        config_loader::load_configuration_for_bootstrap_report, parser::ProviderContext,
+        schema::SchemaRegistry,
+    };
+
+    for (expression, functions, declaration) in [
+        ("loc()", "fn loc() { env('NOPE_X') }", ""),
+        ("a()", "fn a() { b() }\nfn b() { env('NOPE_X') }", ""),
+        ("p", "fn loc() { env('NOPE_X') }", "let p = loc()"),
+    ] {
+        let directory = project(&[
+            (
+                "backend.crn",
+                &format!("backend local {{ path = {expression} }}"),
+            ),
+            ("f.crn", functions),
+            ("values.crn", declaration),
+        ]);
+        let path = ResolvedPath::new(directory.path()).unwrap();
+        let environment = EnvironmentSnapshot::empty();
+        let expected = load_configuration_for_bootstrap_report(
+            &path,
+            &ProviderContext::new(environment.clone()),
+            &SchemaRegistry::new(),
+        )
+        .err()
+        .expect("the full loader must report the missing environment variable")
+        .to_string();
+        let error = load_init_configuration_report(&path, &environment).unwrap_err();
+        assert_eq!(error.kind(), ConfigurationLoadFailureKind::BackendInput);
+        let rendered = error.to_string();
+        assert_eq!(rendered, expected, "path = {expression}");
+        assert!(!rendered.contains("backend.crn"), "{rendered}");
+    }
+}
+
+#[test]
 fn backend_let_env_error_is_reported_once_at_the_backend_attribute() {
     let directory = project(&[
         ("backend.crn", "backend local { path = p }"),

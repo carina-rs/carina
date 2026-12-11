@@ -3116,6 +3116,20 @@ fn resolve_directive_function_calls(
     })
 }
 
+/// Retain user-function error locations before runtime resolution renders them.
+pub(in crate::parser) fn resolve_backend_user_function_calls(
+    value: &Value,
+    session: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+) -> Result<Value, ParseError> {
+    resolve_function_calls_only::<ParserPlaceholder, _>(
+        value,
+        &HashMap::new(),
+        session.catalog(),
+        Some(session),
+        crate::config_loader::backend_resolution_context(strict_resolution_context()),
+    )
+}
+
 /// Walk a value tree and finalize any `Value::Deferred(DeferredValue::FunctionCall)` placeholder
 /// that the per-file parse deferred (typically because the user-fn
 /// lives in a sibling `.crn` — #2444). Recurses through `List` / `Map`

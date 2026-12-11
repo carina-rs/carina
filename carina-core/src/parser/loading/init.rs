@@ -801,8 +801,18 @@ impl BackendEvaluationSlice<'_> {
                     .find(|record| record.detail() == key)
                     .expect("backend key inventory")
                     .location();
+                let evaluated;
+                let input = if crate::parser::functions::contains_deferred_user_function_call(value)
+                {
+                    evaluated =
+                        crate::parser::resolve::resolve_backend_user_function_calls(value, session)
+                            .map_err(|error| error.at(location))?;
+                    &evaluated
+                } else {
+                    value.as_value()
+                };
                 let resolved = crate::resolver::resolve_ref_value_with_config(
-                    value,
+                    input,
                     &ResolvedBindings::<ParserPlaceholder, RelativeBindingName>::default(),
                     session,
                 )

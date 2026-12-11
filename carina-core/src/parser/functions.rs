@@ -421,7 +421,7 @@ fn function_argument_must_remain_deferred(argument: &FunctionArgument) -> bool {
     })
 }
 
-fn contains_deferred_user_function_call(value: &Value) -> bool {
+pub(in crate::parser) fn contains_deferred_user_function_call(value: &Value) -> bool {
     match value {
         Value::Deferred(DeferredValue::ModuleIf(deferred)) => deferred
             .values()
