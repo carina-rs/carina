@@ -232,6 +232,27 @@ fn deps_rejects_duplicate_upstream_bindings_across_files() {
 }
 
 #[test]
+fn deps_duplicate_in_upstream_directory_names_that_directory() {
+    let f = Fixture::new();
+    f.project("r", &[("x", "../b")]);
+    let upstream = f.project("b", &[]);
+    f.project("up", &[]);
+    for file in ["main.crn", "other.crn"] {
+        fs::write(
+            upstream.join(file),
+            "let up = upstream_state { source = '../up' }\n",
+        )
+        .unwrap();
+    }
+    f.assert_deps_error(
+        &["deps", "--json", "r"],
+        &[
+            "upstream_state 'x': b/main.crn: duplicate binding 'up': declared in main.crn and other.crn",
+        ],
+    );
+}
+
+#[test]
 fn deps_rejects_duplicate_upstream_bindings_in_one_file() {
     let f = Fixture::new();
     f.source_only_project(
@@ -240,6 +261,55 @@ fn deps_rejects_duplicate_upstream_bindings_in_one_file() {
     f.assert_deps_error(
         &["deps", "project", "--json"],
         &["Duplicate binding at line 2: up"],
+    );
+}
+
+#[test]
+fn deps_rejects_upstream_state_outside_a_top_level_let_value() {
+    for (source, line) in [
+        ("let up = (upstream_state { source = '../up' })", 1),
+        ("let m = { a = upstream_state { source = '../up' } }", 1),
+        ("let l = [upstream_state { source = '../up' }]", 1),
+        ("exports { x = upstream_state { source = '../up' } }", 1),
+        ("fn g() {\n  upstream_state { source = '../up' }\n}", 2),
+        ("let up = upstream_state { source = '../up' } ?? 1", 1),
+        (
+            "fn g() {\n  let up = upstream_state { source = '../up' }\n  1\n}",
+            2,
+        ),
+        (
+            "mock.test.Thing {\n  let up = upstream_state { source = '../up' }\n}",
+            2,
+        ),
+        ("let _ = [upstream_state { source = '../up' }]", 1),
+        (
+            "let up = upstream_state {\n  source = '../up'\n  nested = upstream_state { source = '../up' }\n}",
+            3,
+        ),
+    ] {
+        for file in ["main.crn", "other.crn"] {
+            let f = Fixture::new();
+            f.source_only_project("");
+            fs::write(f.root().join("project").join(file), source).unwrap();
+            f.assert_deps_error(
+                &["deps", "project", "--json"],
+                &[&format!(
+                    "project/{file}: Invalid expression at line {line}: upstream_state must be the whole value of a top-level let"
+                )],
+            );
+        }
+    }
+}
+
+#[test]
+fn deps_ignores_discarded_upstream_state_bindings() {
+    let f = Fixture::new();
+    f.source_only_project(
+        "let up = upstream_state { source = '../up' }\nlet _ = upstream_state { source = '../missing' }\n",
+    );
+    assert_eq!(
+        rows(&f.run(&["deps", "project", "--json"])),
+        vec![json!({"directory":"project","upstreams":[{"binding":"up","source":"up"}]})]
     );
 }
 

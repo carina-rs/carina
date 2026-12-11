@@ -97,20 +97,45 @@ pub(crate) fn parse_deps_configuration(
             .flat_map(|pair| pair.into_inner())
             .filter(|pair| pair.as_rule() == Rule::statement)
             .flat_map(|pair| pair.into_inner())
-            .filter(|pair| pair.as_rule() == Rule::let_binding)
         {
-            let mut parts = declaration.into_inner();
-            let name_pair = parts.next().expect("let binding name");
-            let name = ParserBindingName::from_let_binding_pair(name_pair.clone()).into_string();
-            if name == "_" {
-                continue;
+            let upstream_value = if declaration.as_rule() == Rule::let_binding {
+                declaration
+                    .clone()
+                    .into_inner()
+                    .nth(1)
+                    .and_then(unwrap_to_primary)
+                    .and_then(|primary| primary.into_inner().next())
+                    .filter(|value| value.as_rule() == Rule::upstream_state_expr)
+            } else {
+                None
+            };
+            // Inspect every subtree, including children of an admitted value.
+            // This validates placement without lowering ordinary expressions.
+            for value in declaration
+                .clone()
+                .into_inner()
+                .flatten()
+                .filter(|value| value.as_rule() == Rule::upstream_state_expr)
+            {
+                if upstream_value
+                    .as_ref()
+                    .is_none_or(|upstream| upstream.as_span() != value.as_span())
+                {
+                    return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                        line: file.original_position(value.as_span().start()).line(),
+                        message: "upstream_state must be the whole value of a top-level let"
+                            .to_owned(),
+                    })
+                    .in_file(path)
+                    .into());
+                }
             }
-            let rhs = parts.next().expect("let binding value");
-            let Some(primary) = unwrap_to_primary(rhs) else {
+            let Some(value) = upstream_value else {
                 continue;
             };
-            let value = primary.into_inner().next().expect("primary value");
-            if value.as_rule() != Rule::upstream_state_expr {
+            let name_pair = declaration.into_inner().next().expect("let binding name");
+            let name = ParserBindingName::from_let_binding_pair(name_pair.clone()).into_string();
+            if name == "_" {
                 continue;
             }
             let line = file.original_position(value.as_span().start()).line();

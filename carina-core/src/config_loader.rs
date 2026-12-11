@@ -1155,7 +1155,12 @@ pub fn load_deps_configuration_report(
             ConfigurationLoadFailure::located(LocatedParseError::directory_wide(error), directory)
         }
         parser::DepsParseFailure::Duplicate(duplicate) => ConfigurationLoadFailure::file(
-            duplicate.to_string(),
+            format!(
+                "{}: {duplicate}",
+                directory
+                    .join(duplicate.first_file().expect("duplicate has a source"))
+                    .display()
+            ),
             &directory.join(duplicate.first_file().expect("duplicate has a source")),
         ),
     })
@@ -1182,7 +1187,12 @@ pub fn load_init_configuration_report(
         }
         parser::InitParseFailure::Duplicate(declaration) => {
             let mut failure = ConfigurationLoadFailure::file(
-                declaration.to_string(),
+                format!(
+                    "{}: {declaration}",
+                    directory
+                        .join(declaration.first_file().expect("duplicate has a source"))
+                        .display()
+                ),
                 &directory.join(declaration.first_file().expect("duplicate has a source")),
             );
             failure.kind = ConfigurationLoadFailureKind::BackendInput;
