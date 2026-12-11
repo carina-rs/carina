@@ -472,6 +472,31 @@ fn s1_init_rejects_direct_decrypt_in_provider_configuration() {
     );
 }
 
+#[test]
+fn init_reports_provider_secret_position_before_multiple_backends() {
+    let project = Project::new(&[
+        (
+            "a.crn",
+            "provider mock {\n  x = secret('a')\n}\nbackend local {\n  path = 'a'\n}\n",
+        ),
+        ("b.crn", "backend local {\n  path = 'b'\n}\n"),
+    ]);
+    let output = project.run(&["init", "."]);
+    assert!(
+        output.status.code().is_some_and(|code| code != 0),
+        "{}",
+        output_text(&output),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(SECRET_POSITION), "{}", output_text(&output),);
+    assert!(
+        !stderr.contains("multiple backend blocks"),
+        "{}",
+        output_text(&output),
+    );
+    assert_no_loading_artifacts(&project, &output);
+}
+
 // guard: unchanged by case C
 #[test]
 fn s5_init_rejects_direct_decrypt_in_backend_configuration() {

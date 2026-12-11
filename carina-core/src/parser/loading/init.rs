@@ -927,9 +927,12 @@ pub(crate) fn parse_init_loading_configuration(
             }
         }
     }
-    // Header literal failures above precede every structural/backend check.
+    // Header literal failures above precede provider-position and backend checks.
     // Preserve every default header, including repeated provider kinds, just
     // as the former init caller passed them to provider resolution.
+    // Provider positions precede backend checks, even when there is no backend.
+    // Keep the whole file's unrelated secret findings outside this query.
+    inventory.secret_positions(&[])?;
     if backends.len() > 1 {
         let file = &syntax[backends[1].file];
         return Err(InitParseFailure::backend(
@@ -943,9 +946,7 @@ pub(crate) fn parse_init_loading_configuration(
             .in_file(file.path),
         ));
     }
-    // Provider positions are consumed even when there is no backend. Keep the
-    // whole file's unrelated secret findings outside this query.
-    inventory.secret_positions(&[])?;
+    // Backend positions are checked only after rejecting multiple backends.
     inventory
         .secret_positions(&backend_configuration)
         .map_err(InitParseFailure::backend)?;
