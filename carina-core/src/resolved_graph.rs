@@ -127,13 +127,14 @@ enum ExpandedTarget {
     },
     Wait {
         id: ResolvedResourceId,
+        target: AbsoluteBindingAddress,
     },
 }
 
 impl ExpandedTarget {
     fn id(&self) -> &ResolvedResourceId {
         match self {
-            Self::Managed { id, .. } | Self::DataSource { id } | Self::Wait { id } => id,
+            Self::Managed { id, .. } | Self::DataSource { id } | Self::Wait { id, .. } => id,
         }
     }
 }
@@ -266,6 +267,18 @@ impl ExpandedTargets {
                 reference: reference.to_string(),
             }),
         }
+    }
+
+    fn value_dependency_ids(&self, target: &ExpandedTarget) -> ResolvedDependencies {
+        let mut dependencies: ResolvedDependencies = std::iter::once(target.id().clone()).collect();
+        if let ExpandedTarget::Wait { target, .. } = target {
+            // The wait's own resolution reports invalid targets; preserve
+            // resolve_expanded_graph's deferred wait-error ordering.
+            if let Ok(Some(ExpandedTarget::Managed { id, .. })) = self.get(target) {
+                dependencies.insert(id.clone());
+            }
+        }
+        dependencies
     }
 }
 
@@ -783,7 +796,7 @@ impl ExpandedBindingIndex {
             return Ok(std::iter::once(target.id.clone()).collect());
         }
         if let Some(target) = self.targets.get(binding)? {
-            return Ok(std::iter::once(target.id().clone()).collect());
+            return Ok(self.targets.value_dependency_ids(target));
         }
         if let Some(dependencies) = self.composition_dependencies.get(reference) {
             return Ok(dependencies.clone());
@@ -1213,7 +1226,7 @@ fn build_expanded_targets<'a, S>(
     managed: impl IntoIterator<Item = &'a Resource>,
     compositions: &[crate::resource::LiveComposition],
     data_sources: &[DataSource<S>],
-    wait_bindings: impl IntoIterator<Item = &'a AbsoluteBindingAddress>,
+    wait_bindings: impl IntoIterator<Item = (&'a AbsoluteBindingAddress, &'a AbsoluteBindingAddress)>,
     metadata: &DataSourceReadGraphMetadata,
     prior_orphans: &crate::differ::Orphans,
 ) -> Result<ExpandedGraphTargets, ExpandedGraphResolutionError> {
@@ -1254,11 +1267,12 @@ fn build_expanded_targets<'a, S>(
         }
         targets.insert_identity(id.binding_address(), target)?;
     }
-    for binding in wait_bindings {
+    for (binding, target) in wait_bindings {
         targets.insert_binding(
             binding.clone(),
             ExpandedTarget::Wait {
                 id: wait_scheduler_id(binding).as_resolved().clone(),
+                target: target.clone(),
             },
         )?;
     }
@@ -1388,7 +1402,9 @@ pub fn resolve_data_source_read_dependencies<S: Clone>(
             .filter(|resource| resource.binding.is_some() || resource.id.identity_str().is_some()),
         compositions,
         data_sources,
-        wait_aliases.iter().map(|wait| &wait.binding),
+        wait_aliases
+            .iter()
+            .map(|wait| (&wait.binding, &wait.target)),
         metadata,
         prior_orphans,
     )?;
@@ -1630,7 +1646,7 @@ fn resolve_composition_dependencies(
         if let Some(target) = outputs.get(dependency.binding()) {
             dependencies.insert(target.id.clone());
         } else if let Some(target) = targets.get(dependency.binding())? {
-            dependencies.insert(target.id().clone());
+            dependencies.extend(targets.value_dependency_ids(target));
         } else if raw.contains_key(dependency) {
             dependencies.extend(resolve_composition_dependencies(
                 dependency,
@@ -1888,7 +1904,10 @@ where
         &parsed.resources,
         &parsed.compositions,
         &parsed.data_sources,
-        parsed.wait_bindings.iter().map(|wait| &wait.binding),
+        parsed
+            .wait_bindings
+            .iter()
+            .map(|wait| (&wait.binding, &wait.target)),
         &metadata,
         &prior_orphans,
     )?;

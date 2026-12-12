@@ -212,6 +212,8 @@ are compared as authored, without unescaping.
 
 Attributes read through the wait binding (`cert_issued.certificate_arn`) are the target's attributes, but a resource that references them is not created until the wait succeeds. Reference the target directly (`cert.certificate_arn`) to skip the wait. A wait is not stored in state.
 
+A resource that reads through the wait binding depends on the target just as a direct reference does. When the target must be replaced, Carina creates the new target, waits on it, updates the reader, and then deletes the old target, all in one apply. As with a direct reference, this requires the new and old targets to coexist: if the target's unique `name` is fixed, `plan` asks you to write it as `name_prefix` or change it in the same change.
+
 `depends_on` accepts local handles and resource-handle module outputs. For
 example, a consumer module can declare
 `validation_record: aws.route53.RecordSet` and use

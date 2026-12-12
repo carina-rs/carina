@@ -11767,8 +11767,8 @@ let reader = mock.test.Consumer { name = consumer.observed_name }
             .value_dependencies()
             .iter()
             .collect::<Vec<_>>(),
-        [resolved_wait.id.as_resolved()],
-        "a concrete wait output must retain the wait scheduler edge",
+        [resolved_wait.id.as_resolved(), resolved_wait.target_id.id()],
+        "a wait output depends on the wait and its target",
     );
 
     let producer_effect = crate::effect::Effect::Create(

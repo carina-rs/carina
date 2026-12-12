@@ -251,7 +251,7 @@ fn wait_target_and_consumer_replacement_preserves_wait_and_order() {
     let scenario = Scenario::applied(INITIAL_CONFIG);
     scenario.write_main(&replaced_consumer(INITIAL_CONFIG).replace(
         "  name = \"a\"",
-        "  name = \"a\"\n  replacement_key = \"x\"",
+        "  name = \"b\"\n  replacement_key = \"x\"",
     ));
 
     let plan = scenario.carina(&["plan", "."]);

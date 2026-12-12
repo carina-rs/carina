@@ -141,7 +141,10 @@ fn rotation(reference: &str) {
         "comment: '{}' → {reference}.name",
         before["name"].as_str().unwrap()
     );
-    if !plan.lines().any(|line| line.trim() == expected) {
+    if !plan.lines().any(|line| {
+        line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '│' | '├' | '└' | '─'))
+            == expected
+    }) {
         failures.push(format!("missing {expected:?}:\n{plan}"));
     }
 

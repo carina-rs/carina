@@ -30,7 +30,7 @@ struct Scenario {
 }
 
 impl Scenario {
-    fn replacing(reference: &str) -> Self {
+    fn applied(main: &str, reference: &str) -> Self {
         let temp = tempfile::tempdir().expect("create temporary project");
         let scenario = Self {
             project: temp.path().to_path_buf(),
@@ -42,7 +42,7 @@ impl Scenario {
             "backend local { path = \"carina.state.json\" }\n",
         )
         .unwrap();
-        fs::write(scenario.project.join("main.crn"), INITIAL_MAIN).unwrap();
+        fs::write(scenario.project.join("main.crn"), main).unwrap();
         fs::write(
             scenario.project.join("dist.crn"),
             format!(
@@ -52,6 +52,11 @@ impl Scenario {
         .unwrap();
         scenario.carina(&["init", "."]);
         scenario.carina(&["apply", "--auto-approve", "."]);
+        scenario
+    }
+
+    fn replacing(reference: &str) -> Self {
+        let scenario = Self::applied(INITIAL_MAIN, reference);
         let cert = scenario.attrs("cert");
         assert!(cert["identifier"].as_str().unwrap().starts_with("certa-"));
         assert_eq!(scenario.attrs("dist")["comment"], cert["identifier"]);
@@ -66,13 +71,25 @@ impl Scenario {
     }
 
     fn carina(&self, args: &[&str]) -> Output {
+        let output = self.carina_unchecked(args);
+        assert!(
+            output.status.success(),
+            "carina {} failed\nstdout:\n{}\nstderr:\n{}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        output
+    }
+
+    fn carina_unchecked(&self, args: &[&str]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_carina"));
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("CARINA_MOCK_") {
                 command.env_remove(key);
             }
         }
-        let output = command
+        command
             .current_dir(&self.project)
             .env("NO_COLOR", "1")
             .env_remove("CLICOLOR_FORCE")
@@ -83,15 +100,7 @@ impl Scenario {
             .env("CARINA_MOCK_OP_LOG", self.project.join("operations.log"))
             .args(args)
             .output()
-            .expect("run carina");
-        assert!(
-            output.status.success(),
-            "carina {} failed\nstdout:\n{}\nstderr:\n{}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        output
+            .expect("run carina")
     }
 
     fn attrs(&self, identity: &str) -> Value {
@@ -128,7 +137,11 @@ impl Scenario {
             self.attrs("cert")["identifier"].as_str().unwrap()
         );
         assert!(
-            stdout.lines().any(|line| line.trim() == expected),
+            stdout.lines().any(|line| {
+                line.trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '│' | '├' | '└' | '─')
+                }) == expected
+            }),
             "missing {expected:?}:\n{stdout}"
         );
     }
@@ -226,4 +239,35 @@ fn wait_target_replacement_live_apply_updates_consumer_before_delete() {
 #[test]
 fn direct_target_replacement_plan_cascades_to_consumer_control() {
     Scenario::replacing("cert").assert_plan_shape("cert");
+}
+
+#[test]
+fn wait_and_direct_target_replacement_reject_unchanged_fixed_name() {
+    let initial =
+        INITIAL_MAIN.replace("name_prefix     = \"certa-\"", "name            = \"cert\"");
+    for reference in ["cert_issued", "cert"] {
+        let scenario = Scenario::applied(&initial, reference);
+        fs::write(
+            scenario.project.join("main.crn"),
+            initial.replace("k1", "k2"),
+        )
+        .unwrap();
+
+        let plan = scenario.carina_unchecked(&["plan", "."]);
+        let stdout = String::from_utf8_lossy(&plan.stdout);
+        let stderr = String::from_utf8_lossy(&plan.stderr);
+        assert!(
+            !plan.status.success(),
+            "plan with {reference}.identifier must reject the fixed-name replacement\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        for expected in [
+            "must be replaced before it is deleted (create before destroy)",
+            "refers to it",
+        ] {
+            assert!(
+                stderr.contains(expected),
+                "plan with {reference}.identifier is missing {expected:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+    }
 }

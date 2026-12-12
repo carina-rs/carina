@@ -6117,6 +6117,7 @@ fn wait_replacement_plan(consumer_key: &str, target_key: &str, status: &str) -> 
                     .create_only()
                     .build(),
             )
+            .with_coexisting_replacement()
             .validate()
             .unwrap(),
     );
@@ -6156,7 +6157,8 @@ fn wait_satisfaction_recorded_for_replaced_consumer_and_unchanged_target() {
         plan.satisfied_waits()[0].scheduler_id(),
         crate::resolved_graph::wait_scheduler_id(&absolute_binding("ready")).as_resolved()
     );
-    plan.dependency_analysis(std::iter::empty()).unwrap();
+    let target = resolved_id(&ResourceId::with_identity("test", "r"));
+    plan.dependency_analysis([&target]).unwrap();
 }
 
 #[test]
@@ -6176,6 +6178,11 @@ fn wait_emitted_for_replaced_target_and_consumer_despite_satisfied_cached_state(
             matches!(effect, Effect::Create(resource) if resource.id == ResourceId::with_identity("test", "r"))
         })
         .unwrap();
+    let replacement = plan
+        .replace_display_info()
+        .find(|replacement| replacement.create_idx == target)
+        .expect("test.r replacement");
+    assert!(replacement.create_before_destroy, "{plan:?}");
     let consumer = plan
         .effects()
         .iter()
