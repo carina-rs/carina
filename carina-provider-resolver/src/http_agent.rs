@@ -222,13 +222,12 @@ impl<T: Transport> Connector<T> for IdleTimeoutConnector {
 
     fn connect(
         &self,
-        details: &ConnectionDetails<'_>,
+        _: &ConnectionDetails<'_>,
         chained: Option<T>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
         Ok(chained.map(|inner| IdleTimeoutTransport {
             inner,
             idle: self.idle,
-            host: details.uri.host().map(str::to_owned),
         }))
     }
 }
@@ -237,7 +236,6 @@ impl<T: Transport> Connector<T> for IdleTimeoutConnector {
 struct IdleTimeoutTransport<T> {
     inner: T,
     idle: Duration,
-    host: Option<String>,
 }
 
 impl<T: Transport> Transport for IdleTimeoutTransport<T> {
@@ -273,7 +271,6 @@ impl<T: Transport> Transport for IdleTimeoutTransport<T> {
                     io::ErrorKind::TimedOut,
                     IdleTimeout {
                         idle: self.idle,
-                        host: self.host.clone(),
                     },
                 ))
             } else {
@@ -294,20 +291,11 @@ impl<T: Transport> Transport for IdleTimeoutTransport<T> {
 #[derive(Debug)]
 struct IdleTimeout {
     idle: Duration,
-    host: Option<String>,
 }
 
 impl fmt::Display for IdleTimeout {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(host) = &self.host {
-            write!(
-                formatter,
-                "no data received from {host} for {:?}",
-                self.idle
-            )
-        } else {
-            write!(formatter, "no data received for {:?}", self.idle)
-        }
+        write!(formatter, "no data received for {:?}", self.idle)
     }
 }
 
@@ -331,7 +319,6 @@ fn render_transport_error(host: &str, error: &(dyn Error + 'static)) -> String {
         return render_transport_error(&error.host, &error.error);
     }
     if let Some(idle) = error.downcast_ref::<IdleTimeout>() {
-        let host = idle.host.as_deref().unwrap_or(host);
         return format!("no data received from {host} for {:?}", idle.idle);
     }
     if let Some(tls) = error.downcast_ref::<rustls::Error>() {
@@ -342,13 +329,7 @@ fn render_transport_error(host: &str, error: &(dyn Error + 'static)) -> String {
             ureq::Error::Io(error) => return render_transport_error(host, error),
             ureq::Error::Other(error) => return render_transport_error(host, error.as_ref()),
             ureq::Error::Timeout(ureq::Timeout::RecvResponse | ureq::Timeout::RecvBody) => {
-                return render_transport_error(
-                    host,
-                    &IdleTimeout {
-                        idle: IDLE_TIMEOUT,
-                        host: None,
-                    },
-                );
+                return render_transport_error(host, &IdleTimeout { idle: IDLE_TIMEOUT });
             }
             ureq::Error::Timeout(reason) => {
                 return format!("request to {host} timed out ({reason})");
@@ -604,13 +585,19 @@ pub(crate) mod tests {
             (Some("objects.example.test"), "objects.example.test"),
             (None, "api.github.com"),
         ] {
-            let error = ureq::Error::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                IdleTimeout {
+            let mut transport = HostTransport {
+                inner: IdleTimeoutTransport {
+                    inner: FailingTransport::new(Failure::Timeout(ureq::Timeout::RecvBody)),
                     idle: IDLE,
-                    host: host.map(str::to_owned),
                 },
-            ));
+                host: host.map(str::to_owned),
+            };
+            let error = transport
+                .await_input(NextTimeout {
+                    after: CONNECT.into(),
+                    reason: ureq::Timeout::RecvBody,
+                })
+                .unwrap_err();
             assert_eq!(
                 transport_error(url, &error),
                 format!("no data received from {expected} for 300ms")
@@ -911,7 +898,6 @@ pub(crate) mod tests {
             inner: IdleTimeoutTransport {
                 inner: FailingTransport::new(Failure::Timeout(ureq::Timeout::Await100)),
                 idle: IDLE,
-                host: Some("objects.example.test".into()),
             },
             host: Some("objects.example.test".into()),
         };

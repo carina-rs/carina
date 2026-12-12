@@ -8,6 +8,9 @@ disallowed-types = [
 
 disallowed-methods = [
   { path = "ureq::RequestBuilder::config", reason = "set provider request policy through carina-provider-resolver/src/http_agent.rs::provider_agent; request configuration can remove required timeouts or add total-transfer deadlines" },
+  { path = "ureq::RequestExt::with_default_agent", reason = "use ProviderAgent from carina-provider-resolver/src/http_agent.rs; the default request agent omits provider connect, resolve, and idle timeouts" },
+  { path = "ureq::RequestExt::with_agent", reason = "use ProviderAgent from carina-provider-resolver/src/http_agent.rs; request extensions can bypass the provider agent constructor" },
+  { path = "ureq::request_ext::WithAgent::configure", reason = "set provider request policy through carina-provider-resolver/src/http_agent.rs::provider_agent; request configuration can remove required timeouts or add total-transfer deadlines" },
   { path = "ureq::Agent::config_builder", reason = "construct provider HTTP agents through carina-provider-resolver/src/http_agent.rs::provider_agent so connect, resolve, and idle timeouts cannot be omitted" },
   { path = "ureq::Agent::new_with_defaults", reason = "construct provider HTTP agents through carina-provider-resolver/src/http_agent.rs::provider_agent so connect, resolve, and idle timeouts cannot be omitted" },
   { path = "ureq::Agent::new_with_config", reason = "construct provider HTTP agents through carina-provider-resolver/src/http_agent.rs::provider_agent so connect, resolve, and idle timeouts cannot be omitted" },
