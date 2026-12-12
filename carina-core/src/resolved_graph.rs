@@ -2520,6 +2520,84 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wait_value_dependencies_include_target_and_read_provenance() {
+        let target = Resource::with_provider("mock", "test.Managed", "cert-row", None)
+            .with_absolute_binding(absolute("cert"));
+        let target_id = ResolvedResourceId::new(target.id.clone());
+        let wait_id = wait_scheduler_id(&absolute("cert_issued"))
+            .as_resolved()
+            .clone();
+        let mut parsed =
+            crate::parser::ExpandedInferredFile::default().with_resources_for_test(vec![target]);
+        parsed.wait_bindings.push(wait("cert_issued", "cert"));
+        let graph = resolve_expanded_graph(parsed.into()).unwrap();
+        let consumer = graph
+            .resolve_resource(
+                Resource::new("test.Consumer", "dist").with_attribute(
+                    "comment",
+                    Value::root_resource_ref("cert_issued", "identifier", vec![]),
+                ),
+                &SchemaRegistry::new(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            consumer.value_dependencies(),
+            &[wait_id.clone(), target_id.clone()].into_iter().collect()
+        );
+        for id in [&wait_id, &target_id] {
+            assert_eq!(
+                consumer.referencing_attributes(id).collect::<Vec<_>>(),
+                [("comment", "cert_issued.identifier")]
+            );
+            assert_eq!(
+                consumer.known_dependency_reads(id),
+                Some(&BTreeSet::from(["identifier".into()]))
+            );
+        }
+    }
+
+    #[test]
+    fn composition_wait_value_dependencies_include_managed_target() {
+        let target = Resource::with_provider("mock", "test.Managed", "cert-row", None)
+            .with_absolute_binding(absolute("cert"));
+        let target_id = ResolvedResourceId::new(target.id.clone());
+        let wait_id = wait_scheduler_id(&absolute("cert_issued"))
+            .as_resolved()
+            .clone();
+        let mut parsed =
+            crate::parser::ExpandedInferredFile::default().with_resources_for_test(vec![target]);
+        parsed.wait_bindings.push(wait("cert_issued", "cert"));
+        parsed.compositions.push(composition_with_outputs(
+            "m",
+            [(
+                "rid",
+                Value::root_resource_ref("cert_issued", "identifier", vec![]),
+            )],
+            &[],
+        ));
+        let graph = resolve_expanded_graph(parsed.into()).unwrap();
+        let consumer = graph
+            .resolve_resource(
+                Resource::new("test.Consumer", "dist")
+                    .with_attribute("comment", Value::root_resource_ref("m", "rid", vec![])),
+                &SchemaRegistry::new(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            consumer.value_dependencies(),
+            &[wait_id, target_id.clone()].into_iter().collect()
+        );
+        assert_eq!(
+            consumer
+                .referencing_attributes(&target_id)
+                .collect::<Vec<_>>(),
+            [("comment", "m.rid")]
+        );
+    }
+
     fn configuration_with_handle_argument(value: Value) -> crate::parser::ExpandedInferredFile {
         let mut parsed = configuration_with_argument(value);
         parsed = parsed.with_resources_for_test(vec![

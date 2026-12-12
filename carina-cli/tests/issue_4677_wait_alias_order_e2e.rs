@@ -1,4 +1,5 @@
-//! Prefix-generation replacement control and known limitations (#4704, #4705).
+//! Prefix-generation replacement through direct and wait references (#4705),
+//! and the known export limitation #4704.
 
 use std::fs;
 use std::path::PathBuf;
@@ -188,98 +189,8 @@ fn direct_reference_updates_dependent_in_same_apply_control() {
 }
 
 #[test]
-fn wait_alias_dependent_needs_second_apply_known_limitation_4705() {
-    // #4705: replacement cascades do not follow wait aliases.
-    // The dependent is updated on the second apply after the target rotates.
-    let scenario = Scenario::new();
-    scenario.write("k1", "ready");
-    scenario.run(&["init", "."]);
-    scenario.run(&["validate", "."]);
-    scenario.run(&["apply", "--auto-approve", "."]);
-    let before = scenario.attrs("r");
-    assert_eq!(scenario.attrs("e")["comment"], before["name"]);
-
-    scenario.write("k2", "ready");
-    fs::write(scenario.project.join("operations.log"), "").unwrap();
-    let plan = render(&scenario.run(&["plan", "."]));
-    assert!(
-        plan.contains("+/- mock.test.resource r (must be replaced, create before destroy)"),
-        "{plan}"
-    );
-    assert!(!plan.contains("~ mock.test.resource e"), "{plan}");
-    assert!(
-        plan.contains("Plan: 0 to add, 0 to change, 1 to replace, 0 to destroy."),
-        "{plan}"
-    );
-
-    let apply = render(&scenario.run(&["apply", "--auto-approve", "."]));
-    assert!(
-        apply.contains("Apply complete! 2 changes applied."),
-        "{apply}"
-    );
-    let after = scenario.attrs("r");
-    assert_ne!(after["name"], before["name"]);
-    assert_eq!(after["replacement_key"], "k2");
-    assert_eq!(scenario.attrs("e")["comment"], before["name"]);
-    let provider = scenario.read("mock-provider-state.json");
-    let provider_dependent = provider["states"]
-        .as_object()
-        .unwrap()
-        .values()
-        .find(|attributes| attributes["name"] == "e")
-        .unwrap();
-    assert_eq!(
-        provider_dependent["comment"], before["name"],
-        "{provider:#}"
-    );
-    let operations = fs::read_to_string(scenario.project.join("operations.log")).unwrap();
-    eprintln!("MEASURE #4705 replacement operations:\n{operations}");
-    let mutations: Vec<_> = operations
-        .lines()
-        .filter(|line| !line.starts_with("read "))
-        .collect();
-    assert_eq!(
-        mutations,
-        ["create test.resource.r", "delete test.resource.r"],
-        "{operations}"
-    );
-
-    let next_plan = render(&scenario.run(&["plan", "."]));
-    assert!(next_plan.contains("~ mock.test.resource e"), "{next_plan}");
-    let expected = format!(
-        "comment: '{}' → '{}'",
-        before["name"].as_str().unwrap(),
-        after["name"].as_str().unwrap()
-    );
-    assert!(
-        next_plan.lines().any(|line| line.trim() == expected),
-        "{next_plan}"
-    );
-    assert!(
-        next_plan.contains("Plan: 0 to add, 1 to change, 0 to destroy."),
-        "{next_plan}"
-    );
-
-    let second_apply = render(&scenario.run(&["apply", "--auto-approve", "."]));
-    assert!(
-        second_apply.contains("Apply complete! 1 changes applied."),
-        "{second_apply}"
-    );
-    assert_eq!(scenario.attrs("r"), after);
-    assert_eq!(scenario.attrs("e")["comment"], after["name"]);
-    let provider = scenario.read("mock-provider-state.json");
-    let provider_dependent = provider["states"]
-        .as_object()
-        .unwrap()
-        .values()
-        .find(|attributes| attributes["name"] == "e")
-        .unwrap();
-    assert_eq!(provider_dependent["comment"], after["name"], "{provider:#}");
-    let final_plan = render(&scenario.run(&["plan", "."]));
-    assert!(
-        final_plan.contains("No changes. Infrastructure is up-to-date."),
-        "{final_plan}"
-    );
+fn wait_alias_updates_dependent_in_same_apply() {
+    rotation("ready");
 }
 
 #[test]
