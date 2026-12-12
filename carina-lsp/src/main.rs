@@ -7,6 +7,28 @@ use tower_lsp::{LspService, Server};
 
 #[tokio::main]
 async fn main() {
+    let mut args = std::env::args().skip(1);
+    if let Some(arg) = args.next() {
+        let bad_arg = match (arg.as_str(), args.next()) {
+            ("--version", None) => {
+                println!("carina-lsp {}", env!("CARINA_VERSION_STRING"));
+                return;
+            }
+            ("--help", None) => {
+                println!(
+                    "carina-lsp - Language server for the Carina DSL\n\n\
+                     Usage: carina-lsp [--version | --help]\n\n\
+                     With no arguments, serves LSP over stdin/stdout."
+                );
+                return;
+            }
+            ("--version" | "--help", Some(extra)) => extra,
+            _ => arg,
+        };
+        eprintln!("carina-lsp: unexpected argument '{bad_arg}'; see --help for usage");
+        std::process::exit(2);
+    }
+
     env_logger::init();
 
     // Provider loading needs user-owned storage, but the rest of the language

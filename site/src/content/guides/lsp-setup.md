@@ -155,7 +155,7 @@ carina fmt --diff
 
 If the LSP is not working:
 
-1. **Check the binary**: Run `which carina-lsp` to verify it is installed and on your `PATH` (`carina-lsp` has no `--version` flag; run without arguments it waits for an LSP client on stdin)
+1. **Check the binary**: Run `which carina-lsp` to verify it is installed and on your `PATH`. Run `carina-lsp --version` to check that the installed version matches `carina --version`.
 2. **Check providers**: Run `carina init` in the configuration directory so the LSP can load provider schemas
 3. **Check logs**: Set the `RUST_LOG=debug` environment variable and check the LSP output in your editor's log panel (in VS Code: **View → Output → Carina Language Server**)
 4. **File type**: Ensure your editor recognizes `.crn` files and routes them to the Carina LSP
