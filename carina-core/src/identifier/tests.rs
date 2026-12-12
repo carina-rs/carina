@@ -2842,6 +2842,32 @@ fn test_generate_random_suffix_format() {
 }
 
 #[test]
+fn test_carry_prefix_canonicalization_preserves_authored_expressions() {
+    let expression = Value::Deferred(DeferredValue::ResourceRef {
+        path: AccessPath::root("cert", "identifier"),
+    });
+    let mut authored = Resource::with_provider("mock", "test.resource", "consumer", None)
+        .with_attribute("name_prefix", concrete_string("consumer-"))
+        .with_attribute("comment", expression.clone());
+    let mut canonical = authored.clone();
+    canonical.attributes.shift_remove("name_prefix");
+    canonical.set_attr("name", concrete_string("consumer-generated"));
+    canonical.set_attr("comment", concrete_string("resolved-identifier"));
+
+    let original_attributes = authored.attributes.clone();
+    carry_prefix_canonicalization(&canonical, &mut authored);
+    assert_eq!(authored.attributes, original_attributes);
+    assert!(authored.prefixes.is_empty());
+
+    canonical.prefixes.insert("name".into(), "consumer-".into());
+    carry_prefix_canonicalization(&canonical, &mut authored);
+    assert!(!authored.attributes.contains_key("name_prefix"));
+    assert_eq!(authored.attributes["name"], canonical.attributes["name"]);
+    assert_eq!(authored.prefixes, canonical.prefixes);
+    assert_eq!(authored.attributes["comment"], expression);
+}
+
+#[test]
 fn test_resolve_attr_prefixes_extracts_prefix_and_defers_name() {
     let mut resource = Resource::with_provider("awscc", "s3.Bucket", "test-bucket", None);
     resource.set_attr(

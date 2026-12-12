@@ -1515,18 +1515,6 @@ pub fn carry_prefix_canonicalization(canonical: &Resource, authored: &mut Resour
     }
 }
 
-/// Canonicalization recorded these prefixes after consuming their companions.
-/// Replay uses the same naming convention as the canonicalizer.
-pub(crate) fn consumed_prefix_companions<S, P: PlaceholderKind, B: BindingAddress, D>(
-    resource: &Resource<S, P, B, D>,
-) -> HashSet<String> {
-    resource
-        .prefixes
-        .keys()
-        .map(|name| prefix_companion_attribute(name))
-        .collect()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ResourcePrefixSource(());
 

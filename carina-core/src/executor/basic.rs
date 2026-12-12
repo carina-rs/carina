@@ -253,13 +253,7 @@ pub(super) async fn resolve_resource<S: Clone>(
                 }
                 resolved.attributes.insert(key.clone(), resolved_value);
             }
-            let consumed_companions = crate::identifier::consumed_prefix_companions(&target);
             for (key, source_expr) in &source.attributes {
-                // Prefix companions were consumed by host canonicalization.
-                // Their generated destination value is already in the target.
-                if consumed_companions.contains(key) {
-                    continue;
-                }
                 if target.attributes.contains_key(key) {
                     continue;
                 }
@@ -2450,7 +2444,7 @@ mod final_prefix_input_tests {
                 .validate()
                 .unwrap(),
         );
-        let source = Resource::with_provider("mock", "test.Prefix", "example", None)
+        let mut source = Resource::with_provider("mock", "test.Prefix", "example", None)
             .with_attribute(
                 "name_prefix",
                 Value::Concrete(crate::resource::ConcreteValue::String("example-".into())),
@@ -2464,6 +2458,7 @@ mod final_prefix_input_tests {
             )),
         );
         target.prefixes.insert("name".into(), "example-".into());
+        crate::identifier::carry_prefix_canonicalization(&target, &mut source);
         let bindings = ResolvedBindings::default();
         let gate = super::super::provider_ready::ModuleConstraintGate::from_live_compositions(&[]);
         crate::validation::deferred_types::with_session_for_test_async(

@@ -273,6 +273,7 @@ impl<E, P: PlaceholderKind, T: PlaceholderKind> CanonicalResourcePair<E, P, T> {
         &self.parsed
     }
 
+    #[cfg(test)]
     pub fn unresolved(&self) -> &[Resource<ModuleSource, P>] {
         &self.unresolved
     }
@@ -693,7 +694,7 @@ impl ResolvedResourceViews {
         unresolved_map_from_paired(self.resources(), paired_unresolved)
     }
 
-    pub fn unresolved_resources(&self) -> &[Resource] {
+    fn unresolved_resources(&self) -> &[Resource] {
         &self.unresolved_resources
     }
 
@@ -746,6 +747,8 @@ impl ResolvedResourceViews {
     }
 }
 
+/// The only way to release authored snapshots, carrying the resolved resource's
+/// ID and prefix canonicalization.
 fn paired_unresolved_resource(resource: &Resource, unresolved: &Resource) -> Resource {
     assert_eq!(
         resource.id.provider, unresolved.id.provider,
