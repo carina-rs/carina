@@ -54,9 +54,60 @@ def rust_code(source):
 
 def production_code(source):
     code = rust_code(source)
-    # Earlier test-support cfg attributes must not truncate the production scan.
-    tests = re.search(r'#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*mod\s+tests\s*\{', code)
-    return code[:tests.start()] if tests else code
+    production = list(code)
+    test_modules = re.compile(
+        r'#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*'
+        r'(?:#\s*\[[^\]]*\]\s*)*'
+        r'(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?\w+\s*\{'
+    )
+    position = 0
+    while module := test_modules.search(code, position):
+        opening = module.end()
+        closing = opening
+        depth = 1
+        while closing < len(code) and depth:
+            depth += (code[closing] == '{') - (code[closing] == '}')
+            closing += 1
+        if depth:
+            break
+        # Only hide this module's body; production code can follow an inner
+        # test module. Match braces after stripping comments and literals.
+        production[opening:closing - 1] = [
+            '\n' if char == '\n' else ' ' for char in code[opening:closing - 1]
+        ]
+        position = closing
+    return ''.join(production)
+
+
+use_statements = re.compile(r'\buse\b[^;]*;')
+
+
+def check_import_aliases(path, code):
+    found = False
+    for statement in use_statements.finditer(code):
+        # Track each branch's full path through grouped Rust use trees, so an
+        # unrelated alias beside a sha2 import remains allowed.
+        branch = []
+        parents = []
+        for token in re.finditer(r'(?:r#)?\w+|[{},]', statement.group()):
+            name = token.group()
+            if name == '{':
+                parents.append(branch.copy())
+            elif name == '}':
+                branch = parents.pop()
+            elif name == ',':
+                branch = parents[-1].copy() if parents else []
+            elif name == 'as':
+                if any(part in ('Sha256', 'Digest', 'sha2') for part in branch):
+                    line = code.count('\n', 0, statement.start() + token.start()) + 1
+                    violations.append(
+                        f'{path.relative_to(root)}:{line}: forbidden SHA import alias; '
+                        'import Sha256, Digest, and sha2 items without aliases'
+                    )
+                    found = True
+            elif name != 'use':
+                branch.append(name[2:] if name.startswith('r#') else name)
+    return found
 
 
 # Also match qualified calls such as <Sha256 as sha2::digest::Digest>::digest.
@@ -64,7 +115,8 @@ one_shot_digest = r'\b(?:Sha256|Digest)\s*(?:>\s*)?::\s*digest\b'
 # Hmac<Sha256> and its Sha256-only import remain allowed. Match grouped and
 # multiline Digest imports at any depth under sha2, including split lines.
 host_hash = re.compile(
-    one_shot_digest
+    r'(?P<hmac>\bHmac\s*(?:::\s*)?<\s*(?:sha2\s*::\s*)?Sha256\s*>)|'
+    + one_shot_digest
     + r'|\bSha256\s*(?:>\s*)?::\s*(?:new|default)\b|\bSha512\w*\b'
     r'|\bsha2\s*::\s*Digest\b'
     r'|\buse\s+[^;]*\bsha2\s*::[^;]*\bDigest\b'
@@ -76,10 +128,15 @@ else:
     for path in sorted(host.rglob('*')):
         if not path.is_file():
             continue
+        code = rust_code(path.read_text())
+        if check_import_aliases(path, code):
+            host_violations = True
         if host_sha_allowlist.get(str(path.relative_to(root))):
             continue
-        code = rust_code(path.read_text())
         for match in host_hash.finditer(code):
+            # Consume the whole HMAC type before matching its inner Sha256.
+            if match.group('hmac'):
+                continue
             line = code.count('\n', 0, match.start()) + 1
             violations.append(f'{path.relative_to(root)}:{line}: forbidden host SHA hashing or Digest import')
             host_violations = True
@@ -88,7 +145,8 @@ if not resolver.is_file():
     violations.append('carina-provider-resolver/src/verified_artifact.rs: missing source file')
 else:
     code = production_code(resolver.read_text())
-    allowed = [(match.start(), match.end()) for match in re.finditer(r'\buse\b[^;]*;', code)]
+    check_import_aliases(resolver, code)
+    allowed = [(match.start(), match.end()) for match in use_statements.finditer(code)]
     for name in ('hash_artifact', 'compiled_cache_file_name'):
         functions = list(re.finditer(r'\bfn\s+' + name + r'\s*\(', code))
         if len(functions) != 1:
@@ -120,6 +178,7 @@ if not provider_resolver.is_file():
     violations.append('carina-provider-resolver/src/provider_resolver.rs: missing source file')
 else:
     code = production_code(provider_resolver.read_text())
+    check_import_aliases(provider_resolver, code)
     for match in re.finditer(one_shot_digest, code):
         line = code.count('\n', 0, match.start()) + 1
         violations.append(
