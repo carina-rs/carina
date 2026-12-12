@@ -1,4 +1,5 @@
 disallowed-types = [
+  { path = "ureq::Agent", reason = "use ProviderAgent from carina-provider-resolver/src/http_agent.rs; raw agents can bypass provider connect, resolve, and idle timeouts" },
   # Clippy cannot resolve Config::default as a method path because Default is a
   # trait. Ban the raw type to cover that constructor (including qualified calls).
   { path = "ureq::config::Config", reason = "construct provider HTTP agents through carina-provider-resolver/src/http_agent.rs::provider_agent; Config::default can become an unbounded agent via From<Config>" },
@@ -6,6 +7,7 @@ disallowed-types = [
 ]
 
 disallowed-methods = [
+  { path = "ureq::RequestBuilder::config", reason = "set provider request policy through carina-provider-resolver/src/http_agent.rs::provider_agent; request configuration can remove required timeouts or add total-transfer deadlines" },
   { path = "ureq::Agent::config_builder", reason = "construct provider HTTP agents through carina-provider-resolver/src/http_agent.rs::provider_agent so connect, resolve, and idle timeouts cannot be omitted" },
   { path = "ureq::Agent::new_with_defaults", reason = "construct provider HTTP agents through carina-provider-resolver/src/http_agent.rs::provider_agent so connect, resolve, and idle timeouts cannot be omitted" },
   { path = "ureq::Agent::new_with_config", reason = "construct provider HTTP agents through carina-provider-resolver/src/http_agent.rs::provider_agent so connect, resolve, and idle timeouts cannot be omitted" },

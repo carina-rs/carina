@@ -4,7 +4,7 @@ use std::{fmt, io};
 
 use ureq::config::ConfigBuilder;
 use ureq::typestate::AgentScope;
-use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
 };
@@ -17,14 +17,43 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 // unbounded so large provider assets can finish even over slow links.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[derive(Clone)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "only this module may hold the raw agent; callers cannot extract or rebuild its configuration"
+)]
+pub(crate) struct ProviderAgent(ureq::Agent);
+
+impl ProviderAgent {
+    pub(crate) fn get(&self, url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+        self.0.get(url)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn timeouts(&self) -> ureq::config::Timeouts {
+        self.0.config().timeouts()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_redirects(&self) -> u32 {
+        self.0.config().max_redirects()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn https_only(&self) -> bool {
+        self.0.config().https_only()
+    }
+}
+
 pub(crate) fn provider_agent(
     configure: impl FnOnce(ConfigBuilder<AgentScope>) -> ConfigBuilder<AgentScope>,
-) -> ureq::Agent {
+) -> ProviderAgent {
     agent_with_timeouts(configure, CONNECT_TIMEOUT, RESOLVE_TIMEOUT, IDLE_TIMEOUT)
 }
 
 #[expect(
     clippy::disallowed_methods,
+    clippy::disallowed_types,
     reason = "the single provider HTTP agent constructor installs connect, resolve, and per-read idle timeouts"
 )]
 fn agent_with_timeouts(
@@ -32,7 +61,7 @@ fn agent_with_timeouts(
     connect: Duration,
     resolve: Duration,
     idle: Duration,
-) -> ureq::Agent {
+) -> ProviderAgent {
     let config = configure(ureq::Agent::config_builder())
         // Apply these after caller policy so the bounds cannot be removed.
         .timeout_connect(Some(connect))
@@ -44,12 +73,15 @@ fn agent_with_timeouts(
         .timeout_recv_response(None)
         .timeout_recv_body(None)
         .build();
-    ureq::Agent::with_parts(
+    ProviderAgent(ureq::Agent::with_parts(
         config,
-        // Wrap LAST to retain all of ureq's proxy and TLS handling.
-        DefaultConnector::default().chain(IdleTimeoutConnector { idle }),
-        DefaultResolver::default(),
-    )
+        HostConnector {
+            // Wrap LAST to retain all of ureq's proxy and TLS handling.
+            inner: DefaultConnector::default().chain(IdleTimeoutConnector { idle }),
+        },
+        // ureq resolves before invoking the connector, including after redirects.
+        HostResolver(DefaultResolver::default()),
+    ))
 }
 
 #[cfg(test)]
@@ -58,8 +90,126 @@ pub(crate) fn test_provider_agent(
     connect: Duration,
     resolve: Duration,
     idle: Duration,
-) -> ureq::Agent {
+) -> ProviderAgent {
     agent_with_timeouts(configure, connect, resolve, idle)
+}
+
+#[derive(Debug)]
+struct HostResolver<R>(R);
+
+impl<R: Resolver> Resolver for HostResolver<R> {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "ureq's Resolver trait requires the raw Config; it is only passed to the default resolver"
+    )]
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        self.0
+            .resolve(uri, config, timeout)
+            .map_err(|error| with_host(uri.host(), error))
+    }
+}
+
+#[derive(Debug)]
+struct HostConnector<C> {
+    inner: C,
+}
+
+impl<T: Transport, C: Connector<T>> Connector<T> for HostConnector<C> {
+    type Out = HostTransport<C::Out>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails<'_>,
+        chained: Option<T>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        self.inner
+            .connect(details, chained)
+            .map(|transport| {
+                transport.map(|inner| HostTransport {
+                    inner,
+                    host: details.uri.host().map(str::to_owned),
+                })
+            })
+            .map_err(|error| with_host(details.uri.host(), error))
+    }
+}
+
+#[derive(Debug)]
+struct HostTransport<T> {
+    inner: T,
+    host: Option<String>,
+}
+
+impl<T: Transport> Transport for HostTransport<T> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        // TLS negotiation is lazy, so its failures need the connected host too.
+        self.inner
+            .transmit_output(amount, timeout)
+            .map_err(|error| with_host(self.host.as_deref(), error))
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.inner
+            .await_input(timeout)
+            .map_err(|error| with_host(self.host.as_deref(), error))
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
+#[derive(Debug)]
+struct RequestHostError {
+    host: String,
+    error: ureq::Error,
+}
+
+impl fmt::Display for RequestHostError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "HTTP transport error from {}", self.host)
+    }
+}
+
+impl Error for RequestHostError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+fn with_host(host: Option<&str>, error: ureq::Error) -> ureq::Error {
+    // ureq uses this timeout as a signal to send the body without 100-continue.
+    if matches!(error, ureq::Error::Timeout(ureq::Timeout::Await100)) {
+        return error;
+    }
+    let Some(host) = host else { return error };
+    // ureq treats some I/O kinds specially when receiving a response (for
+    // example, a reset after a complete response). Preserve those semantics.
+    let kind = match &error {
+        ureq::Error::Io(error) => Some(error.kind()),
+        _ => None,
+    };
+    let error = RequestHostError {
+        host: host.to_owned(),
+        error,
+    };
+    match kind {
+        Some(kind) => ureq::Error::Io(io::Error::new(kind, error)),
+        None => ureq::Error::Other(Box::new(error)),
+    }
 }
 
 #[derive(Debug)]
@@ -103,13 +253,17 @@ impl<T: Transport> Transport for IdleTimeoutTransport<T> {
     }
 
     fn await_input(&mut self, mut timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        // Preserve both the 100-continue deadline and ureq's send-body signal.
+        if timeout.reason == ureq::Timeout::Await100 {
+            return self.inner.await_input(timeout);
+        }
         let idle = self.idle.into();
         let idle_is_next = idle <= timeout.after;
         // The underlying TCP transport sets a socket read timeout for each
         // read. A successful read therefore starts a fresh inactivity window.
         timeout.after = timeout.after.min(idle);
         self.inner.await_input(timeout).map_err(|error| {
-            let timed_out = matches!(error, ureq::Error::Timeout(_))
+            let timed_out = matches!(error, ureq::Error::Timeout(reason) if reason != ureq::Timeout::Await100)
                 || matches!(&error, ureq::Error::Io(error)
                     if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock));
             if idle_is_next && timed_out {
@@ -169,9 +323,15 @@ pub(crate) fn url_host(url: &str) -> String {
 /// Render transport failures without exposing paths, signed queries, userinfo,
 /// or error payloads that may themselves contain a sensitive URL.
 pub(crate) fn transport_error(url: &str, error: &(dyn Error + 'static)) -> String {
-    let host = url_host(url);
+    render_transport_error(&url_host(url), error)
+}
+
+fn render_transport_error(host: &str, error: &(dyn Error + 'static)) -> String {
+    if let Some(error) = error.downcast_ref::<RequestHostError>() {
+        return render_transport_error(&error.host, &error.error);
+    }
     if let Some(idle) = error.downcast_ref::<IdleTimeout>() {
-        let host = idle.host.as_deref().unwrap_or(&host);
+        let host = idle.host.as_deref().unwrap_or(host);
         return format!("no data received from {host} for {:?}", idle.idle);
     }
     if let Some(tls) = error.downcast_ref::<rustls::Error>() {
@@ -179,18 +339,19 @@ pub(crate) fn transport_error(url: &str, error: &(dyn Error + 'static)) -> Strin
     }
     let detail = if let Some(error) = error.downcast_ref::<ureq::Error>() {
         match error {
-            ureq::Error::Io(error) => return transport_error(url, error),
-            ureq::Error::Other(error) => return transport_error(url, error.as_ref()),
-            ureq::Error::Timeout(ureq::Timeout::Connect) => "connection timed out".into(),
-            ureq::Error::Timeout(ureq::Timeout::Resolve) => "hostname resolution timed out".into(),
-            ureq::Error::Timeout(_) => {
-                return transport_error(
-                    url,
+            ureq::Error::Io(error) => return render_transport_error(host, error),
+            ureq::Error::Other(error) => return render_transport_error(host, error.as_ref()),
+            ureq::Error::Timeout(ureq::Timeout::RecvResponse | ureq::Timeout::RecvBody) => {
+                return render_transport_error(
+                    host,
                     &IdleTimeout {
                         idle: IDLE_TIMEOUT,
                         host: None,
                     },
                 );
+            }
+            ureq::Error::Timeout(reason) => {
+                return format!("request to {host} timed out ({reason})");
             }
             ureq::Error::StatusCode(status) => format!("HTTP {status}"),
             ureq::Error::HostNotFound => "host not found".into(),
@@ -199,7 +360,7 @@ pub(crate) fn transport_error(url: &str, error: &(dyn Error + 'static)) -> Strin
             ureq::Error::Protocol(_) => "invalid HTTP response".into(),
             // Certificate and handshake diagnostics do not contain request URLs.
             ureq::Error::Tls(detail) => format!("TLS negotiation failed: {detail}"),
-            ureq::Error::Rustls(detail) => return transport_error(url, detail),
+            ureq::Error::Rustls(detail) => return render_transport_error(host, detail),
             ureq::Error::TooManyRedirects => "too many redirects".into(),
             ureq::Error::RedirectFailed => "redirect failed".into(),
             ureq::Error::InvalidProxyUrl => "invalid proxy URL".into(),
@@ -211,24 +372,19 @@ pub(crate) fn transport_error(url: &str, error: &(dyn Error + 'static)) -> Strin
         }
     } else if let Some(error) = error.downcast_ref::<io::Error>() {
         if let Some(inner) = error.get_ref()
-            && (inner.is::<IdleTimeout>()
+            && (inner.is::<RequestHostError>()
+                || inner.is::<IdleTimeout>()
                 || inner.is::<ureq::Error>()
                 || inner.is::<io::Error>()
                 || inner.is::<rustls::Error>())
         {
-            return transport_error(url, inner);
+            return render_transport_error(host, inner);
         }
         if matches!(
             error.kind(),
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
         ) {
-            return transport_error(
-                url,
-                &IdleTimeout {
-                    idle: IDLE_TIMEOUT,
-                    host: None,
-                },
-            );
+            return format!("request to {host} timed out");
         }
         error.kind().to_string()
     } else {
@@ -365,7 +521,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn agent() -> ureq::Agent {
+    pub(crate) fn agent() -> ProviderAgent {
         test_provider_agent(|config| config.proxy(None), CONNECT, CONNECT, IDLE)
     }
 
@@ -382,7 +538,7 @@ pub(crate) mod tests {
         assert_eq!(error, format!("no data received from {host} for 300ms"));
     }
 
-    fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+    fn download(agent: &ProviderAgent, url: &str) -> Result<Vec<u8>, String> {
         let response = agent
             .get(url)
             .call()
@@ -426,6 +582,19 @@ pub(crate) mod tests {
         let started = Instant::now();
         let error = download(&agent(), &redirect.url).unwrap_err();
         assert_idle_error_from(&error, started.elapsed(), "localhost");
+    }
+
+    #[test]
+    fn provider_agent_redirect_connection_failure_names_destination_host() {
+        // Reserve the destination while A binds, so A cannot reuse its port.
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = target.local_addr().unwrap().port();
+        let redirect = Server::redirect_to(format!(
+            "http://localhost:{port}/private-provider.wasm?token=secret"
+        ));
+        drop(target);
+        let error = download(&agent(), &redirect.url).unwrap_err();
+        assert_eq!(error, "request to localhost failed: connection refused");
     }
 
     #[test]
@@ -479,9 +648,29 @@ pub(crate) mod tests {
             CONNECT,
             IDLE,
         );
-        assert_eq!(agent.config().timeouts().connect, Some(CONNECT));
-        assert_eq!(agent.config().timeouts().resolve, Some(CONNECT));
+        assert_eq!(agent.timeouts().connect, Some(CONNECT));
+        assert_eq!(agent.timeouts().resolve, Some(CONNECT));
         assert_eq!(download(&agent, &server.url).unwrap(), BODY);
+    }
+
+    #[test]
+    fn provider_policy_cannot_remove_timeouts() {
+        let agent = provider_agent(|config| {
+            config
+                .timeout_connect(None)
+                .timeout_resolve(None)
+                .timeout_global(Some(IDLE))
+                .timeout_per_call(Some(IDLE))
+                .timeout_recv_response(Some(IDLE))
+                .timeout_recv_body(Some(IDLE))
+        });
+        let timeouts = agent.timeouts();
+        assert_eq!(timeouts.connect, Some(CONNECT_TIMEOUT));
+        assert_eq!(timeouts.resolve, Some(RESOLVE_TIMEOUT));
+        assert_eq!(timeouts.global, None);
+        assert_eq!(timeouts.per_call, None);
+        assert_eq!(timeouts.recv_response, None);
+        assert_eq!(timeouts.recv_body, None);
     }
 
     #[test]
@@ -528,6 +717,217 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn transport_timeouts_report_their_phase_without_claiming_receive_inactivity() {
+        let url = "https://user:password@api.github.com/private-provider?token=secret";
+        for reason in [
+            ureq::Timeout::Global,
+            ureq::Timeout::PerCall,
+            ureq::Timeout::Resolve,
+            ureq::Timeout::Connect,
+            ureq::Timeout::SendRequest,
+            ureq::Timeout::SendBody,
+            ureq::Timeout::Await100,
+        ] {
+            assert_eq!(
+                transport_error(url, &ureq::Error::Timeout(reason)),
+                format!("request to api.github.com timed out ({reason})")
+            );
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Failure {
+        Timeout(ureq::Timeout),
+        HostNotFound,
+        Refused,
+        Certificate,
+    }
+
+    impl Failure {
+        fn error(self) -> ureq::Error {
+            match self {
+                Self::Timeout(reason) => ureq::Error::Timeout(reason),
+                Self::HostNotFound => ureq::Error::HostNotFound,
+                Self::Refused => ureq::Error::Io(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "http://user:password@objects.example.test/private?token=secret",
+                )),
+                Self::Certificate => ureq::Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+                )),
+            }
+        }
+    }
+
+    impl Connector for Failure {
+        type Out = FailingTransport;
+
+        fn connect(
+            &self,
+            _: &ConnectionDetails<'_>,
+            _: Option<()>,
+        ) -> Result<Option<Self::Out>, ureq::Error> {
+            Err(self.error())
+        }
+    }
+
+    impl Resolver for Failure {
+        #[expect(
+            clippy::disallowed_types,
+            reason = "the resolver test double must implement ureq's raw Config signature inside http_agent"
+        )]
+        fn resolve(
+            &self,
+            _: &ureq::http::Uri,
+            _: &ureq::config::Config,
+            _: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            Err(self.error())
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingTransport {
+        buffers: ureq::unversioned::transport::LazyBuffers,
+        received: Option<NextTimeout>,
+        failure: Failure,
+    }
+
+    impl FailingTransport {
+        fn new(failure: Failure) -> Self {
+            Self {
+                buffers: ureq::unversioned::transport::LazyBuffers::new(8, 8),
+                received: None,
+                failure,
+            }
+        }
+    }
+
+    impl Transport for FailingTransport {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.buffers
+        }
+        fn transmit_output(&mut self, _: usize, _: NextTimeout) -> Result<(), ureq::Error> {
+            Err(self.failure.error())
+        }
+        fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+            self.received = Some(timeout);
+            Err(self.failure.error())
+        }
+        fn is_open(&mut self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn host_wrappers_preserve_destination_for_dns_connect_and_tls_errors() {
+        use ureq::unversioned::transport::time::Instant as TransportInstant;
+
+        let agent = agent();
+        let uri = "https://objects.example.test/private?token=secret"
+            .parse()
+            .unwrap();
+        let resolver = DefaultResolver::default();
+        let timeout = NextTimeout {
+            after: CONNECT.into(),
+            reason: ureq::Timeout::Connect,
+        };
+        let details = ConnectionDetails {
+            uri: &uri,
+            addrs: resolver.empty(),
+            config: agent.0.config(),
+            request_level: false,
+            resolver: &resolver,
+            now: TransportInstant::now(),
+            timeout,
+            current_time: std::sync::Arc::new(TransportInstant::now),
+            run_connector: std::sync::Arc::new(|_| unreachable!("the test connector only fails")),
+        };
+        let assert_host = |error: ureq::Error, expected: &str| {
+            let request = "https://user:password@api.github.com/private?token=secret";
+            assert_eq!(transport_error(request, &error), expected);
+            assert_eq!(transport_error(request, &io::Error::other(error)), expected);
+        };
+        for (failure, detail) in [
+            (
+                Failure::Timeout(ureq::Timeout::Connect),
+                "timed out (connect)",
+            ),
+            (
+                Failure::Timeout(ureq::Timeout::Resolve),
+                "timed out (resolve)",
+            ),
+            (Failure::HostNotFound, "failed: host not found"),
+            (Failure::Refused, "failed: connection refused"),
+            (
+                Failure::Certificate,
+                "failed: TLS negotiation failed: invalid peer certificate: UnknownIssuer",
+            ),
+        ] {
+            let expected = format!("request to objects.example.test {detail}");
+            let connector = HostConnector { inner: failure };
+            assert_host(connector.connect(&details, None).unwrap_err(), &expected);
+            let resolver = HostResolver(failure);
+            assert_host(
+                resolver
+                    .resolve(&uri, agent.0.config(), timeout)
+                    .unwrap_err(),
+                &expected,
+            );
+            let mut transport = HostTransport {
+                inner: FailingTransport::new(failure),
+                host: Some("objects.example.test".into()),
+            };
+            // Lazy TLS errors occur on transmit, not just when connecting.
+            assert_host(
+                transport.transmit_output(0, timeout).unwrap_err(),
+                &expected,
+            );
+            assert_host(transport.await_input(timeout).unwrap_err(), &expected);
+        }
+    }
+
+    #[test]
+    fn host_wrapper_preserves_io_kinds_for_http_response_handling() {
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::InvalidData,
+        ] {
+            let error = with_host(
+                Some("objects.example.test"),
+                ureq::Error::Io(io::Error::new(kind, "private error payload")),
+            );
+            assert!(matches!(&error, ureq::Error::Io(error) if error.kind() == kind));
+            assert_eq!(error.into_io().kind(), kind);
+        }
+    }
+
+    #[test]
+    fn idle_transport_preserves_await100_timeout_and_deadline() {
+        let mut transport = HostTransport {
+            inner: IdleTimeoutTransport {
+                inner: FailingTransport::new(Failure::Timeout(ureq::Timeout::Await100)),
+                idle: IDLE,
+                host: Some("objects.example.test".into()),
+            },
+            host: Some("objects.example.test".into()),
+        };
+        let timeout = NextTimeout {
+            after: Duration::from_secs(2).into(),
+            reason: ureq::Timeout::Await100,
+        };
+        let error = transport.await_input(timeout).unwrap_err();
+        assert!(
+            matches!(error, ureq::Error::Timeout(ureq::Timeout::Await100)),
+            "{error:?}"
+        );
+        assert_eq!(transport.inner.inner.received, Some(timeout));
+    }
+
+    #[test]
     fn transport_errors_only_expose_host() {
         let url = "https://user:password@api.github.com/private-provider?token=secret";
         let errors: Vec<Box<dyn std::error::Error>> = vec![
@@ -535,10 +935,6 @@ pub(crate) mod tests {
             Box::new(std::io::Error::other(ureq::Error::Timeout(
                 ureq::Timeout::RecvBody,
             ))),
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                url.to_string(),
-            )),
         ];
         for error in errors {
             assert_eq!(
@@ -550,6 +946,10 @@ pub(crate) mod tests {
             ureq::Error::BadUri(url.into()),
             ureq::Error::RequireHttpsOnly(url.into()),
             ureq::Error::Io(std::io::Error::other(url.to_string())),
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                url.to_string(),
+            )),
         ] {
             let message = transport_error(url, &error);
             assert!(message.contains("api.github.com"), "{message}");
@@ -564,5 +964,12 @@ pub(crate) mod tests {
                 assert!(!message.contains(secret), "{message}");
             }
         }
+        assert_eq!(
+            transport_error(
+                url,
+                &io::Error::new(io::ErrorKind::TimedOut, url.to_string())
+            ),
+            "request to api.github.com timed out"
+        );
     }
 }

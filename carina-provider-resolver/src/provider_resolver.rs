@@ -29,7 +29,7 @@ use carina_core::version_constraint::VersionConstraint;
 use crate::github::FixtureGithubHttp;
 use crate::github::{EnvironmentGithubTokenProvider, GithubApi, GithubHttp, UreqGithubHttp};
 use crate::github_location::{ArtifactId, AssetId, CommitSha, ReleaseTag, RepoSlug};
-use crate::http_agent::{provider_agent, transport_error, url_host};
+use crate::http_agent::{ProviderAgent, provider_agent, transport_error, url_host};
 use crate::install_lock::{
     GlobalArtifactPath, GuardedLockFile, ProviderInstallLock, StagedArtifact,
     global_cache_artifact_path, install_global_artifact_atomically,
@@ -5028,9 +5028,16 @@ fn parse_registry_resource_url(
             format!("{description} must be an absolute HTTPS URL: {source}")
         }
         RegistryResourceUrlError::MustUseHttps => {
-            // Userinfo is rejected before this error; also omit any signed
-            // query string or fragment from the validation diagnostic.
-            let location = raw.split(['?', '#']).next().unwrap_or_default();
+            // Keep only scheme and host: even a path may contain credentials.
+            let location = url::Url::parse(raw)
+                .map(|url| {
+                    format!(
+                        "{}://{}",
+                        url.scheme(),
+                        url.host_str().unwrap_or("unknown host")
+                    )
+                })
+                .unwrap_or_else(|_| "unknown host".into());
             format!("{description} must use HTTPS: {location}")
         }
         RegistryResourceUrlError::MustHaveHost => {
@@ -5276,16 +5283,16 @@ impl RegistryHttp for FixtureRegistryHttp {
 #[derive(Default)]
 struct UreqRegistryHttp {
     #[cfg(test)]
-    agent: Option<ureq::Agent>,
+    agent: Option<ProviderAgent>,
 }
 
 impl UreqRegistryHttp {
     #[cfg(test)]
-    fn with_agent(agent: ureq::Agent) -> Self {
+    fn with_agent(agent: ProviderAgent) -> Self {
         Self { agent: Some(agent) }
     }
 
-    fn request_agent(&self, request: RegistryHttpRequest<'_>) -> ureq::Agent {
+    fn request_agent(&self, request: RegistryHttpRequest<'_>) -> ProviderAgent {
         #[cfg(test)]
         if let Some(agent) = &self.agent {
             return agent.clone();
@@ -5293,7 +5300,7 @@ impl UreqRegistryHttp {
         Self::agent(request)
     }
 
-    fn agent(request: RegistryHttpRequest<'_>) -> ureq::Agent {
+    fn agent(request: RegistryHttpRequest<'_>) -> ProviderAgent {
         match request {
             RegistryHttpRequest::Discovery(_) => provider_agent(|config| config.max_redirects(0)),
             RegistryHttpRequest::Resource(_) => provider_agent(|config| config.https_only(true)),
@@ -19012,7 +19019,7 @@ hosts = ["api.example.com"]
         assert_eq!(http.request_count(download_url), 0);
         assert_eq!(
             error,
-            format!("registry download URL must use HTTPS: {download_url}")
+            "registry download URL must use HTTPS: http://169.254.169.254"
         );
     }
 
@@ -19582,6 +19589,26 @@ transparency_log_present = false
     }
 
     #[test]
+    fn registry_https_diagnostic_contains_only_scheme_and_host() {
+        for (url, origin) in [
+            (
+                "http://downloads.example.test:8080/private/file?token=secret#fragment",
+                "http://downloads.example.test",
+            ),
+            (
+                "ftp://downloads.example.test/private/file?token=secret",
+                "ftp://downloads.example.test",
+            ),
+        ] {
+            let error = parse_registry_resource_url(url, "registry download URL").unwrap_err();
+            assert_eq!(
+                error,
+                format!("registry download URL must use HTTPS: {origin}")
+            );
+        }
+    }
+
+    #[test]
     fn registry_resource_url_requires_https_host_and_no_userinfo() {
         for url in [
             "http://downloads.example.test/aws.wasm",
@@ -19621,10 +19648,10 @@ transparency_log_present = false
             RegistryResourceUrl::parse("https://registry.example.test/v1/providers/").unwrap();
         let resource = UreqRegistryHttp::agent(RegistryHttpRequest::Resource(&resource_url));
 
-        assert_eq!(discovery.config().max_redirects(), 0);
-        assert!(!discovery.config().https_only());
-        assert_eq!(resource.config().max_redirects(), 10);
-        assert!(resource.config().https_only());
+        assert_eq!(discovery.max_redirects(), 0);
+        assert!(!discovery.https_only());
+        assert_eq!(resource.max_redirects(), 10);
+        assert!(resource.https_only());
     }
 
     #[test]
@@ -19877,7 +19904,7 @@ transparency_log_present = false
     }
 
     #[test]
-    fn registry_download_failure_releases_install_lock_with_provider_context() {
+    fn registry_download_error_preserves_provider_context_and_lock_ownership() {
         const PROVIDER_NAME: &str = "wx_provider";
         const SOURCE: &str = "carina-rs/aws";
         let user_dirs = carina_core::TestUserDirs::new();
@@ -19908,6 +19935,9 @@ transparency_log_present = false
         let github_http = FixtureGithubHttp::default();
         let github = GithubApi::new(&github_http, None);
         let error = {
+            // This fixture tests caller ownership and Drop, not a stalled HTTPS
+            // download end to end. The production HTTPS requirement prevents
+            // using the plain-HTTP loopback stall server for that route.
             // init owns this lock and lends it to resolution. Keep that same
             // ownership boundary through the failure; no auto-locking test helper.
             let install_lock = ProviderInstallLock::acquire(&project_path).unwrap();

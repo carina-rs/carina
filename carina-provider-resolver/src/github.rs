@@ -9,7 +9,7 @@ use crate::github_location::{
     ArtifactId, AssetId, CommitSha, GitRef, GithubLocationError, ReleaseTag, RepoSlug,
     WorkflowRunId,
 };
-use crate::http_agent::{provider_agent, transport_error, url_host};
+use crate::http_agent::{ProviderAgent, provider_agent, transport_error, url_host};
 use crate::verified_artifact::{GithubReleaseDownloadLocation, GithubRevisionDownloadLocation};
 use crate::version_resolver::{
     ReleaseAssetVerificationError, VerifiedReleaseAsset,
@@ -112,21 +112,21 @@ impl GithubTokenProvider for EnvironmentGithubTokenProvider {
 #[derive(Default)]
 pub(crate) struct UreqGithubHttp {
     #[cfg(test)]
-    agent: Option<ureq::Agent>,
+    agent: Option<ProviderAgent>,
 }
 
 impl UreqGithubHttp {
     #[cfg(test)]
-    fn with_agent(agent: ureq::Agent) -> Self {
+    fn with_agent(agent: ProviderAgent) -> Self {
         Self { agent: Some(agent) }
     }
 
-    fn agent(&self) -> &ureq::Agent {
+    fn agent(&self) -> &ProviderAgent {
         #[cfg(test)]
         if let Some(agent) = &self.agent {
             return agent;
         }
-        static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+        static AGENT: OnceLock<ProviderAgent> = OnceLock::new();
         AGENT.get_or_init(|| {
             provider_agent(|config| {
                 config
