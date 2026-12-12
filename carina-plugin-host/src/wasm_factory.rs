@@ -3785,15 +3785,7 @@ impl WasmProviderFactory {
             .precompile_compatibility_hash()
             .hash(&mut compatibility);
         // Include the crate version so cache is invalidated on host upgrades.
-        let hash = sha256.derive_cache_key(&[
-            env!("CARGO_PKG_VERSION").as_bytes(),
-            &compatibility.finish().to_le_bytes(),
-        ]);
-        let prefix = hash[..8]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        format!("provider-{prefix}.cwasm")
+        sha256.compiled_cache_file_name(env!("CARGO_PKG_VERSION"), compatibility.finish())
     }
 
     pub(crate) fn create_engine() -> Result<Engine, WasmProviderLoadError> {

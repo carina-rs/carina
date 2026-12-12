@@ -59,14 +59,18 @@ impl ArtifactSha256 {
         &self.0
     }
 
-    /// Derive SHA256 of this digest followed by each salt in order.
-    pub fn derive_cache_key(&self, salts: &[&[u8]]) -> [u8; 32] {
-        let mut hasher = Sha256::default();
+    /// Name compiled provider code for this digest and the host's configuration.
+    pub fn compiled_cache_file_name(&self, host_version: &str, compatibility: u64) -> String {
+        let mut hasher = Sha256::new();
         hasher.update(self.as_bytes());
-        for salt in salts {
-            hasher.update(salt);
-        }
-        hasher.finalize().into()
+        hasher.update(host_version.as_bytes());
+        hasher.update(compatibility.to_le_bytes());
+        let hash = hasher.finalize();
+        let prefix = hash[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        format!("provider-{prefix}.cwasm")
     }
 }
 
@@ -1354,11 +1358,7 @@ fn publish_download_verified<R, P>(
         } => {
             let sha256 = staged
                 .read_bytes()
-                .map(|bytes| {
-                    ProviderArtifactBytes::new(Arc::from(bytes))
-                        .sha256()
-                        .to_string()
-                })
+                .map(|bytes| hash_artifact(&bytes).to_string())
                 .map_err(|error| {
                     VerifiedArtifactError::Other(format!("Failed to hash WASM binary: {error}"))
                 })?;
@@ -1540,21 +1540,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn artifact_sha256_cache_key_matches_original_formula() {
+    fn compiled_cache_file_name_is_pinned() {
         let bytes = ProviderArtifactBytes::new(Arc::from(&b"component"[..]));
-        // Independently computed from the original digest || version || u64-LE formula.
-        let compatibility = 0x0123_4567_89ab_cdef_u64.to_le_bytes();
-        let key = bytes
+        // Pin the digest || version || u64-LE formula introduced in 609bb7eb8.
+        let name = bytes
             .sha256()
-            .derive_cache_key(&[b"0.18.0", &compatibility]);
-        let hex = key
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        assert_eq!(
-            hex,
-            "a42683c166d3c2b74fee99e28c90f11979b3012ad9d9721be4c6e22958ca53ef"
-        );
+            .compiled_cache_file_name("0.18.0", 0x0123_4567_89ab_cdef_u64);
+        assert_eq!(name, "provider-a42683c166d3c2b7.cwasm");
     }
 
     #[test]
