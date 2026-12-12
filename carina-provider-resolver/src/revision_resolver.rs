@@ -254,7 +254,7 @@ pub fn resolve_ref_to_sha(
     revision: &str,
     token: &str,
 ) -> Result<CommitSha, String> {
-    let http = UreqGithubHttp;
+    let http = UreqGithubHttp::default();
     let api = GithubApi::new(&http, Some(token));
     resolve_ref_to_sha_with_api(source, revision, &api)
 }
@@ -1555,7 +1555,7 @@ pub fn resolve_provider_by_revision(
     mode: LockMode,
 ) -> Result<(WasmArtifactPath, CommitSha), String> {
     let token = get_github_token()?;
-    let http = UreqGithubHttp;
+    let http = UreqGithubHttp::default();
     let api = GithubApi::new(&http, Some(&token));
     resolve_provider_by_revision_with_api(user_dirs, lock_file, source, revision, name, mode, &api)
 }

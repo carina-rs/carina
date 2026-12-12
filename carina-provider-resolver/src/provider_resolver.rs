@@ -29,6 +29,7 @@ use carina_core::version_constraint::VersionConstraint;
 use crate::github::FixtureGithubHttp;
 use crate::github::{EnvironmentGithubTokenProvider, GithubApi, GithubHttp, UreqGithubHttp};
 use crate::github_location::{ArtifactId, AssetId, CommitSha, ReleaseTag, RepoSlug};
+use crate::http_agent::{ProviderAgent, provider_agent, transport_error, url_host};
 use crate::install_lock::{
     GlobalArtifactPath, GuardedLockFile, ProviderInstallLock, StagedArtifact,
     global_cache_artifact_path, install_global_artifact_atomically,
@@ -4988,6 +4989,14 @@ mod registry_resource_url {
     }
 
     impl RegistryResourceUrl {
+        #[cfg(test)]
+        pub(super) fn loopback_for_test(raw: &str) -> Self {
+            let url = url::Url::parse(raw).unwrap();
+            assert_eq!(url.scheme(), "http");
+            assert_eq!(url.host_str(), Some("127.0.0.1"));
+            Self(raw.into())
+        }
+
         pub(super) fn parse(raw: &str) -> Result<Self, RegistryResourceUrlError> {
             let parsed = url::Url::parse(raw).map_err(RegistryResourceUrlError::Invalid)?;
             if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -5019,7 +5028,17 @@ fn parse_registry_resource_url(
             format!("{description} must be an absolute HTTPS URL: {source}")
         }
         RegistryResourceUrlError::MustUseHttps => {
-            format!("{description} must use HTTPS: {raw}")
+            // Keep only scheme and host: even a path may contain credentials.
+            let location = url::Url::parse(raw)
+                .map(|url| {
+                    format!(
+                        "{}://{}",
+                        url.scheme(),
+                        url.host_str().unwrap_or("unknown host")
+                    )
+                })
+                .unwrap_or_else(|_| "unknown host".into());
+            format!("{description} must use HTTPS: {location}")
         }
         RegistryResourceUrlError::MustHaveHost => {
             format!("{description} must be an absolute HTTPS URL with a host")
@@ -5072,7 +5091,7 @@ impl fmt::Display for RegistryDownloadError {
         match self {
             Self::Transport(message) | Self::LocalIo(message) => formatter.write_str(message),
             Self::HttpStatus { status, url } => {
-                write!(formatter, "Download failed with status {status}: {url}")
+                formatter.write_str(&transport_error(url, &ureq::Error::StatusCode(*status)))
             }
         }
     }
@@ -5261,19 +5280,30 @@ impl RegistryHttp for FixtureRegistryHttp {
     }
 }
 
-struct UreqRegistryHttp;
+#[derive(Default)]
+struct UreqRegistryHttp {
+    #[cfg(test)]
+    agent: Option<ProviderAgent>,
+}
 
 impl UreqRegistryHttp {
-    fn agent(request: RegistryHttpRequest<'_>) -> ureq::Agent {
+    #[cfg(test)]
+    fn with_agent(agent: ProviderAgent) -> Self {
+        Self { agent: Some(agent) }
+    }
+
+    fn request_agent(&self, request: RegistryHttpRequest<'_>) -> ProviderAgent {
+        #[cfg(test)]
+        if let Some(agent) = &self.agent {
+            return agent.clone();
+        }
+        Self::agent(request)
+    }
+
+    fn agent(request: RegistryHttpRequest<'_>) -> ProviderAgent {
         match request {
-            RegistryHttpRequest::Discovery(_) => ureq::Agent::config_builder()
-                .max_redirects(0)
-                .build()
-                .into(),
-            RegistryHttpRequest::Resource(_) => ureq::Agent::config_builder()
-                .https_only(true)
-                .build()
-                .into(),
+            RegistryHttpRequest::Discovery(_) => provider_agent(|config| config.max_redirects(0)),
+            RegistryHttpRequest::Resource(_) => provider_agent(|config| config.https_only(true)),
         }
     }
 }
@@ -5281,13 +5311,13 @@ impl UreqRegistryHttp {
 impl RegistryHttp for UreqRegistryHttp {
     fn get(&self, request: RegistryHttpRequest<'_>) -> Result<HttpResponse, String> {
         let url = request.url();
-        let response = Self::agent(request).get(url).call();
+        let response = self.request_agent(request).get(url).call();
         let response = match response {
             Ok(response) => response,
             Err(ureq::Error::StatusCode(status)) => {
                 return Ok(HttpResponse::Failure { status });
             }
-            Err(e) => return Err(format!("Failed to fetch {url}: {e}")),
+            Err(error) => return Err(transport_error(url, &error)),
         };
         let status = response.status().into();
         if !(200..300).contains(&status) {
@@ -5296,7 +5326,7 @@ impl RegistryHttp for UreqRegistryHttp {
         let body = response
             .into_body()
             .read_to_vec()
-            .map_err(|e| format!("Failed to read response body from {url}: {e}"))?;
+            .map_err(|error| transport_error(url, &error))?;
         Ok(HttpResponse::Success { body })
     }
 
@@ -5307,7 +5337,7 @@ impl RegistryHttp for UreqRegistryHttp {
     ) -> Result<(), RegistryDownloadError> {
         let request = RegistryHttpRequest::Resource(url);
         let url = url.as_str();
-        let response = match Self::agent(request).get(url).call() {
+        let response = match self.request_agent(request).get(url).call() {
             Ok(response) => response,
             Err(ureq::Error::StatusCode(status)) => {
                 return Err(RegistryDownloadError::HttpStatus {
@@ -5316,8 +5346,8 @@ impl RegistryHttp for UreqRegistryHttp {
                 });
             }
             Err(error) => {
-                return Err(RegistryDownloadError::Transport(format!(
-                    "Failed to download {url}: {error}"
+                return Err(RegistryDownloadError::Transport(transport_error(
+                    url, &error,
                 )));
             }
         };
@@ -5333,11 +5363,9 @@ impl RegistryHttp for UreqRegistryHttp {
         let mut reader = response.into_body().into_reader();
         let mut buffer = [0_u8; 64 * 1024];
         loop {
-            let read = reader.read(&mut buffer).map_err(|error| {
-                RegistryDownloadError::Transport(format!(
-                    "Failed to read download response from {url}: {error}"
-                ))
-            })?;
+            let read = reader
+                .read(&mut buffer)
+                .map_err(|error| RegistryDownloadError::Transport(transport_error(url, &error)))?;
             if read == 0 {
                 break;
             }
@@ -5910,12 +5938,16 @@ fn fetch_json<T: for<'de> Deserialize<'de>, H: RegistryHttp>(
         HttpResponse::Failure { status } => {
             return Err(format!(
                 "Registry request failed with status {status}: {}",
-                url.as_str()
+                url_host(url.as_str())
             ));
         }
     };
-    let parsed = serde_json::from_slice(&body)
-        .map_err(|e| format!("Failed to parse registry JSON from {}: {e}", url.as_str()))?;
+    let parsed = serde_json::from_slice(&body).map_err(|e| {
+        format!(
+            "Failed to parse registry JSON from {}: {e}",
+            url_host(url.as_str())
+        )
+    })?;
     Ok(parsed)
 }
 
@@ -6740,7 +6772,7 @@ fn fetch_signature_bundle<H: RegistryHttp>(
         .map_err(|error| {
         format!(
             "cannot fetch the signature bundle from {} ({error}); signature verification cannot proceed and has no override",
-            signature.bundle_url
+            url_host(&signature.bundle_url)
         )
     })?;
     let body = match response {
@@ -6748,14 +6780,14 @@ fn fetch_signature_bundle<H: RegistryHttp>(
         HttpResponse::Failure { status } => {
             return Err(format!(
                 "cannot fetch the signature bundle from {} (HTTP {status}); signature verification cannot proceed and has no override",
-                signature.bundle_url
+                url_host(&signature.bundle_url)
             ));
         }
     };
     if body.len() > MAX_SIGNATURE_BUNDLE_BYTES {
         return Err(signing::verification_failure(format!(
             "signature bundle from {} is {} bytes, exceeding the {MAX_SIGNATURE_BUNDLE_BYTES}-byte limit",
-            signature.bundle_url,
+            url_host(&signature.bundle_url),
             body.len()
         )));
     }
@@ -7391,7 +7423,12 @@ pub fn resolve_single_config(
     install_lock: &ProviderInstallLock,
     config: &ProviderLoadingConfig,
 ) -> Result<WasmArtifactPath, String> {
-    resolve_single_config_with_http(user_dirs, install_lock, config, &UreqRegistryHttp)
+    resolve_single_config_with_http(
+        user_dirs,
+        install_lock,
+        config,
+        &UreqRegistryHttp::default(),
+    )
 }
 
 fn resolve_single_config_with_http<H: RegistryHttp>(
@@ -7432,13 +7469,45 @@ fn resolve_config_with_http<H: RegistryHttp>(
     mode: LockMode,
     http: &H,
 ) -> Result<WasmArtifactPath, String> {
-    let github_http = UreqGithubHttp;
+    let github_http = UreqGithubHttp::default();
     let token_provider = EnvironmentGithubTokenProvider;
     let github = GithubApi::with_token_provider(&github_http, &token_provider);
     resolve_config_with_clients(user_dirs, config, source, lock_file, mode, http, &github)
 }
 
 fn resolve_config_with_clients<R, G>(
+    user_dirs: &UserDirs,
+    config: &ProviderLoadingConfig,
+    source: &ProviderSource,
+    lock_file: &mut GuardedLockFile<'_>,
+    mode: LockMode,
+    registry_http: &R,
+    github: &GithubApi<'_, G>,
+) -> Result<WasmArtifactPath, String>
+where
+    R: RegistryHttp,
+    G: GithubHttp + ?Sized,
+{
+    resolve_config_unnamed(
+        user_dirs,
+        config,
+        source,
+        lock_file,
+        mode,
+        registry_http,
+        github,
+    )
+    .map_err(|error| {
+        let quoted_name = format!("'{}'", config.name());
+        if error.contains(&quoted_name) {
+            error
+        } else {
+            format!("provider {quoted_name}: {error}")
+        }
+    })
+}
+
+fn resolve_config_unnamed<R, G>(
     user_dirs: &UserDirs,
     config: &ProviderLoadingConfig,
     source: &ProviderSource,
@@ -8419,7 +8488,7 @@ pub fn resolve_all(
     mode: LockMode,
     notices: &mut impl FnMut(ProviderLoadNotice),
 ) -> Result<HashMap<String, WasmArtifactPath>, ResolveAllError> {
-    let github_http = UreqGithubHttp;
+    let github_http = UreqGithubHttp::default();
     let token_provider = EnvironmentGithubTokenProvider;
     let github = GithubApi::with_token_provider(&github_http, &token_provider);
     resolve_all_with_http(
@@ -8427,7 +8496,7 @@ pub fn resolve_all(
         install_lock,
         providers,
         mode,
-        &UreqRegistryHttp,
+        &UreqRegistryHttp::default(),
         &github,
         notices,
     )
@@ -8443,7 +8512,7 @@ pub fn resolve_all_with_egress(
     accepted_sources: &crate::AcceptedEgressSources,
     notices: &mut impl FnMut(ProviderLoadNotice),
 ) -> Result<HashMap<String, WasmArtifactPath>, ResolveAllError> {
-    let github_http = UreqGithubHttp;
+    let github_http = UreqGithubHttp::default();
     let token_provider = EnvironmentGithubTokenProvider;
     let github = GithubApi::with_token_provider(&github_http, &token_provider);
     resolve_all_with_http_and_egress(
@@ -8451,7 +8520,7 @@ pub fn resolve_all_with_egress(
         install_lock,
         providers,
         mode,
-        &UreqRegistryHttp,
+        &UreqRegistryHttp::default(),
         &github,
         ResolveEgress::Initialize(accepted_sources),
         notices,
@@ -8467,7 +8536,7 @@ pub fn resolve_all_with_fixture_registry(
     http: &FixtureRegistryHttp,
     notices: &mut impl FnMut(ProviderLoadNotice),
 ) -> Result<HashMap<String, WasmArtifactPath>, ResolveAllError> {
-    let github_http = UreqGithubHttp;
+    let github_http = UreqGithubHttp::default();
     let token_provider = EnvironmentGithubTokenProvider;
     let github = GithubApi::with_token_provider(&github_http, &token_provider);
     resolve_all_with_http(
@@ -18950,7 +19019,7 @@ hosts = ["api.example.com"]
         assert_eq!(http.request_count(download_url), 0);
         assert_eq!(
             error,
-            format!("registry download URL must use HTTPS: {download_url}")
+            "registry download URL must use HTTPS: http://169.254.169.254"
         );
     }
 
@@ -19520,6 +19589,26 @@ transparency_log_present = false
     }
 
     #[test]
+    fn registry_https_diagnostic_contains_only_scheme_and_host() {
+        for (url, origin) in [
+            (
+                "http://downloads.example.test:8080/private/file?token=secret#fragment",
+                "http://downloads.example.test",
+            ),
+            (
+                "ftp://downloads.example.test/private/file?token=secret",
+                "ftp://downloads.example.test",
+            ),
+        ] {
+            let error = parse_registry_resource_url(url, "registry download URL").unwrap_err();
+            assert_eq!(
+                error,
+                format!("registry download URL must use HTTPS: {origin}")
+            );
+        }
+    }
+
+    #[test]
     fn registry_resource_url_requires_https_host_and_no_userinfo() {
         for url in [
             "http://downloads.example.test/aws.wasm",
@@ -19559,10 +19648,344 @@ transparency_log_present = false
             RegistryResourceUrl::parse("https://registry.example.test/v1/providers/").unwrap();
         let resource = UreqRegistryHttp::agent(RegistryHttpRequest::Resource(&resource_url));
 
-        assert_eq!(discovery.config().max_redirects(), 0);
-        assert!(!discovery.config().https_only());
-        assert_eq!(resource.config().max_redirects(), 10);
-        assert!(resource.config().https_only());
+        assert_eq!(discovery.max_redirects(), 0);
+        assert!(!discovery.https_only());
+        assert_eq!(resource.max_redirects(), 10);
+        assert!(resource.https_only());
+    }
+
+    #[test]
+    fn ureq_registry_download_idle_timeout() {
+        use crate::http_agent::tests::{Response, Server, agent, assert_idle_error};
+        for response in [Response::NoHeaders, Response::PartialBody] {
+            let server = Server::start(response);
+            let http = UreqRegistryHttp::with_agent(agent());
+            let project = tempfile::tempdir().unwrap();
+            let project = carina_core::paths::ResolvedPath::new(project.path()).unwrap();
+            let install_lock = ProviderInstallLock::acquire(&project).unwrap();
+            let path = cache_path_wasm(&project, &source_key("carina-rs/aws"), "0.5.0");
+            let mut staged = StagedArtifact::for_project(&install_lock, &path).unwrap();
+            let started = std::time::Instant::now();
+            let error = http
+                .download_into(
+                    &RegistryResourceUrl::loopback_for_test(&server.url),
+                    &mut staged,
+                )
+                .unwrap_err()
+                .to_string();
+            assert_idle_error(&error, started.elapsed());
+        }
+    }
+
+    #[test]
+    fn ureq_registry_get_idle_timeout() {
+        use crate::http_agent::tests::{Response, Server, agent, assert_idle_error};
+        for response in [Response::NoHeaders, Response::PartialBody] {
+            let server = Server::start(response);
+            let http = UreqRegistryHttp::with_agent(agent());
+            let started = std::time::Instant::now();
+            let error = http
+                .get(RegistryHttpRequest::Discovery(&server.url))
+                .unwrap_err();
+            assert_idle_error(&error, started.elapsed());
+        }
+    }
+
+    #[test]
+    fn registry_download_status_only_exposes_host() {
+        let error = RegistryDownloadError::HttpStatus {
+            status: 403,
+            url: "https://user:password@downloads.example.test/private-provider?token=secret"
+                .into(),
+        }
+        .to_string();
+        assert!(error.contains("downloads.example.test"), "{error}");
+        assert!(error.contains("403"), "{error}");
+        for secret in [
+            "user",
+            "password",
+            "private-provider",
+            "token",
+            "secret",
+            "https://",
+        ] {
+            assert!(!error.contains(secret), "{error}");
+        }
+    }
+
+    #[test]
+    fn signature_bundle_transport_error_only_exposes_host() {
+        let url = "https://downloads.example.test/private-bundle?token=secret";
+        let http = FixtureRegistryHttp::default()
+            .transport_error(url, "no data received from downloads.example.test for 60s");
+        let signature = RegistrySignature {
+            r#type: "sigstore-bundle".into(),
+            bundle_url: url.into(),
+        };
+        let error = fetch_signature_bundle(&signature, &http).unwrap_err();
+        assert!(error.contains("downloads.example.test"), "{error}");
+        assert!(error.contains("no override"), "{error}");
+        for secret in ["private-bundle", "token", "secret", "https://"] {
+            assert!(!error.contains(secret), "{error}");
+        }
+    }
+
+    struct FailedGithubDownload {
+        metadata: FixtureGithubHttp,
+        download_url: String,
+    }
+
+    impl GithubHttp for FailedGithubDownload {
+        fn get(
+            &self,
+            request: crate::github::GithubRequest,
+        ) -> Result<crate::github::GithubResponse, crate::github::GithubApiError> {
+            if request.url() == self.download_url {
+                Err(crate::github::GithubApiError::Http(
+                    "no data received from api.github.com for 60s".into(),
+                ))
+            } else {
+                self.metadata.get(request)
+            }
+        }
+    }
+
+    #[test]
+    fn github_release_download_failure_has_provider_context() {
+        const PROVIDER_NAME: &str = "wx_provider";
+        const SOURCE: &str = "github.com/acme/weather";
+        assert!(!SOURCE.contains(PROVIDER_NAME));
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        let install_lock = ProviderInstallLock::acquire(
+            &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
+        )
+        .unwrap();
+        let http = FailedGithubDownload {
+            metadata: FixtureGithubHttp::default().json(
+                "https://api.github.com/repos/acme/weather/releases/latest",
+                r#"{"tag_name":"v0.5.0","assets":[{"name":"provider.wasm","id":42}]}"#,
+            ),
+            download_url: github_asset_url(SOURCE, 42),
+        };
+        let github = GithubApi::new(&http, None);
+        let mut config = provider_config(SOURCE, None);
+        config.name = PROVIDER_NAME.into();
+        let error = super::resolve_all_with_http(
+            &user_dirs,
+            &install_lock,
+            &loading_configs(&[config]),
+            LockMode::Normal,
+            &FixtureRegistryHttp::default(),
+            &github,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        let ResolveAllError::Other(error) = error else {
+            panic!("unexpected typed resolution error: {error:?}");
+        };
+        assert!(
+            error.contains(&format!("provider '{PROVIDER_NAME}'")),
+            "{error}"
+        );
+        assert_eq!(error.matches(PROVIDER_NAME).count(), 1, "{error}");
+        assert!(error.contains("api.github.com"), "{error}");
+        assert!(error.contains("no data received"), "{error}");
+        assert!(error.contains("release asset id 42"), "{error}");
+    }
+
+    #[test]
+    fn revision_download_failure_has_provider_context() {
+        const PROVIDER_NAME: &str = "wx_provider";
+        const SOURCE: &str = "github.com/acme/weather";
+        const SHA: &str = "1234567890abcdef1234567890abcdef12345678";
+        assert!(!SOURCE.contains(PROVIDER_NAME));
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        let install_lock = ProviderInstallLock::acquire(
+            &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
+        )
+        .unwrap();
+        let http = FailedGithubDownload {
+            metadata: FixtureGithubHttp::default()
+                .json("https://api.github.com/repos/acme/weather/commits/main",
+                    format!(r#"{{"sha":"{SHA}"}}"#))
+                .json(&format!("https://api.github.com/repos/acme/weather/actions/runs?head_sha={SHA}&status=success&event=push&per_page=100"),
+                    format!(r#"{{"workflow_runs":[{{"id":7,"event":"push","head_sha":"{SHA}","head_repository":{{"full_name":"acme/weather"}}}}]}}"#))
+                .json("https://api.github.com/repos/acme/weather/actions/runs/7/artifacts?per_page=100",
+                    r#"{"artifacts":[{"id":42,"name":"provider-build","expired":false}]}"#)
+                .json("https://api.github.com/repos/acme/weather/actions/artifacts/42",
+                    format!(r#"{{"workflow_run":{{"head_sha":"{SHA}"}}}}"#)),
+            download_url: "https://api.github.com/repos/acme/weather/actions/artifacts/42/zip".into(),
+        };
+        let github = GithubApi::new(&http, Some("fixture-token"));
+        let mut config = provider_config(SOURCE, Some("main"));
+        config.name = PROVIDER_NAME.into();
+        let error = super::resolve_all_with_http(
+            &user_dirs,
+            &install_lock,
+            &loading_configs(&[config]),
+            LockMode::Normal,
+            &FixtureRegistryHttp::default(),
+            &github,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        let ResolveAllError::Other(error) = error else {
+            panic!("unexpected typed resolution error: {error:?}");
+        };
+        assert!(
+            error.contains(&format!("provider '{PROVIDER_NAME}'")),
+            "{error}"
+        );
+        assert_eq!(error.matches(PROVIDER_NAME).count(), 1, "{error}");
+        assert!(error.contains("api.github.com"), "{error}");
+        assert!(error.contains("no data received"), "{error}");
+        assert!(
+            error.contains("candidate artifact 'provider-build'"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn registry_metadata_stall_has_provider_context() {
+        const PROVIDER_NAME: &str = "wx_provider";
+        const SOURCE: &str = "carina-rs/aws";
+        const VERSIONS_URL: &str =
+            "https://registry.carina-rs.dev/v1/providers/carina-rs/aws/versions";
+        assert!(!SOURCE.contains(PROVIDER_NAME));
+        assert!(!VERSIONS_URL.contains(PROVIDER_NAME));
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        let install_lock = ProviderInstallLock::acquire(
+            &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
+        )
+        .unwrap();
+        let http = FixtureRegistryHttp::default()
+            .json(
+                "https://registry.carina-rs.dev/.well-known/carina.json",
+                r#"{"providers.v1":"/v1/providers/"}"#,
+            )
+            .transport_error(
+                VERSIONS_URL,
+                "no data received from registry.carina-rs.dev for 60s",
+            );
+        let mut config = provider_config(SOURCE, None);
+        config.name = PROVIDER_NAME.into();
+        let configs = loading_configs(&[config]);
+        let single_error =
+            super::resolve_single_config_with_http(&user_dirs, &install_lock, &configs[0], &http)
+                .unwrap_err();
+        let github_http = FixtureGithubHttp::default();
+        let github = GithubApi::new(&github_http, None);
+        let all_error = super::resolve_all_with_http(
+            &user_dirs,
+            &install_lock,
+            &configs,
+            LockMode::Normal,
+            &http,
+            &github,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        let ResolveAllError::Other(all_error) = all_error else {
+            panic!("unexpected typed resolution error: {all_error:?}");
+        };
+        for error in [single_error, all_error] {
+            assert!(
+                error.contains(&format!("provider '{PROVIDER_NAME}'")),
+                "{error}"
+            );
+            assert_eq!(error.matches(PROVIDER_NAME).count(), 1, "{error}");
+            assert!(error.contains("registry.carina-rs.dev"), "{error}");
+            assert!(error.contains("no data received"), "{error}");
+        }
+        assert!(http.requested_urls().iter().any(|url| url == VERSIONS_URL));
+    }
+
+    #[test]
+    fn registry_download_error_preserves_provider_context_and_lock_ownership() {
+        const PROVIDER_NAME: &str = "wx_provider";
+        const SOURCE: &str = "carina-rs/aws";
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        let project_path = carina_core::paths::ResolvedPath::new(project.path()).unwrap();
+        let url = "https://downloads.example.test/private-provider.wasm?token=secret";
+        assert!(!SOURCE.contains(PROVIDER_NAME));
+        assert!(!url.contains(PROVIDER_NAME));
+        let http = FixtureRegistryHttp::default()
+            .json(
+                "https://registry.carina-rs.dev/.well-known/carina.json",
+                r#"{"providers.v1":"/v1/providers/"}"#,
+            )
+            .json(
+                "https://registry.carina-rs.dev/v1/providers/carina-rs/aws/versions",
+                r#"{"versions":[{"version":"0.5.0"}]}"#,
+            )
+            .json(
+                "https://registry.carina-rs.dev/v1/providers/carina-rs/aws/0.5.0/download",
+                format!(
+                    r#"{{"download_url":"{url}","shasum":"{}"}}"#,
+                    "a".repeat(64)
+                ),
+            )
+            .transport_error(url, "no data received from downloads.example.test for 60s");
+        let mut config = provider_config(SOURCE, None);
+        config.name = PROVIDER_NAME.into();
+        let github_http = FixtureGithubHttp::default();
+        let github = GithubApi::new(&github_http, None);
+        let error = {
+            // This fixture tests caller ownership and Drop, not a stalled HTTPS
+            // download end to end. The production HTTPS requirement prevents
+            // using the plain-HTTP loopback stall server for that route.
+            // init owns this lock and lends it to resolution. Keep that same
+            // ownership boundary through the failure; no auto-locking test helper.
+            let install_lock = ProviderInstallLock::acquire(&project_path).unwrap();
+            let result = super::resolve_all_with_http(
+                &user_dirs,
+                &install_lock,
+                &loading_configs(&[config]),
+                LockMode::Normal,
+                &http,
+                &github,
+                &mut |_| {},
+            );
+            let error = result.unwrap_err();
+            let probe = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(project.path().join(".carina/provider-install.lock"))
+                .unwrap();
+            assert!(
+                matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                "the init caller must still hold its lock after resolution fails"
+            );
+            // Returning the error drops the caller-owned lock, as init's `?` does.
+            error
+        };
+        ProviderInstallLock::on_blocking_acquire_for_test(|| panic!("install lock leaked"));
+        let reacquired = ProviderInstallLock::acquire(&project_path)
+            .expect("failed install must release its caller-owned project lock");
+        ProviderInstallLock::on_blocking_acquire_for_test(|| {});
+        drop(reacquired);
+        let ResolveAllError::Other(error) = error else {
+            panic!("unexpected typed resolution error: {error:?}");
+        };
+        assert!(
+            http.requested_urls()
+                .iter()
+                .any(|requested| requested == url),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("provider '{PROVIDER_NAME}'")),
+            "{error}"
+        );
+        assert_eq!(error.matches(PROVIDER_NAME).count(), 1, "{error}");
+        assert!(error.contains("downloads.example.test"), "{error}");
+        assert!(error.contains("no data received"), "{error}");
+        assert!(!error.contains("private-provider"), "{error}");
+        assert!(!error.contains("token"), "{error}");
     }
 
     #[test]

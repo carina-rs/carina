@@ -3,6 +3,7 @@
 mod egress;
 mod github;
 mod github_location;
+mod http_agent;
 mod install_lock;
 pub mod provider_resolver;
 mod provider_trust;

@@ -9,6 +9,7 @@ use crate::github_location::{
     ArtifactId, AssetId, CommitSha, GitRef, GithubLocationError, ReleaseTag, RepoSlug,
     WorkflowRunId,
 };
+use crate::http_agent::{ProviderAgent, provider_agent, transport_error, url_host};
 use crate::verified_artifact::{GithubReleaseDownloadLocation, GithubRevisionDownloadLocation};
 use crate::version_resolver::{
     ReleaseAssetVerificationError, VerifiedReleaseAsset,
@@ -108,20 +109,33 @@ impl GithubTokenProvider for EnvironmentGithubTokenProvider {
     }
 }
 
-pub(crate) struct UreqGithubHttp;
+#[derive(Default)]
+pub(crate) struct UreqGithubHttp {
+    #[cfg(test)]
+    agent: Option<ProviderAgent>,
+}
 
 impl UreqGithubHttp {
-    fn agent(&self) -> &'static ureq::Agent {
-        static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    #[cfg(test)]
+    fn with_agent(agent: ProviderAgent) -> Self {
+        Self { agent: Some(agent) }
+    }
+
+    fn agent(&self) -> &ProviderAgent {
+        #[cfg(test)]
+        if let Some(agent) = &self.agent {
+            return agent;
+        }
+        static AGENT: OnceLock<ProviderAgent> = OnceLock::new();
         AGENT.get_or_init(|| {
-            ureq::Agent::config_builder()
-                .https_only(true)
-                .http_status_as_error(false)
-                // Release assets redirect to a signed object-store URL. Never
-                // forward the GitHub credential across that redirect boundary.
-                .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
-                .build()
-                .into()
+            provider_agent(|config| {
+                config
+                    .https_only(true)
+                    .http_status_as_error(false)
+                    // Release assets redirect to a signed object-store URL. Never
+                    // forward the GitHub credential across that redirect boundary.
+                    .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+            })
         })
     }
 }
@@ -136,12 +150,9 @@ impl GithubHttp for UreqGithubHttp {
         if let Some(authorization) = request.authorization() {
             call = call.header("Authorization", authorization);
         }
-        let response = call.call().map_err(|error| {
-            GithubApiError::Http(format!(
-                "Failed to fetch {} from GitHub: {error}",
-                request.url()
-            ))
-        })?;
+        let response = call
+            .call()
+            .map_err(|error| GithubApiError::Http(transport_error(request.url(), &error)))?;
         let status = response.status().into();
         let headers = response
             .headers()
@@ -176,11 +187,7 @@ fn read_response_body(
         Some(limit) => reader.take(limit.saturating_add(1)).read_to_end(&mut body),
         None => reader.read_to_end(&mut body),
     }
-    .map_err(|error| {
-        GithubApiError::Http(format!(
-            "Failed to read GitHub response body from {url}: {error}"
-        ))
-    })?;
+    .map_err(|error| GithubApiError::Http(transport_error(url, &error)))?;
     if let Some(limit) = response_body_limit
         && body.len() as u64 > limit
     {
@@ -194,7 +201,8 @@ fn read_response_body(
 
 fn response_body_limit_error(url: &str, limit: u64) -> String {
     let limit = byte_size_label(limit);
-    format!("GitHub response body from {url} exceeds the {limit} limit")
+    let host = url_host(url);
+    format!("GitHub response body from {host} exceeds the {limit} limit")
 }
 
 pub(crate) fn byte_size_label(size: u64) -> String {
@@ -1247,6 +1255,49 @@ mod tests {
 
         assert!(error.contains("exceeds"), "{error}");
         assert_eq!(bytes_read.get(), 5);
+    }
+
+    #[test]
+    fn ureq_github_get_idle_timeout() {
+        use crate::http_agent::tests::{Response, Server, agent, assert_idle_error};
+        for response in [Response::NoHeaders, Response::PartialBody] {
+            let server = Server::start(response);
+            let http = UreqGithubHttp::with_agent(agent());
+            let started = std::time::Instant::now();
+            let error = match http.get(GithubRequest {
+                url: server.url.clone(),
+                accept: OCTET_STREAM_ACCEPT,
+                authorization: None,
+                response_body_limit: None,
+            }) {
+                Ok(_) => panic!("stalled GitHub download succeeded"),
+                Err(error) => error.to_string(),
+            };
+            assert_idle_error(&error, started.elapsed());
+        }
+    }
+
+    #[test]
+    fn github_body_limit_error_only_exposes_host() {
+        let error = read_response_body(
+            std::io::Cursor::new(b"large body"),
+            "https://user:password@api.github.com/private-provider?token=secret",
+            Some(1),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("api.github.com"), "{error}");
+        assert!(error.contains("1 byte"), "{error}");
+        for secret in [
+            "user",
+            "password",
+            "private-provider",
+            "token",
+            "secret",
+            "https://",
+        ] {
+            assert!(!error.contains(secret), "{error}");
+        }
     }
 
     #[test]
