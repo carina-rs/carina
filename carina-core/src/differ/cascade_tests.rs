@@ -179,7 +179,7 @@ fn plan_from_resolved_fixture(
     create_plan_with_cascades(
         &desired,
         CascadeDependents::new(
-            &unresolved,
+            &crate::differ::CascadeSource::collect_for_test(&unresolved),
             ResolvedDeferredCreateTargets::default(),
             &crate::data_source_value::DataSourceValues::empty(),
         ),
@@ -1164,7 +1164,7 @@ fn deferred_for_dependent_promotes_replaced_producer_to_cbd_and_avoids_cycle() {
     let plan = create_plan_with_cascades(
         &desired,
         CascadeDependents::new(
-            &unresolved,
+            &crate::differ::CascadeSource::collect_for_test(&unresolved),
             resolve_cascade_targets(
                 DeferredCreateTargets::partition_for_expansion(
                     crate::parser::ResolvedDeferredForExpressions::from_expressions_for_test([
@@ -1308,7 +1308,7 @@ fn deferred_for_loop_locals_do_not_promote_colliding_top_level_producer() {
         let plan = create_plan_with_cascades(
             &desired,
             CascadeDependents::new(
-                &unresolved,
+                &crate::differ::CascadeSource::collect_for_test(&unresolved),
                 resolve_cascade_targets(
                     DeferredCreateTargets::partition_for_expansion(
                         crate::parser::ResolvedDeferredForExpressions::from_expressions_for_test([
@@ -1389,7 +1389,7 @@ fn deferred_create_cbd_plan(
     let plan = create_plan_with_cascades(
         &desired,
         CascadeDependents::new(
-            &unresolved,
+            &crate::differ::CascadeSource::collect_for_test(&unresolved),
             resolve_cascade_targets(
                 DeferredCreateTargets::partition_for_expansion(
                     crate::parser::ResolvedDeferredForExpressions::from_expressions_for_test([
@@ -1836,7 +1836,7 @@ fn issue_4283_known_conflicting_child_cbd_rejected_before_parent_applies() {
     let plan = create_plan_with_cascades(
         &desired,
         CascadeDependents::new(
-            &unresolved,
+            &crate::differ::CascadeSource::collect_for_test(&unresolved),
             resolve_cascade_targets(
                 DeferredCreateTargets::partition_for_expansion(
                     crate::parser::ResolvedDeferredForExpressions::from_expressions_for_test([

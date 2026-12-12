@@ -1506,7 +1506,7 @@ fn prefix_companion_attribute(base: &str) -> String {
 ///
 /// Consumed prefix companions are removed from this view. Resolve dependency
 /// provenance from the uncarried authored resource instead.
-pub fn resource_with_canonical_prefixes<S, C, D>(
+pub(crate) fn resource_with_canonical_prefixes<S, C, D>(
     canonical: &Resource<
         S,
         crate::resource::NoPlaceholder,

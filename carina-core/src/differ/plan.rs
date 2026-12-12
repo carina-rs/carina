@@ -16,6 +16,7 @@ use crate::plan::{
 };
 use crate::provider::{LiftedSavedAttrs, ProviderRouter};
 use crate::replacement::{Dependent, Dependents, ReplacementRequest, resolve_replacement};
+use crate::resolved_graph::{ExpandedBindingIndex, ExpandedGraphResolutionError};
 use crate::resource::{
     AbsoluteBindingAddress, ConcreteValue, Current, Directives, PlanInputCurrent, PlanInputDesired,
     PlanInputDesiredResources, ResolvedDataSource, ResolvedResource, ResolvedResourceId, Resource,
@@ -43,6 +44,10 @@ mod deferred_tests;
 #[cfg(test)]
 #[path = "creation_tests.rs"]
 mod creation_tests;
+
+#[cfg(test)]
+#[path = "cascade_source_tests.rs"]
+mod cascade_source_tests;
 
 /// The apply-time target set retained for one planning call.
 ///
@@ -169,6 +174,53 @@ impl DeferredCreateTargets {
     }
 }
 
+/// A cascade value source paired with its authored dependency provenance.
+///
+/// Values retain authored expressions with canonical prefixes and reconciled
+/// destination values carried from the canonical resource. Dependencies and
+/// attribute reads come from the uncarried authored snapshot, including any
+/// consumed prefix-companion references.
+#[derive(Debug)]
+pub struct CascadeSource(ResolvedResource);
+
+impl CascadeSource {
+    /// Pair a canonical resource with its uncarried authored snapshot and resolve
+    /// both against the expanded graph. The authored identity may precede name
+    /// assignment, but its provider, resource type, and provider instance must
+    /// match the canonical resource.
+    pub fn new(
+        canonical: &Resource,
+        mut authored: Resource,
+        graph: &ExpandedBindingIndex,
+        schemas: &SchemaRegistry,
+    ) -> Result<Self, ExpandedGraphResolutionError> {
+        assert_eq!(
+            canonical.id.provider, authored.id.provider,
+            "paired resolved resource resources must keep provider order stable"
+        );
+        assert_eq!(
+            canonical.id.resource_type, authored.id.resource_type,
+            "paired resolved resource resources must keep type order stable"
+        );
+        assert_eq!(
+            canonical.id.provider_instance, authored.id.provider_instance,
+            "paired resolved resource resources must keep provider instance order stable"
+        );
+        authored.id.clone_from(&canonical.id);
+        let carried =
+            crate::identifier::resource_with_canonical_prefixes(canonical, authored.clone());
+        graph
+            .resolve_resource_with_dependency_source(carried, authored, schemas)
+            .map(Self)
+    }
+
+    /// Fixture adapter for resources with already-resolved cascade provenance.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn collect_for_test(resources: &[ResolvedResource]) -> Vec<Self> {
+        resources.iter().cloned().map(Self).collect()
+    }
+}
+
 /// Dependents and the owned deferred targets used by replacement planning.
 ///
 /// The same target owner is consulted before replacement decomposition and
@@ -179,8 +231,24 @@ impl DeferredCreateTargets {
 /// use carina_core::differ::CascadeDependents;
 /// let dependents = CascadeDependents::new(&[], std::iter::empty(), &DataSourceValues::empty());
 /// ```
+///
+/// Plain resolved resources do not prove that cascade values carry canonical
+/// prefixes while retaining uncarried authored dependency provenance.
+///
+/// ```compile_fail,E0308
+/// use carina_core::data_source_value::DataSourceValues;
+/// use carina_core::differ::{CascadeDependents, ResolvedDeferredCreateTargets};
+/// use carina_core::resource::ResolvedResource;
+/// fn plain_resolved_resources_are_not_cascade_sources(managed: &[ResolvedResource]) {
+///     let _ = CascadeDependents::new(
+///         managed,
+///         ResolvedDeferredCreateTargets::default(),
+///         &DataSourceValues::empty(),
+///     );
+/// }
+/// ```
 pub struct CascadeDependents<'a> {
-    managed: &'a [ResolvedResource],
+    managed: &'a [CascadeSource],
     deferred: ResolvedDeferredCreateTargets,
     apply_time_reads: HashSet<ResourceId>,
 }
@@ -189,7 +257,7 @@ impl<'a> CascadeDependents<'a> {
     /// Only deferred outcomes contribute read-through dependencies. Completed
     /// reads keep their concrete values even when their recorded inputs change.
     pub fn new(
-        managed: &'a [ResolvedResource],
+        managed: &'a [CascadeSource],
         deferred: ResolvedDeferredCreateTargets,
         values: &crate::data_source_value::DataSourceValues,
     ) -> Self {
@@ -200,8 +268,8 @@ impl<'a> CascadeDependents<'a> {
         }
     }
 
-    pub(crate) fn managed(&self) -> &'a [ResolvedResource] {
-        self.managed
+    pub(crate) fn managed(&self) -> impl Iterator<Item = &'a ResolvedResource> {
+        self.managed.iter().map(|source| &source.0)
     }
 
     // Replaying a provisional computation must not consume the caller's
@@ -1824,7 +1892,7 @@ fn promote_referenced_replaces_to_cbd(
         })
         .collect::<HashMap<_, _>>();
 
-    let managed_dependencies = dependents.managed.iter().map(|resource| {
+    let managed_dependencies = dependents.managed().map(|resource| {
         (
             Dependent::new(resource.resolved_id()),
             resource
@@ -1909,7 +1977,7 @@ fn mark_pending_create_before_destroy(
 fn promote_pending_replaces_for_dependents(
     plan: &mut Plan,
     pending_replaces: &mut HashMap<ResolvedResourceId, ReplacementGroup>,
-    unresolved_managed: &[ResolvedResource],
+    unresolved_managed: &[CascadeSource],
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
     registry: &SchemaRegistry,
     comparison_provider: &ProviderRouter,
@@ -1918,7 +1986,7 @@ fn promote_pending_replaces_for_dependents(
 ) -> super::PlanComparisonResult<bool> {
     let mut promoted = false;
 
-    for resource in unresolved_managed {
+    for CascadeSource(resource) in unresolved_managed {
         let consumer_identity = resource.resolved_id();
         for dependency in resource.value_dependencies().iter() {
             if !pending_replaces.contains_key(dependency) {
@@ -2357,7 +2425,7 @@ mod review_fix_tests {
             &mut build.plan,
             &mut build.pending_replaces,
             &CascadeDependents::new(
-                &unresolved,
+                &crate::differ::CascadeSource::collect_for_test(&unresolved),
                 ResolvedDeferredCreateTargets::default(),
                 &crate::data_source_value::DataSourceValues::empty(),
             ),

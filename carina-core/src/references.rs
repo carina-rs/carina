@@ -599,14 +599,18 @@ impl ReferencePreparation {
         let desired = crate::resource::plan_input_desired_resources(inputs.resources(), registry);
         let data_sources = inputs.data_sources();
         let current = prior.materialize_current_states(desired.authored(), registry);
+        let cascade_sources = dependents
+            .managed()
+            .map(ResolvedResource::as_resource)
+            .collect::<Vec<_>>();
         validate_inputs(desired.authored(), &current, registry, saved)?;
-        validate_inputs(dependents.managed(), &current, registry, saved)?;
+        validate_resource_inputs(&cascade_sources, &current, registry, saved)?;
         self.run(
             provider,
             || {
                 let mut values = collect_inputs(desired.authored(), &current, registry, saved)?;
-                values.extend(collect_inputs(
-                    dependents.managed(),
+                values.extend(collect_resource_inputs(
+                    &cascade_sources,
                     &current,
                     registry,
                     saved,
