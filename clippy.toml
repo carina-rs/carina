@@ -3,6 +3,21 @@ disallowed-types = [
 ]
 
 disallowed-methods = [
+  { path = "ureq::Agent::config_builder", reason = "construct provider HTTP agents through carina-provider-resolver/src/http_agent.rs::provider_agent so connect, resolve, and idle timeouts cannot be omitted" },
+  { path = "ureq::Agent::new_with_defaults", reason = "construct provider HTTP agents through carina-provider-resolver/src/http_agent.rs::provider_agent so connect, resolve, and idle timeouts cannot be omitted" },
+  { path = "ureq::Agent::new_with_config", reason = "construct provider HTTP agents through carina-provider-resolver/src/http_agent.rs::provider_agent so connect, resolve, and idle timeouts cannot be omitted" },
+  { path = "ureq::Agent::with_parts", reason = "construct provider HTTP agents through carina-provider-resolver/src/http_agent.rs::provider_agent so connect, resolve, and idle timeouts cannot be omitted" },
+  { path = "ureq::agent", reason = "construct provider HTTP agents through carina-provider-resolver/src/http_agent.rs::provider_agent so connect, resolve, and idle timeouts cannot be omitted" },
+  { path = "ureq::run", reason = "use an agent from carina-provider-resolver/src/http_agent.rs::provider_agent; free HTTP helpers create an agent without provider timeouts" },
+  { path = "ureq::get", reason = "use an agent from carina-provider-resolver/src/http_agent.rs::provider_agent; free HTTP helpers create an agent without provider timeouts" },
+  { path = "ureq::post", reason = "use an agent from carina-provider-resolver/src/http_agent.rs::provider_agent; free HTTP helpers create an agent without provider timeouts" },
+  { path = "ureq::put", reason = "use an agent from carina-provider-resolver/src/http_agent.rs::provider_agent; free HTTP helpers create an agent without provider timeouts" },
+  { path = "ureq::delete", reason = "use an agent from carina-provider-resolver/src/http_agent.rs::provider_agent; free HTTP helpers create an agent without provider timeouts" },
+  { path = "ureq::head", reason = "use an agent from carina-provider-resolver/src/http_agent.rs::provider_agent; free HTTP helpers create an agent without provider timeouts" },
+  { path = "ureq::patch", reason = "use an agent from carina-provider-resolver/src/http_agent.rs::provider_agent; free HTTP helpers create an agent without provider timeouts" },
+  { path = "ureq::options", reason = "use an agent from carina-provider-resolver/src/http_agent.rs::provider_agent; free HTTP helpers create an agent without provider timeouts" },
+  { path = "ureq::connect", reason = "use an agent from carina-provider-resolver/src/http_agent.rs::provider_agent; free HTTP helpers create an agent without provider timeouts" },
+  { path = "ureq::trace", reason = "use an agent from carina-provider-resolver/src/http_agent.rs::provider_agent; free HTTP helpers create an agent without provider timeouts" },
   { path = "std::fs::canonicalize", reason = "resolve filesystem identities only through carina_core::paths; keep DisplayPath for diagnostics" },
   { path = "std::path::Path::canonicalize", reason = "resolve filesystem identities only through carina_core::paths; keep DisplayPath for diagnostics" },
   { path = "dirs::home_dir", reason = "resolve all user-owned paths through carina_core::UserDirs" },
