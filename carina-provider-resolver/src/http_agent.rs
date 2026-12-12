@@ -72,12 +72,13 @@ impl<T: Transport> Connector<T> for IdleTimeoutConnector {
 
     fn connect(
         &self,
-        _: &ConnectionDetails<'_>,
+        details: &ConnectionDetails<'_>,
         chained: Option<T>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
         Ok(chained.map(|inner| IdleTimeoutTransport {
             inner,
             idle: self.idle,
+            host: details.uri.host().map(str::to_owned),
         }))
     }
 }
@@ -86,6 +87,7 @@ impl<T: Transport> Connector<T> for IdleTimeoutConnector {
 struct IdleTimeoutTransport<T> {
     inner: T,
     idle: Duration,
+    host: Option<String>,
 }
 
 impl<T: Transport> Transport for IdleTimeoutTransport<T> {
@@ -94,6 +96,9 @@ impl<T: Transport> Transport for IdleTimeoutTransport<T> {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        // The lazy TLS handshake runs here during SendRequest. ureq's
+        // next_timeout(SendRequest) still includes the connect deadline,
+        // so a stalled handshake is bounded before response reads begin.
         self.inner.transmit_output(amount, timeout)
     }
 
@@ -112,7 +117,10 @@ impl<T: Transport> Transport for IdleTimeoutTransport<T> {
                 // conversion, including short limits used by loopback tests.
                 ureq::Error::Io(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    IdleTimeout(self.idle),
+                    IdleTimeout {
+                        idle: self.idle,
+                        host: self.host.clone(),
+                    },
                 ))
             } else {
                 error
@@ -130,11 +138,22 @@ impl<T: Transport> Transport for IdleTimeoutTransport<T> {
 }
 
 #[derive(Debug)]
-struct IdleTimeout(Duration);
+struct IdleTimeout {
+    idle: Duration,
+    host: Option<String>,
+}
 
 impl fmt::Display for IdleTimeout {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "no data received for {:?}", self.0)
+        if let Some(host) = &self.host {
+            write!(
+                formatter,
+                "no data received from {host} for {:?}",
+                self.idle
+            )
+        } else {
+            write!(formatter, "no data received for {:?}", self.idle)
+        }
     }
 }
 
@@ -152,10 +171,11 @@ pub(crate) fn url_host(url: &str) -> String {
 pub(crate) fn transport_error(url: &str, error: &(dyn Error + 'static)) -> String {
     let host = url_host(url);
     if let Some(idle) = error.downcast_ref::<IdleTimeout>() {
-        return format!(
-            "no data received from {host} for {:?} while downloading",
-            idle.0
-        );
+        let host = idle.host.as_deref().unwrap_or(&host);
+        return format!("no data received from {host} for {:?}", idle.idle);
+    }
+    if let Some(tls) = error.downcast_ref::<rustls::Error>() {
+        return format!("request to {host} failed: TLS negotiation failed: {tls}");
     }
     let detail = if let Some(error) = error.downcast_ref::<ureq::Error>() {
         match error {
@@ -163,7 +183,15 @@ pub(crate) fn transport_error(url: &str, error: &(dyn Error + 'static)) -> Strin
             ureq::Error::Other(error) => return transport_error(url, error.as_ref()),
             ureq::Error::Timeout(ureq::Timeout::Connect) => "connection timed out".into(),
             ureq::Error::Timeout(ureq::Timeout::Resolve) => "hostname resolution timed out".into(),
-            ureq::Error::Timeout(_) => return transport_error(url, &IdleTimeout(IDLE_TIMEOUT)),
+            ureq::Error::Timeout(_) => {
+                return transport_error(
+                    url,
+                    &IdleTimeout {
+                        idle: IDLE_TIMEOUT,
+                        host: None,
+                    },
+                );
+            }
             ureq::Error::StatusCode(status) => format!("HTTP {status}"),
             ureq::Error::HostNotFound => "host not found".into(),
             ureq::Error::BadUri(_) => "invalid request URL".into(),
@@ -171,18 +199,22 @@ pub(crate) fn transport_error(url: &str, error: &(dyn Error + 'static)) -> Strin
             ureq::Error::Protocol(_) => "invalid HTTP response".into(),
             // Certificate and handshake diagnostics do not contain request URLs.
             ureq::Error::Tls(detail) => format!("TLS negotiation failed: {detail}"),
-            ureq::Error::Rustls(detail) => format!("TLS negotiation failed: {detail}"),
+            ureq::Error::Rustls(detail) => return transport_error(url, detail),
             ureq::Error::TooManyRedirects => "too many redirects".into(),
             ureq::Error::RedirectFailed => "redirect failed".into(),
             ureq::Error::InvalidProxyUrl => "invalid proxy URL".into(),
             ureq::Error::ConnectionFailed => "connection failed".into(),
+            ureq::Error::ConnectProxyFailed(reason) => format!("proxy CONNECT failed: {reason}"),
             ureq::Error::BodyExceedsLimit(limit) => format!("response body exceeds {limit} bytes"),
             ureq::Error::BodyStalled => "response body stopped making progress".into(),
             _ => "HTTP transport error".into(),
         }
     } else if let Some(error) = error.downcast_ref::<io::Error>() {
         if let Some(inner) = error.get_ref()
-            && (inner.is::<IdleTimeout>() || inner.is::<ureq::Error>() || inner.is::<io::Error>())
+            && (inner.is::<IdleTimeout>()
+                || inner.is::<ureq::Error>()
+                || inner.is::<io::Error>()
+                || inner.is::<rustls::Error>())
         {
             return transport_error(url, inner);
         }
@@ -190,13 +222,19 @@ pub(crate) fn transport_error(url: &str, error: &(dyn Error + 'static)) -> Strin
             error.kind(),
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
         ) {
-            return transport_error(url, &IdleTimeout(IDLE_TIMEOUT));
+            return transport_error(
+                url,
+                &IdleTimeout {
+                    idle: IDLE_TIMEOUT,
+                    host: None,
+                },
+            );
         }
         error.kind().to_string()
     } else {
         "HTTP transport error".into()
     };
-    format!("download from {host} failed: {detail}")
+    format!("request to {host} failed: {detail}")
 }
 
 #[cfg(test)]
@@ -228,6 +266,14 @@ pub(crate) mod tests {
 
     impl Server {
         pub(crate) fn start(response: Response) -> Self {
+            Self::spawn(response, None)
+        }
+
+        fn redirect_to(location: String) -> Self {
+            Self::spawn(Response::NoHeaders, Some(location))
+        }
+
+        fn spawn(response: Response, redirect: Option<String>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -259,6 +305,13 @@ pub(crate) mod tests {
                         _ => return,
                     }
                 }
+                if let Some(location) = redirect {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    return;
+                }
                 if !matches!(response, Response::NoHeaders)
                     && write!(
                         stream,
@@ -271,9 +324,9 @@ pub(crate) mod tests {
                 }
                 match response {
                     Response::SlowBody => {
-                        for chunk in BODY.chunks(64) {
+                        for chunk in BODY.chunks(32) {
                             // wall-clock-ok: pace a real socket transfer while allowing prompt server shutdown.
-                            if stopped.recv_timeout(IDLE / 3).is_ok()
+                            if stopped.recv_timeout(IDLE / 6).is_ok()
                                 || stream.write_all(chunk).is_err()
                             {
                                 return;
@@ -305,7 +358,10 @@ pub(crate) mod tests {
     impl Drop for Server {
         fn drop(&mut self) {
             let _ = self.stop.send(());
-            self.thread.take().unwrap().join().unwrap();
+            let result = self.thread.take().unwrap().join();
+            if !thread::panicking() {
+                result.unwrap();
+            }
         }
     }
 
@@ -314,15 +370,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn assert_idle_error(error: &str, elapsed: Duration) {
+        assert_idle_error_from(error, elapsed, "127.0.0.1");
+    }
+
+    fn assert_idle_error_from(error: &str, elapsed: Duration, host: &str) {
         // wall-clock-ok: prove a stalled real socket read returns before the server's six-second fallback.
         assert!(
             elapsed < Duration::from_secs(5),
             "request took {elapsed:?}: {error}"
         );
-        assert_eq!(
-            error,
-            "no data received from 127.0.0.1 for 300ms while downloading"
-        );
+        assert_eq!(error, format!("no data received from {host} for 300ms"));
     }
 
     fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
@@ -362,6 +419,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn provider_agent_redirect_stall_names_connected_host() {
+        let target = Server::start(Response::PartialBody);
+        let target_url = target.url.replacen("127.0.0.1", "localhost", 1);
+        let redirect = Server::redirect_to(target_url);
+        let started = Instant::now();
+        let error = download(&agent(), &redirect.url).unwrap_err();
+        assert_idle_error_from(&error, started.elapsed(), "localhost");
+    }
+
+    #[test]
+    fn transport_errors_use_connected_host_and_request_host_fallback() {
+        let url = "https://user:password@api.github.com/private-provider?token=secret";
+        for (host, expected) in [
+            (Some("objects.example.test"), "objects.example.test"),
+            (None, "api.github.com"),
+        ] {
+            let error = ureq::Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                IdleTimeout {
+                    idle: IDLE,
+                    host: host.map(str::to_owned),
+                },
+            ));
+            assert_eq!(
+                transport_error(url, &error),
+                format!("no data received from {expected} for 300ms")
+            );
+            assert_eq!(
+                transport_error(url, &error.into_io()),
+                format!("no data received from {expected} for 300ms")
+            );
+        }
+    }
+
+    #[test]
     fn provider_agent_allows_slow_progress() {
         let server = Server::start(Response::SlowBody);
         let started = Instant::now();
@@ -395,24 +487,44 @@ pub(crate) mod tests {
     #[test]
     fn transport_errors_keep_tls_details_without_exposing_request_url() {
         let url = "https://user:password@api.github.com/private-provider?token=secret";
-        let time_error = std::time::SystemTime::UNIX_EPOCH
-            .duration_since(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1))
-            .unwrap_err();
         for (error, detail) in [
             (
                 ureq::Error::Tls("certificate issuer is unknown"),
                 "certificate issuer is unknown",
             ),
             (
-                ureq::Error::Rustls(time_error.into()),
-                "failed to get current time",
+                ureq::Error::Rustls(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer,
+                )),
+                "invalid peer certificate: UnknownIssuer",
+            ),
+            (
+                ureq::Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+                )),
+                "invalid peer certificate: UnknownIssuer",
             ),
         ] {
             let expected =
-                format!("download from api.github.com failed: TLS negotiation failed: {detail}");
+                format!("request to api.github.com failed: TLS negotiation failed: {detail}");
             assert_eq!(transport_error(url, &error), expected);
             assert_eq!(transport_error(url, &io::Error::other(error)), expected);
         }
+    }
+
+    #[test]
+    fn transport_errors_keep_proxy_connect_reason() {
+        let error = ureq::Error::ConnectProxyFailed("proxy authentication required".into());
+        let url = "https://user:password@api.github.com/private-provider?token=secret";
+        assert_eq!(
+            transport_error(url, &error),
+            "request to api.github.com failed: proxy CONNECT failed: proxy authentication required"
+        );
+        assert_eq!(
+            transport_error(url, &io::Error::other(error)),
+            "request to api.github.com failed: proxy CONNECT failed: proxy authentication required"
+        );
     }
 
     #[test]
@@ -431,7 +543,7 @@ pub(crate) mod tests {
         for error in errors {
             assert_eq!(
                 transport_error(url, error.as_ref()),
-                "no data received from api.github.com for 60s while downloading"
+                "no data received from api.github.com for 60s"
             );
         }
         for error in [

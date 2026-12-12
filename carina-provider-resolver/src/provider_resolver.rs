@@ -6583,7 +6583,7 @@ fn obtain_registry_artifact<'lock, H: RegistryHttp>(
             ))
         })?;
         if let Err(error) = http.download_into(download_url, &mut staged) {
-            let message = format!("{context}: {error}");
+            let message = error.to_string();
             return Err(if error.is_unavailable() {
                 RegistryArtifactError::Unavailable(message)
             } else {
@@ -7349,7 +7349,7 @@ where
         .download_release_asset(verified_asset)
         .map_err(|error| {
             format!(
-                "Failed to download GitHub release asset id {asset_id} for provider '{name}' tag '{}': {error}",
+                "Failed to download GitHub release asset id {asset_id} for tag '{}': {error}",
                 resolved.tag()
             )
         })?
@@ -7469,6 +7469,38 @@ fn resolve_config_with_http<H: RegistryHttp>(
 }
 
 fn resolve_config_with_clients<R, G>(
+    user_dirs: &UserDirs,
+    config: &ProviderLoadingConfig,
+    source: &ProviderSource,
+    lock_file: &mut GuardedLockFile<'_>,
+    mode: LockMode,
+    registry_http: &R,
+    github: &GithubApi<'_, G>,
+) -> Result<WasmArtifactPath, String>
+where
+    R: RegistryHttp,
+    G: GithubHttp + ?Sized,
+{
+    resolve_config_unnamed(
+        user_dirs,
+        config,
+        source,
+        lock_file,
+        mode,
+        registry_http,
+        github,
+    )
+    .map_err(|error| {
+        let quoted_name = format!("'{}'", config.name());
+        if error.contains(&quoted_name) {
+            error
+        } else {
+            format!("provider {quoted_name}: {error}")
+        }
+    })
+}
+
+fn resolve_config_unnamed<R, G>(
     user_dirs: &UserDirs,
     config: &ProviderLoadingConfig,
     source: &ProviderSource,
@@ -19657,10 +19689,8 @@ transparency_log_present = false
     #[test]
     fn signature_bundle_transport_error_only_exposes_host() {
         let url = "https://downloads.example.test/private-bundle?token=secret";
-        let http = FixtureRegistryHttp::default().transport_error(
-            url,
-            "no data received from downloads.example.test for 60s while downloading",
-        );
+        let http = FixtureRegistryHttp::default()
+            .transport_error(url, "no data received from downloads.example.test for 60s");
         let signature = RegistrySignature {
             r#type: "sigstore-bundle".into(),
             bundle_url: url.into(),
@@ -19673,41 +19703,177 @@ transparency_log_present = false
         }
     }
 
+    struct FailedGithubDownload {
+        metadata: FixtureGithubHttp,
+        download_url: String,
+    }
+
+    impl GithubHttp for FailedGithubDownload {
+        fn get(
+            &self,
+            request: crate::github::GithubRequest,
+        ) -> Result<crate::github::GithubResponse, crate::github::GithubApiError> {
+            if request.url() == self.download_url {
+                Err(crate::github::GithubApiError::Http(
+                    "no data received from api.github.com for 60s".into(),
+                ))
+            } else {
+                self.metadata.get(request)
+            }
+        }
+    }
+
     #[test]
     fn github_release_download_failure_has_provider_context() {
         const PROVIDER_NAME: &str = "wx_provider";
         const SOURCE: &str = "github.com/acme/weather";
         assert!(!SOURCE.contains(PROVIDER_NAME));
-        struct FailedDownload;
-        impl GithubHttp for FailedDownload {
-            fn get(
-                &self,
-                _: crate::github::GithubRequest,
-            ) -> Result<crate::github::GithubResponse, crate::github::GithubApiError> {
-                Err(crate::github::GithubApiError::Http(
-                    "no data received from api.github.com for 60s while downloading".into(),
-                ))
-            }
-        }
         let user_dirs = carina_core::TestUserDirs::new();
         let project = tempfile::tempdir().unwrap();
-        let http = FailedDownload;
+        let install_lock = ProviderInstallLock::acquire(
+            &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
+        )
+        .unwrap();
+        let http = FailedGithubDownload {
+            metadata: FixtureGithubHttp::default().json(
+                "https://api.github.com/repos/acme/weather/releases/latest",
+                r#"{"tag_name":"v0.5.0","assets":[{"name":"provider.wasm","id":42}]}"#,
+            ),
+            download_url: github_asset_url(SOURCE, 42),
+        };
         let github = GithubApi::new(&http, None);
-        let error = resolve_github_provider_with_client(
+        let mut config = provider_config(SOURCE, None);
+        config.name = PROVIDER_NAME.into();
+        let error = super::resolve_all_with_http(
             &user_dirs,
-            project.path(),
-            SOURCE,
-            "0.5.0",
-            PROVIDER_NAME,
-            &mut LockFile::default(),
+            &install_lock,
+            &loading_configs(&[config]),
+            LockMode::Normal,
+            &FixtureRegistryHttp::default(),
             &github,
+            &mut |_| {},
         )
         .unwrap_err();
+        let ResolveAllError::Other(error) = error else {
+            panic!("unexpected typed resolution error: {error:?}");
+        };
         assert!(
             error.contains(&format!("provider '{PROVIDER_NAME}'")),
             "{error}"
         );
+        assert_eq!(error.matches(PROVIDER_NAME).count(), 1, "{error}");
         assert!(error.contains("api.github.com"), "{error}");
+        assert!(error.contains("no data received"), "{error}");
+        assert!(error.contains("release asset id 42"), "{error}");
+    }
+
+    #[test]
+    fn revision_download_failure_has_provider_context() {
+        const PROVIDER_NAME: &str = "wx_provider";
+        const SOURCE: &str = "github.com/acme/weather";
+        const SHA: &str = "1234567890abcdef1234567890abcdef12345678";
+        assert!(!SOURCE.contains(PROVIDER_NAME));
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        let install_lock = ProviderInstallLock::acquire(
+            &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
+        )
+        .unwrap();
+        let http = FailedGithubDownload {
+            metadata: FixtureGithubHttp::default()
+                .json("https://api.github.com/repos/acme/weather/commits/main",
+                    format!(r#"{{"sha":"{SHA}"}}"#))
+                .json(&format!("https://api.github.com/repos/acme/weather/actions/runs?head_sha={SHA}&status=success&event=push&per_page=100"),
+                    format!(r#"{{"workflow_runs":[{{"id":7,"event":"push","head_sha":"{SHA}","head_repository":{{"full_name":"acme/weather"}}}}]}}"#))
+                .json("https://api.github.com/repos/acme/weather/actions/runs/7/artifacts?per_page=100",
+                    r#"{"artifacts":[{"id":42,"name":"provider-build","expired":false}]}"#)
+                .json("https://api.github.com/repos/acme/weather/actions/artifacts/42",
+                    format!(r#"{{"workflow_run":{{"head_sha":"{SHA}"}}}}"#)),
+            download_url: "https://api.github.com/repos/acme/weather/actions/artifacts/42/zip".into(),
+        };
+        let github = GithubApi::new(&http, Some("fixture-token"));
+        let mut config = provider_config(SOURCE, Some("main"));
+        config.name = PROVIDER_NAME.into();
+        let error = super::resolve_all_with_http(
+            &user_dirs,
+            &install_lock,
+            &loading_configs(&[config]),
+            LockMode::Normal,
+            &FixtureRegistryHttp::default(),
+            &github,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        let ResolveAllError::Other(error) = error else {
+            panic!("unexpected typed resolution error: {error:?}");
+        };
+        assert!(
+            error.contains(&format!("provider '{PROVIDER_NAME}'")),
+            "{error}"
+        );
+        assert_eq!(error.matches(PROVIDER_NAME).count(), 1, "{error}");
+        assert!(error.contains("api.github.com"), "{error}");
+        assert!(error.contains("no data received"), "{error}");
+        assert!(
+            error.contains("candidate artifact 'provider-build'"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn registry_metadata_stall_has_provider_context() {
+        const PROVIDER_NAME: &str = "wx_provider";
+        const SOURCE: &str = "carina-rs/aws";
+        const VERSIONS_URL: &str =
+            "https://registry.carina-rs.dev/v1/providers/carina-rs/aws/versions";
+        assert!(!SOURCE.contains(PROVIDER_NAME));
+        assert!(!VERSIONS_URL.contains(PROVIDER_NAME));
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        let install_lock = ProviderInstallLock::acquire(
+            &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
+        )
+        .unwrap();
+        let http = FixtureRegistryHttp::default()
+            .json(
+                "https://registry.carina-rs.dev/.well-known/carina.json",
+                r#"{"providers.v1":"/v1/providers/"}"#,
+            )
+            .transport_error(
+                VERSIONS_URL,
+                "no data received from registry.carina-rs.dev for 60s",
+            );
+        let mut config = provider_config(SOURCE, None);
+        config.name = PROVIDER_NAME.into();
+        let configs = loading_configs(&[config]);
+        let single_error =
+            super::resolve_single_config_with_http(&user_dirs, &install_lock, &configs[0], &http)
+                .unwrap_err();
+        let github_http = FixtureGithubHttp::default();
+        let github = GithubApi::new(&github_http, None);
+        let all_error = super::resolve_all_with_http(
+            &user_dirs,
+            &install_lock,
+            &configs,
+            LockMode::Normal,
+            &http,
+            &github,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        let ResolveAllError::Other(all_error) = all_error else {
+            panic!("unexpected typed resolution error: {all_error:?}");
+        };
+        for error in [single_error, all_error] {
+            assert!(
+                error.contains(&format!("provider '{PROVIDER_NAME}'")),
+                "{error}"
+            );
+            assert_eq!(error.matches(PROVIDER_NAME).count(), 1, "{error}");
+            assert!(error.contains("registry.carina-rs.dev"), "{error}");
+            assert!(error.contains("no data received"), "{error}");
+        }
+        assert!(http.requested_urls().iter().any(|url| url == VERSIONS_URL));
     }
 
     #[test]
@@ -19716,6 +19882,7 @@ transparency_log_present = false
         const SOURCE: &str = "carina-rs/aws";
         let user_dirs = carina_core::TestUserDirs::new();
         let project = tempfile::tempdir().unwrap();
+        let project_path = carina_core::paths::ResolvedPath::new(project.path()).unwrap();
         let url = "https://downloads.example.test/private-provider.wasm?token=secret";
         assert!(!SOURCE.contains(PROVIDER_NAME));
         assert!(!url.contains(PROVIDER_NAME));
@@ -19735,28 +19902,45 @@ transparency_log_present = false
                     "a".repeat(64)
                 ),
             )
-            .transport_error(
-                url,
-                "no data received from downloads.example.test for 60s while downloading",
+            .transport_error(url, "no data received from downloads.example.test for 60s");
+        let mut config = provider_config(SOURCE, None);
+        config.name = PROVIDER_NAME.into();
+        let github_http = FixtureGithubHttp::default();
+        let github = GithubApi::new(&github_http, None);
+        let error = {
+            // init owns this lock and lends it to resolution. Keep that same
+            // ownership boundary through the failure; no auto-locking test helper.
+            let install_lock = ProviderInstallLock::acquire(&project_path).unwrap();
+            let result = super::resolve_all_with_http(
+                &user_dirs,
+                &install_lock,
+                &loading_configs(&[config]),
+                LockMode::Normal,
+                &http,
+                &github,
+                &mut |_| {},
             );
-        let error = resolve_provider_with_http(
-            &user_dirs,
-            project.path(),
-            &provider_source(SOURCE),
-            "0.5.0",
-            PROVIDER_NAME,
-            &mut LockFile::default(),
-            &http,
-        )
-        .unwrap_err();
-        // Fail promptly if the resolver retained its flock instead of hanging the suite.
+            let error = result.unwrap_err();
+            let probe = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(project.path().join(".carina/provider-install.lock"))
+                .unwrap();
+            assert!(
+                matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                "the init caller must still hold its lock after resolution fails"
+            );
+            // Returning the error drops the caller-owned lock, as init's `?` does.
+            error
+        };
         ProviderInstallLock::on_blocking_acquire_for_test(|| panic!("install lock leaked"));
-        let reacquired = ProviderInstallLock::acquire(
-            &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-        )
-        .expect("failed install must release its project lock");
+        let reacquired = ProviderInstallLock::acquire(&project_path)
+            .expect("failed install must release its caller-owned project lock");
         ProviderInstallLock::on_blocking_acquire_for_test(|| {});
         drop(reacquired);
+        let ResolveAllError::Other(error) = error else {
+            panic!("unexpected typed resolution error: {error:?}");
+        };
         assert!(
             http.requested_urls()
                 .iter()
@@ -19767,7 +19951,9 @@ transparency_log_present = false
             error.contains(&format!("provider '{PROVIDER_NAME}'")),
             "{error}"
         );
+        assert_eq!(error.matches(PROVIDER_NAME).count(), 1, "{error}");
         assert!(error.contains("downloads.example.test"), "{error}");
+        assert!(error.contains("no data received"), "{error}");
         assert!(!error.contains("private-provider"), "{error}");
         assert!(!error.contains("token"), "{error}");
     }

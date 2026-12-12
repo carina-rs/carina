@@ -1736,8 +1736,7 @@ where
         &mut list_artifacts,
         &mut artifact_head_sha,
         &mut download_artifact,
-    )
-    .map_err(|error| format!("provider '{name}' from CI artifacts: {error}"))?;
+    )?;
     let unchanged_revision = artifact_pin.pinned(user_dirs).is_some();
     let published = if unchanged_revision {
         verified_revision_artifact::publish_unchanged_revision_download(
@@ -2356,46 +2355,6 @@ mod tests {
             old_bytes,
             "new bytes must not be installed after their sidecar write fails"
         );
-    }
-
-    #[test]
-    fn revision_download_failure_has_provider_context() {
-        const PROVIDER_NAME: &str = "wx_provider";
-        let source = test_source();
-        assert!(!source.to_string().contains(PROVIDER_NAME));
-        let user_dirs = carina_core::TestUserDirs::new();
-        let project = tempfile::tempdir().unwrap();
-        let install_lock = ProviderInstallLock::acquire(
-            &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-        )
-        .unwrap();
-        let mut lock =
-            install_lock.guard_lock_file_for_test(crate::provider_resolver::LockFile::default());
-        let error = resolve_provider_by_revision_with(
-            &user_dirs,
-            &mut lock,
-            &source,
-            "main",
-            PROVIDER_NAME,
-            LockMode::Normal,
-            RevisionGithubOps {
-                resolve_ref: || Ok(test_sha()),
-                list_runs: |_: CommitSha| Ok(vec![workflow_run_id(7)]),
-                list_artifacts: |_| Ok(vec![artifact("provider-build", 42, false)]),
-                artifact_head_sha: |_| Ok(Some(test_sha())),
-                download_artifact: |_| {
-                    Err::<Vec<u8>, _>(ArtifactDownloadError::Other(
-                        "no data received from api.github.com for 60s while downloading".into(),
-                    ))
-                },
-            },
-        )
-        .unwrap_err();
-        assert!(
-            error.contains(&format!("provider '{PROVIDER_NAME}'")),
-            "{error}"
-        );
-        assert!(error.contains("api.github.com"), "{error}");
     }
 
     #[test]
