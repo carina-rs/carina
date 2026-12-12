@@ -1175,8 +1175,8 @@ fn build_plan_from_state(state: &StateFile) -> carina_core::plan::SnapshotPlan {
                 attributes,
                 rs.directives.clone().into(),
                 rs.binding.clone(),
-                rs.dependency_bindings.to_resolved_dependencies(),
-                rs.directives.depends_on.to_resolved_dependencies(),
+                rs.dependency_bindings.clone(),
+                rs.directives.depends_on.clone(),
             ),
         });
     }

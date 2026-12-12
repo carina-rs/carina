@@ -362,6 +362,7 @@ impl ResolvedDependencyReads {
         self.0.is_empty()
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn unknown_for(dependencies: &ResolvedDependencies) -> Self {
         Self(
             dependencies
@@ -420,21 +421,19 @@ impl ResolvedDependencyReads {
         self.insert_read(id, ResolvedDependencyRead::Unknown, DependencyRoute::Direct);
     }
 
-    pub(crate) fn ensure_unknown(&mut self, id: ResolvedResourceId) {
-        self.ensure_unknown_with_route(id, DependencyRoute::Direct);
-    }
-
-    pub(crate) fn ensure_unknown_with_route(
-        &mut self,
-        id: ResolvedResourceId,
-        route: DependencyRoute,
-    ) {
+    pub(crate) fn ensure_unknown(&mut self, id: ResolvedResourceId, route: DependencyRoute) {
         self.0
             .entry(id)
             .and_modify(|provenance| provenance.route = provenance.route.merge(route))
             .or_insert_with(|| {
                 ResolvedDependencyProvenance::new(ResolvedDependencyRead::Unknown, route)
             });
+    }
+
+    pub(crate) fn extend_unknown(&mut self, reads: Self) {
+        for (id, provenance) in reads.0 {
+            self.ensure_unknown(id, provenance.route);
+        }
     }
 
     pub(crate) fn record_reference(
@@ -570,6 +569,9 @@ impl DeferredDependencyTemplate {
             .cloned()
             .collect()
     }
+    pub(crate) fn is_through_wait_only(&self, dependency: &ResolvedResourceId) -> bool {
+        !self.explicit.contains(dependency) && self.reads.is_through_wait_only(dependency)
+    }
     pub(crate) fn materialize<S>(
         &self,
         mut resource: Resource<S, NoPlaceholder, AbsoluteBindingAddress, ()>,
@@ -663,7 +665,9 @@ mod tests {
         for insert in [
             |reads: &mut ResolvedDependencyReads, id| reads.insert_known(id, "comment"),
             |reads: &mut ResolvedDependencyReads, id| reads.insert_unknown(id),
-            |reads: &mut ResolvedDependencyReads, id| reads.ensure_unknown(id),
+            |reads: &mut ResolvedDependencyReads, id| {
+                reads.ensure_unknown(id, DependencyRoute::Direct)
+            },
         ] {
             let mut reads = ResolvedDependencyReads::default();
             insert(&mut reads, id.clone());

@@ -1792,7 +1792,7 @@ mod tests {
         for binding in &resource.dependencies.value_bindings {
             let id = fixture_id(binding.as_str());
             value_dependencies.insert(id.clone());
-            reads.ensure_unknown(id);
+            reads.ensure_unknown(id, crate::resource::DependencyRoute::Direct);
         }
         let explicit_dependencies = resource
             .dependencies

@@ -986,7 +986,7 @@ impl ExpandedBindingIndex {
         for binding in snapshots.filter(|binding| !referenced_bindings.contains(*binding)) {
             for (id, route) in resolve_target(&ValueDependencyTarget::Binding(binding.clone()))? {
                 dependencies.insert(id.clone());
-                reads.ensure_unknown_with_route(id, route);
+                reads.ensure_unknown(id, route);
             }
         }
 
@@ -1204,15 +1204,13 @@ impl ExpandedBindingIndex {
                 .iter(),
             owner,
         )?;
-        let (iterable, _) = self.resolve_value_dependencies(
+        let (iterable, iterable_reads) = self.resolve_value_dependencies(
             std::iter::once(("iterable", &template.iterable)),
             std::iter::empty(),
             owner,
         )?;
-        for id in iterable {
-            dependencies.insert(id.clone());
-            reads.ensure_unknown(id);
-        }
+        dependencies.extend(iterable);
+        reads.extend_unknown(iterable_reads);
         Ok((dependencies, reads))
     }
 }
@@ -2621,6 +2619,63 @@ mod tests {
         }
         assert!(consumer.is_through_wait_only(&target_id));
         assert!(!consumer.is_through_wait_only(&wait_id));
+    }
+
+    #[test]
+    fn deferred_for_wait_iterable_retains_routes_and_unknown_reads() {
+        let target = Resource::with_provider("mock", "test.Managed", "cert-row", None)
+            .with_absolute_binding(absolute("cert"));
+        let target_id = ResolvedResourceId::new(target.id.clone());
+        let wait_id = wait_scheduler_id(&absolute("ready")).as_resolved().clone();
+        let mut parsed =
+            crate::parser::ExpandedInferredFile::default().with_resources_for_test(vec![target]);
+        parsed.wait_bindings.push(wait("ready", "cert"));
+        let graph = resolve_expanded_graph(parsed.into()).unwrap();
+
+        for body_binding in [None, Some("ready"), Some("cert")] {
+            let mut child = Resource::new("test.Consumer", "ds");
+            if let Some(binding) = body_binding {
+                child = child.with_attribute(
+                    "input",
+                    Value::root_resource_ref(binding, "identifier", vec![]).into_placeholder_type(),
+                );
+            }
+            let template = crate::parser::ExpandedDeferredForExpression::new(
+                None,
+                1,
+                "for item in ready.items".into(),
+                crate::parser::DeferredForTarget::bound(absolute("ds")).unwrap(),
+                Value::root_resource_ref("ready", "items", vec![]),
+                crate::parser::ForBinding::Simple("item".into()),
+                child,
+            );
+            let (template, dependencies) = graph.compile_deferred_for(template).unwrap();
+            let consumer =
+                dependencies.with_resource(template.template_resource().as_resource().clone());
+
+            assert_eq!(
+                consumer.value_dependencies(),
+                &[target_id.clone(), wait_id.clone()].into_iter().collect(),
+                "{body_binding:?}"
+            );
+            assert_eq!(
+                consumer.is_through_wait_only(&target_id),
+                body_binding != Some("cert"),
+                "a direct body reference must win over the iterable's wait route"
+            );
+            assert!(!consumer.is_through_wait_only(&wait_id));
+            let known_reads = BTreeSet::from(["identifier".to_string()]);
+            assert_eq!(
+                consumer.known_dependency_reads(&target_id),
+                body_binding.map(|_| &known_reads),
+                "{body_binding:?}"
+            );
+            assert_eq!(
+                consumer.known_dependency_reads(&wait_id),
+                (body_binding == Some("ready")).then_some(&known_reads),
+                "{body_binding:?}"
+            );
+        }
     }
 
     #[test]
