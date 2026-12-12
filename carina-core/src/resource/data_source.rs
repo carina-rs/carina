@@ -631,6 +631,11 @@ impl<S, P: ValueKind> ResolvedDataSource<S, P> {
         &self.explicit_dependencies
     }
 
+    pub(crate) fn is_through_wait_only(&self, dependency: &ResolvedResourceId) -> bool {
+        !self.explicit_dependencies.contains(dependency)
+            && self.value_dependency_reads.is_through_wait_only(dependency)
+    }
+
     pub fn all_dependencies(&self) -> impl Iterator<Item = &ResolvedResourceId> {
         self.value_dependencies
             .iter()

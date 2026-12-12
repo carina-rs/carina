@@ -340,17 +340,17 @@ fn completed_reads_mixed_plan_keeps_one_deferred_action_and_exact_base_wire_byte
     let scenario = Scenario::new("reads_mixed");
     scenario.ok(&["plan", "--out", "actual.plan.json", "."]);
     let actual = fs::read_to_string(scenario.project.join("actual.plan.json")).unwrap();
-    let expected = fs::read_to_string(fixtures().join("reads_mixed/carina.v52.plan.json")).unwrap();
+    let expected = fs::read_to_string(fixtures().join("reads_mixed/carina.v53.plan.json")).unwrap();
     assert_eq!(
         normalize_plan_bytes(&actual),
         expected,
-        "--out bytes must match the format 52 golden"
+        "--out bytes must match the format 53 golden"
     );
     let wire: Value = serde_json::from_str(&actual).unwrap();
     let json = scenario.json();
     assert_eq!(wire["plan"]["effects"], json["plan"]["effects"]);
     assert_eq!(wire["data_source_values"], json["data_source_values"]);
-    assert_eq!(wire["version"], 52);
+    assert_eq!(wire["version"], 53);
     let body = scenario.plan();
     assert!(body.contains("Plan: 1 to read, 1 to add"), "{body}");
     assert!(!action_tree(&body).contains("mock.iam.Roles q"), "{body}");

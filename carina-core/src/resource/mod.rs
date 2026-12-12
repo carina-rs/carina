@@ -18,8 +18,8 @@ pub use dependencies::{
     PersistedDestroyDependencies, ResolvedDependencies, UnexpandedDependencyFields,
 };
 pub(crate) use dependencies::{
-    ResolvedDependencyReads, SYNTHETIC_TYPE_PREFIX, deserialize_persisted_destroy_dependencies,
-    retain_deferred_iterable_dependencies,
+    DependencyRoute, ResolvedDependencyReads, SYNTHETIC_TYPE_PREFIX,
+    deserialize_persisted_destroy_dependencies, retain_deferred_iterable_dependencies,
 };
 pub(crate) mod directive_expr;
 pub(crate) use directive_expr::Substituted;
@@ -1499,6 +1499,11 @@ impl<S, P: ValueKind> ResolvedResource<S, P> {
             return None;
         }
         self.value_dependency_reads.known_attributes(dependency)
+    }
+
+    pub(crate) fn is_through_wait_only(&self, dependency: &ResolvedResourceId) -> bool {
+        !self.explicit_dependencies.contains(dependency)
+            && self.value_dependency_reads.is_through_wait_only(dependency)
     }
 
     pub(crate) fn referencing_attributes(

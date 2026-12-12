@@ -292,11 +292,30 @@ impl PlanTreeDependencies {
     fn from_effect<S, V: crate::resource::PlanValueKind>(effect: &Effect<S, V>) -> Self {
         let mut referenced_bindings = HashSet::new();
         let (resolved, attributes) = match effect {
-            Effect::Read { resource } => (effect.blocking_keys(), Some(&resource.attributes)),
-            Effect::Create(resource) | Effect::ResumeCreate { resource, .. } => {
-                (effect.blocking_keys(), Some(&resource.attributes))
-            }
-            Effect::Update { to, .. } => (effect.blocking_keys(), Some(&to.attributes)),
+            Effect::Read { resource } => (
+                effect
+                    .blocking_keys()
+                    .into_iter()
+                    .filter(|id| !resource.is_through_wait_only(id))
+                    .collect(),
+                Some(&resource.attributes),
+            ),
+            Effect::Create(resource) | Effect::ResumeCreate { resource, .. } => (
+                effect
+                    .blocking_keys()
+                    .into_iter()
+                    .filter(|id| !resource.is_through_wait_only(id))
+                    .collect(),
+                Some(&resource.attributes),
+            ),
+            Effect::Update { to, .. } => (
+                effect
+                    .blocking_keys()
+                    .into_iter()
+                    .filter(|id| !to.is_through_wait_only(id))
+                    .collect(),
+                Some(&to.attributes),
+            ),
             Effect::Wait { target_id, .. } => {
                 (std::iter::once(target_id.id().clone()).collect(), None)
             }

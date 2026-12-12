@@ -247,6 +247,27 @@ pub(crate) enum ResolvedDependencyRead {
     Unknown,
 }
 
+/// Whether an edge was authored directly or added through a wait's value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum DependencyRoute {
+    #[default]
+    Direct,
+    ThroughWait,
+}
+
+impl DependencyRoute {
+    fn is_direct(&self) -> bool {
+        *self == Self::Direct
+    }
+
+    pub(crate) fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::ThroughWait, Self::ThroughWait) => Self::ThroughWait,
+            _ => Self::Direct,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ResolvedDependencyReads(
     BTreeMap<ResolvedResourceId, ResolvedDependencyProvenance>,
@@ -257,13 +278,15 @@ struct ResolvedDependencyProvenance {
     read: ResolvedDependencyRead,
     // Consumer attributes and their first scoped reference to this resolved id.
     references: IndexMap<String, String>,
+    route: DependencyRoute,
 }
 
 impl ResolvedDependencyProvenance {
-    fn new(read: ResolvedDependencyRead) -> Self {
+    fn new(read: ResolvedDependencyRead, route: DependencyRoute) -> Self {
         Self {
             read,
             references: IndexMap::new(),
+            route,
         }
     }
 }
@@ -274,6 +297,8 @@ struct ResolvedDependencyReadWireRef<'a> {
     read: &'a ResolvedDependencyRead,
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     references: &'a IndexMap<String, String>,
+    #[serde(skip_serializing_if = "DependencyRoute::is_direct")]
+    route: DependencyRoute,
 }
 
 #[derive(Deserialize)]
@@ -282,6 +307,8 @@ struct ResolvedDependencyReadWire {
     read: ResolvedDependencyRead,
     #[serde(default)]
     references: IndexMap<String, String>,
+    #[serde(default)]
+    route: DependencyRoute,
 }
 
 impl Serialize for ResolvedDependencyReads {
@@ -297,6 +324,7 @@ impl Serialize for ResolvedDependencyReads {
                 id,
                 read: &provenance.read,
                 references: &provenance.references,
+                route: provenance.route,
             })?;
         }
         sequence.end()
@@ -316,6 +344,7 @@ impl<'de> Deserialize<'de> for ResolvedDependencyReads {
             let provenance = ResolvedDependencyProvenance {
                 read: entry.read,
                 references: entry.references,
+                route: entry.route,
             };
             if reads.insert(entry.id.clone(), provenance).is_some() {
                 return Err(D::Error::custom(format!(
@@ -341,49 +370,94 @@ impl ResolvedDependencyReads {
                 .map(|id| {
                     (
                         id,
-                        ResolvedDependencyProvenance::new(ResolvedDependencyRead::Unknown),
+                        ResolvedDependencyProvenance::new(
+                            ResolvedDependencyRead::Unknown,
+                            DependencyRoute::Direct,
+                        ),
                     )
                 })
                 .collect(),
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_known(&mut self, id: ResolvedResourceId, attribute: impl Into<String>) {
-        let attribute = attribute.into();
+        self.insert_read(
+            id,
+            ResolvedDependencyRead::Known(BTreeSet::from([attribute.into()])),
+            DependencyRoute::Direct,
+        );
+    }
+
+    fn insert_read(
+        &mut self,
+        id: ResolvedResourceId,
+        read: ResolvedDependencyRead,
+        route: DependencyRoute,
+    ) -> &mut ResolvedDependencyProvenance {
         self.0
             .entry(id)
             .and_modify(|provenance| {
-                if let ResolvedDependencyRead::Known(attributes) = &mut provenance.read {
-                    attributes.insert(attribute.clone());
+                match (&mut provenance.read, &read) {
+                    (
+                        ResolvedDependencyRead::Known(attributes),
+                        ResolvedDependencyRead::Known(new),
+                    ) => {
+                        attributes.extend(new.iter().cloned());
+                    }
+                    (_, ResolvedDependencyRead::Unknown) => {
+                        provenance.read = ResolvedDependencyRead::Unknown;
+                    }
+                    (ResolvedDependencyRead::Unknown, ResolvedDependencyRead::Known(_)) => {}
                 }
+                provenance.route = provenance.route.merge(route);
             })
-            .or_insert_with(|| {
-                ResolvedDependencyProvenance::new(ResolvedDependencyRead::Known(BTreeSet::from([
-                    attribute,
-                ])))
-            });
+            .or_insert_with(|| ResolvedDependencyProvenance::new(read, route))
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_unknown(&mut self, id: ResolvedResourceId) {
-        self.0
-            .entry(id)
-            .or_insert_with(|| ResolvedDependencyProvenance::new(ResolvedDependencyRead::Unknown))
-            .read = ResolvedDependencyRead::Unknown;
+        self.insert_read(id, ResolvedDependencyRead::Unknown, DependencyRoute::Direct);
     }
 
     pub(crate) fn ensure_unknown(&mut self, id: ResolvedResourceId) {
-        self.0
-            .entry(id)
-            .or_insert_with(|| ResolvedDependencyProvenance::new(ResolvedDependencyRead::Unknown));
+        self.ensure_unknown_with_route(id, DependencyRoute::Direct);
     }
 
-    pub(crate) fn record_reference(&mut self, id: ResolvedResourceId, attribute: &str, hint: &str) {
+    pub(crate) fn ensure_unknown_with_route(
+        &mut self,
+        id: ResolvedResourceId,
+        route: DependencyRoute,
+    ) {
         self.0
             .entry(id)
-            .or_insert_with(|| ResolvedDependencyProvenance::new(ResolvedDependencyRead::Unknown))
+            .and_modify(|provenance| provenance.route = provenance.route.merge(route))
+            .or_insert_with(|| {
+                ResolvedDependencyProvenance::new(ResolvedDependencyRead::Unknown, route)
+            });
+    }
+
+    pub(crate) fn record_reference(
+        &mut self,
+        id: ResolvedResourceId,
+        producer_attribute: Option<&str>,
+        attribute: &str,
+        hint: &str,
+        route: DependencyRoute,
+    ) {
+        let read = producer_attribute.map_or(ResolvedDependencyRead::Unknown, |attribute| {
+            ResolvedDependencyRead::Known(BTreeSet::from([attribute.to_owned()]))
+        });
+        self.insert_read(id, read, route)
             .references
             .entry(attribute.to_owned())
             .or_insert_with(|| hint.to_owned());
+    }
+
+    pub(crate) fn is_through_wait_only(&self, id: &ResolvedResourceId) -> bool {
+        self.0
+            .get(id)
+            .is_some_and(|provenance| provenance.route == DependencyRoute::ThroughWait)
     }
 
     pub(crate) fn referencing_attributes(
@@ -534,6 +608,115 @@ impl DeferredDependencyTemplate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dependency_id(identity: &'static str) -> ResolvedResourceId {
+        ResolvedResourceId::with_provider_identity("mock", "test.resource", identity, None)
+    }
+
+    #[test]
+    fn dependency_route_direct_wins_in_either_reference_order() {
+        for routes in [
+            [DependencyRoute::ThroughWait, DependencyRoute::Direct],
+            [DependencyRoute::Direct, DependencyRoute::ThroughWait],
+        ] {
+            let id = dependency_id("cert");
+            let mut reads = ResolvedDependencyReads::default();
+            for route in routes {
+                reads.record_reference(
+                    id.clone(),
+                    Some("identifier"),
+                    "comment",
+                    "ready.identifier",
+                    route,
+                );
+            }
+            assert!(!reads.is_through_wait_only(&id), "{routes:?}");
+            assert_eq!(
+                reads.known_attributes(&id),
+                Some(&BTreeSet::from(["identifier".into()]))
+            );
+        }
+    }
+
+    #[test]
+    fn dependency_route_through_wait_references_stay_through_wait() {
+        let id = dependency_id("cert");
+        let mut reads = ResolvedDependencyReads::default();
+        for attribute in ["comment", "parent"] {
+            reads.record_reference(
+                id.clone(),
+                Some("identifier"),
+                attribute,
+                "ready.identifier",
+                DependencyRoute::ThroughWait,
+            );
+        }
+        assert!(reads.is_through_wait_only(&id));
+        assert_eq!(reads.referencing_attributes(&id).count(), 2);
+    }
+
+    #[test]
+    fn dependency_route_legacy_constructors_are_direct() {
+        let id = dependency_id("cert");
+        let dependencies = [id.clone()].into_iter().collect();
+        assert!(!ResolvedDependencyReads::unknown_for(&dependencies).is_through_wait_only(&id));
+        for insert in [
+            |reads: &mut ResolvedDependencyReads, id| reads.insert_known(id, "comment"),
+            |reads: &mut ResolvedDependencyReads, id| reads.insert_unknown(id),
+            |reads: &mut ResolvedDependencyReads, id| reads.ensure_unknown(id),
+        ] {
+            let mut reads = ResolvedDependencyReads::default();
+            insert(&mut reads, id.clone());
+            assert!(!reads.is_through_wait_only(&id));
+            reads.record_reference(
+                id.clone(),
+                None,
+                "comment",
+                "ready",
+                DependencyRoute::ThroughWait,
+            );
+            assert!(!reads.is_through_wait_only(&id));
+
+            let mut reads = ResolvedDependencyReads::default();
+            reads.record_reference(
+                id.clone(),
+                None,
+                "comment",
+                "ready",
+                DependencyRoute::ThroughWait,
+            );
+            insert(&mut reads, id.clone());
+            assert!(!reads.is_through_wait_only(&id));
+        }
+    }
+
+    #[test]
+    fn dependency_routes_round_trip_and_old_entries_default_to_direct() {
+        let target = dependency_id("cert");
+        let direct = dependency_id("other");
+        let mut reads = ResolvedDependencyReads::default();
+        reads.record_reference(
+            target.clone(),
+            Some("identifier"),
+            "comment",
+            "ready.identifier",
+            DependencyRoute::ThroughWait,
+        );
+        reads.insert_unknown(direct.clone());
+        let wire = serde_json::to_value(&reads).unwrap();
+        assert_eq!(wire[0]["route"], "ThroughWait");
+        assert!(wire[1].get("route").is_none());
+        let decoded: ResolvedDependencyReads = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(decoded, reads);
+        assert!(decoded.is_through_wait_only(&target));
+        assert!(!decoded.is_through_wait_only(&direct));
+
+        let mut old_wire = wire;
+        old_wire[0].as_object_mut().unwrap().remove("route");
+        let decoded: ResolvedDependencyReads = serde_json::from_value(old_wire.clone()).unwrap();
+        assert!(!decoded.is_through_wait_only(&target));
+        assert_eq!(serde_json::to_value(decoded).unwrap(), old_wire);
+    }
 
     #[test]
     fn persisted_destroy_dependency_predicate_accepts_deferred_members() {
