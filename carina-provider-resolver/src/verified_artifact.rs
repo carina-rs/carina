@@ -1036,10 +1036,16 @@ impl VerifiedArtifact {
             locked_identity,
             pin,
         } = selection;
-        Self::verify_bytes_at(
+        let bytes = {
+            let _perf = carina_core::perf_trace::Span::new(|| {
+                format!("{provider_name} resolver ProviderArtifactBytes::read")
+            });
             ProviderArtifactBytes::read(&path).map_err(|error| {
                 VerifiedArtifactError::Other(format!("Failed to hash WASM binary: {error}"))
-            })?,
+            })?
+        };
+        Self::verify_bytes_at(
+            bytes,
             published_path,
             LockArtifactIdentity {
                 lock_entry,
@@ -1059,6 +1065,9 @@ impl VerifiedArtifact {
         provider_name: &str,
         project_dir: &ResolvedPath,
     ) -> Result<Self, VerifiedArtifactError> {
+        let _perf = carina_core::perf_trace::Span::new(|| {
+            format!("{provider_name} resolver verify_bytes_at sha256")
+        });
         let LockArtifactIdentity {
             lock_entry,
             source,

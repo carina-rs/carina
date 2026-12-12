@@ -78,6 +78,7 @@ pub(crate) use release_witness::{ReleaseWitness, write_resource_state};
 
 use carina_core::effect::{AddressedMoves, ResolvedExplicitMove, ResolvedMovePairs};
 use carina_core::paths::ResolvedPath;
+use carina_core::perf_trace;
 use carina_core::provider::{MetadataComparisonResolver, ResourceComparisonResolver};
 use carina_core::resource::PersistedDirectives;
 use carina_core::validation::admission::configuration::provider::{
@@ -3592,6 +3593,11 @@ fn build_factories_from_providers_impl(
     network: ProviderFactoryNetwork,
     notices: &mut ProviderNoticeSink,
 ) -> Result<ProviderFactoryLoad, AppError> {
+    static PERF_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let _perf_total = perf_trace::Span::new(|| {
+        let call = PERF_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        format!("build_factories_from_providers_impl #{call} total")
+    });
     #[cfg(any(test, feature = "test-utils"))]
     runtime.record_provider_load();
 
@@ -3711,6 +3717,8 @@ where
         let Some(source) = provider_factory_source(config) else {
             continue;
         };
+        let _perf_provider =
+            perf_trace::Span::new(|| format!("{} build_factories provider total", config.name()));
         if config.is_default() && !attempted_default_sources.insert(config.name().to_owned()) {
             let reason = format!(
                 "Provider kind '{}' is declared more than once with a source; declare exactly one top-level `provider {}` block.",
@@ -3724,7 +3732,13 @@ where
             continue;
         }
 
-        let installed = match carina_provider_resolver::find_installed_provider(base_dir, config) {
+        let installed = {
+            let _perf = perf_trace::Span::new(|| {
+                format!("{} wiring find_installed_provider", config.name())
+            });
+            carina_provider_resolver::find_installed_provider(base_dir, config)
+        };
+        let installed = match installed {
             Ok(installed) => installed,
             Err(e) => {
                 let reason = format!("Provider '{}' {}", config.name(), e);
@@ -3739,6 +3753,8 @@ where
         let grants = grant_inputs.get()?;
         let mut cache_notices = Vec::new();
         let factory_result = tokio::task::block_in_place(|| {
+            let _perf =
+                perf_trace::Span::new(|| format!("{} wiring load_with total", config.name()));
             tokio::runtime::Handle::current().block_on(installed.load_with(
                 runtime.user_dirs(),
                 grants,

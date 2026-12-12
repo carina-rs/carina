@@ -10,6 +10,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{CompleteEnv, Shell, generate};
 
 use carina_core::paths::ResolvedPath;
+use carina_core::perf_trace;
 
 use carina_cli::commands;
 use carina_cli::commands::apply::{run_apply, run_apply_from_plan};
@@ -388,6 +389,8 @@ fn resolve_user_dirs() -> Result<carina_core::UserDirs, error::AppError> {
 
 #[tokio::main]
 async fn main() {
+    perf_trace::init();
+    perf_trace::mark("main start");
     CompleteEnv::with_factory(Cli::command).complete();
 
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
@@ -424,6 +427,7 @@ async fn main() {
     let _cursor_guard = (!json).then(|| carina_cli::cursor::CursorGuard::progress(&cursor));
 
     let completion = carina_cli::signal::run_with_shutdown(&cursor, |shutdown| async move {
+        let _perf_command = perf_trace::Span::new(|| "command total".to_owned());
         // Handle Plan separately since it returns Result<bool, String>
         if let Commands::Plan {
             path,
@@ -714,11 +718,13 @@ async fn main() {
     })
     .await;
 
+    perf_trace::mark("command done");
     match completion {
-        CommandCompletion::Success => {}
+        CommandCompletion::Success => perf_trace::mark("main return"),
         CommandCompletion::Exit(code) => {
             // process::exit skips Drop — restore the cursor first (#3158).
             cursor.restore();
+            perf_trace::mark("process exit");
             std::process::exit(code);
         }
         CommandCompletion::Error(error) => handle_app_error(color_mode, &cursor, error),
@@ -851,6 +857,7 @@ fn handle_app_error(
     if !rendering.stderr.is_empty() {
         eprint!("{}", rendering.stderr);
     }
+    perf_trace::mark("process exit (error)");
     std::process::exit(rendering.exit_code);
 }
 

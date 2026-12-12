@@ -1259,14 +1259,31 @@ impl WasmProviderFactory {
         network_request: GuestNetworkRequest<'_>,
         notices: &mut WasmLoadNoticeSink,
     ) -> Result<Self, WasmProviderLoadError> {
+        let _perf_total = perf_trace::Span::new(|| {
+            [configured.label.name.as_str(), " bring_up_component total"].concat()
+        });
         let budget = GuestCallBudget::PRODUCTION;
+        let perf = perf_trace::Span::new(|| {
+            [
+                configured.label.name.as_str(),
+                " ComponentImports::from_component",
+            ]
+            .concat()
+        });
         let component_imports = ComponentImports::from_component(&engine, &component);
+        drop(perf);
         let runtime_network = match network_request {
             GuestNetworkRequest::SchemaOnly => GuestNetwork::SchemaOnly,
             GuestNetworkRequest::Runtime { egress, aws } => {
+                let _perf = perf_trace::Span::new(|| {
+                    [configured.label.name.as_str(), " runtime_network"].concat()
+                });
                 runtime_network(&configured, &component_imports, egress, aws).await?
             }
         };
+        let perf = perf_trace::Span::new(|| {
+            [configured.label.name.as_str(), " RebuildContext::new"].concat()
+        });
         let mut rebuild = RebuildContext::new(
             engine.clone(),
             component.clone(),
@@ -1274,7 +1291,12 @@ impl WasmProviderFactory {
             budget,
             notices,
         );
+        drop(perf);
+        let perf = perf_trace::Span::new(|| {
+            [configured.label.name.as_str(), " create_instance_auto"].concat()
+        });
         let mut live = create_instance_auto(&mut rebuild).await?;
+        drop(perf);
         let enable_http = live.world == InstantiationWorld::HttpEnabled;
         let info_json = live.bindings.info_json().to_owned();
 
@@ -1290,6 +1312,7 @@ impl WasmProviderFactory {
         }
         let name = configured.label.name.as_str();
 
+        let perf = perf_trace::Span::new(|| [name, " call_schemas"].concat());
         let schemas_json = live
             .store
             .call(|store| live.bindings.call_schemas(store))
@@ -1301,28 +1324,56 @@ impl WasmProviderFactory {
                     WasmDiagnostic::new(error, true),
                 )
             })?;
+        drop(perf);
 
+        let perf = perf_trace::Span::new(|| [name, " load_metadata"].concat());
         let (cached_config_completions, cached_identity_attributes, provider_config_types) =
             Self::load_metadata(&live.bindings, &mut live.store, name, &version.to_string())
                 .await?;
+        drop(perf);
+        let perf = perf_trace::Span::new(|| [name, " json_to_provider_schema"].concat());
         let schema_witness =
             wasm_convert::json_to_provider_schema(&schemas_json, provider_config_types)
                 .map_err(|error| provider_schema_decode_error(name, &version.to_string(), error))?;
+        drop(perf);
+        let perf = perf_trace::Span::new(|| [name, " install_event_schemas (rebuild)"].concat());
         rebuild
             .diagnostic_inputs
             .install_event_schemas(&schema_witness)
             .map_err(|error| {
                 WasmProviderLoadError::metadata("Failed to install diagnostic schemas", error)
             })?;
+        drop(perf);
+        let perf = perf_trace::Span::new(|| [name, " install_event_schemas (live)"].concat());
         live.store
             .diagnostic_inputs()
             .install_event_schemas(&schema_witness)
             .map_err(|error| {
                 WasmProviderLoadError::metadata("Failed to install diagnostic schemas", error)
             })?;
+        drop(perf);
+        let perf = perf_trace::Span::new(|| [name, " RebuildableInstance::new"].concat());
         let init_instance = RebuildableInstance::new(live, rebuild, notices.clone());
+        drop(perf);
+
+        let (_perf_drop_start, _perf_drop_end) =
+            perf_trace::drop_span(|| ["drop WasmProviderFactory ", name].concat());
+        let (_perf_engine_start, _perf_engine_end) =
+            perf_trace::drop_span(|| ["drop WasmProviderFactory engine ", name].concat());
+        let (_perf_component_start, _perf_component_end) =
+            perf_trace::drop_span(|| ["drop WasmProviderFactory component ", name].concat());
+        let (_perf_init_instance_start, _perf_init_instance_end) =
+            perf_trace::drop_span(|| ["drop WasmProviderFactory init_instance ", name].concat());
 
         Ok(Self {
+            _perf_drop_start,
+            _perf_drop_end,
+            _perf_engine_start,
+            _perf_engine_end,
+            _perf_component_start,
+            _perf_component_end,
+            _perf_init_instance_start,
+            _perf_init_instance_end,
             engine,
             component,
             configured,

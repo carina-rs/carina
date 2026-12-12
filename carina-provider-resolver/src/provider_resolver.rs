@@ -20,6 +20,7 @@ use carina_core::UserDirs;
 use carina_core::hint::ProjectCommand;
 use carina_core::parser::ProviderLoadingConfig;
 use carina_core::paths::{DisplayPath, PersistedPath, ResolvedPath};
+use carina_core::perf_trace;
 use carina_core::provider_source::{
     FileSource, GithubSource, ProviderSource, RegistrySource, RemoteSource, RemoteSourceKey,
 };
@@ -4018,16 +4019,39 @@ impl InstalledProvider {
         F: FnOnce(VerifiedLoad) -> Fut,
         Fut: std::future::Future<Output = Result<T, E>>,
     {
+        let _perf_total =
+            perf_trace::Span::new(|| format!("{} resolver load_with total", self.provider_name));
+        let perf_before_loader = perf_trace::Span::new(|| {
+            format!("{} resolver load_with before loader", self.provider_name)
+        });
+        let perf = perf_trace::Span::new(|| {
+            format!(
+                "{} resolver load_identity (trust record)",
+                self.provider_name
+            )
+        });
         let identity = self
             .load_identity(user_dirs, grants, &mut notice_sink)
             .map_err(|error| self.with_identity_error(error))?;
+        drop(perf);
+        let perf =
+            perf_trace::Span::new(|| format!("{} resolver artifact_bytes", self.provider_name));
         let bytes = self.artifact_bytes();
+        drop(perf);
+        let perf = perf_trace::Span::new(|| {
+            format!(
+                "{} resolver LoadedArtifactIdentity sha256",
+                self.provider_name
+            )
+        });
         let artifact = match &self.artifact {
             InstalledArtifact::LockFile(artifact) => {
                 LoadedArtifactIdentity::locked(&bytes, artifact.source().clone(), artifact.pin())
             }
             InstalledArtifact::File(_) => LoadedArtifactIdentity::file(&bytes),
         };
+        drop(perf);
+        drop(perf_before_loader);
         loader(VerifiedLoad::new(bytes, identity, artifact))
             .await
             .map_err(|error| self.with_load_error(error))
@@ -4081,12 +4105,23 @@ fn local_provider_trust(
     let Some(grant) = grants.matching(&resolved.identity()) else {
         return Ok((ProviderTrust::untrusted(), None, label_path));
     };
+    let perf = perf_trace::Span::new(|| {
+        format!("{} local_provider_trust installed sha256", source.path())
+    });
     let installed_sha256 = format!("{:x}", Sha256::digest(installed_bytes.as_bytes()));
+    drop(perf);
+    let perf = perf_trace::Span::new(|| {
+        format!(
+            "{} local_provider_trust source read + sha256",
+            source.path()
+        )
+    });
     let current_sha256 = resolved
         .open_read()
         .and_then(sha256_reader_digest)
         .map(|digest| sha256_digest_hex(&digest))
         .ok();
+    drop(perf);
     if current_sha256.as_deref() != Some(installed_sha256.as_str()) {
         notice_sink(ProviderLoadNotice::changed_artifact(
             display_path,
@@ -7771,6 +7806,9 @@ pub fn find_installed_provider(
     base_dir: &ResolvedPath,
     config: &ProviderLoadingConfig,
 ) -> Result<InstalledProvider, String> {
+    let _perf_total = perf_trace::Span::new(|| {
+        format!("{} resolver find_installed_provider total", config.name())
+    });
     let io_base = base_dir.clone();
     let base_dir = &io_base;
     let source = config
@@ -7800,16 +7838,22 @@ pub fn find_installed_provider(
         }
         ProviderSource::Remote(remote_source) => remote_source,
     };
+    let perf = perf_trace::Span::new(|| format!("{} resolver LockFile::load", config.name()));
     let lock_file = LockFile::load(&io_base)
         .map_err(|error| error.to_string())?
         .unwrap_or_default();
+    drop(perf);
 
     // Only the project-local `.carina/` counts. The global plugin cache is an
     // install-time optimization consulted by `carina init`; treating it as a
     // runtime source lets validate/plan/apply silently succeed when a prior
     // project already pulled this provider and the current project has no
     // local install yet (issue #2018).
-    if let Some(selection) = select_locked_artifact(base_dir, config, remote_source, &lock_file)? {
+    let perf =
+        perf_trace::Span::new(|| format!("{} resolver select_locked_artifact", config.name()));
+    let selection = select_locked_artifact(base_dir, config, remote_source, &lock_file)?;
+    drop(perf);
+    if let Some(selection) = selection {
         if selection.path.exists() {
             return installed_provider_from_lock(config.name(), selection, &io_base);
         }

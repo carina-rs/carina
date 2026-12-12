@@ -72,6 +72,7 @@ pub(crate) mod non_empty;
 pub(crate) mod numeric;
 pub mod parser;
 pub mod paths;
+pub mod perf_trace;
 pub mod plan;
 pub mod plan_tree;
 pub mod planning_state;

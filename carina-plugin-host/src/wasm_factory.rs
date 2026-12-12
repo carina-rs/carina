@@ -34,6 +34,7 @@ use wasmtime_wasi_http::WasiHttpCtx;
 
 use carina_core::UserDirs;
 use carina_core::effect::PlanOp;
+use carina_core::perf_trace;
 use carina_core::provider::{
     AppliedIdentifier, AppliedState, BoxFuture, CallEgressRecorder, CanonicalCustomTypeValue,
     CanonicalProviderConfigAttributes, CreateAttempt, CreateFailure, CreateOutcome, CreateRequest,
@@ -3657,10 +3658,16 @@ pub enum PollEventForTest {
 type PollObserverForTest = Arc<dyn Fn(PollEventForTest) + Send + Sync>;
 
 pub struct WasmProviderFactory {
+    // Measurement-only markers preserve the existing field destruction order.
+    _perf_drop_start: perf_trace::DropStart,
     #[cfg(any(test, feature = "test-utils"))]
     poll_observer: Option<PollObserverForTest>,
+    _perf_engine_start: perf_trace::DropStart,
     engine: Engine,
+    _perf_engine_end: perf_trace::DropEnd,
+    _perf_component_start: perf_trace::DropStart,
     component: Component,
+    _perf_component_end: perf_trace::DropEnd,
     configured: ConfiguredProvider,
     runtime_network: GuestNetwork,
     budget: GuestCallBudget,
@@ -3671,12 +3678,14 @@ pub struct WasmProviderFactory {
     cached_identity_attributes: Vec<String>,
     enable_http: bool,
     http_test_route: Option<HttpTestRoute>,
+    _perf_init_instance_start: perf_trace::DropStart,
     /// Reusable, rebuildable WASM instance for editor-facing validation.
     /// A poisoned instance is recreated from `engine` + `component`; each input
     /// is suspended after its second wall-clock timeout. A successful retry
     /// after one timeout clears that input's history; suspension lasts for this
     /// factory, so loading a new provider version starts with a fresh map.
     init_instance: RebuildableInstance,
+    _perf_init_instance_end: perf_trace::DropEnd,
     /// Lazily created shared instances for provider + normalizer, keyed
     /// by binding name. `None` is the kind's default instance;
     /// `Some(name)` is a named instance (`let <name> = provider <kind>
@@ -3694,6 +3703,7 @@ pub struct WasmProviderFactory {
     /// Background thread that ticks the epoch counter for timeout enforcement.
     /// Kept alive for the lifetime of the factory; dropped automatically.
     _epoch_ticker: EpochTicker,
+    _perf_drop_end: perf_trace::DropEnd,
 }
 
 /// Provider metadata loaded without constructing runtime protocol bindings.
@@ -3818,12 +3828,23 @@ impl WasmProviderFactory {
         engine: &Engine,
         cwasm_path: &Path,
         notices: &mut WasmLoadNoticeSink,
+        provider_name: &str,
     ) -> CachedComponentAcquisition {
-        if !cwasm_path.exists() {
+        let cache_exists = {
+            let _perf = perf_trace::Span::new(|| format!("{provider_name} cache acquire exists"));
+            cwasm_path.exists()
+        };
+        if !cache_exists {
             return CachedComponentAcquisition::Miss;
         }
 
-        match Self::deserialize_precompiled_component(engine, cwasm_path) {
+        let deserialized = {
+            let _perf = perf_trace::Span::new(|| {
+                format!("{provider_name} Component::deserialize_file (cache)")
+            });
+            Self::deserialize_precompiled_component(engine, cwasm_path)
+        };
+        match deserialized {
             Ok(component) => CachedComponentAcquisition::Hit(component),
             Err(_) => {
                 // Another process may be publishing the cache entry; wait
@@ -3831,11 +3852,23 @@ impl WasmProviderFactory {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 // A concurrent process may have removed the entry while we
                 // slept. Treat that as a quiet miss, without invalid-cache noise.
-                if !cwasm_path.exists() {
+                let cache_exists = {
+                    let _perf = perf_trace::Span::new(|| {
+                        format!("{provider_name} cache acquire exists (retry)")
+                    });
+                    cwasm_path.exists()
+                };
+                if !cache_exists {
                     return CachedComponentAcquisition::Miss;
                 }
 
-                match Self::deserialize_precompiled_component(engine, cwasm_path) {
+                let deserialized = {
+                    let _perf = perf_trace::Span::new(|| {
+                        format!("{provider_name} Component::deserialize_file (retry)")
+                    });
+                    Self::deserialize_precompiled_component(engine, cwasm_path)
+                };
+                match deserialized {
                     Ok(component) => CachedComponentAcquisition::Hit(component),
                     Err(error) => {
                         notices.emit(WasmLoadNotice::InvalidCache(error));
@@ -3962,49 +3995,97 @@ impl WasmProviderFactory {
         network_request: GuestNetworkRequest<'_>,
         notices: &mut WasmLoadNoticeSink,
     ) -> Result<Self, WasmProviderLoadError> {
+        let _perf_total = perf_trace::Span::new(|| {
+            format!(
+                "{} from_bytes_with_cache_dir_configured total",
+                configured.label.name
+            )
+        });
+        let perf = perf_trace::Span::new(|| format!("{} create_engine", configured.label.name));
         let engine = Self::create_engine()?;
+        drop(perf);
+        let perf = perf_trace::Span::new(|| format!("{} cache_key sha256", configured.label.name));
         let cwasm_name = Self::cache_key(wasm_bytes, &engine);
+        drop(perf);
         let cwasm_path = cache_dir.join(&cwasm_name);
 
         // Keep this engine if a cold-cache publication fails; fallback must
         // not create a second engine or change the compilation environment.
-        if !cwasm_path.exists()
-            && let Err(error) = Self::precompile(&engine, wasm_bytes, cache_dir)
-        {
-            notices.emit(WasmLoadNotice::CacheWriteFailed(error));
-            return Self::new_uncached_configured(
-                engine,
-                wasm_bytes,
-                configured,
-                network_request,
-                notices,
-            )
-            .await;
+        let cache_exists = {
+            let _perf =
+                perf_trace::Span::new(|| format!("{} cwasm_path.exists", configured.label.name));
+            cwasm_path.exists()
+        };
+        if !cache_exists {
+            let perf =
+                perf_trace::Span::new(|| format!("{} precompile (cold)", configured.label.name));
+            let precompiled = Self::precompile(&engine, wasm_bytes, cache_dir);
+            drop(perf);
+            if let Err(error) = precompiled {
+                notices.emit(WasmLoadNotice::CacheWriteFailed(error));
+                return Self::new_uncached_configured(
+                    engine,
+                    wasm_bytes,
+                    configured,
+                    network_request,
+                    notices,
+                )
+                .await;
+            }
         }
 
         // On resolver-backed loads, verified provider bytes select the
         // `.cwasm` by content hash. The `.cwasm` itself is native code
         // deserialized unsafely and trusted as user-owned cache state under
         // the user's home; it is not verified against the provider lock.
-        let component = match Self::acquire_cached_component(&engine, &cwasm_path, notices).await {
+        let cached_component = {
+            let _perf = perf_trace::Span::new(|| {
+                format!("{} acquire_cached_component", configured.label.name)
+            });
+            Self::acquire_cached_component(&engine, &cwasm_path, notices, &configured.label.name)
+                .await
+        };
+        let component = match cached_component {
             CachedComponentAcquisition::Hit(component) => component,
             CachedComponentAcquisition::Miss => {
                 // Try to precompile and cache.
-                match Self::precompile(&engine, wasm_bytes, cache_dir) {
-                    Ok(cwasm_path) => Self::deserialize_precompiled_component(&engine, &cwasm_path)
-                        .map_err(WasmProviderLoadError::PrecompiledDeserialization)?,
+                let precompiled = {
+                    let _perf = perf_trace::Span::new(|| {
+                        format!("{} precompile (cache recovery)", configured.label.name)
+                    });
+                    Self::precompile(&engine, wasm_bytes, cache_dir)
+                };
+                match precompiled {
+                    Ok(cwasm_path) => {
+                        let _perf = perf_trace::Span::new(|| {
+                            format!(
+                                "{} Component::deserialize_file (recompiled)",
+                                configured.label.name
+                            )
+                        });
+                        Self::deserialize_precompiled_component(&engine, &cwasm_path)
+                            .map_err(WasmProviderLoadError::PrecompiledDeserialization)?
+                    }
                     Err(error) => {
                         notices.emit(WasmLoadNotice::CacheWriteFailed(error));
                         // Cache inspection already required this engine. Reuse
                         // it so a stale-cache recovery failure cannot create a
                         // second engine or orphan an epoch ticker.
+                        let _perf = perf_trace::Span::new(|| {
+                            format!(
+                                "{} load_component_from_bytes (fallback)",
+                                configured.label.name
+                            )
+                        });
                         Self::load_component_from_bytes(&engine, wasm_bytes)?
                     }
                 }
             }
         };
 
+        let perf = perf_trace::Span::new(|| format!("{} EpochTicker start", configured.label.name));
         let epoch_ticker = EpochTicker::start(engine.clone());
+        drop(perf);
         Self::bring_up_component(
             engine,
             component,
