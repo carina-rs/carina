@@ -23,6 +23,7 @@ hook_static_checks=(
     check-schema-parts-exhaustive
     check-docs-use-new-spellings
     check-rust-cache-via-local-action
+    check-actions-pinned
     check-doctest-module-tree
 )
 

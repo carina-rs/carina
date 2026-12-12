@@ -18,7 +18,7 @@ jobs:
     outputs:
       channel: ${{ steps.channel.outputs.channel }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Classify release tag
         id: channel
@@ -53,7 +53,7 @@ jobs:
             artifact: macos-aarch64
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
@@ -65,7 +65,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}-${{ matrix.container }}
 
@@ -105,7 +105,7 @@ jobs:
           fi
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.artifact }}
           path: |
@@ -117,10 +117,10 @@ jobs:
     needs: [tag, build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
           merge-multiple: true
@@ -131,7 +131,7 @@ jobs:
           cat *.sha256 > checksums-sha256.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           prerelease: ${{ needs.tag.outputs.channel == 'rc' }}
           # An empty input preserves the current latest release on stable re-runs.
@@ -148,10 +148,10 @@ jobs:
     if: needs.tag.outputs.channel == 'stable'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
           merge-multiple: true
@@ -174,14 +174,28 @@ jobs:
             packaging/homebrew/carina.rb.template > carina.rb
 
       - name: Push to Homebrew tap
-        uses: dmnemec/copy_file_to_another_repo_action@main
+        shell: bash
         env:
-          API_TOKEN_GITHUB: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-        with:
-          source_file: carina.rb
-          destination_repo: carina-rs/homebrew-tap
-          destination_folder: Formula
-          destination_branch: main
-          user_email: github-actions[bot]@users.noreply.github.com
-          user_name: github-actions[bot]
-          commit_message: "Update carina to ${{ github.ref_name }}"
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          clone_dir=$(mktemp -d)
+          authorization=$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$authorization"
+          export GIT_CONFIG_COUNT=2
+          export GIT_CONFIG_KEY_0=credential.helper
+          export GIT_CONFIG_VALUE_0=
+          export GIT_CONFIG_KEY_1=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_1="AUTHORIZATION: basic $authorization"
+          git clone --single-branch --branch main https://github.com/carina-rs/homebrew-tap.git "$clone_dir"
+          git -C "$clone_dir" config user.email 'github-actions[bot]@users.noreply.github.com'
+          git -C "$clone_dir" config user.name 'github-actions[bot]'
+          mkdir -p "$clone_dir/Formula"
+          cp -R carina.rb "$clone_dir/Formula"
+          git -C "$clone_dir" add .
+          if git -C "$clone_dir" diff --cached --quiet; then
+            echo "No changes detected"
+          else
+            git -C "$clone_dir" commit --message "Update carina to ${GITHUB_REF_NAME}"
+            git -C "$clone_dir" push -u origin HEAD:main
+          fi

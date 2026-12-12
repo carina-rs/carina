@@ -390,7 +390,7 @@ class WorkflowConditionTests(unittest.TestCase):
 
     def test_artifact_uploads_support_failed_job_reruns(self):
         uploads = [step for step in re.split(r"(?m)(?=^      - )", self.jobs["test"])
-                   if "uses: actions/upload-artifact@v4" in step]
+                   if "uses: actions/upload-artifact@" in step]
         self.assertEqual(len(uploads), 2)
         for upload in uploads:
             with self.subTest(upload=upload):

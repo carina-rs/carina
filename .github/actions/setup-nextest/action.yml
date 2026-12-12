@@ -9,13 +9,13 @@ runs:
   steps:
     - name: Restore cargo-nextest
       id: nextest
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ~/.cargo/bin/cargo-nextest
         key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}
     # A cold-cache GitHub release outage must fail promptly.
     - name: Install cargo-nextest
       if: steps.nextest.outputs.cache-hit != 'true'
-      uses: taiki-e/install-action@v2
+      uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
       with:
         tool: cargo-nextest@${{ inputs.version }}
