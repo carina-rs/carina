@@ -285,6 +285,7 @@ pub struct DependencyGraph {
 /// treating their spelling as a resource identity.
 struct PlanTreeDependencies {
     resolved: crate::resource::ResolvedDependencies,
+    through_wait_only: crate::resource::ResolvedDependencies,
     referenced_bindings: HashSet<AbsoluteBindingAddress>,
 }
 
@@ -292,17 +293,25 @@ impl PlanTreeDependencies {
     fn blocking_keys<S, V: crate::resource::PlanValueKind>(
         effect: &Effect<S, V>,
         mut is_through_wait_only: impl FnMut(&ResolvedResourceId) -> bool,
-    ) -> crate::resource::ResolvedDependencies {
-        effect
-            .blocking_keys()
-            .into_iter()
-            .filter(|id| !is_through_wait_only(id))
-            .collect()
+    ) -> (
+        crate::resource::ResolvedDependencies,
+        crate::resource::ResolvedDependencies,
+    ) {
+        let mut resolved = crate::resource::ResolvedDependencies::default();
+        let mut through_wait_only = crate::resource::ResolvedDependencies::default();
+        for id in effect.blocking_keys() {
+            if is_through_wait_only(&id) {
+                through_wait_only.insert(id);
+            } else {
+                resolved.insert(id);
+            }
+        }
+        (resolved, through_wait_only)
     }
 
     fn from_effect<S, V: crate::resource::PlanValueKind>(effect: &Effect<S, V>) -> Self {
         let mut referenced_bindings = HashSet::new();
-        let (resolved, attributes) = match effect {
+        let ((resolved, through_wait_only), attributes) = match effect {
             Effect::Read { resource } => (
                 Self::blocking_keys(effect, |id| resource.is_through_wait_only(id)),
                 Some(&resource.attributes),
@@ -315,10 +324,17 @@ impl PlanTreeDependencies {
                 Self::blocking_keys(effect, |id| to.is_through_wait_only(id)),
                 Some(&to.attributes),
             ),
-            Effect::Wait { target_id, .. } => {
-                (std::iter::once(target_id.id().clone()).collect(), None)
-            }
-            Effect::Delete { dependencies, .. } => (dependencies.to_resolved_dependencies(), None),
+            Effect::Wait { target_id, .. } => (
+                (
+                    std::iter::once(target_id.id().clone()).collect(),
+                    Default::default(),
+                ),
+                None,
+            ),
+            Effect::Delete { dependencies, .. } => (
+                (dependencies.to_resolved_dependencies(), Default::default()),
+                None,
+            ),
             Effect::DeferredCreate(payload) => {
                 referenced_bindings.extend(payload.template.root_bindings());
                 (
@@ -356,6 +372,7 @@ impl PlanTreeDependencies {
         }
         Self {
             resolved,
+            through_wait_only,
             referenced_bindings,
         }
     }
@@ -447,6 +464,7 @@ where
         let id = effect.scheduler_id();
         let PlanTreeDependencies {
             resolved: mut dependencies,
+            through_wait_only,
             referenced_bindings,
         } = PlanTreeDependencies::from_effect(effect);
         value_references.insert(index, referenced_bindings);
@@ -459,7 +477,14 @@ where
                 ..
             }) = effects.get(delete_index).map(AsRef::as_ref)
         {
-            dependencies.extend(prior.iter().cloned());
+            // Persisted destroy-ordering edges have no route metadata. Keep
+            // the create's through-wait-only exclusions when merging them.
+            dependencies.extend(
+                prior
+                    .iter()
+                    .filter(|id| !through_wait_only.contains(id))
+                    .cloned(),
+            );
             graph.id_to_effect.insert(old_id.clone(), index);
             if let Some(binding) = binding {
                 visible_binding = Some(binding.clone());
@@ -1353,6 +1378,103 @@ mod tests {
         let (roots, dependents) = build_single_parent_tree(&graph);
         assert_eq!(roots, vec![0]);
         assert_eq!(dependents.get(&0), Some(&vec![1]));
+    }
+
+    #[test]
+    fn replacement_prior_dependencies_preserve_through_wait_only_exclusions() {
+        use crate::resource::{DependencyRoute, ResolvedDependencies, ResolvedDependencyReads};
+
+        for (direct_value, explicit_target) in [(false, false), (true, false), (false, true)] {
+            let cert = resolved(Resource::new("test.Resource", "cert").with_root_binding("cert"));
+            let cert_id = cert.resolved_id();
+            let wait_id = ResolvedResourceId::with_identity("__wait", "ready");
+            let historical_id = ResolvedResourceId::with_identity("test.Resource", "former");
+            let mut reads = ResolvedDependencyReads::default();
+            reads.record_reference(
+                cert_id.clone(),
+                Some("identifier"),
+                "replacement_key",
+                "ready.identifier",
+                DependencyRoute::ThroughWait,
+            );
+            reads.insert_known(wait_id.clone(), "identifier");
+            let mut resource = Resource::new("test.Resource", "dist")
+                .with_root_binding("dist")
+                .with_attribute(
+                    "replacement_key",
+                    Value::root_resource_ref("ready", "identifier", vec![]),
+                );
+            if direct_value {
+                resource = resource.with_attribute(
+                    "parent",
+                    Value::root_resource_ref("cert", "identifier", vec![]),
+                );
+                reads.insert_known(cert_id.clone(), "identifier");
+            }
+            let consumer = ResolvedResource::from_resolved_parts_with_reads(
+                resource.with_dependency_phase(()),
+                [cert_id.clone(), wait_id.clone()].into_iter().collect(),
+                explicit_target
+                    .then_some(cert_id.clone())
+                    .into_iter()
+                    .collect(),
+                reads,
+            );
+            let target_id = crate::wait::ManagedWaitTarget::new(&cert);
+            let mut plan = Plan::new();
+            plan.add(Effect::Create(cert));
+            plan.add(Effect::Wait {
+                id: wait_id.clone(),
+                target_id,
+                until: WaitPredicate::equals(
+                    AttrPath::single("identifier"),
+                    serde_json::from_value::<crate::wait::WaitRhs>(
+                        serde_json::json!({"String": "'ready'"}),
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+                until_surface: "cert.identifier == 'ready'".into(),
+                timeout: Duration::from_secs(60),
+                interval: Duration::from_secs(1),
+                explicit_dependencies: Default::default(),
+            });
+            let old = DeferredReplaceDelete {
+                id: consumer.resolved_id(),
+                identifier: crate::effect::fixture_applied_identifier("dist-old"),
+                generation: crate::effect::EffectGeneration::Current,
+                directives: Default::default(),
+                binding: Some(absolute("dist")),
+                dependencies: crate::test_support::persisted([
+                    cert_id.clone(),
+                    historical_id.clone(),
+                ]),
+                explicit_dependencies: Default::default(),
+                blocked_by_updates: Default::default(),
+                previous_attributes: Default::default(),
+            };
+            plan.add_replacement(ReplacementGroup {
+                changed_create_only: ChangedCreateOnly::new(vec!["replacement_key".into()])
+                    .unwrap(),
+                cascade_ref_hints: Vec::new(),
+                consumer_updates: Default::default(),
+                replacement: crate::test_support::checked_replacement(consumer, old, false),
+            });
+
+            let graph = build_dependency_graph(&plan);
+            let consumer_index = graph.binding_to_effect[&absolute("dist")];
+            let mut expected = ResolvedDependencies::from_iter([wait_id, historical_id]);
+            let direct_target = direct_value || explicit_target;
+            if direct_target {
+                expected.insert(cert_id);
+            }
+            assert_eq!(graph.effect_deps[&consumer_index], expected);
+            let (roots, children) = build_single_parent_tree(&graph);
+            assert_eq!(roots, [0]);
+            let parent = if direct_target { 0 } else { 1 };
+            assert!(children[&parent].contains(&consumer_index), "{children:?}");
+            assert!(!children[&(1 - parent)].contains(&consumer_index));
+        }
     }
 
     #[test]

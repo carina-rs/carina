@@ -270,6 +270,92 @@ fn wait_target_replacement_saved_plan_apply_updates_consumer_before_delete() {
 }
 
 #[test]
+fn wait_target_replacement_draws_replaced_consumer_under_wait_and_converges() {
+    const MAIN: &str = r#"let cert = mock.test.resource {
+  name_prefix     = "certa-"
+  comment         = "ready"
+  replacement_key = "k1"
+}
+
+let ready = wait cert {
+  until   = cert.comment == "ready"
+  timeout = 5min
+}
+"#;
+    let scenario = Scenario::applied_files(&[
+        ("main.crn", MAIN),
+        (
+            "dist.crn",
+            "let dist = mock.test.resource {\n  name = \"dist\"\n  replacement_key = ready.identifier\n}\n",
+        ),
+    ]);
+    let old_identifier = scenario.attrs("cert")["identifier"].clone();
+    assert_eq!(scenario.attrs("dist")["replacement_key"], old_identifier);
+    fs::write(
+        scenario.project.join("main.crn"),
+        MAIN.replace("certa-", "certb-").replace("k1", "k2"),
+    )
+    .unwrap();
+    fs::write(scenario.project.join("operations.log"), "").unwrap();
+
+    let plan = scenario.carina(&["plan", "."]);
+    let stdout = String::from_utf8_lossy(&plan.stdout);
+    assert_display_child(&stdout, "+/- mock.test.resource cert", "> ready (until");
+    assert_display_child(
+        &stdout,
+        "> ready (until",
+        "-/+ mock.test.resource dist (must be replaced)",
+    );
+
+    let apply = scenario.carina(&["apply", "--auto-approve", "."]);
+    let stdout = String::from_utf8_lossy(&apply.stdout);
+    assert_display_child(
+        &stdout,
+        "> ready (until",
+        "-/+ mock.test.resource dist (must be replaced)",
+    );
+    let operations = fs::read_to_string(scenario.project.join("operations.log")).unwrap();
+    let mutations: Vec<_> = operations
+        .lines()
+        .filter(|line| !line.starts_with("read "))
+        .collect();
+    assert_eq!(
+        mutations,
+        [
+            "create test.resource.cert",
+            "delete test.resource.dist",
+            "create test.resource.dist",
+            "delete test.resource.cert",
+        ],
+        "{operations}"
+    );
+    let completed: Vec<_> = [
+        "✓ Create mock.test.resource cert",
+        "✓ Wait ready",
+        "✓ Delete mock.test.resource dist",
+        "✓ Create mock.test.resource dist",
+        "✓ Delete mock.test.resource cert",
+    ]
+    .into_iter()
+    .map(|label| {
+        stdout
+            .lines()
+            .position(|line| line.trim_start().starts_with(label))
+            .unwrap_or_else(|| panic!("missing {label:?}:\n{stdout}"))
+    })
+    .collect();
+    assert!(
+        completed.windows(2).all(|pair| pair[0] < pair[1]),
+        "{stdout}"
+    );
+    let identifier = scenario.attrs("cert")["identifier"].clone();
+    assert_ne!(identifier, old_identifier);
+    assert!(identifier.as_str().unwrap().starts_with("certb-"));
+    assert_eq!(scenario.attrs("dist")["replacement_key"], identifier);
+    scenario.assert_no_changes();
+}
+
+#[test]
 fn wait_target_in_place_update_draws_consumer_under_wait() {
     // `parent` is a readable, updatable string; the predicate reads only `comment`.
     let initial = INITIAL_MAIN.replace(
