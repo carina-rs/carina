@@ -1,5 +1,7 @@
 #![deny(clippy::iter_over_hash_type)]
 
+use std::ffi::OsStr;
+
 use carina_core::{EnvironmentSnapshot, parser::ProviderContext};
 use carina_lsp::Backend;
 use carina_lsp::factories::{build_factories, install_prober, trusted_local_grants_from_env};
@@ -7,6 +9,31 @@ use tower_lsp::{LspService, Server};
 
 #[tokio::main]
 async fn main() {
+    let mut args = std::env::args_os().skip(1);
+    if let Some(arg) = args.next() {
+        let bad_arg = match (arg.as_os_str(), args.next()) {
+            (arg, None) if arg == OsStr::new("--version") => {
+                println!("carina-lsp {}", env!("CARINA_VERSION_STRING"));
+                return;
+            }
+            (arg, None) if arg == OsStr::new("--help") => {
+                println!(
+                    "carina-lsp - Language server for the Carina DSL\n\n\
+                     Usage: carina-lsp [--version | --help]\n\n\
+                     With no arguments, serves LSP over stdin/stdout."
+                );
+                return;
+            }
+            (arg, Some(extra)) if arg == OsStr::new("--version") || arg == OsStr::new("--help") => {
+                extra
+            }
+            _ => arg,
+        };
+        let bad_arg = bad_arg.to_string_lossy();
+        eprintln!("carina-lsp: unexpected argument '{bad_arg}'; see --help for usage");
+        std::process::exit(2);
+    }
+
     env_logger::init();
 
     // Provider loading needs user-owned storage, but the rest of the language

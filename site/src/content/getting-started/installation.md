@@ -9,7 +9,7 @@ description: How to install Carina and set up provider plugins.
 brew install carina-rs/tap/carina
 ```
 
-This installs both `carina` (CLI) and `carina-lsp` (Language Server).
+This installs both `carina` (CLI) and `carina-lsp` (Language Server). `carina --version` and `carina-lsp --version` print the installed version.
 
 ## GitHub Releases
 

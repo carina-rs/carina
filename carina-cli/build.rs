@@ -1,6 +1,6 @@
-//! Capture build-time git metadata for `carina --version`.
+//! Capture build-time git metadata for `carina --version` and `carina-lsp --version`.
 //!
-//! Exports three rustc env vars the binary reads back with `env!`:
+//! Exports four rustc env vars the binaries read back with `env!`:
 //! - `CARINA_GIT_HASH`: 7-char short commit (empty when not a git build,
 //!   e.g. when `cargo install`ing from a published crate).
 //! - `CARINA_GIT_DIRTY`: `-dirty` when the working tree has uncommitted
@@ -8,6 +8,7 @@
 //! - `CARINA_BUILD_DATE`: UTC `YYYY-MM-DD` of the build (from
 //!   `SOURCE_DATE_EPOCH` if set — respecting reproducible builds — else
 //!   the current time). Always set.
+//! - `CARINA_VERSION_STRING`: full version string shared by both binaries.
 
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
