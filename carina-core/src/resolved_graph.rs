@@ -1,7 +1,7 @@
 //! The single fallible transition from authored dependency operands to
 //! complete scheduler addresses.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Deref;
 
 use indexmap::IndexMap;
@@ -13,10 +13,11 @@ use crate::parser::{
 };
 use crate::resource::{
     AbsoluteBindingAddress, AccessMissPolicy, AccessPath, BindingAddress, ConcreteValue,
-    DataSource, DeferredValue, InterpolationPart, LiveCompositionAttribute, LoopSlot,
-    NoPlaceholder, PathSegment, PersistedDestroyDependencies, PlaceholderKind, ResolvedDataSource,
-    ResolvedDependencies, ResolvedDependencyReads, ResolvedResource, ResolvedResourceId, Resource,
-    ResourceId, ResourceIdentity, SYNTHETIC_TYPE_PREFIX, Value, resolve_resource_ignore_changes,
+    DataSource, DeferredValue, DependencyRoute, InterpolationPart, LiveCompositionAttribute,
+    LoopSlot, NoPlaceholder, PathSegment, PersistedDestroyDependencies, PlaceholderKind,
+    ResolvedDataSource, ResolvedDependencies, ResolvedDependencyReads, ResolvedResource,
+    ResolvedResourceId, Resource, ResourceId, ResourceIdentity, SYNTHETIC_TYPE_PREFIX, Value,
+    resolve_resource_ignore_changes,
 };
 use crate::schema::SchemaRegistry;
 use crate::wait::{ManagedWaitTarget, ResolvedWaitBinding};
@@ -127,13 +128,48 @@ enum ExpandedTarget {
     },
     Wait {
         id: ResolvedResourceId,
+        target: ExpandedWaitTarget,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExpandedWaitTarget {
+    Managed(ResolvedResourceId),
+    // Wait resolution reports invalid/missing targets later, preserving error order.
+    Invalid,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ValueDependencyTargets(BTreeMap<ResolvedResourceId, DependencyRoute>);
+
+impl ValueDependencyTargets {
+    fn insert(&mut self, id: ResolvedResourceId, route: DependencyRoute) {
+        self.0
+            .entry(id)
+            .and_modify(|existing| *existing = existing.merge(route))
+            .or_insert(route);
+    }
+
+    fn extend(&mut self, dependencies: Self) {
+        for (id, route) in dependencies {
+            self.insert(id, route);
+        }
+    }
+}
+
+impl IntoIterator for ValueDependencyTargets {
+    type Item = (ResolvedResourceId, DependencyRoute);
+    type IntoIter = std::collections::btree_map::IntoIter<ResolvedResourceId, DependencyRoute>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
 }
 
 impl ExpandedTarget {
     fn id(&self) -> &ResolvedResourceId {
         match self {
-            Self::Managed { id, .. } | Self::DataSource { id } | Self::Wait { id } => id,
+            Self::Managed { id, .. } | Self::DataSource { id } | Self::Wait { id, .. } => id,
         }
     }
 }
@@ -267,6 +303,19 @@ impl ExpandedTargets {
             }),
         }
     }
+
+    fn value_dependency_ids(&self, target: &ExpandedTarget) -> ValueDependencyTargets {
+        let mut dependencies = ValueDependencyTargets::default();
+        dependencies.insert(target.id().clone(), DependencyRoute::Direct);
+        if let ExpandedTarget::Wait {
+            target: ExpandedWaitTarget::Managed(id),
+            ..
+        } = target
+        {
+            dependencies.insert(id.clone(), DependencyRoute::ThroughWait);
+        }
+        dependencies
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -310,7 +359,7 @@ pub struct ExpandedBindingIndex {
     /// when an explicit dependency names the collection binding itself.
     managed_groups: HashMap<AbsoluteBindingAddress, ResolvedDependencies>,
     handle_outputs: HashMap<AbsoluteBindingAddress, ResolvedHandleTarget>,
-    composition_dependencies: HashMap<ValueDependencyTarget, ResolvedDependencies>,
+    composition_dependencies: HashMap<ValueDependencyTarget, ValueDependencyTargets>,
     /// Managed-row closure for every plan-scoped data-source and wait ID.
     destroy_closures: HashMap<ResolvedResourceId, PersistedDestroyDependencies>,
     managed_ids: HashSet<ResolvedResourceId>,
@@ -777,19 +826,21 @@ impl ExpandedBindingIndex {
         &self,
         reference: &ValueDependencyTarget,
         owner: &str,
-    ) -> Result<ResolvedDependencies, ExpandedGraphResolutionError> {
+    ) -> Result<ValueDependencyTargets, ExpandedGraphResolutionError> {
         let binding = reference.binding();
         if let Some(target) = self.handle_outputs.get(binding) {
-            return Ok(std::iter::once(target.id.clone()).collect());
+            let mut dependencies = ValueDependencyTargets::default();
+            dependencies.insert(target.id.clone(), DependencyRoute::Direct);
+            return Ok(dependencies);
         }
         if let Some(target) = self.targets.get(binding)? {
-            return Ok(std::iter::once(target.id().clone()).collect());
+            return Ok(self.targets.value_dependency_ids(target));
         }
         if let Some(dependencies) = self.composition_dependencies.get(reference) {
             return Ok(dependencies.clone());
         }
         if self.upstream_bindings.contains(binding) {
-            return Ok(ResolvedDependencies::default());
+            return Ok(ValueDependencyTargets::default());
         }
         Err(ExpandedGraphResolutionError::MissingDependency {
             owner: owner.to_string(),
@@ -852,7 +903,7 @@ impl ExpandedBindingIndex {
                         // Unused, undeclared argument roots retain their terminal
                         // constraint diagnostic. Continue walking the other references:
                         // a missing output on a declared module is always an error.
-                        Ok(ResolvedDependencies::default())
+                        Ok(ValueDependencyTargets::default())
                     }
                     result => result,
                 }
@@ -868,7 +919,7 @@ impl ExpandedBindingIndex {
         mut resolve_target: impl FnMut(
             &ValueDependencyTarget,
         )
-            -> Result<ResolvedDependencies, ExpandedGraphResolutionError>,
+            -> Result<ValueDependencyTargets, ExpandedGraphResolutionError>,
     ) -> Result<(ResolvedDependencies, ResolvedDependencyReads), ExpandedGraphResolutionError> {
         let mut dependencies = ResolvedDependencies::default();
         let mut reads = ResolvedDependencyReads::default();
@@ -890,14 +941,15 @@ impl ExpandedBindingIndex {
                     referenced_bindings.insert(binding.clone());
                     let direct = self.targets.contains_key(binding)
                         || self.handle_outputs.contains_key(binding);
-                    for id in resolve_target(&ValueDependencyTarget::from_path(path))? {
+                    for (id, route) in resolve_target(&ValueDependencyTarget::from_path(path))? {
                         dependencies.insert(id.clone());
-                        if direct {
-                            reads.insert_known(id.clone(), path.attribute());
-                        } else {
-                            reads.insert_unknown(id.clone());
-                        }
-                        reads.record_reference(id, attribute, &hint);
+                        reads.record_reference(
+                            id,
+                            direct.then(|| path.attribute()),
+                            attribute,
+                            &hint,
+                            route,
+                        );
                     }
                     Ok(())
                 });
@@ -911,10 +963,11 @@ impl ExpandedBindingIndex {
                 let hint = reference.diagnostic_path().to_dot_string();
                 result = reference.check(|binding| {
                     referenced_bindings.insert(binding.clone());
-                    for id in resolve_target(&ValueDependencyTarget::Binding(binding.clone()))? {
+                    for (id, route) in
+                        resolve_target(&ValueDependencyTarget::Binding(binding.clone()))?
+                    {
                         dependencies.insert(id.clone());
-                        reads.insert_unknown(id.clone());
-                        reads.record_reference(id, attribute, &hint);
+                        reads.record_reference(id, None, attribute, &hint, route);
                     }
                     Ok(())
                 });
@@ -931,9 +984,9 @@ impl ExpandedBindingIndex {
         // reference already resolves its binding precisely; widening it to the
         // whole composition would add unrelated outputs' dependencies.
         for binding in snapshots.filter(|binding| !referenced_bindings.contains(*binding)) {
-            for id in resolve_target(&ValueDependencyTarget::Binding(binding.clone()))? {
+            for (id, route) in resolve_target(&ValueDependencyTarget::Binding(binding.clone()))? {
                 dependencies.insert(id.clone());
-                reads.ensure_unknown(id);
+                reads.ensure_unknown(id, route);
             }
         }
 
@@ -1151,15 +1204,13 @@ impl ExpandedBindingIndex {
                 .iter(),
             owner,
         )?;
-        let (iterable, _) = self.resolve_value_dependencies(
+        let (iterable, iterable_reads) = self.resolve_value_dependencies(
             std::iter::once(("iterable", &template.iterable)),
             std::iter::empty(),
             owner,
         )?;
-        for id in iterable {
-            dependencies.insert(id.clone());
-            reads.ensure_unknown(id);
-        }
+        dependencies.extend(iterable);
+        reads.extend_unknown(iterable_reads);
         Ok((dependencies, reads))
     }
 }
@@ -1213,7 +1264,7 @@ fn build_expanded_targets<'a, S>(
     managed: impl IntoIterator<Item = &'a Resource>,
     compositions: &[crate::resource::LiveComposition],
     data_sources: &[DataSource<S>],
-    wait_bindings: impl IntoIterator<Item = &'a AbsoluteBindingAddress>,
+    wait_bindings: impl IntoIterator<Item = (&'a AbsoluteBindingAddress, &'a AbsoluteBindingAddress)>,
     metadata: &DataSourceReadGraphMetadata,
     prior_orphans: &crate::differ::Orphans,
 ) -> Result<ExpandedGraphTargets, ExpandedGraphResolutionError> {
@@ -1254,11 +1305,16 @@ fn build_expanded_targets<'a, S>(
         }
         targets.insert_identity(id.binding_address(), target)?;
     }
-    for binding in wait_bindings {
+    for (binding, target) in wait_bindings {
+        let target = match targets.get(target) {
+            Ok(Some(ExpandedTarget::Managed { id, .. })) => ExpandedWaitTarget::Managed(id.clone()),
+            _ => ExpandedWaitTarget::Invalid,
+        };
         targets.insert_binding(
             binding.clone(),
             ExpandedTarget::Wait {
                 id: wait_scheduler_id(binding).as_resolved().clone(),
+                target,
             },
         )?;
     }
@@ -1388,7 +1444,9 @@ pub fn resolve_data_source_read_dependencies<S: Clone>(
             .filter(|resource| resource.binding.is_some() || resource.id.identity_str().is_some()),
         compositions,
         data_sources,
-        wait_aliases.iter().map(|wait| &wait.binding),
+        wait_aliases
+            .iter()
+            .map(|wait| (&wait.binding, &wait.target)),
         metadata,
         prior_orphans,
     )?;
@@ -1608,9 +1666,9 @@ fn resolve_composition_dependencies(
     targets: &ExpandedTargets,
     outputs: &HashMap<AbsoluteBindingAddress, ResolvedHandleTarget>,
     upstream_bindings: &HashSet<AbsoluteBindingAddress>,
-    resolved: &mut HashMap<ValueDependencyTarget, ResolvedDependencies>,
+    resolved: &mut HashMap<ValueDependencyTarget, ValueDependencyTargets>,
     visiting: &mut Vec<ValueDependencyTarget>,
-) -> Result<ResolvedDependencies, ExpandedGraphResolutionError> {
+) -> Result<ValueDependencyTargets, ExpandedGraphResolutionError> {
     if let Some(dependencies) = resolved.get(reference) {
         return Ok(dependencies.clone());
     }
@@ -1625,12 +1683,12 @@ fn resolve_composition_dependencies(
         });
     }
     visiting.push(reference.clone());
-    let mut dependencies = ResolvedDependencies::default();
+    let mut dependencies = ValueDependencyTargets::default();
     for dependency in raw.get(reference).into_iter().flatten() {
         if let Some(target) = outputs.get(dependency.binding()) {
-            dependencies.insert(target.id.clone());
+            dependencies.insert(target.id.clone(), DependencyRoute::Direct);
         } else if let Some(target) = targets.get(dependency.binding())? {
-            dependencies.insert(target.id().clone());
+            dependencies.extend(targets.value_dependency_ids(target));
         } else if raw.contains_key(dependency) {
             dependencies.extend(resolve_composition_dependencies(
                 dependency,
@@ -1663,7 +1721,7 @@ fn composition_value_dependencies(
     handle_outputs: &HashMap<AbsoluteBindingAddress, ResolvedHandleTarget>,
     upstream_bindings: &HashSet<AbsoluteBindingAddress>,
     roots: Option<&[ValueDependencyTarget]>,
-) -> Result<HashMap<ValueDependencyTarget, ResolvedDependencies>, ExpandedGraphResolutionError> {
+) -> Result<HashMap<ValueDependencyTarget, ValueDependencyTargets>, ExpandedGraphResolutionError> {
     let mut raw_composition_dependencies = IndexMap::new();
     for composition in compositions {
         let Some(binding) = &composition.binding else {
@@ -1888,7 +1946,10 @@ where
         &parsed.resources,
         &parsed.compositions,
         &parsed.data_sources,
-        parsed.wait_bindings.iter().map(|wait| &wait.binding),
+        parsed
+            .wait_bindings
+            .iter()
+            .map(|wait| (&wait.binding, &wait.target)),
         &metadata,
         &prior_orphans,
     )?;
@@ -2517,6 +2578,183 @@ mod tests {
             depends_on: Default::default(),
             line: 1,
             declaration: Default::default(),
+        }
+    }
+
+    #[test]
+    fn wait_value_dependencies_include_target_and_read_provenance() {
+        let target = Resource::with_provider("mock", "test.Managed", "cert-row", None)
+            .with_absolute_binding(absolute("cert"));
+        let target_id = ResolvedResourceId::new(target.id.clone());
+        let wait_id = wait_scheduler_id(&absolute("cert_issued"))
+            .as_resolved()
+            .clone();
+        let mut parsed =
+            crate::parser::ExpandedInferredFile::default().with_resources_for_test(vec![target]);
+        parsed.wait_bindings.push(wait("cert_issued", "cert"));
+        let graph = resolve_expanded_graph(parsed.into()).unwrap();
+        let consumer = graph
+            .resolve_resource(
+                Resource::new("test.Consumer", "dist").with_attribute(
+                    "comment",
+                    Value::root_resource_ref("cert_issued", "identifier", vec![]),
+                ),
+                &SchemaRegistry::new(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            consumer.value_dependencies(),
+            &[wait_id.clone(), target_id.clone()].into_iter().collect()
+        );
+        for id in [&wait_id, &target_id] {
+            assert_eq!(
+                consumer.referencing_attributes(id).collect::<Vec<_>>(),
+                [("comment", "cert_issued.identifier")]
+            );
+            assert_eq!(
+                consumer.known_dependency_reads(id),
+                Some(&BTreeSet::from(["identifier".into()]))
+            );
+        }
+        assert!(consumer.is_through_wait_only(&target_id));
+        assert!(!consumer.is_through_wait_only(&wait_id));
+    }
+
+    #[test]
+    fn deferred_for_wait_iterable_retains_routes_and_unknown_reads() {
+        let target = Resource::with_provider("mock", "test.Managed", "cert-row", None)
+            .with_absolute_binding(absolute("cert"));
+        let target_id = ResolvedResourceId::new(target.id.clone());
+        let wait_id = wait_scheduler_id(&absolute("ready")).as_resolved().clone();
+        let mut parsed =
+            crate::parser::ExpandedInferredFile::default().with_resources_for_test(vec![target]);
+        parsed.wait_bindings.push(wait("ready", "cert"));
+        let graph = resolve_expanded_graph(parsed.into()).unwrap();
+
+        for body_binding in [None, Some("ready"), Some("cert")] {
+            let mut child = Resource::new("test.Consumer", "ds");
+            if let Some(binding) = body_binding {
+                child = child.with_attribute(
+                    "input",
+                    Value::root_resource_ref(binding, "identifier", vec![]).into_placeholder_type(),
+                );
+            }
+            let template = crate::parser::ExpandedDeferredForExpression::new(
+                None,
+                1,
+                "for item in ready.items".into(),
+                crate::parser::DeferredForTarget::bound(absolute("ds")).unwrap(),
+                Value::root_resource_ref("ready", "items", vec![]),
+                crate::parser::ForBinding::Simple("item".into()),
+                child,
+            );
+            let (template, dependencies) = graph.compile_deferred_for(template).unwrap();
+            let consumer =
+                dependencies.with_resource(template.template_resource().as_resource().clone());
+
+            assert_eq!(
+                consumer.value_dependencies(),
+                &[target_id.clone(), wait_id.clone()].into_iter().collect(),
+                "{body_binding:?}"
+            );
+            assert_eq!(
+                consumer.is_through_wait_only(&target_id),
+                body_binding != Some("cert"),
+                "a direct body reference must win over the iterable's wait route"
+            );
+            assert!(!consumer.is_through_wait_only(&wait_id));
+            let known_reads = BTreeSet::from(["identifier".to_string()]);
+            assert_eq!(
+                consumer.known_dependency_reads(&target_id),
+                body_binding.map(|_| &known_reads),
+                "{body_binding:?}"
+            );
+            assert_eq!(
+                consumer.known_dependency_reads(&wait_id),
+                (body_binding == Some("ready")).then_some(&known_reads),
+                "{body_binding:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn composition_wait_value_dependencies_include_managed_target() {
+        let target = Resource::with_provider("mock", "test.Managed", "cert-row", None)
+            .with_absolute_binding(absolute("cert"));
+        let target_id = ResolvedResourceId::new(target.id.clone());
+        let wait_id = wait_scheduler_id(&absolute("cert_issued"))
+            .as_resolved()
+            .clone();
+        let mut parsed =
+            crate::parser::ExpandedInferredFile::default().with_resources_for_test(vec![target]);
+        parsed.wait_bindings.push(wait("cert_issued", "cert"));
+        parsed.compositions.push(composition_with_outputs(
+            "m",
+            [(
+                "rid",
+                Value::root_resource_ref("cert_issued", "identifier", vec![]),
+            )],
+            &[],
+        ));
+        let graph = resolve_expanded_graph(parsed.into()).unwrap();
+        let consumer = graph
+            .resolve_resource(
+                Resource::new("test.Consumer", "dist")
+                    .with_attribute("comment", Value::root_resource_ref("m", "rid", vec![])),
+                &SchemaRegistry::new(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            consumer.value_dependencies(),
+            &[wait_id.clone(), target_id.clone()].into_iter().collect()
+        );
+        assert_eq!(
+            consumer
+                .referencing_attributes(&target_id)
+                .collect::<Vec<_>>(),
+            [("comment", "m.rid")]
+        );
+        assert!(consumer.is_through_wait_only(&target_id));
+        assert!(!consumer.is_through_wait_only(&wait_id));
+    }
+
+    #[test]
+    fn composition_direct_output_keeps_direct_route_alongside_wait_output() {
+        let target = Resource::with_provider("mock", "test.Managed", "cert-row", None)
+            .with_absolute_binding(absolute("cert"));
+        let target_id = ResolvedResourceId::new(target.id.clone());
+        let mut parsed =
+            crate::parser::ExpandedInferredFile::default().with_resources_for_test(vec![target]);
+        parsed.wait_bindings.push(wait("cert_issued", "cert"));
+        parsed.compositions.push(composition_with_outputs(
+            "m",
+            [
+                (
+                    "rid",
+                    Value::root_resource_ref("cert_issued", "identifier", vec![]),
+                ),
+                (
+                    "direct",
+                    Value::root_resource_ref("cert", "identifier", vec![]),
+                ),
+            ],
+            &[],
+        ));
+        let graph = resolve_expanded_graph(parsed.into()).unwrap();
+        for value in [
+            Value::root_resource_ref("m", "direct", vec![]),
+            binding_value("m"),
+        ] {
+            let consumer = graph
+                .resolve_resource(
+                    Resource::new("test.Consumer", "dist").with_attribute("comment", value),
+                    &SchemaRegistry::new(),
+                )
+                .unwrap();
+            assert!(consumer.value_dependencies().contains(&target_id));
+            assert!(!consumer.is_through_wait_only(&target_id));
         }
     }
 

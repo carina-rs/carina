@@ -1,5 +1,5 @@
 {
-  "version": 52,
+  "version": 53,
   "carina_version": "0.17.0",
   "timestamp": "2026-12-10T00:00:00Z",
   "source_path": "/carina/fixtures/issue_4677_pending_prefix/d3_first_create_name_consumer",

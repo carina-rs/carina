@@ -15,10 +15,11 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AbsoluteBindingAddress, BindingAddress, Directives, ModuleSource, NoPlaceholder,
-    ParserPlaceholder, ProviderModuleSource, RelativeBindingName, ResolvedDependencies,
-    ResolvedDependencyReads, ResolvedResourceId, ResourceId, ResourceIdentity,
-    ResourceIdentityState, SavedModuleSource, UnexpandedDependencyFields, Value, ValueKind,
+    AbsoluteBindingAddress, BindingAddress, DependencyRoute, Directives, ModuleSource,
+    NoPlaceholder, ParserPlaceholder, PersistedDestroyDependencies, ProviderModuleSource,
+    RelativeBindingName, ResolvedDependencies, ResolvedDependencyReads, ResolvedResourceId,
+    ResourceId, ResourceIdentity, ResourceIdentityState, SavedModuleSource,
+    UnexpandedDependencyFields, Value, ValueKind,
 };
 
 /// A read-only resource (data source).
@@ -502,7 +503,8 @@ impl<S, P: ValueKind> ResolvedDataSource<S, P> {
         }
     }
 
-    pub fn from_resolved_parts(
+    #[cfg(test)]
+    pub(crate) fn from_resolved_parts(
         resource: DataSource<S, P, AbsoluteBindingAddress, ()>,
         value_dependencies: ResolvedDependencies,
         explicit_dependencies: ResolvedDependencies,
@@ -519,18 +521,23 @@ impl<S, P: ValueKind> ResolvedDataSource<S, P> {
     /// Rebuild a graph-resolved data-source row from persisted typed parts.
     ///
     /// Persisted state has no parser dependency fields to expand: both edge
-    /// sets have already crossed the resolved-address boundary. Accepting the
-    /// typed id and dependency sets directly keeps that distinction explicit
-    /// without exposing the dependency-phase transition on `DataSource`.
+    /// sets are managed-row destroy-ordering projections without live wait
+    /// routes. These persisted edges are Direct in the state-view graph;
+    /// live data sources retain their reads through graph resolution instead.
     pub fn from_persisted_parts(
         id: ResolvedResourceId,
         attributes: IndexMap<String, Value<P>>,
         directives: Directives<AbsoluteBindingAddress, P>,
         binding: Option<AbsoluteBindingAddress>,
-        value_dependencies: ResolvedDependencies,
-        explicit_dependencies: ResolvedDependencies,
+        value_dependencies: PersistedDestroyDependencies,
+        explicit_dependencies: PersistedDestroyDependencies,
     ) -> Self {
-        Self::from_resolved_parts(
+        let value_dependencies = value_dependencies.to_resolved_dependencies();
+        let mut value_dependency_reads = ResolvedDependencyReads::default();
+        for id in value_dependencies.iter() {
+            value_dependency_reads.ensure_unknown(id.clone(), DependencyRoute::Direct);
+        }
+        Self::from_resolved_parts_with_reads(
             DataSource {
                 id: id.into(),
                 attributes,
@@ -543,7 +550,8 @@ impl<S, P: ValueKind> ResolvedDataSource<S, P> {
                 declaration: Default::default(),
             },
             value_dependencies,
-            explicit_dependencies,
+            explicit_dependencies.to_resolved_dependencies(),
+            value_dependency_reads,
         )
     }
 
@@ -629,6 +637,11 @@ impl<S, P: ValueKind> ResolvedDataSource<S, P> {
 
     pub fn explicit_dependencies(&self) -> &ResolvedDependencies {
         &self.explicit_dependencies
+    }
+
+    pub(crate) fn is_through_wait_only(&self, dependency: &ResolvedResourceId) -> bool {
+        !self.explicit_dependencies.contains(dependency)
+            && self.value_dependency_reads.is_through_wait_only(dependency)
     }
 
     pub fn all_dependencies(&self) -> impl Iterator<Item = &ResolvedResourceId> {

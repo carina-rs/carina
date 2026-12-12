@@ -184,6 +184,11 @@ The plan records `satisfied_waits` as wait scheduler identities when an unchange
 target’s cached state satisfies `until` and the wait gates a pending consumer
 change. Replay retains this evidence through scheduling; an absent wait without
 recorded satisfaction remains a missing dependency.
+Format 53 records value dependency routes in `value_dependency_reads[].route`
+so plan display can place consumers under their wait while retaining the target
+dependency for scheduling. `ThroughWait` is explicit; `Direct` is omitted and
+restored on decoding. Format-52 and older plans must be regenerated; their
+version gate fails before payload decoding or fingerprint verification.
 Format 52 removes generated replacement names from display metadata, saved
 replacement inputs, and plan override records. An unfixed prefix name is encoded as
 `{"Unknown":{"PendingPrefixName":{"prefix":"a-"}}}` with its prefix provenance.
@@ -197,8 +202,6 @@ instance. An in-memory prepared request retains its issued name for retries and
 continuations. ID-less in-flight persistence does not retain ordinary public
 request attributes, so a resend after a process restart prepares a new prefix
 name; format 52 adds no durable name reservation.
-Format-51 and older plans must be regenerated; their version gate fails
-before payload decoding or fingerprint verification.
 
 Every typed destination uses one String/Int identity rule: same identity
 or an allowed structural/provider widening. This includes binding/export
@@ -981,7 +984,7 @@ State format 22 separates authored `explicit` fields from unconfirmed
 `pending_removals`, stored as field paths without list indices. Reading v21
 replaces every `whole-value` authoring node with `leaf` and moves its prefixed
 pending paths into `pending_removals`. The conversion keeps lineage and serial
-and does not change the saved-plan format (52), so a current-format plan made
+and does not change the saved-plan format (53), so a current-format plan made
 against v21 state can still apply after conversion.
 
 State format 21 stores current and deposed dependencies and persisted

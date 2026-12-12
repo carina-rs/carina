@@ -579,7 +579,12 @@ fn exported_plan_scheduler_edges_match_the_real_executor_scheduler() {
             Effect::Create(resolved_wait_consumer),
         ],
         wait_origins,
-        BTreeSet::from([(primary(0), primary(1)), (primary(1), primary(2))]),
+        // The consumer also depends on the wait's target (carina#4705).
+        BTreeSet::from([
+            (primary(0), primary(1)),
+            (primary(0), primary(2)),
+            (primary(1), primary(2)),
+        ]),
     );
 }
 

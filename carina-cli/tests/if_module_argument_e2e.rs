@@ -638,7 +638,10 @@ fn plan_json_preserves_if_free_two_level_module_dependency_edges() {
             "stack.data_consumer".to_string(),
             vec!["stack.roles".to_string()],
         ),
-        ("stack.gated".to_string(), vec!["stack.ready".to_string()]),
+        (
+            "stack.gated".to_string(),
+            vec!["stack.ready".to_string(), "stack.cross".to_string()],
+        ),
     ]);
     assert_eq!(
         sorted_destroy_dependencies_by_binding(&plan, "sorted_value_destroy_dependencies"),
