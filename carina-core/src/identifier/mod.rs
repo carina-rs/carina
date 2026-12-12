@@ -1501,6 +1501,20 @@ fn prefix_companion_attribute(base: &str) -> String {
     format!("{base}{PREFIX_COMPANION_SUFFIX}")
 }
 
+/// Carry canonical prefix metadata and reconciled values onto an authored resource.
+/// Other authored attributes retain their unresolved expressions.
+pub fn carry_prefix_canonicalization(canonical: &Resource, authored: &mut Resource) {
+    authored.prefixes.clone_from(&canonical.prefixes);
+    for attribute in canonical.prefixes.keys() {
+        authored
+            .attributes
+            .shift_remove(&prefix_companion_attribute(attribute));
+        if let Some(value) = canonical.attributes.get(attribute) {
+            authored.attributes.insert(attribute.clone(), value.clone());
+        }
+    }
+}
+
 /// Canonicalization recorded these prefixes after consuming their companions.
 /// Replay uses the same naming convention as the canonicalizer.
 pub(crate) fn consumed_prefix_companions<S, P: PlaceholderKind, B: BindingAddress, D>(

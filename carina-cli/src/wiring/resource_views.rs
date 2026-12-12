@@ -608,8 +608,8 @@ impl ResolvedResourceViews {
         &mut self.resources
     }
 
-    /// Return pre-resolution snapshots with IDs copied from their paired
-    /// resolved resources.
+    /// Return pre-resolution snapshots with IDs and canonical prefix values
+    /// copied from their paired resolved resources.
     ///
     /// [`ResolvedResourceViews`] constructs both vectors from the same input
     /// list and only mutates the resolved side during later identity passes.
@@ -761,6 +761,7 @@ fn paired_unresolved_resource(resource: &Resource, unresolved: &Resource) -> Res
     );
     let mut unresolved = unresolved.clone();
     unresolved.id = resource.id.clone();
+    carina_core::identifier::carry_prefix_canonicalization(resource, &mut unresolved);
     unresolved
 }
 
