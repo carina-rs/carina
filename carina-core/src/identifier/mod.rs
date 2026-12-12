@@ -1501,6 +1501,29 @@ fn prefix_companion_attribute(base: &str) -> String {
     format!("{base}{PREFIX_COMPANION_SUFFIX}")
 }
 
+/// Return an authored value view with canonical prefix metadata and reconciled
+/// destination values. Preserve other authored expressions and dependency operands.
+///
+/// Consumed prefix companions are removed from this view. Resolve dependency
+/// provenance from the uncarried authored resource instead.
+pub fn resource_with_canonical_prefixes<S, C, D>(
+    canonical: &Resource<
+        S,
+        crate::resource::NoPlaceholder,
+        crate::resource::AbsoluteBindingAddress,
+        C,
+    >,
+    mut authored: Resource<
+        S,
+        crate::resource::NoPlaceholder,
+        crate::resource::AbsoluteBindingAddress,
+        D,
+    >,
+) -> Resource<S, crate::resource::NoPlaceholder, crate::resource::AbsoluteBindingAddress, D> {
+    carry_prefix_canonicalization(canonical, &mut authored);
+    authored
+}
+
 /// Carry canonical prefix metadata and reconciled values onto an authored resource.
 /// Other authored attributes retain their unresolved expressions.
 pub(crate) fn carry_prefix_canonicalization<S, C, D>(

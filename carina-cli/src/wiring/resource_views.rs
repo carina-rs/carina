@@ -609,8 +609,8 @@ impl ResolvedResourceViews {
         &mut self.resources
     }
 
-    /// Return pre-resolution snapshots with IDs and canonical prefix values
-    /// copied from their paired resolved resources.
+    /// Return authored dependency snapshots with only IDs copied from their
+    /// paired resolved resources. Keep prefix-companion references intact.
     ///
     /// [`ResolvedResourceViews`] constructs both vectors from the same input
     /// list and only mutates the resolved side during later identity passes.
@@ -747,8 +747,8 @@ impl ResolvedResourceViews {
     }
 }
 
-/// Release a paired authored snapshot while retaining its unexpanded dependency
-/// metadata for consumers that still build the expanded graph.
+/// Copy the assigned ID while retaining authored expressions and unexpanded
+/// dependency metadata for consumers that still build the expanded graph.
 fn paired_unresolved_resource(resource: &Resource, unresolved: &Resource) -> Resource {
     assert_eq!(
         resource.id.provider, unresolved.id.provider,
@@ -762,15 +762,8 @@ fn paired_unresolved_resource(resource: &Resource, unresolved: &Resource) -> Res
         resource.id.provider_instance, unresolved.id.provider_instance,
         "paired resolved resource resources must keep provider instance order stable"
     );
-    let paired = UnresolvedResource::paired(resource, unresolved.clone());
     let mut unresolved = unresolved.clone();
-    unresolved.id.clone_from(&paired.as_resource().id);
-    unresolved
-        .attributes
-        .clone_from(&paired.as_resource().attributes);
-    unresolved
-        .prefixes
-        .clone_from(&paired.as_resource().prefixes);
+    unresolved.id.clone_from(&resource.id);
     unresolved
 }
 
@@ -893,6 +886,21 @@ mod tests {
                 }
                 _ => None,
             })
+    }
+
+    #[test]
+    fn paired_unresolved_prefix_retains_dependency_expression() {
+        let mut authored = resource("c", string("unused"));
+        authored.attributes.shift_remove("name");
+        authored.set_attr("name_prefix", resource_ref("src", "comment"));
+        let mut canonical = resource("canonical", string("p1-generated"));
+        canonical.prefixes.insert("name".into(), "p1-".into());
+
+        let paired = paired_unresolved_resource(&canonical, &authored);
+        assert_eq!(paired.id, canonical.id);
+        assert_eq!(paired.attributes, authored.attributes);
+        assert_eq!(paired.prefixes, authored.prefixes);
+        assert_eq!(paired.binding, authored.binding);
     }
 
     #[test]

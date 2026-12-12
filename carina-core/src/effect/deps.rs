@@ -12,9 +12,14 @@ pub struct UnresolvedResource<S = crate::resource::ModuleSource>(
 );
 
 impl<S> UnresolvedResource<S> {
-    /// Pair an authored dependency snapshot with its canonical resolved partner.
-    /// Keep authored expressions while carrying the assigned ID, canonical
-    /// prefixes, and their reconciled values used for apply-time re-resolution.
+    /// Pair authored values with their canonical resolved partner for apply-time
+    /// re-resolution. Carry the assigned ID, canonical prefixes, and reconciled
+    /// values while keeping other authored expressions.
+    ///
+    /// This value source consumes prefix companions. Dependency edges and reads
+    /// must already have been resolved from the uncarried authored snapshot and
+    /// attached to the plan's resolved resources, which also persist them in saved
+    /// plans. Scheduling uses this source only to identify graph members.
     pub fn paired<C, D>(
         canonical: &Resource<
             S,

@@ -19,6 +19,13 @@ const DIST: &str = r#"let dist = mock.test.resource {
 }
 "#;
 
+const REFERENCED_PREFIX: &str = r#"let c = mock.test.resource { name_prefix = src.comment }
+let src = mock.test.resource {
+  name = "s"
+  comment = "p1-"
+}
+"#;
+
 #[derive(Clone, Copy)]
 enum Shape {
     Replacement,
@@ -148,6 +155,119 @@ fn assert_success(label: &str, output: &Output) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
+}
+
+fn referenced_prefix_scenario() -> Scenario {
+    let scenario = Scenario::new();
+    scenario.write_main(REFERENCED_PREFIX);
+    assert_success("carina init", &scenario.carina(&["init", "."]));
+    scenario
+}
+
+fn assert_referenced_prefix_nested(output: &Output, source: &str, consumer: &str) {
+    assert_success("referenced prefix carina plan", output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let source_line = stdout
+        .lines()
+        .position(|line| line.trim_start().starts_with(source))
+        .unwrap_or_else(|| panic!("missing source {source}:\n{stdout}"));
+    let consumer_line = stdout
+        .lines()
+        .position(|line| line.trim_start().starts_with(&format!("└─ {consumer}")))
+        .unwrap_or_else(|| panic!("consumer {consumer} must nest under {source}:\n{stdout}"));
+    assert!(
+        source_line < consumer_line,
+        "source must precede consumer:\n{stdout}"
+    );
+}
+
+#[test]
+fn referenced_prefix_first_plan_nests_consumer() {
+    let scenario = referenced_prefix_scenario();
+    assert_referenced_prefix_nested(
+        &scenario.carina(&["plan", "."]),
+        "+ mock.test.resource src",
+        "+ mock.test.resource c",
+    );
+}
+
+fn check_referenced_prefix_update(saved_plan: bool) {
+    let scenario = referenced_prefix_scenario();
+    assert_success(
+        "initial referenced prefix apply",
+        &scenario.carina(&["apply", "--auto-approve", "."]),
+    );
+    scenario.assert_no_changes();
+    scenario.write_main(&REFERENCED_PREFIX.replace("p1-", "p2-"));
+    assert_referenced_prefix_nested(
+        &scenario.carina(&["plan", "."]),
+        "~ mock.test.resource src",
+        "-/+ mock.test.resource c",
+    );
+
+    let apply = if saved_plan {
+        assert_success(
+            "referenced prefix plan --out",
+            &scenario.carina(&["plan", "--out", "prefix.plan", "."]),
+        );
+        scenario.carina(&["apply", "prefix.plan", "--auto-approve"])
+    } else {
+        scenario.carina(&["apply", "--auto-approve", "."])
+    };
+    assert_success("referenced prefix update apply", &apply);
+    let stdout = String::from_utf8_lossy(&apply.stdout);
+    let updated = stdout
+        .find("✓ Update mock.test.resource src")
+        .unwrap_or_else(|| panic!("missing src Update:\n{stdout}"));
+    let created = stdout
+        .find("✓ Create mock.test.resource c")
+        .unwrap_or_else(|| panic!("missing c Create:\n{stdout}"));
+    assert!(
+        updated < created,
+        "src must update before c is created:\n{stdout}"
+    );
+    scenario.assert_no_changes();
+
+    let state = scenario.state();
+    let consumer = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["identity"] == "c")
+        .expect("referenced prefix consumer state");
+    let attrs = &consumer["current"]["attributes"];
+    assert!(
+        attrs["name"].as_str().unwrap().starts_with("p2-"),
+        "consumer must use the updated prefix: {attrs}"
+    );
+    assert!(
+        attrs.get("name_prefix").is_none(),
+        "consumed prefix: {attrs}"
+    );
+
+    let destroy = scenario.carina(&["destroy", "--auto-approve", "."]);
+    assert_success("referenced prefix destroy", &destroy);
+    let stdout = String::from_utf8_lossy(&destroy.stdout);
+    let consumer_deleted = stdout
+        .find("✓ Delete mock.test.resource c")
+        .unwrap_or_else(|| panic!("missing c Delete:\n{stdout}"));
+    let source_deleted = stdout
+        .find("✓ Delete mock.test.resource src")
+        .unwrap_or_else(|| panic!("missing src Delete:\n{stdout}"));
+    assert!(
+        consumer_deleted < source_deleted,
+        "c must be deleted before src:\n{stdout}"
+    );
+}
+
+#[test]
+fn referenced_prefix_update_live_apply_preserves_ordering() {
+    check_referenced_prefix_update(false);
+}
+
+#[test]
+fn referenced_prefix_update_saved_apply_preserves_ordering() {
+    check_referenced_prefix_update(true);
 }
 
 fn check(shape: Shape, route: Route) {

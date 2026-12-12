@@ -312,10 +312,23 @@ async fn with_final_inputs<'a, M: PostExpansionPreparationMode, E, O>(
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let resolved_unresolved_resources = paired_unresolved_resources
+                let resolved_unresolved_resources = resolved_views
+                    .resources()
                     .iter()
-                    .cloned()
-                    .map(|resource| expanded_graph.resolve_resource(resource, context.schemas()))
+                    .zip(paired_unresolved_resources.iter().cloned())
+                    .map(|(canonical, authored)| {
+                        // Cascade values need reconciled prefix attributes, while
+                        // graph edges and reads need the original companion refs.
+                        let carried = carina_core::identifier::resource_with_canonical_prefixes(
+                            canonical,
+                            authored.clone(),
+                        );
+                        expanded_graph.resolve_resource_with_dependency_source(
+                            carried,
+                            authored,
+                            context.schemas(),
+                        )
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 let authored_data_sources = data_source_values
                     .data_sources()

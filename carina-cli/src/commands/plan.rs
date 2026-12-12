@@ -760,12 +760,13 @@ pub struct PlanFileContents<S = ModuleSource, P = SnapshotPlan<S>, V: PlanValueK
     /// Graph-projected managed-row explicit edges paired by index with
     /// `sorted_resources`.
     pub sorted_explicit_destroy_dependencies: Vec<PersistedDestroyDependencies>,
-    /// Pre-resolution resources captured before ResourceRef substitution and
-    /// stored in the same order as `sorted_resources`.
+    /// Apply-time value sources retaining ResourceRef expressions except for
+    /// consumed prefix companions, stored in the same order as `sorted_resources`.
     ///
     /// The saved-plan apply path zips this snapshot with `sorted_resources`
-    /// and keys by the sorted resource ID for dependency analysis and
-    /// apply-time reference re-resolution.
+    /// and keys by the sorted resource ID for graph membership and apply-time
+    /// reference re-resolution. Dependency edges and attribute reads are already
+    /// serialized on the plan effects from the uncarried authored snapshots.
     pub unresolved_resources:
         Vec<Resource<S, V, carina_core::resource::AbsoluteBindingAddress, ()>>,
     /// Virtual resources (module-call attribute containers) emitted
