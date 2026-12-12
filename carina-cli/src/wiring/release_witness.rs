@@ -529,10 +529,11 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
             .collect();
         let prev_explicit = addressed.prev_explicit;
         let managed_current = into_all_prior_states(addressed.orphans, addressed.managed_current);
-        let input_sources = paired_unresolved_resources
+        let input_sources = resolved_views
+            .resources()
             .iter()
-            .cloned()
-            .map(UnresolvedResource::from_pre_resolve)
+            .zip(paired_unresolved_resources.iter().cloned())
+            .map(|(canonical, authored)| UnresolvedResource::paired(canonical, authored))
             .collect::<Vec<_>>();
         let input_types = carina_core::input_rules::InputTypeContext::for_plan(
             &input_sources,

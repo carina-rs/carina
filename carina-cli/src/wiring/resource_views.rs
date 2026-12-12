@@ -747,8 +747,8 @@ impl ResolvedResourceViews {
     }
 }
 
-/// The only way to release authored snapshots, carrying the resolved resource's
-/// ID and prefix canonicalization.
+/// Release a paired authored snapshot while retaining its unexpanded dependency
+/// metadata for consumers that still build the expanded graph.
 fn paired_unresolved_resource(resource: &Resource, unresolved: &Resource) -> Resource {
     assert_eq!(
         resource.id.provider, unresolved.id.provider,
@@ -762,9 +762,15 @@ fn paired_unresolved_resource(resource: &Resource, unresolved: &Resource) -> Res
         resource.id.provider_instance, unresolved.id.provider_instance,
         "paired resolved resource resources must keep provider instance order stable"
     );
+    let paired = UnresolvedResource::paired(resource, unresolved.clone());
     let mut unresolved = unresolved.clone();
-    unresolved.id = resource.id.clone();
-    carina_core::identifier::carry_prefix_canonicalization(resource, &mut unresolved);
+    unresolved.id.clone_from(&paired.as_resource().id);
+    unresolved
+        .attributes
+        .clone_from(&paired.as_resource().attributes);
+    unresolved
+        .prefixes
+        .clone_from(&paired.as_resource().prefixes);
     unresolved
 }
 
@@ -790,7 +796,7 @@ fn unresolved_map_from_paired(
     for (resource, unresolved) in resources.iter().zip(paired_unresolved) {
         let id = ResolvedResourceId::try_new(resource.id.clone())
             .ok_or_else(|| PendingResourceIdentityError::new(resource.id.clone()))?;
-        let previous = by_id.insert(id.clone(), UnresolvedResource::from_pre_resolve(unresolved));
+        let previous = by_id.insert(id.clone(), UnresolvedResource::paired(resource, unresolved));
         if previous.is_some() {
             return Err(ResolvedResourceOriginIndexError::Duplicate { id });
         }

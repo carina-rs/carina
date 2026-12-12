@@ -1503,7 +1503,20 @@ fn prefix_companion_attribute(base: &str) -> String {
 
 /// Carry canonical prefix metadata and reconciled values onto an authored resource.
 /// Other authored attributes retain their unresolved expressions.
-pub fn carry_prefix_canonicalization(canonical: &Resource, authored: &mut Resource) {
+pub(crate) fn carry_prefix_canonicalization<S, C, D>(
+    canonical: &Resource<
+        S,
+        crate::resource::NoPlaceholder,
+        crate::resource::AbsoluteBindingAddress,
+        C,
+    >,
+    authored: &mut Resource<
+        S,
+        crate::resource::NoPlaceholder,
+        crate::resource::AbsoluteBindingAddress,
+        D,
+    >,
+) {
     authored.prefixes.clone_from(&canonical.prefixes);
     for attribute in canonical.prefixes.keys() {
         authored

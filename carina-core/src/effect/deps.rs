@@ -12,9 +12,31 @@ pub struct UnresolvedResource<S = crate::resource::ModuleSource>(
 );
 
 impl<S> UnresolvedResource<S> {
-    /// Pre-resolution snapshot used by dependency analysis and apply-time
-    /// reference re-resolution.
-    pub fn from_pre_resolve<D>(
+    /// Pair an authored dependency snapshot with its canonical resolved partner.
+    /// Keep authored expressions while carrying the assigned ID, canonical
+    /// prefixes, and their reconciled values used for apply-time re-resolution.
+    pub fn paired<C, D>(
+        canonical: &Resource<
+            S,
+            crate::resource::NoPlaceholder,
+            crate::resource::AbsoluteBindingAddress,
+            C,
+        >,
+        mut authored: Resource<
+            S,
+            crate::resource::NoPlaceholder,
+            crate::resource::AbsoluteBindingAddress,
+            D,
+        >,
+    ) -> Self {
+        authored.id = canonical.id.clone();
+        crate::identifier::carry_prefix_canonicalization(canonical, &mut authored);
+        Self(authored.into_value_snapshot())
+    }
+
+    /// Unit-test fixture adapter for intentionally unpaired authored snapshots.
+    #[cfg(test)]
+    pub(crate) fn from_pre_resolve<D>(
         resource: Resource<
             S,
             crate::resource::NoPlaceholder,
@@ -862,6 +884,28 @@ mod tests {
             .resolve_root(&RootScope::new())
             .into_expanded()
             .expect("dependency fixture contains no parser placeholder")
+    }
+
+    #[test]
+    fn paired_unresolved_resource_carries_canonical_identity_and_prefix() {
+        let string =
+            |value: &str| Value::Concrete(crate::resource::ConcreteValue::String(value.into()));
+        let expression = root_resource_ref("cert", "identifier");
+        let authored = Resource::with_provider("mock", "test.resource", "authored", None)
+            .with_attribute("name_prefix", string("dist-"))
+            .with_attribute("comment", expression.clone());
+        let mut canonical = Resource::with_provider("mock", "test.resource", "canonical", None)
+            .with_attribute("name", string("dist-reconciled"))
+            .with_attribute("comment", string("resolved-identifier"));
+        canonical.prefixes.insert("name".into(), "dist-".into());
+
+        let paired = UnresolvedResource::paired(&canonical, authored);
+        let source = paired.as_resource();
+        assert_eq!(source.id, canonical.id);
+        assert_eq!(source.prefixes, canonical.prefixes);
+        assert_eq!(source.attributes["name"], canonical.attributes["name"]);
+        assert!(!source.attributes.contains_key("name_prefix"));
+        assert_eq!(source.attributes["comment"], expression);
     }
 
     fn state_for(id: &ResourceId) -> State {

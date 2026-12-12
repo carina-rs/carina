@@ -9247,7 +9247,9 @@ mod run_plan_out_tests {
             .unwrap(),
             unresolved_resources: [created, updated]
                 .into_iter()
-                .map(carina_core::executor::UnresolvedResource::from_pre_resolve)
+                .map(|resource| {
+                    carina_core::executor::UnresolvedResource::paired(&resource, resource.clone())
+                })
                 .collect(),
             compositions: Vec::new(),
             data_sources: Vec::new(),
@@ -9941,9 +9943,10 @@ mod run_plan_out_tests {
             }),
             provider: ProviderRouter::new(),
             sorted_resources: ResolvedResource::collect_resolved([desired.clone()]).unwrap(),
-            unresolved_resources: vec![
-                carina_core::executor::UnresolvedResource::from_pre_resolve(desired.clone()),
-            ],
+            unresolved_resources: vec![carina_core::executor::UnresolvedResource::paired(
+                &desired,
+                desired.clone(),
+            )],
             compositions: Vec::new(),
             data_sources: Vec::new(),
             managed_current: moved_current,
@@ -10032,9 +10035,10 @@ mod run_plan_out_tests {
             }),
             provider: ProviderRouter::new(),
             sorted_resources: ResolvedResource::collect_resolved([desired.clone()]).unwrap(),
-            unresolved_resources: vec![
-                carina_core::executor::UnresolvedResource::from_pre_resolve(desired.clone()),
-            ],
+            unresolved_resources: vec![carina_core::executor::UnresolvedResource::paired(
+                &desired,
+                desired.clone(),
+            )],
             compositions: Vec::new(),
             data_sources: Vec::new(),
             managed_current: HashMap::from([(desired.id.clone(), Current::from_state(observed))]),

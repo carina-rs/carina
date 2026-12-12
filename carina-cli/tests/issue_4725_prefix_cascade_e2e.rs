@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const CERT: &str = r#"let cert = mock.test.resource {
@@ -22,6 +22,7 @@ const DIST: &str = r#"let dist = mock.test.resource {
 #[derive(Clone, Copy)]
 enum Shape {
     Replacement,
+    CreateBeforeDestroy,
     Update,
     DirectPrefixChange,
     Module,
@@ -40,7 +41,7 @@ struct Scenario {
 }
 
 impl Scenario {
-    fn applied(shape: Shape) -> Self {
+    fn new() -> Self {
         let temp = tempfile::tempdir().expect("create temporary project");
         let scenario = Self {
             project: temp.path().to_path_buf(),
@@ -53,8 +54,21 @@ impl Scenario {
             "backend local { path = \"carina.state.json\" }\n",
         )
         .expect("write backend.crn");
+        scenario
+    }
+
+    fn applied(shape: Shape) -> Self {
+        let scenario = Self::new();
         let consumer = match shape {
             Shape::Replacement | Shape::DirectPrefixChange => DIST,
+            Shape::CreateBeforeDestroy => {
+                r#"let dist = mock.test.resource {
+  name_prefix = "dist-"
+  replacement_key = cert.identifier
+  directives { create_before_destroy = true }
+}
+"#
+            }
             Shape::Update => {
                 r#"let b = mock.test.resource {
   name_prefix = "b-"
@@ -229,6 +243,12 @@ fn check(shape: Shape, route: Route) {
                     name.starts_with("dist2-"),
                     "changed consumer prefix: {name}"
                 );
+            } else if matches!(shape, Shape::CreateBeforeDestroy) {
+                assert!(name.starts_with("dist-"), "consumer prefix: {name}");
+                assert_ne!(
+                    name, old_name,
+                    "create-before-destroy must generate a new consumer name"
+                );
             } else {
                 assert_eq!(
                     name, old_name,
@@ -257,6 +277,59 @@ fn cascaded_replacement_saved_apply() {
 #[test]
 fn cascaded_replacement_live_apply() {
     check(Shape::Replacement, Route::LiveApply);
+}
+
+#[test]
+fn cascaded_create_before_destroy_saved_apply() {
+    check(Shape::CreateBeforeDestroy, Route::SavedApply);
+}
+
+#[test]
+fn cascaded_create_before_destroy_live_apply() {
+    check(Shape::CreateBeforeDestroy, Route::LiveApply);
+}
+
+#[test]
+fn saved_plan_legacy_authored_prefix_applies_and_converges() {
+    let scenario = Scenario::new();
+    scenario.write_main(
+        r#"let solo = mock.test.resource {
+  name_prefix = "solo-"
+}
+"#,
+    );
+    assert_success("carina init", &scenario.carina(&["init", "."]));
+    assert_success(
+        "carina plan --out",
+        &scenario.carina(&["plan", "--out", "create.plan", "."]),
+    );
+    let path = scenario.project.join("create.plan");
+    let mut plan: Value = serde_json::from_slice(&fs::read(&path).expect("read saved plan"))
+        .expect("parse saved plan");
+    plan["unresolved_resources"][0]["attributes"] = json!({"name_prefix": {"String": "solo-"}});
+    plan["unresolved_resources"][0]["prefixes"] = json!({});
+    fs::write(&path, serde_json::to_vec_pretty(&plan).unwrap())
+        .expect("write legacy authored snapshot");
+
+    assert_success(
+        "carina apply with legacy authored prefix",
+        &scenario.carina(&["apply", "create.plan", "--auto-approve"]),
+    );
+    let state = scenario.state();
+    let resources = state["resources"].as_array().unwrap();
+    assert_eq!(
+        resources.len(),
+        1,
+        "saved plan must create the solo resource"
+    );
+    let attrs = &resources[0]["current"]["attributes"];
+    let name = attrs["name"].as_str().expect("canonical generated name");
+    assert!(name.starts_with("solo-"), "canonical prefix: {name}");
+    assert!(
+        attrs.get("name_prefix").is_none(),
+        "consumed companion: {attrs}"
+    );
+    scenario.assert_no_changes();
 }
 
 #[test]
