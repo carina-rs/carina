@@ -270,6 +270,79 @@ fn referenced_prefix_update_saved_apply_preserves_ordering() {
     check_referenced_prefix_update(true);
 }
 
+#[test]
+fn prefix_reading_unchanged_value_of_replaced_resource_pins_update_4734() {
+    // carina#4734 tracks the Update when the referenced prefix value is unchanged.
+    let scenario = Scenario::new();
+    let main = r#"let cert = mock.test.resource {
+  name_prefix = "cert-"
+  comment = "pa-"
+  replacement_key = "k1"
+}
+
+let z = mock.test.resource {
+  name_prefix = cert.comment
+}
+"#;
+    scenario.write_main(main);
+    assert_success("carina init", &scenario.carina(&["init", "."]));
+    assert_success(
+        "initial carina apply",
+        &scenario.carina(&["apply", "--auto-approve", "."]),
+    );
+    let before = scenario.state();
+    let consumer = before["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["identity"] == "z")
+        .expect("z state before replacement");
+    let old_name = consumer["current"]["attributes"]["name"]
+        .as_str()
+        .expect("z generated name before replacement");
+    assert!(old_name.starts_with("pa-"), "consumer prefix: {old_name}");
+
+    scenario.write_main(&main.replace("\"k1\"", "\"k2\""));
+    let plan = scenario.carina(&["plan", "."]);
+    assert_success("carina plan with replaced prefix source", &plan);
+    let stdout = String::from_utf8_lossy(&plan.stdout);
+    assert!(
+        stdout.contains("+/- mock.test.resource cert"),
+        "prefix source must be replaced before destruction:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("└─ ~ mock.test.resource z"),
+        "unchanged referenced prefix must still plan an Update on z:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("name_prefix: (none)") && !stdout.contains("→ (removed)"),
+        "consumer must keep its canonical name:\n{stdout}"
+    );
+
+    let apply = scenario.carina(&["apply", "--auto-approve", "."]);
+    assert_success("live carina apply with replaced prefix source", &apply);
+    let stdout = String::from_utf8_lossy(&apply.stdout);
+    assert!(
+        stdout.contains("✓ Update mock.test.resource z"),
+        "live apply must update z:\n{stdout}"
+    );
+    let after = scenario.state();
+    let consumer = after["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["identity"] == "z")
+        .expect("z state after replacement");
+    let name = consumer["current"]["attributes"]["name"]
+        .as_str()
+        .expect("z generated name after replacement");
+    assert_eq!(
+        name, old_name,
+        "unchanged prefix must keep z's generated name"
+    );
+    scenario.assert_no_changes();
+}
+
 fn check(shape: Shape, route: Route) {
     let scenario = Scenario::applied(shape);
     let before = scenario.state();
