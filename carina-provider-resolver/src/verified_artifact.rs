@@ -26,20 +26,96 @@ use crate::signing::VerifiedSignerIdentity;
 use crate::user_trust::{UserTrustRecord, user_trust_record_exists};
 use crate::version_resolver::VerifiedReleaseAsset;
 
-/// Provider artifact bytes captured by the resolver.
-///
-/// The private representation prevents callers from attaching resolver-owned
-/// provenance to arbitrary bytes. Cloning this value only clones its `Arc`.
-#[derive(Clone, PartialEq, Eq)]
-pub struct ProviderArtifactBytes(Arc<[u8]>);
+#[cfg(any(test, feature = "test-utils"))]
+pub mod artifact_hash_test_support {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
 
-impl ProviderArtifactBytes {
-    pub fn as_bytes(&self) -> &[u8] {
+    fn counts() -> &'static Mutex<HashMap<[u8; 32], usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<[u8; 32], usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn record(digest: [u8; 32]) {
+        *counts().lock().unwrap().entry(digest).or_default() += 1;
+    }
+
+    /// Number of artifact digest computations for these bytes in this process.
+    pub fn count(digest: &[u8; 32]) -> usize {
+        counts().lock().unwrap().get(digest).copied().unwrap_or(0)
+    }
+}
+
+/// SHA256 computed when the resolver captures provider artifact bytes.
+///
+/// Minted only together with the bytes it digests in [`ProviderArtifactBytes`].
+/// The private field and absence of a constructor ensure that the digest cannot
+/// disagree with its associated bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactSha256([u8; 32]);
+
+impl ArtifactSha256 {
+    pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 
+    /// Name compiled provider code for this digest and the host's configuration.
+    pub fn compiled_cache_file_name(&self, host_version: &str, compatibility: u64) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(self.as_bytes());
+        hasher.update(host_version.as_bytes());
+        hasher.update(compatibility.to_le_bytes());
+        let hash = hasher.finalize();
+        let prefix = hash[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        format!("provider-{prefix}.cwasm")
+    }
+}
+
+impl fmt::Display for ArtifactSha256 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(formatter, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+fn hash_artifact(bytes: &[u8]) -> ArtifactSha256 {
+    let sha256 = ArtifactSha256(Sha256::digest(bytes).into());
+    #[cfg(any(test, feature = "test-utils"))]
+    artifact_hash_test_support::record(sha256.0);
+    sha256
+}
+
+/// Provider artifact bytes captured by the resolver.
+///
+/// The private representation prevents callers from attaching resolver-owned
+/// provenance to arbitrary bytes. Clones share the bytes and retain the digest.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProviderArtifactBytes {
+    bytes: Arc<[u8]>,
+    sha256: ArtifactSha256,
+}
+
+impl ProviderArtifactBytes {
+    fn new(bytes: Arc<[u8]>) -> Self {
+        let sha256 = hash_artifact(&bytes);
+        Self { bytes, sha256 }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn sha256(&self) -> &ArtifactSha256 {
+        &self.sha256
+    }
+
     pub(crate) fn read(path: &ResolvedPath) -> io::Result<Self> {
-        path.read().map(|bytes| Self(Arc::from(bytes)))
+        path.read().map(|bytes| Self::new(Arc::from(bytes)))
     }
 }
 
@@ -47,7 +123,7 @@ impl fmt::Debug for ProviderArtifactBytes {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ProviderArtifactBytes")
-            .field("len", &self.0.len())
+            .field("len", &self.bytes.len())
             .finish()
     }
 }
@@ -71,9 +147,9 @@ impl LoadedArtifactIdentity {
         &self.origin
     }
 
-    fn new(bytes: &ProviderArtifactBytes, origin: LoadedArtifactOrigin) -> Self {
+    fn new(sha256: &ArtifactSha256, origin: LoadedArtifactOrigin) -> Self {
         Self {
-            sha256: format!("{:x}", Sha256::digest(bytes.as_bytes())),
+            sha256: sha256.to_string(),
             origin,
         }
     }
@@ -112,11 +188,14 @@ impl LoadedArtifactIdentity {
                 }
             }
         };
-        Self::new(bytes, LoadedArtifactOrigin::Locked { source, version })
+        Self::new(
+            bytes.sha256(),
+            LoadedArtifactOrigin::Locked { source, version },
+        )
     }
 
     pub(crate) fn file(bytes: &ProviderArtifactBytes) -> Self {
-        Self::new(bytes, LoadedArtifactOrigin::File)
+        Self::new(bytes.sha256(), LoadedArtifactOrigin::File)
     }
 }
 
@@ -155,6 +234,10 @@ impl VerifiedLoad {
         &self.bytes
     }
 
+    pub fn sha256(&self) -> &ArtifactSha256 {
+        self.bytes.sha256()
+    }
+
     pub fn identity(&self) -> &ProviderLoadIdentity {
         &self.identity
     }
@@ -182,7 +265,7 @@ impl VerifiedLoad {
     /// Construct a bound load for host tests that do not run the resolver.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn for_test(bytes: impl AsRef<[u8]>, identity: ProviderLoadIdentity) -> Self {
-        let bytes = ProviderArtifactBytes(Arc::from(bytes.as_ref()));
+        let bytes = ProviderArtifactBytes::new(Arc::from(bytes.as_ref()));
         let artifact = LoadedArtifactIdentity::file(&bytes);
         Self {
             bytes,
@@ -1065,9 +1148,7 @@ impl VerifiedArtifact {
             locked_identity,
             pin,
         } = identity;
-        let mut hasher = Sha256::new();
-        hasher.update(bytes.as_bytes());
-        let actual_sha256 = format!("{:x}", hasher.finalize());
+        let actual_sha256 = bytes.sha256().to_string();
         if actual_sha256 != lock_entry.sha256 {
             return Err(VerifiedArtifactError::ChecksumMismatch(Box::new(
                 ChecksumMismatch {
@@ -1233,7 +1314,7 @@ pub(crate) fn publish_cached<R>(
         )));
     }
     let verified = VerifiedArtifact::verify_bytes_at(
-        ProviderArtifactBytes(Arc::from(staged.read_bytes().map_err(|error| {
+        ProviderArtifactBytes::new(Arc::from(staged.read_bytes().map_err(|error| {
             VerifiedArtifactError::Other(format!("Failed to read staged WASM binary: {error}"))
         })?)),
         path,
@@ -1277,7 +1358,7 @@ fn publish_download_verified<R, P>(
         } => {
             let sha256 = staged
                 .read_bytes()
-                .map(|bytes| format!("{:x}", Sha256::digest(&bytes)))
+                .map(|bytes| hash_artifact(&bytes).to_string())
                 .map_err(|error| {
                     VerifiedArtifactError::Other(format!("Failed to hash WASM binary: {error}"))
                 })?;
@@ -1459,8 +1540,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compiled_cache_file_name_is_pinned() {
+        let bytes = ProviderArtifactBytes::new(Arc::from(&b"component"[..]));
+        // Pin the digest || version || u64-LE formula introduced in 609bb7eb8.
+        let name = bytes
+            .sha256()
+            .compiled_cache_file_name("0.18.0", 0x0123_4567_89ab_cdef_u64);
+        assert_eq!(name, "provider-a42683c166d3c2b7.cwasm");
+    }
+
+    #[test]
     fn locked_artifact_identity_drops_user_authored_constraint() {
-        let retained_bytes = ProviderArtifactBytes(Arc::from(&b"locked retained bytes"[..]));
+        let retained_bytes = ProviderArtifactBytes::new(Arc::from(&b"locked retained bytes"[..]));
         let source = match "github.com/carina-rs/carina-provider-aws"
             .parse::<ProviderSource>()
             .unwrap()
@@ -1737,7 +1828,7 @@ mod tests {
             let project = ResolvedPath::new(spelling).unwrap();
             let identity = lock_artifact_selection(&project, &lock, "awscc").unwrap();
             let error = VerifiedArtifact::verify_bytes_at(
-                ProviderArtifactBytes(Arc::from(&b"tampered"[..])),
+                ProviderArtifactBytes::new(Arc::from(&b"tampered"[..])),
                 WasmArtifactPath::new(PathBuf::from("unused.wasm"), "awscc").unwrap(),
                 LockArtifactIdentity {
                     lock_entry: &lock,

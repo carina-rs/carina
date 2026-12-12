@@ -22,6 +22,124 @@ fn test_load(bytes: &[u8], name: &str) -> VerifiedLoad {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn provider_load_hashes_wasm_once() {
+    use carina_core::parser::ProviderConfig;
+    use carina_core::paths::ResolvedPath;
+    use carina_provider_resolver::{
+        LockFile, TrustedLocalGrants, artifact_hash_test_support, find_installed_provider,
+    };
+    use sha2::{Digest, Sha256};
+    use wasm_encoder::Encode;
+
+    let fixture = std::fs::read(wasm_path().expect("mock WASM fixture must be built")).unwrap();
+    let user_dirs = carina_core::TestUserDirs::new();
+    let grants = TrustedLocalGrants::parse(&[], None).unwrap();
+    for (mode, source, pin, cache_path, revision) in [
+        (
+            "release",
+            "github.com/example/carina-provider-mock",
+            "version = \"1.0.0\"\ntag = \"v1.0.0\"\nasset_id = 42\n",
+            "github.com/example/carina-provider-mock/1.0.0/carina-provider-mock.wasm",
+            None,
+        ),
+        (
+            "revision",
+            "github.com/example/carina-provider-mock",
+            "revision = \"main\"\nresolved_sha = \"abc123def456789012345678901234567890abcd\"\nartifact_id = 42\n",
+            "github.com/example/carina-provider-mock/rev-abc123def456/carina-provider-mock.wasm",
+            Some("main"),
+        ),
+        (
+            "registryrevision",
+            "example/mock",
+            "revision = \"main\"\nversion = \"1.0.0\"\n",
+            "example/mock/1.0.0/mock.wasm",
+            Some("main"),
+        ),
+        (
+            "version",
+            "example/mock",
+            "version = \"1.0.0\"\n",
+            "example/mock/1.0.0/mock.wasm",
+            None,
+        ),
+        ("file", "file://mock.wasm", "", "file/mock/mock.wasm", None),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        let root = ResolvedPath::new(project.path()).unwrap();
+        let mut wasm = fixture.clone();
+        let unique = uuid::Uuid::new_v4();
+        wasm.push(0);
+        wasm_encoder::CustomSection {
+            name: "carina.provider-load-hash-test".into(),
+            data: unique.as_bytes().as_slice().into(),
+        }
+        .encode(&mut wasm);
+        let digest: [u8; 32] = Sha256::digest(&wasm).into();
+        let installed_path = project.path().join(".carina/providers").join(cache_path);
+        std::fs::create_dir_all(installed_path.parent().unwrap()).unwrap();
+        std::fs::write(installed_path, &wasm).unwrap();
+        if mode == "file" {
+            std::fs::write(project.path().join("mock.wasm"), &wasm).unwrap();
+        }
+        std::fs::write(
+            project.path().join("carina-providers.lock"),
+            format!(
+                "version = {}\n\n[[provider]]\nname = \"mock\"\nmode = \"{mode}\"\nsource = \"{source}\"\nsha256 = \"{}\"\n{pin}",
+                LockFile::CURRENT_VERSION,
+                hex::encode(digest),
+            ),
+        )
+        .unwrap();
+        let config = ProviderConfig::<carina_core::resource::NoPlaceholder> {
+            name: "mock".into(),
+            source: Some(source.parse().unwrap()),
+            version: None,
+            revision: revision.map(str::to_owned),
+            attributes: Default::default(),
+            default_tags: Default::default(),
+            unresolved_attributes: Default::default(),
+            binding: None,
+        };
+        let cache = project.path().join("compiled");
+        // Cover cache hits as well as cold compilation through the real load path.
+        if mode == "release" {
+            WasmProviderFactory::precompile(
+                &engine().unwrap(),
+                test_load(&wasm, "mock").bytes(),
+                &cache,
+            )
+            .unwrap();
+        }
+        let before = artifact_hash_test_support::count(&digest);
+        let installed = find_installed_provider(&root, &config.loading_projection()).unwrap();
+        let factory = installed
+            .load_with(
+                &user_dirs,
+                &grants,
+                |_| {},
+                |load| async {
+                    assert_eq!(load.sha256().as_bytes(), &digest);
+                    WasmProviderFactory::from_bytes_with_cache_dir(
+                        load,
+                        &cache,
+                        &mut carina_plugin_host::WasmLoadNoticeSink::new(|_| {}),
+                    )
+                    .await
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(factory.name(), "mock");
+        assert_eq!(
+            artifact_hash_test_support::count(&digest) - before,
+            1,
+            "{mode}: one resolver-to-host load must hash the provider bytes exactly once",
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cache_fallback_is_a_required_typed_event() {
     let wasm = std::fs::read(wasm_path().expect("mock WASM fixture must be built"))
         .expect("read mock provider fixture");
@@ -71,7 +189,7 @@ fn non_instantiable_component() -> Vec<u8> {
 #[test]
 fn concurrent_precompile_writers_publish_complete_artifacts() {
     let cache = tempfile::tempdir().unwrap();
-    let bytes = non_instantiable_component();
+    let load = test_load(&non_instantiable_component(), "mock");
     let barrier = std::sync::Barrier::new(16);
     std::thread::scope(|scope| {
         let writers: Vec<_> = (0..16)
@@ -79,8 +197,12 @@ fn concurrent_precompile_writers_publish_complete_artifacts() {
                 scope.spawn(|| {
                     barrier.wait();
                     for _ in 0..8 {
-                        WasmProviderFactory::precompile(&engine().unwrap(), &bytes, cache.path())
-                            .expect("every concurrent writer must publish atomically");
+                        WasmProviderFactory::precompile(
+                            &engine().unwrap(),
+                            load.bytes(),
+                            cache.path(),
+                        )
+                        .expect("every concurrent writer must publish atomically");
                     }
                 })
             })
@@ -289,8 +411,12 @@ async fn test_precompile_cache_creation() {
     let cache_dir = tempfile::tempdir().expect("Failed to create temp dir");
 
     // Precompile and write .cwasm
-    let cwasm_path = WasmProviderFactory::precompile(&engine().unwrap(), &wasm, cache_dir.path())
-        .expect("precompile should succeed");
+    let cwasm_path = WasmProviderFactory::precompile(
+        &engine().unwrap(),
+        test_load(&wasm, "mock").bytes(),
+        cache_dir.path(),
+    )
+    .expect("precompile should succeed");
 
     // .cwasm file should now exist
     assert!(cwasm_path.exists(), ".cwasm file should have been created");
@@ -384,6 +510,33 @@ async fn precompile_cache_key_depends_only_on_content() {
     assert_eq!(
         cwasm_count, 2,
         "different provider bytes must use a different precompile cache entry"
+    );
+}
+
+#[test]
+fn precompile_cache_key_matches_original_formula() {
+    use sha2::{Digest, Sha256};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let engine = engine().unwrap();
+    let wasm = wat::parse_str("(component)").unwrap();
+    let load = test_load(&wasm, "mock");
+    let mut compatibility = DefaultHasher::new();
+    engine
+        .precompile_compatibility_hash()
+        .hash(&mut compatibility);
+    // Preserve the cache filename formula used before hashing moved to the resolver.
+    let mut hasher = Sha256::new();
+    hasher.update(load.sha256().as_bytes());
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(compatibility.finish().to_le_bytes());
+    let expected = format!("{:x}", hasher.finalize());
+
+    let cache = tempfile::tempdir().unwrap();
+    let path = WasmProviderFactory::precompile(&engine, load.bytes(), cache.path()).unwrap();
+    assert_eq!(
+        path.file_name().unwrap().to_str().unwrap(),
+        format!("provider-{}.cwasm", &expected[..16]),
     );
 }
 
@@ -626,7 +779,7 @@ async fn from_precompiled_classifies_failure_by_step() {
     let source_dir = tempfile::tempdir().expect("Failed to create source temp dir");
     let cwasm_path = WasmProviderFactory::precompile(
         &engine().unwrap(),
-        NON_INSTANTIABLE_COMPONENT_WAT.as_bytes(),
+        test_load(NON_INSTANTIABLE_COMPONENT_WAT.as_bytes(), "mock").bytes(),
         source_dir.path(),
     )
     .expect("test component should precompile");
@@ -669,8 +822,12 @@ async fn precompiled_factory_is_schema_only() {
     let wasm = std::fs::read(skip_if_no_wasm!()).expect("read mock provider fixture");
     let cache_dir = tempfile::tempdir().expect("Failed to create temp dir");
 
-    let cwasm_path = WasmProviderFactory::precompile(&engine().unwrap(), &wasm, cache_dir.path())
-        .expect("precompile should succeed");
+    let cwasm_path = WasmProviderFactory::precompile(
+        &engine().unwrap(),
+        test_load(&wasm, "mock").bytes(),
+        cache_dir.path(),
+    )
+    .expect("precompile should succeed");
 
     let factory = WasmProviderFactory::from_precompiled(
         &cwasm_path,
@@ -779,10 +936,12 @@ async fn test_byte_constructor_uses_explicit_cache() {
 #[tokio::test(flavor = "multi_thread")]
 async fn precompile_preserves_prior_factory_mmap() {
     let wasm = std::fs::read(skip_if_no_wasm!()).expect("read mock provider fixture");
+    let load = test_load(&wasm, "mock");
     let cache_dir = tempfile::tempdir().expect("Failed to create temp dir");
 
-    let cwasm_path = WasmProviderFactory::precompile(&engine().unwrap(), &wasm, cache_dir.path())
-        .expect("initial precompile should succeed");
+    let cwasm_path =
+        WasmProviderFactory::precompile(&engine().unwrap(), load.bytes(), cache_dir.path())
+            .expect("initial precompile should succeed");
     let factory1 = WasmProviderFactory::from_precompiled(
         &cwasm_path,
         test_identity("mock"),
@@ -794,8 +953,9 @@ async fn precompile_preserves_prior_factory_mmap() {
     // Overwrite the cache file via the public API while `factory1` still
     // holds its mmap. A `precompile` implementation that writes in place
     // would pull backing pages out from under `factory1`'s Component.
-    let rewritten = WasmProviderFactory::precompile(&engine().unwrap(), &wasm, cache_dir.path())
-        .expect("second precompile should succeed");
+    let rewritten =
+        WasmProviderFactory::precompile(&engine().unwrap(), load.bytes(), cache_dir.path())
+            .expect("second precompile should succeed");
     assert_eq!(rewritten, cwasm_path);
 
     let factory2 = WasmProviderFactory::from_precompiled(

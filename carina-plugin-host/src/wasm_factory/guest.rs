@@ -4809,6 +4809,12 @@ pub(super) mod tests {
         ProviderLoadIdentity::for_test(name, ProviderTrustClass::Untrusted)
     }
 
+    fn test_artifact_bytes(bytes: &[u8]) -> ProviderArtifactBytes {
+        VerifiedLoad::for_test(bytes, test_load_identity("mock"))
+            .bytes()
+            .clone()
+    }
+
     fn local_provider_label(name: &str) -> Arc<ProviderLabel> {
         Arc::new(ProviderLabel {
             name: name.to_string(),
@@ -6884,7 +6890,7 @@ pub(super) mod tests {
         );
         let error = WasmProviderFactory::precompile(
             &WasmProviderFactory::create_engine().unwrap(),
-            component.as_bytes(),
+            &test_artifact_bytes(component.as_bytes()),
             directory.path(),
         )
         .unwrap_err();
@@ -8804,9 +8810,13 @@ pub(super) mod tests {
         let config = build_engine_config();
         let engine = Engine::new(&config).unwrap();
         let (ticked, ticks) = std::sync::mpsc::channel();
-        let ticker = EpochTicker::start_with_tick_observer(engine, move || {
-            let _ = ticked.send(());
-        });
+        let ticker = EpochTicker::start_with_interval_and_observer(
+            engine,
+            std::time::Duration::from_millis(10),
+            move || {
+                let _ = ticked.send(());
+            },
+        );
         for _ in 0..2 {
             // wall-clock-ok: hang guard for an actual increment from the real epoch ticker thread; no elapsed-speed assertion.
             ticks
@@ -8820,9 +8830,26 @@ pub(super) mod tests {
     fn test_epoch_ticker_stops_on_drop() {
         let config = build_engine_config();
         let engine = Engine::new(&config).unwrap();
-        let ticker = EpochTicker::start(engine.clone());
-        // Drop should signal shutdown and join the thread without hanging.
+        let (ticked, ticks) = std::sync::mpsc::channel();
+        let ticker = EpochTicker::start_with_interval_and_observer(
+            engine,
+            std::time::Duration::from_secs(60 * 60),
+            move || {
+                let _ = ticked.send(());
+            },
+        );
+        let started = std::time::Instant::now();
         drop(ticker);
+        // wall-clock-ok: a hang guard far below the injected tick interval verifies wakeable shutdown.
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "dropping the ticker waited for the tick interval: {:?}",
+            started.elapsed(),
+        );
+        assert!(matches!(
+            ticks.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]
@@ -8844,8 +8871,10 @@ pub(super) mod tests {
     #[test]
     fn test_cache_key_changes_when_content_changes() {
         let engine = WasmProviderFactory::create_engine().unwrap();
-        let key1 = WasmProviderFactory::cache_key(b"content_v1", &engine);
-        let key2 = WasmProviderFactory::cache_key(b"content_v2", &engine);
+        let key1 =
+            WasmProviderFactory::cache_key(test_artifact_bytes(b"content_v1").sha256(), &engine);
+        let key2 =
+            WasmProviderFactory::cache_key(test_artifact_bytes(b"content_v2").sha256(), &engine);
 
         assert_ne!(
             key1, key2,
@@ -8856,8 +8885,10 @@ pub(super) mod tests {
     #[test]
     fn test_cache_key_stable_for_same_content() {
         let engine = WasmProviderFactory::create_engine().unwrap();
-        let key1 = WasmProviderFactory::cache_key(b"same_content", &engine);
-        let key2 = WasmProviderFactory::cache_key(b"same_content", &engine);
+        let key1 =
+            WasmProviderFactory::cache_key(test_artifact_bytes(b"same_content").sha256(), &engine);
+        let key2 =
+            WasmProviderFactory::cache_key(test_artifact_bytes(b"same_content").sha256(), &engine);
 
         assert_eq!(key1, key2, "cache key should be stable for same content");
     }
@@ -8904,11 +8935,11 @@ pub(super) mod tests {
             ))
             .unwrap();
         let engine = Engine::new(&config).unwrap();
-        let bytes = wat::parse_str("(component)").unwrap();
+        let bytes = test_artifact_bytes(&wat::parse_str("(component)").unwrap());
         let cache = tempfile::tempdir().unwrap();
         let expected = cache
             .path()
-            .join(WasmProviderFactory::cache_key(&bytes, &engine));
+            .join(WasmProviderFactory::cache_key(bytes.sha256(), &engine));
 
         let artifact = WasmProviderFactory::precompile(&engine, &bytes, cache.path()).unwrap();
         assert_eq!(
@@ -8925,8 +8956,9 @@ pub(super) mod tests {
         let mut config = build_engine_config();
         config.epoch_interruption(false);
         let different = Engine::new(&config).unwrap();
-        let bytes = wat::parse_str("(component)").unwrap();
-        let other_bytes = wat::parse_str("(component (core module))").unwrap();
+        let bytes = test_artifact_bytes(&wat::parse_str("(component)").unwrap());
+        let other_bytes =
+            test_artifact_bytes(&wat::parse_str("(component (core module))").unwrap());
         let cache = tempfile::tempdir().unwrap();
 
         let original = WasmProviderFactory::precompile(&standard, &bytes, cache.path()).unwrap();
@@ -8958,13 +8990,14 @@ pub(super) mod tests {
         let mut config = build_engine_config();
         config.epoch_interruption(false);
         let different = Engine::new(&config).unwrap();
+        let bytes = test_artifact_bytes(b"component");
         assert_eq!(
-            WasmProviderFactory::cache_key(b"component", &standard),
-            WasmProviderFactory::cache_key(b"component", &equivalent),
+            WasmProviderFactory::cache_key(bytes.sha256(), &standard),
+            WasmProviderFactory::cache_key(bytes.sha256(), &equivalent),
         );
         assert_ne!(
-            WasmProviderFactory::cache_key(b"component", &standard),
-            WasmProviderFactory::cache_key(b"component", &different),
+            WasmProviderFactory::cache_key(bytes.sha256(), &standard),
+            WasmProviderFactory::cache_key(bytes.sha256(), &different),
             "incompatible engines must not overwrite each other's compiled artifacts",
         );
     }
@@ -8979,9 +9012,10 @@ pub(super) mod tests {
             ))
             .unwrap();
         let different = Engine::new(&config).unwrap();
+        let bytes = test_artifact_bytes(b"component");
         assert_ne!(
-            WasmProviderFactory::cache_key(b"component", &standard),
-            WasmProviderFactory::cache_key(b"component", &different),
+            WasmProviderFactory::cache_key(bytes.sha256(), &standard),
+            WasmProviderFactory::cache_key(bytes.sha256(), &different),
             "serialization version changes must select a different cache artifact",
         );
     }

@@ -16,12 +16,11 @@ use std::time::SystemTime;
 
 use hmac::{Hmac, Mac};
 use indexmap::IndexMap;
-use std::sync::Arc;
 #[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 use tokio::sync::Mutex;
 use wasmtime::component::{Component, Linker};
@@ -62,8 +61,9 @@ use carina_core::schema::{
 use carina_core::wait::BindingPattern;
 use carina_core::wait::predicate::AttrPath;
 use carina_provider_resolver::{
-    ConsentedEgress, EgressSectionError, LockedEgress, ProviderLoadIdentity, ProviderLoadSource,
-    ProviderTrustClass, VerifiedEgressDeclaration, VerifiedLoad,
+    ArtifactSha256, ConsentedEgress, EgressSectionError, LockedEgress, ProviderArtifactBytes,
+    ProviderLoadIdentity, ProviderLoadSource, ProviderTrustClass, VerifiedEgressDeclaration,
+    VerifiedLoad,
 };
 
 use carina_provider_protocol::http_trace::TraceUri;
@@ -1160,7 +1160,7 @@ fn build_engine_config() -> wasmtime::Config {
 /// `store.set_epoch_deadline(N)` will trap after N ticks have elapsed since the
 /// deadline was set.
 struct EpochTicker {
-    shutdown: Arc<AtomicBool>,
+    shutdown: Option<mpsc::Sender<()>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1170,17 +1170,29 @@ impl EpochTicker {
     }
 
     fn start_with_tick_observer(engine: Engine, on_tick: impl Fn() + Send + 'static) -> Self {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let flag = shutdown.clone();
+        Self::start_with_interval_and_observer(engine, EPOCH_TICK_INTERVAL, on_tick)
+    }
+
+    fn start_with_interval_and_observer(
+        engine: Engine,
+        interval: std::time::Duration,
+        on_tick: impl Fn() + Send + 'static,
+    ) -> Self {
+        let (shutdown, receiver) = mpsc::channel();
+        #[cfg(test)]
+        let (started, ready) = mpsc::channel();
         let handle = std::thread::spawn(move || {
-            while !flag.load(Ordering::Relaxed) {
-                std::thread::sleep(EPOCH_TICK_INTERVAL);
+            #[cfg(test)]
+            let _ = started.send(());
+            while let Err(mpsc::RecvTimeoutError::Timeout) = receiver.recv_timeout(interval) {
                 engine.increment_epoch();
                 on_tick();
             }
         });
+        #[cfg(test)]
+        ready.recv().expect("epoch ticker thread must start");
         EpochTicker {
-            shutdown,
+            shutdown: Some(shutdown),
             handle: Some(handle),
         }
     }
@@ -1188,7 +1200,7 @@ impl EpochTicker {
 
 impl Drop for EpochTicker {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+        drop(self.shutdown.take());
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -3767,18 +3779,13 @@ fn metadata_call_error(
 impl WasmProviderFactory {
     /// Bind compiled code to both the exact bytes and Wasmtime's compilation
     /// environment (version, target, CPU features and engine configuration).
-    fn cache_key(wasm_bytes: &[u8], engine: &Engine) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(wasm_bytes);
-        // Include the crate version so cache is invalidated on host upgrades.
-        hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    fn cache_key(sha256: &ArtifactSha256, engine: &Engine) -> String {
         let mut compatibility = DefaultHasher::new();
         engine
             .precompile_compatibility_hash()
             .hash(&mut compatibility);
-        hasher.update(compatibility.finish().to_le_bytes());
-        let hash = format!("{:x}", hasher.finalize());
-        format!("provider-{}.cwasm", &hash[..16])
+        // Include the crate version so cache is invalidated on host upgrades.
+        sha256.compiled_cache_file_name(env!("CARGO_PKG_VERSION"), compatibility.finish())
     }
 
     pub(crate) fn create_engine() -> Result<Engine, WasmProviderLoadError> {
@@ -3867,7 +3874,7 @@ impl WasmProviderFactory {
             let cache_dir = user_dirs.compiled_wasm_cache_dir().to_path_buf();
             let load: BoxFuture<'_, Result<Self, WasmProviderLoadError>> = Box::pin(async move {
                 Self::from_bytes_with_cache_dir_configured(
-                    wasm_bytes.as_bytes(),
+                    &wasm_bytes,
                     &cache_dir,
                     configured,
                     GuestNetworkRequest::SchemaOnly,
@@ -3890,7 +3897,7 @@ impl WasmProviderFactory {
             VerifiedEgressDeclaration::read(&load)?;
             let configured = ConfiguredProvider::new(load.identity());
             Self::from_bytes_with_cache_dir_configured(
-                load.bytes().as_bytes(),
+                load.bytes(),
                 cache_dir,
                 configured,
                 GuestNetworkRequest::SchemaOnly,
@@ -3918,7 +3925,7 @@ impl WasmProviderFactory {
             let wasm_bytes = load.bytes().clone();
             let cache_dir = user_dirs.compiled_wasm_cache_dir().to_path_buf();
             Self::from_bytes_with_cache_dir_configured(
-                wasm_bytes.as_bytes(),
+                &wasm_bytes,
                 &cache_dir,
                 configured,
                 GuestNetworkRequest::Runtime { egress, aws },
@@ -3944,7 +3951,7 @@ impl WasmProviderFactory {
                 ConsentedEgress::from_lock(locked_egress, declaration, load.carina_rs_signed())?;
             let configured = ConfiguredProvider::new(load.identity());
             Self::from_bytes_with_cache_dir_configured(
-                load.bytes().as_bytes(),
+                load.bytes(),
                 cache_dir,
                 configured,
                 GuestNetworkRequest::Runtime { egress, aws },
@@ -3956,20 +3963,21 @@ impl WasmProviderFactory {
     }
 
     async fn from_bytes_with_cache_dir_configured(
-        wasm_bytes: &[u8],
+        artifact: &ProviderArtifactBytes,
         cache_dir: &Path,
         configured: ConfiguredProvider,
         network_request: GuestNetworkRequest<'_>,
         notices: &mut WasmLoadNoticeSink,
     ) -> Result<Self, WasmProviderLoadError> {
+        let wasm_bytes = artifact.as_bytes();
         let engine = Self::create_engine()?;
-        let cwasm_name = Self::cache_key(wasm_bytes, &engine);
+        let cwasm_name = Self::cache_key(artifact.sha256(), &engine);
         let cwasm_path = cache_dir.join(&cwasm_name);
 
         // Keep this engine if a cold-cache publication fails; fallback must
         // not create a second engine or change the compilation environment.
         if !cwasm_path.exists()
-            && let Err(error) = Self::precompile(&engine, wasm_bytes, cache_dir)
+            && let Err(error) = Self::precompile(&engine, artifact, cache_dir)
         {
             notices.emit(WasmLoadNotice::CacheWriteFailed(error));
             return Self::new_uncached_configured(
@@ -3990,7 +3998,7 @@ impl WasmProviderFactory {
             CachedComponentAcquisition::Hit(component) => component,
             CachedComponentAcquisition::Miss => {
                 // Try to precompile and cache.
-                match Self::precompile(&engine, wasm_bytes, cache_dir) {
+                match Self::precompile(&engine, artifact, cache_dir) {
                     Ok(cwasm_path) => Self::deserialize_precompiled_component(&engine, &cwasm_path)
                         .map_err(WasmProviderLoadError::PrecompiledDeserialization)?,
                     Err(error) => {
@@ -4086,12 +4094,12 @@ impl WasmProviderFactory {
     /// process, so concurrent writers cannot clobber in-progress writes.
     pub fn precompile(
         engine: &Engine,
-        wasm_bytes: &[u8],
+        artifact: &ProviderArtifactBytes,
         cache_dir: &Path,
     ) -> Result<PathBuf, DiagnosticText> {
-        let cwasm_path = cache_dir.join(Self::cache_key(wasm_bytes, engine));
+        let cwasm_path = cache_dir.join(Self::cache_key(artifact.sha256(), engine));
         let serialized = engine
-            .precompile_component(wasm_bytes)
+            .precompile_component(artifact.as_bytes())
             .map_err(|e| DiagnosticText::new(format!("Precompile error: {e:#}")))?;
         let parent = cwasm_path
             .parent()
