@@ -46,6 +46,25 @@ fn unknown_argument_is_rejected() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn non_utf8_argument_is_rejected() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_carina-lsp"))
+        .arg(OsStr::from_bytes(b"\xff"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("carina-lsp should run");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).expect("error should be UTF-8");
+    assert!(stderr.contains("unexpected argument"));
+    assert!(stderr.contains("--help"));
+}
+
 #[test]
 fn extra_argument_is_rejected() {
     for args in [
