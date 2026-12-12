@@ -13,6 +13,9 @@ mod user_trust;
 mod verified_artifact;
 mod version_resolver;
 
+#[cfg(any(test, feature = "test-utils"))]
+pub use verified_artifact::artifact_hash_test_support;
+
 pub use carina_provider_protocol::{HostPattern, HostPatternError};
 pub use egress::{
     AcceptedEgressSourceError, AcceptedEgressSources, CanonicalSource, CarinaRsSigned,
@@ -32,8 +35,8 @@ pub use provider_trust::{
 pub use trusted_local::{GrantParseError, ProviderLoadNotice, TrustedLocalGrants};
 pub use user_trust::UserTrustRecord;
 pub use verified_artifact::{
-    LoadedArtifactIdentity, LoadedArtifactOrigin, LockedArtifactVersion, ProviderArtifactBytes,
-    VerifiedArtifact, VerifiedLoad,
+    ArtifactSha256, LoadedArtifactIdentity, LoadedArtifactOrigin, LockedArtifactVersion,
+    ProviderArtifactBytes, VerifiedArtifact, VerifiedLoad,
 };
 
 #[cfg(test)]

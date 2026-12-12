@@ -4081,7 +4081,7 @@ fn local_provider_trust(
     let Some(grant) = grants.matching(&resolved.identity()) else {
         return Ok((ProviderTrust::untrusted(), None, label_path));
     };
-    let installed_sha256 = format!("{:x}", Sha256::digest(installed_bytes.as_bytes()));
+    let installed_sha256 = installed_bytes.sha256().to_string();
     let current_sha256 = resolved
         .open_read()
         .and_then(sha256_reader_digest)
@@ -22763,7 +22763,9 @@ transparency_log_present = false
         let user_dirs = carina_core::TestUserDirs::new();
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("local.wasm");
-        fs::write(&source, b"owned provider bytes").unwrap();
+        let bytes = format!("owned provider bytes {}", source.display());
+        let digest = Sha256::digest(bytes.as_bytes()).into();
+        fs::write(&source, bytes).unwrap();
         let project = ResolvedPath::new(directory.path()).unwrap();
         let config = provider_config(&format!("file://{}", source.display()), None);
         let installed = find_file_provider_source(&project, &config.loading_projection()).unwrap();
@@ -22790,6 +22792,7 @@ transparency_log_present = false
                 source.display()
             )
         );
+        assert_eq!(crate::artifact_hash_test_support::count(&digest), 1);
     }
 
     #[tokio::test]
