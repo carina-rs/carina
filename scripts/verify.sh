@@ -131,6 +131,8 @@ run_kind() {
         provider-boundaries)
             bash scripts/check-provider-boundaries.sh
             bash scripts/check-wit-guest-text-confinement.sh
+            bash scripts/check-artifact-hash-once.sh
+            bash scripts/test-check-artifact-hash-once.sh
             bash scripts/test-check-schema-parts-exhaustive.sh
             bash scripts/check-schema-parts-exhaustive.sh
             bash scripts/test-check-protocol-convert-exhaustive.sh

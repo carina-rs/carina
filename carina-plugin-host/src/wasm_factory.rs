@@ -20,7 +20,7 @@ use indexmap::IndexMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 use tokio::sync::Mutex;
 use wasmtime::component::{Component, Linker};
@@ -3780,17 +3780,20 @@ impl WasmProviderFactory {
     /// Bind compiled code to both the exact bytes and Wasmtime's compilation
     /// environment (version, target, CPU features and engine configuration).
     fn cache_key(sha256: &ArtifactSha256, engine: &Engine) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(sha256.as_bytes());
-        // Include the crate version so cache is invalidated on host upgrades.
-        hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
         let mut compatibility = DefaultHasher::new();
         engine
             .precompile_compatibility_hash()
             .hash(&mut compatibility);
-        hasher.update(compatibility.finish().to_le_bytes());
-        let hash = format!("{:x}", hasher.finalize());
-        format!("provider-{}.cwasm", &hash[..16])
+        // Include the crate version so cache is invalidated on host upgrades.
+        let hash = sha256.derive_cache_key(&[
+            env!("CARGO_PKG_VERSION").as_bytes(),
+            &compatibility.finish().to_le_bytes(),
+        ]);
+        let prefix = hash[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        format!("provider-{prefix}.cwasm")
     }
 
     pub(crate) fn create_engine() -> Result<Engine, WasmProviderLoadError> {

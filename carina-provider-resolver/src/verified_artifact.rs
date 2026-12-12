@@ -40,19 +40,33 @@ pub mod artifact_hash_test_support {
         *counts().lock().unwrap().entry(digest).or_default() += 1;
     }
 
-    /// Number of artifact digest constructions for these bytes in this process.
+    /// Number of artifact digest computations for these bytes in this process.
     pub fn count(digest: &[u8; 32]) -> usize {
         counts().lock().unwrap().get(digest).copied().unwrap_or(0)
     }
 }
 
 /// SHA256 computed when the resolver captures provider artifact bytes.
+///
+/// Minted only together with the bytes it digests in [`ProviderArtifactBytes`].
+/// The private field and absence of a constructor ensure that the digest cannot
+/// disagree with its associated bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArtifactSha256([u8; 32]);
 
 impl ArtifactSha256 {
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    /// Derive SHA256 of this digest followed by each salt in order.
+    pub fn derive_cache_key(&self, salts: &[&[u8]]) -> [u8; 32] {
+        let mut hasher = Sha256::default();
+        hasher.update(self.as_bytes());
+        for salt in salts {
+            hasher.update(salt);
+        }
+        hasher.finalize().into()
     }
 }
 
@@ -63,6 +77,13 @@ impl fmt::Display for ArtifactSha256 {
         }
         Ok(())
     }
+}
+
+fn hash_artifact(bytes: &[u8]) -> ArtifactSha256 {
+    let sha256 = ArtifactSha256(Sha256::digest(bytes).into());
+    #[cfg(any(test, feature = "test-utils"))]
+    artifact_hash_test_support::record(sha256.0);
+    sha256
 }
 
 /// Provider artifact bytes captured by the resolver.
@@ -77,9 +98,7 @@ pub struct ProviderArtifactBytes {
 
 impl ProviderArtifactBytes {
     fn new(bytes: Arc<[u8]>) -> Self {
-        let sha256 = ArtifactSha256(Sha256::digest(&bytes).into());
-        #[cfg(any(test, feature = "test-utils"))]
-        artifact_hash_test_support::record(sha256.0);
+        let sha256 = hash_artifact(&bytes);
         Self { bytes, sha256 }
     }
 
@@ -1335,7 +1354,11 @@ fn publish_download_verified<R, P>(
         } => {
             let sha256 = staged
                 .read_bytes()
-                .map(|bytes| format!("{:x}", Sha256::digest(&bytes)))
+                .map(|bytes| {
+                    ProviderArtifactBytes::new(Arc::from(bytes))
+                        .sha256()
+                        .to_string()
+                })
                 .map_err(|error| {
                     VerifiedArtifactError::Other(format!("Failed to hash WASM binary: {error}"))
                 })?;
@@ -1515,6 +1538,24 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
+
+    #[test]
+    fn artifact_sha256_cache_key_matches_original_formula() {
+        let bytes = ProviderArtifactBytes::new(Arc::from(&b"component"[..]));
+        // Independently computed from the original digest || version || u64-LE formula.
+        let compatibility = 0x0123_4567_89ab_cdef_u64.to_le_bytes();
+        let key = bytes
+            .sha256()
+            .derive_cache_key(&[b"0.18.0", &compatibility]);
+        let hex = key
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            hex,
+            "a42683c166d3c2b74fee99e28c90f11979b3012ad9d9721be4c6e22958ca53ef"
+        );
+    }
 
     #[test]
     fn locked_artifact_identity_drops_user_authored_constraint() {

@@ -513,6 +513,33 @@ async fn precompile_cache_key_depends_only_on_content() {
     );
 }
 
+#[test]
+fn precompile_cache_key_matches_original_formula() {
+    use sha2::{Digest, Sha256};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let engine = engine().unwrap();
+    let wasm = wat::parse_str("(component)").unwrap();
+    let load = test_load(&wasm, "mock");
+    let mut compatibility = DefaultHasher::new();
+    engine
+        .precompile_compatibility_hash()
+        .hash(&mut compatibility);
+    // Preserve the cache filename formula used before hashing moved to the resolver.
+    let mut hasher = Sha256::new();
+    hasher.update(load.sha256().as_bytes());
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(compatibility.finish().to_le_bytes());
+    let expected = format!("{:x}", hasher.finalize());
+
+    let cache = tempfile::tempdir().unwrap();
+    let path = WasmProviderFactory::precompile(&engine, load.bytes(), cache.path()).unwrap();
+    assert_eq!(
+        path.file_name().unwrap().to_str().unwrap(),
+        format!("provider-{}.cwasm", &expected[..16]),
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_from_bytes_uses_cache() {
     let wasm = std::fs::read(skip_if_no_wasm!()).expect("read mock provider fixture");
