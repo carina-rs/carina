@@ -6738,6 +6738,9 @@ fn provider_referenced_upstream_states<E>(
             .iter()
             .map(|(key, value)| (key.clone(), value))
         {
+            let carina_core::parser::ProviderConfigValue::Resolved(value) = value else {
+                continue;
+            };
             enqueue_value(
                 value,
                 &ProviderAttributeRequirement {
@@ -9410,7 +9413,7 @@ mod run_plan_out_tests {
             saved.provider_configs.as_provider_configs()[0]
                 .attributes
                 .get("target")
-                .map(|value| value.as_value()),
+                .map(|value| value.as_public().unwrap().as_value()),
             Some(&Value::Concrete(ConcreteValue::String(
                 "pref-existing".into()
             )))

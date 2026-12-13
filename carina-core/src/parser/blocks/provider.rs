@@ -136,7 +136,42 @@ fn parse_provider_config(
     ctx: &ParseContext,
     binding_name: Option<&ParserBindingName>,
 ) -> Result<ProviderConfig, ParseError> {
-    let block_location = ctx.block_header_location(&pair);
+    use crate::validation::provider_secrets::{CheckedProviderAttribute, ProviderDeclarationScope};
+    let declaration = ctx.provider_declaration(
+        pair.clone(),
+        binding_name.map(|name| name.as_str().to_owned()),
+    );
+    let checked = crate::validation::provider_secrets::judge_declaration(
+        &declaration,
+        ctx.config,
+        &ctx.secret_position_report(),
+    )?;
+    if checked.scope() == ProviderDeclarationScope::Module {
+        return Ok(ProviderConfig {
+            name: declaration.name.clone(),
+            binding: declaration.binding.clone(),
+            attributes: declaration
+                .attributes
+                .iter()
+                .filter(|attr| {
+                    !attr.key.matches("source")
+                        && !attr.key.matches("version")
+                        && !attr.key.matches("revision")
+                })
+                .map(|attr| {
+                    (
+                        attr.key.clone(),
+                        crate::parser::ProviderConfigValue::Unjudged,
+                    )
+                })
+                .collect(),
+            source: None,
+            version: None,
+            revision: None,
+            default_tags: Default::default(),
+            unresolved_attributes: Default::default(),
+        });
+    }
     let loading = parse_provider_loading_header(pair.clone(), ctx, binding_name)?;
     let mut inner = pair.into_inner();
     next_pair(&mut inner, "provider name", "provider block")?;
@@ -153,86 +188,54 @@ fn parse_provider_config(
                 continue;
             }
             let expression = next_pair(&mut attr_inner, "attribute value", "provider block")?;
-            let is_secret = ctx
-                .config
-                .provider_config_schemas
-                .get(loading.name())
-                .and_then(|schema| key.lookup(schema.parts()))
-                .is_some_and(|attribute| {
-                    matches!(attribute.secrecy(), crate::schema::ConfigSecrecy::Secret(_))
-                });
-            if is_secret {
-                let location = ctx.declaration_location(&expression);
-                let report = ctx.secret_position_report().within(&location);
-                if !report.findings().is_empty() {
-                    return Err(ParseError::Leaf(ParseErrorLeaf::ProtectedFile(Box::new(
-                        crate::parser::ProtectedParseFailure::secret_positions(report),
-                    ))));
+            match checked.attribute(&key) {
+                CheckedProviderAttribute::Authored(recipe) => {
+                    attributes.insert(
+                        key,
+                        crate::parser::ProviderConfigValue::authored(recipe.clone()),
+                    );
                 }
-                let recipe = crate::validation::provider_secrets::check(
-                    expression,
-                    loading.name(),
-                    &key.to_string(),
-                    location,
-                )
-                .map_err(|finding| {
-                    let (location, reason) = finding.into_parts();
-                    ParseError::Leaf(ParseErrorLeaf::ProviderSecret(Box::new(
-                        crate::validation::provider_secrets::ProviderSecretFinding::new(
-                            location, reason,
+                CheckedProviderAttribute::Unjudged => {
+                    attributes.insert(key, crate::parser::ProviderConfigValue::Unjudged);
+                }
+                CheckedProviderAttribute::Public => {
+                    let value = parse_expression(expression, ctx)?
+                        .projection()
+                        .expect("materialized parser expression")
+                        .clone();
+                    attributes.insert(
+                        key,
+                        crate::parser::ProviderConfigValue::public(
+                            crate::resource::PublicValue::admit(value)?,
                         ),
-                    )))
-                })?;
-                attributes.insert(key, crate::parser::ProviderConfigValue::authored(recipe));
-            } else {
-                let value = parse_expression(expression, ctx)?
-                    .projection()
-                    .expect("materialized parser expression")
-                    .clone();
-                attributes.insert(
-                    key,
-                    crate::parser::ProviderConfigValue::public(
-                        crate::resource::PublicValue::admit(value)?,
-                    ),
-                );
+                    );
+                }
             }
         }
     }
 
     let mut unresolved_attributes = crate::parser::ConfigurationAttributes::new();
     let default_tags = match attributes.shift_remove("default_tags") {
-        Some(value) if matches!(value.as_value(), Value::Concrete(ConcreteValue::Map(_))) => {
-            let Value::Concrete(ConcreteValue::Map(tags)) = value.into_scoped_value() else {
-                unreachable!()
-            };
-            crate::parser::ConfigurationAttributes::from_literal_map(tags)
-        }
-        Some(other) => {
-            unresolved_attributes.insert("default_tags".to_string(), other.into_scoped_value());
-            crate::parser::ConfigurationAttributes::new()
-        }
-        None => crate::parser::ConfigurationAttributes::new(),
-    };
-
-    if let Some(schema) = ctx.config.provider_config_schemas.get(loading.name()) {
-        for (name, attribute) in schema.parts() {
-            if matches!(
-                attribute.secrecy(),
-                crate::schema::ConfigSecrecy::Secret(crate::schema::SecretRequirement::Required)
-            ) && !attributes.contains_key(name)
-            {
-                return Err(ParseError::Leaf(ParseErrorLeaf::ProviderSecret(Box::new(
-                    crate::validation::provider_secrets::ProviderSecretFinding::new(
-                        block_location.clone(),
-                        crate::validation::provider_secrets::ProviderSecretDiagnostic::Missing {
-                            provider: loading.name().into(),
-                            attribute: name.clone(),
-                        },
-                    ),
-                ))));
+        Some(crate::parser::ProviderConfigValue::Resolved(value)) => {
+            match value.into_scoped_value() {
+                Value::Concrete(ConcreteValue::Map(tags)) => {
+                    crate::parser::ConfigurationAttributes::from_literal_map(tags)
+                }
+                other => {
+                    unresolved_attributes.insert("default_tags".to_string(), other);
+                    crate::parser::ConfigurationAttributes::new()
+                }
             }
         }
-    }
+        Some(crate::parser::ProviderConfigValue::Unjudged) => {
+            crate::parser::ConfigurationAttributes::new()
+        }
+        Some(
+            crate::parser::ProviderConfigValue::Authored(_)
+            | crate::parser::ProviderConfigValue::Saved(_),
+        ) => return Err(crate::resource::SecretInPublicPosition.into()),
+        None => crate::parser::ConfigurationAttributes::new(),
+    };
 
     Ok(ProviderConfig {
         name: loading.name().to_owned(),

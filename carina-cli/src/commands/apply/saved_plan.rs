@@ -2580,7 +2580,7 @@ mod tests {
                             .attributes
                             .clone()
                             .into_try_map(|value| Ok::<_, std::convert::Infallible>(
-                                value.as_value().clone()
+                                value.as_public().unwrap().as_value().clone()
                             ))
                             .unwrap()
                             == event.attributes),
@@ -2596,7 +2596,7 @@ mod tests {
                                 .attributes
                                 .clone()
                                 .into_try_map(|value| Ok::<_, std::convert::Infallible>(
-                                    value.as_value().clone()
+                                    value.as_public().unwrap().as_value().clone()
                                 ))
                                 .unwrap()
                         );

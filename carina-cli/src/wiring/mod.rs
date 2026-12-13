@@ -6770,7 +6770,16 @@ impl<'state> DeferredForExpansionPrelude<'state> {
             if let Some(config) = configs.configurations().iter().find(|config| {
                 config.name() == provider.name && config.binding() == provider.binding.as_deref()
             }) {
-                provider.attributes = config.attributes().clone();
+                provider.attributes = config
+                    .attributes()
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            key.clone(),
+                            carina_core::parser::ProviderConfigValue::Resolved(value.clone()),
+                        )
+                    })
+                    .collect();
             }
         }
         self.detect_moves(ctx, comparison_provider, data_sources, &identity, claims)

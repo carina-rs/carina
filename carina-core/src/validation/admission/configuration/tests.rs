@@ -38,9 +38,18 @@ fn undeclared_configuration_keys_reject_before_values_or_factory_validation() {
         Some(TypeError::UnknownAttribute { .. })
     )));
     let analysis = analysis.to_string();
-    let complete = admitted(&factory, "owner", Some("east"), attrs, &schema)
-        .expect_err("construction must reject undeclared fields before inspecting their values")
-        .to_string();
+    let complete = admitted(
+        &factory,
+        "owner",
+        Some("east"),
+        &attrs
+            .clone()
+            .into_try_map(|value| value.into_resolved())
+            .expect("fixture contains resolved value states"),
+        &schema,
+    )
+    .expect_err("construction must reject undeclared fields before inspecting their values")
+    .to_string();
     assert_eq!(complete, analysis);
     let unknowns: Vec<_> = analysis.lines().collect();
     assert_eq!(unknowns.len(), 3, "{analysis}");
@@ -75,7 +84,12 @@ fn provider_configuration_suggestions_share_resource_tie_breaking() {
         .unwrap();
         let factory = Factory::new(schema.clone());
         for error in [
-            analyze(&factory, "owner", attributes).unwrap_err(),
+            analyze(
+                &factory,
+                "owner",
+                &configs.as_provider_configs()[0].attributes,
+            )
+            .unwrap_err(),
             admitted(&factory, "owner", None, attributes, &schema).unwrap_err(),
         ] {
             let diagnostics = error.diagnostics();
@@ -94,7 +108,14 @@ fn undeclared_configuration_keys_reject_with_an_empty_declaration() {
     let factory = Factory::new(ValidatedConfigSchema::default());
     let configs = directory("provider owner { typo = 'value' }", "let sibling = 'value'");
     let config = configs.iter().next().unwrap();
-    assert!(analysis(&factory, "owner", config.attributes()).is_err());
+    assert!(
+        analysis(
+            &factory,
+            "owner",
+            &configs.as_provider_configs()[0].attributes
+        )
+        .is_err()
+    );
     assert!(provider::construction(&factory, config, &ProviderPlan::state_only()).is_err());
     assert!(factory.seen.lock().unwrap().is_empty());
     assert_eq!(factory.initialized.load(Ordering::SeqCst), 0);
@@ -105,7 +126,16 @@ fn analysis_and_complete_configuration_have_distinct_types() {
     let factory = Factory::new(ValidatedConfigSchema::default());
     let attrs = ConfigurationAttributes::new();
     let analyzed = analysis(&factory, "owner", &attrs).unwrap();
-    let complete = admitted(&factory, "owner", None, &attrs, &factory.schema).unwrap();
+    let complete = admitted(
+        &factory,
+        "owner",
+        None,
+        &attrs
+            .into_try_map(|value| value.into_resolved())
+            .expect("empty fixture"),
+        &factory.schema,
+    )
+    .unwrap();
     assert_ne!(
         std::any::type_name_of_val(&analyzed),
         std::any::type_name_of_val(&complete)
@@ -138,8 +168,17 @@ fn operational_provider_configuration_never_omits_unresolved_fields() {
             ValidatedConfigSchema::default()
         };
         let factory = Factory::new(schema.clone());
-        let error = admitted(&factory, "owner", None, attributes, &schema)
-            .expect_err("operational admission must not drop an unresolved value");
+        let error = admitted(
+            &factory,
+            "owner",
+            None,
+            &attributes
+                .clone()
+                .into_try_map(|value| value.into_resolved())
+                .expect("fixture contains resolved value states"),
+            &schema,
+        )
+        .expect_err("operational admission must not drop an unresolved value");
         assert!(factory.seen.lock().unwrap().is_empty());
         if declared {
             let ProviderConfigPreparationError::InvalidAttribute { error, .. } = error else {

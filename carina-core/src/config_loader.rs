@@ -749,7 +749,7 @@ impl ParsedSourceBuffer {
         file: &Path,
         config: &ProviderContext,
     ) -> Result<Self, parser::ParseError> {
-        let parsed = parser::parse_file(text, file, config)?;
+        let parsed = parser::parse_buffer(text, file, config)?;
         Ok(Self {
             parsed: std::sync::Arc::new(parsed),
         })
@@ -2436,10 +2436,25 @@ pub(crate) fn parse_directory_files_located_from_root(
     config: &ProviderContext,
     display_root: &Path,
 ) -> Result<Vec<(PathBuf, DirectoryResolvedFile)>, LocatedParseError> {
-    for (path, source) in files {
-        let metadata = parser::parse_syntax_inventory(source, path)
-            .map_err(|error| LocatedParseError::in_file(path, (*error).into_detail()))?;
-        crate::validation::provider_secrets::check_inventory(metadata.syntax(), config)
+    use crate::validation::provider_secrets::ProviderDeclarationScope;
+    let inventories = files
+        .iter()
+        .map(|(path, source)| {
+            parser::parse_syntax_inventory(source, path)
+                .map(|metadata| (path, metadata.syntax().clone()))
+                .map_err(|error| LocatedParseError::in_file(path, (*error).into_detail()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let provider_scope = if inventories.iter().any(|(_, syntax)| {
+        ProviderDeclarationScope::for_syntax(syntax) == ProviderDeclarationScope::Module
+    }) {
+        ProviderDeclarationScope::Module
+    } else {
+        ProviderDeclarationScope::Root
+    };
+    for (path, mut syntax) in inventories {
+        syntax.classify_provider_scope(provider_scope);
+        crate::validation::provider_secrets::check_inventory(&syntax, config)
             .map_err(|error| LocatedParseError::in_file(path, error))?;
     }
     let directory_functions = parser::top_level_user_functions_in_files(files, config)
@@ -2494,6 +2509,7 @@ pub(crate) fn parse_directory_files_located_from_root(
             &provisional_seeds,
             &directory_functions,
             false,
+            provider_scope,
         )
         .map_err(|error| LocatedParseError::in_input_file(path, error))?;
         pass_1a_local_variables.push(local_variable_names(&parsed));
@@ -2530,6 +2546,7 @@ pub(crate) fn parse_directory_files_located_from_root(
             &seeds,
             &pass_1a_local_variables,
             &directory_functions,
+            provider_scope,
         )?;
         // The fixed point recomputes value-shaped `let` bindings only.
         // Resource handles, Ref-typed module arguments, and structural aliases
@@ -2583,6 +2600,7 @@ pub(crate) fn parse_directory_files_located_from_root(
             &final_seeds,
             &directory_functions,
             true,
+            provider_scope,
         )
         .map_err(|error| LocatedParseError::in_input_file(path, error))?;
         record_parsed_file_source_metadata(&mut parsed, path, display_root);
@@ -2727,6 +2745,7 @@ fn parse_local_variable_union(
     seeds: &[parser::BindingSeed<'_>],
     local_variables_by_file: &[HashSet<String>],
     user_functions: &parser::FunctionParseScope,
+    provider_scope: crate::validation::provider_secrets::ProviderDeclarationScope,
 ) -> Result<DirectorySeedState, LocatedParseError> {
     let mut variables = IndexMap::new();
     let mut metadata = crate::parser::ParserSeedMetadata::default();
@@ -2738,6 +2757,7 @@ fn parse_local_variable_union(
             seeds,
             user_functions,
             false,
+            provider_scope,
         )
         .map_err(|error| LocatedParseError::in_input_file(path, error))?;
         parsed

@@ -9679,10 +9679,26 @@ impl fmt::Display for EnumBaseMemberLayerError {
 }
 impl std::error::Error for EnumBaseMemberLayerError {}
 
+/// Environment-backed provider secrets must have a String type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecretConfigAttributeTypeError;
+impl SecretConfigAttributeTypeError {
+    fn message(self) -> &'static str {
+        "secret configuration attributes must have type String"
+    }
+}
+impl fmt::Display for SecretConfigAttributeTypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+impl std::error::Error for SecretConfigAttributeTypeError {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SchemaDefinitionMessage {
     Text(DiagnosticText),
     EnumBaseMemberLayer(EnumBaseMemberLayerError),
+    SecretConfigAttributeType(SecretConfigAttributeTypeError),
 }
 
 impl SchemaDefinitionMessage {
@@ -9690,12 +9706,13 @@ impl SchemaDefinitionMessage {
         match self {
             Self::Text(text) => text.as_str(),
             Self::EnumBaseMemberLayer(error) => error.message(),
+            Self::SecretConfigAttributeType(error) => error.message(),
         }
     }
     fn enum_base_member_error(&self) -> Option<&EnumBaseMemberLayerError> {
         match self {
             Self::EnumBaseMemberLayer(error) => Some(error),
-            Self::Text(_) => None,
+            Self::Text(_) | Self::SecretConfigAttributeType(_) => None,
         }
     }
 }
@@ -9814,6 +9831,24 @@ pub struct ConfigSchemaValidationError {
 }
 
 impl ConfigSchemaValidationError {
+    pub fn secret_type_errors(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &SchemaValidationIssueLocation,
+            &SecretConfigAttributeTypeError,
+        ),
+    > {
+        self.issues.iter().filter_map(|issue| match &issue.message {
+            SchemaDefinitionMessage::SecretConfigAttributeType(error) => {
+                Some((&issue.location, error))
+            }
+            SchemaDefinitionMessage::Text(_) | SchemaDefinitionMessage::EnumBaseMemberLayer(_) => {
+                None
+            }
+        })
+    }
+
     pub fn enum_base_member_errors(
         &self,
     ) -> impl Iterator<Item = (&SchemaValidationIssueLocation, &EnumBaseMemberLayerError)> {
@@ -10922,6 +10957,64 @@ mod config_secrecy_tests {
     use super::*;
 
     #[test]
+    fn secret_config_schema_rejects_non_string_types() {
+        for requirement in [SecretRequirement::Required, SecretRequirement::Optional] {
+            let error = ValidatedConfigSchema::builder()
+                .secret_attribute("port", AttributeType::int(), requirement)
+                .build()
+                .expect_err("env-backed secret attributes must be String");
+            assert_eq!(
+                error.issues().collect::<Vec<_>>(),
+                vec![(
+                    "port",
+                    "secret configuration attributes must have type String"
+                )]
+            );
+            let typed = error.secret_type_errors().collect::<Vec<_>>();
+            assert_eq!(typed.len(), 1);
+            assert_eq!(typed[0].0.attribute_path(), Some("port"));
+            assert_eq!(*typed[0].1, SecretConfigAttributeTypeError);
+        }
+    }
+
+    #[test]
+    fn protocol_decode_rejects_non_string_secret_config() {
+        use carina_provider_protocol::types as protocol;
+        let wire = BTreeMap::from([(
+            "port".into(),
+            protocol::ConfigAttribute {
+                attr_type: crate::protocol_convert::attribute_type_to_protocol(
+                    &AttributeType::int()
+                        .compile_patterns(
+                            SchemaValidationIssueLocation::Attribute("port".into()),
+                            &mut vec![],
+                        )
+                        .unwrap(),
+                )
+                .unwrap(),
+                secrecy: protocol::ConfigSecrecy::Secret(protocol::SecretRequirement::Required),
+            },
+        )]);
+        let error = crate::protocol_convert::protocol_to_config_schema(wire)
+            .expect_err("protocol config admission must reject a non-String secret");
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<ConfigSchemaValidationError>()
+            .expect("typed config schema error");
+        assert_eq!(
+            source.issues().collect::<Vec<_>>(),
+            vec![(
+                "port",
+                "secret configuration attributes must have type String"
+            )]
+        );
+        let typed = source.secret_type_errors().collect::<Vec<_>>();
+        assert_eq!(typed.len(), 1);
+        assert_eq!(typed[0].0.attribute_path(), Some("port"));
+        assert_eq!(*typed[0].1, SecretConfigAttributeTypeError);
+    }
+
+    #[test]
     fn public_config_authoring_remains_public() {
         let schema = ValidatedConfigSchema::validate(BTreeMap::from([(
             "region".into(),
@@ -11021,6 +11114,21 @@ impl ValidatedConfigSchema {
             .map(|(name, attr)| (name.clone(), attr.attr_type.clone()))
             .collect();
         let mut issues = config_definition_issues(&types);
+        for (name, attribute) in &attributes {
+            if matches!(attribute.secrecy, ConfigSecrecy::Secret(_))
+                && !matches!(attribute.attr_type.raw_shape(), RawShape::String { .. })
+            {
+                issues.push(SchemaDefinitionIssue {
+                    input_rule_error: None,
+                    pattern_error: None,
+                    location: SchemaValidationIssueLocation::Attribute(name.clone().into()),
+                    path: name.clone().into(),
+                    message: SchemaDefinitionMessage::SecretConfigAttributeType(
+                        SecretConfigAttributeTypeError,
+                    ),
+                });
+            }
+        }
         let attribute_types = compile_schema::compile_all(attributes, |(name, attribute)| {
             let ConfigAttribute { attr_type, secrecy } = attribute;
             attr_type

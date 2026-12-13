@@ -5208,7 +5208,7 @@ impl SourceSpan {
             Rule::removed_block => "removed",
             Rule::import_state_block => "import",
             Rule::let_binding => "let",
-            Rule::provider_block => {
+            Rule::provider_block | Rule::provider_expr => {
                 let name = pair.clone().into_inner().next().expect("provider name");
                 return Self::from_preprocessed_range(
                     pair.as_span().start(),
@@ -6034,12 +6034,16 @@ impl ProviderLoadingConfig {
 /// Provider configuration
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(bound(
-    serialize = "P: ValueKind + serde::Serialize, B: serde::Serialize",
-    deserialize = "P: ValueKind + serde::Deserialize<'de>, B: serde::Deserialize<'de>"
+    serialize = "P: ValueKind + serde::Serialize, B: serde::Serialize, V: serde::Serialize",
+    deserialize = "P: ValueKind + serde::Deserialize<'de>, B: serde::Deserialize<'de>, V: serde::Deserialize<'de>"
 ))]
-pub struct ProviderConfig<P: ValueKind = NoPlaceholder, B: BindingAddress = RelativeBindingName> {
+pub struct ProviderConfig<
+    P: ValueKind = NoPlaceholder,
+    B: BindingAddress = RelativeBindingName,
+    V = super::ProviderConfigValue<P, B>,
+> {
     pub name: String,
-    pub attributes: super::ConfigurationAttributes<super::ProviderConfigValue<P, B>>,
+    pub attributes: super::ConfigurationAttributes<V>,
     /// Default tags to apply to all resources that support tags.
     /// Extracted from `default_tags = { ... }` in the provider block.
     #[serde(
@@ -6121,7 +6125,9 @@ impl<P: ValueKind, B: BindingAddress> ProviderConfig<P, B> {
             binding: binding.clone(),
         })
     }
+}
 
+impl<P: ValueKind, B: BindingAddress, V> ProviderConfig<P, B, V> {
     /// Whether this entry is the kind's default instance.
     ///
     /// Default instances come from top-level `provider <kind> { ... }`
@@ -8765,6 +8771,9 @@ where
         } = provider;
         let _provider_metadata = (source, version, revision, binding);
         for (attribute, value) in attributes {
+            let super::ProviderConfigValue::Resolved(value) = value else {
+                continue;
+            };
             value.collect_leftover_placeholders(
                 LeftoverPlaceholderContext::ProviderAttribute {
                     provider: name.clone(),

@@ -1,6 +1,6 @@
 //! Syntax-only provider secret admission and value-free resolution errors.
 use crate::parser::{DeclarationLocation, Located, Rule};
-use crate::resource::{AbsoluteBindingAddress, NoPlaceholder, SecretPayload};
+use crate::resource::{AbsoluteBindingAddress, NoPlaceholder, ProviderEnvSecret, SecretPayload};
 use pest::iterators::Pair;
 
 /// Permission to resolve only the direct literal env call checked at its slot.
@@ -23,8 +23,10 @@ impl AuthoredProviderSecret {
         provider: &str,
         attribute: &str,
         environment: &crate::EnvironmentSnapshot,
-    ) -> Result<SecretPayload<NoPlaceholder, AbsoluteBindingAddress>, ProviderSecretResolutionError>
-    {
+    ) -> Result<
+        ProviderEnvSecret<NoPlaceholder, AbsoluteBindingAddress>,
+        ProviderSecretResolutionError,
+    > {
         let value = environment
             .get(&self.variable)
             .and_then(|value| value.to_str())
@@ -202,66 +204,152 @@ pub(crate) fn classify(
     Ok(AuthoredProviderSecret { variable })
 }
 
-pub(crate) fn check(
-    expression: Pair<'_, Rule>,
-    provider: &str,
-    attribute: &str,
-    location: DeclarationLocation,
-) -> Result<AuthoredProviderSecret, Located<ProviderSecretDiagnostic>> {
-    classify(expression)
-        .map_err(|reason| Located::new(location, reason.diagnostic(provider, attribute)))
+/// Ownership is established from a complete directory before provider values are lowered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProviderDeclarationScope {
+    Root,
+    Module,
+    Unclassified,
+}
+impl ProviderDeclarationScope {
+    pub(crate) fn for_syntax<B: crate::resource::BindingAddress>(
+        syntax: &crate::parser::SyntaxInventory<B>,
+    ) -> Self {
+        if syntax.declarations().iter().any(|declaration| {
+            matches!(
+                declaration.kind(),
+                crate::config_loader::DeclarationKind::Argument
+                    | crate::config_loader::DeclarationKind::ModuleAttribute
+            )
+        }) {
+            Self::Module
+        } else {
+            Self::Root
+        }
+    }
 }
 
-/// Bind schema secrecy to the syntax retained by the directory parser. No
-/// projections, bindings, function bodies or environment values are inspected.
+pub(crate) enum CheckedProviderAttribute<'a> {
+    Public,
+    Authored(&'a AuthoredProviderSecret),
+    Unjudged,
+}
+
+pub(crate) struct CheckedProviderDeclaration {
+    name: String,
+    binding: Option<String>,
+    scope: ProviderDeclarationScope,
+    secrets: Vec<(crate::parser::AttributeKey, Option<AuthoredProviderSecret>)>,
+}
+impl CheckedProviderDeclaration {
+    pub(crate) fn scope(&self) -> ProviderDeclarationScope {
+        self.scope
+    }
+    pub(crate) fn attribute(
+        &self,
+        key: &crate::parser::AttributeKey,
+    ) -> CheckedProviderAttribute<'_> {
+        if self.scope == ProviderDeclarationScope::Module {
+            return CheckedProviderAttribute::Unjudged;
+        }
+        match self.secrets.iter().find(|(name, _)| name == key) {
+            Some((_, Some(recipe))) => CheckedProviderAttribute::Authored(recipe),
+            Some((_, None)) => CheckedProviderAttribute::Unjudged,
+            None => CheckedProviderAttribute::Public,
+        }
+    }
+}
+
+/// The sole schema/form/requiredness judgement. It never follows a value.
+pub(crate) fn judge_declaration(
+    declaration: &crate::parser::Located<crate::parser::elements::ProviderDeclaration>,
+    context: &crate::parser::ProviderContext,
+    positions: &crate::validation::secret_uses::SecretUseReport,
+) -> Result<CheckedProviderDeclaration, crate::parser::ParseError> {
+    use crate::parser::{ParseError, ParseErrorLeaf};
+    use crate::schema::{ConfigSecrecy, SecretRequirement};
+    let mut checked = CheckedProviderDeclaration {
+        name: declaration.name.clone(),
+        binding: declaration.binding.clone(),
+        scope: declaration.scope,
+        secrets: Vec::new(),
+    };
+    if declaration.scope == ProviderDeclarationScope::Module {
+        return Ok(checked);
+    }
+    let Some(schema) = context.provider_config_schemas.get(&declaration.name) else {
+        return Ok(checked);
+    };
+    for (name, attribute) in schema.parts() {
+        let ConfigSecrecy::Secret(requirement) = attribute.secrecy() else {
+            continue;
+        };
+        let authored = declaration
+            .attributes
+            .iter()
+            .find(|attribute| attribute.key.matches(name));
+        match declaration.scope {
+            ProviderDeclarationScope::Unclassified => {
+                if let Some(authored) = authored {
+                    checked.secrets.push((authored.key.clone(), None));
+                }
+            }
+            ProviderDeclarationScope::Root => {
+                if let Some(authored) = authored {
+                    let position = positions.within(&authored.value_location);
+                    if !position.findings().is_empty() {
+                        return Err(ParseError::Leaf(ParseErrorLeaf::ProtectedFile(Box::new(
+                            crate::parser::ProtectedParseFailure::secret_positions(position),
+                        ))));
+                    }
+                    let recipe = authored.secret_recipe.as_ref().map_err(|reason| {
+                        ParseError::Leaf(ParseErrorLeaf::ProviderSecret(Box::new(
+                            ProviderSecretFinding::new(
+                                authored.value_location.clone(),
+                                reason.diagnostic(&declaration.name, name),
+                            ),
+                        )))
+                    })?;
+                    checked
+                        .secrets
+                        .push((authored.key.clone(), Some(recipe.clone())));
+                } else if requirement == SecretRequirement::Required {
+                    return Err(ParseError::Leaf(ParseErrorLeaf::ProviderSecret(Box::new(
+                        ProviderSecretFinding::new(
+                            declaration.secret_location.clone(),
+                            ProviderSecretDiagnostic::Missing {
+                                provider: declaration.name.clone(),
+                                attribute: name.clone(),
+                            },
+                        ),
+                    ))));
+                }
+            }
+            ProviderDeclarationScope::Module => {
+                unreachable!("module declarations are not provider configuration")
+            }
+        }
+    }
+    Ok(checked)
+}
+
+fn judge_inventory<B: crate::resource::BindingAddress>(
+    syntax: &crate::parser::SyntaxInventory<B>,
+    context: &crate::parser::ProviderContext,
+) -> Result<Vec<CheckedProviderDeclaration>, crate::parser::ParseError> {
+    let positions = syntax.judge_failed_parse();
+    syntax
+        .provider_declarations()
+        .iter()
+        .map(|declaration| judge_declaration(declaration, context, &positions))
+        .collect()
+}
+
 pub(crate) fn check_inventory<B: crate::resource::BindingAddress>(
     syntax: &crate::parser::SyntaxInventory<B>,
     context: &crate::parser::ProviderContext,
 ) -> Result<(), crate::parser::ParseError> {
-    use crate::parser::{ParseError, ParseErrorLeaf};
-    use crate::schema::{ConfigSecrecy, SecretRequirement};
-    let positions = syntax.judge_failed_parse();
-    for declaration in syntax.provider_declarations() {
-        let Some(schema) = context.provider_config_schemas.get(&declaration.name) else {
-            continue;
-        };
-        for (name, attribute) in schema.parts() {
-            let ConfigSecrecy::Secret(requirement) = attribute.secrecy() else {
-                continue;
-            };
-            if let Some(authored) = declaration
-                .attributes
-                .iter()
-                .find(|attribute| attribute.key.matches(name))
-            {
-                let position = positions.within(&authored.value_location);
-                if !position.findings().is_empty() {
-                    return Err(ParseError::Leaf(ParseErrorLeaf::ProtectedFile(Box::new(
-                        crate::parser::ProtectedParseFailure::secret_positions(position),
-                    ))));
-                }
-                authored.secret_recipe.as_ref().map_err(|reason| {
-                    ParseError::Leaf(ParseErrorLeaf::ProviderSecret(Box::new(
-                        ProviderSecretFinding::new(
-                            authored.value_location.clone(),
-                            reason.diagnostic(&declaration.name, name),
-                        ),
-                    )))
-                })?;
-            } else if requirement == SecretRequirement::Required {
-                return Err(ParseError::Leaf(ParseErrorLeaf::ProviderSecret(Box::new(
-                    ProviderSecretFinding::new(
-                        declaration.secret_location.clone(),
-                        ProviderSecretDiagnostic::Missing {
-                            provider: declaration.name.clone(),
-                            attribute: name.clone(),
-                        },
-                    ),
-                ))));
-            }
-        }
-    }
-    Ok(())
+    judge_inventory(syntax, context).map(|_| ())
 }
 
 pub(crate) fn admit_sources<P: crate::resource::ValueKind, B: crate::resource::BindingAddress>(
@@ -269,50 +357,30 @@ pub(crate) fn admit_sources<P: crate::resource::ValueKind, B: crate::resource::B
     syntax: &crate::parser::SyntaxInventory<B>,
     context: &crate::parser::ProviderContext,
 ) -> Result<(), crate::parser::ParseError> {
-    check_inventory(syntax, context)?;
-    use crate::schema::{ConfigSecrecy, SecretRequirement};
+    let checked = judge_inventory(syntax, context)?;
+    for declaration in &checked {
+        if declaration.scope == ProviderDeclarationScope::Unclassified {
+            return Err(crate::parser::ParseError::Leaf(
+                crate::parser::ParseErrorLeaf::InvalidExpression {
+                    line: 1,
+                    message:
+                        "provider configuration requires directory ownership before resolution"
+                            .into(),
+                },
+            ));
+        }
+    }
     for provider in providers {
-        let Some(schema) = context.provider_config_schemas.get(&provider.name) else {
-            continue;
-        };
-        let Some(declaration) = syntax.provider_declarations().iter().find(|declaration| {
+        if let Some(declaration) = checked.iter().find(|declaration| {
             declaration.name == provider.name && declaration.binding == provider.binding
-        }) else {
-            continue;
-        };
-        for (name, attribute) in schema.parts() {
-            let ConfigSecrecy::Secret(requirement) = attribute.secrecy() else {
-                continue;
-            };
-            if let Some(authored) = declaration
-                .attributes
-                .iter()
-                .find(|attribute| attribute.key.matches(name))
-            {
-                let recipe = authored.secret_recipe.as_ref().map_err(|reason| {
-                    crate::parser::ParseError::Leaf(crate::parser::ParseErrorLeaf::ProviderSecret(
-                        Box::new(ProviderSecretFinding::new(
-                            authored.value_location.clone(),
-                            reason.diagnostic(&provider.name, name),
-                        )),
-                    ))
-                })?;
-                provider.attributes.insert(
-                    authored.key.clone(),
-                    crate::parser::ProviderConfigValue::authored(recipe.clone()),
-                );
-            } else if requirement == SecretRequirement::Required {
-                return Err(crate::parser::ParseError::Leaf(
-                    crate::parser::ParseErrorLeaf::ProviderSecret(Box::new(
-                        ProviderSecretFinding::new(
-                            declaration.secret_location.clone(),
-                            ProviderSecretDiagnostic::Missing {
-                                provider: provider.name.clone(),
-                                attribute: name.clone(),
-                            },
-                        ),
-                    )),
-                ));
+        }) {
+            for (key, recipe) in &declaration.secrets {
+                if let Some(recipe) = recipe {
+                    provider.attributes.insert(
+                        key.clone(),
+                        crate::parser::ProviderConfigValue::authored(recipe.clone()),
+                    );
+                }
             }
         }
     }

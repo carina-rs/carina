@@ -421,3 +421,123 @@ fn module_provider_rejection_is_unchanged() {
     assert!(!output.status.success());
     assert!(text(&output).contains("provider blocks are not allowed inside modules. Define providers at the root configuration level."), "{}", text(&output));
 }
+
+fn module_secret_form_keeps_module_error(case: &str, args: &[&str]) {
+    let fixture = Fixture::new(case);
+    let output = fixture.run(args, Some(TOKEN));
+    let text = text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("provider blocks are not allowed inside modules. Define providers at the root configuration level."), "{text}");
+    assert!(!text.contains("provider-secret-missing"), "{text}");
+    assert!(!text.contains("provider-secret-form"), "{text}");
+}
+
+#[test]
+fn module_missing_secret_plan_keeps_module_error() {
+    module_secret_form_keeps_module_error("module_missing_secret", &["plan", "."]);
+}
+#[test]
+fn module_literal_secret_plan_keeps_module_error() {
+    module_secret_form_keeps_module_error("module_literal_secret", &["plan", "."]);
+}
+#[test]
+fn module_missing_secret_destroy_keeps_module_error() {
+    module_secret_form_keeps_module_error(
+        "module_missing_secret",
+        &["destroy", ".", "--auto-approve"],
+    );
+}
+#[test]
+fn module_literal_secret_destroy_keeps_module_error() {
+    module_secret_form_keeps_module_error(
+        "module_literal_secret",
+        &["destroy", ".", "--auto-approve"],
+    );
+}
+#[test]
+fn module_missing_secret_refresh_keeps_module_error() {
+    module_secret_form_keeps_module_error("module_missing_secret", &["state", "refresh", "."]);
+}
+#[test]
+fn module_literal_secret_refresh_keeps_module_error() {
+    module_secret_form_keeps_module_error("module_literal_secret", &["state", "refresh", "."]);
+}
+
+#[test]
+fn module_missing_secret_validate_keeps_module_error() {
+    module_secret_form_keeps_module_error("module_missing_secret", &["validate", "."]);
+}
+#[test]
+fn module_literal_secret_validate_keeps_module_error() {
+    module_secret_form_keeps_module_error("module_literal_secret", &["validate", "."]);
+}
+#[test]
+fn module_missing_secret_apply_keeps_module_error() {
+    module_secret_form_keeps_module_error(
+        "module_missing_secret",
+        &["apply", ".", "--auto-approve"],
+    );
+}
+#[test]
+fn module_literal_secret_apply_keeps_module_error() {
+    module_secret_form_keeps_module_error(
+        "module_literal_secret",
+        &["apply", ".", "--auto-approve"],
+    );
+}
+
+#[test]
+fn module_secret_forms_keep_cli_lsp_module_diagnostics() {
+    use std::sync::Arc;
+    use tower_lsp::lsp_types::DiagnosticSeverity;
+    for case in ["module_missing_secret", "module_literal_secret"] {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/provider_secrets")
+            .join(case);
+        let cli = carina_cli::commands::validate::validate_diagnostics_with_factories(
+            &ResolvedPath::new(&root).unwrap(),
+            carina_cli::wiring::LoadedProviderFactory::for_test(vec![Box::new(
+                schema_fixture::Factory,
+            )]),
+            Default::default(),
+        );
+        let errors = cli.json["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{case}: {}", cli.json);
+        assert_eq!(
+            errors[0]["message"],
+            "child: provider blocks are not allowed inside modules. Define providers at the root configuration level."
+        );
+        assert!(errors[0]["code"].is_null(), "{case}: {}", cli.json);
+        let snapshot = Arc::new(schema_fixture::snapshot());
+        let engine = carina_lsp::diagnostics::DiagnosticEngine::new(
+            Arc::clone(&snapshot),
+            vec!["acme".into()],
+        );
+        let file = ResolvedPath::new(root.join("child/providers.crn")).unwrap();
+        let path = file.source_label();
+        let document = carina_lsp::document::Document::new_with_path(
+            file.read_to_string().unwrap(),
+            path.clone(),
+            Arc::new(snapshot.provider_context().as_provider_context().clone()),
+        );
+        let all = engine.analyze(&document, Some(&path));
+        let errors: Vec<_> = all
+            .iter()
+            .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+            .collect();
+        assert_eq!(errors.len(), 1, "{case}: {all:?}");
+        assert_eq!(
+            errors[0].message,
+            "provider blocks are not allowed inside modules. Define providers at the root configuration level."
+        );
+        assert!(errors[0].code.is_none(), "{case}: {all:?}");
+        assert_eq!(
+            errors[0].range.start,
+            tower_lsp::lsp_types::Position::new(0, 0)
+        );
+        assert_eq!(
+            errors[0].range.end,
+            tower_lsp::lsp_types::Position::new(0, "provider acme".len() as u32)
+        );
+    }
+}

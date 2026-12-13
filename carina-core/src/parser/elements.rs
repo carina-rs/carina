@@ -961,6 +961,7 @@ impl std::hash::Hash for ReferenceProvenance {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProviderDeclaration {
+    pub(crate) scope: crate::validation::provider_secrets::ProviderDeclarationScope,
     pub(crate) name: String,
     pub(crate) binding: Option<String>,
     pub(crate) attributes: Vec<ProviderAttributeLocations>,
@@ -991,7 +992,7 @@ pub(crate) struct ProviderAttributeLocations {
     >,
 }
 
-fn provider_declaration(
+pub(in crate::parser) fn provider_declaration(
     pair: Pair<'_, Rule>,
     binding: Option<String>,
     file: &PreprocessedFile,
@@ -1016,6 +1017,7 @@ fn provider_declaration(
     Located::new(
         DeclarationLocation::from_pair(&name, file, source),
         ProviderDeclaration {
+            scope: crate::validation::provider_secrets::ProviderDeclarationScope::Unclassified,
             name: name.as_str().to_string(),
             binding,
             attributes,
@@ -1111,8 +1113,53 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
             .collect();
         self.expressions.attach_binding_projections(&values);
     }
+    pub(crate) fn classify_provider_scope(
+        &mut self,
+        scope: crate::validation::provider_secrets::ProviderDeclarationScope,
+    ) {
+        for declaration in &mut self.providers {
+            declaration.detail_mut().scope = scope;
+        }
+    }
     pub(crate) fn provider_declarations(&self) -> &[Located<ProviderDeclaration>] {
         &self.providers
+    }
+    /// Source-only configuration slots have syntax, but no expression value to infer.
+    pub(crate) fn provider_source_locations<P: crate::resource::ValueKind>(
+        &self,
+        providers: &[super::ProviderConfig<P, B>],
+    ) -> Vec<&DeclarationLocation> {
+        let mut locations = Vec::new();
+        for (index, provider) in providers.iter().enumerate() {
+            let occurrence = providers[..index]
+                .iter()
+                .filter(|other| other.name == provider.name && other.binding == provider.binding)
+                .count();
+            let Some(declaration) = self
+                .providers
+                .iter()
+                .filter(|record| record.name == provider.name && record.binding == provider.binding)
+                .nth(occurrence)
+            else {
+                continue;
+            };
+            for (key, value) in &provider.attributes {
+                match value {
+                    super::ProviderConfigValue::Resolved(_) => continue,
+                    super::ProviderConfigValue::Authored(_)
+                    | super::ProviderConfigValue::Saved(_)
+                    | super::ProviderConfigValue::Unjudged => {}
+                }
+                if let Some(attribute) = declaration
+                    .attributes
+                    .iter()
+                    .find(|attribute| attribute.key == *key)
+                {
+                    locations.push(&attribute.value_location);
+                }
+            }
+        }
+        locations
     }
     pub fn configuration_blocks(&self) -> &[Located<ConfigurationBlock>] {
         &self.configuration_blocks

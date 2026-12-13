@@ -3759,7 +3759,12 @@ pub fn check_file_integer_arithmetic_values<
         for value in provider
             .attributes
             .values()
-            .map(|value| value.as_value())
+            .filter_map(|value| match value {
+                crate::parser::ProviderConfigValue::Resolved(value) => Some(value.as_value()),
+                crate::parser::ProviderConfigValue::Authored(_)
+                | crate::parser::ProviderConfigValue::Saved(_)
+                | crate::parser::ProviderConfigValue::Unjudged => None,
+            })
             .chain(provider.default_tags.values().map(|value| value.as_value()))
             .chain(
                 provider
@@ -5055,7 +5060,12 @@ fn validate_user_function_ref_types_inner<
         for value in provider
             .attributes
             .values()
-            .map(|value| value.as_value())
+            .filter_map(|value| match value {
+                crate::parser::ProviderConfigValue::Resolved(value) => Some(value.as_value()),
+                crate::parser::ProviderConfigValue::Authored(_)
+                | crate::parser::ProviderConfigValue::Saved(_)
+                | crate::parser::ProviderConfigValue::Unjudged => None,
+            })
             .chain(provider.default_tags.values().map(|value| value.as_value()))
             .chain(
                 provider

@@ -28,6 +28,8 @@ use thiserror::Error;
 
 type RuntimeValue = GenericValue<NoPlaceholder, AbsoluteBindingAddress>;
 type RuntimeProviderConfig = ProviderConfig<NoPlaceholder, AbsoluteBindingAddress>;
+type ExecutableProviderConfig =
+    ProviderConfig<NoPlaceholder, AbsoluteBindingAddress, super::ResolvedProviderConfigValue>;
 
 type S<B> = GenericValue<ParserPlaceholder, B>;
 type V<P, B> = GenericValue<P, B>;
@@ -143,7 +145,7 @@ pub trait ProviderConfiguration:
     provider_configuration_sealed::Configuration + Send + Sync
 {
     fn name(&self) -> &str;
-    fn attributes(&self) -> &super::ConfigurationAttributes<super::ProviderConfigValue>;
+    fn attributes(&self) -> &super::ConfigurationAttributes<super::ResolvedProviderConfigValue>;
     fn source(&self) -> Option<&crate::provider_source::ProviderSource>;
     fn binding(&self) -> Option<&str>;
     fn is_default(&self) -> bool {
@@ -277,12 +279,45 @@ impl ProviderAttributeBindingPhase for AbsoluteBindingAddress {
 /// only when no block of the requested provider kind is declared.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedProviderConfig {
-    config: RuntimeProviderConfig,
+    config: ExecutableProviderConfig,
 }
 
 impl ResolvedProviderConfig {
-    fn from_resolved(config: RuntimeProviderConfig) -> Self {
-        Self { config }
+    fn from_resolved(config: RuntimeProviderConfig) -> Result<Self, ProviderConfigInvariantError> {
+        let ProviderConfig {
+            name,
+            attributes,
+            default_tags,
+            source,
+            version,
+            revision,
+            unresolved_attributes,
+            binding,
+        } = config;
+        let attributes = attributes
+            .into_iter()
+            .map(|(key, value)| {
+                value
+                    .into_resolved()
+                    .map(|value| (key.clone(), value))
+                    .map_err(|_| ProviderConfigInvariantError::UnresolvedSecret {
+                        provider: name.clone(),
+                        attribute: key,
+                    })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            config: ProviderConfig {
+                name,
+                attributes,
+                default_tags,
+                source,
+                version,
+                revision,
+                unresolved_attributes,
+                binding,
+            },
+        })
     }
 
     fn implicit(name: impl Into<String>) -> Self {
@@ -304,7 +339,9 @@ impl ResolvedProviderConfig {
         &self.config.name
     }
 
-    pub fn attributes(&self) -> &super::ConfigurationAttributes<super::ProviderConfigValue> {
+    pub fn attributes(
+        &self,
+    ) -> &super::ConfigurationAttributes<super::ResolvedProviderConfigValue> {
         &self.config.attributes
     }
 
@@ -323,7 +360,7 @@ impl ResolvedProviderConfig {
     /// Borrow the serializable parser representation for metadata consumers.
     ///
     /// Provider-construction APIs intentionally do not accept this raw type.
-    pub fn as_provider_config(&self) -> &RuntimeProviderConfig {
+    pub fn as_provider_config(&self) -> &ExecutableProviderConfig {
         &self.config
     }
 }
@@ -333,7 +370,7 @@ impl ProviderConfiguration for ResolvedProviderConfig {
     fn name(&self) -> &str {
         self.name()
     }
-    fn attributes(&self) -> &super::ConfigurationAttributes<super::ProviderConfigValue> {
+    fn attributes(&self) -> &super::ConfigurationAttributes<super::ResolvedProviderConfigValue> {
         self.attributes()
     }
     fn source(&self) -> Option<&crate::provider_source::ProviderSource> {
@@ -373,7 +410,7 @@ impl ResolvedProviderConfigs {
             .iter()
             .cloned()
             .map(ResolvedProviderConfig::from_resolved)
-            .collect();
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             configs: resolved,
             provider_configs: configs,
@@ -463,7 +500,7 @@ impl PlanProviderConfigurations for ResolvedProviderConfigs {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadOnlyProviderConfig {
     name: String,
-    attributes: super::ConfigurationAttributes<super::ProviderConfigValue>,
+    attributes: super::ConfigurationAttributes<super::ResolvedProviderConfigValue>,
     source: Option<crate::provider_source::ProviderSource>,
     binding: Option<String>,
 }
@@ -483,7 +520,7 @@ impl ProviderConfiguration for ReadOnlyProviderConfig {
     fn name(&self) -> &str {
         &self.name
     }
-    fn attributes(&self) -> &super::ConfigurationAttributes<super::ProviderConfigValue> {
+    fn attributes(&self) -> &super::ConfigurationAttributes<super::ResolvedProviderConfigValue> {
         &self.attributes
     }
     fn source(&self) -> Option<&crate::provider_source::ProviderSource> {
@@ -605,8 +642,14 @@ impl<P: crate::resource::PlanValueKind> SavedProviderConfigs<P> {
 
     pub fn contains_redacted_secret(&self) -> bool {
         self.0.iter().any(|config| {
-            config.attributes.values().any(|value| {
-                value.is_saved_secret() || crate::value::contains_redacted_secret(value)
+            config.attributes.values().any(|value| match value {
+                super::ProviderConfigValue::Resolved(value) => {
+                    crate::value::contains_redacted_secret(value)
+                }
+                super::ProviderConfigValue::Saved(_) => true,
+                super::ProviderConfigValue::Authored(_) | super::ProviderConfigValue::Unjudged => {
+                    false
+                }
             }) || config
                 .default_tags
                 .values()
@@ -1172,15 +1215,20 @@ impl ResolvedProviderConfigs {
         let mut errors = Vec::new();
         for provider in configs {
             for (attribute, value) in &provider.attributes {
-                if !value.is_resolved() {
-                    errors.push(ProviderConfigInvariantError::UnresolvedSecret {
-                        provider: provider.name.clone(),
-                        attribute: attribute.clone(),
-                    });
-                    continue;
-                }
-                if let Err(error) = Self::check_value(&provider.name, attribute, value) {
-                    errors.push(error);
+                match value {
+                    super::ProviderConfigValue::Resolved(value) => {
+                        if let Err(error) = Self::check_value(&provider.name, attribute, value) {
+                            errors.push(error);
+                        }
+                    }
+                    super::ProviderConfigValue::Authored(_)
+                    | super::ProviderConfigValue::Saved(_)
+                    | super::ProviderConfigValue::Unjudged => {
+                        errors.push(ProviderConfigInvariantError::UnresolvedSecret {
+                            provider: provider.name.clone(),
+                            attribute: attribute.clone(),
+                        })
+                    }
                 }
             }
             for (key, value) in &provider.default_tags {
@@ -2404,7 +2452,9 @@ fn accumulate_undefined_reference_errors(
     }
     for provider in &parsed.providers {
         for value in provider.attributes.values() {
-            check(value);
+            if let super::ProviderConfigValue::Resolved(value) = value {
+                check(value);
+            }
         }
         for value in provider.unresolved_attributes.values() {
             check(value);
@@ -3567,16 +3617,28 @@ impl ProviderAttributeBindings {
         attributes
             .iter()
             .map(|(key, value)| {
-                let value = if let Some(recipe) = value.recipe() {
-                    super::ProviderConfigValue::secret(recipe.resolve(
-                        provider,
-                        &key.to_string(),
-                        &session.catalog().environment,
-                    )?)
-                } else if let Some(public) = value.as_public() {
-                    super::ProviderConfigValue::public(self.resolve(public, session)?)
-                } else {
-                    value.clone()
+                let value = match value {
+                    super::ProviderConfigValue::Authored(recipe) => {
+                        super::ProviderConfigValue::secret(recipe.resolve(
+                            provider,
+                            &key.to_string(),
+                            &session.catalog().environment,
+                        )?)
+                    }
+                    super::ProviderConfigValue::Resolved(resolved) => {
+                        if let Some(public) = resolved.as_public() {
+                            super::ProviderConfigValue::public(self.resolve(public, session)?)
+                        } else {
+                            value.clone()
+                        }
+                    }
+                    super::ProviderConfigValue::Saved(_) | super::ProviderConfigValue::Unjudged => {
+                        return Err(ProviderConfigInvariantError::UnresolvedSecret {
+                            provider: provider.into(),
+                            attribute: key.clone(),
+                        }
+                        .into());
+                    }
                 };
                 Ok((key.clone(), value))
             })
@@ -3667,7 +3729,19 @@ impl ReadOnlyProviderConfigs {
             session.catalog(),
         )?;
         for provider in &checked {
-            let attributes = bindings.attributes(&provider.name, &provider.attributes, session)?;
+            let attributes = bindings
+                .attributes(&provider.name, &provider.attributes, session)?
+                .into_iter()
+                .map(|(key, value)| {
+                    value
+                        .into_resolved()
+                        .map(|value| (key.clone(), value))
+                        .map_err(|_| ProviderConfigInvariantError::UnresolvedSecret {
+                            provider: provider.name.clone(),
+                            attribute: key,
+                        })
+                })
+                .collect::<Result<super::ConfigurationAttributes<_>, _>>()?;
             for (key, value) in &attributes {
                 if let Err(error) = ResolvedProviderConfigs::check_value(&provider.name, key, value)
                 {

@@ -2629,7 +2629,7 @@ async fn bootstrap_reloaded_snapshot_feeds_fresh_provider_resolution() {
         stale_inputs.configs().as_provider_configs()[0]
             .attributes
             .get("role_arn")
-            .map(|value| value.as_value()),
+            .map(|value| value.as_public().unwrap().as_value()),
         Some(&Value::Concrete(ConcreteValue::String(
             "arn:aws:iam::111111111111:role/old".into()
         )))

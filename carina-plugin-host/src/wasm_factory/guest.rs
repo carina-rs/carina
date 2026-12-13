@@ -7434,6 +7434,20 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn secret_config_non_string_decode_names_provider_and_attribute() {
+        let detail = wasm_convert::json_to_attribute_types(
+            r#"{"port":{"attr_type":{"type":"Int","identity_layer":{},"member_layer":{}},"secrecy":{"Secret":"Required"}}}"#,
+        ).expect_err("a non-String secret must fail config admission");
+        let error = provider_schema_decode_error("acme", "1.0.0", detail);
+        let text = error.to_string();
+        assert!(text.contains("provider 'acme' 1.0.0"), "{text}");
+        assert!(
+            text.contains("port: secret configuration attributes must have type String"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn pattern_diagnostics_are_rendered_once_in_provider_load_error() {
         let json = r#"{
                 "first":{"attr_type":{"type":"String", "identity_layer": {"pattern":{"regex":"(?=x)","mode":{"kind":"full"}}}, "member_layer": {}},"secrecy":"Public"},

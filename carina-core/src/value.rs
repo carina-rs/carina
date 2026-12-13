@@ -6733,14 +6733,14 @@ pub(crate) fn canonicalize_provider_config_attributes_with_types<
 > {
     let mut canonical = crate::parser::ConfigurationAttributes::with_capacity(attributes.len());
     for (attribute, value) in attributes {
-        if value.as_public().is_none() {
+        let Some(public) = value.as_public() else {
             canonical.insert(attribute.clone(), value.clone());
             continue;
-        }
+        };
         let value = match attribute.lookup(attr_types) {
             Some(attr_type) => canonicalize_provider_config_with_type_and_ancestry(
                 provider_name,
-                value.as_value().clone(),
+                public.as_value().clone(),
                 attr_type,
                 crate::schema::empty_defs_for_schema_walks(),
                 crate::schema::FieldAncestry::WRITABLE,
@@ -6751,14 +6751,14 @@ pub(crate) fn canonicalize_provider_config_attributes_with_types<
                 error: Box::new(error),
             })?,
             None => {
-                if let Some(error) = unresolved_enum_identifier_type_error_in(value) {
+                if let Some(error) = unresolved_enum_identifier_type_error_in(public) {
                     return Err(ProviderConfigCanonicalizationError {
                         provider: provider_name.to_string(),
                         attribute: attribute.clone(),
                         error: Box::new(error),
                     });
                 }
-                value.as_value().clone()
+                public.as_value().clone()
             }
         };
         canonical.insert(
@@ -10260,12 +10260,19 @@ mod tests {
         let api_values: Vec<_> = providers
             .as_slice()
             .iter()
-            .map(
-                |provider| match provider.attributes.get("region").unwrap().as_value() {
+            .map(|provider| {
+                match provider
+                    .attributes
+                    .get("region")
+                    .unwrap()
+                    .as_public()
+                    .unwrap()
+                    .as_value()
+                {
                     Value::Concrete(ConcreteValue::CanonicalEnum(c)) => c.api_value().to_string(),
                     other => panic!("expected CanonicalEnum, got {other:?}"),
-                },
-            )
+                }
+            })
             .collect();
         assert_eq!(api_values, ["ap-northeast-1", "ap-northeast-1"]);
     }
@@ -10302,7 +10309,7 @@ mod tests {
             let accepted = canonicalize("awscc", raw)
                 .unwrap_or_else(|error| panic!("{raw} must resolve: {error}"));
             assert!(matches!(
-                accepted.get("region").map(|value| value.as_value()),
+                accepted.get("region").map(|value| value.as_public().unwrap().as_value()),
                 Some(Value::Concrete(ConcreteValue::CanonicalEnum(value)))
                     if value.identity().provider.as_deref() == Some("aws")
                         && value.api_value() == "ap-northeast-1"
@@ -10350,7 +10357,7 @@ mod tests {
         let accepted = canonicalize("configured.compute.Instance.State.running")
             .expect("the configured provider qualifier may replace only the provider axis");
         assert!(matches!(
-            accepted.get("state").map(|value| value.as_value()),
+            accepted.get("state").map(|value| value.as_public().unwrap().as_value()),
             Some(Value::Concrete(ConcreteValue::CanonicalEnum(value)))
                 if value.identity().provider.as_deref() == Some("origin")
                     && value.identity().segments == ["compute", "Instance"]

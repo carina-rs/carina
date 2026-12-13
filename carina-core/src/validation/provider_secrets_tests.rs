@@ -228,10 +228,10 @@ fn resolve(
 
 #[test]
 fn provider_env_payload_rejected_by_public_admission() {
-    use crate::resource::{DeferredValue, PublicValue, SecretPayload, Value};
+    use crate::resource::{PublicValue, SecretPayload, Value};
     let payload =
         SecretPayload::from_provider_env("FOO_TOKEN".into(), "private-provider-token".into());
-    let value: Value = Value::Deferred(DeferredValue::Secret(payload));
+    let value: Value = payload.as_value().clone();
     assert!(PublicValue::admit(value).is_err());
 }
 

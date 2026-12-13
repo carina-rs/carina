@@ -41,7 +41,7 @@ pub use secret_diagnostic::{
     DiagnosticPath, DiagnosticScope, INSIDE_SECRET_MESSAGE, InsideSecret, SecretDiagnosticError,
 };
 pub(crate) use secret_payload::SealedSecretReadResult;
-pub use secret_payload::{CollectionPayload, SecretPayload, SecretReadResult};
+pub use secret_payload::{CollectionPayload, ProviderEnvSecret, SecretPayload, SecretReadResult};
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};

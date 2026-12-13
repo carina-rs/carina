@@ -1,11 +1,11 @@
 //! Provider configuration keeps public expressions and protected sources disjoint.
 use crate::resource::{
-    AbsoluteBindingAddress, BindingAddress, DeferredValue, NoPlaceholder, PublicValue,
+    AbsoluteBindingAddress, BindingAddress, NoPlaceholder, ProviderEnvSecret, PublicValue,
     SecretInPublicPosition, SecretPayload, SnapshotLeaf, Value, ValueKind,
 };
 use crate::validation::provider_secrets::AuthoredProviderSecret;
 
-/// A configuration value whose protected branch accepts only a SecretPayload.
+/// Provider sources and saved markers are separate from resolved protected values.
 ///
 /// cannot_store_public_value_in_secret_config_slot:
 /// ```compile_fail,E0308
@@ -28,32 +28,69 @@ use crate::validation::provider_secrets::AuthoredProviderSecret;
 /// use carina_core::parser::ProviderConfigValue;
 /// use carina_core::resource::{PublicValue, SecretPayload};
 /// let config: ProviderConfigValue = ProviderConfigValue::secret(SecretPayload::from_provider_env("TOKEN".into(), "private".into()));
+/// let ProviderConfigValue::Resolved(config) = config else { unreachable!() };
 /// assert!(PublicValue::admit(config.as_value().clone()).is_err());
 /// ```
+/// An unresolved recipe has no value projection:
+/// ```compile_fail,E0599
+/// use carina_core::{parser::ProviderConfigValue, resource::Value};
+/// fn unresolved_recipe_cannot_expose_value(config: &ProviderConfigValue) -> &Value {
+///     config.as_value()
+/// }
+/// ```
+///
+/// A saved marker is not a resolved Value:
+/// ```compile_fail,E0308
+/// use carina_core::{parser::ProviderConfigValue, resource::{SnapshotLeaf, Value}};
+/// fn saved_marker_cannot_deref_to_value(config: &ProviderConfigValue<SnapshotLeaf>) -> &Value<SnapshotLeaf> {
+///     config
+/// }
+/// ```
+///
+/// Only a provider-env mint can populate a secret config slot:
+/// ```compile_fail,E0308
+/// use carina_core::{parser::ProviderConfigValue, resource::{SecretPayload, NoPlaceholder, AbsoluteBindingAddress}};
+/// fn resource_secret_cannot_populate_provider_config(payload: SecretPayload<NoPlaceholder, AbsoluteBindingAddress>) -> ProviderConfigValue {
+///     ProviderConfigValue::secret(payload)
+/// }
+/// ```
+
 #[derive(Debug, Clone)]
-pub struct ProviderConfigValue<
+pub enum ProviderConfigValue<
     P: ValueKind = NoPlaceholder,
     B: BindingAddress = AbsoluteBindingAddress,
 > {
-    content: Content<P, B>,
+    Resolved(ResolvedProviderConfigValue<P, B>),
+    Authored(AuthoredProviderSecret),
+    Saved(SecretEnvMarker),
+    /// Syntax retained before the source directory has established ownership.
+    Unjudged,
+}
+
+/// A recipe or saved marker has not produced an executable configuration value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("provider configuration source has not been resolved")]
+pub struct UnresolvedProviderConfigValue;
+
+/// Only this state can expose a configuration value to an execution consumer.
+#[derive(Debug, Clone)]
+pub struct ResolvedProviderConfigValue<
+    P: ValueKind = NoPlaceholder,
+    B: BindingAddress = AbsoluteBindingAddress,
+> {
+    content: ResolvedContent<P, B>,
 }
 #[derive(Debug, Clone)]
-enum Content<P: ValueKind, B: BindingAddress> {
+enum ResolvedContent<P: ValueKind, B: BindingAddress> {
     Public(PublicValue<P, B>),
-    Secret(Value<P, B>),
-    Authored {
-        recipe: AuthoredProviderSecret,
-        pending: Value<P, B>,
-    },
-    Saved {
-        marker: SecretEnvMarker,
-        pending: Value<P, B>,
-    },
+    Secret(ProviderEnvSecret<P, B>),
 }
+
+/// Saved metadata is data for verification, never a value or environment-read authority.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct SecretEnvMarker {
-    pub variable: String,
-    pub hash: crate::resource::RedactedSecretHash,
+pub struct SecretEnvMarker {
+    variable: String,
+    hash: crate::resource::RedactedSecretHash,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,106 +98,162 @@ struct SecretEnvWire {
     #[serde(rename = "SecretEnv")]
     marker: SecretEnvMarker,
 }
-
-impl<P: ValueKind, B: BindingAddress> ProviderConfigValue<P, B> {
+impl SecretEnvMarker {
+    pub fn variable(&self) -> &str {
+        &self.variable
+    }
+}
+impl<P: ValueKind, B: BindingAddress> ResolvedProviderConfigValue<P, B> {
     pub fn public(value: PublicValue<P, B>) -> Self {
         Self {
-            content: Content::Public(value),
+            content: ResolvedContent::Public(value),
         }
     }
-    pub fn secret(payload: SecretPayload<P, B>) -> Self {
+    pub fn secret(value: ProviderEnvSecret<P, B>) -> Self {
         Self {
-            content: Content::Secret(Value::Deferred(DeferredValue::Secret(payload))),
+            content: ResolvedContent::Secret(value),
         }
     }
-    pub(crate) fn authored(recipe: AuthoredProviderSecret) -> Self {
-        let pending = Value::Deferred(DeferredValue::Secret(SecretPayload::from_provider_env(
-            recipe.variable().to_owned(),
-            String::new(),
-        )));
-        Self {
-            content: Content::Authored { recipe, pending },
-        }
-    }
-    fn saved(marker: SecretEnvMarker) -> Self {
-        let pending = Value::Deferred(DeferredValue::Secret(SecretPayload::from_provider_env(
-            marker.variable.clone(),
-            String::new(),
-        )));
-        Self {
-            content: Content::Saved { marker, pending },
-        }
-    }
-    /// The protected wrapper is retained; this projection grants no public admission.
     pub fn as_value(&self) -> &Value<P, B> {
         match &self.content {
-            Content::Public(value) => value.as_value(),
-            Content::Secret(value) => value,
-            Content::Authored { pending, .. } | Content::Saved { pending, .. } => pending,
+            ResolvedContent::Public(value) => value.as_value(),
+            ResolvedContent::Secret(value) => value.as_value(),
         }
     }
     pub fn as_public(&self) -> Option<&PublicValue<P, B>> {
         match &self.content {
-            Content::Public(value) => Some(value),
-            _ => None,
+            ResolvedContent::Public(value) => Some(value),
+            ResolvedContent::Secret(_) => None,
         }
     }
     pub fn secret_payload(&self) -> Option<&SecretPayload<P, B>> {
+        self.env_secret().map(ProviderEnvSecret::payload)
+    }
+    fn env_secret(&self) -> Option<&ProviderEnvSecret<P, B>> {
         match &self.content {
-            Content::Secret(Value::Deferred(DeferredValue::Secret(payload))) => Some(payload),
-            _ => None,
+            ResolvedContent::Public(_) => None,
+            ResolvedContent::Secret(value) => Some(value),
         }
-    }
-    pub(crate) fn recipe(&self) -> Option<&AuthoredProviderSecret> {
-        match &self.content {
-            Content::Authored { recipe, .. } => Some(recipe),
-            _ => None,
-        }
-    }
-    pub(crate) fn is_saved_secret(&self) -> bool {
-        matches!(self.content, Content::Saved { .. })
-    }
-    pub(crate) fn is_resolved(&self) -> bool {
-        matches!(self.content, Content::Public(_) | Content::Secret(_))
     }
     pub(crate) fn into_scoped_value(self) -> Value<P, B> {
         match self.content {
-            Content::Public(value) => value.into_value(),
-            Content::Secret(value) => value,
-            Content::Authored { pending, .. } | Content::Saved { pending, .. } => pending,
+            ResolvedContent::Public(value) => value.into_value(),
+            ResolvedContent::Secret(value) => value.into_scoped_value(),
+        }
+    }
+    pub(crate) fn try_map_stage<Q: ValueKind, E: From<SecretInPublicPosition>>(
+        &self,
+        map: &mut impl FnMut(&Value<P, B>) -> Result<Value<Q, B>, E>,
+    ) -> Result<ResolvedProviderConfigValue<Q, B>, E> {
+        Ok(match &self.content {
+            ResolvedContent::Public(value) => {
+                ResolvedProviderConfigValue::public(PublicValue::admit(map(value)?)?)
+            }
+            ResolvedContent::Secret(value) => {
+                ResolvedProviderConfigValue::secret(value.try_map_stage(map)?)
+            }
+        })
+    }
+    pub(crate) fn map_bindings<C: BindingAddress>(
+        self,
+        map: &mut impl FnMut(B) -> C,
+    ) -> ResolvedProviderConfigValue<P, C> {
+        match self.content {
+            ResolvedContent::Public(value) => {
+                ResolvedProviderConfigValue::public(value.map_bindings(map))
+            }
+            ResolvedContent::Secret(value) => {
+                ResolvedProviderConfigValue::secret(value.map_bindings(map))
+            }
+        }
+    }
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn from_scoped_value(value: Value<P, B>) -> Result<Self, SecretInPublicPosition> {
+        match value {
+            Value::Deferred(crate::resource::DeferredValue::Secret(payload)) => {
+                ProviderEnvSecret::from_payload(payload).map(Self::secret)
+            }
+            value => PublicValue::admit(value).map(Self::public),
+        }
+    }
+}
+impl<P: ValueKind, B: BindingAddress> std::ops::Deref for ResolvedProviderConfigValue<P, B> {
+    type Target = Value<P, B>;
+    fn deref(&self) -> &Self::Target {
+        self.as_value()
+    }
+}
+impl<P: ValueKind, B: BindingAddress> PartialEq for ResolvedProviderConfigValue<P, B> {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.content, &other.content) {
+            (ResolvedContent::Public(a), ResolvedContent::Public(b)) => a == b,
+            (ResolvedContent::Secret(a), ResolvedContent::Secret(b)) => a == b,
+            (ResolvedContent::Public(_), ResolvedContent::Secret(_))
+            | (ResolvedContent::Secret(_), ResolvedContent::Public(_)) => false,
+        }
+    }
+}
+impl<P: ValueKind, B: BindingAddress> ProviderConfigValue<P, B> {
+    pub fn public(value: PublicValue<P, B>) -> Self {
+        Self::Resolved(ResolvedProviderConfigValue::public(value))
+    }
+    pub fn secret(value: ProviderEnvSecret<P, B>) -> Self {
+        Self::Resolved(ResolvedProviderConfigValue::secret(value))
+    }
+    pub(crate) fn authored(recipe: AuthoredProviderSecret) -> Self {
+        Self::Authored(recipe)
+    }
+    fn saved(marker: SecretEnvMarker) -> Self {
+        Self::Saved(marker)
+    }
+    pub fn as_public(&self) -> Option<&PublicValue<P, B>> {
+        match self {
+            Self::Resolved(value) => value.as_public(),
+            Self::Authored(_) | Self::Saved(_) | Self::Unjudged => None,
+        }
+    }
+    pub fn secret_payload(&self) -> Option<&SecretPayload<P, B>> {
+        match self {
+            Self::Resolved(value) => value.secret_payload(),
+            Self::Authored(_) | Self::Saved(_) | Self::Unjudged => None,
+        }
+    }
+    pub(crate) fn env_secret(&self) -> Option<&ProviderEnvSecret<P, B>> {
+        match self {
+            Self::Resolved(value) => value.env_secret(),
+            Self::Authored(_) | Self::Saved(_) | Self::Unjudged => None,
+        }
+    }
+    pub fn into_resolved(
+        self,
+    ) -> Result<ResolvedProviderConfigValue<P, B>, UnresolvedProviderConfigValue> {
+        match self {
+            Self::Resolved(value) => Ok(value),
+            Self::Authored(_) | Self::Saved(_) | Self::Unjudged => {
+                Err(UnresolvedProviderConfigValue)
+            }
         }
     }
     pub(crate) fn try_map_stage<Q: ValueKind, E: From<SecretInPublicPosition>>(
         &self,
         map: &mut impl FnMut(&Value<P, B>) -> Result<Value<Q, B>, E>,
     ) -> Result<ProviderConfigValue<Q, B>, E> {
-        Ok(match &self.content {
-            Content::Public(value) => ProviderConfigValue::public(PublicValue::admit(map(value)?)?),
-            Content::Secret(value) => match map(value)? {
-                Value::Deferred(DeferredValue::Secret(payload)) => {
-                    ProviderConfigValue::secret(payload)
-                }
-                _ => return Err(SecretInPublicPosition.into()),
-            },
-            Content::Authored { recipe, .. } => ProviderConfigValue::authored(recipe.clone()),
-            Content::Saved { marker, .. } => ProviderConfigValue::saved(marker.clone()),
+        Ok(match self {
+            Self::Resolved(value) => ProviderConfigValue::Resolved(value.try_map_stage(map)?),
+            Self::Authored(recipe) => ProviderConfigValue::Authored(recipe.clone()),
+            Self::Saved(marker) => ProviderConfigValue::Saved(marker.clone()),
+            Self::Unjudged => ProviderConfigValue::Unjudged,
         })
     }
     pub(crate) fn map_bindings<C: BindingAddress>(
         self,
         map: &mut impl FnMut(B) -> C,
     ) -> ProviderConfigValue<P, C> {
-        match self.content {
-            Content::Public(value) => ProviderConfigValue::public(value.map_bindings(map)),
-            Content::Secret(value) => {
-                let Value::Deferred(DeferredValue::Secret(payload)) = value.map_bindings(map)
-                else {
-                    unreachable!("secret mapping preserves protection")
-                };
-                ProviderConfigValue::secret(payload)
-            }
-            Content::Authored { recipe, .. } => ProviderConfigValue::authored(recipe),
-            Content::Saved { marker, .. } => ProviderConfigValue::saved(marker),
+        match self {
+            Self::Resolved(value) => ProviderConfigValue::Resolved(value.map_bindings(map)),
+            Self::Authored(recipe) => ProviderConfigValue::Authored(recipe),
+            Self::Saved(marker) => ProviderConfigValue::Saved(marker),
+            Self::Unjudged => ProviderConfigValue::Unjudged,
         }
     }
 }
@@ -168,34 +261,26 @@ impl<P: crate::resource::StateValueLeaf> ProviderConfigValue<P> {
     pub(crate) fn redact(
         &self,
     ) -> Result<ProviderConfigValue<SnapshotLeaf>, crate::value::SerializationError> {
-        Ok(match &self.content {
-            Content::Public(value) => ProviderConfigValue::public(PublicValue::admit(
-                crate::value::redact_state_snapshot_value(&crate::resource::state_value_snapshot(
-                    value,
-                ))?,
-            )?),
-            Content::Secret(_) => {
-                let payload = self
-                    .secret_payload()
-                    .expect("protected configuration storage");
-                let variable = payload.selected_provider_variable().ok_or_else(|| {
-                    crate::value::SerializationError::SavedPlanFieldSecretNotAllowed {
-                        location: "provider configuration without environment provenance".into(),
-                    }
-                })?;
-                ProviderConfigValue::saved(SecretEnvMarker {
-                    variable: variable.into(),
-                    hash: payload.provider_env_scalar()?.hash(None)?,
-                })
-            }
-            Content::Authored { .. } => {
+        Ok(match self {
+            Self::Resolved(value) => match &value.content {
+                ResolvedContent::Public(value) => ProviderConfigValue::public(PublicValue::admit(
+                    crate::value::redact_state_snapshot_value(
+                        &crate::resource::state_value_snapshot(value),
+                    )?,
+                )?),
+                ResolvedContent::Secret(value) => ProviderConfigValue::saved(SecretEnvMarker {
+                    variable: value.selected_variable().into(),
+                    hash: value.payload().provider_env_scalar()?.hash(None)?,
+                }),
+            },
+            Self::Authored(_) | Self::Unjudged => {
                 return Err(
                     crate::value::SerializationError::SavedPlanFieldSecretNotAllowed {
                         location: "unresolved provider secret".into(),
                     },
                 );
             }
-            Content::Saved { marker, .. } => ProviderConfigValue::saved(marker.clone()),
+            Self::Saved(marker) => ProviderConfigValue::saved(marker.clone()),
         })
     }
     pub(crate) fn rehydrate(
@@ -205,17 +290,24 @@ impl<P: crate::resource::StateValueLeaf> ProviderConfigValue<P> {
         attribute: &str,
     ) -> Result<ProviderConfigValue<NoPlaceholder>, crate::value::SecretRehydrationSiteError> {
         let location = format!("provider {provider}.{attribute}");
-        if let Content::Saved { marker, .. } = &self.content {
-            let payload = candidate.and_then(Self::secret_payload);
-            let verified = payload.is_some_and(|payload| {
-                payload.selected_provider_variable() == Some(marker.variable.as_str())
-                    && payload
+        if let Self::Saved(marker) = self {
+            let payload = candidate.and_then(Self::env_secret);
+            let verified = payload.is_some_and(|value| {
+                value.selected_variable() == marker.variable
+                    && value
+                        .payload()
                         .provider_env_scalar()
                         .and_then(|payload| payload.verify_hash(&marker.hash))
                         .unwrap_or(false)
             });
             if !verified {
-                return Err(crate::value::SecretRehydrationSiteError::new(location, crate::value::SecretRehydrationError::ProviderSecret(crate::validation::provider_secrets::ProviderSecretResolutionError::Changed { provider: provider.into(), attribute: attribute.into() })));
+                return Err(crate::value::SecretRehydrationSiteError::new(location,
+                    crate::value::SecretRehydrationError::ProviderSecret(
+                        crate::validation::provider_secrets::ProviderSecretResolutionError::Changed {
+                            provider: provider.into(), attribute: attribute.into(),
+                        }
+                    )
+                ));
             }
             return candidate
                 .expect("verified candidate")
@@ -239,15 +331,16 @@ impl<B: BindingAddress> ProviderConfigValue<crate::resource::ParserPlaceholder, 
         self.try_map_stage(&mut |value| value.clone().into_expanded())
     }
 }
-impl<P: ValueKind, B: BindingAddress> std::ops::Deref for ProviderConfigValue<P, B> {
-    type Target = Value<P, B>;
-    fn deref(&self) -> &Self::Target {
-        self.as_value()
-    }
-}
 impl<P: ValueKind, B: BindingAddress> From<PublicValue<P, B>> for ProviderConfigValue<P, B> {
     fn from(value: PublicValue<P, B>) -> Self {
         Self::public(value)
+    }
+}
+impl<P: ValueKind, B: BindingAddress> From<ResolvedProviderConfigValue<P, B>>
+    for ProviderConfigValue<P, B>
+{
+    fn from(value: ResolvedProviderConfigValue<P, B>) -> Self {
+        Self::Resolved(value)
     }
 }
 impl<P: ValueKind, B: BindingAddress> TryFrom<Value<P, B>> for ProviderConfigValue<P, B> {
@@ -258,20 +351,36 @@ impl<P: ValueKind, B: BindingAddress> TryFrom<Value<P, B>> for ProviderConfigVal
 }
 impl<P: ValueKind, B: BindingAddress> PartialEq for ProviderConfigValue<P, B> {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.content, &other.content) {
-            (Content::Public(a), Content::Public(b)) => a == b,
-            (Content::Secret(a), Content::Secret(b)) => {
-                a == b
-                    && self
-                        .secret_payload()
-                        .and_then(SecretPayload::selected_provider_variable)
-                        == other
-                            .secret_payload()
-                            .and_then(SecretPayload::selected_provider_variable)
+        match (self, other) {
+            (Self::Resolved(a), Self::Resolved(b)) => a == b,
+            (Self::Authored(a), Self::Authored(b)) => a == b,
+            (Self::Saved(a), Self::Saved(b)) => a == b,
+            (Self::Unjudged, Self::Unjudged) => true,
+            (Self::Unjudged, Self::Resolved(_) | Self::Authored(_) | Self::Saved(_))
+            | (Self::Resolved(_) | Self::Authored(_) | Self::Saved(_), Self::Unjudged) => false,
+            (Self::Resolved(_), Self::Authored(_) | Self::Saved(_))
+            | (Self::Authored(_), Self::Resolved(_) | Self::Saved(_))
+            | (Self::Saved(_), Self::Resolved(_) | Self::Authored(_)) => false,
+        }
+    }
+}
+impl<P: ValueKind + serde::Serialize, B: BindingAddress + serde::Serialize> serde::Serialize
+    for ResolvedProviderConfigValue<P, B>
+{
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.content {
+            ResolvedContent::Public(value) => value.serialize(serializer),
+            ResolvedContent::Secret(value) => SecretEnvWire {
+                marker: SecretEnvMarker {
+                    variable: value.selected_variable().into(),
+                    hash: value
+                        .payload()
+                        .provider_env_scalar()
+                        .and_then(|payload| payload.hash(None))
+                        .map_err(serde::ser::Error::custom)?,
+                },
             }
-            (Content::Authored { recipe: a, .. }, Content::Authored { recipe: b, .. }) => a == b,
-            (Content::Saved { marker: a, .. }, Content::Saved { marker: b, .. }) => a == b,
-            _ => false,
+            .serialize(serializer),
         }
     }
 }
@@ -279,30 +388,13 @@ impl<P: ValueKind + serde::Serialize, B: BindingAddress + serde::Serialize> serd
     for ProviderConfigValue<P, B>
 {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match &self.content {
-            Content::Public(value) => value.serialize(serializer),
-            Content::Saved { marker, .. } => SecretEnvWire {
+        match self {
+            Self::Resolved(value) => value.serialize(serializer),
+            Self::Saved(marker) => SecretEnvWire {
                 marker: marker.clone(),
             }
             .serialize(serializer),
-            Content::Secret(_) => {
-                let payload = self.secret_payload().expect("protected storage");
-                let variable = payload.selected_provider_variable().ok_or_else(|| {
-                    serde::ser::Error::custom("provider secret lacks environment provenance")
-                })?;
-                let hash = payload
-                    .provider_env_scalar()
-                    .and_then(|payload| payload.hash(None))
-                    .map_err(serde::ser::Error::custom)?;
-                SecretEnvWire {
-                    marker: SecretEnvMarker {
-                        variable: variable.into(),
-                        hash,
-                    },
-                }
-                .serialize(serializer)
-            }
-            Content::Authored { .. } => {
+            Self::Authored(_) | Self::Unjudged => {
                 Err(serde::ser::Error::custom("unresolved provider secret"))
             }
         }
@@ -329,7 +421,6 @@ impl<'de, P: ValueKind + serde::Deserialize<'de>, B: BindingAddress + serde::Des
         })
     }
 }
-
 impl<P: ValueKind> ProviderConfigValue<P, crate::resource::RelativeBindingName> {
     pub(crate) fn resolve_bindings(
         self,
@@ -348,6 +439,17 @@ impl<P: ValueKind> ProviderConfigValue<P> {
 }
 impl<P: ValueKind, B: BindingAddress> PartialEq<Value<P, B>> for ProviderConfigValue<P, B> {
     fn eq(&self, other: &Value<P, B>) -> bool {
-        self.as_value() == other
+        match self {
+            Self::Resolved(value) => value.as_value() == other,
+            Self::Authored(_) | Self::Saved(_) | Self::Unjudged => false,
+        }
+    }
+}
+
+impl<P: ValueKind, B: BindingAddress> From<PublicValue<P, B>>
+    for ResolvedProviderConfigValue<P, B>
+{
+    fn from(value: PublicValue<P, B>) -> Self {
+        Self::public(value)
     }
 }

@@ -56,6 +56,78 @@ pub struct SecretPayload<P: ValueShape, B: BindingAddress> {
     provider_variable: Option<String>,
 }
 
+/// A resolved provider environment secret with mandatory selected-name provenance.
+/// Its value is always protected. Construction cannot read the environment.
+#[derive(Clone, Debug)]
+pub struct ProviderEnvSecret<
+    P: ValueKind = super::NoPlaceholder,
+    B: BindingAddress = super::AbsoluteBindingAddress,
+> {
+    selected_variable: String,
+    value: Value<P, B>,
+}
+impl<P: ValueKind, B: BindingAddress> ProviderEnvSecret<P, B> {
+    fn from_parts(selected_variable: String, mut payload: SecretPayload<P, B>) -> Self {
+        payload.provider_variable = Some(selected_variable.clone());
+        Self {
+            selected_variable,
+            value: Value::Deferred(super::DeferredValue::Secret(payload)),
+        }
+    }
+    pub fn selected_variable(&self) -> &str {
+        &self.selected_variable
+    }
+    pub fn as_value(&self) -> &Value<P, B> {
+        &self.value
+    }
+    pub(crate) fn payload(&self) -> &SecretPayload<P, B> {
+        match &self.value {
+            Value::Deferred(super::DeferredValue::Secret(payload)) => payload,
+            _ => unreachable!("provider environment mint retains protection"),
+        }
+    }
+    pub(crate) fn into_scoped_value(self) -> Value<P, B> {
+        self.value
+    }
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn from_payload(
+        payload: SecretPayload<P, B>,
+    ) -> Result<Self, super::SecretInPublicPosition> {
+        let selected_variable = payload
+            .selected_provider_variable()
+            .ok_or(super::SecretInPublicPosition)?
+            .to_owned();
+        Ok(Self::from_parts(selected_variable, payload))
+    }
+    pub(crate) fn try_map_stage<Q: ValueKind, E: From<super::SecretInPublicPosition>>(
+        &self,
+        map: &mut impl FnMut(&Value<P, B>) -> Result<Value<Q, B>, E>,
+    ) -> Result<ProviderEnvSecret<Q, B>, E> {
+        match map(&self.value)? {
+            Value::Deferred(super::DeferredValue::Secret(payload)) => Ok(
+                ProviderEnvSecret::from_parts(self.selected_variable.clone(), payload),
+            ),
+            _ => Err(super::SecretInPublicPosition.into()),
+        }
+    }
+    pub(crate) fn map_bindings<C: BindingAddress>(
+        self,
+        map: &mut impl FnMut(B) -> C,
+    ) -> ProviderEnvSecret<P, C> {
+        match self.value.map_bindings(map) {
+            Value::Deferred(super::DeferredValue::Secret(payload)) => {
+                ProviderEnvSecret::from_parts(self.selected_variable, payload)
+            }
+            _ => unreachable!("binding mapping preserves provider environment protection"),
+        }
+    }
+}
+impl<P: ValueKind, B: BindingAddress> PartialEq for ProviderEnvSecret<P, B> {
+    fn eq(&self, other: &Self) -> bool {
+        self.selected_variable == other.selected_variable && self.value == other.value
+    }
+}
+
 #[derive(Clone)]
 enum SecretContent<P: ValueShape, B: BindingAddress> {
     Sealed(Box<Value<P, B>>),
@@ -223,15 +295,21 @@ impl<P: ValueShape, B: BindingAddress> SecretPayload<P, B> {
 impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
     /// Seal a provider environment value without admitting a public expression.
     /// The selected name is metadata retained through every value stage.
-    pub fn from_provider_env(selected_variable: String, plaintext: String) -> Self {
+    pub fn from_provider_env(
+        selected_variable: String,
+        plaintext: String,
+    ) -> ProviderEnvSecret<P, B> {
         let mut text: super::ValueString = plaintext.into();
         text.diagnostic_sensitive = true;
-        Self {
-            provider_variable: Some(selected_variable),
-            content: SecretContent::Sealed(Box::new(Value::Concrete(
-                super::ConcreteValue::String(text),
-            ))),
-        }
+        ProviderEnvSecret::from_parts(
+            selected_variable,
+            Self {
+                provider_variable: None,
+                content: SecretContent::Sealed(Box::new(Value::Concrete(
+                    super::ConcreteValue::String(text),
+                ))),
+            },
+        )
     }
 
     pub fn selected_provider_variable(&self) -> Option<&str> {

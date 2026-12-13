@@ -294,8 +294,37 @@ pub fn parse_file(
     config: &ProviderContext,
 ) -> Result<ParsedFile, ParseError> {
     let user_functions = resolve_top_level_user_functions(&[(path, input)], config)?;
-    let parsed = parse_with_seeded_bindings_inner(input, config, &[], &user_functions, true, path)
-        .map_err(super::resolve::RootInputFailure::into_parse_error)?;
+    let parsed = parse_with_seeded_bindings_inner(
+        input,
+        config,
+        &[],
+        &user_functions,
+        true,
+        path,
+        ProviderParseScope::Standalone,
+    )
+    .map_err(super::resolve::RootInputFailure::into_parse_error)?;
+    super::resolve::reject_cyclic_let_bindings(&parsed)?;
+    Ok(parsed)
+}
+
+/// Buffer evaluation retains syntax before the owning directory is available.
+pub(crate) fn parse_buffer(
+    input: &str,
+    path: &std::path::Path,
+    config: &ProviderContext,
+) -> Result<ParsedFile, ParseError> {
+    let user_functions = resolve_top_level_user_functions(&[(path, input)], config)?;
+    let parsed = parse_with_seeded_bindings_inner(
+        input,
+        config,
+        &[],
+        &user_functions,
+        true,
+        path,
+        ProviderParseScope::Buffer,
+    )
+    .map_err(super::resolve::RootInputFailure::into_parse_error)?;
     super::resolve::reject_cyclic_let_bindings(&parsed)?;
     Ok(parsed)
 }
@@ -798,6 +827,7 @@ pub(crate) fn parse_with_seeded_bindings(
         &user_functions,
         true,
         std::path::Path::new("test.crn"),
+        ProviderParseScope::Standalone,
     )
     .map_err(super::resolve::RootInputFailure::into_parse_error)
 }
@@ -1036,6 +1066,7 @@ pub(crate) fn parse_with_directory_context(
     seeds: &[BindingSeed<'_>],
     user_functions: &FunctionParseScope,
     bindings_fully_classified: bool,
+    scope: crate::validation::provider_secrets::ProviderDeclarationScope,
 ) -> Result<ParsedFile, super::resolve::RootInputFailure> {
     parse_with_seeded_bindings_inner(
         input,
@@ -1044,7 +1075,14 @@ pub(crate) fn parse_with_directory_context(
         user_functions,
         bindings_fully_classified,
         source_file,
+        ProviderParseScope::Directory(scope),
     )
+}
+
+enum ProviderParseScope {
+    Standalone,
+    Directory(crate::validation::provider_secrets::ProviderDeclarationScope),
+    Buffer,
 }
 
 fn parse_with_seeded_bindings_inner(
@@ -1054,11 +1092,19 @@ fn parse_with_seeded_bindings_inner(
     seeded_user_functions: &FunctionParseScope,
     bindings_fully_classified: bool,
     source_file: &std::path::Path,
+    provider_scope: ProviderParseScope,
 ) -> Result<ParsedFile, super::resolve::RootInputFailure> {
     let preprocessed_file = Arc::new(super::preprocess_file(input)?);
     let pairs = preprocessed_file.parse()?;
-    let (syntax, directive_findings) =
+    let (mut syntax, directive_findings) =
         super::SyntaxInventory::from_pairs(pairs.clone(), &preprocessed_file, source_file);
+    use crate::validation::provider_secrets::ProviderDeclarationScope;
+    let scope = match provider_scope {
+        ProviderParseScope::Standalone => ProviderDeclarationScope::for_syntax(&syntax),
+        ProviderParseScope::Directory(scope) => scope,
+        ProviderParseScope::Buffer => ProviderDeclarationScope::Unclassified,
+    };
+    syntax.classify_provider_scope(scope);
     crate::validation::provider_secrets::check_inventory(&syntax, config)?;
     // Bootstrap passes use provisional sibling names and exist only to
     // classify declarations. The final pass both emits source warnings and
