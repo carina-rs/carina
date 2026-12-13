@@ -139,7 +139,7 @@ pub trait ShutdownEvents: Send + 'static {
 
 /// Process-exit capability held by the supervisor, never by the command.
 pub trait ExitProcess: Send + Sync + 'static {
-    /// Keep the final diagnostic inside the same exit claim as process exit.
+    /// Write the final diagnostic to `messages` inside the same exit claim as process exit.
     fn exit(&self, code: i32, message: &str, messages: &mut dyn Write);
 }
 

@@ -16,21 +16,32 @@ pub enum ExitMessage<'a> {
 }
 
 /// Exit once. A competing caller parks while the winning exit is in progress.
-pub fn exit(cursor: &CursorState, code: i32, message: Option<ExitMessage<'_>>) -> ! {
+/// The winning claim writes the final diagnostic to `messages` before exiting.
+pub fn exit(
+    cursor: &CursorState,
+    code: i32,
+    message: Option<ExitMessage<'_>>,
+    messages: &mut dyn Write,
+) -> ! {
     let claim = EXIT.claim().unwrap_or_else(|| {
         loop {
             std::thread::park();
         }
     });
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the CLI exit gate owns the sole raw exit after claiming terminal restoration and reporting"
+    )]
+    let exit = std::process::exit;
     claim.finish(
         code,
         message,
-        &mut std::io::stderr(),
+        messages,
         || {
             carina_tui::terminal::restore_terminal_for_exit();
             cursor.restore();
         },
-        std::process::exit,
+        exit,
     )
 }
 
@@ -57,7 +68,7 @@ impl ExitClaim {
         self,
         code: i32,
         message: Option<ExitMessage<'_>>,
-        writer: &mut impl Write,
+        writer: &mut dyn Write,
         restore: impl FnOnce(),
         exit: impl FnOnce(i32) -> R,
     ) -> R {

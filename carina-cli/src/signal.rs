@@ -24,11 +24,12 @@ use crate::error::AppError;
 struct ProcessExit(crate::cursor::CursorState);
 
 impl ExitProcess for ProcessExit {
-    fn exit(&self, code: i32, message: &str, _messages: &mut dyn std::io::Write) {
+    fn exit(&self, code: i32, message: &str, messages: &mut dyn std::io::Write) {
         crate::process_exit::exit(
             &self.0,
             code,
             Some(crate::process_exit::ExitMessage::Line(message)),
+            messages,
         );
     }
 }

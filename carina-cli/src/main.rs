@@ -718,7 +718,9 @@ async fn main() {
 
     match completion {
         CommandCompletion::Success => {}
-        CommandCompletion::Exit(code) => carina_cli::process_exit::exit(&cursor, code, None),
+        CommandCompletion::Exit(code) => {
+            carina_cli::process_exit::exit(&cursor, code, None, &mut std::io::stderr())
+        }
         CommandCompletion::Error(error) => handle_app_error(color_mode, &cursor, error),
     }
 }
@@ -845,7 +847,7 @@ fn handle_app_error(
     let message = (!rendering.stderr.is_empty()).then_some(
         carina_cli::process_exit::ExitMessage::Text(&rendering.stderr),
     );
-    carina_cli::process_exit::exit(cursor, rendering.exit_code, message);
+    carina_cli::process_exit::exit(cursor, rendering.exit_code, message, &mut std::io::stderr());
 }
 
 fn format_error_lines(color_mode: carina_cli::output_style::ColorMode, msg: &str) -> String {

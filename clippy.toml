@@ -14,6 +14,7 @@ disallowed-types = [
 ]
 
 disallowed-methods = [
+  { path = "std::process::exit", reason = "route CLI process exits through carina_cli::process_exit::exit so one owner restores the terminal, reports, and exits" },
   { path = "crossterm::ExecutableCommand::execute", reason = "issue terminal commands through carina_tui::terminal::TerminalGuard; inferred screen-command values evade type-path lints" },
   { path = "crossterm::QueueableCommand::queue", reason = "issue terminal commands through carina_tui::terminal::TerminalGuard; inferred screen-command values evade type-path lints" },
   { path = "crossterm::Command::write_ansi", reason = "issue terminal commands through carina_tui::terminal::TerminalGuard so mode changes are recorded" },
