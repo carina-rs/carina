@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use crate::output_style::Colorize;
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
 use carina_core::config_loader::load_configuration_with_config;
 use carina_core::data_source_value::DataSourceValue;
 use carina_core::detail_rows::HistoricalDisplayAttributes;
@@ -20,9 +21,11 @@ use carina_core::differ::rebind_current_for_move;
 #[cfg(any(test, feature = "test-utils"))]
 use carina_core::effect::Effect;
 use carina_core::effect::{EffectGeneration, UnresolvedSavedEffect};
+#[cfg(test)]
+use carina_core::parser::ProviderConfig;
 use carina_core::parser::{
-    ExpandedBackendConfig as BackendConfig, ProviderConfig, ProviderContext,
-    ResolvedProviderConfigs, SavedProviderConfigs, UpstreamState,
+    ExpandedBackendConfig as BackendConfig, ProviderContext, ResolvedProviderConfigs,
+    SavedProviderConfigs, UpstreamState,
 };
 use carina_core::paths::ResolvedPath;
 use carina_core::paths::{CanonicalPath, PersistedPath};
@@ -35,9 +38,9 @@ use carina_core::resource::DeferredValue;
 use carina_core::resource::StateValueLeaf;
 use carina_core::resource::{
     AbsoluteBindingAddress, CompositionSourceIdentityResolver, ConcreteValue, Current,
-    ModuleSource, NoPlaceholder, ParserPlaceholder, PlanValueKind, Resource, ResourceId,
-    SavedComposition, SavedDataSource, SavedModuleSource, SavedResource, SnapshotLeaf,
-    SnapshotState, SnapshotValue, State, Value,
+    ModuleSource, NoPlaceholder, PlanValueKind, Resource, ResourceId, SavedComposition,
+    SavedDataSource, SavedModuleSource, SavedResource, SnapshotLeaf, SnapshotState, SnapshotValue,
+    State, Value,
 };
 
 #[cfg(test)]
@@ -2111,7 +2114,7 @@ impl UnresolvedPlanFileContents {
 }
 
 impl PlanFile {
-    pub const CURRENT_VERSION: u32 = 53;
+    pub const CURRENT_VERSION: u32 = 54;
 
     #[cfg(test)]
     pub(crate) fn decode_for_test(self) -> DecodedPlanFile {
@@ -5750,7 +5753,7 @@ pub async fn run_plan(
         strict_iam,
         provider_context,
         |runtime, providers, directory| {
-            ProviderLoad::load(
+            ProviderLoad::load_loading(
                 runtime,
                 providers,
                 directory,
@@ -5789,7 +5792,7 @@ pub(crate) async fn run_plan_using(
     provider_context: &ProviderContext,
     load_providers: impl FnOnce(
         &crate::runtime::CommandRuntime,
-        &[ProviderConfig<ParserPlaceholder>],
+        &[carina_core::parser::ProviderLoadingConfig],
         &ResolvedPath,
     ) -> Result<ProviderLoad, AppError>,
 ) -> Result<bool, AppError> {
@@ -5812,16 +5815,16 @@ pub(crate) async fn run_plan_using(
             file,
         },
     };
-    let loaded = load_configuration_with_config(
+    let (providers, loaded) = ProviderLoad::load_configuration_using(
+        runtime,
         &project,
         provider_context,
-        &carina_core::schema::SchemaRegistry::new(),
+        load_providers,
     )?;
     let duplicate_declarations = loaded.duplicate_declarations;
     let parsed = loaded.parsed;
 
     let base_dir = &project;
-    let providers = load_providers(runtime, &parsed.providers, base_dir)?;
     let mut validated_config = providers.validate_config_pair(
         parsed,
         loaded.unresolved_parsed,
@@ -6061,7 +6064,7 @@ pub(crate) async fn run_plan_using(
         &ctx.provider,
     )?;
 
-    if let PlanOutput::Saveable {
+    let json_plan_file = if let PlanOutput::Saveable {
         provider_configs,
         json: true,
         ..
@@ -6100,6 +6103,7 @@ pub(crate) async fn run_plan_using(
         if let Some(result) = iam_preflight_result.as_ref() {
             crate::commands::iam_preflight::emit_warnings(color_mode, result);
         }
+        Some(plan_file)
     } else {
         match planned {
             crate::wiring::PlannedPlan::Rendered { display, .. } if tui => {
@@ -6147,7 +6151,8 @@ pub(crate) async fn run_plan_using(
                 crate::commands::iam_preflight::print_warnings(color_mode, result);
             }
         }
-    }
+        None
+    };
 
     if iam_strict_failed {
         eprintln!(
@@ -6167,16 +6172,19 @@ pub(crate) async fn run_plan_using(
         ..
     } = &output
     {
-        let plan_file = build_plan_file(
-            &project,
-            provider_configs,
-            plan_file_backend_config.clone(),
-            &state_file,
-            directive_changes.clone(),
-            &validated_plan,
-            planned.checked(),
-        )
-        .map_err(map_plan_save_error)?;
+        let plan_file = match json_plan_file {
+            Some(plan_file) => plan_file,
+            None => build_plan_file(
+                &project,
+                provider_configs,
+                plan_file_backend_config.clone(),
+                &state_file,
+                directive_changes.clone(),
+                &validated_plan,
+                planned.checked(),
+            )
+            .map_err(map_plan_save_error)?,
+        };
         let json_out = carina_core::utils::pretty_with_newline(&plan_file)
             .map_err(|e| format!("Failed to serialize plan: {}", e))?;
         Some((pinned, json_out, *authored))
@@ -6509,15 +6517,7 @@ impl<C> ResolvedProviderInputs<C> {
 fn provider_config_resolution_error(
     error: carina_core::parser::ProviderConfigResolutionError,
 ) -> AppError {
-    match error {
-        carina_core::parser::ProviderConfigResolutionError::Parse(source) => {
-            AppError::ProviderAttributeResolution(Box::new(source))
-        }
-        carina_core::parser::ProviderConfigResolutionError::Invariant(source) => {
-            AppError::ProviderConfigInvariant(Box::new(source))
-        }
-        source => AppError::ProviderInputResolution(Box::new(source)),
-    }
+    error.into()
 }
 
 /// Desired commands load all upstreams and receive configurations carrying tags.
@@ -7460,7 +7460,9 @@ mod load_upstream_states_tests {
         let mut parsed = parsed.into_expanded(&schemas, &context).unwrap();
         parsed.providers[0].attributes.insert(
             "region",
-            carina_core::resource::PublicValue::admit(root_resource_ref("mgmt", "region")).unwrap(),
+            carina_core::resource::PublicValue::admit(root_resource_ref("mgmt", "region"))
+                .unwrap()
+                .into(),
         );
 
         let loaded = load_and_resolve_read_only_provider_configs(
@@ -7977,7 +7979,8 @@ mod load_upstream_states_tests {
         parsed.providers[0].attributes.insert(
             "role_arn".to_string(),
             carina_core::resource::PublicValue::admit(root_resource_ref("bridge", "role_arn"))
-                .unwrap(),
+                .unwrap()
+                .into(),
         );
         let mut bridge: Resource = Resource::with_provider("test", "thing", "bridge", None);
         bridge.binding = Some(absolute_binding("bridge"));
@@ -9390,7 +9393,7 @@ mod run_plan_out_tests {
             false,
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             |runtime, providers, _| {
-                Ok(crate::wiring::ProviderLoad::for_test_with_provider_phase(
+                Ok(crate::wiring::ProviderLoad::for_test_loading(
                     runtime,
                     crate::wiring::LoadedProviderFactory::for_test(vec![Box::new(
                         crate::test_support::ConfigurableMockFactory::with_string_setting("target"),

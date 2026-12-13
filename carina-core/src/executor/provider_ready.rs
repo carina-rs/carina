@@ -1962,6 +1962,7 @@ mod provider_config_tests {
         )]))
         .unwrap()
         .parts()["value"]
+            .attr_type()
             .clone()
     }
 

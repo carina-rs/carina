@@ -408,7 +408,7 @@ pub async fn run_refreshing_plan_with_factories(
         false,
         &carina_core::parser::ProviderContext::new(runtime.environment().clone()),
         |runtime, providers, _| {
-            Ok(crate::wiring::ProviderLoad::for_test_with_provider_phase(
+            Ok(crate::wiring::ProviderLoad::for_test_loading(
                 runtime, factories, providers,
             ))
         },
@@ -457,7 +457,7 @@ pub async fn run_plan_with_context_and_factories(
         false,
         context,
         |runtime, providers, _| {
-            Ok(crate::wiring::ProviderLoad::for_test_with_provider_phase(
+            Ok(crate::wiring::ProviderLoad::for_test_loading(
                 runtime, factories, providers,
             ))
         },
@@ -485,7 +485,7 @@ pub async fn run_saved_json_plan_with_factories(
         false,
         &carina_core::parser::ProviderContext::new(runtime.environment().clone()),
         |runtime, providers, _| {
-            Ok(crate::wiring::ProviderLoad::for_test_with_provider_phase(
+            Ok(crate::wiring::ProviderLoad::for_test_loading(
                 runtime, factories, providers,
             ))
         },
@@ -516,7 +516,7 @@ pub async fn run_observed_plan_with_factories(
         false,
         &carina_core::parser::ProviderContext::new(runtime.environment().clone()),
         |runtime, providers, _| {
-            Ok(crate::wiring::ProviderLoad::for_test_with_provider_phase(
+            Ok(crate::wiring::ProviderLoad::for_test_loading(
                 runtime, factories, providers,
             ))
         },
@@ -543,7 +543,7 @@ pub async fn run_detailed_plan_with_factories(
         false,
         &carina_core::parser::ProviderContext::new(runtime.environment().clone()),
         |runtime, providers, _| {
-            Ok(crate::wiring::ProviderLoad::for_test_with_provider_phase(
+            Ok(crate::wiring::ProviderLoad::for_test_loading(
                 runtime, factories, providers,
             ))
         },

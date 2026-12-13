@@ -1,0 +1,2 @@
+fn tok(): String { env("FOO_TOKEN") }
+let probe = acme.test.widget { name = "probe" }

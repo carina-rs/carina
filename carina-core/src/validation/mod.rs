@@ -10,6 +10,7 @@ pub mod deferred_populate;
 pub mod deferred_types;
 pub mod depends_on;
 mod directive_keys;
+pub mod provider_secrets;
 pub use directive_keys::{ResourceDirectiveFinding, resource_directive_findings};
 mod parameter_findings;
 pub(crate) mod presentation;
@@ -3758,8 +3759,14 @@ pub fn check_file_integer_arithmetic_values<
         for value in provider
             .attributes
             .values()
-            .chain(provider.default_tags.values())
-            .chain(provider.unresolved_attributes.values())
+            .map(|value| value.as_value())
+            .chain(provider.default_tags.values().map(|value| value.as_value()))
+            .chain(
+                provider
+                    .unresolved_attributes
+                    .values()
+                    .map(|value| value.as_value()),
+            )
         {
             check(value, Some(RefSink::TypeExpr(&INT_REF_SINK)));
         }
@@ -5048,8 +5055,14 @@ fn validate_user_function_ref_types_inner<
         for value in provider
             .attributes
             .values()
-            .chain(provider.default_tags.values())
-            .chain(provider.unresolved_attributes.values())
+            .map(|value| value.as_value())
+            .chain(provider.default_tags.values().map(|value| value.as_value()))
+            .chain(
+                provider
+                    .unresolved_attributes
+                    .values()
+                    .map(|value| value.as_value()),
+            )
         {
             check_function_calls(value, None, None, bindings, unknown_policy, &mut errors);
         }
@@ -8048,7 +8061,8 @@ impl<'a> TypeResolutionParserError<'a> {
                             ParseErrorLeaf::UnresolvedDeclarationType { token, .. } => {
                                 source_file.map(|file| (file, token))
                             }
-                            ParseErrorLeaf::RetainedEvidence(_)
+                            ParseErrorLeaf::ProviderSecret(_)
+                            | ParseErrorLeaf::RetainedEvidence(_)
                             | ParseErrorLeaf::Decrypt { .. }
                             | ParseErrorLeaf::InsideSecret { .. }
                             | ParseErrorLeaf::SecretInConstraint { .. }
@@ -11919,3 +11933,5 @@ mod prefix_obligation_tests {
         assert_eq!(live.into_live_findings().len(), 1);
     }
 }
+#[cfg(test)]
+mod provider_secrets_tests;

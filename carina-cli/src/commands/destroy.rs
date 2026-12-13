@@ -18,6 +18,7 @@ use std::time::Instant;
 use crate::output_style::Colorize;
 use futures::stream::{FuturesUnordered, StreamExt};
 
+#[cfg(test)]
 use carina_core::config_loader::load_configuration_with_config;
 use carina_core::data_source_value::DataSourceValues;
 use carina_core::effect::Effect;
@@ -138,21 +139,17 @@ pub async fn run_destroy(
         .map_err(|error| AppError::Config(error.to_string()))?;
     let base_dir = &project;
     let color_mode = runtime.color_mode();
-    let loaded = load_configuration_with_config(
+    let (providers, loaded) = ProviderLoad::load_configuration(
+        runtime,
         base_dir,
         provider_context,
-        &carina_core::schema::SchemaRegistry::new(),
+        &mut crate::commands::human_provider_notices(runtime.color_mode()),
     )?;
     let duplicate_declarations = loaded.duplicate_declarations;
     let parsed = loaded.parsed;
 
     super::apply::symlink_retarget_test_barrier("CARINA_TEST_DESTROY_CONFIG_HANDSHAKE_DIR").await;
-    let providers = ProviderLoad::load(
-        runtime,
-        &parsed.providers,
-        base_dir,
-        &mut crate::commands::human_provider_notices(runtime.color_mode()),
-    )?;
+
     let validated_config =
         providers.validate_read_only_config(parsed, base_dir, &duplicate_declarations)?;
 
@@ -228,9 +225,16 @@ pub async fn run_destroy_with_factories_for_test(
 ) -> Result<(), AppError> {
     let project = carina_core::paths::ResolvedPath::new(path).unwrap();
     let context = ProviderContext::new(runtime.environment().clone());
-    let loaded = load_configuration_with_config(&project, &context, &Default::default())?;
-    let providers =
-        ProviderLoad::for_test_with_provider_phase(runtime, factories, &loaded.parsed.providers);
+    let (providers, loaded) = ProviderLoad::load_configuration_using(
+        runtime,
+        &project,
+        &context,
+        move |runtime, providers, _| {
+            Ok(ProviderLoad::for_test_loading(
+                runtime, factories, providers,
+            ))
+        },
+    )?;
     let validated = providers.validate_read_only_config(
         loaded.parsed,
         &project,

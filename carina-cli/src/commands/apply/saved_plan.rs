@@ -1763,7 +1763,8 @@ mod tests {
             carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
                 "ap-northeast-1".into(),
             )))
-            .unwrap(),
+            .unwrap()
+            .into(),
         );
         let plan = plan_recorded_with(&context, vec![config]);
         let bytes = serde_json::to_vec(&plan).unwrap();
@@ -2487,7 +2488,8 @@ mod tests {
                                 format!("recorded-{}", binding.unwrap_or("default")).into(),
                             ),
                         ))
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                     );
                     if with_token {
                         config.attributes.insert(
@@ -2495,7 +2497,8 @@ mod tests {
                             carina_core::resource::PublicValue::admit(Value::Concrete(
                                 ConcreteValue::String("verified-token".into()),
                             ))
-                            .unwrap(),
+                            .unwrap()
+                            .into(),
                         );
                     }
                     recorded.push(config);
@@ -2529,14 +2532,16 @@ mod tests {
                         carina_core::resource::PublicValue::admit(Value::Concrete(
                             ConcreteValue::String("unrecorded-current-setting".into()),
                         ))
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                     );
                     config.attributes.insert(
                         "current_only",
                         carina_core::resource::PublicValue::admit(Value::Concrete(
                             ConcreteValue::String("must-not-reach-factory".into()),
                         ))
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                     );
                 }
                 let base = carina_core::paths::ResolvedPath::new(".").unwrap();
@@ -2575,7 +2580,7 @@ mod tests {
                             .attributes
                             .clone()
                             .into_try_map(|value| Ok::<_, std::convert::Infallible>(
-                                value.into_value()
+                                value.as_value().clone()
                             ))
                             .unwrap()
                             == event.attributes),
@@ -2591,7 +2596,7 @@ mod tests {
                                 .attributes
                                 .clone()
                                 .into_try_map(|value| Ok::<_, std::convert::Infallible>(
-                                    value.into_value()
+                                    value.as_value().clone()
                                 ))
                                 .unwrap()
                         );

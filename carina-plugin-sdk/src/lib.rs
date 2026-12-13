@@ -165,6 +165,19 @@ pub fn provider_schema_to_json(
 /// let draft = BTreeMap::<String, AttributeType>::new();
 /// let _ = provider_config_schema_to_json(&draft);
 /// ```
+///
+/// Configuration declarations retain mandatory secrecy on the wire:
+/// ```
+/// use carina_plugin_sdk::{core::schema::{AttributeType, SecretRequirement, ValidatedConfigSchema}, provider_config_schema_to_json};
+/// let schema = ValidatedConfigSchema::builder()
+///     .attribute("region", AttributeType::string())
+///     .secret_attribute("api_token", AttributeType::string(), SecretRequirement::Required)
+///     .secret_attribute("opt_token", AttributeType::string(), SecretRequirement::Optional)
+///     .build().unwrap();
+/// let wire: serde_json::Value = serde_json::from_str(&provider_config_schema_to_json(&schema).unwrap()).unwrap();
+/// assert_eq!(wire["api_token"]["secrecy"], serde_json::json!({"Secret":"Required"}));
+/// assert_eq!(wire["region"]["secrecy"], "Public");
+/// ```
 pub fn provider_config_schema_to_json(
     schema: &ValidatedConfigSchema,
 ) -> Result<String, SchemaSerializationError> {
@@ -1274,6 +1287,11 @@ pub trait CarinaProvider {
     /// against their declared types *before* calling [`validate_config`].
     /// This keeps format validation on the host side so fixes in
     /// `carina-core` take effect without rebuilding provider binaries.
+    /// Secret attributes carry Required/Optional and accept only direct literal
+    /// `env("NAME")` calls. Analysis never reads them and omits them from
+    /// `validate_config`; runtime rejects unset/empty values, masks diagnostics
+    /// before callbacks, and sends strings to `initialize`. JSON/saved plans
+    /// retain only SecretEnv selected-name/Argon2id markers for those values.
     fn provider_config_attribute_types(&self) -> ValidatedConfigSchema;
 
     /// Validate provider-specific configuration semantics not expressible
@@ -2802,7 +2820,7 @@ mod explicit_pattern_mode_tests {
             serde_json::from_str(&provider_config_schema_to_json(&config).unwrap()).unwrap();
         for name in ["full", "substring"] {
             assert_eq!(
-                config_json[name]["identity_layer"]["pattern"],
+                config_json[name]["attr_type"]["identity_layer"]["pattern"],
                 attrs[name]["attr_type"]["identity_layer"]["pattern"]
             );
         }
@@ -3020,6 +3038,46 @@ mod conditional_input_rule_tests {
         assert_eq!(
             root,
             &payload["resources"][0]["defs"]["Nested"]["input_rules"][0]["condition"]
+        );
+    }
+}
+#[cfg(test)]
+mod provider_secrecy_tests {
+    use super::*;
+    #[test]
+    fn sdk_config_secrecy_reaches_host() {
+        use carina_core::schema::{AttributeType, SecretRequirement};
+        let config = ValidatedConfigSchema::builder()
+            .attribute("region", AttributeType::string())
+            .secret_attribute(
+                "api_token",
+                AttributeType::string(),
+                SecretRequirement::Required,
+            )
+            .secret_attribute(
+                "opt_token",
+                AttributeType::string(),
+                SecretRequirement::Optional,
+            )
+            .build()
+            .unwrap();
+        let json = provider_config_schema_to_json(&config).unwrap();
+        let wire: std::collections::BTreeMap<
+            String,
+            carina_provider_protocol::types::ConfigAttribute,
+        > = serde_json::from_str(&json).unwrap();
+        let decoded = carina_core::protocol_convert::protocol_to_config_schema(wire).unwrap();
+        assert_eq!(
+            decoded.parts()["api_token"].secrecy(),
+            carina_core::schema::ConfigSecrecy::Secret(SecretRequirement::Required)
+        );
+        assert_eq!(
+            decoded.parts()["region"].secrecy(),
+            carina_core::schema::ConfigSecrecy::Public
+        );
+        assert_eq!(
+            decoded.parts()["opt_token"].secrecy(),
+            carina_core::schema::ConfigSecrecy::Secret(SecretRequirement::Optional)
         );
     }
 }

@@ -478,6 +478,39 @@ impl<P: crate::resource::ValueShape, B: crate::resource::BindingAddress, K: Into
     }
 }
 
+impl<P: crate::resource::ValueKind, B: crate::resource::BindingAddress, K: Into<AttributeKey>>
+    TryFrom<indexmap::IndexMap<K, crate::resource::Value<P, B>>>
+    for ConfigurationAttributes<super::ProviderConfigValue<P, B>>
+{
+    type Error = crate::resource::SecretInPublicPosition;
+    fn try_from(
+        values: indexmap::IndexMap<K, crate::resource::Value<P, B>>,
+    ) -> Result<Self, Self::Error> {
+        values
+            .into_iter()
+            .map(|(key, value)| {
+                super::ProviderConfigValue::try_from(value).map(|value| (key, value))
+            })
+            .collect()
+    }
+}
+
+impl<P: crate::resource::ValueKind, B: crate::resource::BindingAddress, K: Into<AttributeKey>>
+    FromIterator<(K, crate::resource::PublicValue<P, B>)>
+    for ConfigurationAttributes<super::ProviderConfigValue<P, B>>
+{
+    fn from_iter<T: IntoIterator<Item = (K, crate::resource::PublicValue<P, B>)>>(
+        entries: T,
+    ) -> Self {
+        Self(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key.into(), super::ProviderConfigValue::public(value)))
+                .collect(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,7 +589,7 @@ mod tests {
                 name: "mock".into(),
                 attributes: attributes
                     .clone()
-                    .into_try_map(crate::resource::PublicValue::admit)
+                    .into_try_map(crate::parser::ProviderConfigValue::try_from)
                     .unwrap(),
                 default_tags: Default::default(),
                 source: None,

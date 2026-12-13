@@ -128,8 +128,8 @@ use carina_core::name_override::{NameOverride, NameOverrideSource};
 use carina_core::parser::{
     ExpandedFile, ExpandedInferredExportParam, ExpandedInferredFile, ExpandedProviderConfig,
     IntoExpandedExportParam, ProviderConfig, ProviderConfiguration, ProviderConfigurations,
-    ProviderLoadingConfig, ReadOnlyProviderConfigs, ResolvedProviderConfigs, StateBlock,
-    StateBlockAddress, WarningKind,
+    ProviderContext, ProviderLoadingConfig, ReadOnlyProviderConfigs, ResolvedProviderConfigs,
+    StateBlock, StateBlockAddress, WarningKind,
 };
 #[cfg(test)]
 use carina_core::parser::{MovedAddresses, ParseWarning};
@@ -1928,6 +1928,36 @@ impl ProviderNoticeSink {
 }
 
 impl ProviderLoad {
+    pub(crate) fn load_configuration_using(
+        runtime: &CommandRuntime,
+        project: &ResolvedPath,
+        base: &ProviderContext,
+        load: impl FnOnce(
+            &CommandRuntime,
+            &[ProviderLoadingConfig],
+            &ResolvedPath,
+        ) -> Result<Self, AppError>,
+    ) -> Result<(Self, carina_core::config_loader::LoadedConfig), AppError> {
+        let sources = carina_core::config_loader::ProviderConfigurationSources::read(project)
+            .map_err(|error| AppError::ConfigurationLoad(Box::new(error)))?;
+        let providers = load(runtime, sources.providers(), project)?;
+        let configuration = providers
+            .context
+            .load_configuration_sources(sources, base)?;
+        Ok((providers, configuration))
+    }
+
+    pub(crate) fn load_configuration(
+        runtime: &CommandRuntime,
+        project: &ResolvedPath,
+        base: &ProviderContext,
+        notices: &mut ProviderNoticeSink,
+    ) -> Result<(Self, carina_core::config_loader::LoadedConfig), AppError> {
+        Self::load_configuration_using(runtime, project, base, |runtime, providers, project| {
+            Self::load_loading(runtime, providers, project, notices)
+        })
+    }
+
     /// Retain the real paired validation source for optional desired preparation.
     /// Read-only validation remains authoritative for whether refresh may run.
     pub(crate) fn validate_state_refresh_config(
@@ -1963,6 +1993,7 @@ impl ProviderLoad {
     }
 
     /// Load the providers declared by one command configuration.
+    #[cfg(test)]
     pub(crate) fn load<P: PlaceholderKind, B: BindingAddress>(
         runtime: &CommandRuntime,
         providers: &[ProviderConfig<P, B>],
@@ -2003,18 +2034,27 @@ impl ProviderLoad {
         notices: &mut ProviderNoticeSink,
     ) -> Result<(ReportingProviderLoad, Option<AppError>), AppError> {
         let providers = provider_loading_configs(providers);
+        Self::load_reporting_loading(runtime, &providers, base_dir, notices)
+    }
+
+    pub(crate) fn load_reporting_loading(
+        runtime: &CommandRuntime,
+        providers: &[ProviderLoadingConfig],
+        base_dir: &ResolvedPath,
+        notices: &mut ProviderNoticeSink,
+    ) -> Result<(ReportingProviderLoad, Option<AppError>), AppError> {
         Ok(
-            match build_schema_factories_from_providers(runtime, &providers, base_dir, notices) {
+            match build_schema_factories_from_providers(runtime, providers, base_dir, notices) {
                 Ok((factories, load_errors)) => (
                     ReportingProviderLoad {
-                        context: WiringContext::from_loading(runtime, factories, &providers)?,
+                        context: WiringContext::from_loading(runtime, factories, providers)?,
                         load_errors,
                     },
                     None,
                 ),
                 Err(error) => (
                     ReportingProviderLoad {
-                        context: WiringContext::from_loading(runtime, Vec::new(), &providers)?,
+                        context: WiringContext::from_loading(runtime, Vec::new(), providers)?,
                         load_errors: HashMap::new(),
                     },
                     Some(error),
@@ -2220,6 +2260,20 @@ impl ProviderLoad {
     }
 
     #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn for_test_loading_with_load_errors(
+        runtime: &CommandRuntime,
+        factories: Vec<LoadedProviderFactory>,
+        provider_configs: &[ProviderLoadingConfig],
+        load_errors: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            context: WiringContext::from_loading(runtime, factories, provider_configs)
+                .expect("test mock inputs must be valid"),
+            load_errors,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_test_with_load_errors<P: PlaceholderKind, B: BindingAddress>(
         runtime: &CommandRuntime,
         factories: Vec<LoadedProviderFactory>,
@@ -2293,6 +2347,17 @@ impl From<ValidatedConfig<ExpandedInferredFile>> for ValidatedStateRefresh {
 }
 
 impl CompleteProviderLoad {
+    pub(crate) fn load_saved_candidate_sources(
+        &self,
+        sources: carina_core::config_loader::ProviderConfigurationSources,
+        base: &ProviderContext,
+    ) -> Result<
+        carina_core::config_loader::LoadedConfig,
+        carina_core::config_loader::ConfigurationLoadFailure,
+    > {
+        sources.load_saved_candidates(&self.context.loaded_providers, base)
+    }
+
     /// Check current source for secret candidates, retaining its canonical pair
     /// with this load. Provider-config value callbacks wait for verification of
     /// the recorded configuration; current keys receive host-only checks.
@@ -2379,6 +2444,14 @@ impl CheckedSavedPlanInputs {
 }
 
 impl ReportingProviderLoad {
+    pub(crate) fn load_configuration_sources(
+        &self,
+        sources: carina_core::config_loader::ProviderConfigurationSources,
+        base: &ProviderContext,
+    ) -> Result<carina_core::config_loader::LoadedConfig, AppError> {
+        self.context.load_configuration_sources(sources, base)
+    }
+
     pub(crate) fn validation_report<'a>(
         &'a self,
         parsed: &carina_core::config_loader::InferredRootDirectory,
@@ -3223,6 +3296,7 @@ pub(crate) fn provider_factory_source(config: &ProviderLoadingConfig) -> Option<
 }
 
 impl WiringContext {
+    #[cfg(any(test, feature = "test-utils"))]
     fn new<P: PlaceholderKind, B: BindingAddress>(
         runtime: &CommandRuntime,
         factories: Vec<LoadedProviderFactory>,
@@ -3439,6 +3513,16 @@ impl WiringContext {
         self.loaded_providers.provider_context()
     }
 
+    pub(crate) fn load_configuration_sources(
+        &self,
+        sources: carina_core::config_loader::ProviderConfigurationSources,
+        base: &ProviderContext,
+    ) -> Result<carina_core::config_loader::LoadedConfig, AppError> {
+        sources
+            .load(&self.loaded_providers, base)
+            .map_err(|error| AppError::ConfigurationLoad(Box::new(error)))
+    }
+
     pub fn schemas(&self) -> &SchemaRegistry {
         self.loaded_providers.schema_registry()
     }
@@ -3457,7 +3541,7 @@ impl WiringContext {
         load_errors: &HashMap<String, String>,
     ) -> BTreeSet<String> {
         carina_core::parser::unavailable_provider_kinds(
-            providers,
+            &provider_loading_configs(providers),
             &self.known_providers,
             load_errors,
         )
@@ -3475,6 +3559,7 @@ impl WiringContext {
             decryptor: None,
             custom_types: loaded.custom_types.with_failed_providers(unavailable),
             resource_types: loaded.resource_types.clone(),
+            provider_config_schemas: loaded.provider_config_schemas.clone(),
         }
     }
 
@@ -7606,7 +7691,7 @@ pub(crate) async fn prepare_refreshed_desired(
                     remote_bindings,
                     session,
                 )
-                .map_err(|error| AppError::ProviderInputResolution(Box::new(error)))
+                .map_err(AppError::from)
             },
         )
         .await,

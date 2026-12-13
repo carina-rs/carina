@@ -55,7 +55,7 @@ A saved plan also records the providers it was computed with: for each provider,
 
 Saved plans are tied to the plan-file format of the Carina version that wrote them. A plan written by another version is rejected with `Unsupported plan file version`; create it again with `carina plan --out`.
 
-The current saved-plan format is `53`, superseding `52`, and records value
+The current saved-plan format is `54`, superseding `53`, and records value
 dependency routes through waits so replay preserves consumer placement. It omits
 generated replacement naming metadata and retains evidence of waits satisfied by unchanged
 targets so their consumers can be scheduled, module output reference hints for
@@ -86,7 +86,7 @@ already in state. Upgraded pre-v12 values use the self-contained
 `argon2-legacy` form until a plaintext write replaces them with PHC. Carina
 verifies the re-evaluated scalar resource input against the digest, including
 literal map/struct fields and resource attributes in deferred templates.
-Provider configuration accepts public expressions only. The provider then
+Public provider configuration keeps its recorded values. The provider then
 receives the rehydrated plaintext, while state stores the exact digest carried
 by the plan placeholder. If a secret changed or can no longer be found, apply stops
 before planned provider mutations and asks you to run
@@ -187,3 +187,21 @@ Apply a saved plan:
 ```bash
 carina apply plan.json
 ```
+
+## Secret provider configuration
+
+A provider-declared secret accepts a direct `env("NAME")`, or omission when
+Optional. Required omission fails validation. Validate and LSP check syntax
+without reading environment values; runtime rejects unset and empty variables.
+The host masks provider diagnostics before callbacks. Human plans omit provider
+configuration and state never stores it.
+
+`plan --json` and `plan --out` contain the same document. Public provider fields
+remain visible, while secrets use
+`{"SecretEnv":{"variable":"NAME","hash":"$argon2id$..."}}`.
+Saved apply re-reads only the current configuration's checked env recipes and
+verifies the selected name and Argon2id hash before provider construction.
+Changing the authored name fails even if its value is identical. Unset or
+empty variables fail with the runtime environment diagnostic. Recreate the
+plan after changing a provider secret. A saved marker cannot authorize an
+environment read. Destroy and state refresh resolve the same protected values.

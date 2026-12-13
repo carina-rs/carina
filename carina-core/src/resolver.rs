@@ -292,7 +292,8 @@ impl From<crate::parser::ParseError> for ResolutionError {
             ParseErrorLeaf::Evaluation { line, error } => {
                 error.with_context(format!("Invalid expression at line {line}: "))
             }
-            error @ (ParseErrorLeaf::RetainedEvidence(_)
+            error @ (ParseErrorLeaf::ProviderSecret(_)
+            | ParseErrorLeaf::RetainedEvidence(_)
             | ParseErrorLeaf::SecretInConstraint { .. }
             | ParseErrorLeaf::InterpolationInConstraintString { .. }
             | ParseErrorLeaf::ValueWalk(_)

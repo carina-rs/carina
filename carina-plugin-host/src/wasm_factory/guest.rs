@@ -7436,8 +7436,8 @@ pub(super) mod tests {
     #[test]
     fn pattern_diagnostics_are_rendered_once_in_provider_load_error() {
         let json = r#"{
-                "first":{"type":"String", "identity_layer": {"pattern":{"regex":"(?=x)","mode":{"kind":"full"}}}, "member_layer": {}},
-                "second":{"type":"String", "identity_layer": {"pattern":{"regex":"[","mode":{"kind":"full"}}}, "member_layer": {}}
+                "first":{"attr_type":{"type":"String", "identity_layer": {"pattern":{"regex":"(?=x)","mode":{"kind":"full"}}}, "member_layer": {}},"secrecy":"Public"},
+                "second":{"attr_type":{"type":"String", "identity_layer": {"pattern":{"regex":"[","mode":{"kind":"full"}}}, "member_layer": {}},"secrecy":"Public"}
             }"#;
         let detail = wasm_convert::json_to_attribute_types(json).unwrap_err();
         let diagnostic = ProviderDiagnostic::new(detail)
@@ -10219,6 +10219,63 @@ pub(super) mod tests {
             !rendered.contains("prior operation timed out"),
             "component traps must not be mislabeled as timeouts: {rendered}"
         );
+    }
+
+    #[tokio::test]
+    async fn protocol28_is_rejected_after_info_before_schema_decode() {
+        let info =
+            r#"{"name":"acme","display_name":"Acme","version":"1.0.0","protocol_version":28}"#;
+        let escaped = info.replace('"', "\\\"");
+        // Only info can return. Schema calls trap, and full WIT binding also
+        // fails: the stable info preflight must reject protocol 28 first.
+        let wat = format!(
+            r#"
+            (component
+              (core module $m
+                (memory (export "memory") 1)
+                (data (i32.const 8) "{escaped}")
+                (func (export "info") (result i32)
+                  i32.const 0 i32.const 8 i32.store
+                  i32.const 4 i32.const {length} i32.store
+                  i32.const 0)
+                (func (export "schema") (result i32) unreachable))
+              (core instance $m (instantiate $m))
+              (func $info (result string)
+                (canon lift (core func $m "info") (memory $m "memory")))
+              (func $schema (result string)
+                (canon lift (core func $m "schema") (memory $m "memory")))
+              (instance $provider
+                (export "info" (func $info))
+                (export "schemas" (func $schema))
+                (export "provider-config-attribute-types" (func $schema)))
+              (export "carina:provider/provider@0.3.0" (instance $provider)))
+        "#,
+            length = info.len()
+        );
+        let engine = Engine::new(&build_engine_config()).unwrap();
+        let component = Component::new(&engine, wat).unwrap();
+        let error = match create_instance_for_world(
+            &engine,
+            &component,
+            local_provider_label("acme"),
+            GuestNetwork::SchemaOnly,
+            InstantiationWorld::Basic,
+            GuestCallBudget::PRODUCTION,
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("protocol 28 must fail before schema calls"),
+            Err(error) => error,
+        };
+        let WasmBindingCreationError::ProtocolVersion(text) = error else {
+            panic!("info must reject the protocol before binding or schema decoding")
+        };
+        let text = text.to_string();
+        assert!(text.contains("protocol version 28"), "{text}");
+        assert!(text.contains("29"), "{text}");
+        assert!(!text.contains("trap"), "{text}");
     }
 
     #[tokio::test]

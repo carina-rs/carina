@@ -607,8 +607,9 @@ type each bullet names; read that type's rustdoc for the details.
   `validation/secret_uses.rs` judges authored positions and forbidden reads;
   ordinary expressions, value bindings and module interfaces remain public.
   `PublicValue::admit` rejects protected values at ordinary expression boundaries.
-  `SecretPayload` has two mint authorities: `AllowedSecretPosition` for authored
-  calls and `SecretPayload::from_observation` for persisted/observed protection.
+  `SecretPayload` has three mint authorities: `AllowedSecretPosition` for authored
+  calls, `SecretPayload::from_observation` for persisted/observed protection, and
+  `SecretPayload::from_provider_env` for provider config with selected-name provenance.
   Known map/list payloads fail validation; `AllowedSecretPosition::seal` is the
   single runtime check rejecting map/list payloads whose type was unknown at
   validate, before live or saved apply.
@@ -735,6 +736,19 @@ type each bullet names; read that type's rustdoc for the details.
   Unproven regex containment defers to the value check. At annotated sinks,
   declaration equality and display-name equality do not replace identity
   admission; mismatch names expose differing constraints or scalar kinds.
+- **Provider configuration secrets** (carina#4737): protocol 29 config records
+  pair `attr_type` with mandatory `ConfigSecrecy::Public` or
+  `Secret(SecretRequirement::{Required, Optional})`, without a serde default.
+  Validated schema compilation and witness walks preserve both. The syntax-only
+  provider-secret checker mints opaque recipes only for direct literal env calls.
+  Analysis never reads them or sends secret attributes to validate_config.
+  Runtime reads the command EnvironmentSnapshot directly into SecretPayload;
+  ProviderConfigValue keeps public constructors separate from protected storage.
+  Session masking derives from payloads before callbacks. Saved-plan format 54
+  stores SecretEnv selected-name/Argon2id markers and verifies fresh checked
+  recipes at the existing rehydration boundary. Markers grant no env-read
+  authority. ReadOnlyProviderConfigs carries the same payloads without desired
+  projections. WIT 0.3.0, lock 5, state 22 and existing guest registration stay.
 - **Schema field transport**: `StructField` and `AttributeSchema` cross the
   WASM boundary as JSON via the `schemas: func() -> string` WIT export. The
   sole typed core/protocol boundary is `carina_core::protocol_convert`: the SDK
@@ -742,7 +756,7 @@ type each bullet names; read that type's rustdoc for the details.
   and projects them there before JSON serialization, while the host keeps only
   JSON/WIT glue and delegates protocol-record decoding to the same module.
   The nested `write_only` flag, the pattern mode, `InputRule.condition` and
-  Struct `input_rules` are required fields with no serde default, and
+  Struct `input_rules` and config `secrecy` are required fields with no serde default, and
   `MIN_SUPPORTED_PROTOCOL_VERSION` requires them; never add a default to
   them. Value floats and float range bounds are `FiniteF64`, admitted only through its checked
   constructor (carina#4257). SDK

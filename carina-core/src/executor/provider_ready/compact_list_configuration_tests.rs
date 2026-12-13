@@ -70,7 +70,8 @@ fn check_callback_before_factory(compact: bool, string_or_list: bool) {
             crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::StringList(
                 strings,
             )))
-            .unwrap(),
+            .unwrap()
+            .into(),
         );
     }
     let configs = crate::parser::ResolvedProviderConfigs::from_test_configs(vec![

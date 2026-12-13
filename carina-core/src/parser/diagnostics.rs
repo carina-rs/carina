@@ -82,6 +82,7 @@ impl ParseDiagnosticLocation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParseDiagnostic {
     Finding(SecretUseFinding),
+    ProviderSecret(crate::validation::provider_secrets::ProviderSecretFinding),
     Parser(ParserDiagnostic),
 }
 
@@ -133,6 +134,7 @@ impl ParseDiagnostic {
     pub fn message(&self) -> &str {
         match self {
             Self::Finding(finding) => finding.message(),
+            Self::ProviderSecret(finding) => finding.message(),
             Self::Parser(parser) => parser.message(),
         }
     }
@@ -140,6 +142,7 @@ impl ParseDiagnostic {
     pub fn file(&self) -> Option<&Path> {
         match self {
             Self::Finding(finding) => Some(finding.location().file().path()),
+            Self::ProviderSecret(finding) => Some(finding.location().file().path()),
             Self::Parser(parser) => parser.location().file(),
         }
     }
@@ -147,6 +150,9 @@ impl ParseDiagnostic {
     pub fn range(&self) -> Option<ParseWarningSpan> {
         match self {
             Self::Finding(finding) => {
+                ParseDiagnosticLocation::Authored(finding.location().clone()).range()
+            }
+            Self::ProviderSecret(finding) => {
                 ParseDiagnosticLocation::Authored(finding.location().clone()).range()
             }
             Self::Parser(parser) => parser.location().range(),
@@ -165,6 +171,9 @@ impl std::fmt::Display for ParseDiagnostic {
         }
         match self {
             Self::Finding(finding) => write!(f, "[{}] {}", finding.code(), finding.message()),
+            Self::ProviderSecret(finding) => {
+                write!(f, "[{}] {}", finding.code(), finding.message())
+            }
             Self::Parser(parser) => f.write_str(parser.message()),
         }
     }
@@ -200,7 +209,7 @@ impl ParseError {
                 let mut diagnostics = inner.diagnostics(Some(path), style);
                 for diagnostic in &mut diagnostics {
                     match diagnostic {
-                        ParseDiagnostic::Finding(_) => {}
+                        ParseDiagnostic::Finding(_) | ParseDiagnostic::ProviderSecret(_) => {}
                         ParseDiagnostic::Parser(parser) => {
                             if contextual {
                                 parser.map_message(|message| {
@@ -216,7 +225,7 @@ impl ParseError {
                 let mut diagnostics = inner.diagnostics(file, style);
                 for diagnostic in &mut diagnostics {
                     match diagnostic {
-                        ParseDiagnostic::Finding(_) => {}
+                        ParseDiagnostic::Finding(_) | ParseDiagnostic::ProviderSecret(_) => {}
                         ParseDiagnostic::Parser(parser) => match style {
                             ParseDiagnosticStyle::EditorBuffer => {
                                 parser.set_source_file(finding.location().file().path());
@@ -260,7 +269,7 @@ impl ParseError {
                 let mut diagnostics = inner.diagnostics(file, ParseDiagnosticStyle::Display);
                 for diagnostic in &mut diagnostics {
                     match diagnostic {
-                        ParseDiagnostic::Finding(_) => {}
+                        ParseDiagnostic::Finding(_) | ParseDiagnostic::ProviderSecret(_) => {}
                         ParseDiagnostic::Parser(parser) => {
                             parser.map_message(|message| format!(
                                 "Deferred `for` expression `{header}` at line {line} cannot build its body template because its loop value is not known at plan time: {message}"
@@ -277,6 +286,9 @@ impl ParseError {
             super::ParseErrorLayer::Leaf(leaf) => leaf,
         };
         let message = match leaf {
+            ParseErrorLeaf::ProviderSecret(finding) => {
+                return vec![ParseDiagnostic::ProviderSecret((**finding).clone())];
+            }
             ParseErrorLeaf::ProtectedFile(failure) => match failure.kind() {
                 ParseFailureKind::SecretPositions(report) => {
                     return report
@@ -405,7 +417,8 @@ impl ParseError {
                     }
                 }
                 // These leaves already retain their range or have none.
-                ParseErrorLeaf::RetainedEvidence(_)
+                ParseErrorLeaf::ProviderSecret(_)
+                | ParseErrorLeaf::RetainedEvidence(_)
                 | ParseErrorLeaf::InterpolationInConstraintString { .. }
                 | ParseErrorLeaf::UnavailableSecret(_)
                 | ParseErrorLeaf::ValueWalk(_)
@@ -514,6 +527,9 @@ mod tests {
             for (diagnostic, expected) in diagnostics.into_iter().zip(&findings) {
                 match diagnostic {
                     ParseDiagnostic::Finding(finding) => assert_eq!(&finding, expected),
+                    ParseDiagnostic::ProviderSecret(finding) => {
+                        panic!("unexpected provider secret finding: {finding:?}")
+                    }
                     ParseDiagnostic::Parser(parser) => {
                         panic!("finding lost its identity: {parser:?}")
                     }
@@ -547,6 +563,9 @@ mod tests {
         assert_eq!(absolute.len(), 1);
         match &absolute[0] {
             ParseDiagnostic::Parser(parser) => assert_eq!(parser.message(), error.to_string()),
+            ParseDiagnostic::ProviderSecret(finding) => {
+                panic!("public error became a provider secret finding: {finding:?}")
+            }
             ParseDiagnostic::Finding(finding) => {
                 panic!("public error became a finding: {finding:?}")
             }

@@ -1,0 +1,2 @@
+let t = env("FOO_TOKEN")
+let probe = acme.test.widget { name = "probe" }

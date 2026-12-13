@@ -251,6 +251,12 @@ fn parse_diagnostic_to_lsp(finding: carina_core::parser::ParseDiagnostic) -> Dia
                 finding.code().into(),
             )),
         ),
+        carina_core::parser::ParseDiagnostic::ProviderSecret(finding) => (
+            finding.message().into(),
+            Some(tower_lsp::lsp_types::NumberOrString::String(
+                finding.code().into(),
+            )),
+        ),
         carina_core::parser::ParseDiagnostic::Parser(parser) => (parser.into_parts().0, None),
     };
     let mut diagnostic = carina_diagnostic_range(range, DiagnosticSeverity::ERROR, message);

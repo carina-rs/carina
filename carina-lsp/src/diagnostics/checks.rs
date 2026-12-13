@@ -961,6 +961,8 @@ impl DiagnosticRun<'_> {
             .diagnostics_relative_to(&base.source_label())
             .into_iter()
             .flat_map(|diagnostic| match diagnostic {
+                ParseDiagnostic::ProviderSecret(finding) => self
+                    .render_parse_diagnostics(doc, vec![ParseDiagnostic::ProviderSecret(finding)]),
                 ParseDiagnostic::Finding(finding) => {
                     self.render_parse_diagnostics(doc, vec![ParseDiagnostic::Finding(finding)])
                 }
@@ -1197,6 +1199,13 @@ impl DiagnosticRun<'_> {
                             vec![carina_core::parser::ParseDiagnostic::Finding(finding)],
                         ))
                     }
+                    carina_core::parser::ParseDiagnostic::ProviderSecret(finding) => diagnostics
+                        .extend(self.render_parse_diagnostics(
+                            doc,
+                            vec![carina_core::parser::ParseDiagnostic::ProviderSecret(
+                                finding,
+                            )],
+                        )),
                     carina_core::parser::ParseDiagnostic::Parser(parser) => {
                         diagnostics.extend(render_merged(
                             doc,

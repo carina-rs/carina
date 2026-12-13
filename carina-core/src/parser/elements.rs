@@ -964,6 +964,7 @@ pub(crate) struct ProviderDeclaration {
     pub(crate) name: String,
     pub(crate) binding: Option<String>,
     pub(crate) attributes: Vec<ProviderAttributeLocations>,
+    pub(crate) secret_location: DeclarationLocation,
 }
 
 /// Provider-kind membership without borrowing stage-specific configuration
@@ -984,6 +985,10 @@ pub(crate) struct ProviderAttributeLocations {
     pub(crate) key: super::AttributeKey,
     pub(crate) key_location: DeclarationLocation,
     pub(crate) value_location: DeclarationLocation,
+    pub(crate) secret_recipe: Result<
+        crate::validation::provider_secrets::AuthoredProviderSecret,
+        crate::validation::provider_secrets::ProviderSecretForm,
+    >,
 }
 
 fn provider_declaration(
@@ -992,6 +997,7 @@ fn provider_declaration(
     file: &PreprocessedFile,
     source: &Path,
 ) -> Located<ProviderDeclaration> {
+    let secret_location = DeclarationLocation::block_header_from_pair(&pair, file, source);
     let mut parts = pair.into_inner();
     let name = parts.next().expect("provider name");
     let mut attributes = Vec::new();
@@ -1004,6 +1010,7 @@ fn provider_declaration(
             key,
             key_location: DeclarationLocation::from_pair(&key_pair, file, source),
             value_location: DeclarationLocation::from_pair(&value, file, source),
+            secret_recipe: crate::validation::provider_secrets::classify(value.clone()),
         });
     }
     Located::new(
@@ -1012,6 +1019,7 @@ fn provider_declaration(
             name: name.as_str().to_string(),
             binding,
             attributes,
+            secret_location,
         },
     )
 }
@@ -1102,6 +1110,9 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
             .map(|(key, value)| (key.clone(), value.as_value().clone()))
             .collect();
         self.expressions.attach_binding_projections(&values);
+    }
+    pub(crate) fn provider_declarations(&self) -> &[Located<ProviderDeclaration>] {
+        &self.providers
     }
     pub fn configuration_blocks(&self) -> &[Located<ConfigurationBlock>] {
         &self.configuration_blocks

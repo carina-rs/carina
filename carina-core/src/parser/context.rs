@@ -586,6 +586,17 @@ impl<'cfg> ParseContext<'cfg, AuthoredDiagnosticSource> {
         )
     }
 
+    pub(super) fn block_header_location(
+        &self,
+        pair: &pest::iterators::Pair<'_, Rule>,
+    ) -> super::DeclarationLocation {
+        super::DeclarationLocation::block_header_from_pair(
+            pair,
+            &self.diagnostic_source.file,
+            &self.diagnostic_source.path,
+        )
+    }
+
     pub(super) fn declaration_location(
         &self,
         pair: &pest::iterators::Pair<'_, Rule>,

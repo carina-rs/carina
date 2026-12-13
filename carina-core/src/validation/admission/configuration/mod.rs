@@ -143,6 +143,20 @@ fn admit_field<K: ConfigurationKind, P: PlaceholderKind, B: BindingAddress>(
     proof: crate::resource::knowledge::Classification<'_, P, B>,
     lookup: &dyn ValidatedCustomTypeLookup,
 ) -> Result<ConfigurationAdmission<K, P, B>, ConfigurationErrors> {
+    let secrecy = destination.contract.schema.parts()[&destination.contract.attribute].secrecy();
+    if matches!(secrecy, crate::schema::ConfigSecrecy::Secret(_))
+        && !matches!(
+            value,
+            Value::Deferred(crate::resource::DeferredValue::Secret(_))
+        )
+    {
+        return Err(ConfigurationErrors {
+            errors: vec![TypeError::value_type_mismatch(
+                "Secret".into(),
+                "Public".into(),
+            )],
+        });
+    }
     let checked = crate::schema::value_validation::validate_final_provider_value(
         destination.contract.attr(),
         &proof,

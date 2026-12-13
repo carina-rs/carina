@@ -635,6 +635,10 @@ fn provider_config_declared_fields_preserve_saved_and_protocol_wire_bytes() {
     });
     let main: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/configuration_wire.json")).unwrap();
+    let main = serde_json::json!({
+        "wire": main["wire"],
+        "saved_provider_configs": main["saved_provider_configs"],
+    });
     assert_eq!(
         actual, main,
         "valid configuration wire bytes must match main 55d8904e4"

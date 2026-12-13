@@ -1332,7 +1332,8 @@ pub(crate) fn validate_pending_function_type_check(
                                         message,
                                     }
                                 }
-                                leaf @ (ParseErrorLeaf::RetainedEvidence(_)
+                                leaf @ (ParseErrorLeaf::ProviderSecret(_)
+                | ParseErrorLeaf::RetainedEvidence(_)
                             | ParseErrorLeaf::Decrypt { .. }
                             | ParseErrorLeaf::InsideSecret { .. }
                             | ParseErrorLeaf::SecretInConstraint { .. }
@@ -1430,7 +1431,8 @@ pub(crate) fn evaluate_user_function<Source: super::context::EvaluationSource>(
                     line: call_line,
                     message,
                 },
-                leaf @ (ParseErrorLeaf::RetainedEvidence(_)
+                leaf @ (ParseErrorLeaf::ProviderSecret(_)
+                | ParseErrorLeaf::RetainedEvidence(_)
                 | ParseErrorLeaf::Decrypt { .. }
                 | ParseErrorLeaf::InsideSecret { .. }
                 | ParseErrorLeaf::SecretInConstraint { .. }

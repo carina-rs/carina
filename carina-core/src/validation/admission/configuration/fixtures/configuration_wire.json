@@ -1,4 +1,5 @@
 {
   "saved_provider_configs": "[{\"name\":\"owner\",\"attributes\":{\"second\":{\"Bool\":true},\"first\":{\"String\":\"value\"},\"token\":{\"String\":\"test-token\"}}}]",
-  "wire": "[[\"first\",\"value\",false],[\"second\",true,false],[\"token\",\"test-token\",false]]"
+  "wire": "[[\"first\",\"value\",false],[\"second\",true,false],[\"token\",\"test-token\",false]]",
+  "protected_wire": "[[\"api_token\",\"private-provider-token\",true],[\"region\",\"public-region\",false]]"
 }

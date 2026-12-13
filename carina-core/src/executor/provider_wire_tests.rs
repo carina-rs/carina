@@ -442,7 +442,8 @@ fn native_factory_rejects_non_wire_config_before_semantic_validation() {
         crate::resource::PublicValue::admit(tags(Value::Concrete(ConcreteValue::Duration(
             std::time::Duration::from_secs(u64::MAX),
         ))))
-        .unwrap(),
+        .unwrap()
+        .into(),
     );
     let configs = ResolvedProviderConfigs::from_test_configs(vec![config]).unwrap();
     let error = prepare_provider_ready_config(&factory, configs.iter().next().unwrap())

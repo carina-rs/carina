@@ -2410,7 +2410,8 @@ mod reload_skip_tests {
             carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
                 "us-east-1".into(),
             )))
-            .unwrap(),
+            .unwrap()
+            .into(),
         );
         let mut cfg_b = mk_config("awscc", Some("github.com/carina-rs/carina-provider-awscc"));
         cfg_b.attributes.insert(
@@ -2418,7 +2419,8 @@ mod reload_skip_tests {
             carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
                 "ap-northeast-1".into(),
             )))
-            .unwrap(),
+            .unwrap()
+            .into(),
         );
         let a = vec![(dir.clone(), discovered(cfg_a))];
         let b = vec![(dir, discovered(cfg_b))];
@@ -2532,14 +2534,16 @@ mod reload_skip_tests {
             carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
                 "us-east-1".into(),
             )))
-            .unwrap(),
+            .unwrap()
+            .into(),
         );
         cfg_a.attributes.insert(
             "profile",
             carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
                 "dev".into(),
             )))
-            .unwrap(),
+            .unwrap()
+            .into(),
         );
         let mut cfg_b = mk_config("awscc", Some("github.com/carina-rs/carina-provider-awscc"));
         cfg_b.attributes.insert(
@@ -2547,14 +2551,16 @@ mod reload_skip_tests {
             carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
                 "dev".into(),
             )))
-            .unwrap(),
+            .unwrap()
+            .into(),
         );
         cfg_b.attributes.insert(
             "region",
             carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
                 "us-east-1".into(),
             )))
-            .unwrap(),
+            .unwrap()
+            .into(),
         );
         let a = vec![(dir.clone(), discovered(cfg_a))];
         let b = vec![(dir, discovered(cfg_b))];

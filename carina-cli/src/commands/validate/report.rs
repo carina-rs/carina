@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::path::Path;
 
-use carina_core::config_loader::{ConfigurationLoadDiagnostic, load_configuration_report};
+use carina_core::config_loader::{ConfigurationLoadDiagnostic, ProviderConfigurationSources};
 use carina_core::parser::{DeclarationLocation, ParseWarning, ProviderContext, SourceSpan};
 use carina_core::paths::{DisplayPath, ResolvedPath};
 use carina_core::validation::merge_function_promise_diagnostics;
@@ -383,6 +383,9 @@ fn error_diagnostics(error: &AppError) -> Vec<Diagnostic> {
                         use carina_core::parser::{ParseDiagnostic, ParseDiagnosticLocation};
                         let diagnostic = match diagnostic {
                             ParseDiagnostic::Finding(finding) => ParseDiagnostic::Finding(finding),
+                            ParseDiagnostic::ProviderSecret(finding) => {
+                                ParseDiagnostic::ProviderSecret(finding)
+                            }
                             ParseDiagnostic::Parser(mut parser) => {
                                 parser.set_location(ParseDiagnosticLocation::Authored(
                                     finding.location().clone(),
@@ -487,6 +490,9 @@ fn parse_diagnostic(finding: carina_core::parser::ParseDiagnostic) -> Diagnostic
             finding.message().to_string(),
             Some(finding.code().to_owned()),
         ),
+        ParseDiagnostic::ProviderSecret(finding) => {
+            (finding.message().into(), Some(finding.code().into()))
+        }
         ParseDiagnostic::Parser(parser) => (parser.into_parts().0, None),
     };
     Diagnostic {
@@ -748,8 +754,7 @@ impl ValidateReport {
     }
 }
 
-type ProviderConfigs =
-    [carina_core::parser::ProviderConfig<carina_core::resource::ParserPlaceholder>];
+type ProviderConfigs = [carina_core::parser::ProviderLoadingConfig];
 
 pub(super) fn collect(
     runtime: Result<&CommandRuntime, AppError>,
@@ -823,7 +828,7 @@ fn collect_configuration(
         &mut crate::wiring::ProviderNoticeSink,
     ) -> Result<(ReportingProviderLoad, Option<AppError>), AppError>,
 ) -> ValidateReport {
-    let loaded = match load_configuration_report(project, provider_context, &Default::default()) {
+    let sources = match ProviderConfigurationSources::read(project) {
         Ok(loaded) => loaded,
         Err(error) => {
             let (errors, provider_warnings, parser_warnings) =
@@ -851,8 +856,42 @@ fn collect_configuration(
             );
         }
     };
-    let parsed = &loaded.parsed;
     let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut events = Vec::new();
+    let notices = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let collected = notices.clone();
+    let mut sink = crate::wiring::ProviderNoticeSink::new(move |notice| {
+        collected
+            .lock()
+            .expect("notice collection poisoned")
+            .push(notice)
+    });
+    let providers = loader(runtime, sources.providers(), project, &mut sink);
+    let provider_events = std::mem::take(&mut *notices.lock().expect("notice collection poisoned"))
+        .into_iter()
+        .map(HumanEvent::Notice)
+        .collect::<Vec<_>>();
+    let (providers, load_error) = match providers {
+        Ok(providers) => providers,
+        Err(error) => {
+            errors.push(error.into());
+            events.push(HumanEvent::Progress);
+            events.extend(provider_events);
+            return ValidateReport::finish(Vec::new(), errors, warnings, events);
+        }
+    };
+    errors.extend(load_error.map(Into::into));
+    let loaded = match providers.load_configuration_sources(sources, provider_context) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            errors.push(error.into());
+            events.push(HumanEvent::Progress);
+            events.extend(provider_events);
+            return ValidateReport::finish(Vec::new(), errors, warnings, events);
+        }
+    };
+    let parsed = &loaded.parsed;
     match super::upstream_source_findings(project, parsed) {
         Ok(findings) => errors.extend(
             findings
@@ -861,8 +900,6 @@ fn collect_configuration(
         ),
         Err(error) => errors.push(AppError::AnalysisInvariant(error).into()),
     }
-    let mut warnings = Vec::new();
-    let mut events = Vec::new();
     for warning in &parsed.warnings {
         add_warning(
             &mut warnings,
@@ -872,28 +909,7 @@ fn collect_configuration(
         );
     }
     events.push(HumanEvent::Progress);
-    let notices = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let collected = notices.clone();
-    let mut sink = crate::wiring::ProviderNoticeSink::new(move |notice| {
-        collected
-            .lock()
-            .expect("notice collection poisoned")
-            .push(notice)
-    });
-    let providers = loader(runtime, &parsed.providers, project, &mut sink);
-    events.extend(
-        std::mem::take(&mut *notices.lock().expect("notice collection poisoned"))
-            .into_iter()
-            .map(HumanEvent::Notice),
-    );
-    let (providers, load_error) = match providers {
-        Ok(providers) => providers,
-        Err(error) => {
-            errors.push(error.into());
-            return ValidateReport::finish(Vec::new(), errors, warnings, events);
-        }
-    };
-    errors.extend(load_error.map(Into::into));
+    events.extend(provider_events);
     let parts = providers
         .validation_report(parsed, project, false, &loaded.duplicate_declarations)
         .check_authored_inputs()
@@ -1006,7 +1022,7 @@ pub(super) fn collect_production(
     path: &Path,
     context: Option<&ProviderContext>,
 ) -> ValidateReport {
-    collect(runtime, path, context, ProviderLoad::load_reporting)
+    collect(runtime, path, context, ProviderLoad::load_reporting_loading)
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -1253,7 +1269,7 @@ mod tests {
                 // source reread, after the input findings have been collected.
                 std::fs::write(fixture.path().join("late.crn"), [0xff]).unwrap();
                 Ok((
-                    ProviderLoad::for_test_with_load_errors(
+                    ProviderLoad::for_test_loading_with_load_errors(
                         runtime,
                         Vec::new(),
                         providers,

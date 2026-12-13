@@ -10830,10 +10830,162 @@ fn config_definition_issues(
     issues
 }
 
+/// Whether a provider configuration entry contains public or protected material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigSecrecy {
+    Public,
+    Secret(SecretRequirement),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretRequirement {
+    Required,
+    Optional,
+}
+
+/// A type and its secrecy are one declaration throughout schema compilation.
+#[derive(Debug, Clone)]
+pub struct ConfigAttribute<R: PatternForm = Draft> {
+    attr_type: PatternAttributeType<R>,
+    secrecy: ConfigSecrecy,
+}
+
+pub struct ConfigAttributeParts<'a, R: PatternForm> {
+    pub attr_type: &'a PatternAttributeType<R>,
+    pub secrecy: ConfigSecrecy,
+}
+
+impl<R: PatternForm> ConfigAttribute<R> {
+    pub fn attr_type(&self) -> &PatternAttributeType<R> {
+        &self.attr_type
+    }
+    pub fn secrecy(&self) -> ConfigSecrecy {
+        self.secrecy
+    }
+    pub fn parts(&self) -> ConfigAttributeParts<'_, R> {
+        ConfigAttributeParts {
+            attr_type: &self.attr_type,
+            secrecy: self.secrecy,
+        }
+    }
+}
+impl<R: PatternForm> std::ops::Deref for ConfigAttribute<R> {
+    type Target = PatternAttributeType<R>;
+    fn deref(&self) -> &Self::Target {
+        &self.attr_type
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConfigSchemaBuilder {
+    attributes: BTreeMap<String, ConfigAttribute>,
+}
+impl ConfigSchemaBuilder {
+    pub fn attribute(mut self, name: impl Into<String>, attr_type: AttributeType) -> Self {
+        self.attributes.insert(
+            name.into(),
+            ConfigAttribute {
+                attr_type,
+                secrecy: ConfigSecrecy::Public,
+            },
+        );
+        self
+    }
+    pub fn secret_attribute(
+        mut self,
+        name: impl Into<String>,
+        attr_type: AttributeType,
+        requirement: SecretRequirement,
+    ) -> Self {
+        self.attributes.insert(
+            name.into(),
+            ConfigAttribute {
+                attr_type,
+                secrecy: ConfigSecrecy::Secret(requirement),
+            },
+        );
+        self
+    }
+    pub fn build(self) -> Result<ValidatedConfigSchema, ConfigSchemaValidationError> {
+        ValidatedConfigSchema::validate_attributes(self.attributes)
+    }
+}
+
 /// Provider-config attribute types that have passed the shared graph validator.
 #[derive(Debug, Clone, Default)]
 pub struct ValidatedConfigSchema {
-    attribute_types: BTreeMap<String, PatternAttributeType<Compiled>>,
+    attribute_types: BTreeMap<String, ConfigAttribute<Compiled>>,
+}
+
+#[cfg(test)]
+mod config_secrecy_tests {
+    use super::*;
+
+    #[test]
+    fn public_config_authoring_remains_public() {
+        let schema = ValidatedConfigSchema::validate(BTreeMap::from([(
+            "region".into(),
+            AttributeType::string(),
+        )]))
+        .unwrap();
+        assert_eq!(schema.parts()["region"].secrecy(), ConfigSecrecy::Public);
+    }
+
+    #[test]
+    fn config_secrecy_survives_compilation_and_witness_walks() {
+        let config = ValidatedConfigSchema::builder()
+            .attribute("region", AttributeType::string())
+            .secret_attribute(
+                "api_token",
+                AttributeType::string(),
+                SecretRequirement::Required,
+            )
+            .secret_attribute(
+                "opt_token",
+                AttributeType::string(),
+                SecretRequirement::Optional,
+            )
+            .build()
+            .unwrap();
+        let witness =
+            ValidatedProviderSchemaWitness::new(vec![], config, Default::default(), vec![])
+                .unwrap();
+        let wire = crate::protocol_convert::config_schema_to_protocol(witness.config()).unwrap();
+        let round_trip = crate::protocol_convert::protocol_to_config_schema(wire).unwrap();
+        for (name, secrecy) in [
+            ("region", ConfigSecrecy::Public),
+            (
+                "api_token",
+                ConfigSecrecy::Secret(SecretRequirement::Required),
+            ),
+            (
+                "opt_token",
+                ConfigSecrecy::Secret(SecretRequirement::Optional),
+            ),
+        ] {
+            assert_eq!(round_trip.parts()[name].secrecy(), secrecy);
+            assert!(round_trip.effective_type(name).is_some());
+            assert!(round_trip.rootless_type(name).is_some());
+        }
+    }
+
+    #[test]
+    fn secret_requirement_does_not_require_public_attributes() {
+        let schema = ValidatedConfigSchema::builder()
+            .attribute("region", AttributeType::string())
+            .secret_attribute(
+                "opt_token",
+                AttributeType::string(),
+                SecretRequirement::Optional,
+            )
+            .build()
+            .unwrap();
+        assert_eq!(schema.parts()["region"].secrecy(), ConfigSecrecy::Public);
+        assert_eq!(
+            schema.parts()["opt_token"].secrecy(),
+            ConfigSecrecy::Secret(SecretRequirement::Optional)
+        );
+    }
 }
 
 impl ValidatedConfigSchema {
@@ -10841,20 +10993,48 @@ impl ValidatedConfigSchema {
     pub fn validate(
         attribute_types: BTreeMap<String, AttributeType>,
     ) -> Result<Self, ConfigSchemaValidationError> {
-        let mut issues = config_definition_issues(&attribute_types);
-        let attribute_types = compile_schema::compile_all(attribute_types, |(name, attr_type)| {
+        Self::validate_attributes(
+            attribute_types
+                .into_iter()
+                .map(|(name, attr_type)| {
+                    (
+                        name,
+                        ConfigAttribute {
+                            attr_type,
+                            secrecy: ConfigSecrecy::Public,
+                        },
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    pub fn builder() -> ConfigSchemaBuilder {
+        ConfigSchemaBuilder::default()
+    }
+
+    fn validate_attributes(
+        attributes: BTreeMap<String, ConfigAttribute>,
+    ) -> Result<Self, ConfigSchemaValidationError> {
+        let types = attributes
+            .iter()
+            .map(|(name, attr)| (name.clone(), attr.attr_type.clone()))
+            .collect();
+        let mut issues = config_definition_issues(&types);
+        let attribute_types = compile_schema::compile_all(attributes, |(name, attribute)| {
+            let ConfigAttribute { attr_type, secrecy } = attribute;
             attr_type
                 .compile_patterns(
                     SchemaValidationIssueLocation::Attribute(name.clone().into()),
                     &mut issues,
                 )
-                .map(|attr_type| (name, attr_type))
+                .map(|attr_type| (name, ConfigAttribute { attr_type, secrecy }))
         });
         Self::finish_validation(attribute_types, issues)
     }
 
     fn finish_validation(
-        attribute_types: Option<BTreeMap<String, CompiledAttributeType>>,
+        attribute_types: Option<BTreeMap<String, ConfigAttribute<Compiled>>>,
         mut issues: Vec<SchemaDefinitionIssue>,
     ) -> Result<Self, ConfigSchemaValidationError> {
         normalize_issues(&mut issues);
@@ -10864,7 +11044,7 @@ impl ValidatedConfigSchema {
         }
     }
 
-    pub fn parts(&self) -> &BTreeMap<String, PatternAttributeType<Compiled>> {
+    pub fn parts(&self) -> &BTreeMap<String, ConfigAttribute<Compiled>> {
         &self.attribute_types
     }
 
@@ -10891,8 +11071,7 @@ impl ValidatedConfigSchema {
     pub fn rootless_type(&self, name: &str) -> Option<RootlessType> {
         self.attribute_types
             .get(name)
-            .cloned()
-            .map(RootlessType::from_validated_config_type)
+            .map(|attribute| RootlessType::from_validated_config_type(attribute.attr_type.clone()))
     }
 
     pub fn effective_field_at_path(&self, path: &[String]) -> Option<EffectiveField<'_>> {
@@ -15125,7 +15304,7 @@ pub fn builtin_type_registry() -> &'static HashMap<TypeIdentity, CompiledAttribu
             .map(|declaration| {
                 let identity = crate::provider::identified_custom_type_identity(&declaration)
                     .expect("built-in must have an identity");
-                (identity.clone(), declaration)
+                (identity.clone(), declaration.attr_type)
             })
             .collect()
     })

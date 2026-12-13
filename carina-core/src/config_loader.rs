@@ -163,7 +163,8 @@ impl DuplicateDeclaration {
                         .iter()
                         .any(|occurrence| occurrence.kind == DeclarationKind::UserFunction)
             }
-            parser::ParseErrorLeaf::RetainedEvidence(_)
+            parser::ParseErrorLeaf::ProviderSecret(_)
+            | parser::ParseErrorLeaf::RetainedEvidence(_)
             | parser::ParseErrorLeaf::Decrypt { .. }
             | parser::ParseErrorLeaf::InsideSecret { .. }
             | parser::ParseErrorLeaf::SecretInConstraint { .. }
@@ -594,6 +595,17 @@ impl<E: parser::ExportParamLike + Clone> RootDirectoryParse<E> {
 }
 
 impl<E> RootDirectoryParse<E> {
+    pub fn admit_provider_secret_sources(
+        &mut self,
+        context: &ProviderContext,
+    ) -> Result<(), parser::ParseError> {
+        crate::validation::provider_secrets::admit_sources(
+            &mut self.parsed.providers,
+            self.parsed.parser_binding_metadata.syntax(),
+            context,
+        )
+    }
+
     pub fn resolve_provider_unresolved_attributes(
         &mut self,
         config: &ProviderContext,
@@ -1066,6 +1078,96 @@ struct DirectoryInputs {
     sources: Vec<(ResolvedPath, String)>,
 }
 
+/// Captured source files whose only exposed data is literal provider headers.
+/// Evaluating their values requires one loaded provider/schema snapshot.
+pub struct ProviderConfigurationSources {
+    directory: ResolvedPath,
+    inputs: DirectoryInputs,
+    providers: Vec<parser::ProviderLoadingConfig>,
+}
+
+impl ProviderConfigurationSources {
+    pub fn read(directory: &ResolvedPath) -> Result<Self, ConfigurationLoadFailure> {
+        let inputs = read_configuration_inputs(directory)?;
+        let context = ProviderContext::new(crate::EnvironmentSnapshot::new([]));
+        let mut providers = Vec::new();
+        for (file, source) in &inputs.sources {
+            let path = file.source_label();
+            providers.extend(
+                parser::parse_provider_loading_declarations(source, &path, &context).map_err(
+                    |error| {
+                        ConfigurationLoadFailure::located(
+                            LocatedParseError::in_file(&path, error),
+                            &directory.source_label(),
+                        )
+                    },
+                )?,
+            );
+        }
+        Ok(Self {
+            directory: directory.clone(),
+            inputs,
+            providers,
+        })
+    }
+
+    pub fn providers(&self) -> &[parser::ProviderLoadingConfig] {
+        &self.providers
+    }
+
+    pub fn load(
+        self,
+        snapshot: &crate::provider::LoadedProviderSnapshot,
+        base: &ProviderContext,
+    ) -> Result<LoadedConfig, ConfigurationLoadFailure> {
+        self.load_in_context(snapshot, base, strict_resolution_context())
+    }
+
+    pub fn load_saved_candidates(
+        self,
+        snapshot: &crate::provider::LoadedProviderSnapshot,
+        base: &ProviderContext,
+    ) -> Result<LoadedConfig, ConfigurationLoadFailure> {
+        self.load_in_context(
+            snapshot,
+            base,
+            ResolutionContext::issue(ResolutionPhase::SavedRehydration),
+        )
+    }
+
+    fn load_in_context(
+        self,
+        snapshot: &crate::provider::LoadedProviderSnapshot,
+        base: &ProviderContext,
+        resolution: ResolutionContext,
+    ) -> Result<LoadedConfig, ConfigurationLoadFailure> {
+        // Secrecy must be available before value parsing. Nominal type
+        // resolution stays at the caller's existing phase and is settled by
+        // the loaded validation catalog after this initial parse.
+        let mut context = base.clone();
+        context.provider_config_schemas = snapshot
+            .provider_context()
+            .as_provider_context()
+            .provider_config_schemas
+            .clone();
+        let known = snapshot
+            .factories()
+            .iter()
+            .map(|factory| factory.name().to_owned())
+            .collect();
+        let unavailable =
+            parser::unavailable_provider_kinds(&self.providers, &known, &HashMap::new());
+        context.custom_types = context.custom_types.with_failed_providers(unavailable);
+        load_configuration_from_inputs(
+            &self.directory,
+            &context,
+            &SchemaRegistry::new(),
+            resolution,
+            self.inputs,
+        )
+    }
+}
+
 impl DirectoryInputs {
     fn parse(
         &self,
@@ -1449,12 +1551,9 @@ pub fn load_configuration_for_saved_rehydration(
     )
 }
 
-fn load_configuration_in_context(
+fn read_configuration_inputs(
     path: &ResolvedPath,
-    config: &ProviderContext,
-    schemas: &SchemaRegistry,
-    resolution: ResolutionContext,
-) -> Result<LoadedConfig, ConfigurationLoadFailure> {
+) -> Result<DirectoryInputs, ConfigurationLoadFailure> {
     let resolved = path.clone();
     let path_label = resolved.source_label();
     let path = path_label.as_path();
@@ -1487,132 +1586,151 @@ fn load_configuration_in_context(
         let inputs = files.read_all(&SourceOverrides::new()).map_err(|failure| {
             ConfigurationLoadFailure::file(failure.to_string(), &failure.file)
         })?;
-        let parsed_files = match inputs.parse(config) {
-            Ok(v) => v,
-            Err(located) => {
-                return Err(ConfigurationLoadFailure::located(located, path));
-            }
-        };
-        let authored_bindings = AuthoredBindingView::from_directory_files(&parsed_files);
-        let duplicate_declarations = find_duplicate_declarations(path, &parsed_files);
-
-        let empty_parsed = ParsedFile::default;
-        let mut merged = empty_parsed();
-        let mut unresolved_merged = empty_parsed();
-        let mut parse_errors: Vec<ConfigurationLoadFailure> = Vec::new();
-        let mut backend_file: Option<ResolvedPath> = None;
-
-        for ((file, resolved), (io_file, _)) in parsed_files.into_iter().zip(inputs.sources) {
-            let mut parsed = resolved.into_inner();
-            let mut unresolved = parsed.clone();
-            if let Err(e) = parser::resolve_resource_refs_with_backend_failure(
-                &mut parsed,
-                config,
-                None,
-                snapshot_resolution_context(resolution),
-            ) {
-                let is_backend = e.is_backend();
-                let mut located = LocatedParseError::in_file(&file, e.into_parse_error());
-                located.backend = is_backend;
-                parse_errors.push(ConfigurationLoadFailure::located(located, path));
-                continue;
-            }
-
-            // The legacy form unrolled both `merge_parsed_file` calls
-            // because the match arm needed independent control over
-            // backend collision. Now that the match is gone, both
-            // merges can delegate to the same helper. Backend collision
-            // for `merged` is checked explicitly below (mirroring the
-            // legacy "multiple backend blocks defined" error); the
-            // unresolved copy only ever stored a single backend, so we
-            // strip it before merging to avoid accidentally overwriting
-            // `unresolved_merged.backend`.
-            unresolved.backend = None;
-            merge_parsed_file(&mut unresolved_merged, unresolved);
-
-            let backend = parsed.backend.take();
-            merge_parsed_file(&mut merged, parsed);
-            if let Some(backend) = backend {
-                if merged.backend.is_some() {
-                    parse_errors.push(ConfigurationLoadFailure::file_diagnostic(
-                        format!("{}: multiple backend blocks defined", file.display()),
-                        "multiple backend blocks defined".to_string(),
-                        &file,
-                    ));
-                } else {
-                    merged.backend = Some(backend);
-                    backend_file = Some(io_file);
-                }
-            }
-        }
-
-        if !parse_errors.is_empty() {
-            let backend = parse_errors
-                .iter()
-                .any(|error| error.kind() == ConfigurationLoadFailureKind::BackendInput);
-            let message = parse_errors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Err(ConfigurationLoadFailure {
-                kind: if backend {
-                    ConfigurationLoadFailureKind::BackendInput
-                } else {
-                    ConfigurationLoadFailureKind::Configuration
-                },
-                message,
-                diagnostics: parse_errors
-                    .into_iter()
-                    .flat_map(|error| error.diagnostics)
-                    .collect(),
-            });
-        }
-
-        // Resolve references on the merged result so cross-file
-        // `ResourceRef`s can see every sibling binding.
-        if let Err(e) = parser::resolve_resource_refs_with_backend_failure(
-            &mut merged,
-            config,
-            None,
-            resolution,
-        ) {
-            let backend = e.is_backend();
-            return Err(ConfigurationLoadFailure::parse(
-                e.into_parse_error(),
-                backend,
-            ));
-        }
-        if let Err(e) = parser::resolve_snapshot_function_calls_in_context(
-            &mut unresolved_merged,
-            config,
-            snapshot_resolution_context(resolution),
-        ) {
-            return Err(ConfigurationLoadFailure::parse(e, false));
-        }
-
-        // `finalize_provider_configs` is intentionally NOT called here.
-        // The merged result is still pre-module-expansion, so deferred
-        // `default_tags = mod.tags` shapes cannot be resolved yet. The
-        // CLI calls finalize after `module_resolver::resolve_modules_with_config`
-        // (see `carina-cli/src/commands/mod.rs`); LSP follows the same
-        // contract. See #2717.
-
-        // Phase transition: post-resolve, run rhs-driven inference over
-        // every `exports { ... }` declaration so downstream consumers
-        // retain origin and unchecked provenance per export (#2360 stage 2).
-        let inferred = crate::validation::inference::apply_inference(merged, schemas, config);
-
-        Ok(LoadedConfig {
-            parsed: RootDirectoryParse::with_resolution(inferred, resolution),
-            authored_bindings,
-            unresolved_parsed: UnresolvedConfigSnapshot::from_parsed(unresolved_merged),
-            backend_file,
-            duplicate_declarations,
-        })
+        Ok(inputs)
     } else {
         Err(format!("Path not found: {}", path.display()).into())
     }
+}
+
+fn load_configuration_in_context(
+    path: &ResolvedPath,
+    config: &ProviderContext,
+    schemas: &SchemaRegistry,
+    resolution: ResolutionContext,
+) -> Result<LoadedConfig, ConfigurationLoadFailure> {
+    let inputs = read_configuration_inputs(path)?;
+    load_configuration_from_inputs(path, config, schemas, resolution, inputs)
+}
+
+fn load_configuration_from_inputs(
+    path: &ResolvedPath,
+    config: &ProviderContext,
+    schemas: &SchemaRegistry,
+    resolution: ResolutionContext,
+    inputs: DirectoryInputs,
+) -> Result<LoadedConfig, ConfigurationLoadFailure> {
+    let path_label = path.source_label();
+    let path = path_label.as_path();
+    let parsed_files = match inputs.parse(config) {
+        Ok(v) => v,
+        Err(located) => {
+            return Err(ConfigurationLoadFailure::located(located, path));
+        }
+    };
+    let authored_bindings = AuthoredBindingView::from_directory_files(&parsed_files);
+    let duplicate_declarations = find_duplicate_declarations(path, &parsed_files);
+
+    let empty_parsed = ParsedFile::default;
+    let mut merged = empty_parsed();
+    let mut unresolved_merged = empty_parsed();
+    let mut parse_errors: Vec<ConfigurationLoadFailure> = Vec::new();
+    let mut backend_file: Option<ResolvedPath> = None;
+
+    for ((file, resolved), (io_file, _)) in parsed_files.into_iter().zip(inputs.sources) {
+        let mut parsed = resolved.into_inner();
+        let mut unresolved = parsed.clone();
+        if let Err(e) = parser::resolve_resource_refs_with_backend_failure(
+            &mut parsed,
+            config,
+            None,
+            snapshot_resolution_context(resolution),
+        ) {
+            let is_backend = e.is_backend();
+            let mut located = LocatedParseError::in_file(&file, e.into_parse_error());
+            located.backend = is_backend;
+            parse_errors.push(ConfigurationLoadFailure::located(located, path));
+            continue;
+        }
+
+        // The legacy form unrolled both `merge_parsed_file` calls
+        // because the match arm needed independent control over
+        // backend collision. Now that the match is gone, both
+        // merges can delegate to the same helper. Backend collision
+        // for `merged` is checked explicitly below (mirroring the
+        // legacy "multiple backend blocks defined" error); the
+        // unresolved copy only ever stored a single backend, so we
+        // strip it before merging to avoid accidentally overwriting
+        // `unresolved_merged.backend`.
+        unresolved.backend = None;
+        merge_parsed_file(&mut unresolved_merged, unresolved);
+
+        let backend = parsed.backend.take();
+        merge_parsed_file(&mut merged, parsed);
+        if let Some(backend) = backend {
+            if merged.backend.is_some() {
+                parse_errors.push(ConfigurationLoadFailure::file_diagnostic(
+                    format!("{}: multiple backend blocks defined", file.display()),
+                    "multiple backend blocks defined".to_string(),
+                    &file,
+                ));
+            } else {
+                merged.backend = Some(backend);
+                backend_file = Some(io_file);
+            }
+        }
+    }
+
+    if !parse_errors.is_empty() {
+        let backend = parse_errors
+            .iter()
+            .any(|error| error.kind() == ConfigurationLoadFailureKind::BackendInput);
+        let message = parse_errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(ConfigurationLoadFailure {
+            kind: if backend {
+                ConfigurationLoadFailureKind::BackendInput
+            } else {
+                ConfigurationLoadFailureKind::Configuration
+            },
+            message,
+            diagnostics: parse_errors
+                .into_iter()
+                .flat_map(|error| error.diagnostics)
+                .collect(),
+        });
+    }
+
+    // Resolve references on the merged result so cross-file
+    // `ResourceRef`s can see every sibling binding.
+    if let Err(e) =
+        parser::resolve_resource_refs_with_backend_failure(&mut merged, config, None, resolution)
+    {
+        let backend = e.is_backend();
+        return Err(ConfigurationLoadFailure::parse(
+            e.into_parse_error(),
+            backend,
+        ));
+    }
+    if let Err(e) = parser::resolve_snapshot_function_calls_in_context(
+        &mut unresolved_merged,
+        config,
+        snapshot_resolution_context(resolution),
+    ) {
+        return Err(ConfigurationLoadFailure::parse(e, false));
+    }
+
+    // `finalize_provider_configs` is intentionally NOT called here.
+    // The merged result is still pre-module-expansion, so deferred
+    // `default_tags = mod.tags` shapes cannot be resolved yet. The
+    // CLI calls finalize after `module_resolver::resolve_modules_with_config`
+    // (see `carina-cli/src/commands/mod.rs`); LSP follows the same
+    // contract. See #2717.
+
+    // Phase transition: post-resolve, run rhs-driven inference over
+    // every `exports { ... }` declaration so downstream consumers
+    // retain origin and unchecked provenance per export (#2360 stage 2).
+    let inferred = crate::validation::inference::apply_inference(merged, schemas, config);
+
+    Ok(LoadedConfig {
+        parsed: RootDirectoryParse::with_resolution(inferred, resolution),
+        authored_bindings,
+        unresolved_parsed: UnresolvedConfigSnapshot::from_parsed(unresolved_merged),
+        backend_file,
+        duplicate_declarations,
+    })
 }
 
 /// Parse all `.crn` files in a directory and return a merged `ParsedFile`.
@@ -1864,7 +1982,8 @@ impl DirectoryParseFailure {
                 );
                 for diagnostic in &mut diagnostics {
                     match diagnostic {
-                        parser::ParseDiagnostic::Finding(_) => {}
+                        parser::ParseDiagnostic::Finding(_)
+                        | parser::ParseDiagnostic::ProviderSecret(_) => {}
                         parser::ParseDiagnostic::Parser(parser) => {
                             parser.map_message(|message| {
                                 format!("{}: {message}", location.display())
@@ -2317,6 +2436,12 @@ pub(crate) fn parse_directory_files_located_from_root(
     config: &ProviderContext,
     display_root: &Path,
 ) -> Result<Vec<(PathBuf, DirectoryResolvedFile)>, LocatedParseError> {
+    for (path, source) in files {
+        let metadata = parser::parse_syntax_inventory(source, path)
+            .map_err(|error| LocatedParseError::in_file(path, (*error).into_detail()))?;
+        crate::validation::provider_secrets::check_inventory(metadata.syntax(), config)
+            .map_err(|error| LocatedParseError::in_file(path, error))?;
+    }
     let directory_functions = parser::top_level_user_functions_in_files(files, config)
         .map_err(LocatedParseError::directory_wide)?;
     let mut directory_module_parameters = HashSet::new();

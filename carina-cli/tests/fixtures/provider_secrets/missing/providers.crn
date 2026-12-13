@@ -1,0 +1,4 @@
+provider acme {
+  source = "file://acme.wasm"
+  region = "ap-northeast-1"
+}

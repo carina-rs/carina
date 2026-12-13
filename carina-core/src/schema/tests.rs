@@ -6180,6 +6180,7 @@ fn admit_builtin_type(attr_type: super::AttributeType) -> AttributeType {
     ValidatedConfigSchema::validate(BTreeMap::from([("value".to_string(), attr_type)]))
         .expect("builtin type must pass schema admission")
         .parts()["value"]
+        .attr_type()
         .clone()
 }
 

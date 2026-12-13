@@ -1,0 +1,186 @@
+{
+  "version": 54,
+  "carina_version": "<VERSION>",
+  "timestamp": "<TIMESTAMP>",
+  "source_path": "<SOURCE>",
+  "source_identity": "<SOURCE>",
+  "state_lineage": null,
+  "state_serial": null,
+  "provider_configs": [
+    {
+      "name": "acme",
+      "attributes": {
+        "region": {
+          "String": "ap-northeast-1"
+        },
+        "api_token": {
+          "SecretEnv": {
+            "variable": "FOO_TOKEN",
+            "hash": "$argon2id$v=19$m=19456,t=2,p=1$NvMwTaJnLMR1q7CziDbMxA$4be8Dam8xZE1pFAxwbZa9InLYZOGCOot12OU9BuRhnM"
+          }
+        }
+      },
+      "source": "file://acme.wasm"
+    }
+  ],
+  "backend_config": {
+    "backend_type": "local",
+    "attributes": {
+      "path": {
+        "String": "carina.state.json"
+      }
+    }
+  },
+  "plan": {
+    "effects": [
+      {
+        "Create": {
+          "id": {
+            "provider": "acme",
+            "resource_type": "test.widget",
+            "identity": "probe"
+          },
+          "attributes": {
+            "name": {
+              "String": "probe"
+            }
+          },
+          "directives": {
+            "force_delete": false,
+            "create_before_destroy": false,
+            "prevent_destroy": {
+              "kind": "unspecified"
+            }
+          },
+          "prefixes": {},
+          "binding": "probe",
+          "dependencies": null,
+          "module_source": null
+        }
+      }
+    ]
+  },
+  "sorted_resources": [
+    {
+      "id": {
+        "provider": "acme",
+        "resource_type": "test.widget",
+        "identity": "probe"
+      },
+      "attributes": {
+        "name": {
+          "String": "probe"
+        }
+      },
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "prefixes": {},
+      "binding": "probe",
+      "dependencies": null,
+      "module_source": null
+    }
+  ],
+  "sorted_value_destroy_dependencies": [
+    []
+  ],
+  "sorted_explicit_destroy_dependencies": [
+    []
+  ],
+  "unresolved_resources": [
+    {
+      "id": {
+        "provider": "acme",
+        "resource_type": "test.widget",
+        "identity": "probe"
+      },
+      "attributes": {
+        "name": {
+          "String": "probe"
+        }
+      },
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "prefixes": {},
+      "binding": "probe",
+      "dependencies": null,
+      "module_source": null
+    }
+  ],
+  "compositions": [],
+  "data_sources": [],
+  "data_source_origins": [],
+  "data_source_values": [],
+  "current_states": [
+    {
+      "kind": "managed",
+      "id": {
+        "provider": "acme",
+        "resource_type": "test.widget",
+        "identity": "probe"
+      },
+      "current": {
+        "status": "absent",
+        "state": {
+          "id": {
+            "provider": "acme",
+            "resource_type": "test.widget",
+            "identity": "probe"
+          },
+          "identifier": null,
+          "attributes": {},
+          "exists": false,
+          "dependency_bindings": []
+        }
+      }
+    }
+  ],
+  "upstream_snapshot": {},
+  "upstream_sources": [],
+  "wait_bindings": [],
+  "persisted_directive_changes": [],
+  "schema_fingerprints": {
+    "providers": {
+      "acme": {
+        "schemas": [
+          {
+            "kind": "resource",
+            "resource_type": "test.widget",
+            "fingerprint": {
+              "present": "50f5f09480d7761012804c7d73cb80a9860a0270ce8c3905011e9e6e863836ac"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "provider_artifacts": {
+    "acme": {
+      "kind": "wasm",
+      "sha256": "de753a62da043e18844b8372a6c00eb3e8d3275bcd9c22b23c5e068dab0362f7",
+      "origin": {
+        "kind": "file"
+      }
+    }
+  },
+  "provider_scopes": [
+    {
+      "instance": {
+        "provider": "acme",
+        "provider_instance": null
+      },
+      "scope": {
+        "kind": "unavailable"
+      }
+    }
+  ]
+}

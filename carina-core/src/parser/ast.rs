@@ -6039,7 +6039,7 @@ impl ProviderLoadingConfig {
 ))]
 pub struct ProviderConfig<P: ValueKind = NoPlaceholder, B: BindingAddress = RelativeBindingName> {
     pub name: String,
-    pub attributes: super::ConfigurationAttributes<crate::resource::PublicValue<P, B>>,
+    pub attributes: super::ConfigurationAttributes<super::ProviderConfigValue<P, B>>,
     /// Default tags to apply to all resources that support tags.
     /// Extracted from `default_tags = { ... }` in the provider block.
     #[serde(
@@ -6095,6 +6095,10 @@ impl<P: ValueKind, B: BindingAddress> ProviderConfig<P, B> {
             unresolved_attributes,
             binding,
         } = self;
+        let mapped_attributes = attributes
+            .iter()
+            .map(|(key, value)| value.try_map_stage(map).map(|value| (key.clone(), value)))
+            .collect::<Result<_, E>>()?;
         let mut section =
             |values: &super::ConfigurationAttributes<crate::resource::PublicValue<P, B>>| {
                 values
@@ -6108,7 +6112,7 @@ impl<P: ValueKind, B: BindingAddress> ProviderConfig<P, B> {
             };
         Ok(ProviderConfig {
             name: name.clone(),
-            attributes: section(attributes)?,
+            attributes: mapped_attributes,
             default_tags: section(default_tags)?,
             source: source.clone(),
             version: version.clone(),
@@ -6162,7 +6166,7 @@ impl<B: BindingAddress> ProviderConfig<ParserPlaceholder, B> {
             name: self.name,
             attributes: self
                 .attributes
-                .into_try_map(crate::resource::PublicValue::into_expanded)?,
+                .into_try_map(super::ProviderConfigValue::into_expanded)?,
             default_tags: self
                 .default_tags
                 .into_try_map(crate::resource::PublicValue::into_expanded)?,

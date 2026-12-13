@@ -1,0 +1,2 @@
+let region = "ap-northeast-1"
+let probe = acme.test.widget { name = "probe" }

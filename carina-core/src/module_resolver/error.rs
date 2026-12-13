@@ -702,6 +702,9 @@ impl ModuleError {
                         ParseDiagnostic::Finding(finding) => {
                             findings.push(ParseDiagnostic::Finding(finding))
                         }
+                        ParseDiagnostic::ProviderSecret(finding) => {
+                            findings.push(ParseDiagnostic::ProviderSecret(finding))
+                        }
                         ParseDiagnostic::Parser(parser) => messages.push(parser.into_parts().0),
                     }
                 }
@@ -854,7 +857,7 @@ fn map_parser_messages(
 ) -> Vec<ParseDiagnostic> {
     for diagnostic in &mut diagnostics {
         match diagnostic {
-            ParseDiagnostic::Finding(_) => {}
+            ParseDiagnostic::Finding(_) | ParseDiagnostic::ProviderSecret(_) => {}
             ParseDiagnostic::Parser(parser) => parser.map_message(&map),
         }
     }
@@ -885,7 +888,8 @@ fn parse_error_is_deferred_for_body_rejection(error: &ParseError) -> bool {
         ParseErrorLayer::Leaf(leaf) => match leaf {
             ParseErrorLeaf::DeferredForBodyUnsupported(_)
             | ParseErrorLeaf::UndefinedDeferredIterable { .. } => true,
-            ParseErrorLeaf::RetainedEvidence(_)
+            ParseErrorLeaf::ProviderSecret(_)
+            | ParseErrorLeaf::RetainedEvidence(_)
             | ParseErrorLeaf::Decrypt { .. }
             | ParseErrorLeaf::InsideSecret { .. }
             | ParseErrorLeaf::SecretInConstraint { .. }
@@ -1005,6 +1009,9 @@ mod tests {
                 crate::parser::ParseDiagnostic::Finding(finding) => {
                     panic!("public module error became a finding: {finding:?}")
                 }
+                crate::parser::ParseDiagnostic::ProviderSecret(finding) => {
+                    panic!("public module error became a provider secret finding: {finding:?}")
+                }
             }
         }
     }
@@ -1032,6 +1039,9 @@ mod tests {
         for diagnostic in error.diagnostics(Some(Path::new("/project"))) {
             match diagnostic {
                 crate::parser::ParseDiagnostic::Finding(finding) => findings.push(finding),
+                crate::parser::ParseDiagnostic::ProviderSecret(finding) => {
+                    panic!("unexpected provider secret finding: {finding:?}")
+                }
                 crate::parser::ParseDiagnostic::Parser(parser) => {
                     messages.push(parser.message().to_owned())
                 }

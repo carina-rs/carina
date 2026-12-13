@@ -343,3 +343,16 @@ A local build cannot link the host AWS credential import by default, and metadat
 ## Next steps
 
 [Versioning and Compatibility](/providers/writing/versioning/) explains which Carina releases can load your provider and what to do when the protocol changes. The protocol-level details behind these pages are in [docs/protocol.md](https://github.com/carina-rs/carina/blob/main/docs/protocol.md).
+
+## Secret configuration tests
+
+Test Required omission, Optional omission, direct literal `env("NAME")`,
+unset and empty variables, and syntax rejection without echoing authored
+values. Use directory fixtures with separate `main.crn`, `providers.crn` and
+local `backend.crn` files. Inject environment variables into child commands;
+validation and LSP must agree on diagnostic code, message and the full span.
+Exercise warnings and error causes before initialization and during CRUD
+without guest secret registration. Check that JSON/out retain Public fields
+and only SecretEnv name/Argon2id markers, and that saved apply rejects a
+changed value or selected variable before mutations. Include destroy, refresh
+and bucket-deletion configuration resolution without contacting a real cloud.

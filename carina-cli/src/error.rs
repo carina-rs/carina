@@ -1539,6 +1539,8 @@ pub enum AppError {
     /// Runtime provider resolution retains its typed resolution cause.
     #[error("Provider attribute resolution error")] // error-chain: caller-renders-sources
     ProviderInputResolution(#[source] Box<carina_core::parser::ProviderConfigResolutionError>),
+    #[error(transparent)]
+    ProviderSecret(Box<carina_core::validation::provider_secrets::ProviderSecretResolutionError>),
 
     /// Provider resolution completed but left a value outside the resolved invariant.
     #[error("Provider configuration did not fully resolve: {0}")]
@@ -2125,6 +2127,7 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::SourceProviderTrustMismatch { .. }
         | AppError::ProviderAttributeResolution(_)
         | AppError::ProviderInputResolution(_)
+        | AppError::ProviderSecret(_)
         | AppError::ProviderConfigInvariant(_)
         | AppError::ProviderReferencedUpstream { .. }
         | AppError::SavedProviderConfig { .. }
@@ -3363,5 +3366,22 @@ mod backend_locate_chain_tests {
             1,
             "{rendered}"
         );
+    }
+}
+
+impl From<carina_core::parser::ProviderConfigResolutionError> for AppError {
+    fn from(error: carina_core::parser::ProviderConfigResolutionError) -> Self {
+        match error {
+            carina_core::parser::ProviderConfigResolutionError::Secret(error) => {
+                Self::ProviderSecret(Box::new(error))
+            }
+            carina_core::parser::ProviderConfigResolutionError::Parse(error) => {
+                Self::ProviderAttributeResolution(Box::new(error))
+            }
+            carina_core::parser::ProviderConfigResolutionError::Invariant(error) => {
+                Self::ProviderConfigInvariant(Box::new(error))
+            }
+            error => Self::ProviderInputResolution(Box::new(error)),
+        }
     }
 }

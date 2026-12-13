@@ -143,7 +143,7 @@ pub trait ProviderConfiguration:
     provider_configuration_sealed::Configuration + Send + Sync
 {
     fn name(&self) -> &str;
-    fn attributes(&self) -> &super::ConfigurationAttributes<crate::resource::PublicValue>;
+    fn attributes(&self) -> &super::ConfigurationAttributes<super::ProviderConfigValue>;
     fn source(&self) -> Option<&crate::provider_source::ProviderSource>;
     fn binding(&self) -> Option<&str>;
     fn is_default(&self) -> bool {
@@ -304,7 +304,7 @@ impl ResolvedProviderConfig {
         &self.config.name
     }
 
-    pub fn attributes(&self) -> &super::ConfigurationAttributes<crate::resource::PublicValue> {
+    pub fn attributes(&self) -> &super::ConfigurationAttributes<super::ProviderConfigValue> {
         &self.config.attributes
     }
 
@@ -333,7 +333,7 @@ impl ProviderConfiguration for ResolvedProviderConfig {
     fn name(&self) -> &str {
         self.name()
     }
-    fn attributes(&self) -> &super::ConfigurationAttributes<crate::resource::PublicValue> {
+    fn attributes(&self) -> &super::ConfigurationAttributes<super::ProviderConfigValue> {
         self.attributes()
     }
     fn source(&self) -> Option<&crate::provider_source::ProviderSource> {
@@ -463,7 +463,7 @@ impl PlanProviderConfigurations for ResolvedProviderConfigs {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadOnlyProviderConfig {
     name: String,
-    attributes: super::ConfigurationAttributes<crate::resource::PublicValue>,
+    attributes: super::ConfigurationAttributes<super::ProviderConfigValue>,
     source: Option<crate::provider_source::ProviderSource>,
     binding: Option<String>,
 }
@@ -483,7 +483,7 @@ impl ProviderConfiguration for ReadOnlyProviderConfig {
     fn name(&self) -> &str {
         &self.name
     }
-    fn attributes(&self) -> &super::ConfigurationAttributes<crate::resource::PublicValue> {
+    fn attributes(&self) -> &super::ConfigurationAttributes<super::ProviderConfigValue> {
         &self.attributes
     }
     fn source(&self) -> Option<&crate::provider_source::ProviderSource> {
@@ -497,6 +497,7 @@ impl ProviderConfiguration for ReadOnlyProviderConfig {
 /// Resolved read/delete configuration cannot authorize desired-input dispatch.
 /// It never resolves or stores provider defaults.
 ///
+/// read_only_configs_cannot_authorize_desired_inputs:
 /// ```compile_fail,E0308
 /// use carina_core::{executor::LiveExecutionInput, parser::ReadOnlyProviderConfigs};
 /// fn dispatch<'a>(input: &mut LiveExecutionInput<'a>, configs: &'a ReadOnlyProviderConfigs) {
@@ -549,13 +550,11 @@ pub struct SavedProviderConfigs<P: crate::resource::PlanValueKind = crate::resou
 
 #[derive(Clone, Copy)]
 enum ProviderConfigSection {
-    Attribute,
     DefaultTag,
     UnresolvedAttribute,
 }
 
-const PROVIDER_CONFIG_SECTIONS: [ProviderConfigSection; 3] = [
-    ProviderConfigSection::Attribute,
+const PROVIDER_CONFIG_SECTIONS: [ProviderConfigSection; 2] = [
     ProviderConfigSection::DefaultTag,
     ProviderConfigSection::UnresolvedAttribute,
 ];
@@ -565,7 +564,6 @@ fn provider_config_section<P: crate::resource::ValueKind>(
     section: ProviderConfigSection,
 ) -> &super::ConfigurationAttributes<crate::resource::PublicValue<P>> {
     match section {
-        ProviderConfigSection::Attribute => &config.attributes,
         ProviderConfigSection::DefaultTag => &config.default_tags,
         ProviderConfigSection::UnresolvedAttribute => &config.unresolved_attributes,
     }
@@ -576,7 +574,6 @@ fn provider_config_section_mut<P: crate::resource::ValueKind>(
     section: ProviderConfigSection,
 ) -> &mut super::ConfigurationAttributes<crate::resource::PublicValue<P>> {
     match section {
-        ProviderConfigSection::Attribute => &mut config.attributes,
         ProviderConfigSection::DefaultTag => &mut config.default_tags,
         ProviderConfigSection::UnresolvedAttribute => &mut config.unresolved_attributes,
     }
@@ -588,7 +585,7 @@ fn provider_config_secret_location<P: crate::resource::ValueKind>(
     key: &super::AttributeKey,
 ) -> String {
     match section {
-        ProviderConfigSection::Attribute | ProviderConfigSection::UnresolvedAttribute => {
+        ProviderConfigSection::UnresolvedAttribute => {
             format!("provider {}.{key}", config.name)
         }
         ProviderConfigSection::DefaultTag => {
@@ -608,10 +605,11 @@ impl<P: crate::resource::PlanValueKind> SavedProviderConfigs<P> {
 
     pub fn contains_redacted_secret(&self) -> bool {
         self.0.iter().any(|config| {
-            config
-                .attributes
+            config.attributes.values().any(|value| {
+                value.is_saved_secret() || crate::value::contains_redacted_secret(value)
+            }) || config
+                .default_tags
                 .values()
-                .chain(config.default_tags.values())
                 .chain(config.unresolved_attributes.values())
                 .any(|value| crate::value::contains_redacted_secret(value))
         })
@@ -622,11 +620,13 @@ impl<P: crate::resource::PlanValueKind> SavedProviderConfigs<P> {
             .0
             .iter()
             .map(|config| {
-                config.try_map_value_stage(&mut |value| {
-                    crate::value::redact_state_snapshot_value(
-                        &crate::resource::state_value_snapshot(value),
+                let mut out = config.try_map_value_stage(&mut |value| {
+                    Ok::<_, crate::value::SerializationError>(
+                        crate::resource::state_value_snapshot(value),
                     )
-                })
+                })?;
+                out.attributes = config.attributes.try_map(|value| value.redact())?;
+                Ok::<_, crate::value::SerializationError>(out)
             })
             .collect::<Result<_, _>>()?;
         Ok(SavedProviderConfigs(configs))
@@ -655,6 +655,13 @@ impl SavedProviderConfigs {
                     default_tags: super::ConfigurationAttributes::new(),
                     unresolved_attributes: super::ConfigurationAttributes::new(),
                 };
+                for (key, value) in &saved.attributes {
+                    let candidate = candidate.and_then(|config| config.attributes.get(key));
+                    out.attributes.insert(
+                        key.clone(),
+                        value.rehydrate(candidate, &saved.name, &key.to_string())?,
+                    );
+                }
                 for section in PROVIDER_CONFIG_SECTIONS {
                     for (key, value) in provider_config_section(saved, section) {
                         let location = provider_config_secret_location(saved, section, key);
@@ -995,6 +1002,13 @@ pub enum ProviderConfigValueError {
 
 #[derive(Debug, Error)]
 pub enum ProviderConfigInvariantError {
+    #[error(
+        "provider {provider}: secret attribute {attribute} must be resolved before provider construction"
+    )]
+    UnresolvedSecret {
+        provider: String,
+        attribute: super::AttributeKey,
+    },
     #[error(transparent)]
     Findings(ProviderConfigFindings),
 
@@ -1158,6 +1172,13 @@ impl ResolvedProviderConfigs {
         let mut errors = Vec::new();
         for provider in configs {
             for (attribute, value) in &provider.attributes {
+                if !value.is_resolved() {
+                    errors.push(ProviderConfigInvariantError::UnresolvedSecret {
+                        provider: provider.name.clone(),
+                        attribute: attribute.clone(),
+                    });
+                    continue;
+                }
                 if let Err(error) = Self::check_value(&provider.name, attribute, value) {
                     errors.push(error);
                 }
@@ -1177,6 +1198,8 @@ impl ResolvedProviderConfigs {
 /// Failure while resolving a parsed provider configuration.
 #[derive(Debug, Error)]
 pub enum ProviderConfigResolutionError {
+    #[error(transparent)]
+    Secret(#[from] crate::validation::provider_secrets::ProviderSecretResolutionError),
     #[error(transparent)]
     Parse(#[from] ParseError),
     #[error(transparent)]
@@ -3534,13 +3557,30 @@ impl ProviderAttributeBindings {
 
     fn attributes(
         &self,
-        attributes: &super::ConfigurationAttributes<crate::resource::PublicValue>,
+        provider: &str,
+        attributes: &super::ConfigurationAttributes<super::ProviderConfigValue>,
         session: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     ) -> Result<
-        super::ConfigurationAttributes<crate::resource::PublicValue>,
+        super::ConfigurationAttributes<super::ProviderConfigValue>,
         ProviderConfigResolutionError,
     > {
-        attributes.try_map(|value| self.resolve(value, session))
+        attributes
+            .iter()
+            .map(|(key, value)| {
+                let value = if let Some(recipe) = value.recipe() {
+                    super::ProviderConfigValue::secret(recipe.resolve(
+                        provider,
+                        &key.to_string(),
+                        &session.catalog().environment,
+                    )?)
+                } else if let Some(public) = value.as_public() {
+                    super::ProviderConfigValue::public(self.resolve(public, session)?)
+                } else {
+                    value.clone()
+                };
+                Ok((key.clone(), value))
+            })
+            .collect()
     }
 }
 
@@ -3563,9 +3603,15 @@ fn resolve_desired_provider_configs<E, D>(
 ) -> Result<Vec<RuntimeProviderConfig>, ProviderConfigResolutionError> {
     let bindings = ProviderAttributeBindings::new(parsed, remote);
     let mut providers = Vec::with_capacity(parsed.providers.len());
-    for original in &parsed.providers {
+    let mut checked = parsed.providers.clone();
+    crate::validation::provider_secrets::admit_sources(
+        &mut checked,
+        parsed.parser_binding_metadata.syntax(),
+        session.catalog(),
+    )?;
+    for original in &checked {
         let mut provider = original.clone();
-        provider.attributes = bindings.attributes(&original.attributes, session)?;
+        provider.attributes = bindings.attributes(&original.name, &original.attributes, session)?;
         // Read-only validation retains the authored default map. A later
         // desired consumer must resolve it, never silently ignore it.
         if let Some(expr) = provider
@@ -3614,8 +3660,14 @@ impl ReadOnlyProviderConfigs {
         let bindings = ProviderAttributeBindings::new(parsed, remote);
         let mut configs = Vec::with_capacity(parsed.providers.len());
         let mut errors = Vec::new();
-        for provider in &parsed.providers {
-            let attributes = bindings.attributes(&provider.attributes, session)?;
+        let mut checked = parsed.providers.clone();
+        crate::validation::provider_secrets::admit_sources(
+            &mut checked,
+            parsed.parser_binding_metadata.syntax(),
+            session.catalog(),
+        )?;
+        for provider in &checked {
+            let attributes = bindings.attributes(&provider.name, &provider.attributes, session)?;
             for (key, value) in &attributes {
                 if let Err(error) = ResolvedProviderConfigs::check_value(&provider.name, key, value)
                 {

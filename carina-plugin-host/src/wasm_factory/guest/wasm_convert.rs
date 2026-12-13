@@ -2139,11 +2139,10 @@ pub fn json_to_provider_schema(
     })()
 }
 
-/// Deserialize a JSON-encoded `BTreeMap<String, AttributeType>` from a WASM
-/// guest and convert it to core `AttributeType` values.
+/// Decode mandatory type/secrecy records through the core's single conversion.
 pub fn json_to_attribute_types(json: &str) -> Result<CoreValidatedConfigSchema, SchemaDecodeError> {
     (|| {
-        let proto_types: BTreeMap<String, proto::AttributeType> =
+        let proto_types: BTreeMap<String, proto::ConfigAttribute> =
             serde_json::from_str(json).map_err(SchemaDecodeError::schema_json_parse)?;
         carina_core::protocol_convert::protocol_to_config_schema(proto_types)
             .map_err(SchemaDecodeError::protocol_conversion)
@@ -2184,10 +2183,16 @@ fn proto_attr_type_to_core(
     attribute_type: &proto::AttributeType,
 ) -> Result<CoreAttributeType, SchemaDecodeError> {
     let admitted = carina_core::protocol_convert::protocol_to_config_schema(
-        std::collections::BTreeMap::from([("value".to_string(), attribute_type.clone())]),
+        std::collections::BTreeMap::from([(
+            "value".to_string(),
+            proto::ConfigAttribute {
+                attr_type: attribute_type.clone(),
+                secrecy: proto::ConfigSecrecy::Public,
+            },
+        )]),
     )
     .map_err(SchemaDecodeError::protocol_conversion)?;
-    Ok(admitted.parts()["value"].clone())
+    Ok(admitted.parts()["value"].attr_type().clone())
 }
 
 #[cfg(test)]
@@ -6307,7 +6312,7 @@ mod tests {
         // round-trip through `{"type":"Duration"}` to
         // `CoreAttributeType::duration()` so the host's type checker
         // accepts `duration = 30min` against that declaration.
-        let json = r#"{"timeout":{"type":"Duration"}}"#;
+        let json = r#"{"timeout":{"attr_type":{"type":"Duration"},"secrecy":"Public"}}"#;
         let types = json_to_attribute_types(json).unwrap();
         assert!(matches!(
             types
@@ -6321,7 +6326,8 @@ mod tests {
     #[test]
     fn provider_text_schema_json_error_chain_sanitizes_unknown_guest_variant() {
         let raw = format!("\x1b[2J\u{9b}{}", "x".repeat(20 * 1024));
-        let input = serde_json::json!({"value": {"type": raw}}).to_string();
+        let input = serde_json::json!({"value": {"attr_type":{"type": raw},"secrecy":"Public"}})
+            .to_string();
         let error = json_to_attribute_types(&input).unwrap_err();
         let rendered = render_error_chain(&error);
         assert!(!rendered.contains(['\x1b', '\u{9b}']));
@@ -6347,8 +6353,8 @@ mod tests {
     fn config_schema_validation_error_remains_the_source_with_all_issues() {
         let error = json_to_attribute_types(
             r#"{
-                "first":{"type":"ref","name":"MissingFirst"},
-                "second":{"type":"ref","name":"MissingSecond"}
+                "first":{"attr_type":{"type":"ref","name":"MissingFirst"},"secrecy":"Public"},
+                "second":{"attr_type":{"type":"ref","name":"MissingSecond"},"secrecy":"Public"}
             }"#,
         )
         .expect_err("both dangling config references must be rejected");
@@ -7755,7 +7761,7 @@ mod pattern_mode_tests {
                     "create_only": false, "identity": "none", "field_type": terminal
                 }]});
                 for ty in [terminal, nested] {
-                    let config = serde_json::json!({"value": ty});
+                    let config = serde_json::json!({"value": {"attr_type":ty,"secrecy":"Public"}});
                     let mut valid_config = config.clone();
                     declare_full(&mut valid_config);
                     json_to_attribute_types(&valid_config.to_string())

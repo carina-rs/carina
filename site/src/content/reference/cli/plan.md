@@ -35,7 +35,7 @@ Display the plan in an interactive TUI (terminal user interface) mode. Allows na
 
 Save the plan to a JSON file for later use with `carina apply`. The saved plan includes the effects, resource definitions, provider configurations, state metadata for drift detection, and the identity (SHA-256, source and version) and schema fingerprints of the providers it was computed with. Re-run `carina plan --out` after re-installing or upgrading a provider: `carina apply` rejects a saved plan whose providers no longer match (see [Applying a Saved Plan](/reference/cli/apply/#applying-a-saved-plan)).
 
-Saved-plan format 53 supersedes 52 and records value dependency routes through
+Saved-plan format 54 supersedes 53 and records value dependency routes through
 waits so replay preserves consumer placement. Generated replacement naming
 metadata is omitted. A name generated from a prefix that is not yet fixed in state is
 stored as an apply-time unknown with its prefix, never as a generated string;
@@ -373,3 +373,21 @@ Applying a release makes no provider API call for that key. It only stops
 treating the element as authored in Carina state, so later plans hide it in the
 same way as a service-added default. To reset the remote setting, keep the
 element in configuration and write the API's default value explicitly.
+
+## Secret provider configuration
+
+A provider-declared secret accepts a direct `env("NAME")`, or omission when
+Optional. Required omission fails validation. Validate and LSP check syntax
+without reading environment values; runtime rejects unset and empty variables.
+The host masks provider diagnostics before callbacks. Human plans omit provider
+configuration and state never stores it.
+
+`plan --json` and `plan --out` contain the same document. Public provider fields
+remain visible, while secrets use
+`{"SecretEnv":{"variable":"NAME","hash":"$argon2id$..."}}`.
+Saved apply re-reads only the current configuration's checked env recipes and
+verifies the selected name and Argon2id hash before provider construction.
+Changing the authored name fails even if its value is identical. Unset or
+empty variables fail with the runtime environment diagnostic. Recreate the
+plan after changing a provider secret. A saved marker cannot authorize an
+environment read. Destroy and state refresh resolve the same protected values.

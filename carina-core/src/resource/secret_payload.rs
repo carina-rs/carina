@@ -53,6 +53,7 @@ impl SecretReadResult for super::RedactedSecretHash {}
 #[derive(Clone)]
 pub struct SecretPayload<P: ValueShape, B: BindingAddress> {
     content: SecretContent<P, B>,
+    provider_variable: Option<String>,
 }
 
 #[derive(Clone)]
@@ -107,6 +108,7 @@ impl crate::validation::secret_uses::AllowedSecretPosition {
         let mut value = value.into_value();
         mark_strings(&mut value);
         Ok(SecretPayload {
+            provider_variable: None,
             content: SecretContent::Pending(PendingSecretPayload {
                 value: Box::new(value),
                 position: self.clone(),
@@ -142,6 +144,7 @@ impl crate::validation::secret_uses::AllowedSecretPosition {
         let mut value = value.into_value();
         mark_strings(&mut value);
         Ok(SecretPayload {
+            provider_variable: None,
             content: if pending {
                 SecretContent::Pending(PendingSecretPayload {
                     value: Box::new(value),
@@ -177,6 +180,7 @@ impl crate::validation::secret_uses::AllowedSecretPosition {
             ));
             mark_strings(&mut value);
             return Ok(SecretPayload {
+                provider_variable: None,
                 content: SecretContent::Pending(PendingSecretPayload {
                     value: Box::new(value),
                     position: self.clone(),
@@ -217,6 +221,39 @@ impl<P: ValueShape, B: BindingAddress> SecretPayload<P, B> {
 }
 
 impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
+    /// Seal a provider environment value without admitting a public expression.
+    /// The selected name is metadata retained through every value stage.
+    pub fn from_provider_env(selected_variable: String, plaintext: String) -> Self {
+        let mut text: super::ValueString = plaintext.into();
+        text.diagnostic_sensitive = true;
+        Self {
+            provider_variable: Some(selected_variable),
+            content: SecretContent::Sealed(Box::new(Value::Concrete(
+                super::ConcreteValue::String(text),
+            ))),
+        }
+    }
+
+    pub fn selected_provider_variable(&self) -> Option<&str> {
+        self.provider_variable.as_deref()
+    }
+
+    /// Provider-env payloads are scalar strings in every parser/saved stage.
+    /// Keep this projection protected while reusing the existing hash boundary.
+    pub(crate) fn provider_env_scalar(
+        &self,
+    ) -> Result<
+        SecretPayload<super::NoPlaceholder, super::AbsoluteBindingAddress>,
+        crate::value::SerializationError,
+    > {
+        self.try_map(|value| match value {
+            Value::Concrete(super::ConcreteValue::String(value)) => {
+                Ok(Value::Concrete(super::ConcreteValue::String(value.clone())))
+            }
+            _ => Err(crate::value::SerializationError::NullProviderSecret),
+        })
+    }
+
     /// Persisted/observed protection: state decoding, provider transport,
     /// refresh, and restoration from an existing protection annotation.
     pub fn from_observation(value: Value<P, B>) -> Self {
@@ -229,6 +266,7 @@ impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
             mut value => {
                 mark_strings(&mut value);
                 Self {
+                    provider_variable: None,
                     content: SecretContent::Sealed(Box::new(value)),
                 }
             }
@@ -252,13 +290,20 @@ impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
     ) -> SecretPayload<Q, C> {
         mark_strings(&mut value);
         SecretPayload {
+            provider_variable: self.provider_variable.clone(),
             content: match &self.content {
                 SecretContent::Pending(pending) => SecretContent::Pending(PendingSecretPayload {
                     value: Box::new(value),
                     position: pending.position.clone(),
                     intrinsic: pending.intrinsic,
                 }),
-                SecretContent::Sealed(_) => return SecretPayload::raw(value),
+                SecretContent::Sealed(_) => {
+                    let mut mapped = SecretPayload::raw(value);
+                    if self.provider_variable.is_some() {
+                        mapped.provider_variable = self.provider_variable.clone();
+                    }
+                    return mapped;
+                }
             },
         }
     }
@@ -584,7 +629,10 @@ impl<P: ValueShape, B: BindingAddress> SecretPayload<P, B> {
                 intrinsic: pending.intrinsic,
             }),
         };
-        SecretPayload { content }
+        SecretPayload {
+            content,
+            provider_variable: self.provider_variable.clone(),
+        }
     }
 
     pub(crate) fn same_storage(
