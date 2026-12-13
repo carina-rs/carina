@@ -242,16 +242,10 @@ pub(crate) struct CheckedProviderDeclaration {
     secrets: Vec<(crate::parser::AttributeKey, Option<AuthoredProviderSecret>)>,
 }
 impl CheckedProviderDeclaration {
-    pub(crate) fn scope(&self) -> ProviderDeclarationScope {
-        self.scope
-    }
     pub(crate) fn attribute(
         &self,
         key: &crate::parser::AttributeKey,
     ) -> CheckedProviderAttribute<'_> {
-        if self.scope == ProviderDeclarationScope::Module {
-            return CheckedProviderAttribute::Unjudged;
-        }
         match self.secrets.iter().find(|(name, _)| name == key) {
             Some((_, Some(recipe))) => CheckedProviderAttribute::Authored(recipe),
             Some((_, None)) => CheckedProviderAttribute::Unjudged,
@@ -274,9 +268,6 @@ pub(crate) fn judge_declaration(
         scope: declaration.scope,
         secrets: Vec::new(),
     };
-    if declaration.scope == ProviderDeclarationScope::Module {
-        return Ok(checked);
-    }
     let Some(schema) = context.provider_config_schemas.get(&declaration.name) else {
         return Ok(checked);
     };
@@ -289,7 +280,7 @@ pub(crate) fn judge_declaration(
             .iter()
             .find(|attribute| attribute.key.matches(name));
         match declaration.scope {
-            ProviderDeclarationScope::Unclassified => {
+            ProviderDeclarationScope::Unclassified | ProviderDeclarationScope::Module => {
                 if let Some(authored) = authored {
                     checked.secrets.push((authored.key.clone(), None));
                 }
@@ -324,9 +315,6 @@ pub(crate) fn judge_declaration(
                         ),
                     ))));
                 }
-            }
-            ProviderDeclarationScope::Module => {
-                unreachable!("module declarations are not provider configuration")
             }
         }
     }

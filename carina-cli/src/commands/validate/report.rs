@@ -831,28 +831,12 @@ fn collect_configuration(
     let sources = match ProviderConfigurationSources::read(project) {
         Ok(loaded) => loaded,
         Err(error) => {
-            let (errors, provider_warnings, parser_warnings) =
-                crate::wiring::failed_validate_configuration(
+            return failed_configuration_report(
+                crate::wiring::FailedValidateConfiguration::before_providers(
                     project,
                     AppError::ConfigurationLoad(Box::new(error)),
                     runtime.environment().clone(),
-                );
-            let mut warnings = Vec::new();
-            let mut events = Vec::new();
-            for warning in provider_warnings {
-                add_warning(
-                    &mut warnings,
-                    &mut events,
-                    Warning::Parse(warning),
-                    WarningStyle::Provider,
-                );
-            }
-            warnings.extend(parser_warnings.into_iter().map(Warning::Parse));
-            return ValidateReport::finish(
-                Vec::new(),
-                errors.into_iter().map(Into::into).collect(),
-                warnings,
-                events,
+                ),
             );
         }
     };
@@ -882,14 +866,9 @@ fn collect_configuration(
         }
     };
     errors.extend(load_error.map(Into::into));
-    let loaded = match providers.load_configuration_sources(sources, provider_context) {
+    let loaded = match providers.load_configuration_sources(sources, provider_context, project) {
         Ok(loaded) => loaded,
-        Err(error) => {
-            errors.push(error.into());
-            events.push(HumanEvent::Progress);
-            events.extend(provider_events);
-            return ValidateReport::finish(Vec::new(), errors, warnings, events);
-        }
+        Err(failure) => return failed_configuration_report(failure),
     };
     let parsed = &loaded.parsed;
     match super::upstream_source_findings(project, parsed) {
@@ -937,6 +916,29 @@ fn collect_configuration(
             .map(ToString::to_string)
             .collect(),
         errors,
+        warnings,
+        events,
+    )
+}
+
+fn failed_configuration_report(
+    failure: crate::wiring::FailedValidateConfiguration,
+) -> ValidateReport {
+    let (errors, provider_warnings, parser_warnings) = failure.into_parts();
+    let mut warnings = Vec::new();
+    let mut events = Vec::new();
+    for warning in provider_warnings {
+        add_warning(
+            &mut warnings,
+            &mut events,
+            Warning::Parse(warning),
+            WarningStyle::Provider,
+        );
+    }
+    warnings.extend(parser_warnings.into_iter().map(Warning::Parse));
+    ValidateReport::finish(
+        Vec::new(),
+        errors.into_iter().map(Into::into).collect(),
         warnings,
         events,
     )

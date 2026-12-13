@@ -1,5 +1,8 @@
 //! Directory-scoped validation coverage for typed backend configuration.
 
+#[path = "support/command_output.rs"]
+mod command_output;
+
 fn location_fixture(case: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/backend_error_locations")
@@ -16,7 +19,7 @@ fn validate_output(directory: &std::path::Path, json: bool) -> std::process::Out
     if json {
         command.arg("--json");
     }
-    let output = command.output().unwrap();
+    let output = crate::command_output::output(&mut command);
     assert_eq!(output.status.code(), Some(1));
     output
 }
@@ -283,13 +286,13 @@ fn deferred_backend_directory_text_and_status_match_snapshot() {
             &std::fs::read_to_string(directory.join("expected.json")).unwrap(),
         )
         .unwrap();
-        let run = std::process::Command::new(env!("CARGO_BIN_EXE_carina"))
-            .args(["validate"])
-            .arg(&directory)
-            .env("NO_COLOR", "1")
-            .env_remove("CLICOLOR_FORCE")
-            .output()
-            .unwrap();
+        let run = crate::command_output::output(
+            std::process::Command::new(env!("CARGO_BIN_EXE_carina"))
+                .args(["validate"])
+                .arg(&directory)
+                .env("NO_COLOR", "1")
+                .env_remove("CLICOLOR_FORCE"),
+        );
         assert_eq!(
             run.status.code(),
             expected["status"].as_i64().map(|n| n as i32),
@@ -332,7 +335,7 @@ fn backend_builtin_failure_text_and_json_match_snapshot() {
             if mode == "json" {
                 command.arg("--json");
             }
-            let run = command.output().unwrap();
+            let run = crate::command_output::output(&mut command);
             assert_eq!(
                 run.status.code(),
                 expected[mode]["status"].as_i64().map(|n| n as i32),
@@ -372,7 +375,7 @@ fn recursive_configuration_text_and_json_match_snapshot() {
             if mode == "json" {
                 command.arg("--json");
             }
-            let run = command.output().unwrap();
+            let run = crate::command_output::output(&mut command);
             assert_eq!(
                 run.status.code(),
                 expected[mode]["status"].as_i64().map(|n| n as i32),

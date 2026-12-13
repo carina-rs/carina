@@ -1,6 +1,9 @@
 //! Recovery commands may skip provider/resource validation, but they must not
 //! skip module-boundary reference typing before expansion.
 
+#[path = "support/command_output.rs"]
+mod command_output;
+
 use std::process::Command;
 
 fn ordinary_resource_reference_fixture(source: &str) -> tempfile::TempDir {
@@ -22,12 +25,12 @@ fn multi_file_fixture(files: &[(&str, &str)]) -> tempfile::TempDir {
 }
 
 fn run_carina(fixture: &tempfile::TempDir, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_carina"))
-        .current_dir(fixture.path())
-        .env("NO_COLOR", "1")
-        .args(args)
-        .output()
-        .expect("run carina")
+    crate::command_output::output(
+        Command::new(env!("CARGO_BIN_EXE_carina"))
+            .current_dir(fixture.path())
+            .env("NO_COLOR", "1")
+            .args(args),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -124,12 +127,12 @@ fn leaf_output_mismatch_fixture() -> tempfile::TempDir {
 }
 
 fn assert_reference_type_failure(fixture: &tempfile::TempDir, args: &[&str], expected: &[&str]) {
-    let output = Command::new(env!("CARGO_BIN_EXE_carina"))
-        .current_dir(fixture.path())
-        .env("NO_COLOR", "1")
-        .args(args)
-        .output()
-        .expect("run command");
+    let output = crate::command_output::output(
+        Command::new(env!("CARGO_BIN_EXE_carina"))
+            .current_dir(fixture.path())
+            .env("NO_COLOR", "1")
+            .args(args),
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !output.status.success(),
@@ -189,12 +192,12 @@ fn destroy_and_state_refresh_reject_nested_forwarding_mismatch() {
         &["destroy", "--auto-approve", "--lock=false", "."][..],
         &["state", "refresh", "--lock=false", "."][..],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_carina"))
-            .current_dir(fixture.path())
-            .env("NO_COLOR", "1")
-            .args(args)
-            .output()
-            .expect("run recovery command");
+        let output = crate::command_output::output(
+            Command::new(env!("CARGO_BIN_EXE_carina"))
+                .current_dir(fixture.path())
+                .env("NO_COLOR", "1")
+                .args(args),
+        );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             !output.status.success(),
@@ -349,14 +352,14 @@ let result = f(env('CARINA_3848_SECRET'))
 "#,
     );
     let plaintext = "hunter2plaintext";
-    let output = Command::new(env!("CARGO_BIN_EXE_carina"))
-        .current_dir(fixture.path())
-        .env("NO_COLOR", "1")
-        .env("CARINA_3848_SECRET", plaintext)
-        .env_remove("CLICOLOR_FORCE")
-        .args(["validate", "."])
-        .output()
-        .expect("run carina validate");
+    let output = crate::command_output::output(
+        Command::new(env!("CARGO_BIN_EXE_carina"))
+            .current_dir(fixture.path())
+            .env("NO_COLOR", "1")
+            .env("CARINA_3848_SECRET", plaintext)
+            .env_remove("CLICOLOR_FORCE")
+            .args(["validate", "."]),
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert_eq!(output.status.code(), Some(1));
@@ -432,14 +435,14 @@ fn environment_plaintext_is_shown_across_cli_directory_typecheck_paths() {
                     .unwrap();
                 }
             }
-            let output = Command::new(env!("CARGO_BIN_EXE_carina"))
-                .current_dir(fixture.path())
-                .env("NO_COLOR", "1")
-                .env_remove("CLICOLOR_FORCE")
-                .env("LEAKX", "hunter2SECRET")
-                .args(["validate", "."])
-                .output()
-                .expect("run carina validate");
+            let output = crate::command_output::output(
+                Command::new(env!("CARGO_BIN_EXE_carina"))
+                    .current_dir(fixture.path())
+                    .env("NO_COLOR", "1")
+                    .env_remove("CLICOLOR_FORCE")
+                    .env("LEAKX", "hunter2SECRET")
+                    .args(["validate", "."]),
+            );
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             if hidden {
@@ -498,13 +501,13 @@ fn deferred_environment_call_is_rechecked_after_directory_merge() {
 let result = f(env('CARINA_3848_DEFINITELY_UNSET'))
 "#,
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_carina"))
-        .current_dir(fixture.path())
-        .env("NO_COLOR", "1")
-        .env_remove("CARINA_3848_DEFINITELY_UNSET")
-        .args(["validate", "."])
-        .output()
-        .expect("run carina validate");
+    let output = crate::command_output::output(
+        Command::new(env!("CARGO_BIN_EXE_carina"))
+            .current_dir(fixture.path())
+            .env("NO_COLOR", "1")
+            .env_remove("CARINA_3848_DEFINITELY_UNSET")
+            .args(["validate", "."]),
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(

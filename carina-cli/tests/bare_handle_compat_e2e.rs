@@ -1,5 +1,8 @@
 //! CLI regressions for rejecting bare structural handles as values.
 
+#[path = "support/command_output.rs"]
+mod command_output;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -13,13 +16,13 @@ fn write_file(root: &Path, relative: &str, contents: &str) {
 }
 
 fn run(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_carina"))
-        .current_dir(root)
-        .env("NO_COLOR", "1")
-        .env_remove("CLICOLOR_FORCE")
-        .args(args)
-        .output()
-        .expect("run carina")
+    crate::command_output::output(
+        Command::new(env!("CARGO_BIN_EXE_carina"))
+            .current_dir(root)
+            .env("NO_COLOR", "1")
+            .env_remove("CLICOLOR_FORCE")
+            .args(args),
+    )
 }
 
 fn output_text(output: &Output) -> String {

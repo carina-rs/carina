@@ -1,4 +1,7 @@
 //! Directory-scoped CLI/LSP diagnostic parity for carina#4412.
+#[path = "support/command_output.rs"]
+mod command_output;
+
 use std::{path::Path, process::Command, sync::Arc};
 
 use carina_core::{parser::ProviderContext, provider::ProviderFactory, schema::SchemaRegistry};
@@ -25,7 +28,7 @@ fn validate(directory: &Path, json: bool) -> std::process::Output {
     if json {
         command.arg("--json");
     }
-    command.output().unwrap()
+    crate::command_output::output(&mut command)
 }
 
 fn engine() -> DiagnosticEngine {
@@ -565,21 +568,21 @@ impl DirectiveProject {
     }
 
     fn run(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_carina"))
-            .args(args)
-            .current_dir(self.directory.path())
-            .env("NO_COLOR", "1")
-            .env_remove("CLICOLOR_FORCE")
-            .env(
-                "CARINA_MOCK_STATE_FILE",
-                self.directory.path().join("mock-state.json"),
-            )
-            .env(
-                "CARINA_MOCK_OP_LOG",
-                self.directory.path().join("operations.log"),
-            )
-            .output()
-            .unwrap()
+        crate::command_output::output(
+            Command::new(env!("CARGO_BIN_EXE_carina"))
+                .args(args)
+                .current_dir(self.directory.path())
+                .env("NO_COLOR", "1")
+                .env_remove("CLICOLOR_FORCE")
+                .env(
+                    "CARINA_MOCK_STATE_FILE",
+                    self.directory.path().join("mock-state.json"),
+                )
+                .env(
+                    "CARINA_MOCK_OP_LOG",
+                    self.directory.path().join("operations.log"),
+                ),
+        )
     }
 
     fn success(&self, args: &[&str]) -> std::process::Output {

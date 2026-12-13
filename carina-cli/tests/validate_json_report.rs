@@ -1,4 +1,7 @@
 //! Validate has one report for both transports, including failed validation.
+#[path = "support/command_output.rs"]
+mod command_output;
+
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::Arc;
@@ -19,7 +22,7 @@ fn validate(path: &Path, json: bool) -> Output {
     if json {
         command.arg("--json");
     }
-    command.output().unwrap()
+    crate::command_output::output(&mut command)
 }
 
 fn report(output: &Output, errors: usize, warnings: usize) -> Value {
@@ -797,13 +800,13 @@ fn public_tag_style_ignores_secret_population_on_human_and_lsp() {
     let path = fixture.path().join("main.crn");
     let source = "provider mock {}\nmock.test.resource {\n name = 'dst'\n tags = {\n Public = 'x'\n one = 'x'\n two = 'x'\n }\n}\nmock.test.resource {\n name = 'hidden'\n comment = secret(keys({\n tags = {\n A = 'x'\n B = 'x'\n C = 'x'\n }\n}) |> join(''))\n}\n";
     std::fs::write(&path, source).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_carina"))
-        .arg("lint")
-        .arg(fixture.path())
-        .env("NO_COLOR", "1")
-        .env_remove("CLICOLOR_FORCE")
-        .output()
-        .unwrap();
+    let output = crate::command_output::output(
+        Command::new(env!("CARGO_BIN_EXE_carina"))
+            .arg("lint")
+            .arg(fixture.path())
+            .env("NO_COLOR", "1")
+            .env_remove("CLICOLOR_FORCE"),
+    );
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8(output.stderr).unwrap();
     let message = "Tag key 'Public' doesn't match the dominant style (snake_case). Use consistent casing for tag keys.";
@@ -1055,11 +1058,11 @@ fn relative_project_module_locations_are_complete_source_labels() {
     )
     .unwrap();
     std::fs::write(fixture.path().join("infra/child/main.crn"), "let = {\n").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_carina"))
-        .args(["validate", "infra", "--json"])
-        .current_dir(fixture.path())
-        .output()
-        .unwrap();
+    let output = crate::command_output::output(
+        Command::new(env!("CARGO_BIN_EXE_carina"))
+            .args(["validate", "infra", "--json"])
+            .current_dir(fixture.path()),
+    );
     let json = report(&output, 1, 0);
     assert_eq!(
         json["errors"][0]["location"]["file"],
@@ -1170,7 +1173,7 @@ fn local_trust_and_unwritable_cache_notices_belong_to_the_report() {
             if json {
                 command.arg("--json");
             }
-            command.output().unwrap()
+            crate::command_output::output(&mut command)
         };
         let human = run(false);
         let stderr = String::from_utf8(human.stderr).unwrap();
@@ -1470,12 +1473,12 @@ fn failure_matrix_always_emits_one_document() {
 #[test]
 fn runtime_setup_failure_is_json_before_configuration_loading() {
     let fixture = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_carina"))
-        .args(["validate", "--json"])
-        .current_dir(fixture.path())
-        .env("CARINA_TRUST_RECORD_DIR", "relative-trust-directory")
-        .output()
-        .unwrap();
+    let output = crate::command_output::output(
+        Command::new(env!("CARGO_BIN_EXE_carina"))
+            .args(["validate", "--json"])
+            .current_dir(fixture.path())
+            .env("CARINA_TRUST_RECORD_DIR", "relative-trust-directory"),
+    );
     let json = report(&output, 1, 0);
     assert!(
         json["errors"][0]["message"]
@@ -1566,7 +1569,7 @@ fn wasm_validation_recovery_notices_belong_to_the_report() {
         if json {
             command.arg("--json");
         }
-        command.output().unwrap()
+        crate::command_output::output(&mut command)
     };
     let human = run(false);
     let stderr = String::from_utf8(human.stderr).unwrap();

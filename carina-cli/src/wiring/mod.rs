@@ -1248,80 +1248,110 @@ pub(crate) fn failed_configuration_report<T>(
     )
 }
 
-/// Validate's failed-load recovery retains the original error and typed sibling findings.
-pub(crate) fn failed_validate_configuration(
-    path: &ResolvedPath,
-    error: AppError,
-    environment: carina_core::EnvironmentSnapshot,
-) -> (
-    Vec<AppError>,
-    Vec<carina_core::parser::ParseWarning>,
-    Vec<carina_core::parser::ParseWarning>,
-) {
-    let checks = carina_core::validation::deferred_types::TypeCheckSession::run(
-        &carina_core::parser::ProviderContext::new(environment),
-        |session| {
-            let mut errors = vec![error];
-            let mut parser_warnings = Vec::new();
-            let files = if path.is_file() {
-                vec![path.clone()]
-            } else {
-                carina_core::config_loader::find_crn_files_in_dir(path).unwrap_or_default()
-            };
-            for file in files {
-                let Ok(source) = file.read_to_string() else {
-                    continue;
+/// A failed source load retains its primary error and recovered sibling findings.
+/// Only these constructors choose recovery's schema context; report consumers
+/// cannot accidentally retry a known secret slot as an ordinary expression.
+pub(crate) struct FailedValidateConfiguration {
+    errors: Vec<AppError>,
+    provider_warnings: Vec<carina_core::parser::ParseWarning>,
+    parser_warnings: Vec<carina_core::parser::ParseWarning>,
+}
+
+impl FailedValidateConfiguration {
+    pub(crate) fn before_providers(
+        path: &ResolvedPath,
+        error: AppError,
+        environment: carina_core::EnvironmentSnapshot,
+    ) -> Self {
+        Self::recover(path, error, &ProviderContext::new(environment))
+    }
+
+    fn after_providers(path: &ResolvedPath, error: AppError, loaded: &ProviderContext) -> Self {
+        let mut context = ProviderContext::new(loaded.environment.clone());
+        context.provider_config_schemas = loaded.provider_config_schemas.clone();
+        Self::recover(path, error, &context)
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<AppError>,
+        Vec<carina_core::parser::ParseWarning>,
+        Vec<carina_core::parser::ParseWarning>,
+    ) {
+        (self.errors, self.provider_warnings, self.parser_warnings)
+    }
+
+    fn recover(path: &ResolvedPath, error: AppError, context: &ProviderContext) -> Self {
+        let checks =
+            carina_core::validation::deferred_types::TypeCheckSession::run(context, |session| {
+                let mut errors = vec![error];
+                let mut parser_warnings = Vec::new();
+                let files = if path.is_file() {
+                    vec![path.clone()]
+                } else {
+                    carina_core::config_loader::find_crn_files_in_dir(path).unwrap_or_default()
                 };
-                let mut parsed = match carina_core::parser::parse_file(
-                    &source,
-                    &file.source_label(),
-                    session.catalog(),
-                ) {
-                    Ok(parsed) => parsed,
-                    Err(_) => {
-                        // Syntax findings survive value failures such as a
-                        // duplicate let, just as they do in editor buffers.
-                        if let Ok(metadata) = carina_core::parser::parse_syntax_inventory(
-                            &source,
-                            &file.source_label(),
-                        ) {
-                            errors.extend(
-                                validation::resource_directive_findings(&metadata)
-                                    .iter()
-                                    .cloned()
-                                    .map(|finding| AppError::ResourceDirective(Box::new(finding))),
-                            );
-                        }
+                for file in files {
+                    let Ok(source) = file.read_to_string() else {
                         continue;
+                    };
+                    let mut parsed = match carina_core::config_loader::ParsedSourceBuffer::parse(
+                        &source,
+                        &file.source_label(),
+                        session.catalog(),
+                    ) {
+                        Ok(buffer) => buffer.parsed().clone(),
+                        Err(_) => {
+                            // Syntax findings survive value failures such as a
+                            // duplicate let, just as they do in editor buffers.
+                            if let Ok(metadata) = carina_core::parser::parse_syntax_inventory(
+                                &source,
+                                &file.source_label(),
+                            ) {
+                                errors.extend(
+                                    validation::resource_directive_findings(&metadata)
+                                        .iter()
+                                        .cloned()
+                                        .map(|finding| {
+                                            AppError::ResourceDirective(Box::new(finding))
+                                        }),
+                                );
+                            }
+                            continue;
+                        }
+                    };
+                    parser_warnings.extend(parsed.warnings.iter().cloned().map(|mut warning| {
+                        warning
+                            .file
+                            .get_or_insert_with(|| file.source_label().display().to_string());
+                        warning
+                    }));
+                    errors.extend(
+                        validation::resource_directive_findings(&parsed.parser_binding_metadata)
+                            .iter()
+                            .cloned()
+                            .map(|finding| AppError::ResourceDirective(Box::new(finding))),
+                    );
+                    match validation::resolve_file_type_exprs(&mut parsed, session) {
+                        Ok(findings) => errors.extend(
+                            findings
+                                .into_iter()
+                                .map(|finding| AppError::TypeResolution(Box::new(finding))),
+                        ),
+                        Err(error) => errors.push(AppError::AnalysisInvariant(error)),
                     }
-                };
-                parser_warnings.extend(parsed.warnings.iter().cloned().map(|mut warning| {
-                    warning
-                        .file
-                        .get_or_insert_with(|| file.source_label().display().to_string());
-                    warning
-                }));
-                errors.extend(
-                    validation::resource_directive_findings(&parsed.parser_binding_metadata)
-                        .iter()
-                        .cloned()
-                        .map(|finding| AppError::ResourceDirective(Box::new(finding))),
-                );
-                match validation::resolve_file_type_exprs(&mut parsed, session) {
-                    Ok(findings) => errors.extend(
-                        findings
-                            .into_iter()
-                            .map(|finding| AppError::TypeResolution(Box::new(finding))),
-                    ),
-                    Err(error) => errors.push(AppError::AnalysisInvariant(error)),
                 }
-            }
-            (errors, parser_warnings)
-        },
-    );
-    let ((mut errors, parser_warnings), sink) = settle_provider_checks(checks);
-    errors.extend(sink.errors);
-    (errors, sink.warnings, parser_warnings)
+                (errors, parser_warnings)
+            });
+        let ((mut errors, parser_warnings), sink) = settle_provider_checks(checks);
+        errors.extend(sink.errors);
+        Self {
+            errors,
+            provider_warnings: sink.warnings,
+            parser_warnings,
+        }
+    }
 }
 
 impl carina_core::validation::deferred_types::ProviderTypeCheckSink for CliTypeCheckSink<'_> {
@@ -2448,8 +2478,17 @@ impl ReportingProviderLoad {
         &self,
         sources: carina_core::config_loader::ProviderConfigurationSources,
         base: &ProviderContext,
-    ) -> Result<carina_core::config_loader::LoadedConfig, AppError> {
-        self.context.load_configuration_sources(sources, base)
+        project: &ResolvedPath,
+    ) -> Result<carina_core::config_loader::LoadedConfig, FailedValidateConfiguration> {
+        self.context
+            .load_configuration_sources(sources, base)
+            .map_err(|error| {
+                FailedValidateConfiguration::after_providers(
+                    project,
+                    error,
+                    self.context.provider_context().as_provider_context(),
+                )
+            })
     }
 
     pub(crate) fn validation_report<'a>(

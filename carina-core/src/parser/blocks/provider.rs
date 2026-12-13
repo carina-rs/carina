@@ -136,7 +136,7 @@ fn parse_provider_config(
     ctx: &ParseContext,
     binding_name: Option<&ParserBindingName>,
 ) -> Result<ProviderConfig, ParseError> {
-    use crate::validation::provider_secrets::{CheckedProviderAttribute, ProviderDeclarationScope};
+    use crate::validation::provider_secrets::CheckedProviderAttribute;
     let declaration = ctx.provider_declaration(
         pair.clone(),
         binding_name.map(|name| name.as_str().to_owned()),
@@ -146,32 +146,6 @@ fn parse_provider_config(
         ctx.config,
         &ctx.secret_position_report(),
     )?;
-    if checked.scope() == ProviderDeclarationScope::Module {
-        return Ok(ProviderConfig {
-            name: declaration.name.clone(),
-            binding: declaration.binding.clone(),
-            attributes: declaration
-                .attributes
-                .iter()
-                .filter(|attr| {
-                    !attr.key.matches("source")
-                        && !attr.key.matches("version")
-                        && !attr.key.matches("revision")
-                })
-                .map(|attr| {
-                    (
-                        attr.key.clone(),
-                        crate::parser::ProviderConfigValue::Unjudged,
-                    )
-                })
-                .collect(),
-            source: None,
-            version: None,
-            revision: None,
-            default_tags: Default::default(),
-            unresolved_attributes: Default::default(),
-        });
-    }
     let loading = parse_provider_loading_header(pair.clone(), ctx, binding_name)?;
     let mut inner = pair.into_inner();
     next_pair(&mut inner, "provider name", "provider block")?;

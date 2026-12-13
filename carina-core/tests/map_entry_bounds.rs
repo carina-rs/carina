@@ -42,7 +42,10 @@ fn map_length_builder_preserves_bounds_and_typed_keys_through_protocol() {
         json["key"]["identity_layer"]["pattern"],
         serde_json::json!({"regex":"^key_[0-9]+$", "mode":{"kind":"full"}})
     );
-    let decoded_wire = serde_json::from_value(json).unwrap();
+    let decoded_wire = carina_provider_protocol::types::ConfigAttribute {
+        attr_type: serde_json::from_value(json).unwrap(),
+        secrecy: carina_provider_protocol::types::ConfigSecrecy::Public,
+    };
     let decoded =
         protocol_to_config_schema(BTreeMap::from([("params".into(), decoded_wire)])).unwrap();
     let RawShape::Map {
