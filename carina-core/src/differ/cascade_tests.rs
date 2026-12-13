@@ -1707,7 +1707,10 @@ fn chained_cbd_anonymous_middle_node_auto_promoted() {
         .into_iter()
         .zip(unresolved.iter().cloned())
         .map(|(resource, authored)| {
-            graph.resolve_resource_with_dependency_source(resource, authored, &schemas)
+            graph.resolve_resource_with_dependency_source(
+                crate::resource::CanonicalAuthoredPair::for_test(&resource, authored),
+                &schemas,
+            )
         })
         .collect::<Result<Vec<_>, _>>()
         .expect("anonymous cascade payloads must retain authored dependencies");

@@ -11,7 +11,8 @@ use carina_core::differ::DeferredCreateTargets;
 use carina_core::effect::deps::UnresolvedResource;
 use carina_core::parser::{File, ResolvedDeferredForPhase};
 use carina_core::resource::{
-    AbsoluteBindingAddress, LoopSlot, ModuleSource, NoPlaceholder, ParserPlaceholder,
+    AbsoluteBindingAddress, AuthoredResourceSnapshot, AuthoredResourceSnapshots,
+    CanonicalAuthoredPair, LoopSlot, ModuleSource, NoPlaceholder, ParserPlaceholder,
     PlaceholderKind, Resource, ResourceId, Value,
 };
 use carina_core::schema::{BlockNameConflict, SchemaRegistry};
@@ -526,7 +527,7 @@ pub enum ResolvedResourceOriginIndexError {
 /// ```
 pub struct ResolvedResourceViews {
     resources: Vec<Resource>,
-    unresolved_resources: Vec<Resource>,
+    unresolved_resources: AuthoredResourceSnapshots,
     bindings: ResolvedBindings,
 }
 
@@ -596,7 +597,7 @@ impl ResolvedResourceViews {
 
         Ok(Self {
             resources,
-            unresolved_resources: unresolved,
+            unresolved_resources: AuthoredResourceSnapshots::capture(unresolved),
             bindings,
         })
     }
@@ -609,22 +610,23 @@ impl ResolvedResourceViews {
         &mut self.resources
     }
 
-    /// Return authored dependency snapshots with only IDs copied from their
-    /// paired resolved resources. Keep prefix-companion references intact.
+    /// Pair canonical resources with uncarried authored dependency snapshots.
+    /// Only the assigned ID is copied to the authored side; prefix-companion
+    /// references remain intact.
     ///
     /// [`ResolvedResourceViews`] constructs both vectors from the same input
     /// list and only mutates the resolved side during later identity passes.
     /// Zipping here preserves that construction pairing instead of trusting the
     /// unresolved snapshot's own identity.
-    pub fn paired_unresolved_resources(&self) -> Vec<Resource> {
+    pub fn paired_unresolved_resources(&self) -> Vec<CanonicalAuthoredPair> {
         assert_eq!(
             self.resources.len(),
-            self.unresolved_resources.len(),
+            self.unresolved_resources.snapshots().len(),
             "resolved resource resources keep resolved and unresolved snapshots paired"
         );
         self.resources
             .iter()
-            .zip(&self.unresolved_resources)
+            .zip(self.unresolved_resources.snapshots())
             .map(|(resource, unresolved)| paired_unresolved_resource(resource, unresolved))
             .collect()
     }
@@ -633,7 +635,7 @@ impl ResolvedResourceViews {
         &self,
     ) -> Result<HashMap<ResolvedResourceId, UnresolvedResource>, ResolvedResourceOriginIndexError>
     {
-        unresolved_map_from_paired(self.resources(), self.paired_unresolved_resources())
+        unresolved_map_from_paired(self.resources.len(), self.paired_unresolved_resources())
     }
 
     /// Like [`Self::paired_unresolved_resources`], but prefers a separately
@@ -650,11 +652,12 @@ impl ResolvedResourceViews {
     pub fn paired_unresolved_resources_with_binding_sources(
         &self,
         binding_sources: &ResolvedResourceViews,
-    ) -> Vec<Resource> {
-        let mut by_binding: HashMap<&AbsoluteBindingAddress, &Resource> = HashMap::new();
+    ) -> Vec<CanonicalAuthoredPair> {
+        let mut by_binding: HashMap<&AbsoluteBindingAddress, &AuthoredResourceSnapshot> =
+            HashMap::new();
         let mut duplicate_bindings: HashSet<&AbsoluteBindingAddress> = HashSet::new();
-        for source in binding_sources.unresolved_resources() {
-            let Some(binding) = source.binding.as_ref() else {
+        for source in binding_sources.unresolved_resources.snapshots() {
+            let Some(binding) = source.as_resource().binding.as_ref() else {
                 continue;
             };
             if by_binding.insert(binding, source).is_some() {
@@ -675,7 +678,7 @@ impl ResolvedResourceViews {
                 let Some(source) = by_binding.get(binding) else {
                     return fallback;
                 };
-                if can_pair_by_binding(resource, source) {
+                if can_pair_by_binding(resource, source.as_resource()) {
                     paired_unresolved_resource(resource, source)
                 } else {
                     fallback
@@ -691,11 +694,7 @@ impl ResolvedResourceViews {
     {
         let paired_unresolved =
             self.paired_unresolved_resources_with_binding_sources(binding_sources);
-        unresolved_map_from_paired(self.resources(), paired_unresolved)
-    }
-
-    fn unresolved_resources(&self) -> &[Resource] {
-        &self.unresolved_resources
+        unresolved_map_from_paired(self.resources.len(), paired_unresolved)
     }
 
     pub fn bindings(&self) -> &ResolvedBindings {
@@ -749,22 +748,11 @@ impl ResolvedResourceViews {
 
 /// Copy the assigned ID while retaining authored expressions and unexpanded
 /// dependency metadata for consumers that still build the expanded graph.
-fn paired_unresolved_resource(resource: &Resource, unresolved: &Resource) -> Resource {
-    assert_eq!(
-        resource.id.provider, unresolved.id.provider,
-        "paired resolved resource resources must keep provider order stable"
-    );
-    assert_eq!(
-        resource.id.resource_type, unresolved.id.resource_type,
-        "paired resolved resource resources must keep type order stable"
-    );
-    assert_eq!(
-        resource.id.provider_instance, unresolved.id.provider_instance,
-        "paired resolved resource resources must keep provider instance order stable"
-    );
-    let mut unresolved = unresolved.clone();
-    unresolved.id.clone_from(&resource.id);
-    unresolved
+fn paired_unresolved_resource(
+    resource: &Resource,
+    unresolved: &AuthoredResourceSnapshot,
+) -> CanonicalAuthoredPair {
+    unresolved.clone().pair_with(resource.clone())
 }
 
 fn can_pair_by_binding(resource: &Resource, source: &Resource) -> bool {
@@ -777,19 +765,19 @@ fn can_pair_by_binding(resource: &Resource, source: &Resource) -> bool {
 }
 
 fn unresolved_map_from_paired(
-    resources: &[Resource],
-    paired_unresolved: Vec<Resource>,
+    resource_count: usize,
+    pairs: Vec<CanonicalAuthoredPair>,
 ) -> Result<HashMap<ResolvedResourceId, UnresolvedResource>, ResolvedResourceOriginIndexError> {
     assert_eq!(
-        resources.len(),
-        paired_unresolved.len(),
+        resource_count,
+        pairs.len(),
         "paired unresolved resources must match resolved resource count"
     );
-    let mut by_id = HashMap::with_capacity(paired_unresolved.len());
-    for (resource, unresolved) in resources.iter().zip(paired_unresolved) {
-        let id = ResolvedResourceId::try_new(resource.id.clone())
-            .ok_or_else(|| PendingResourceIdentityError::new(resource.id.clone()))?;
-        let previous = by_id.insert(id.clone(), UnresolvedResource::paired(resource, unresolved));
+    let mut by_id = HashMap::with_capacity(pairs.len());
+    for pair in pairs {
+        let id = ResolvedResourceId::try_new(pair.canonical().id.clone())
+            .ok_or_else(|| PendingResourceIdentityError::new(pair.canonical().id.clone()))?;
+        let previous = by_id.insert(id.clone(), UnresolvedResource::paired(pair));
         if previous.is_some() {
             return Err(ResolvedResourceOriginIndexError::Duplicate { id });
         }
@@ -896,7 +884,9 @@ mod tests {
         let mut canonical = resource("canonical", string("p1-generated"));
         canonical.prefixes.insert("name".into(), "p1-".into());
 
-        let paired = paired_unresolved_resource(&canonical, &authored);
+        let snapshots = AuthoredResourceSnapshots::capture(vec![authored.clone()]);
+        let pair = paired_unresolved_resource(&canonical, &snapshots.snapshots()[0]);
+        let paired = pair.authored();
         assert_eq!(paired.id, canonical.id);
         assert_eq!(paired.attributes, authored.attributes);
         assert_eq!(paired.prefixes, authored.prefixes);

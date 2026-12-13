@@ -12,12 +12,12 @@ use crate::parser::{
     UnexpandedDependencyOperand, WaitBinding,
 };
 use crate::resource::{
-    AbsoluteBindingAddress, AccessMissPolicy, AccessPath, BindingAddress, ConcreteValue,
-    DataSource, DeferredValue, DependencyRoute, InterpolationPart, LiveCompositionAttribute,
-    LoopSlot, NoPlaceholder, PathSegment, PersistedDestroyDependencies, PlaceholderKind,
-    ResolvedDataSource, ResolvedDependencies, ResolvedDependencyReads, ResolvedResource,
-    ResolvedResourceId, Resource, ResourceId, ResourceIdentity, SYNTHETIC_TYPE_PREFIX, Value,
-    resolve_resource_ignore_changes,
+    AbsoluteBindingAddress, AccessMissPolicy, AccessPath, BindingAddress, CanonicalAuthoredPair,
+    ConcreteValue, DataSource, DeferredValue, DependencyRoute, InterpolationPart,
+    LiveCompositionAttribute, LoopSlot, NoPlaceholder, PathSegment, PersistedDestroyDependencies,
+    PlaceholderKind, ResolvedDataSource, ResolvedDependencies, ResolvedDependencyReads,
+    ResolvedResource, ResolvedResourceId, Resource, ResourceId, ResourceIdentity,
+    SYNTHETIC_TYPE_PREFIX, Value, resolve_resource_ignore_changes,
 };
 use crate::schema::SchemaRegistry;
 use crate::wait::{ManagedWaitTarget, ResolvedWaitBinding};
@@ -1044,10 +1044,10 @@ impl ExpandedBindingIndex {
     /// graph metadata from its exactly paired authored resource.
     pub fn resolve_resource_with_dependency_source<S>(
         &self,
-        evaluated: Resource<S>,
-        authored: Resource<S>,
+        pair: CanonicalAuthoredPair<S>,
         schemas: &SchemaRegistry,
     ) -> Result<ResolvedResource<S>, ExpandedGraphResolutionError> {
+        let (evaluated, authored) = pair.into_parts();
         if evaluated.id != authored.id {
             return Err(ExpandedGraphResolutionError::MismatchedResourcePair {
                 evaluated: Box::new(evaluated.id),
@@ -2370,8 +2370,7 @@ mod tests {
         evaluated.dependencies.value_bindings.insert(absolute("m"));
         let resolved = graph
             .resolve_resource_with_dependency_source(
-                evaluated.clone(),
-                authored.clone(),
+                CanonicalAuthoredPair::for_test(&evaluated, authored.clone()),
                 &SchemaRegistry::new(),
             )
             .unwrap();

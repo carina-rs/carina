@@ -29,9 +29,10 @@ use carina_core::plan::Plan;
 use carina_core::provider::AppliedIdentifier;
 use carina_core::provider::{self as provider_mod, HostNormalizer, HostProvider, ProviderRouter};
 use carina_core::resource::{
-    CanonicalComparisonAttributes, CompositionSourceIdentityResolver, Current, DataSource,
-    ModuleSource, NoPlaceholder, PlanValueKind, ResolvedResource, Resource, ResourceId,
-    SavedDataSource, SavedModuleSource, SnapshotLeaf, SnapshotState, Value,
+    AuthoredResourceSnapshots, CanonicalAuthoredPair, CanonicalComparisonAttributes,
+    CompositionSourceIdentityResolver, Current, DataSource, ModuleSource, NoPlaceholder,
+    PlanValueKind, ResolvedResource, Resource, ResourceId, SavedDataSource, SavedModuleSource,
+    SnapshotLeaf, SnapshotState, Value,
 };
 #[cfg(test)]
 use carina_core::resource::{ConcreteValue, State};
@@ -253,7 +254,9 @@ async fn prepare_bootstrap_creation(
         .iter()
         // Bootstrap reads the canonical configuration itself; there is no
         // separate authored view at this boundary.
-        .map(|resource| UnresolvedResource::paired(resource, resource.clone()))
+        .cloned()
+        .map(CanonicalAuthoredPair::bootstrap_self_pair)
+        .map(UnresolvedResource::paired)
         .collect::<Vec<_>>();
     let wait_aliases = context
         .parsed
@@ -652,32 +655,31 @@ fn data_source_values_from_saved_plan<S: Clone, D: Clone>(
     Ok(values)
 }
 
-fn saved_plan_unresolved_by_resolved_id<S: Clone, D>(
+fn saved_plan_unresolved_by_resolved_id<S: Clone, D: Clone>(
     sorted_resources: &[carina_core::resource::Resource<
         S,
         carina_core::resource::NoPlaceholder,
         carina_core::resource::AbsoluteBindingAddress,
         D,
     >],
-    unresolved_resources: &[carina_core::resource::Resource<
-        S,
-        carina_core::resource::NoPlaceholder,
-        carina_core::resource::AbsoluteBindingAddress,
-        (),
-    >],
+    unresolved_snapshots: &AuthoredResourceSnapshots<S, ()>,
     apply_target: ApplyTarget<'_>,
 ) -> Result<HashMap<ResolvedResourceId, UnresolvedResource<S>>, AppError> {
-    if sorted_resources.len() != unresolved_resources.len() {
+    if sorted_resources.len() != unresolved_snapshots.snapshots().len() {
         return Err(AppError::Config(format!(
             "Saved plan resource snapshot mismatch: {} sorted resources but {} unresolved resources. Re-run `{}`.",
             sorted_resources.len(),
-            unresolved_resources.len(),
+            unresolved_snapshots.snapshots().len(),
             apply_target.replan_command()
         )));
     }
 
     let mut by_id = HashMap::with_capacity(sorted_resources.len());
-    for (resolved, unresolved) in sorted_resources.iter().zip(unresolved_resources) {
+    for (resolved, snapshot) in sorted_resources
+        .iter()
+        .zip(unresolved_snapshots.snapshots())
+    {
+        let unresolved = snapshot.as_resource();
         if resolved.id.provider != unresolved.id.provider
             || resolved.id.resource_type != unresolved.id.resource_type
             || resolved.id.provider_instance != unresolved.id.provider_instance
@@ -696,7 +698,7 @@ fn saved_plan_unresolved_by_resolved_id<S: Clone, D>(
         if by_id
             .insert(
                 resolved_id,
-                UnresolvedResource::paired(resolved, unresolved.clone()),
+                UnresolvedResource::paired(snapshot.clone().pair_with(resolved.clone())),
             )
             .is_some()
         {
@@ -4240,9 +4242,12 @@ async fn run_apply_from_plan_locked_owned(
                     target: wb.target.clone(),
                 })
                 .collect();
+            let unresolved_snapshots = AuthoredResourceSnapshots::capture(
+                rehydrated_plan_file.unresolved_resources().to_vec(),
+            );
             let unresolved_resources = saved_plan_unresolved_by_resolved_id(
                 sorted_resources,
-                rehydrated_plan_file.unresolved_resources(),
+                &unresolved_snapshots,
                 apply_target,
             )?;
             let input_sources = sorted_resources

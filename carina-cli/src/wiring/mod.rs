@@ -144,9 +144,10 @@ use carina_core::resolved_graph::DataSourceReadGraphMetadata;
 #[cfg(test)]
 use carina_core::resource::DeferredValue;
 use carina_core::resource::{
-    AbsoluteBindingAddress, BindingAddress, ConcreteValue, Current, DataSource, LiveComposition,
-    ModuleSource, NoPlaceholder, ParserPlaceholder, PartialReadMarker, PlaceholderKind,
-    ResolvedResource, ResolvedResourceId, Resource, ResourceId, SnapshotState as State, Value,
+    AbsoluteBindingAddress, BindingAddress, CanonicalAuthoredPair, ConcreteValue, Current,
+    DataSource, LiveComposition, ModuleSource, NoPlaceholder, ParserPlaceholder, PartialReadMarker,
+    PlaceholderKind, ResolvedResource, ResolvedResourceId, Resource, ResourceId,
+    SnapshotState as State, Value,
 };
 #[cfg(any(test, feature = "test-utils"))]
 use carina_core::schema::ValidatedResourceSchema;
@@ -7686,7 +7687,7 @@ pub(crate) struct PostExpansionResourceInputs<'a> {
     unresolved_resource_views: &'a ResolvedResourceViews,
     resolved: Vec<ResolvedResource>,
     final_desired: ReleaseWitness,
-    paired_unresolved: Vec<Resource>,
+    paired_unresolved: Vec<CanonicalAuthoredPair>,
     name_override_cleanup: carina_core::name_override::NameOverrideCleanup,
 }
 
@@ -7799,7 +7800,9 @@ impl PostExpansionMode for PlanMode {
             .resolved
             .iter()
             .zip(inputs.paired_unresolved)
-            .map(|(canonical, authored)| UnresolvedResource::paired(canonical.as_inner(), authored))
+            .map(|(canonical, pair)| {
+                UnresolvedResource::paired(pair.with_canonical(canonical.as_inner().clone()))
+            })
             .collect();
         PostExpansionResolvedResources {
             name_override_cleanup: inputs.name_override_cleanup,
@@ -7820,7 +7823,11 @@ impl PostExpansionMode for ApplyMode {
             name_override_cleanup: inputs.name_override_cleanup,
             resolved: inputs.resolved,
             final_desired: inputs.final_desired,
-            paired_unresolved: inputs.paired_unresolved,
+            paired_unresolved: inputs
+                .paired_unresolved
+                .into_iter()
+                .map(CanonicalAuthoredPair::into_authored)
+                .collect(),
             unresolved_by_resolved_id,
             bindings: inputs.resource_views.bindings().clone(),
         }

@@ -4,7 +4,9 @@ use crate::effect::{Effect, EffectInstanceKey, ScheduleEdge};
 use crate::non_empty::NonEmptyVec;
 #[cfg(test)]
 use crate::resource::ResourceId;
-use crate::resource::{PlanValueKind, ResolvedDependencies, ResolvedResourceId, Resource};
+use crate::resource::{
+    CanonicalAuthoredPair, PlanValueKind, ResolvedDependencies, ResolvedResourceId, Resource,
+};
 
 #[derive(Debug, Clone)]
 pub struct UnresolvedResource<S = crate::resource::ModuleSource>(
@@ -20,35 +22,18 @@ impl<S> UnresolvedResource<S> {
     /// must already have been resolved from the uncarried authored snapshot and
     /// attached to the plan's resolved resources, which also persist them in saved
     /// plans. Scheduling uses this source only to identify graph members.
-    pub fn paired<C, D>(
-        canonical: &Resource<
-            S,
-            crate::resource::NoPlaceholder,
-            crate::resource::AbsoluteBindingAddress,
-            C,
-        >,
-        mut authored: Resource<
-            S,
-            crate::resource::NoPlaceholder,
-            crate::resource::AbsoluteBindingAddress,
-            D,
-        >,
-    ) -> Self {
-        assert_eq!(
-            canonical.id.provider, authored.id.provider,
-            "paired resolved resource resources must keep provider order stable"
-        );
-        assert_eq!(
-            canonical.id.resource_type, authored.id.resource_type,
-            "paired resolved resource resources must keep type order stable"
-        );
-        assert_eq!(
-            canonical.id.provider_instance, authored.id.provider_instance,
-            "paired resolved resource resources must keep provider instance order stable"
-        );
-        authored.id.clone_from(&canonical.id);
-        crate::identifier::carry_prefix_canonicalization(canonical, &mut authored);
-        Self(authored.into_value_snapshot())
+    ///
+    /// Two plain resources cannot establish the pairing, in either order.
+    ///
+    /// ```compile_fail,E0061
+    /// use carina_core::effect::deps::UnresolvedResource;
+    /// use carina_core::resource::Resource;
+    /// fn untyped_pair(canonical: &Resource, authored: Resource) {
+    ///     let _ = UnresolvedResource::paired(canonical, authored);
+    /// }
+    /// ```
+    pub fn paired<C, D>(pair: CanonicalAuthoredPair<S, C, D>) -> Self {
+        Self(pair.into_carried_authored().into_value_snapshot())
     }
 
     /// Unit-test fixture adapter for intentionally unpaired authored snapshots.
@@ -916,7 +901,8 @@ mod tests {
             .with_attribute("comment", string("resolved-identifier"));
         canonical.prefixes.insert("name".into(), "dist-".into());
 
-        let paired = UnresolvedResource::paired(&canonical, authored);
+        let paired =
+            UnresolvedResource::paired(CanonicalAuthoredPair::for_test(&canonical, authored));
         let source = paired.as_resource();
         assert_eq!(source.id, canonical.id);
         assert_eq!(source.prefixes, canonical.prefixes);
@@ -930,7 +916,7 @@ mod tests {
     fn paired_unresolved_resource_rejects_mismatched_provider() {
         let canonical = Resource::with_provider("mock", "test.resource", "canonical", None);
         let authored = Resource::with_provider("other", "test.resource", "authored", None);
-        let _ = UnresolvedResource::paired(&canonical, authored);
+        let _ = UnresolvedResource::paired(CanonicalAuthoredPair::for_test(&canonical, authored));
     }
 
     #[test]
@@ -938,7 +924,7 @@ mod tests {
     fn paired_unresolved_resource_rejects_mismatched_resource_type() {
         let canonical = Resource::with_provider("mock", "test.resource", "canonical", None);
         let authored = Resource::with_provider("mock", "test.other", "authored", None);
-        let _ = UnresolvedResource::paired(&canonical, authored);
+        let _ = UnresolvedResource::paired(CanonicalAuthoredPair::for_test(&canonical, authored));
     }
 
     #[test]
@@ -950,7 +936,7 @@ mod tests {
             Resource::with_provider("mock", "test.resource", "canonical", Some("west".into()));
         let authored =
             Resource::with_provider("mock", "test.resource", "authored", Some("east".into()));
-        let _ = UnresolvedResource::paired(&canonical, authored);
+        let _ = UnresolvedResource::paired(CanonicalAuthoredPair::for_test(&canonical, authored));
     }
 
     fn state_for(id: &ResourceId) -> State {

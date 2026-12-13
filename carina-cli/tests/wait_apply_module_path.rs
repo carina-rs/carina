@@ -716,7 +716,10 @@ async fn run_apply_chain(cert_publishes_arn: bool) -> (usize, usize, Vec<String>
         .map(|r| {
             (
                 ResolvedResourceId::new(r.id.clone()),
-                UnresolvedResource::paired(r, r.clone()),
+                UnresolvedResource::paired(carina_core::resource::CanonicalAuthoredPair::for_test(
+                    r,
+                    r.clone(),
+                )),
             )
         })
         .collect();

@@ -3823,7 +3823,11 @@ async fn post_reconcile_managed_set_promotes_transformed_orphan_for_bindings_and
         },
     )
     .unwrap();
-    let resource_origins = resources.paired_unresolved_resources();
+    let resource_origins = resources
+        .paired_unresolved_resources()
+        .into_iter()
+        .map(CanonicalAuthoredPair::into_authored)
+        .collect::<Vec<_>>();
     let mut current_states = HashMap::new();
     let orphan_state = State::<carina_core::resource::NoPlaceholder>::existing(
         old_id.clone(),
@@ -15748,7 +15752,11 @@ mod resolved_value_constraint_gate {
                 wait_aliases: &wait_aliases,
             },
         )?;
-        let origins = resources.paired_unresolved_resources();
+        let origins = resources
+            .paired_unresolved_resources()
+            .into_iter()
+            .map(CanonicalAuthoredPair::into_authored)
+            .collect::<Vec<_>>();
         Ok((resources, origins))
     }
 
@@ -15901,7 +15909,11 @@ mod resolved_value_constraint_gate {
             },
         )
         .unwrap();
-        let origins = resources.paired_unresolved_resources();
+        let origins = resources
+            .paired_unresolved_resources()
+            .into_iter()
+            .map(CanonicalAuthoredPair::into_authored)
+            .collect::<Vec<_>>();
         let mut states = HashMap::new();
         let mut data_source_values = DataSourceValues::empty();
         let mut orphans = Orphans::new();

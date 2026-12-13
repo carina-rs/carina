@@ -146,7 +146,10 @@ async fn with_final_inputs<'a, M: PostExpansionPreparationMode, E, O>(
                     session,
                 )?;
                 let constraint_origin_resources = resolved_views
-                    .paired_unresolved_resources_with_binding_sources(&authored_views);
+                    .paired_unresolved_resources_with_binding_sources(&authored_views)
+                    .into_iter()
+                    .map(CanonicalAuthoredPair::into_authored)
+                    .collect::<Vec<_>>();
                 let mut compositions = expanded_resources.parsed().compositions.clone();
                 let module_gate =
                     carina_core::executor::ModuleConstraintGate::from_live_compositions(
@@ -299,26 +302,18 @@ async fn with_final_inputs<'a, M: PostExpansionPreparationMode, E, O>(
                     .build_directives();
                 let paired_unresolved_resources = resolved_views
                     .paired_unresolved_resources_with_binding_sources(&authored_views);
-                let resolved_resources = resolved_views
-                    .resources()
+                let resolved_resources = paired_unresolved_resources
                     .iter()
                     .cloned()
-                    .zip(paired_unresolved_resources.iter().cloned())
-                    .map(|(evaluated, authored)| {
-                        expanded_graph.resolve_resource_with_dependency_source(
-                            evaluated,
-                            authored,
-                            context.schemas(),
-                        )
+                    .map(|pair| {
+                        expanded_graph
+                            .resolve_resource_with_dependency_source(pair, context.schemas())
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let cascade_sources = resolved_views
-                    .resources()
+                let cascade_sources = paired_unresolved_resources
                     .iter()
-                    .zip(paired_unresolved_resources.iter().cloned())
-                    .map(|(canonical, authored)| {
-                        CascadeSource::new(canonical, authored, &expanded_graph, context.schemas())
-                    })
+                    .cloned()
+                    .map(|pair| CascadeSource::new(pair, &expanded_graph, context.schemas()))
                     .collect::<Result<Vec<_>, _>>()?;
                 let authored_data_sources = data_source_values
                     .data_sources()
@@ -412,7 +407,7 @@ struct PreparedFinalInputs<'a, E> {
     addressed: AddressedState,
     resolved_views: ResolvedResourceViews,
     authored_views: ResolvedResourceViews,
-    paired_unresolved_resources: Vec<Resource>,
+    paired_unresolved_resources: Vec<CanonicalAuthoredPair>,
     cascade_sources: Vec<CascadeSource>,
     deferred_create_targets: carina_core::differ::ResolvedDeferredCreateTargets,
     data_source_values: DataSourceValues,
@@ -532,11 +527,10 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
             .collect();
         let prev_explicit = addressed.prev_explicit;
         let managed_current = into_all_prior_states(addressed.orphans, addressed.managed_current);
-        let input_sources = resolved_views
-            .resources()
+        let input_sources = paired_unresolved_resources
             .iter()
-            .zip(paired_unresolved_resources.iter().cloned())
-            .map(|(canonical, authored)| UnresolvedResource::paired(canonical, authored))
+            .cloned()
+            .map(UnresolvedResource::paired)
             .collect::<Vec<_>>();
         let input_types = carina_core::input_rules::InputTypeContext::for_plan(
             &input_sources,

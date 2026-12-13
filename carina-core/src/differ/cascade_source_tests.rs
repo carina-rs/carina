@@ -41,8 +41,12 @@ fn cascade_source_carries_prefix_values_and_uncarried_dependency_provenance() {
     ])
     .unwrap();
 
-    let CascadeSource(source) =
-        CascadeSource::new(&canonical, authored, &graph, &SchemaRegistry::new()).unwrap();
+    let CascadeSource(source) = CascadeSource::new(
+        CanonicalAuthoredPair::for_test(&canonical, authored),
+        &graph,
+        &SchemaRegistry::new(),
+    )
+    .unwrap();
 
     assert_eq!(source.id, canonical.id);
     assert_eq!(source.prefixes, canonical.prefixes);
@@ -97,8 +101,12 @@ fn cascade_source_rejects_missing_authored_prefix_dependency() {
     );
     let graph = ExpandedBindingIndex::for_test_resources(std::slice::from_ref(&canonical)).unwrap();
 
-    let error =
-        CascadeSource::new(&canonical, authored, &graph, &SchemaRegistry::new()).unwrap_err();
+    let error = CascadeSource::new(
+        CanonicalAuthoredPair::for_test(&canonical, authored),
+        &graph,
+        &SchemaRegistry::new(),
+    )
+    .unwrap_err();
     assert!(matches!(
         error,
         ExpandedGraphResolutionError::MissingDependency { reference, .. } if reference == "missing"
@@ -112,7 +120,11 @@ fn cascade_source_rejects_mismatched_provider() {
     let mut authored = resource("authored");
     authored.id.provider = "other".into();
     let graph = ExpandedBindingIndex::for_test_resources(std::slice::from_ref(&canonical)).unwrap();
-    let _ = CascadeSource::new(&canonical, authored, &graph, &SchemaRegistry::new());
+    let _ = CascadeSource::new(
+        CanonicalAuthoredPair::for_test(&canonical, authored),
+        &graph,
+        &SchemaRegistry::new(),
+    );
 }
 
 #[test]
@@ -122,7 +134,11 @@ fn cascade_source_rejects_mismatched_resource_type() {
     let mut authored = resource("authored");
     authored.id.resource_type = "test.Other".into();
     let graph = ExpandedBindingIndex::for_test_resources(std::slice::from_ref(&canonical)).unwrap();
-    let _ = CascadeSource::new(&canonical, authored, &graph, &SchemaRegistry::new());
+    let _ = CascadeSource::new(
+        CanonicalAuthoredPair::for_test(&canonical, authored),
+        &graph,
+        &SchemaRegistry::new(),
+    );
 }
 
 #[test]
@@ -134,5 +150,9 @@ fn cascade_source_rejects_mismatched_provider_instance() {
     let mut authored = resource("authored");
     authored.id.provider_instance = Some("east".into());
     let graph = ExpandedBindingIndex::for_test_resources(std::slice::from_ref(&canonical)).unwrap();
-    let _ = CascadeSource::new(&canonical, authored, &graph, &SchemaRegistry::new());
+    let _ = CascadeSource::new(
+        CanonicalAuthoredPair::for_test(&canonical, authored),
+        &graph,
+        &SchemaRegistry::new(),
+    );
 }

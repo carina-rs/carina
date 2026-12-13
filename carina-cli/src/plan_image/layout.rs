@@ -2327,7 +2327,10 @@ mod tests {
         let unresolved: Vec<_> = desired
             .iter()
             .map(|resource| {
-                UnresolvedResource::paired(resource.as_inner(), resource.as_inner().clone())
+                UnresolvedResource::paired(carina_core::resource::CanonicalAuthoredPair::for_test(
+                    resource.as_inner(),
+                    resource.as_inner().clone(),
+                ))
             })
             .collect();
         let summary = crate::plan_summary::PlanChangeSummary::new(

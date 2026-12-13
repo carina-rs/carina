@@ -11,7 +11,11 @@
 
 pub(crate) mod binding_address;
 mod binding_map;
+mod canonical_authored;
 pub(crate) use binding_map::BindingMapper;
+pub use canonical_authored::{
+    AuthoredResourceSnapshot, AuthoredResourceSnapshots, CanonicalAuthoredPair,
+};
 mod dependencies;
 pub use dependencies::{
     DeferredDependencyPhase, DeferredDependencyTemplate, NotAManagedRow,

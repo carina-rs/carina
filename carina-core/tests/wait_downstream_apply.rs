@@ -513,7 +513,10 @@ async fn module_wait_binding_survives_expansion_and_synchronizes_downstream() {
         .map(|r| {
             (
                 ResolvedResourceId::new(r.id.clone()),
-                UnresolvedResource::paired(r, r.clone()),
+                UnresolvedResource::paired(carina_core::resource::CanonicalAuthoredPair::for_test(
+                    r,
+                    r.clone(),
+                )),
             )
         })
         .collect();
@@ -724,7 +727,10 @@ async fn nested_module_wait_binding_survives_two_expansions() {
         .map(|r| {
             (
                 ResolvedResourceId::new(r.id.clone()),
-                UnresolvedResource::paired(r, r.clone()),
+                UnresolvedResource::paired(carina_core::resource::CanonicalAuthoredPair::for_test(
+                    r,
+                    r.clone(),
+                )),
             )
         })
         .collect();

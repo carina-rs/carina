@@ -18,9 +18,10 @@ use crate::provider::{LiftedSavedAttrs, ProviderRouter};
 use crate::replacement::{Dependent, Dependents, ReplacementRequest, resolve_replacement};
 use crate::resolved_graph::{ExpandedBindingIndex, ExpandedGraphResolutionError};
 use crate::resource::{
-    AbsoluteBindingAddress, ConcreteValue, Current, Directives, PlanInputCurrent, PlanInputDesired,
-    PlanInputDesiredResources, ResolvedDataSource, ResolvedResource, ResolvedResourceId, Resource,
-    ResourceId, SnapshotState as State, Value, plan_input_desired_resources,
+    AbsoluteBindingAddress, CanonicalAuthoredPair, ConcreteValue, Current, Directives,
+    PlanInputCurrent, PlanInputDesired, PlanInputDesiredResources, ResolvedDataSource,
+    ResolvedResource, ResolvedResourceId, Resource, ResourceId, SnapshotState as State, Value,
+    plan_input_desired_resources,
 };
 use crate::schema::{
     AttrTypeKind, CompiledAttributeType as AttributeType, CompiledResourceSchema as ResourceSchema,
@@ -184,33 +185,30 @@ impl DeferredCreateTargets {
 pub struct CascadeSource(ResolvedResource);
 
 impl CascadeSource {
-    /// Pair a canonical resource with its uncarried authored snapshot and resolve
-    /// both against the expanded graph. The authored identity may precede name
-    /// assignment, but its provider, resource type, and provider instance must
-    /// match the canonical resource.
+    /// Resolve a canonical/authored pair against the expanded graph, carrying
+    /// prefix values while retaining the uncarried dependency provenance.
+    ///
+    /// Two plain resources cannot establish the pairing, in either order.
+    ///
+    /// ```compile_fail,E0061
+    /// use carina_core::differ::CascadeSource;
+    /// use carina_core::resolved_graph::ExpandedBindingIndex;
+    /// use carina_core::resource::Resource;
+    /// use carina_core::schema::SchemaRegistry;
+    /// fn untyped_pair(
+    ///     canonical: &Resource, authored: Resource,
+    ///     graph: &ExpandedBindingIndex, schemas: &SchemaRegistry,
+    /// ) {
+    ///     let _ = CascadeSource::new(canonical, authored, graph, schemas);
+    /// }
+    /// ```
     pub fn new(
-        canonical: &Resource,
-        mut authored: Resource,
+        pair: CanonicalAuthoredPair,
         graph: &ExpandedBindingIndex,
         schemas: &SchemaRegistry,
     ) -> Result<Self, ExpandedGraphResolutionError> {
-        assert_eq!(
-            canonical.id.provider, authored.id.provider,
-            "paired resolved resource resources must keep provider order stable"
-        );
-        assert_eq!(
-            canonical.id.resource_type, authored.id.resource_type,
-            "paired resolved resource resources must keep type order stable"
-        );
-        assert_eq!(
-            canonical.id.provider_instance, authored.id.provider_instance,
-            "paired resolved resource resources must keep provider instance order stable"
-        );
-        authored.id.clone_from(&canonical.id);
-        let carried =
-            crate::identifier::resource_with_canonical_prefixes(canonical, authored.clone());
         graph
-            .resolve_resource_with_dependency_source(carried, authored, schemas)
+            .resolve_resource_with_dependency_source(pair.into_cascade_values(), schemas)
             .map(Self)
     }
 

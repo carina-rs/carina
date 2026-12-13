@@ -9249,7 +9249,12 @@ mod run_plan_out_tests {
             unresolved_resources: [created, updated]
                 .into_iter()
                 .map(|resource| {
-                    carina_core::executor::UnresolvedResource::paired(&resource, resource.clone())
+                    carina_core::executor::UnresolvedResource::paired(
+                        carina_core::resource::CanonicalAuthoredPair::for_test(
+                            &resource,
+                            resource.clone(),
+                        ),
+                    )
                 })
                 .collect(),
             compositions: Vec::new(),
@@ -9945,8 +9950,7 @@ mod run_plan_out_tests {
             provider: ProviderRouter::new(),
             sorted_resources: ResolvedResource::collect_resolved([desired.clone()]).unwrap(),
             unresolved_resources: vec![carina_core::executor::UnresolvedResource::paired(
-                &desired,
-                desired.clone(),
+                carina_core::resource::CanonicalAuthoredPair::for_test(&desired, desired.clone()),
             )],
             compositions: Vec::new(),
             data_sources: Vec::new(),
@@ -10037,8 +10041,7 @@ mod run_plan_out_tests {
             provider: ProviderRouter::new(),
             sorted_resources: ResolvedResource::collect_resolved([desired.clone()]).unwrap(),
             unresolved_resources: vec![carina_core::executor::UnresolvedResource::paired(
-                &desired,
-                desired.clone(),
+                carina_core::resource::CanonicalAuthoredPair::for_test(&desired, desired.clone()),
             )],
             compositions: Vec::new(),
             data_sources: Vec::new(),
