@@ -1,5 +1,7 @@
 use super::*;
-use crate::resource::{ApplyTimeUnknown, PendingPrefixName, PendingReRead, ReReadReason};
+use crate::resource::{
+    ApplyTimeUnknown, ParserPlaceholder, PendingPrefixName, PendingReRead, ReReadReason,
+};
 
 fn pending(prefix: &str) -> Value {
     Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
@@ -154,9 +156,8 @@ fn unknowns_are_structural_inside_deferred_operands() {
 }
 
 #[test]
-fn parser_tokens_module_branches_and_captured_functions_are_structural() {
-    use crate::resource::{PublicValue, RelativeBindingName};
-    use std::sync::Arc;
+fn parser_tokens_module_branches_and_references_are_structural() {
+    use crate::resource::RelativeBindingName;
     type Parsed = Value<ParserPlaceholder, RelativeBindingName>;
     let unknown = |prefix: &str| {
         Parsed::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
@@ -179,26 +180,6 @@ fn parser_tokens_module_branches_and_captured_functions_are_structural() {
     assert!(UnchangedSnapshot::value(&branch("a-")) == UnchangedSnapshot::value(&branch("a-")));
     assert!(UnchangedSnapshot::value(&branch("a-")) != UnchangedSnapshot::value(&branch("b-")));
 
-    let mut parsed = crate::parser::parse_file(
-        "fn identity(value: String): String { value }",
-        std::path::Path::new("functions.crn"),
-        &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
-    )
-    .unwrap();
-    let function = parsed.user_functions.shift_remove("identity").unwrap();
-    let call = |prefix: &str| {
-        let mut captured = function.clone();
-        captured.body.value = PublicValue::admit(unknown(prefix)).unwrap();
-        Parsed::Deferred(DeferredValue::ResolvedFunctionCall {
-            function: Arc::new(function.clone()),
-            functions: Arc::new(IndexMap::from([("captured".into(), captured)])),
-            args: vec![unknown("argument-").try_into().unwrap()],
-            source_line: 1.into(),
-        })
-    };
-    assert!(UnchangedSnapshot::value(&call("a-")) == UnchangedSnapshot::value(&call("a-")));
-    assert!(UnchangedSnapshot::value(&call("a-")) != UnchangedSnapshot::value(&call("b-")));
-
     let path = |name: &str| {
         Parsed::Deferred(DeferredValue::ResourceRef {
             path: super::super::AccessPath::new("source", name),
@@ -215,4 +196,72 @@ fn parser_tokens_module_branches_and_captured_functions_are_structural() {
     let slot: Value<crate::resource::LoopSlot> =
         Value::Deferred(DeferredValue::Placeholder(crate::resource::LoopSlot::Value));
     assert!(UnchangedSnapshot::value(&slot) == UnchangedSnapshot::value(&slot.clone()));
+}
+
+#[test]
+fn resolved_function_calls_compare_names_and_arguments_ignoring_definitions() {
+    use crate::resource::{PublicValue, RelativeBindingName};
+    use std::sync::Arc;
+    type Parsed = Value<ParserPlaceholder, RelativeBindingName>;
+
+    let mut parsed = crate::parser::parse_file(
+        "fn identity(value: String): String { value }",
+        std::path::Path::new("functions.crn"),
+        &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+    )
+    .unwrap();
+    let function = parsed.user_functions.shift_remove("identity").unwrap();
+    let call = |name: &str, body: &str, argument: &str| {
+        let mut function = function.clone();
+        function.name = name.into();
+        function.body.value =
+            PublicValue::admit(Parsed::Concrete(ConcreteValue::String(body.into()))).unwrap();
+        Parsed::Deferred(DeferredValue::ResolvedFunctionCall {
+            function: Arc::new(function.clone()),
+            functions: Arc::new(IndexMap::from([("captured".into(), function)])),
+            args: vec![
+                Parsed::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+                    PendingPrefixName::new(argument.into()),
+                )))
+                .try_into()
+                .unwrap(),
+            ],
+            source_line: 1.into(),
+        })
+    };
+    let a = call("identity", "a", "argument-");
+    let changed_bodies = call("identity", "b", "argument-");
+    let changed_name = call("other", "a", "argument-");
+    let changed_argument = call("identity", "a", "changed-");
+    assert!(UnchangedSnapshot::value(&a) == UnchangedSnapshot::value(&changed_bodies));
+    assert!(UnchangedSnapshot::value(&a) != UnchangedSnapshot::value(&changed_name));
+    assert!(UnchangedSnapshot::value(&a) != UnchangedSnapshot::value(&changed_argument));
+}
+
+#[test]
+fn resolved_function_calls_ignore_source_line() {
+    use crate::resource::RelativeBindingName;
+    use std::sync::Arc;
+    type Parsed = Value<ParserPlaceholder, RelativeBindingName>;
+
+    let mut parsed = crate::parser::parse_file(
+        "fn identity(value: String): String { value }",
+        std::path::Path::new("functions.crn"),
+        &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+    )
+    .unwrap();
+    let function = Arc::new(parsed.user_functions.shift_remove("identity").unwrap());
+    let call = |source_line: usize| {
+        Parsed::Deferred(DeferredValue::ResolvedFunctionCall {
+            function: function.clone(),
+            functions: Arc::new(IndexMap::new()),
+            args: vec![
+                Parsed::Concrete(ConcreteValue::String("argument".into()))
+                    .try_into()
+                    .unwrap(),
+            ],
+            source_line: source_line.into(),
+        })
+    };
+    assert!(UnchangedSnapshot::value(&call(1)) == UnchangedSnapshot::value(&call(2)));
 }

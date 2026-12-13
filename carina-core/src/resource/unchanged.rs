@@ -1,16 +1,15 @@
 //! Equality for checking a value before and after a step on the same tree.
 //!
-//! `Value::eq` deliberately rejects Unknowns; this view compares their reasons.
-//! Concrete leaves follow `Value::eq`. Deferred expressions compare variant by
-//! variant, ignoring source locations: `FunctionCall` never equals `Unavailable`,
-//! `Unavailable` reasons are compared, and `ResolvedFunctionCall` compares its
-//! function table but not its source line. Maps ignore insertion order; lists
-//! retain it. Stricter comparisons only select callers' conservative "changed" path.
+//! Concrete leaves follow `Value::eq`; unknowns compare by reason. Deferred
+//! expressions compare variant by variant, ignoring source locations and other
+//! diagnostic metadata (`source_line`, `source_file`, `source_expression`, display
+//! roots). Function calls compare by name and arguments, ignoring function tables
+//! and bodies. `FunctionCall` never equals `Unavailable`, whose reason is compared.
+//! Maps ignore insertion order; lists retain it.
 
 use super::{
     AbsoluteBindingAddress, AccessExpr, BindingAddress, ConcreteValue, DeferredValue,
-    FunctionArgument, InterpolationPart, NoPlaceholder, ParserPlaceholder, StructuralOperand,
-    Value, ValueKind,
+    FunctionArgument, InterpolationPart, NoPlaceholder, StructuralOperand, Value, ValueKind,
 };
 use indexmap::IndexMap;
 
@@ -275,25 +274,20 @@ fn same_deferred<P: ValueKind + Eq, B: BindingAddress>(
         }
         DeferredValue::ResolvedFunctionCall {
             function: a,
-            functions: af,
+            functions: _,
             args: aa,
             source_line: _,
         } => {
             let DeferredValue::ResolvedFunctionCall {
                 function: b,
-                functions: bf,
+                functions: _,
                 args: ba,
                 source_line: _,
             } = b
             else {
                 return false;
             };
-            same_function(a, b)
-                && af.len() == bf.len()
-                && af
-                    .iter()
-                    .all(|(name, a)| bf.get(name).is_some_and(|b| same_function(a, b)))
-                && same_slice(aa, ba, same_argument)
+            a.name == b.name && same_slice(aa, ba, same_argument)
         }
         DeferredValue::ModuleIf(a) => {
             let DeferredValue::ModuleIf(b) = b else {
@@ -400,66 +394,4 @@ fn same_argument<P: ValueKind + Eq, B: BindingAddress>(
             a == b && same_value(ab, bb)
         }
     }
-}
-
-fn same_function<B: BindingAddress>(
-    a: &crate::parser::UserFunction<B>,
-    b: &crate::parser::UserFunction<B>,
-) -> bool {
-    let crate::parser::UserFunction {
-        type_annotations: aa,
-        name: an,
-        params: ap,
-        return_type: at,
-        return_type_span: _,
-        annotation_source_file: _,
-        local_lets: al,
-        body: ab,
-    } = a;
-    let crate::parser::UserFunction {
-        type_annotations: ba,
-        name: bn,
-        params: bp,
-        return_type: bt,
-        return_type_span: _,
-        annotation_source_file: _,
-        local_lets: bl,
-        body: bb,
-    } = b;
-    let crate::parser::UserFunctionBody {
-        location: _,
-        value: av,
-        source_line: _,
-        source_file: _,
-    } = ab;
-    let crate::parser::UserFunctionBody {
-        location: _,
-        value: bv,
-        source_line: _,
-        source_file: _,
-    } = bb;
-    an == bn
-        && at == bt
-        && same_slice(aa, ba, |a, b| a.detail() == b.detail())
-        && same_slice(ap, bp, |a, b| {
-            let crate::parser::FnParam {
-                name: an,
-                param_type: at,
-                type_span: _,
-                default: ad,
-            } = a;
-            let crate::parser::FnParam {
-                name: bn,
-                param_type: bt,
-                type_span: _,
-                default: bd,
-            } = b;
-            an == bn
-                && at == bt
-                && same_option(ad, bd, |a, b| same_value(a.as_value(), b.as_value()))
-        })
-        && same_slice(al, bl, |(an, av, _), (bn, bv, _)| {
-            an == bn && same_value(av.as_value(), bv.as_value())
-        })
-        && same_value::<ParserPlaceholder, B>(av.as_value(), bv.as_value())
 }
