@@ -33,8 +33,9 @@ use crate::schema::{
 #[doc(hidden)]
 pub use plan::create_plan_for_test;
 pub use plan::{
-    CascadeDependents, DeferredCreateTargets, PendingCascadePlan, ResolvedDeferredCreateTargets,
-    block_deletes_on_prior_consumer_updates, create_plan, create_plan_with_cascades,
+    CascadeDependents, CascadeSource, DeferredCreateTargets, PendingCascadePlan,
+    ResolvedDeferredCreateTargets, block_deletes_on_prior_consumer_updates, create_plan,
+    create_plan_with_cascades,
 };
 
 // Only the differ can construct the capability to mint and record satisfied waits.

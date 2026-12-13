@@ -251,8 +251,9 @@ async fn prepare_bootstrap_creation(
         .parsed
         .resources
         .iter()
-        .cloned()
-        .map(UnresolvedResource::from_pre_resolve)
+        // Bootstrap reads the canonical configuration itself; there is no
+        // separate authored view at this boundary.
+        .map(|resource| UnresolvedResource::paired(resource, resource.clone()))
         .collect::<Vec<_>>();
     let wait_aliases = context
         .parsed
@@ -689,13 +690,14 @@ fn saved_plan_unresolved_by_resolved_id<S: Clone, D>(
             )));
         }
 
-        let mut source = unresolved.clone();
-        source.id = resolved.id.clone();
         let resolved_id = ResolvedResourceId::try_new(resolved.id.clone()).ok_or_else(|| {
             carina_core::resource::PendingResourceIdentityError::new(resolved.id.clone())
         })?;
         if by_id
-            .insert(resolved_id, UnresolvedResource::from_pre_resolve(source))
+            .insert(
+                resolved_id,
+                UnresolvedResource::paired(resolved, unresolved.clone()),
+            )
             .is_some()
         {
             return Err(AppError::Config(format!(

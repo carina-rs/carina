@@ -273,6 +273,7 @@ impl<E, P: PlaceholderKind, T: PlaceholderKind> CanonicalResourcePair<E, P, T> {
         &self.parsed
     }
 
+    #[cfg(test)]
     pub fn unresolved(&self) -> &[Resource<ModuleSource, P>] {
         &self.unresolved
     }
@@ -608,8 +609,8 @@ impl ResolvedResourceViews {
         &mut self.resources
     }
 
-    /// Return pre-resolution snapshots with IDs copied from their paired
-    /// resolved resources.
+    /// Return authored dependency snapshots with only IDs copied from their
+    /// paired resolved resources. Keep prefix-companion references intact.
     ///
     /// [`ResolvedResourceViews`] constructs both vectors from the same input
     /// list and only mutates the resolved side during later identity passes.
@@ -693,7 +694,7 @@ impl ResolvedResourceViews {
         unresolved_map_from_paired(self.resources(), paired_unresolved)
     }
 
-    pub fn unresolved_resources(&self) -> &[Resource] {
+    fn unresolved_resources(&self) -> &[Resource] {
         &self.unresolved_resources
     }
 
@@ -746,6 +747,8 @@ impl ResolvedResourceViews {
     }
 }
 
+/// Copy the assigned ID while retaining authored expressions and unexpanded
+/// dependency metadata for consumers that still build the expanded graph.
 fn paired_unresolved_resource(resource: &Resource, unresolved: &Resource) -> Resource {
     assert_eq!(
         resource.id.provider, unresolved.id.provider,
@@ -760,7 +763,7 @@ fn paired_unresolved_resource(resource: &Resource, unresolved: &Resource) -> Res
         "paired resolved resource resources must keep provider instance order stable"
     );
     let mut unresolved = unresolved.clone();
-    unresolved.id = resource.id.clone();
+    unresolved.id.clone_from(&resource.id);
     unresolved
 }
 
@@ -786,7 +789,7 @@ fn unresolved_map_from_paired(
     for (resource, unresolved) in resources.iter().zip(paired_unresolved) {
         let id = ResolvedResourceId::try_new(resource.id.clone())
             .ok_or_else(|| PendingResourceIdentityError::new(resource.id.clone()))?;
-        let previous = by_id.insert(id.clone(), UnresolvedResource::from_pre_resolve(unresolved));
+        let previous = by_id.insert(id.clone(), UnresolvedResource::paired(resource, unresolved));
         if previous.is_some() {
             return Err(ResolvedResourceOriginIndexError::Duplicate { id });
         }
@@ -883,6 +886,21 @@ mod tests {
                 }
                 _ => None,
             })
+    }
+
+    #[test]
+    fn paired_unresolved_prefix_retains_dependency_expression() {
+        let mut authored = resource("c", string("unused"));
+        authored.attributes.shift_remove("name");
+        authored.set_attr("name_prefix", resource_ref("src", "comment"));
+        let mut canonical = resource("canonical", string("p1-generated"));
+        canonical.prefixes.insert("name".into(), "p1-".into());
+
+        let paired = paired_unresolved_resource(&canonical, &authored);
+        assert_eq!(paired.id, canonical.id);
+        assert_eq!(paired.attributes, authored.attributes);
+        assert_eq!(paired.prefixes, authored.prefixes);
+        assert_eq!(paired.binding, authored.binding);
     }
 
     #[test]

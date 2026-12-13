@@ -716,7 +716,7 @@ async fn run_apply_chain(cert_publishes_arn: bool) -> (usize, usize, Vec<String>
         .map(|r| {
             (
                 ResolvedResourceId::new(r.id.clone()),
-                UnresolvedResource::from_pre_resolve(r.clone()),
+                UnresolvedResource::paired(r, r.clone()),
             )
         })
         .collect();

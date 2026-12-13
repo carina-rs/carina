@@ -3,7 +3,7 @@
 //! The private field has no production constructor outside this module. The
 //! pipeline below is the only place that wraps final plan values.
 use super::*;
-use carina_core::differ::{ComparisonContext, ReferenceEquality};
+use carina_core::differ::{CascadeSource, ComparisonContext, ReferenceEquality};
 use carina_core::provider::PersistedAttributes;
 use carina_core::validation::admission::final_input::FinalDesiredValues;
 use carina_state::{ResourceState, ResourceStateEncodingError, ResourceStateWrite};
@@ -312,10 +312,13 @@ async fn with_final_inputs<'a, M: PostExpansionPreparationMode, E, O>(
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let resolved_unresolved_resources = paired_unresolved_resources
+                let cascade_sources = resolved_views
+                    .resources()
                     .iter()
-                    .cloned()
-                    .map(|resource| expanded_graph.resolve_resource(resource, context.schemas()))
+                    .zip(paired_unresolved_resources.iter().cloned())
+                    .map(|(canonical, authored)| {
+                        CascadeSource::new(canonical, authored, &expanded_graph, context.schemas())
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 let authored_data_sources = data_source_values
                     .data_sources()
@@ -371,7 +374,7 @@ async fn with_final_inputs<'a, M: PostExpansionPreparationMode, E, O>(
                         resolved_views,
                         authored_views,
                         paired_unresolved_resources,
-                        resolved_unresolved_resources,
+                        cascade_sources,
                         deferred_create_targets,
                         data_source_values,
                         data_sources_for_plan,
@@ -410,7 +413,7 @@ struct PreparedFinalInputs<'a, E> {
     resolved_views: ResolvedResourceViews,
     authored_views: ResolvedResourceViews,
     paired_unresolved_resources: Vec<Resource>,
-    resolved_unresolved_resources: Vec<ResolvedResource>,
+    cascade_sources: Vec<CascadeSource>,
     deferred_create_targets: carina_core::differ::ResolvedDeferredCreateTargets,
     data_source_values: DataSourceValues,
     data_sources_for_plan: Vec<DataSource>,
@@ -452,7 +455,7 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
             mut resolved_views,
             authored_views,
             paired_unresolved_resources,
-            resolved_unresolved_resources,
+            cascade_sources,
             deferred_create_targets,
             data_source_values,
             data_sources_for_plan,
@@ -480,7 +483,7 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
             )
             .map_err(AppError::from)?;
         let dependents = CascadeDependents::new(
-            &resolved_unresolved_resources,
+            &cascade_sources,
             deferred_create_targets,
             &data_source_values,
         );
@@ -529,10 +532,11 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
             .collect();
         let prev_explicit = addressed.prev_explicit;
         let managed_current = into_all_prior_states(addressed.orphans, addressed.managed_current);
-        let input_sources = paired_unresolved_resources
+        let input_sources = resolved_views
+            .resources()
             .iter()
-            .cloned()
-            .map(UnresolvedResource::from_pre_resolve)
+            .zip(paired_unresolved_resources.iter().cloned())
+            .map(|(canonical, authored)| UnresolvedResource::paired(canonical, authored))
             .collect::<Vec<_>>();
         let input_types = carina_core::input_rules::InputTypeContext::for_plan(
             &input_sources,

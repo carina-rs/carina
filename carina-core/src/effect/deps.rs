@@ -12,9 +12,48 @@ pub struct UnresolvedResource<S = crate::resource::ModuleSource>(
 );
 
 impl<S> UnresolvedResource<S> {
-    /// Pre-resolution snapshot used by dependency analysis and apply-time
-    /// reference re-resolution.
-    pub fn from_pre_resolve<D>(
+    /// Pair authored values with their canonical resolved partner for apply-time
+    /// re-resolution. Carry the assigned ID, canonical prefixes, and reconciled
+    /// values while keeping other authored expressions.
+    ///
+    /// This value source consumes prefix companions. Dependency edges and reads
+    /// must already have been resolved from the uncarried authored snapshot and
+    /// attached to the plan's resolved resources, which also persist them in saved
+    /// plans. Scheduling uses this source only to identify graph members.
+    pub fn paired<C, D>(
+        canonical: &Resource<
+            S,
+            crate::resource::NoPlaceholder,
+            crate::resource::AbsoluteBindingAddress,
+            C,
+        >,
+        mut authored: Resource<
+            S,
+            crate::resource::NoPlaceholder,
+            crate::resource::AbsoluteBindingAddress,
+            D,
+        >,
+    ) -> Self {
+        assert_eq!(
+            canonical.id.provider, authored.id.provider,
+            "paired resolved resource resources must keep provider order stable"
+        );
+        assert_eq!(
+            canonical.id.resource_type, authored.id.resource_type,
+            "paired resolved resource resources must keep type order stable"
+        );
+        assert_eq!(
+            canonical.id.provider_instance, authored.id.provider_instance,
+            "paired resolved resource resources must keep provider instance order stable"
+        );
+        authored.id.clone_from(&canonical.id);
+        crate::identifier::carry_prefix_canonicalization(canonical, &mut authored);
+        Self(authored.into_value_snapshot())
+    }
+
+    /// Unit-test fixture adapter for intentionally unpaired authored snapshots.
+    #[cfg(test)]
+    pub(crate) fn from_pre_resolve<D>(
         resource: Resource<
             S,
             crate::resource::NoPlaceholder,
@@ -862,6 +901,56 @@ mod tests {
             .resolve_root(&RootScope::new())
             .into_expanded()
             .expect("dependency fixture contains no parser placeholder")
+    }
+
+    #[test]
+    fn paired_unresolved_resource_carries_canonical_identity_and_prefix() {
+        let string =
+            |value: &str| Value::Concrete(crate::resource::ConcreteValue::String(value.into()));
+        let expression = root_resource_ref("cert", "identifier");
+        let authored = Resource::with_provider("mock", "test.resource", "authored", None)
+            .with_attribute("name_prefix", string("dist-"))
+            .with_attribute("comment", expression.clone());
+        let mut canonical = Resource::with_provider("mock", "test.resource", "canonical", None)
+            .with_attribute("name", string("dist-reconciled"))
+            .with_attribute("comment", string("resolved-identifier"));
+        canonical.prefixes.insert("name".into(), "dist-".into());
+
+        let paired = UnresolvedResource::paired(&canonical, authored);
+        let source = paired.as_resource();
+        assert_eq!(source.id, canonical.id);
+        assert_eq!(source.prefixes, canonical.prefixes);
+        assert_eq!(source.attributes["name"], canonical.attributes["name"]);
+        assert!(!source.attributes.contains_key("name_prefix"));
+        assert_eq!(source.attributes["comment"], expression);
+    }
+
+    #[test]
+    #[should_panic(expected = "paired resolved resource resources must keep provider order stable")]
+    fn paired_unresolved_resource_rejects_mismatched_provider() {
+        let canonical = Resource::with_provider("mock", "test.resource", "canonical", None);
+        let authored = Resource::with_provider("other", "test.resource", "authored", None);
+        let _ = UnresolvedResource::paired(&canonical, authored);
+    }
+
+    #[test]
+    #[should_panic(expected = "paired resolved resource resources must keep type order stable")]
+    fn paired_unresolved_resource_rejects_mismatched_resource_type() {
+        let canonical = Resource::with_provider("mock", "test.resource", "canonical", None);
+        let authored = Resource::with_provider("mock", "test.other", "authored", None);
+        let _ = UnresolvedResource::paired(&canonical, authored);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "paired resolved resource resources must keep provider instance order stable"
+    )]
+    fn paired_unresolved_resource_rejects_mismatched_provider_instance() {
+        let canonical =
+            Resource::with_provider("mock", "test.resource", "canonical", Some("west".into()));
+        let authored =
+            Resource::with_provider("mock", "test.resource", "authored", Some("east".into()));
+        let _ = UnresolvedResource::paired(&canonical, authored);
     }
 
     fn state_for(id: &ResourceId) -> State {

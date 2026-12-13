@@ -10678,7 +10678,7 @@ async fn cascading_replacement_child_create_uses_new_parent_binding() {
     let plan = create_plan_with_cascades(
         &desired,
         CascadeDependents::new(
-            &unresolved,
+            &crate::differ::CascadeSource::collect_for_test(&unresolved),
             crate::test_support::resolved_targets(
                 DeferredCreateTargets::partition_for_expansion(
                     crate::parser::ExpandedFile::<()>::default().into_deferred_for_expressions(),

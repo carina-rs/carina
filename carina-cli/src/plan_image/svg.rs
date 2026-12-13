@@ -1509,7 +1509,9 @@ mod tests {
         }
         let unresolved: Vec<_> = desired
             .iter()
-            .map(|resource| UnresolvedResource::from_pre_resolve(resource.as_inner().clone()))
+            .map(|resource| {
+                UnresolvedResource::paired(resource.as_inner(), resource.as_inner().clone())
+            })
             .collect();
         let summary = crate::plan_summary::PlanChangeSummary::new(
             &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),

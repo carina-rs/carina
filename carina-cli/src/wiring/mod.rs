@@ -7790,10 +7790,16 @@ impl PostExpansionMode for PlanMode {
     type Resources = PostExpansionResolvedResources;
 
     fn build_resources(inputs: PostExpansionResourceInputs<'_>) -> Self::Resources {
+        assert_eq!(
+            inputs.resolved.len(),
+            inputs.paired_unresolved.len(),
+            "paired unresolved resources must match resolved resource count"
+        );
         let unresolved = inputs
-            .paired_unresolved
-            .into_iter()
-            .map(UnresolvedResource::from_pre_resolve)
+            .resolved
+            .iter()
+            .zip(inputs.paired_unresolved)
+            .map(|(canonical, authored)| UnresolvedResource::paired(canonical.as_inner(), authored))
             .collect();
         PostExpansionResolvedResources {
             name_override_cleanup: inputs.name_override_cleanup,

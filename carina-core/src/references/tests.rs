@@ -578,8 +578,9 @@ async fn round5_cascade_unordered_list_with_resource_ref_records_its_own_pairs()
         },
     )
     .unwrap();
+    let cascade_sources = crate::differ::CascadeSource::collect_for_test(&unresolved);
     let dependents = CascadeDependents::new(
-        &unresolved,
+        &cascade_sources,
         DeferredCreateTargets::partition_for_expansion(
             crate::parser::ExpandedFile::<()>::default().into_deferred_for_expressions(),
             &crate::binding_index::IterableBindings::from_upstream_only(Default::default()),
