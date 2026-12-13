@@ -31,6 +31,7 @@ mod public_value;
 mod reference_visit;
 mod secret_diagnostic;
 mod secret_payload;
+pub(crate) mod unchanged;
 pub use public_value::{PublicValue, SecretInPublicPosition};
 pub(crate) use reference_visit::ScopedResourceOrigin;
 pub use reference_visit::{

@@ -28,6 +28,7 @@ use crate::replacement::ScheduledBasicEffect;
 use crate::resolver::resolve_ref_value;
 #[cfg(test)]
 use crate::resource::Resource;
+use crate::resource::unchanged::UnchangedSnapshot;
 use crate::resource::{
     AbsoluteBindingAddress, ApplyTimeUnknown, ConcreteValue, Current, DataSource, DeferredValue,
     DiagnosticPath, DiagnosticScope, ReferencePath, ResourceId, SnapshotState as State, Value,
@@ -1026,6 +1027,10 @@ pub(super) async fn prepare_basic_request<S: Clone>(
     }
 }
 
+fn resolution_preserved_value(source: Option<&Value>, resolved: &Value) -> bool {
+    source.map(UnchangedSnapshot::value) == Some(UnchangedSnapshot::value(resolved))
+}
+
 async fn prepare_update_request_for_dispatch<S: Clone>(
     from: &State,
     to: &crate::resource::ResolvedResource<S>,
@@ -1067,7 +1072,8 @@ async fn prepare_update_request_for_dispatch<S: Clone>(
         .expect("managed_update_schema proved that the owner-bound schema exists");
     let mut candidates = HashMap::new();
     for (key, new_value) in &resolved_resource.attributes {
-        if effective_changed.contains(key) || resolve_source_attributes.get(key) == Some(new_value)
+        if effective_changed.contains(key)
+            || resolution_preserved_value(resolve_source_attributes.get(key), new_value)
         {
             continue;
         }
@@ -2428,6 +2434,28 @@ mod gate_tests {
 #[cfg(test)]
 mod final_prefix_input_tests {
     use super::*;
+
+    #[test]
+    fn issue_4745_update_resolution_recognizes_unchanged_unknowns() {
+        use crate::resource::{PendingPrefixName, PendingReRead};
+
+        for unknown in [
+            ApplyTimeUnknown::PendingPrefixName(PendingPrefixName::new("a-".into())),
+            ApplyTimeUnknown::PendingReRead(PendingReRead::not_found()),
+        ] {
+            let value = Value::Deferred(DeferredValue::Unknown(unknown));
+            let copy = value.clone();
+            assert!(resolution_preserved_value(Some(&value), &copy));
+            assert!(!resolution_preserved_value(None, &copy));
+            let nested = Value::Concrete(ConcreteValue::List(vec![value]));
+            assert!(resolution_preserved_value(Some(&nested), &nested.clone()));
+            assert!(!resolution_preserved_value(
+                Some(&nested),
+                &Value::Concrete(ConcreteValue::String("changed".into())),
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn issue_4304_3a_cleanup_authored_prefix_is_not_reinserted_into_dispatch() {
         use crate::schema::{
