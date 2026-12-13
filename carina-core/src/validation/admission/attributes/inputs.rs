@@ -8,6 +8,7 @@ use crate::resource::knowledge::{
     Classification, ClassificationStage, KnowledgeContext, KnowledgeError,
     collect_classified_attributes,
 };
+use crate::resource::unchanged::UnchangedSnapshot;
 use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -703,7 +704,8 @@ impl<B: BindingAddress> ResourceAttributeInputs<B> {
             let Some(value) = values.get(name) else {
                 continue;
             };
-            if input.value() == Some(value) {
+            if input.value().map(UnchangedSnapshot::value) == Some(UnchangedSnapshot::value(value))
+            {
                 continue;
             }
             let stored = match input {
@@ -1134,7 +1136,11 @@ pub(super) fn with_classified_inputs<B: BindingAddress, R>(
         .iter()
         .filter_map(|(name, proof)| {
             dispatch(proof, session)
-                .filter(|value| inputs.value(name).is_some_and(|source| source != value))
+                .filter(|value| {
+                    inputs.value(name).is_some_and(|source| {
+                        UnchangedSnapshot::value(source) != UnchangedSnapshot::value(value)
+                    })
+                })
                 .map(|value| (name.clone(), value))
         })
         .collect();

@@ -67,6 +67,7 @@ use crate::provider::{
     merge_default_tags,
 };
 use crate::provider_text::{TextState, Unbound};
+use crate::resource::unchanged::UnchangedSnapshot;
 use crate::resource::{
     ConcreteValue, DeferredValue, ModuleSource, Resource, ResourceId, State,
     UnexpandedDependencyFields, Value, value_contains_unknown,
@@ -301,7 +302,8 @@ impl<'a> SecretRestoration<'a> {
         // A transformed/reordered result carries no correspondence. Compare
         // complete plaintext once, never again at each recursive child.
         let changed = source.values().any(crate::value::contains_secret)
-            && plaintext_attributes(source) != plaintext_attributes(target);
+            && UnchangedSnapshot::attributes(&plaintext_attributes(source))
+                != UnchangedSnapshot::attributes(&plaintext_attributes(target));
         if changed {
             Self::Changed(target)
         } else {
@@ -897,6 +899,53 @@ mod correspondence_tests {
             work <= (DEPTH + 3) * 4,
             "{work} node visits/copies for {DEPTH} protected ancestors"
         );
+    }
+
+    #[test]
+    fn issue_4745_reordered_maps_keep_secret_leaf_positions() {
+        let source = indexmap::IndexMap::from([
+            (
+                "name".into(),
+                Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+                    PendingPrefixName::new("a-".into()),
+                ))),
+            ),
+            (
+                "tags".into(),
+                Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([
+                    (
+                        "Purpose".into(),
+                        Value::Concrete(ConcreteValue::String("public".into())),
+                    ),
+                    (
+                        "SecretTag".into(),
+                        Value::Concrete(ConcreteValue::String("private".into())).into_secret(),
+                    ),
+                ]))),
+            ),
+        ]);
+        let mut target: indexmap::IndexMap<_, _> =
+            plaintext_attributes(&source).into_iter().rev().collect();
+        let Value::Concrete(ConcreteValue::Map(tags)) = target.get_mut("tags").unwrap() else {
+            panic!("tags map");
+        };
+        tags.reverse();
+        RestoredSecrets::default().restore_attributes(&source, &mut target);
+        assert!(matches!(
+            target["name"],
+            Value::Deferred(DeferredValue::Unknown(_))
+        ));
+        let Value::Concrete(ConcreteValue::Map(tags)) = &target["tags"] else {
+            panic!("reordered map must remain public");
+        };
+        assert!(matches!(
+            tags["Purpose"],
+            Value::Concrete(ConcreteValue::String(_))
+        ));
+        assert!(matches!(
+            tags["SecretTag"],
+            Value::Deferred(DeferredValue::Secret(_))
+        ));
     }
 
     #[test]

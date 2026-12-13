@@ -4,6 +4,78 @@ use crate::resource::{ConcreteValue, DeferredValue, RelativeBindingName};
 use crate::schema::{AttributeSchema, AttributeType, ResourceSchema};
 use crate::validation::deferred_types::with_session_for_test;
 
+#[test]
+fn issue_4745_unchanged_pending_prefix_projection_keeps_allocation_and_proof() {
+    use crate::resource::{ApplyTimeUnknown, PendingPrefixName};
+
+    let pending = |prefix: &str| {
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+            PendingPrefixName::new(prefix.into()),
+        )))
+    };
+    let catalog = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    let parsed = crate::parser::parse_and_resolve("mock.Test { name = 'authored' }")
+        .unwrap()
+        .resolve_root_for_test();
+    let schemas = SchemaRegistry::new();
+    let configuration = crate::config_loader::load_buffer_configuration(
+        &parsed,
+        &schemas,
+        &catalog,
+        crate::upstream_exports::UpstreamTypeSource::Unavailable,
+    );
+    let judged = configuration.judged();
+    let tree = AnalysisTree::try_from_file(judged.file()).unwrap();
+    let resource = tree.resources().next().unwrap();
+    let values = IndexMap::from([("name".into(), pending("a-"))]);
+    let mut inputs =
+        ResourceAttributeInputs::from_resolved_for_test(resource, &values, judged.report())
+            .unwrap();
+
+    // Direct materialization must retain the exact projection allocation.
+    let original = inputs.value("name").unwrap() as *const _;
+    inputs.materialize(&values).unwrap();
+    assert!(std::ptr::eq(original, inputs.value("name").unwrap()));
+
+    with_session_for_test(&catalog, |session| {
+        // Supply an evaluator that returns the same projection, so this tests
+        // the unchanged filter even when ordinary evaluation would return None.
+        let unchanged = ValidationEvaluation::Expanded(EvaluationDispatch {
+            dispatch: |_, _| {
+                Some(Value::Deferred(DeferredValue::Unknown(
+                    ApplyTimeUnknown::PendingPrefixName(PendingPrefixName::new("a-".into())),
+                )))
+            },
+        });
+        let (_, diagnostics) = with_injected_errors(|| {
+            with_classified_inputs(&inputs, unchanged, session, |evaluated, classified| {
+                assert!(std::ptr::eq(original, evaluated.value("name").unwrap()));
+                assert_eq!(classified.len(), 1);
+            })
+        });
+        // One initial classification; no replacement proof in a changed pass.
+        assert_eq!(diagnostics.0.len(), 1);
+
+        let changed = ValidationEvaluation::Expanded(EvaluationDispatch {
+            dispatch: |_, _| {
+                Some(Value::Deferred(DeferredValue::Unknown(
+                    ApplyTimeUnknown::PendingPrefixName(PendingPrefixName::new("b-".into())),
+                )))
+            },
+        });
+        let (_, diagnostics) = with_injected_errors(|| {
+            with_classified_inputs(&inputs, changed, session, |evaluated, _| {
+                assert!(!std::ptr::eq(original, evaluated.value("name").unwrap()));
+                assert!(
+                    UnchangedSnapshot::value(evaluated.value("name").unwrap())
+                        == UnchangedSnapshot::value(&pending("b-"))
+                );
+            })
+        });
+        assert_eq!(diagnostics.0.len(), 2);
+    });
+}
+
 thread_local! {
     static INJECT_ERRORS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
