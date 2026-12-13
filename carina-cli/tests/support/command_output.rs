@@ -31,6 +31,7 @@ fn read_pipe(mut pipe: impl Read + Send + 'static) -> Reader {
 impl CapturedChild {
     pub fn spawn(command: &mut Command) -> Self {
         let test_deadline = *TEST_DEADLINE.get_or_init(|| Instant::now() + TEST_LIMIT);
+        // wall-clock-ok: hang guard that kills and reaps a stuck fixture child.
         assert!(
             Instant::now() < test_deadline,
             "test command budget exhausted before spawning a child"
@@ -106,6 +107,7 @@ impl CapturedChild {
                 self.child = None;
                 return self.finish_output(status);
             }
+            // wall-clock-ok: hang guard that kills and reaps a stuck fixture child.
             if Instant::now() >= deadline {
                 let status = self.kill_and_reap();
                 let output = self.finish_output(status);
