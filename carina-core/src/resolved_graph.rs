@@ -419,6 +419,8 @@ impl ResolvedInitialDeletePlan {
     /// The CLI authenticates and validates this configuration value. Provider and
     /// resource type select the backend implementation; the bucket field supplies
     /// both the write target and its physical identifier.
+    /// The implicit bucket delete requests `force_delete` so the provider empties
+    /// the bucket.
     pub fn from_backend_configuration(
         configuration: &crate::parser::ExpandedInferredFile,
         provider: &str,
@@ -438,12 +440,13 @@ impl ResolvedInitialDeletePlan {
             ResourceIdentity::try_from(name.to_owned()).map_err(BackendResourceError::Identity)?;
         let identifier = crate::provider::AppliedIdentifier::new(name)
             .map_err(BackendResourceError::Identifier)?;
-        let resource = Resource::from_id(ResourceId::with_provider_identity(
+        let mut resource = Resource::from_id(ResourceId::with_provider_identity(
             provider,
             resource_type,
             identity,
             None,
         ));
+        resource.directives.force_delete = true;
         if schemas
             .get(provider, resource_type, crate::schema::SchemaKind::Resource)
             .is_none()
