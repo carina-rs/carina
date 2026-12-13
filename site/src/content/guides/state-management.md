@@ -264,8 +264,16 @@ carry a SHA precondition, so one of the competing writers loses.
 
 ### Cancellation cleanup limits
 
-The first shutdown signal stops new provider work and lets in-flight work drain.
-The second signal prioritizes state and lock cleanup and starts these limits:
+If no cleanup is in progress when the first shutdown signal (SIGINT or
+SIGTERM) arrives, Carina exits immediately with code 130. This covers `plan`,
+`validate`, provider loading and compilation, and `apply`/`destroy` before they
+touch state. Cleanup is in progress while a state lock is held, during a
+`--lock=false` apply, destroy or refresh, during apply's state storage
+bootstrap, and during `init --migrate-state`.
+
+While cleanup is in progress, the first signal stops new provider work and lets
+in-flight work drain. The second signal prioritizes state and lock cleanup and
+starts these limits:
 
 | Backend | State flush | Total cleanup | Backend I/O limit during cleanup |
 | --- | --- | --- | --- |

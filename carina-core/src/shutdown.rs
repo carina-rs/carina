@@ -559,7 +559,7 @@ async fn supervise_signals<E: ShutdownEvents, X: ExitProcess, W: Write + Send>(
         return trigger.exit(
             &exit,
             ShutdownExitReason::NoCleanupInProgress,
-            "Interrupted; no cleanup in progress, exiting.",
+            "\nInterrupted; no cleanup in progress, exiting.",
             &mut messages,
         );
     }

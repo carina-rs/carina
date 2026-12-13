@@ -123,6 +123,7 @@ Change the exit code behavior:
 | `0` | No mutating execution-plan effects; export/directive-only changes may still exist |
 | `1` | Error occurred |
 | `2` | Mutating execution-plan effects are present (only with `--detailed-exitcode`) |
+| `130` | Interrupted by SIGINT or SIGTERM |
 
 This is useful in CI pipelines to detect mutating execution-plan effects without parsing output.
 
