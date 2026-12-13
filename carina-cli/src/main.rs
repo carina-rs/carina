@@ -397,19 +397,6 @@ async fn main() {
     let color_mode = inputs.color_mode;
     let cursor = inputs.cursor.clone();
     install_panic_restore_hook(&cursor);
-    let plan_images = match &cli.command {
-        Commands::Plan {
-            image,
-            image_inline,
-            image_theme,
-            ..
-        } => match inputs.plan_image_options(image.as_ref(), *image_inline, *image_theme) {
-            Ok(images) => images,
-            Err(error) => handle_app_error(color_mode, &cursor, error.into()),
-        },
-        _ => Default::default(),
-    };
-
     // Command-wide cursor hide (#3158 — rationale in `cursor.rs`). Placed
     // after `Cli::parse()` because that exits the process itself on
     // --help/--version/parse error, so those paths must not hide; and
@@ -428,9 +415,9 @@ async fn main() {
         if let Commands::Plan {
             path,
             out,
-            image: _,
-            image_inline: _,
-            image_theme: _,
+            image,
+            image_inline,
+            image_theme,
             detailed_exitcode,
             detail,
             tui,
@@ -440,6 +427,13 @@ async fn main() {
             strict_iam,
         } = cli.command
         {
+            // Inline theme detection temporarily enters raw mode, so it must
+            // run after the shutdown supervisor has installed signal handlers.
+            let plan_images =
+                match inputs.plan_image_options(image.as_ref(), image_inline, image_theme) {
+                    Ok(images) => images,
+                    Err(error) => return CommandCompletion::Error(error.into()),
+                };
             let runtime = match resolve_user_dirs()
                 .map_err(Box::new)
                 .and_then(|dirs| inputs.runtime(dirs))
@@ -637,10 +631,18 @@ async fn main() {
                     let runtime = inputs
                         .init_runtime(resolve_user_dirs()?, &path, &accept_egress)
                         .map_err(|error| *error)?;
-                    commands::init::run_init(&runtime, &path, upgrade, locked, migrate_state, force)
-                        .await
-                        .map_err(error::AppError::from)
-                        .map_err(|error| error.with_project_dir(&path))
+                    commands::init::run_init(
+                        &runtime,
+                        &path,
+                        upgrade,
+                        locked,
+                        migrate_state,
+                        force,
+                        shutdown.clone(),
+                    )
+                    .await
+                    .map_err(error::AppError::from)
+                    .map_err(|error| error.with_project_dir(&path))
                 }
                 Commands::Lint { path } => {
                     let runtime = inputs
@@ -717,9 +719,7 @@ async fn main() {
     match completion {
         CommandCompletion::Success => {}
         CommandCompletion::Exit(code) => {
-            // process::exit skips Drop — restore the cursor first (#3158).
-            cursor.restore();
-            std::process::exit(code);
+            carina_cli::process_exit::exit(&cursor, code, None, &mut std::io::stderr())
         }
         CommandCompletion::Error(error) => handle_app_error(color_mode, &cursor, error),
     }
@@ -843,15 +843,11 @@ fn handle_app_error(
     cursor: &carina_cli::cursor::CursorState,
     e: error::AppError,
 ) -> ! {
-    // `process::exit` runs no destructors, so the command-wide CursorGuard
-    // would never restore the cursor on the error path — restore it here
-    // first (#3158). Claim-once, so this is harmless if a guard also ran.
-    cursor.restore();
     let rendering = render_app_error(color_mode, &e);
-    if !rendering.stderr.is_empty() {
-        eprint!("{}", rendering.stderr);
-    }
-    std::process::exit(rendering.exit_code);
+    let message = (!rendering.stderr.is_empty()).then_some(
+        carina_cli::process_exit::ExitMessage::Text(&rendering.stderr),
+    );
+    carina_cli::process_exit::exit(cursor, rendering.exit_code, message, &mut std::io::stderr());
 }
 
 fn format_error_lines(color_mode: carina_cli::output_style::ColorMode, msg: &str) -> String {

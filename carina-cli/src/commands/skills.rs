@@ -49,7 +49,8 @@ fn extract_version(content: &str) -> Option<&str> {
 fn install_to(dir: &Path) -> Result<String, AppError> {
     let path = dir.join("SKILL.md");
     fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
-    fs::write(&path, EMBEDDED_SKILL)
+    carina_core::paths::ResolvedPath::new(&path)
+        .and_then(|path| path.atomic_replace(EMBEDDED_SKILL.as_bytes()))
         .map_err(|e| format!("Failed to write {}: {}", path.display(), e))?;
     Ok(format!("Installed skill to {}", path.display()))
 }
@@ -108,7 +109,8 @@ fn update_to(dir: &Path) -> Result<String, AppError> {
         return Ok(format!("Already up to date (v{}).", installed_version));
     }
 
-    fs::write(&skill_path, EMBEDDED_SKILL)
+    carina_core::paths::ResolvedPath::new(&skill_path)
+        .and_then(|path| path.atomic_replace(EMBEDDED_SKILL.as_bytes()))
         .map_err(|e| format!("Failed to write {}: {}", skill_path.display(), e))?;
     Ok(format!(
         "Updated from v{} to v{} at {}",

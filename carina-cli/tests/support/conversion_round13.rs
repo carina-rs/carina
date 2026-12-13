@@ -344,9 +344,17 @@ async fn r13_annotated_string_loop_plans_and_creates_the_original_value() {
     let (fixture, source) = fixture(&scene, true);
     fixture.write("main.crn", &source);
     let runtime = carina_cli::test_support::TestCommandRuntime::new();
-    carina_cli::commands::init::run_init(&runtime, fixture.path(), false, false, false, false)
-        .await
-        .unwrap();
+    carina_cli::commands::init::run_init(
+        &runtime,
+        fixture.path(),
+        false,
+        false,
+        false,
+        false,
+        carina_core::shutdown::ShutdownToken::running(),
+    )
+    .await
+    .unwrap();
     assert_eq!(fixture.plan().await["ok"], true);
     carina_cli::commands::apply::run_apply_with_factories_for_test(
         &runtime,

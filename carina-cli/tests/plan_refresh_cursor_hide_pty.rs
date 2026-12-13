@@ -194,7 +194,7 @@ fn run_on_pty_allow_failure(args: &[&str], cwd: &std::path::Path) -> String {
 
 /// On the error path, `carina` exits via `process::exit` (which runs no
 /// destructors) — neither the command-wide `CursorGuard`'s `Drop` nor the
-/// signal/panic net fires. `main::handle_app_error` must restore the cursor
+/// signal/panic net fires. `process_exit::exit` must restore the cursor
 /// explicitly, or the terminal is left with a hidden cursor on every
 /// command error (#3158: command-wide hiding makes this reachable from the
 /// very start of the run).
@@ -217,8 +217,8 @@ fn plan_error_path_does_not_leave_cursor_hidden_on_pty() {
          (command-wide guard arms before dispatch).\n{raw:?}"
     );
     // The decisive invariant: the error path (process::exit, skips Drop)
-    // must still restore the cursor — `handle_app_error` calls
-    // `restore_cursor()`.
+    // must still restore the cursor — `handle_app_error` routes through
+    // `process_exit::exit`, which restores it before exiting.
     assert_cursor_not_left_hidden(&raw);
 }
 

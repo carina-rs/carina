@@ -162,7 +162,7 @@ async fn exercise_partial_read(update: bool) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("carina.state.json");
     carina_state::backends::local_backend_for_test(path.clone())
-        .write_state(&state)
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
         .await
         .unwrap();
     let text = std::fs::read_to_string(path).unwrap();

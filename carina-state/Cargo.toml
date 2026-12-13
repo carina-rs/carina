@@ -15,7 +15,7 @@ workspace = true
 doctest = true
 
 [features]
-test-utils = ["carina-core/test-utils"]
+test-utils = ["carina-core/test-utils", "carina-core/test-shutdown"]
 
 [dependencies]
 carina-core = { path = "../carina-core", features = ["async-io"] }

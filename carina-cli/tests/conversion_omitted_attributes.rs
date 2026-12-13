@@ -175,6 +175,7 @@ impl Fixture {
             false,
             false,
             false,
+            carina_core::shutdown::ShutdownToken::running(),
         )
         .await
         .unwrap();
@@ -663,6 +664,7 @@ async fn r9_json_plan_cannot_save_a_resource_with_an_omitted_attribute() {
             false,
             false,
             false,
+            carina_core::shutdown::ShutdownToken::running(),
         )
         .await
         .unwrap();

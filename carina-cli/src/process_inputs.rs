@@ -161,6 +161,10 @@ impl ProcessInputs {
                         .environment
                         .get("CARINA_TEST_PLAN_DRIFT_HANDSHAKE_DIR")
                         .map(PathBuf::from),
+                    provider_load_handshake_dir: self
+                        .environment
+                        .get("CARINA_TEST_PROVIDER_LOAD_HANDSHAKE_DIR")
+                        .map(PathBuf::from),
                     capture_live_apply_plan: self
                         .environment
                         .get("CARINA_TEST_CAPTURE_LIVE_APPLY_PLAN")

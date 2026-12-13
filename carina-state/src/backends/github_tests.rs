@@ -105,20 +105,30 @@ async fn github_round3_state_timeout_is_resolved_by_one_metadata_read_on_the_nex
             let backend = GitHubBackend::with_transport(settings(), transport.clone());
             let mut state = StateFile::new();
             if replacing {
-                backend.write_state(&state).await.unwrap();
+                backend
+                    .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+                    .await
+                    .unwrap();
             }
             backend.read_state().await.unwrap();
             transport.arm();
             state.serial = 1;
             let start = Instant::now();
             assert!(matches!(
-                unconfirmed_save(backend.write_state(&state).await),
+                unconfirmed_save(
+                    backend
+                        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+                        .await
+                ),
                 Err(BackendError::GitHub(GitHubError::MutationDeadline))
             ));
             assert_eq!(start.elapsed(), Duration::from_secs(30));
             fake.0.lock().unwrap().requests.clear();
             state.serial = 2;
-            backend.write_state(&state).await.unwrap();
+            backend
+                .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
             let store = fake.0.lock().unwrap();
             assert_eq!(
                 store
@@ -144,11 +154,24 @@ async fn github_round3_ambiguous_state_write_never_overwrites_a_different_winner
     let backend = GitHubBackend::with_transport(settings(), transport.clone());
     backend.read_state().await.unwrap();
     transport.arm();
-    assert!(backend.write_state(&StateFile::new()).await.is_err());
+    assert!(
+        backend
+            .write_state(
+                &StateFile::new(),
+                &carina_core::shutdown::testing::cleanup_section()
+            )
+            .await
+            .is_err()
+    );
     fake.put("state.json", b"another writer".to_vec());
     fake.0.lock().unwrap().requests.clear();
     assert!(matches!(
-        backend.write_state(&StateFile::new()).await,
+        backend
+            .write_state(
+                &StateFile::new(),
+                &carina_core::shutdown::testing::cleanup_section()
+            )
+            .await,
         Err(BackendError::StateWriteConflict { .. })
     ));
     assert!(
@@ -168,7 +191,7 @@ async fn github_round3_acquire_timeout_recovers_our_uuid_on_the_next_acquire() {
         for committed in [false, true] {
             let fake = Fake::default();
             if takeover {
-                let expired = LockInfo::with_timeout("expired", -1);
+                let expired = held_lock_for_test(LockInfo::with_timeout("expired", -1));
                 fake.put("state.json.lock", serde_json::to_vec(&expired).unwrap());
             }
             let transport = LostReply::new(fake.clone(), Method::Put, committed);
@@ -176,13 +199,18 @@ async fn github_round3_acquire_timeout_recovers_our_uuid_on_the_next_acquire() {
             transport.arm();
             let start = Instant::now();
             assert!(matches!(
-                backend.acquire_lock("apply").await,
+                backend
+                    .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                    .await,
                 Err(BackendError::GitHub(GitHubError::MutationDeadline))
             ));
             assert_eq!(start.elapsed(), Duration::from_secs(30));
             let sent = fake.bytes("state.json.lock");
             fake.0.lock().unwrap().requests.clear();
-            let acquired = backend.acquire_lock("apply").await.unwrap();
+            let acquired = backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
             if committed {
                 assert_eq!(serde_json::to_vec(&acquired).unwrap(), sent.unwrap());
                 assert!(
@@ -205,14 +233,20 @@ async fn github_round3_renew_timeout_recovers_on_the_next_acquire_or_renew() {
         let fake = Fake::default();
         let transport = LostReply::new(fake.clone(), Method::Put, true);
         let backend = GitHubBackend::with_transport(settings(), transport.clone());
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
         transport.arm();
         assert!(matches!(
             backend.renew_lock(&lock).await,
             Err(BackendError::GitHub(GitHubError::MutationDeadline))
         ));
         let recovered = if acquire {
-            backend.acquire_lock("apply").await.unwrap()
+            backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap()
         } else {
             backend.renew_lock(&lock).await.unwrap()
         };
@@ -234,7 +268,12 @@ async fn github_round3_compare_timeout_does_not_strand_acquire_or_release() {
         });
         let backend = GitHubBackend::with_transport(settings(), transport.clone());
         let lock = if releasing {
-            Some(backend.acquire_lock("apply").await.unwrap())
+            Some(
+                backend
+                    .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                    .await
+                    .unwrap(),
+            )
         } else {
             None
         };
@@ -242,7 +281,10 @@ async fn github_round3_compare_timeout_does_not_strand_acquire_or_release() {
         let result = if let Some(lock) = &lock {
             backend.release_lock(lock).await
         } else {
-            backend.acquire_lock("apply").await.map(|_| ())
+            backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .map(|_| ())
         };
         assert!(matches!(
             result,
@@ -252,7 +294,10 @@ async fn github_round3_compare_timeout_does_not_strand_acquire_or_release() {
         if let Some(lock) = &lock {
             backend.release_lock(lock).await.unwrap();
         } else {
-            let lock = backend.acquire_lock("apply").await.unwrap();
+            let lock = backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
             assert_eq!(
                 fake.bytes("state.json.lock").unwrap(),
                 serde_json::to_vec(&lock).unwrap()
@@ -280,7 +325,10 @@ async fn github_round3_known_201_renewal_is_not_recovered_as_ours_after_compare_
         armed: std::sync::atomic::AtomicBool::new(false),
     });
     let backend = GitHubBackend::with_transport(settings(), transport.clone());
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     fake.0.lock().unwrap().remove_before_mutation = true;
     transport.arm();
     assert!(matches!(
@@ -298,7 +346,9 @@ async fn github_round3_known_201_renewal_is_not_recovered_as_ours_after_compare_
         Err(BackendError::LockNotHeld(_))
     ));
     assert!(matches!(
-        backend.acquire_lock("apply").await,
+        backend
+            .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+            .await,
         Err(BackendError::Locked { .. })
     ));
     assert!(
@@ -319,15 +369,29 @@ async fn github_round3_lost_reply_resurrection_keeps_the_existing_matching_bytes
     let fake = Fake::default();
     let transport = LostReply::new(fake.clone(), Method::Put, true);
     let backend = GitHubBackend::with_transport(settings(), transport.clone());
-    backend.write_state(&StateFile::new()).await.unwrap();
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    backend
+        .write_state(
+            &StateFile::new(),
+            &carina_core::shutdown::testing::cleanup_section(),
+        )
+        .await
+        .unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     for lease in [false, true] {
         fake.0.lock().unwrap().remove_before_mutation = true;
         transport.arm();
         let result = if lease {
             backend.renew_lock(&lock).await.map(|_| ())
         } else {
-            backend.write_state(&StateFile::new()).await
+            backend
+                .write_state(
+                    &StateFile::new(),
+                    &carina_core::shutdown::testing::cleanup_section(),
+                )
+                .await
         };
         let result = if lease {
             result
@@ -343,7 +407,13 @@ async fn github_round3_lost_reply_resurrection_keeps_the_existing_matching_bytes
         if lease {
             backend.renew_lock(&lock).await.unwrap();
         } else {
-            backend.write_state(&StateFile::new()).await.unwrap();
+            backend
+                .write_state(
+                    &StateFile::new(),
+                    &carina_core::shutdown::testing::cleanup_section(),
+                )
+                .await
+                .unwrap();
         }
     }
 }
@@ -356,7 +426,10 @@ async fn github_round3_lost_delete_reply_is_recovered_without_deleting_a_success
                 let fake = Fake::default();
                 let transport = LostReply::new(fake.clone(), Method::Delete, committed);
                 let backend = GitHubBackend::with_transport(settings(), transport.clone());
-                let lock = backend.acquire_lock("apply").await.unwrap();
+                let lock = backend
+                    .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                    .await
+                    .unwrap();
                 transport.arm();
                 let result = if force {
                     backend.force_unlock(lock.id()).await
@@ -402,7 +475,10 @@ async fn github_round3_lost_delete_transport_reply_recovers_in_the_same_call() {
         for successor in [false, true] {
             let fake = Fake::default();
             let backend = fake.backend();
-            let lock = backend.acquire_lock("apply").await.unwrap();
+            let lock = backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
             let replacement = LockInfo::new("successor");
             {
                 let mut store = fake.0.lock().unwrap();
@@ -433,7 +509,10 @@ async fn github_round3_committed_delete_rate_retry_accepts_absence_or_a_successo
         for successor in [false, true] {
             let fake = Fake::default();
             let backend = fake.backend();
-            let lock = backend.acquire_lock("apply").await.unwrap();
+            let lock = backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
             let replacement = LockInfo::new("successor");
             {
                 let mut store = fake.0.lock().unwrap();
@@ -462,7 +541,12 @@ async fn github_round3_missing_sha_422_state_creator_race_is_typed() {
     backend.read_state().await.unwrap();
     fake.put("state.json", b"winning creator".to_vec());
     assert!(matches!(
-        backend.write_state(&StateFile::new()).await,
+        backend
+            .write_state(
+                &StateFile::new(),
+                &carina_core::shutdown::testing::cleanup_section()
+            )
+            .await,
         Err(BackendError::StateWriteConflict { .. })
     ));
     assert_eq!(fake.bytes("state.json").unwrap(), b"winning creator");
@@ -474,7 +558,13 @@ async fn github_round3_other_422_validation_failures_remain_terminal_api_errors(
         let fake = Fake::default();
         let backend = fake.backend();
         if replacing {
-            backend.write_state(&StateFile::new()).await.unwrap();
+            backend
+                .write_state(
+                    &StateFile::new(),
+                    &carina_core::shutdown::testing::cleanup_section(),
+                )
+                .await
+                .unwrap();
         }
         backend.read_state().await.unwrap();
         // Force a validation failure before the transport can commit anything.
@@ -482,7 +572,12 @@ async fn github_round3_other_422_validation_failures_remain_terminal_api_errors(
         responses.push_back(reply(422, json!({"message":"file too large"})));
         fake.0.lock().unwrap().responses = responses;
         assert!(matches!(
-            backend.write_state(&StateFile::new()).await,
+            backend
+                .write_state(
+                    &StateFile::new(),
+                    &carina_core::shutdown::testing::cleanup_section()
+                )
+                .await,
             Err(BackendError::GitHub(GitHubError::Api { status: 422, .. }))
         ));
     }
@@ -498,7 +593,12 @@ async fn github_round3_compare_has_an_independent_one_mib_limit_and_committed_er
             1_048_576 + usize::from(overflow) - serde_json::to_vec(&comparison).unwrap().len();
         comparison["files"][0]["patch"] = json!("x".repeat(padding));
         fake.0.lock().unwrap().compare_response = Some(comparison);
-        let result = backend.write_state(&StateFile::new()).await;
+        let result = backend
+            .write_state(
+                &StateFile::new(),
+                &carina_core::shutdown::testing::cleanup_section(),
+            )
+            .await;
         if overflow {
             let error = unconfirmed_save(result).unwrap_err();
             assert!(matches!(
@@ -516,7 +616,10 @@ async fn github_round3_compare_has_an_independent_one_mib_limit_and_committed_er
             // The acknowledged SHA is still usable after verification fails.
             let mut next = StateFile::new();
             next.serial = 1;
-            backend.write_state(&next).await.unwrap();
+            backend
+                .write_state(&next, &carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
         } else {
             result.unwrap();
         }
@@ -660,7 +763,7 @@ fn github_selection_constructs_no_s3_client_and_performs_no_http() {
 #[tokio::test]
 async fn github_renew_checks_existing_uuid_and_updates_the_observed_sha() {
     let fake = Fake::default();
-    let lock = LockInfo::new("apply");
+    let lock = held_lock_for_test(LockInfo::new("apply"));
     fake.put("state.json.lock", serde_json::to_vec(&lock).unwrap());
     let renewed = fake.backend().renew_lock(&lock).await.unwrap();
     assert_eq!(renewed.id(), lock.id());
@@ -670,7 +773,7 @@ async fn github_renew_checks_existing_uuid_and_updates_the_observed_sha() {
 #[tokio::test]
 async fn github_release_deletes_only_the_requested_uuid_with_its_sha() {
     let fake = Fake::default();
-    let lock = LockInfo::new("apply");
+    let lock = held_lock_for_test(LockInfo::new("apply"));
     fake.put("state.json.lock", serde_json::to_vec(&lock).unwrap());
     fake.backend().release_lock(&lock).await.unwrap();
     assert!(fake.bytes("state.json.lock").is_none());
@@ -679,7 +782,7 @@ async fn github_release_deletes_only_the_requested_uuid_with_its_sha() {
 #[tokio::test]
 async fn github_force_unlock_deletes_only_the_requested_uuid_with_its_sha() {
     let fake = Fake::default();
-    let lock = LockInfo::new("apply");
+    let lock = held_lock_for_test(LockInfo::new("apply"));
     fake.put("state.json.lock", serde_json::to_vec(&lock).unwrap());
     fake.backend().force_unlock(lock.id()).await.unwrap();
     assert!(fake.bytes("state.json.lock").is_none());
@@ -937,7 +1040,10 @@ async fn github_read_write_round_trip_and_raw_exports_do_not_replace_expected_sh
     assert!(writer.read_state().await.unwrap().is_none());
     let mut state = StateFile::new();
     state.increment_serial();
-    writer.write_state(&state).await.unwrap();
+    writer
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     assert_eq!(
         writer.read_state().await.unwrap().unwrap().serial,
         state.serial
@@ -948,7 +1054,9 @@ async fn github_read_write_round_trip_and_raw_exports_do_not_replace_expected_sh
     fake.put("state.json", serde_json::to_vec(&other).unwrap());
     assert!(writer.read_state_bytes().await.unwrap().is_some());
     assert!(matches!(
-        writer.write_state(&state).await,
+        writer
+            .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+            .await,
         Err(BackendError::StateWriteConflict { .. })
     ));
 }
@@ -985,9 +1093,14 @@ async fn github_readiness_and_absence_distinguish_destination_failures() {
 async fn github_locks_acquire_renew_release_force_unlock_and_corruption_fail_closed() {
     let fake = Fake::default();
     let backend = fake.backend();
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     assert!(matches!(
-        fake.backend().acquire_lock("destroy").await,
+        fake.backend()
+            .acquire_lock("destroy", carina_core::shutdown::testing::cleanup_section())
+            .await,
         Err(BackendError::Locked { .. })
     ));
     let renewed = backend.renew_lock(&lock).await.unwrap();
@@ -999,12 +1112,17 @@ async fn github_locks_acquire_renew_release_force_unlock_and_corruption_fail_clo
     ));
     backend.release_lock(&renewed).await.unwrap();
     assert!(fake.bytes("state.json.lock").is_none());
-    let lock = backend.acquire_lock("plan").await.unwrap();
+    let lock = backend
+        .acquire_lock("plan", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     backend.force_unlock(lock.id()).await.unwrap();
     assert!(fake.bytes("state.json.lock").is_none());
     fake.put("state.json.lock", b"corrupt lease".to_vec());
     assert!(matches!(
-        backend.acquire_lock("apply").await,
+        backend
+            .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+            .await,
         Err(BackendError::GitHub(GitHubError::CorruptLease))
     ));
     assert!(backend.force_unlock(lock.id()).await.is_err());
@@ -1013,10 +1131,13 @@ async fn github_locks_acquire_renew_release_force_unlock_and_corruption_fail_clo
 #[tokio::test]
 async fn github_expired_lease_is_replaced_without_delete_and_old_owner_cannot_write() {
     let fake = Fake::default();
-    let expired = LockInfo::with_timeout("apply", -1);
+    let expired = held_lock_for_test(LockInfo::with_timeout("apply", -1));
     fake.put("state.json.lock", serde_json::to_vec(&expired).unwrap());
     let backend = fake.backend();
-    let next = backend.acquire_lock("apply").await.unwrap();
+    let next = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     assert_ne!(next.id(), expired.id());
     assert!(
         !fake
@@ -1046,7 +1167,10 @@ async fn github_races_have_one_winner_and_typed_loser_for_409_and_422() {
         fake.0.lock().unwrap().loser = loser;
         let a = fake.backend();
         let b = fake.backend();
-        let (a, b) = tokio::join!(a.acquire_lock("a"), b.acquire_lock("b"));
+        let (a, b) = tokio::join!(
+            a.acquire_lock("a", carina_core::shutdown::testing::cleanup_section()),
+            b.acquire_lock("b", carina_core::shutdown::testing::cleanup_section())
+        );
         assert_ne!(a.is_ok(), b.is_ok());
         let err = if a.is_err() {
             a.unwrap_err()
@@ -1064,11 +1188,22 @@ async fn github_branch_contention_retries_unchanged_sha_and_never_rebases_stale_
     let backend = fake.backend();
     assert!(backend.read_state().await.unwrap().is_none());
     fake.0.lock().unwrap().contention = 2;
-    backend.write_state(&StateFile::new()).await.unwrap();
+    backend
+        .write_state(
+            &StateFile::new(),
+            &carina_core::shutdown::testing::cleanup_section(),
+        )
+        .await
+        .unwrap();
     let before = fake.bytes("state.json").unwrap();
     fake.0.lock().unwrap().replace = Some(b"winning state".to_vec());
     assert!(matches!(
-        backend.write_state(&StateFile::new()).await,
+        backend
+            .write_state(
+                &StateFile::new(),
+                &carina_core::shutdown::testing::cleanup_section()
+            )
+            .await,
         Err(BackendError::StateWriteConflict { .. })
     ));
     assert_eq!(fake.bytes("state.json").unwrap(), b"winning state");
@@ -1076,7 +1211,12 @@ async fn github_branch_contention_retries_unchanged_sha_and_never_rebases_stale_
     let fake = Fake::default();
     fake.0.lock().unwrap().contention = 50;
     assert!(matches!(
-        fake.backend().write_state(&StateFile::new()).await,
+        fake.backend()
+            .write_state(
+                &StateFile::new(),
+                &carina_core::shutdown::testing::cleanup_section()
+            )
+            .await,
         Err(BackendError::GitHub(GitHubError::Contention { .. }))
     ));
     let puts = fake
@@ -1096,7 +1236,10 @@ async fn github_stale_release_and_force_unlock_preserve_replacement_lease() {
         for loser in [409, 422] {
             let fake = Fake::default();
             let backend = fake.backend();
-            let lock = backend.acquire_lock("apply").await.unwrap();
+            let lock = backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
             let other = LockInfo::new("replacement");
             {
                 let mut s = fake.0.lock().unwrap();
@@ -1133,7 +1276,14 @@ async fn github_unexpected_success_non_file_and_malformed_responses_stop_operati
             s.two_winners = !malformed;
         }
         assert!(matches!(
-            unconfirmed_save(fake.backend().write_state(&StateFile::new()).await),
+            unconfirmed_save(
+                fake.backend()
+                    .write_state(
+                        &StateFile::new(),
+                        &carina_core::shutdown::testing::cleanup_section()
+                    )
+                    .await
+            ),
             Err(BackendError::GitHub(GitHubError::UnexpectedOutcome { .. }))
         ));
     }
@@ -1201,10 +1351,15 @@ async fn github_rate_limits_carry_retry_hints_and_cleanup_deadlines_are_bounded(
         let start = Instant::now();
         let result = if release {
             backend
-                .release_lock_for_cleanup(&LockInfo::for_test("apply"))
+                .release_lock_for_cleanup(&crate::HeldLock::for_test("apply"))
                 .await
         } else {
-            backend.write_state_for_cleanup(&StateFile::new()).await
+            backend
+                .write_state_for_cleanup(
+                    &StateFile::new(),
+                    &carina_core::shutdown::testing::cleanup_section(),
+                )
+                .await
         };
         assert!(matches!(
             result,
@@ -1223,7 +1378,10 @@ async fn github_rate_limits_carry_retry_hints_and_cleanup_deadlines_are_bounded(
 async fn github_cleanup_release_after_flush_cutoff_leaves_supervisor_margin() {
     let fake = Fake::default();
     let backend = fake.backend();
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     let (trigger, shutdown) = carina_core::shutdown::testing::shutdown_channel();
     let backend = crate::PublishedBackend::for_test(Arc::new(backend), &shutdown);
     let budget = backend.cleanup_budget();
@@ -1263,7 +1421,10 @@ async fn github_late_cleanup_saves_observe_absolute_supervisor_margin() {
             let fake = Fake::default();
             let backend = fake.backend();
             backend.read_state().await.unwrap();
-            let lock = backend.acquire_lock("apply").await.unwrap();
+            let lock = backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
             let (trigger, shutdown) = carina_core::shutdown::testing::shutdown_channel();
             let backend = crate::PublishedBackend::for_test(Arc::new(backend), &shutdown);
             trigger.prioritize_cleanup();
@@ -1275,7 +1436,12 @@ async fn github_late_cleanup_saves_observe_absolute_supervisor_margin() {
                     .write_state_locked_for_cleanup(&StateFile::new(), &lock)
                     .await
             } else {
-                backend.write_state_for_cleanup(&StateFile::new()).await
+                backend
+                    .write_state_for_cleanup(
+                        &StateFile::new(),
+                        &carina_core::shutdown::testing::cleanup_section(),
+                    )
+                    .await
             };
             let remaining = (backend.cleanup_budget().total() - CLEANUP_OPERATION_MARGIN)
                 .saturating_sub(before_save);
@@ -1321,7 +1487,9 @@ async fn github_write_cap_is_checked_before_any_mutation() {
                 .len(),
             target
         );
-        let result = backend.write_state(&state).await;
+        let result = backend
+            .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+            .await;
         if target <= MAX_BYTES {
             result.unwrap();
             assert_eq!(fake.bytes("state.json").unwrap().len(), target);
@@ -1369,7 +1537,12 @@ async fn github_same_sha_update_races_and_renew_takeover_races_are_terminal_for_
     for loser in [409, 422] {
         let fake = Fake::default();
         let seed = fake.backend();
-        seed.write_state(&StateFile::new()).await.unwrap();
+        seed.write_state(
+            &StateFile::new(),
+            &carina_core::shutdown::testing::cleanup_section(),
+        )
+        .await
+        .unwrap();
         let a = fake.backend();
         let b = fake.backend();
         a.read_state().await.unwrap();
@@ -1379,7 +1552,12 @@ async fn github_same_sha_update_races_and_renew_takeover_races_are_terminal_for_
         let mut right = StateFile::new();
         right.serial = 22;
         fake.0.lock().unwrap().loser = loser;
-        let (a, b) = tokio::join!(a.write_state(&left), b.write_state(&right));
+        let left_section = carina_core::shutdown::testing::cleanup_section();
+        let right_section = carina_core::shutdown::testing::cleanup_section();
+        let (a, b) = tokio::join!(
+            a.write_state(&left, &left_section),
+            b.write_state(&right, &right_section)
+        );
         assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
         let error = if a.is_err() {
             a.unwrap_err()
@@ -1399,7 +1577,10 @@ async fn github_same_sha_update_races_and_renew_takeover_races_are_terminal_for_
 
         let fake = Fake::default();
         let backend = fake.backend();
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
         let replacement = LockInfo::new("takeover");
         {
             let mut s = fake.0.lock().unwrap();
@@ -1420,12 +1601,18 @@ async fn github_branch_contention_is_retried_for_every_lease_mutation() {
     let fake = Fake::default();
     let backend = fake.backend();
     fake.0.lock().unwrap().contention = 1;
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     fake.0.lock().unwrap().contention = 1;
     let lock = backend.renew_lock(&lock).await.unwrap();
     fake.0.lock().unwrap().contention = 1;
     backend.release_lock(&lock).await.unwrap();
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     fake.0.lock().unwrap().contention = 1;
     backend.force_unlock(lock.id()).await.unwrap();
 }
@@ -1435,11 +1622,17 @@ async fn github_aba_uses_blob_content_identity_without_claiming_generation_fenci
     let fake = Fake::default();
     let backend = fake.backend();
     let state = StateFile::new();
-    backend.write_state(&state).await.unwrap();
+    backend
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     let a = fake.bytes("state.json").unwrap();
     fake.put("state.json", b"B".to_vec());
     fake.put("state.json", a);
-    backend.write_state(&state).await.unwrap();
+    backend
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1492,7 +1685,10 @@ async fn github_different_state_paths_share_branch_contention_but_not_lease_owne
         panic!("github");
     };
     let b = GitHubBackend::with_transport(settings, Arc::new(fake.clone()));
-    let (left, right) = tokio::join!(a.acquire_lock("left"), b.acquire_lock("right"));
+    let (left, right) = tokio::join!(
+        a.acquire_lock("left", carina_core::shutdown::testing::cleanup_section()),
+        b.acquire_lock("right", carina_core::shutdown::testing::cleanup_section())
+    );
     let left = left.unwrap();
     let right = right.unwrap();
     assert_ne!(left.id(), right.id());
@@ -1513,7 +1709,7 @@ async fn github_different_state_paths_share_branch_contention_but_not_lease_owne
 #[tokio::test]
 async fn github_cleanup_checks_lease_before_saving_and_releases_within_the_existing_deadline() {
     let fake = Fake::default();
-    let lock = LockInfo::new("apply");
+    let lock = held_lock_for_test(LockInfo::new("apply"));
     fake.put("state.json.lock", serde_json::to_vec(&lock).unwrap());
     let backend = fake.published_backend();
     backend
@@ -1657,14 +1853,19 @@ async fn cleanup_after_late_checkpoint(foreign: bool) {
             let transport = CommitAfterRead::new(fake.clone(), "state.json", failure == 0);
             let backend = Arc::new(GitHubBackend::with_transport(settings(), transport.clone()));
             backend.read_state().await.unwrap();
-            let lock = backend.acquire_lock("apply").await.unwrap();
+            let lock = backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
             let prior = fake.bytes("state.json").map(|bytes| blob(&bytes));
             let mut checkpoint = initial.clone();
             checkpoint.serial = 1;
             let sent = blob(&GitHubBackend::state_bytes(&checkpoint).unwrap());
             transport.armed.store(true, Ordering::SeqCst);
             let writer = backend.clone();
-            let held = LockInfo::from_json_slice(&serde_json::to_vec(&lock).unwrap()).unwrap();
+            let held = held_lock_for_test(
+                LockInfo::from_json_slice(&serde_json::to_vec(&lock).unwrap()).unwrap(),
+            );
             let job =
                 tokio::spawn(async move { writer.write_state_locked(&checkpoint, &held).await });
             transport.started.notified().await;
@@ -1741,12 +1942,14 @@ async fn release_after_late_renew(foreign: bool) {
         let fake = Fake::default();
         let transport = CommitAfterRead::new(fake.clone(), "state.json.lock", failure == 0);
         let backend = Arc::new(GitHubBackend::with_transport(settings(), transport.clone()));
-        let lock = LockInfo::with_timeout("apply", 300);
+        let lock = held_lock_for_test(LockInfo::with_timeout("apply", 300));
         fake.put("state.json.lock", serde_json::to_vec(&lock).unwrap());
         let prior = blob(&fake.bytes("state.json.lock").unwrap());
         transport.armed.store(true, Ordering::SeqCst);
         let writer = backend.clone();
-        let held = LockInfo::from_json_slice(&serde_json::to_vec(&lock).unwrap()).unwrap();
+        let held = held_lock_for_test(
+            LockInfo::from_json_slice(&serde_json::to_vec(&lock).unwrap()).unwrap(),
+        );
         let job = tokio::spawn(async move { writer.renew_lock(&held).await });
         transport.started.notified().await;
         job.abort();
@@ -1818,7 +2021,10 @@ async fn github_round12_cleanup_save_classifies_dispatched_deadline_and_write_de
         let transport = CommitAfterRead::new(fake.clone(), "state.json", false);
         let backend = Arc::new(GitHubBackend::with_transport(settings(), transport.clone()));
         backend.read_state().await.unwrap();
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
         fake.0.lock().unwrap().requests.clear();
         match scenario {
             "before dispatch" => fake.0.lock().unwrap().delay = Some(Duration::from_secs(10)),
@@ -1872,7 +2078,7 @@ async fn github_round12_cleanup_save_classifies_dispatched_deadline_and_write_de
 
 async fn round13_cleanup_save_error(
     backend: Arc<GitHubBackend>,
-    lock: &LockInfo,
+    lock: &crate::HeldLock,
     state: &StateFile,
 ) -> BackendError {
     let (trigger, shutdown) = carina_core::shutdown::testing::shutdown_channel();
@@ -1891,10 +2097,19 @@ async fn github_round13_cleanup_put_5xx_with_prior_still_visible_is_unconfirmed(
             let fake = Fake::default();
             let backend = Arc::new(fake.backend());
             if replacing {
-                backend.write_state(&StateFile::new()).await.unwrap();
+                backend
+                    .write_state(
+                        &StateFile::new(),
+                        &carina_core::shutdown::testing::cleanup_section(),
+                    )
+                    .await
+                    .unwrap();
             }
             backend.read_state().await.unwrap();
-            let lock = backend.acquire_lock("apply").await.unwrap();
+            let lock = backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
             let prior = fake.bytes("state.json");
             fake.0.lock().unwrap().mutation_response = Some(reply(
                 status,
@@ -1921,10 +2136,19 @@ async fn github_round14_cleanup_put_501_and_505_are_definite_without_reconciliat
             let fake = Fake::default();
             let backend = Arc::new(fake.backend());
             if replacing {
-                backend.write_state(&StateFile::new()).await.unwrap();
+                backend
+                    .write_state(
+                        &StateFile::new(),
+                        &carina_core::shutdown::testing::cleanup_section(),
+                    )
+                    .await
+                    .unwrap();
             }
             backend.read_state().await.unwrap();
-            let lock = backend.acquire_lock("apply").await.unwrap();
+            let lock = backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
             let prior = fake.bytes("state.json");
             {
                 let mut store = fake.0.lock().unwrap();
@@ -1969,7 +2193,10 @@ async fn github_round13_cleanup_transport_reset_after_dispatch_is_unconfirmed() 
     let fake = Fake::default();
     let backend = Arc::new(fake.backend());
     backend.read_state().await.unwrap();
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     fake.0.lock().unwrap().mutation_error = Some(GitHubError::Transport {
         kind: "reset after request body",
         error: "offline injected connection reset".into(),
@@ -1992,7 +2219,10 @@ async fn github_round13_cleanup_failed_reconciliation_after_commit_is_unconfirme
         let fake = Fake::default();
         let backend = Arc::new(fake.backend());
         backend.read_state().await.unwrap();
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
         {
             let mut store = fake.0.lock().unwrap();
             store.fail_read_after_commit = true;
@@ -2024,8 +2254,14 @@ async fn github_round13_cleanup_compare_failure_after_200_is_unconfirmed() {
         let fake = Fake::default();
         let backend = Arc::new(fake.backend());
         let mut state = StateFile::new();
-        backend.write_state(&state).await.unwrap();
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        backend
+            .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
+        let lock = backend
+            .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
         {
             let mut store = fake.0.lock().unwrap();
             match failure {
@@ -2068,7 +2304,10 @@ async fn github_round13_release_resolves_committed_renew_before_delete_precondit
     let fake = Fake::default();
     let transport = LostReply::new(fake.clone(), Method::Put, true);
     let backend = GitHubBackend::with_transport(settings(), transport.clone());
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     transport.arm();
     assert!(backend.renew_lock(&lock).await.is_err());
     assert!(backend.pending_lease.lock().unwrap().is_some());
@@ -2093,10 +2332,15 @@ async fn github_round13_rejected_second_delete_preserves_aborted_first_delete() 
         let fake = Fake::default();
         let transport = CommitAfterRead::new(fake.clone(), "state.json.lock", false);
         let backend = Arc::new(GitHubBackend::with_transport(settings(), transport.clone()));
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
         transport.armed.store(true, Ordering::SeqCst);
         let writer = backend.clone();
-        let held = LockInfo::from_json_slice(&serde_json::to_vec(&lock).unwrap()).unwrap();
+        let held = held_lock_for_test(
+            LockInfo::from_json_slice(&serde_json::to_vec(&lock).unwrap()).unwrap(),
+        );
         let job = tokio::spawn(async move { writer.release_lock(&held).await });
         transport.started.notified().await;
         job.abort();
@@ -2165,7 +2409,13 @@ impl GitHubTransport for LateMutation {
 async fn github_abandoned_and_cleanup_writes_preserve_preconditions_in_both_completion_orders() {
     for old_first in [false, true] {
         let fake = Fake::default();
-        fake.backend().write_state(&StateFile::new()).await.unwrap();
+        fake.backend()
+            .write_state(
+                &StateFile::new(),
+                &carina_core::shutdown::testing::cleanup_section(),
+            )
+            .await
+            .unwrap();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let transport = Arc::new(LateMutation {
             fake: fake.clone(),
@@ -2179,7 +2429,9 @@ async fn github_abandoned_and_cleanup_writes_preserve_preconditions_in_both_comp
         let job = tokio::spawn(async move {
             let mut state = StateFile::new();
             state.serial = 1;
-            old_backend.write_state(&state).await
+            old_backend
+                .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+                .await
         });
         transport.started.notified().await;
         job.abort();
@@ -2195,13 +2447,25 @@ async fn github_abandoned_and_cleanup_writes_preserve_preconditions_in_both_comp
             assert_eq!(receiver.await.unwrap().status, 200);
             // The abandoned PUT's exact bytes are ours under decision (b)'s
             // current policy. Cleanup resolves that intent before its save.
-            backend.write_state_for_cleanup(&latest).await.unwrap();
+            backend
+                .write_state_for_cleanup(
+                    &latest,
+                    &carina_core::shutdown::testing::cleanup_section(),
+                )
+                .await
+                .unwrap();
             assert_eq!(
                 fake.backend().read_state().await.unwrap().unwrap().serial,
                 2
             );
         } else {
-            backend.write_state_for_cleanup(&latest).await.unwrap();
+            backend
+                .write_state_for_cleanup(
+                    &latest,
+                    &carina_core::shutdown::testing::cleanup_section(),
+                )
+                .await
+                .unwrap();
             transport.resume.notify_one();
             assert_eq!(receiver.await.unwrap().status, 409);
             assert_eq!(
@@ -2267,7 +2531,10 @@ async fn github_cleanup_protocol_fits_the_flush_budget_with_fifty_ms_transport_l
     fake.put("state.json", serde_json::to_vec(&StateFile::new()).unwrap());
     let backend = fake.published_backend();
     backend.read_state().await.unwrap();
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     fake.0.lock().unwrap().delay = Some(Duration::from_millis(50));
     let start = Instant::now();
     backend
@@ -2284,7 +2551,11 @@ async fn github_round2_acquire_compare_accepts_a_later_client_commit() {
     let fake = Fake::default();
     let later = LockInfo::new("later client");
     fake.0.lock().unwrap().after_success = Some(serde_json::to_vec(&later).unwrap());
-    let acquired = fake.backend().acquire_lock("apply").await.unwrap();
+    let acquired = fake
+        .backend()
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     assert_ne!(acquired.id(), later.id());
     assert_eq!(
         LockInfo::from_json_slice(&fake.bytes("state.json.lock").unwrap())
@@ -2299,7 +2570,10 @@ async fn github_round2_acquire_compare_accepts_a_later_client_commit() {
 async fn github_round2_release_compare_accepts_a_later_acquisition() {
     let fake = Fake::default();
     let backend = fake.backend();
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     let later = LockInfo::new("later client");
     {
         let mut store = fake.0.lock().unwrap();
@@ -2323,11 +2597,22 @@ async fn github_round2_state_compare_accepts_a_later_state_commit() {
     let later_bytes = serde_json::to_vec(&later).unwrap();
     fake.0.lock().unwrap().after_success = Some(later_bytes.clone());
     let backend = fake.backend();
-    backend.write_state(&StateFile::new()).await.unwrap();
+    backend
+        .write_state(
+            &StateFile::new(),
+            &carina_core::shutdown::testing::cleanup_section(),
+        )
+        .await
+        .unwrap();
     assert_eq!(fake.bytes("state.json").unwrap(), later_bytes);
     assert_compare_only(&fake);
     assert!(matches!(
-        backend.write_state(&StateFile::new()).await,
+        backend
+            .write_state(
+                &StateFile::new(),
+                &carina_core::shutdown::testing::cleanup_section()
+            )
+            .await,
         Err(BackendError::StateWriteConflict { .. })
     ));
 }
@@ -2367,11 +2652,20 @@ async fn github_round2_compare_costs_one_request_for_small_and_large_files() {
             .unwrap()
             .len();
         state.carina_version = "x".repeat(size - overhead);
-        fake.backend().write_state(&state).await.unwrap();
+        fake.backend()
+            .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
         assert_compare_only(&fake);
     }
     let fake = Fake::default();
-    fake.backend().write_state(&StateFile::new()).await.unwrap();
+    fake.backend()
+        .write_state(
+            &StateFile::new(),
+            &carina_core::shutdown::testing::cleanup_section(),
+        )
+        .await
+        .unwrap();
     assert_compare_only(&fake);
 }
 
@@ -2380,7 +2674,10 @@ async fn github_cleanup_inline_lease_save_and_release_each_use_three_requests() 
     let fake = Fake::default();
     let backend = fake.published_backend();
     backend.read_state().await.unwrap();
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     fake.0.lock().unwrap().requests.clear();
     backend
         .write_state_locked_for_cleanup(&StateFile::new(), &lock)
@@ -2435,7 +2732,7 @@ async fn github_cleanup_split_lease_reads_stay_at_one_immutable_commit() {
         }
     }
     let fake = Fake::default();
-    let lock = LockInfo::new("apply");
+    let lock = held_lock_for_test(LockInfo::new("apply"));
     fake.put("state.json.lock", serde_json::to_vec(&lock).unwrap());
     let backend = GitHubBackend::with_transport(settings(), Arc::new(SplitLease(fake.clone())));
     let backend = crate::PublishedBackend::for_test(
@@ -2479,10 +2776,14 @@ async fn github_cleanup_split_lease_reads_stay_at_one_immutable_commit() {
 #[tokio::test]
 async fn github_round2_expired_takeover_accepts_created_when_the_old_lease_disappears() {
     let fake = Fake::default();
-    let expired = LockInfo::with_timeout("apply", -1);
+    let expired = held_lock_for_test(LockInfo::with_timeout("apply", -1));
     fake.put("state.json.lock", serde_json::to_vec(&expired).unwrap());
     fake.0.lock().unwrap().remove_before_mutation = true;
-    let lock = fake.backend().acquire_lock("apply").await.unwrap();
+    let lock = fake
+        .backend()
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     assert_ne!(lock.id(), expired.id());
     let store = fake.0.lock().unwrap();
     let puts: Vec<_> = store
@@ -2569,11 +2870,18 @@ async fn github_round1_cleanup_never_waits_on_rate_limits() {
     for operation in 0..3 {
         let fake = Fake::default();
         let backend = fake.published_backend();
-        let lock = LockInfo::new("apply");
+        let lock = held_lock_for_test(LockInfo::new("apply"));
         fake.0.lock().unwrap().response = Some(rate_limit(429, "retry-after", "0".into()));
         let start = Instant::now();
         let result = match operation {
-            0 => backend.write_state_for_cleanup(&StateFile::new()).await,
+            0 => {
+                backend
+                    .write_state_for_cleanup(
+                        &StateFile::new(),
+                        &carina_core::shutdown::testing::cleanup_section(),
+                    )
+                    .await
+            }
             1 => {
                 backend
                     .write_state_locked_for_cleanup(&StateFile::new(), &lock)
@@ -2617,7 +2925,7 @@ async fn github_round1_rate_retry_budget_is_shared_by_the_entire_operation() {
     for existing in [false, true] {
         let fake = Fake::default();
         if existing {
-            let expired = LockInfo::with_timeout("expired", -1);
+            let expired = held_lock_for_test(LockInfo::with_timeout("expired", -1));
             fake.put("state.json.lock", serde_json::to_vec(&expired).unwrap());
         }
         let transport = Arc::new(RateOnEachRequest {
@@ -2627,7 +2935,9 @@ async fn github_round1_rate_retry_budget_is_shared_by_the_entire_operation() {
         let backend = GitHubBackend::with_transport(settings(), transport.clone());
         let start = Instant::now();
         assert!(matches!(
-            backend.acquire_lock("apply").await,
+            backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await,
             Err(BackendError::GitHub(GitHubError::RateLimited { .. }))
         ));
         assert_eq!(
@@ -2698,7 +3008,15 @@ async fn github_round2_cleanup_request_counts_cover_cold_and_cached_small_and_la
                     backend.read_state().await.unwrap();
                 }
                 let lock = if locked {
-                    Some(backend.acquire_lock("apply").await.unwrap())
+                    Some(
+                        backend
+                            .acquire_lock(
+                                "apply",
+                                carina_core::shutdown::testing::cleanup_section(),
+                            )
+                            .await
+                            .unwrap(),
+                    )
                 } else {
                     None
                 };
@@ -2713,7 +3031,13 @@ async fn github_round2_cleanup_request_counts_cover_cold_and_cached_small_and_la
                         .await
                         .unwrap();
                 } else {
-                    backend.write_state_for_cleanup(&state).await.unwrap();
+                    backend
+                        .write_state_for_cleanup(
+                            &state,
+                            &carina_core::shutdown::testing::cleanup_section(),
+                        )
+                        .await
+                        .unwrap();
                 }
                 // Cold saves only create absent state, including one root
                 // Contents read proving that the absence is visible to this token.
@@ -2752,11 +3076,11 @@ async fn github_round1_cleanup_never_saves_with_an_expired_or_replaced_lease() {
         let fake = Fake::default();
         let backend = fake.published_backend();
         backend.read_state().await.unwrap();
-        let lock = if expired {
+        let lock = held_lock_for_test(if expired {
             LockInfo::with_timeout("apply", -1)
         } else {
             LockInfo::new("apply")
-        };
+        });
         let replacement = LockInfo::new("replacement");
         let current = if expired { &lock } else { &replacement };
         fake.put("state.json.lock", serde_json::to_vec(current).unwrap());
@@ -2784,15 +3108,25 @@ async fn github_round2_success_caches_sha_before_a_failed_verification() {
     let fake = Fake::default();
     let backend = fake.backend();
     let mut state = StateFile::new();
-    backend.write_state(&state).await.unwrap();
+    backend
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     fake.0.lock().unwrap().fail_read_after_commit = true;
     state.serial = 1;
     assert!(matches!(
-        unconfirmed_save(backend.write_state(&state).await),
+        unconfirmed_save(
+            backend
+                .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+                .await
+        ),
         Err(BackendError::GitHub(GitHubError::Api { status: 503, .. }))
     ));
     state.serial = 2;
-    backend.write_state(&state).await.unwrap();
+    backend
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     assert_eq!(
         fake.backend().read_state().await.unwrap().unwrap().serial,
         2
@@ -2804,11 +3138,17 @@ async fn github_round2_committed_rate_limit_retry_conflict_is_already_applied() 
     let fake = Fake::default();
     let backend = fake.backend();
     let mut state = StateFile::new();
-    backend.write_state(&state).await.unwrap();
+    backend
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     fake.0.lock().unwrap().requests.clear();
     fake.0.lock().unwrap().after_commit_response = Some(rate_limit(429, "retry-after", "0".into()));
     state.serial = 1;
-    backend.write_state(&state).await.unwrap();
+    backend
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     assert_eq!(
         fake.0
             .lock()
@@ -2820,7 +3160,10 @@ async fn github_round2_committed_rate_limit_retry_conflict_is_already_applied() 
         2
     );
     state.serial = 2;
-    backend.write_state(&state).await.unwrap();
+    backend
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -2832,7 +3175,10 @@ async fn github_round2_lost_acquire_response_recovers_our_exact_lease() {
     let fake = Fake::default();
     fake.0.lock().unwrap().after_commit_error = Some(error);
     let backend = fake.backend();
-    let acquired = backend.acquire_lock("apply").await.unwrap();
+    let acquired = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     assert_eq!(
         fake.bytes("state.json.lock").unwrap(),
         serde_json::to_vec(&acquired).unwrap()
@@ -2848,9 +3194,15 @@ async fn github_round2_committed_rate_limit_without_a_retry_hint_recovers_state(
     fake.0.lock().unwrap().after_commit_response =
         Some(reply(429, json!({"message":"rate limited"})));
     let mut state = StateFile::new();
-    backend.write_state(&state).await.unwrap();
+    backend
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     state.serial = 1;
-    backend.write_state(&state).await.unwrap();
+    backend
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -2858,7 +3210,14 @@ async fn github_round2_compare_rejects_a_detached_acknowledgement_with_matching_
     let fake = Fake::default();
     fake.0.lock().unwrap().two_winners = true;
     assert!(matches!(
-        unconfirmed_save(fake.backend().write_state(&StateFile::new()).await),
+        unconfirmed_save(
+            fake.backend()
+                .write_state(
+                    &StateFile::new(),
+                    &carina_core::shutdown::testing::cleanup_section()
+                )
+                .await
+        ),
         Err(BackendError::GitHub(GitHubError::UnexpectedOutcome { .. }))
     ));
 }
@@ -2877,7 +3236,14 @@ async fn github_round2_compare_rejects_non_reachable_statuses() {
             Some(json!({"status":status,"ahead_by":1,"behind_by":behind}));
         assert!(
             matches!(
-                unconfirmed_save(fake.backend().write_state(&StateFile::new()).await),
+                unconfirmed_save(
+                    fake.backend()
+                        .write_state(
+                            &StateFile::new(),
+                            &carina_core::shutdown::testing::cleanup_section()
+                        )
+                        .await
+                ),
                 Err(BackendError::GitHub(GitHubError::UnexpectedOutcome { .. }))
             ),
             "{status}, behind={behind}"
@@ -2889,7 +3255,10 @@ async fn github_round2_compare_rejects_non_reachable_statuses() {
 async fn github_round2_deleted_lease_renewal_is_rejected_and_its_resurrection_removed() {
     let fake = Fake::default();
     let backend = fake.backend();
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     fake.0.lock().unwrap().requests.clear();
     fake.0.lock().unwrap().remove_before_mutation = true;
     assert!(
@@ -2911,10 +3280,16 @@ async fn github_round2_deleted_state_update_reports_conflict_and_keeps_created_s
     let fake = Fake::default();
     let backend = fake.backend();
     let mut state = StateFile::new();
-    backend.write_state(&state).await.unwrap();
+    backend
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     fake.0.lock().unwrap().remove_before_mutation = true;
     state.serial = 1;
-    let error = backend.write_state(&state).await.unwrap_err();
+    let error = backend
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap_err();
     assert!(matches!(
         &error,
         BackendError::GitHub(GitHubError::StateDeletedConcurrently)
@@ -2930,7 +3305,10 @@ async fn github_round2_deleted_state_update_reports_conflict_and_keeps_created_s
         carina_core::utils::pretty_with_newline_bytes(&state).unwrap()
     );
     state.serial = 2;
-    backend.write_state(&state).await.unwrap();
+    backend
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -2977,7 +3355,7 @@ async fn github_round2_locked_saves_require_more_than_sixty_seconds_plus_skew() 
             let fake = Fake::default();
             let backend = fake.published_backend();
             backend.read_state().await.unwrap();
-            let lock = LockInfo::with_timeout("apply", ttl);
+            let lock = held_lock_for_test(LockInfo::with_timeout("apply", ttl));
             fake.put("state.json.lock", serde_json::to_vec(&lock).unwrap());
             fake.0.lock().unwrap().requests.clear();
             let result = if cleanup {
@@ -3057,7 +3435,10 @@ async fn github_round2_diagnostics_redact_queries_in_every_response_url_field() 
         let error = if status == 409 {
             fake.0.lock().unwrap().mutation_response = Some(response);
             fake.backend()
-                .write_state(&StateFile::new())
+                .write_state(
+                    &StateFile::new(),
+                    &carina_core::shutdown::testing::cleanup_section(),
+                )
                 .await
                 .unwrap_err()
         } else {
@@ -3104,7 +3485,10 @@ async fn github_round2_diagnostics_redact_queries_in_every_response_url_field() 
     let fake = Fake::default();
     let backend =
         GitHubBackend::with_transport(settings(), Arc::new(RejectCleanupDelete(fake.clone())));
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     fake.0.lock().unwrap().remove_before_mutation = true;
     let error = backend.renew_lock(&lock).await.unwrap_err();
     assert!(matches!(&error, BackendError::LockNotHeld(_)));
@@ -3122,14 +3506,24 @@ async fn github_round2_acknowledged_blob_sha_must_match_the_exact_sent_bytes() {
     let backend = fake.backend();
     fake.0.lock().unwrap().wrong_blob_sha = true;
     assert!(matches!(
-        unconfirmed_save(backend.write_state(&StateFile::new()).await),
+        unconfirmed_save(
+            backend
+                .write_state(
+                    &StateFile::new(),
+                    &carina_core::shutdown::testing::cleanup_section()
+                )
+                .await
+        ),
         Err(BackendError::GitHub(GitHubError::UnexpectedOutcome { .. }))
     ));
     fake.0.lock().unwrap().wrong_blob_sha = false;
     fake.0.lock().unwrap().requests.clear();
     let mut state = StateFile::new();
     state.serial = 1;
-    backend.write_state(&state).await.unwrap();
+    backend
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     assert!(
         fake.0.lock().unwrap().requests.iter().any(|request| {
             request.method == Method::Get && request.path.ends_with("/contents/state.json")
@@ -3142,7 +3536,10 @@ async fn github_round2_acknowledged_blob_sha_must_match_the_exact_sent_bytes() {
 async fn github_round2_known_created_renewal_still_cleans_up_if_compare_fails() {
     let fake = Fake::default();
     let backend = fake.backend();
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     {
         let mut store = fake.0.lock().unwrap();
         store.remove_before_mutation = true;
@@ -3159,7 +3556,10 @@ async fn github_round2_known_created_renewal_still_cleans_up_if_compare_fails() 
 async fn github_round2_resurrection_cleanup_preserves_a_successor_lease() {
     let fake = Fake::default();
     let backend = fake.backend();
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     let successor = LockInfo::new("successor");
     {
         let mut store = fake.0.lock().unwrap();
@@ -3180,7 +3580,11 @@ async fn github_round2_resurrection_cleanup_preserves_a_successor_lease() {
 async fn github_round2_committed_acquire_rate_retry_recovers_after_missing_sha_422() {
     let fake = Fake::default();
     fake.0.lock().unwrap().after_commit_response = Some(rate_limit(429, "retry-after", "0".into()));
-    let acquired = fake.backend().acquire_lock("apply").await.unwrap();
+    let acquired = fake
+        .backend()
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     assert_eq!(
         fake.bytes("state.json.lock").unwrap(),
         serde_json::to_vec(&acquired).unwrap()
@@ -3192,14 +3596,20 @@ async fn github_round2_known_created_state_conflict_survives_compare_failure() {
     let fake = Fake::default();
     let backend = fake.backend();
     let mut state = StateFile::new();
-    backend.write_state(&state).await.unwrap();
+    backend
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     {
         let mut store = fake.0.lock().unwrap();
         store.remove_before_mutation = true;
         store.fail_read_after_commit = true;
     }
     state.serial = 1;
-    let error = backend.write_state(&state).await.unwrap_err();
+    let error = backend
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap_err();
     assert!(
         error
             .to_string()
@@ -3219,7 +3629,13 @@ async fn github_round3_compare_reads_only_the_three_reachability_fields() {
         "status":"identical", "ahead_by":0, "behind_by":0,
         "base_commit":{"sha":format!("{:040x}", 2), "parents":[{"sha":format!("{:040x}", 99)}]}
     }));
-    fake.backend().write_state(&StateFile::new()).await.unwrap();
+    fake.backend()
+        .write_state(
+            &StateFile::new(),
+            &carina_core::shutdown::testing::cleanup_section(),
+        )
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -3302,7 +3718,11 @@ async fn github_round4_mismatched_ack_never_adopts_a_third_writers_state() {
         let mut state = StateFile::new();
         state.serial = 1;
         assert!(matches!(
-            unconfirmed_save(backend.write_state(&state).await),
+            unconfirmed_save(
+                backend
+                    .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+                    .await
+            ),
             Err(BackendError::GitHub(GitHubError::UnexpectedOutcome { .. }))
         ));
         fake.0.lock().unwrap().wrong_blob_sha = false;
@@ -3314,7 +3734,9 @@ async fn github_round4_mismatched_ack_never_adopts_a_third_writers_state() {
         for _ in 0..2 {
             state.serial = 2;
             assert!(matches!(
-                backend.write_state(&state).await,
+                backend
+                    .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+                    .await,
                 Err(BackendError::StateWriteConflict { .. })
             ));
         }
@@ -3346,7 +3768,9 @@ async fn github_round4_unread_state_cannot_be_adopted_by_a_write_or_raw_export()
         fake.put("state.json", third_bytes.clone());
         fake.0.lock().unwrap().requests.clear();
         assert!(matches!(
-            backend.write_state(&state).await,
+            backend
+                .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+                .await,
             Err(BackendError::StateWriteConflict { .. })
         ));
         assert_eq!(fake.bytes("state.json").unwrap(), third_bytes);
@@ -3359,7 +3783,10 @@ async fn github_round4_unread_state_cannot_be_adopted_by_a_write_or_raw_export()
                 .all(|r| r.method == Method::Get)
         );
         backend.read_state().await.unwrap();
-        backend.write_state(&state).await.unwrap();
+        backend
+            .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
     }
 }
 
@@ -3456,7 +3883,10 @@ async fn github_round4_put_and_delete_access_errors_name_contents_write() {
             let fake = Fake::default();
             let backend = fake.backend();
             backend.read_state().await.unwrap();
-            let lock = backend.acquire_lock("apply").await.unwrap();
+            let lock = backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
             let mut denied = reply(
                 status,
                 json!({"message":"Resource not accessible by integration"}),
@@ -3466,7 +3896,13 @@ async fn github_round4_put_and_delete_access_errors_name_contents_write() {
                 .insert("x-ratelimit-remaining".into(), "0".into());
             fake.0.lock().unwrap().mutation_response = Some(denied);
             let error = if method == Method::Put {
-                backend.write_state(&StateFile::new()).await.unwrap_err()
+                backend
+                    .write_state(
+                        &StateFile::new(),
+                        &carina_core::shutdown::testing::cleanup_section(),
+                    )
+                    .await
+                    .unwrap_err()
             } else {
                 backend.release_lock(&lock).await.unwrap_err()
             };
@@ -3488,7 +3924,10 @@ async fn github_round4_delete_404_is_typed_for_release_and_force_unlock() {
     for force in [false, true] {
         let fake = Fake::default();
         let backend = fake.backend();
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
         fake.0.lock().unwrap().remove_before_mutation = true;
         let result = if force {
             backend.force_unlock(lock.id()).await
@@ -3511,7 +3950,7 @@ async fn github_round4_delete_404_is_typed_for_release_and_force_unlock() {
 async fn github_round4_absent_lease_is_released_but_force_unlock_is_not_found() {
     let fake = Fake::default();
     let backend = fake.backend();
-    let lock = LockInfo::new("apply");
+    let lock = held_lock_for_test(LockInfo::new("apply"));
     backend.release_lock(&lock).await.unwrap();
     assert!(matches!(backend.force_unlock(lock.id()).await,
         Err(BackendError::LockNotFound(ref id)) if id == lock.id()));
@@ -3533,7 +3972,10 @@ async fn github_round4_deadline_wording_only_warns_after_mutation_dispatch() {
     backend.read_state().await.unwrap();
     transport.arm();
     let message = backend
-        .write_state(&StateFile::new())
+        .write_state(
+            &StateFile::new(),
+            &carina_core::shutdown::testing::cleanup_section(),
+        )
         .await
         .unwrap_err()
         .to_string();
@@ -3547,7 +3989,10 @@ async fn github_round4_deadline_wording_only_warns_after_mutation_dispatch() {
     assert!(!message.contains("mutation"), "{message}");
     let message = fake
         .published_backend()
-        .write_state_for_cleanup(&StateFile::new())
+        .write_state_for_cleanup(
+            &StateFile::new(),
+            &carina_core::shutdown::testing::cleanup_section(),
+        )
         .await
         .unwrap_err()
         .to_string();
@@ -3618,7 +4063,13 @@ async fn github_round4_hidden_contents_fail_closed_without_a_state_put() {
                     store.root_status = Some(root_status);
                 }
                 let error = if writing {
-                    backend.write_state(&StateFile::new()).await.unwrap_err()
+                    backend
+                        .write_state(
+                            &StateFile::new(),
+                            &carina_core::shutdown::testing::cleanup_section(),
+                        )
+                        .await
+                        .unwrap_err()
                 } else {
                     backend.read_state().await.unwrap_err()
                 };
@@ -3664,11 +4115,19 @@ async fn github_round5_rules_requiring_pull_requests_fail_without_retrying() {
         let backend = fake.backend();
         let state = StateFile::new();
         if operation == "replace state" {
-            backend.write_state(&state).await.unwrap();
+            backend
+                .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
         }
         backend.read_state().await.unwrap();
         let lock = if operation == "delete lease" {
-            Some(backend.acquire_lock("apply").await.unwrap())
+            Some(
+                backend
+                    .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                    .await
+                    .unwrap(),
+            )
         } else {
             None
         };
@@ -3679,12 +4138,18 @@ async fn github_round5_rules_requiring_pull_requests_fail_without_retrying() {
             store.requests.clear();
         }
         let error = match operation {
-            "create lease" => backend.acquire_lock("apply").await.unwrap_err(),
+            "create lease" => backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap_err(),
             "delete lease" => backend
                 .release_lock(lock.as_ref().unwrap())
                 .await
                 .unwrap_err(),
-            _ => backend.write_state(&state).await.unwrap_err(),
+            _ => backend
+                .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap_err(),
         };
         let store = fake.0.lock().unwrap();
         assert_eq!(store.files, before);
@@ -3755,7 +4220,13 @@ async fn github_round5_contention_keeps_the_last_sanitized_response_evidence() {
                 .mutation_responses
                 .push_back(response);
         }
-        let error = backend.write_state(&StateFile::new()).await.unwrap_err();
+        let error = backend
+            .write_state(
+                &StateFile::new(),
+                &carina_core::shutdown::testing::cleanup_section(),
+            )
+            .await
+            .unwrap_err();
         assert!(
             matches!(&error, BackendError::GitHub(GitHubError::Contention {
             attempts: MAX_ATTEMPTS, message, request_id,
@@ -3793,7 +4264,10 @@ async fn github_round5_committed_server_error_preserves_state_intent_for_the_nex
             let backend = fake.backend();
             let mut state = StateFile::new();
             if replacing {
-                backend.write_state(&state).await.unwrap();
+                backend
+                    .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+                    .await
+                    .unwrap();
             }
             backend.read_state().await.unwrap();
             {
@@ -3803,7 +4277,7 @@ async fn github_round5_committed_server_error_preserves_state_intent_for_the_nex
             }
             state.serial = 1;
             assert!(
-                matches!(unconfirmed_save(backend.write_state(&state).await),
+                matches!(unconfirmed_save(backend.write_state(&state, &carina_core::shutdown::testing::cleanup_section()).await),
                 Err(BackendError::GitHub(GitHubError::Api { status: actual, .. })) if actual == status)
             );
             assert_eq!(
@@ -3817,7 +4291,10 @@ async fn github_round5_committed_server_error_preserves_state_intent_for_the_nex
                 store.requests.clear();
             }
             state.serial = 2;
-            backend.write_state(&state).await.unwrap();
+            backend
+                .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
             assert_eq!(
                 fake.bytes("state.json").unwrap(),
                 carina_core::utils::pretty_with_newline_bytes(&state).unwrap()
@@ -3846,15 +4323,20 @@ async fn github_round5_committed_server_error_preserves_our_uuid_for_the_next_ac
             store.after_commit_response = Some(reply(status, json!({"message":"lost reply"})));
             store.fail_read_after_commit = true;
         }
-        assert!(matches!(backend.acquire_lock("apply").await,
-            Err(BackendError::GitHub(GitHubError::Api { status: actual, .. })) if actual == status));
+        assert!(
+            matches!(backend.acquire_lock("apply", carina_core::shutdown::testing::cleanup_section()).await,
+            Err(BackendError::GitHub(GitHubError::Api { status: actual, .. })) if actual == status)
+        );
         let sent = fake.bytes("state.json.lock").unwrap();
         {
             let mut store = fake.0.lock().unwrap();
             store.response = None;
             store.requests.clear();
         }
-        let recovered = backend.acquire_lock("apply").await.unwrap();
+        let recovered = backend
+            .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
         assert_eq!(serde_json::to_vec(&recovered).unwrap(), sent);
         assert!(
             fake.0
@@ -3873,7 +4355,10 @@ async fn github_round5_committed_server_errors_reconcile_put_and_delete_in_the_s
         for deleting in [false, true] {
             let fake = Fake::default();
             let backend = fake.backend();
-            let lock = backend.acquire_lock("apply").await.unwrap();
+            let lock = backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
             backend.read_state().await.unwrap();
             {
                 let mut store = fake.0.lock().unwrap();
@@ -3885,7 +4370,10 @@ async fn github_round5_committed_server_errors_reconcile_put_and_delete_in_the_s
                 assert!(fake.bytes("state.json.lock").is_none());
             } else {
                 let state = StateFile::new();
-                backend.write_state(&state).await.unwrap();
+                backend
+                    .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+                    .await
+                    .unwrap();
                 assert_eq!(
                     fake.bytes("state.json").unwrap(),
                     carina_core::utils::pretty_with_newline_bytes(&state).unwrap()
@@ -3910,7 +4398,10 @@ async fn github_round5_committed_delete_server_error_keeps_pending_release_until
     for force in [false, true] {
         let fake = Fake::default();
         let backend = fake.backend();
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
         {
             let mut store = fake.0.lock().unwrap();
             store.after_commit_response = Some(reply(502, json!({"message":"lost reply"})));
@@ -3981,7 +4472,13 @@ async fn github_round5_empty_tree_root_proves_absence_before_the_first_write() {
             );
             assert_eq!(store.requests[2].reference, store.requests[1].reference);
         }
-        backend.write_state(&StateFile::new()).await.unwrap();
+        backend
+            .write_state(
+                &StateFile::new(),
+                &carina_core::shutdown::testing::cleanup_section(),
+            )
+            .await
+            .unwrap();
         assert!(fake.bytes("state.json").is_some());
     }
 }
@@ -3992,7 +4489,10 @@ async fn github_round5_release_cannot_treat_lost_contents_access_as_lease_absenc
         for root_status in [403, 404] {
             let fake = Fake::default();
             let backend = fake.published_backend();
-            let lock = backend.acquire_lock("apply").await.unwrap();
+            let lock = backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
             let before = fake.bytes("state.json.lock").unwrap();
             {
                 let mut store = fake.0.lock().unwrap();
@@ -4069,7 +4569,10 @@ async fn github_round4_delete_404_without_readable_absence_reports_contents_writ
                 status,
             }),
         );
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
         let error = backend.release_lock(&lock).await.unwrap_err();
         assert!(
             matches!(
@@ -4099,7 +4602,10 @@ async fn github_round4_mutation_rate_limits_keep_the_round2_classification() {
             let fake = Fake::default();
             let backend = fake.backend();
             backend.read_state().await.unwrap();
-            let lock = backend.acquire_lock("apply").await.unwrap();
+            let lock = backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
             let mut response = reply(status, json!({"message": message}));
             if let Some((key, value)) = header {
                 response.headers.insert(key.into(), value.into());
@@ -4108,7 +4614,15 @@ async fn github_round4_mutation_rate_limits_keep_the_round2_classification() {
             let error = if delete {
                 backend.release_lock(&lock).await.unwrap_err()
             } else {
-                unconfirmed_save(backend.write_state(&StateFile::new()).await).unwrap_err()
+                unconfirmed_save(
+                    backend
+                        .write_state(
+                            &StateFile::new(),
+                            &carina_core::shutdown::testing::cleanup_section(),
+                        )
+                        .await,
+                )
+                .unwrap_err()
             };
             assert!(
                 matches!(error, BackendError::GitHub(GitHubError::RateLimited { status: found, .. }) if found == status)
@@ -4129,7 +4643,15 @@ async fn github_round10_large_cleanup_reconciliation_never_downloads_raw_state()
                 let backend = fake.published_backend();
                 backend.read_state().await.unwrap();
                 let lock = if locked {
-                    Some(backend.acquire_lock("apply").await.unwrap())
+                    Some(
+                        backend
+                            .acquire_lock(
+                                "apply",
+                                carina_core::shutdown::testing::cleanup_section(),
+                            )
+                            .await
+                            .unwrap(),
+                    )
                 } else {
                     None
                 };
@@ -4147,7 +4669,12 @@ async fn github_round10_large_cleanup_reconciliation_never_downloads_raw_state()
                 let result = if let Some(lock) = &lock {
                     backend.write_state_locked_for_cleanup(&state, lock).await
                 } else {
-                    backend.write_state_for_cleanup(&state).await
+                    backend
+                        .write_state_for_cleanup(
+                            &state,
+                            &carina_core::shutdown::testing::cleanup_section(),
+                        )
+                        .await
                 };
                 if committed || status == 409 {
                     result.unwrap();
@@ -4191,11 +4718,16 @@ async fn github_round10_mismatched_lease_ack_retains_uncertainty_and_recovers_ex
             let fake = Fake::default();
             let backend = fake.backend();
             if operation == "takeover" {
-                let expired = LockInfo::with_timeout("expired", -1);
+                let expired = held_lock_for_test(LockInfo::with_timeout("expired", -1));
                 fake.put("state.json.lock", serde_json::to_vec(&expired).unwrap());
             }
             let held = if operation == "renew" {
-                Some(backend.acquire_lock("apply").await.unwrap())
+                Some(
+                    backend
+                        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                        .await
+                        .unwrap(),
+                )
             } else {
                 None
             };
@@ -4203,7 +4735,9 @@ async fn github_round10_mismatched_lease_ack_retains_uncertainty_and_recovers_ex
             let result = if let Some(lock) = &held {
                 backend.renew_lock(lock).await
             } else {
-                backend.acquire_lock("apply").await
+                backend
+                    .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                    .await
             };
             assert!(matches!(
                 result,
@@ -4220,7 +4754,9 @@ async fn github_round10_mismatched_lease_ack_retains_uncertainty_and_recovers_ex
                 fake.put("state.json.lock", serde_json::to_vec(&other).unwrap());
             }
             fake.0.lock().unwrap().requests.clear();
-            let recovered = backend.acquire_lock("apply").await;
+            let recovered = backend
+                .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+                .await;
             if successor {
                 assert!(matches!(recovered, Err(BackendError::Locked { .. })));
                 assert!(backend.pending_lease.lock().unwrap().is_some());
@@ -4270,4 +4806,9 @@ fn github_round10_request_ids_render_without_option_debug() {
             }
         }
     }
+}
+
+#[cfg(test)]
+fn held_lock_for_test(info: LockInfo) -> crate::HeldLock {
+    crate::HeldLock::for_test_with_section(info, carina_core::shutdown::testing::cleanup_section())
 }

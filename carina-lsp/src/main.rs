@@ -31,6 +31,10 @@ async fn main() {
         };
         let bad_arg = bad_arg.to_string_lossy();
         eprintln!("carina-lsp: unexpected argument '{bad_arg}'; see --help for usage");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the LSP is a separate process with its own argument-error exit, unrelated to the CLI exit gate"
+        )]
         std::process::exit(2);
     }
 

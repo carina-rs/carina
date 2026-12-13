@@ -412,7 +412,7 @@ async fn live_apply_decrypts_literal_tag_from_multifile_configuration() {
             true,
             carina_cli::DEFAULT_PARALLELISM,
             &project.context,
-            carina_core::shutdown::ShutdownToken::running(),
+            carina_core::shutdown::testing::shutdown_channel().1,
         )
         .await,
     );
@@ -439,7 +439,7 @@ async fn saved_apply_refresh_and_destroy_use_multifile_decrypt_configuration() {
             true,
             carina_cli::DEFAULT_PARALLELISM,
             &project.context,
-            carina_core::shutdown::ShutdownToken::running(),
+            carina_core::shutdown::testing::shutdown_channel().1,
         )
         .await,
     );
@@ -455,7 +455,7 @@ async fn saved_apply_refresh_and_destroy_use_multifile_decrypt_configuration() {
             project.path(),
             true,
             &project.context,
-            carina_core::shutdown::ShutdownToken::running(),
+            carina_core::shutdown::testing::shutdown_channel().1,
         )
         .await,
     );
@@ -471,7 +471,7 @@ async fn saved_apply_refresh_and_destroy_use_multifile_decrypt_configuration() {
             false,
             carina_cli::DEFAULT_PARALLELISM,
             &project.context,
-            carina_core::shutdown::ShutdownToken::running(),
+            carina_core::shutdown::testing::shutdown_channel().1,
         )
         .await,
     );

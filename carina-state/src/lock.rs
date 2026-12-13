@@ -1,6 +1,9 @@
 //! Lock information for state backend locking.
 
+use std::sync::Arc;
 use std::time::Duration as StdDuration;
+
+use carina_core::shutdown::CleanupSection;
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -32,9 +35,8 @@ fn default_renewal_ttl() -> StdDuration {
 
 /// Information about a state lock.
 ///
-/// The fields are read-only because lock values are ownership capabilities.
-/// Backends mint and renew them; callers can inspect but cannot fabricate or
-/// duplicate one while a heartbeat owns it.
+/// This is persisted metadata, not authority to write state. Backend mutation
+/// APIs require a [`HeldLock`], which retains the cleanup obligation.
 #[derive(Debug, Serialize)]
 pub struct LockInfo {
     /// Unique identifier for this lock.
@@ -61,6 +63,98 @@ struct LockInfoFile {
     #[serde(rename = "created")]
     last_updated: DateTime<Utc>,
     expires: DateTime<Utc>,
+}
+
+/// An acquired lock and its obligation to finish state and lock cleanup.
+///
+/// Only backend acquisition constructs this capability in production. Renewal
+/// and heartbeat writers retain the same section, so no usable write capability
+/// can outlive the obligation observed by the supervisor.
+///
+/// A lock holder cannot extract its section to bypass lock validation:
+///
+/// ```compile_fail,E0624
+/// use carina_state::{HeldLock, StateBackend, StateFile};
+/// async fn bypass(backend: &dyn StateBackend, state: &StateFile, lock: &HeldLock) {
+///     backend.write_state(state, lock.cleanup_section()).await.unwrap();
+/// }
+/// ```
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub struct HeldLock {
+    info: LockInfo,
+    #[serde(skip)]
+    section: Arc<CleanupSection>,
+}
+
+impl HeldLock {
+    pub(crate) fn new(info: LockInfo, section: CleanupSection) -> Self {
+        Self {
+            info,
+            section: Arc::new(section),
+        }
+    }
+
+    pub(crate) fn with_info(&self, info: LockInfo) -> Self {
+        Self {
+            info,
+            section: Arc::clone(&self.section),
+        }
+    }
+
+    pub(crate) fn renewed(&self) -> Self {
+        self.with_info(self.info.renewed())
+    }
+
+    /// Borrow the cleanup obligation retained by this acquired lock.
+    pub(crate) fn cleanup_section(&self) -> &CleanupSection {
+        &self.section
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(operation: impl Into<String>) -> Self {
+        Self::new(
+            LockInfo::new(operation),
+            carina_core::shutdown::testing::cleanup_section(),
+        )
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test_with_section(info: LockInfo, section: CleanupSection) -> Self {
+        Self::new(info, section)
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test_from_json(json: &str) -> serde_json::Result<Self> {
+        LockInfo::from_json_str(json)
+            .map(|info| Self::new(info, carina_core::shutdown::testing::cleanup_section()))
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test_with_timeout(operation: impl Into<String>, timeout: StdDuration) -> Self {
+        Self::new(
+            LockInfo::for_test_with_timeout(operation, timeout),
+            carina_core::shutdown::testing::cleanup_section(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn renewed_at_for_test(&self, now: DateTime<Utc>) -> Self {
+        self.with_info(self.info.renewed_at(now))
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn renewed_for_test(&self) -> Self {
+        self.renewed()
+    }
+}
+
+impl std::ops::Deref for HeldLock {
+    type Target = LockInfo;
+
+    fn deref(&self) -> &Self::Target {
+        &self.info
+    }
 }
 
 impl LockInfo {
@@ -195,12 +289,6 @@ impl LockInfo {
                 .to_std()
                 .expect("positive test state lock TTL must convert to std::time::Duration"),
         }
-    }
-
-    /// Stamp a fake renewal without consulting the real clock.
-    #[cfg(test)]
-    pub(crate) fn renewed_at_for_test(&self, now: DateTime<Utc>) -> Self {
-        self.renewed_at(now)
     }
 
     /// Produce the value a test backend would return from `renew_lock`.

@@ -546,6 +546,7 @@ async fn r10_schema_absence_is_owned_by_ordinary_diagnostics() {
                 false,
                 false,
                 false,
+                carina_core::shutdown::ShutdownToken::running(),
             )
             .await
             .unwrap();

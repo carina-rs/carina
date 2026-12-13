@@ -138,7 +138,8 @@ async fn exercise(deferred: bool) {
     };
     let cancel = fixture.cancel_token();
     let backend = carina_state::PublishedBackend::for_test(fixture.backend_handle(), &cancel);
-    let lock = StateLock::held(backend.acquire_lock("apply").await.unwrap());
+    let section = cancel.enter_cleanup_section().unwrap();
+    let lock = StateLock::held(backend.acquire_lock("apply", section).await.unwrap());
     let outcome = run_apply_from_plan_locked_owned(
         fixture.runtime().color_mode(),
         bound,

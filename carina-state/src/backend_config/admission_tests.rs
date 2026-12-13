@@ -59,7 +59,13 @@ async fn backend_local_location_pins_the_admitted_path_once() {
     std::fs::remove_file(&alias).unwrap();
     symlink(&second, &alias).unwrap();
     let backend = crate::backends::LocalBackend::from_location(location).unwrap();
-    backend.write_state(&crate::StateFile::new()).await.unwrap();
+    backend
+        .write_state(
+            &crate::StateFile::new(),
+            &carina_core::shutdown::testing::cleanup_section(),
+        )
+        .await
+        .unwrap();
     assert!(first.join("state.json").exists());
     assert!(!second.join("state.json").exists());
     assert_eq!(backend.state_path().to_string(), path.display().to_string());

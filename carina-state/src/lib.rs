@@ -34,19 +34,21 @@
 //!     // Initialize or migrate the backend lock before mutating state.
 //!     return Err("backend is not ready for mutation".into());
 //! };
-//! let shutdown = carina_core::shutdown::ShutdownToken::running();
+//! // `shutdown` is supplied by the enclosing command supervisor.
 //! let backend = selected.resolve(&shutdown).await?;
 //!
 //! // Acquire lock before modifying state
-//! let lock = backend.acquire_lock("apply").await?;
+//! let section = shutdown.enter_cleanup_section()?;
+//! let lock = backend.acquire_lock("apply", section).await?;
 //!
 //! // Read current state
-//! let state = backend.read_state().await?;
+//! let mut state = backend.read_state().await?.unwrap_or_default();
 //!
 //! // ... modify resources ...
 //!
 //! // Write updated state
-//! backend.write_state(&state).await?;
+//! state.increment_serial();
+//! backend.write_state_locked(&state, &lock).await?;
 //!
 //! // Release lock
 //! backend.release_lock(&lock).await?;
@@ -95,7 +97,7 @@ pub use backends::{
 #[cfg(any(test, feature = "test-utils"))]
 pub use backends::{local_backend_for_test, s3_backend_for_test};
 pub use heartbeat::{HeartbeatGuard, LockHeartbeat, LockLost, LockedStateWriter};
-pub use lock::LockInfo;
+pub use lock::{HeldLock, LockInfo};
 pub use state::{
     CurrentInstance, DeposedAttributes, DeposedInstance, DeposedKey, ImportTargetDisposition,
     LoadedOrphans, NameOverride, NotOutcomeUnknown, NotOutcomeUnknownKind,

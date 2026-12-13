@@ -92,14 +92,6 @@ pub fn terminal_size() -> Option<TerminalSize> {
     })
 }
 
-struct RawModeGuard;
-
-impl Drop for RawModeGuard {
-    fn drop(&mut self) {
-        let _ = crossterm::terminal::disable_raw_mode();
-    }
-}
-
 /// Query the terminal background through OSC 11, falling back to light for
 /// absent terminals, timeouts, malformed replies, and unsupported platforms.
 pub(crate) fn query_terminal_theme() -> Theme {
@@ -117,8 +109,7 @@ fn query_terminal_theme_inner() -> Option<Theme> {
         .custom_flags(libc::O_NONBLOCK)
         .open("/dev/tty")
         .ok()?;
-    crossterm::terminal::enable_raw_mode().ok()?;
-    let _raw_mode = RawModeGuard;
+    let _raw_mode = carina_tui::terminal::TerminalGuard::raw_mode().ok()?;
 
     tty.write_all(OSC_11_QUERY).ok()?;
     tty.flush().ok()?;

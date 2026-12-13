@@ -2,7 +2,7 @@ use super::TestCommandRuntime;
 use carina_core::{
     parser::ProviderContext,
     resource::{PersistedDestroyDependencies, ResolvedResourceId, ResourceId, ResourceIdentity},
-    shutdown::ShutdownToken,
+    shutdown::testing::shutdown_channel,
 };
 use carina_provider_mock::{MockBehavior, MockScope};
 use carina_state::{ResourceState, StateFile};
@@ -150,7 +150,7 @@ async fn orphan_command_output(mode: &str, test_name: &str) {
             dir.path(),
             true,
             &context,
-            ShutdownToken::running(),
+            shutdown_channel().1,
         )
         .await
         .unwrap();
@@ -164,7 +164,7 @@ async fn orphan_command_output(mode: &str, test_name: &str) {
             false,
             NonZeroUsize::new(1).unwrap(),
             &context,
-            ShutdownToken::running(),
+            shutdown_channel().1,
         )
         .await
         .unwrap_err();

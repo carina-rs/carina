@@ -78,6 +78,7 @@ async fn perform_state_migration(
     backends: &MigrationBackends,
     force: bool,
     project_dir: &carina_core::paths::ResolvedPath,
+    section: &carina_core::shutdown::CleanupSection,
 ) -> Result<StateFile, AppError> {
     // Relocate the current state through the source and target capabilities.
     let state = backends
@@ -113,7 +114,7 @@ async fn perform_state_migration(
     }
 
     backends
-        .write_target_state(&state)
+        .write_target_state(&state, section)
         .await
         .map_err(AppError::Backend)?;
 
@@ -155,6 +156,7 @@ pub async fn run_init_migrate_state(
     project_dir: &carina_core::paths::ResolvedPath,
     backend_config: Option<&carina_core::parser::BackendConfig>,
     force: bool,
+    section: &carina_core::shutdown::CleanupSection,
 ) -> Result<MigrationOutcome, AppError> {
     let drift = match inspect_backend_drift(project_dir, backend_config)? {
         BackendDriftStatus::Fresh => {
@@ -183,7 +185,7 @@ pub async fn run_init_migrate_state(
         .await
         .map_err(AppError::Backend)?;
 
-    let state = perform_state_migration(&backends, force, project_dir).await?;
+    let state = perform_state_migration(&backends, force, project_dir, section).await?;
     println!(
         "  {} copied {} resource(s) to the configured backend",
         "✓".green(color_mode),
@@ -319,7 +321,12 @@ mod tests {
 
         let src = local_backend_for_test(src_path.clone());
         let dst = local_backend_for_test(dst_path.clone());
-        src.write_state(&state_with("lin-1", 3)).await.unwrap();
+        src.write_state(
+            &state_with("lin-1", 3),
+            &carina_core::shutdown::testing::cleanup_section(),
+        )
+        .await
+        .unwrap();
         let backends = migration_backends(
             &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
             &src_path,
@@ -331,6 +338,7 @@ mod tests {
             &backends,
             false,
             &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
+            &carina_core::shutdown::testing::cleanup_section(),
         )
         .await
         .unwrap();
@@ -348,8 +356,18 @@ mod tests {
         let dst_path = tmp.path().join("b.json");
         let src = local_backend_for_test(src_path.clone());
         let dst = local_backend_for_test(dst_path.clone());
-        src.write_state(&state_with("lin-src", 1)).await.unwrap();
-        dst.write_state(&state_with("lin-dst", 2)).await.unwrap();
+        src.write_state(
+            &state_with("lin-src", 1),
+            &carina_core::shutdown::testing::cleanup_section(),
+        )
+        .await
+        .unwrap();
+        dst.write_state(
+            &state_with("lin-dst", 2),
+            &carina_core::shutdown::testing::cleanup_section(),
+        )
+        .await
+        .unwrap();
         let backends = migration_backends(
             &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
             &src_path,
@@ -361,6 +379,7 @@ mod tests {
             &backends,
             false,
             &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
+            &carina_core::shutdown::testing::cleanup_section(),
         )
         .await
         .unwrap_err();
@@ -380,8 +399,18 @@ mod tests {
         let dst_path = tmp.path().join("b.json");
         let src = local_backend_for_test(src_path.clone());
         let dst = local_backend_for_test(dst_path.clone());
-        src.write_state(&state_with("lin-src", 1)).await.unwrap();
-        dst.write_state(&state_with("lin-dst", 2)).await.unwrap();
+        src.write_state(
+            &state_with("lin-src", 1),
+            &carina_core::shutdown::testing::cleanup_section(),
+        )
+        .await
+        .unwrap();
+        dst.write_state(
+            &state_with("lin-dst", 2),
+            &carina_core::shutdown::testing::cleanup_section(),
+        )
+        .await
+        .unwrap();
         let backends = migration_backends(
             &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
             &src_path,
@@ -393,6 +422,7 @@ mod tests {
             &backends,
             true,
             &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
+            &carina_core::shutdown::testing::cleanup_section(),
         )
         .await
         .unwrap();
@@ -410,7 +440,10 @@ mod tests {
         let mut source_state = state_with("lin-shared", 1);
         source_state.increment_serial();
         local_backend_for_test(src_path.clone())
-            .write_state(&source_state)
+            .write_state(
+                &source_state,
+                &carina_core::shutdown::testing::cleanup_section(),
+            )
             .await
             .unwrap();
 
@@ -418,7 +451,10 @@ mod tests {
         target_state.increment_serial();
         target_state.increment_serial();
         local_backend_for_test(dst_path.clone())
-            .write_state(&target_state)
+            .write_state(
+                &target_state,
+                &carina_core::shutdown::testing::cleanup_section(),
+            )
             .await
             .unwrap();
 
@@ -432,6 +468,7 @@ mod tests {
             &backends,
             true,
             &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
+            &carina_core::shutdown::testing::cleanup_section(),
         )
         .await
         .unwrap();
@@ -462,6 +499,7 @@ mod tests {
             &backends,
             false,
             &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
+            &carina_core::shutdown::testing::cleanup_section(),
         )
         .await
         .unwrap_err();
@@ -484,6 +522,7 @@ mod tests {
             &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
             None,
             false,
+            &carina_core::shutdown::testing::cleanup_section(),
         )
         .await
         .unwrap();
@@ -497,7 +536,10 @@ mod tests {
         let project = carina_core::paths::ResolvedPath::new(tmp.path()).unwrap();
         let destination = tmp.path().join("new.json");
         local_backend_for_test(destination.clone())
-            .write_state(&state_with("same-file", 2))
+            .write_state(
+                &state_with("same-file", 2),
+                &carina_core::shutdown::testing::cleanup_section(),
+            )
             .await
             .unwrap();
         std::os::unix::fs::symlink("new.json", tmp.path().join("old.json")).unwrap();
@@ -510,6 +552,7 @@ mod tests {
             &project,
             Some(&local_config(Path::new("new.json"))),
             true,
+            &carina_core::shutdown::testing::cleanup_section(),
         )
         .await;
 
@@ -539,7 +582,10 @@ mod tests {
             .unwrap();
         let src_path = base.join(LocalBackend::DEFAULT_STATE_FILE);
         local_backend_for_test(src_path.clone())
-            .write_state(&state_with("lin-x", 2))
+            .write_state(
+                &state_with("lin-x", 2),
+                &carina_core::shutdown::testing::cleanup_section(),
+            )
             .await
             .unwrap();
 
@@ -566,6 +612,7 @@ mod tests {
             &carina_core::paths::ResolvedPath::new(base).unwrap(),
             Some(&cfg),
             false,
+            &carina_core::shutdown::testing::cleanup_section(),
         )
         .await
         .unwrap();
@@ -593,6 +640,7 @@ mod tests {
             &carina_core::paths::ResolvedPath::new(base).unwrap(),
             Some(&cfg),
             false,
+            &carina_core::shutdown::testing::cleanup_section(),
         )
         .await
         .unwrap();
@@ -615,7 +663,10 @@ mod tests {
             .save(&carina_core::paths::ResolvedPath::new(base).unwrap())
             .unwrap();
         local_backend_for_test(base.join(LocalBackend::DEFAULT_STATE_FILE))
-            .write_state(&state_with("lin-z", 1))
+            .write_state(
+                &state_with("lin-z", 1),
+                &carina_core::shutdown::testing::cleanup_section(),
+            )
             .await
             .unwrap();
         let dst_path = base.join("moved.state.json");
@@ -639,6 +690,7 @@ mod tests {
             &carina_core::paths::ResolvedPath::new(base).unwrap(),
             Some(&cfg),
             false,
+            &carina_core::shutdown::testing::cleanup_section(),
         )
         .await
         .unwrap();
@@ -661,6 +713,7 @@ mod tests {
             &carina_core::paths::ResolvedPath::new(base).unwrap(),
             Some(&cfg),
             false,
+            &carina_core::shutdown::testing::cleanup_section(),
         )
         .await
         .unwrap();

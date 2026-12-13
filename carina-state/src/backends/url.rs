@@ -617,7 +617,10 @@ mod native_file_non_utf8_tests {
             .unwrap();
         let mut state = StateFile::new();
         state.increment_serial();
-        backend.write_state(&state).await.unwrap();
+        backend
+            .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
 
         let loaded = load_state_from_url(&url).await.unwrap();
         assert_eq!(
@@ -639,7 +642,10 @@ mod native_file_non_utf8_tests {
         let backend = crate::backends::LocalBackend::from_location(location).unwrap();
         let mut state = StateFile::new();
         state.increment_serial();
-        backend.write_state(&state).await.unwrap();
+        backend
+            .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
 
         let loaded = backend.read_state().await.unwrap().unwrap();
         assert_eq!(

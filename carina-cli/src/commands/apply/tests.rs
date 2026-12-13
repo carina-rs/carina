@@ -1986,7 +1986,7 @@ async fn saved_configuration_decode_failure_returns_command_error_without_panick
         true,
         NonZeroUsize::new(1).unwrap(),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-        carina_core::shutdown::ShutdownToken::running(),
+        carina_core::shutdown::testing::shutdown_channel().1,
     )
     .await
     .expect_err("a malformed saved configuration is a command error");
@@ -2075,7 +2075,7 @@ async fn saved_plan_rejects_invalid_source_root_relative_composition_paths_as_co
             false,
             NonZeroUsize::new(1).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            carina_core::shutdown::ShutdownToken::running(),
+            carina_core::shutdown::testing::shutdown_channel().1,
         )
         .await
         .expect_err("an invalid saved composition path must reject the plan");
@@ -2256,7 +2256,10 @@ async fn saved_plan_apply_reports_provider_load_error_before_artifact_mismatch()
         .save(&carina_core::paths::ResolvedPath::new(project.path()).unwrap())
         .unwrap();
     let backend = crate::commands::local_backend_for_test(state_path);
-    let held_lock = backend.acquire_lock("test").await.unwrap();
+    let held_lock = backend
+        .acquire_lock("test", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     assert!(lock_path.exists(), "fixture must hold the state lock");
 
     let error = run_apply_from_plan(
@@ -2267,7 +2270,7 @@ async fn saved_plan_apply_reports_provider_load_error_before_artifact_mismatch()
         true,
         NonZeroUsize::new(1).unwrap(),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-        ShutdownToken::running(),
+        carina_core::shutdown::testing::shutdown_channel().1,
     )
     .await
     .expect_err("the failed provider load must abort saved-plan apply");
@@ -2346,7 +2349,10 @@ async fn saved_plan_helper_releases_passed_lock_when_provider_load_hard_fails() 
     let lock_path = state_path.with_extension("lock");
     let backend: Arc<dyn StateBackend> =
         Arc::from(crate::commands::local_backend_for_test(state_path));
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     assert!(lock_path.exists(), "fixture must hold the lock");
 
     let error = run_apply_from_plan_locked(
@@ -2532,7 +2538,7 @@ async fn apply_verifies_backend_before_loading_bootstrap_provider_upstreams() {
         false,
         NonZeroUsize::new(1).unwrap(),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-        ShutdownToken::running(),
+        carina_core::shutdown::testing::shutdown_channel().1,
         &cli_observer_factory,
     )
     .await
@@ -5384,7 +5390,7 @@ async fn apply_reports_heartbeat_lock_loss_instead_of_user_interrupt() {
         )
         .expect("fixture must validate");
     let observer_factory = fixture.observer_factory();
-    let lock = LockInfo::for_test_with_timeout("apply", Duration::from_millis(15));
+    let lock = carina_state::HeldLock::for_test_with_timeout("apply", Duration::from_millis(15));
     let backend = fixture.lock_loss_backend_handle();
 
     let apply = run_apply_locked_canonical(
@@ -5484,7 +5490,7 @@ async fn saved_plan_apply_does_not_save_or_release_after_heartbeat_lock_loss() {
     let plan_file = record_with_builtin_mock_schemas(contents);
     let observer_factory = fixture.observer_factory();
     let backend = fixture.lock_loss_backend_handle();
-    let lock = LockInfo::for_test_with_timeout("apply", Duration::from_millis(15));
+    let lock = carina_state::HeldLock::for_test_with_timeout("apply", Duration::from_millis(15));
 
     let apply = run_apply_from_plan_locked(
         fixture.runtime(),
@@ -7302,25 +7308,39 @@ impl StateBackend for BootstrapWriteFailureBackend {
         Ok(None)
     }
 
-    async fn write_state(&self, _state: &StateFile) -> carina_state::BackendResult<()> {
+    async fn write_state(
+        &self,
+        _state: &StateFile,
+        _section: &carina_core::shutdown::CleanupSection,
+    ) -> carina_state::BackendResult<()> {
         Err(carina_state::BackendError::Configuration(
             "seed write failed".to_string(),
         ))
     }
 
-    async fn acquire_lock(&self, _operation: &str) -> carina_state::BackendResult<LockInfo> {
+    async fn acquire_lock(
+        &self,
+        _operation: &str,
+        _section: carina_core::shutdown::CleanupSection,
+    ) -> carina_state::BackendResult<carina_state::HeldLock> {
         Err(carina_state::BackendError::Configuration(
             "lock is not used by bootstrap fixture".to_string(),
         ))
     }
 
-    async fn release_lock(&self, _lock: &LockInfo) -> carina_state::BackendResult<()> {
+    async fn release_lock(
+        &self,
+        _lock: &carina_state::HeldLock,
+    ) -> carina_state::BackendResult<()> {
         Err(carina_state::BackendError::Configuration(
             "lock is not used by bootstrap fixture".to_string(),
         ))
     }
 
-    async fn renew_lock(&self, _lock: &LockInfo) -> carina_state::BackendResult<LockInfo> {
+    async fn renew_lock(
+        &self,
+        _lock: &carina_state::HeldLock,
+    ) -> carina_state::BackendResult<carina_state::HeldLock> {
         Err(carina_state::BackendError::Configuration(
             "lock is not used by bootstrap fixture".to_string(),
         ))
@@ -7329,7 +7349,7 @@ impl StateBackend for BootstrapWriteFailureBackend {
     async fn write_state_locked(
         &self,
         _state: &StateFile,
-        _lock: &LockInfo,
+        _lock: &carina_state::HeldLock,
     ) -> carina_state::BackendResult<()> {
         Err(carina_state::BackendError::Configuration(
             "locked write is not used by bootstrap fixture".to_string(),
@@ -10851,7 +10871,7 @@ mod saved_plan_version_tests {
             false,
             std::num::NonZeroUsize::new(8).unwrap(),
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            carina_core::shutdown::ShutdownToken::running(),
+            carina_core::shutdown::testing::shutdown_channel().1,
         )
         .await
         .unwrap_err();
@@ -10936,7 +10956,7 @@ mod saved_plan_version_tests {
             false,
             std::num::NonZeroUsize::new(8).unwrap(),
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            carina_core::shutdown::ShutdownToken::running(),
+            carina_core::shutdown::testing::shutdown_channel().1,
         )
         .await;
 
@@ -10995,7 +11015,7 @@ mod saved_plan_version_tests {
             false,
             std::num::NonZeroUsize::new(8).unwrap(),
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            carina_core::shutdown::ShutdownToken::running(),
+            carina_core::shutdown::testing::shutdown_channel().1,
         )
         .await;
 
@@ -11081,7 +11101,7 @@ mod saved_plan_version_tests {
             false,
             std::num::NonZeroUsize::new(8).unwrap(),
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            carina_core::shutdown::ShutdownToken::running(),
+            carina_core::shutdown::testing::shutdown_channel().1,
         )
         .await;
 
@@ -11259,7 +11279,7 @@ mod saved_plan_version_tests {
             false,
             std::num::NonZeroUsize::new(8).unwrap(),
             &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            carina_core::shutdown::ShutdownToken::running(),
+            carina_core::shutdown::testing::shutdown_channel().1,
         )
         .await;
 
@@ -11770,7 +11790,10 @@ async fn auto_create_backend_bucket_does_not_require_provider_schema() {
     else {
         panic!("an undeclared bucket with auto-create enabled must obtain creation authority")
     };
-    auto_create.create().await.unwrap();
+    auto_create
+        .create(&carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests
@@ -11807,7 +11830,12 @@ async fn auto_create_backend_bucket_is_outside_provider_input_admission() {
         StorageReadiness::Provisionable(bootstrap) => bootstrap,
         StorageReadiness::Unavailable(error) => panic!("S3 storage must be provisionable: {error}"),
     };
-    bootstrap.auto_create().unwrap().create().await.unwrap();
+    bootstrap
+        .auto_create()
+        .unwrap()
+        .create(&carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     let requests = requests.lock().unwrap();
     assert_eq!(requests.iter().filter(|r| r.method == "PUT").count(), 2);
     assert!(requests.iter().any(|r| r.uri.contains("publicAccessBlock")));

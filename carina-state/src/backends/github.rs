@@ -2005,10 +2005,18 @@ impl StateBackend for GitHubBackend {
         })
         .await
     }
-    async fn write_state(&self, state: &StateFile) -> BackendResult<()> {
+    async fn write_state(
+        &self,
+        state: &StateFile,
+        _section: &carina_core::shutdown::CleanupSection,
+    ) -> BackendResult<()> {
         self.write_with_budget(state, None, None).await
     }
-    async fn acquire_lock(&self, operation_name: &str) -> BackendResult<LockInfo> {
+    async fn acquire_lock(
+        &self,
+        operation_name: &str,
+        section: carina_core::shutdown::CleanupSection,
+    ) -> BackendResult<crate::HeldLock> {
         let operation = Operation::new(None, OPERATION_BUDGET);
         bounded(&operation, async {
             let _gate = self.mutations.lock().await;
@@ -2044,33 +2052,40 @@ impl StateBackend for GitHubBackend {
             Ok(lock)
         })
         .await
+        .map(|info| crate::HeldLock::new(info, section))
     }
-    async fn release_lock(&self, lock: &LockInfo) -> BackendResult<()> {
+    async fn release_lock(&self, lock: &crate::HeldLock) -> BackendResult<()> {
         self.release_with_budget(lock.id(), ReleaseKind::Release, None)
             .await
     }
-    async fn renew_lock(&self, lock: &LockInfo) -> BackendResult<LockInfo> {
+    async fn renew_lock(&self, lock: &crate::HeldLock) -> BackendResult<crate::HeldLock> {
         let operation = Operation::new(None, OPERATION_BUDGET);
         bounded(&operation, async {
             let _gate = self.mutations.lock().await;
             self.renew(lock, &operation).await
         })
         .await
+        .map(|info| lock.with_info(info))
     }
-    async fn write_state_locked(&self, state: &StateFile, lock: &LockInfo) -> BackendResult<()> {
+    async fn write_state_locked(
+        &self,
+        state: &StateFile,
+        lock: &crate::HeldLock,
+    ) -> BackendResult<()> {
         self.write_with_budget(state, Some(lock), None).await
     }
     async fn write_state_for_cleanup(
         &self,
         state: &StateFile,
         permit: &crate::CleanupPermit<'_>,
+        _section: &carina_core::shutdown::CleanupSection,
     ) -> BackendResult<()> {
         self.write_with_budget(state, None, Some(permit)).await
     }
     async fn write_state_locked_for_cleanup(
         &self,
         state: &StateFile,
-        lock: &LockInfo,
+        lock: &crate::HeldLock,
         permit: &crate::CleanupPermit<'_>,
     ) -> BackendResult<()> {
         self.write_with_budget(state, Some(lock), Some(permit))
@@ -2078,7 +2093,7 @@ impl StateBackend for GitHubBackend {
     }
     async fn release_lock_for_cleanup(
         &self,
-        lock: &LockInfo,
+        lock: &crate::HeldLock,
         permit: &crate::CleanupPermit<'_>,
     ) -> BackendResult<()> {
         self.release_with_budget(lock.id(), ReleaseKind::Release, Some(permit))

@@ -8,7 +8,8 @@
 //! ```
 
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use std::io::Write;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -138,7 +139,8 @@ pub trait ShutdownEvents: Send + 'static {
 
 /// Process-exit capability held by the supervisor, never by the command.
 pub trait ExitProcess: Send + Sync + 'static {
-    fn exit(&self, code: i32);
+    /// Write the final diagnostic to `messages` inside the same exit claim as process exit.
+    fn exit(&self, code: i32, message: &str, messages: &mut dyn Write);
 }
 
 /// Result of supervising a command.
@@ -150,9 +152,39 @@ pub enum Supervised<T> {
 /// The event that made the shutdown supervisor request process exit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShutdownExitReason {
+    NoCleanupInProgress,
     CleanupCompleted,
     ThirdSignal,
     DeadlineExpired,
+}
+
+/// An outstanding obligation to finish state or external-resource cleanup.
+///
+/// Only [`ShutdownToken::enter_cleanup_section`] can mint this value. Keep it
+/// alive from before the first write or lock acquisition through final release.
+#[derive(Debug)]
+pub struct CleanupSection {
+    state: Arc<Mutex<CleanupSections>>,
+}
+
+#[derive(Debug, Default)]
+struct CleanupSections {
+    active: usize,
+    exit_decided: bool,
+}
+
+/// No supervisor registry can accept a new cleanup obligation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("cleanup requires supervision before an exit decision")]
+pub struct CleanupRefused;
+
+impl Drop for CleanupSection {
+    fn drop(&mut self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active -= 1;
+    }
 }
 
 /// Read-only shutdown state passed through command and executor APIs.
@@ -166,6 +198,7 @@ pub struct ShutdownToken {
     cleanup_priority: CancellationToken,
     cleanup_started: Arc<OnceLock<tokio::time::Instant>>,
     cleanup_budget: Arc<PublishedCleanupBudget>,
+    cleanup_sections: Option<Arc<Mutex<CleanupSections>>>,
     #[cfg(any(test, feature = "test-shutdown"))]
     test_channel_identity: Arc<()>,
 }
@@ -187,6 +220,7 @@ struct ShutdownTrigger {
     cleanup_priority: CancellationToken,
     cleanup_started: Arc<OnceLock<tokio::time::Instant>>,
     cleanup_budget: Arc<PublishedCleanupBudget>,
+    cleanup_sections: Arc<Mutex<CleanupSections>>,
 }
 
 fn shutdown_channel() -> (ShutdownTrigger, ShutdownToken) {
@@ -194,18 +228,21 @@ fn shutdown_channel() -> (ShutdownTrigger, ShutdownToken) {
     let cleanup_priority = CancellationToken::new();
     let cleanup_started = Arc::new(OnceLock::new());
     let cleanup_budget = Arc::new(PublishedCleanupBudget::default());
+    let cleanup_sections = Arc::new(Mutex::new(CleanupSections::default()));
     (
         ShutdownTrigger {
             graceful: graceful.clone(),
             cleanup_priority: cleanup_priority.clone(),
             cleanup_started: Arc::clone(&cleanup_started),
             cleanup_budget: Arc::clone(&cleanup_budget),
+            cleanup_sections: Arc::clone(&cleanup_sections),
         },
         ShutdownToken {
             graceful,
             cleanup_priority,
             cleanup_started,
             cleanup_budget,
+            cleanup_sections: Some(cleanup_sections),
             #[cfg(any(test, feature = "test-shutdown"))]
             test_channel_identity: Arc::new(()),
         },
@@ -213,6 +250,34 @@ fn shutdown_channel() -> (ShutdownTrigger, ShutdownToken) {
 }
 
 impl ShutdownTrigger {
+    fn decide_exit_without_cleanup(&self) -> bool {
+        let mut sections = self
+            .cleanup_sections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if sections.active == 0 {
+            sections.exit_decided = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn exit<X: ExitProcess, T>(
+        &self,
+        exit: &X,
+        reason: ShutdownExitReason,
+        message: &str,
+        messages: &mut dyn Write,
+    ) -> Supervised<T> {
+        self.cleanup_sections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .exit_decided = true;
+        exit.exit(130, message, messages);
+        Supervised::ExitRequested(reason)
+    }
+
     fn request_graceful_shutdown(&self) {
         self.graceful.cancel();
     }
@@ -227,12 +292,38 @@ impl ShutdownTrigger {
 }
 
 impl ShutdownToken {
-    /// Construct a token that can never be cancelled.
+    /// Construct an uncancellable token without command supervision.
     ///
     /// This is useful to callers that need to invoke a cancellable API outside
-    /// command supervision without exposing a write capability.
+    /// command supervision. This token and its children cannot enter cleanup
+    /// sections and cannot authorize supervised writes.
     pub fn running() -> Self {
-        shutdown_channel().1
+        Self {
+            graceful: CancellationToken::new(),
+            cleanup_priority: CancellationToken::new(),
+            cleanup_started: Arc::new(OnceLock::new()),
+            cleanup_budget: Arc::new(PublishedCleanupBudget::default()),
+            cleanup_sections: None,
+            #[cfg(any(test, feature = "test-shutdown"))]
+            test_channel_identity: Arc::new(()),
+        }
+    }
+
+    /// Hold cleanup responsibility until the returned section is dropped.
+    ///
+    /// Registration and the supervisor's no-cleanup exit decision use the same
+    /// mutex, so a section cannot start after exit has been decided.
+    /// Unsupervised tokens, including [`Self::running`], refuse registration.
+    pub fn enter_cleanup_section(&self) -> Result<CleanupSection, CleanupRefused> {
+        let registry = self.cleanup_sections.as_ref().ok_or(CleanupRefused)?;
+        let mut sections = registry.lock().unwrap_or_else(PoisonError::into_inner);
+        if sections.exit_decided {
+            return Err(CleanupRefused);
+        }
+        sections.active += 1;
+        Ok(CleanupSection {
+            state: Arc::clone(registry),
+        })
     }
 
     /// Derive a token that observes this command's shutdown phases and also
@@ -248,6 +339,7 @@ impl ShutdownToken {
                 cleanup_priority: self.cleanup_priority.clone(),
                 cleanup_started: Arc::clone(&self.cleanup_started),
                 cleanup_budget: Arc::clone(&self.cleanup_budget),
+                cleanup_sections: self.cleanup_sections.clone(),
                 #[cfg(any(test, feature = "test-shutdown"))]
                 test_channel_identity: Arc::clone(&self.test_channel_identity),
             },
@@ -355,6 +447,15 @@ impl CleanupWait<'_> {
     }
 }
 
+// Command output stays on its original task, including non-Send cleanup guards.
+// Cleanup completion is acknowledged only after that task has dropped it.
+#[derive(Clone, Default)]
+struct CommandCompletion {
+    finished: CancellationToken,
+    discard_output: CancellationToken,
+    output_discarded: CancellationToken,
+}
+
 /// Run a command while retaining sole ownership of shutdown escalation and
 /// process exit.
 ///
@@ -362,7 +463,7 @@ impl CleanupWait<'_> {
 /// signal-driven exit path exists outside this ownership boundary.
 pub async fn supervise_shutdown_events<E, X, F, Fut, T>(
     command: F,
-    mut events: E,
+    events: E,
     exit: X,
 ) -> Supervised<T>
 where
@@ -371,91 +472,202 @@ where
     F: FnOnce(ShutdownToken) -> Fut,
     Fut: Future<Output = T>,
 {
+    supervise_shutdown_events_using_writer(command, events, exit, std::io::stderr()).await
+}
+
+async fn supervise_shutdown_events_using_writer<E, X, F, Fut, T, W>(
+    command: F,
+    events: E,
+    exit: X,
+    messages: W,
+) -> Supervised<T>
+where
+    W: Write + Send + 'static,
+    E: ShutdownEvents,
+    X: ExitProcess,
+    F: FnOnce(ShutdownToken) -> Fut,
+    Fut: Future<Output = T>,
+{
     let (trigger, token) = shutdown_channel();
     let command = command(token);
     tokio::pin!(command);
+    let completion = CommandCompletion::default();
+    // JoinSet aborts the listener if supervision itself is dropped. Neither the
+    // command nor its output needs to be Send or 'static.
+    let mut supervisor = tokio::task::JoinSet::new();
+    supervisor.spawn(supervise_signals(
+        events,
+        trigger,
+        exit,
+        completion.clone(),
+        messages,
+    ));
+    let (output, outcome) = tokio::select! {
+        biased;
+        output = &mut command => {
+            let mut output = Some(output);
+            completion.finished.cancel();
+            let outcome = tokio::select! {
+                biased;
+                _ = completion.discard_output.cancelled() => {
+                    drop(output.take());
+                    completion.output_discarded.cancel();
+                    supervisor.join_next().await
+                }
+                outcome = supervisor.join_next() => outcome,
+            };
+            (output, outcome)
+        }
+        outcome = supervisor.join_next() => (None, outcome),
+    };
+    match outcome
+        .expect("shutdown supervisor task")
+        .expect("shutdown supervisor panicked")
+    {
+        Supervised::Completed(()) => {
+            Supervised::Completed(output.expect("completed command output"))
+        }
+        Supervised::ExitRequested(reason) => Supervised::ExitRequested(reason),
+    }
+}
 
+async fn supervise_signals<E: ShutdownEvents, X: ExitProcess, W: Write + Send>(
+    mut events: E,
+    trigger: ShutdownTrigger,
+    exit: X,
+    completion: CommandCompletion,
+    mut messages: W,
+) -> Supervised<()> {
+    let command = completion.finished.cancelled();
+    tokio::pin!(command);
     let first = tokio::select! {
-        output = &mut command => return Supervised::Completed(output),
+        biased;
+        _ = &mut command => return Supervised::Completed(()),
         signal = events.recv() => signal,
     };
     let Some(first) = first else {
-        return finish_after_event_stream_ended(&mut command, &mut events, &trigger, &exit).await;
+        return finish_after_event_stream_ended(
+            &completion,
+            &mut events,
+            &trigger,
+            &exit,
+            &mut messages,
+        )
+        .await;
     };
-    log_received_signal(first);
-    eprintln!("Interrupted! Cleaning up before exit...");
+    if trigger.decide_exit_without_cleanup() {
+        return trigger.exit(
+            &exit,
+            ShutdownExitReason::NoCleanupInProgress,
+            "\nInterrupted; no cleanup in progress, exiting.",
+            &mut messages,
+        );
+    }
+    log_received_signal(&mut messages, first);
+    write_shutdown_message(
+        &mut messages,
+        format_args!("Interrupted! Cleaning up before exit..."),
+    );
     trigger.request_graceful_shutdown();
 
     let second = tokio::select! {
-        output = &mut command => return Supervised::Completed(output),
+        biased;
+        _ = &mut command => return Supervised::Completed(()),
         signal = events.recv() => signal,
     };
     let Some(second) = second else {
-        return finish_after_event_stream_ended(&mut command, &mut events, &trigger, &exit).await;
+        return finish_after_event_stream_ended(
+            &completion,
+            &mut events,
+            &trigger,
+            &exit,
+            &mut messages,
+        )
+        .await;
     };
-    log_received_signal(second);
-    eprintln!("Prioritizing state and lock cleanup; abandoning in-flight operations...");
+    log_received_signal(&mut messages, second);
+    write_shutdown_message(
+        &mut messages,
+        format_args!("Prioritizing state and lock cleanup; abandoning in-flight operations..."),
+    );
     trigger.prioritize_cleanup();
 
-    finish_cleanup_before_exit(&mut command, &mut events, true, &trigger, &exit).await
+    finish_cleanup_before_exit(
+        &completion,
+        &mut events,
+        true,
+        &trigger,
+        &exit,
+        &mut messages,
+    )
+    .await
 }
 
-async fn finish_after_event_stream_ended<E, X, Fut, T>(
-    command: &mut std::pin::Pin<&mut Fut>,
+async fn finish_after_event_stream_ended<E, X, W>(
+    completion: &CommandCompletion,
     events: &mut E,
     trigger: &ShutdownTrigger,
     exit: &X,
-) -> Supervised<T>
+    messages: &mut W,
+) -> Supervised<()>
 where
     E: ShutdownEvents,
     X: ExitProcess,
-    Fut: Future<Output = T>,
+    W: Write + Send,
 {
-    eprintln!("Shutdown event stream ended; prioritizing cleanup with a bounded deadline.");
+    write_shutdown_message(
+        messages,
+        format_args!("Shutdown event stream ended; prioritizing cleanup with a bounded deadline."),
+    );
     trigger.prioritize_cleanup();
-    finish_cleanup_before_exit(command, events, false, trigger, exit).await
+    finish_cleanup_before_exit(completion, events, false, trigger, exit, messages).await
 }
 
-async fn finish_cleanup_before_exit<E, X, Fut, T>(
-    command: &mut std::pin::Pin<&mut Fut>,
+async fn finish_cleanup_before_exit<E, X, W>(
+    completion: &CommandCompletion,
     events: &mut E,
     mut events_open: bool,
     trigger: &ShutdownTrigger,
     exit: &X,
-) -> Supervised<T>
+    messages: &mut W,
+) -> Supervised<()>
 where
     E: ShutdownEvents,
     X: ExitProcess,
-    Fut: Future<Output = T>,
+    W: Write + Send,
 {
     let started = trigger
         .cleanup_started
         .get()
         .expect("cleanup priority start");
     let mut budget = trigger.cleanup_budget.current();
-    eprintln!("{}", cleanup_wait_message(budget));
+    write_shutdown_message(messages, format_args!("{}", cleanup_wait_message(budget)));
     let cleanup_deadline = tokio::time::sleep_until(*started + budget.total());
     tokio::pin!(cleanup_deadline);
     let mut awaiting_publication = true;
+    let mut awaiting_output = true;
+    // Only makes the current-thread test
+    // `completed_cleanup_wins_when_a_third_signal_is_already_pending` deterministic.
+    // Production polls the command on the block_on thread.
+    tokio::task::yield_now().await;
 
     loop {
         tokio::select! {
             biased;
-            // Harvest a completed command before considering a simultaneously
-            // pending third signal. A genuinely pending command still yields
-            // immediately to that signal in the next arm.
-            output = &mut *command => {
-                drop(output);
-                eprintln!("Cancellation cleanup complete; exiting.");
-                exit.exit(130);
-                return Supervised::ExitRequested(ShutdownExitReason::CleanupCompleted);
+            // Harvest completed cleanup before a simultaneously pending third
+            // signal. The command task drops its output, so even a non-Send or
+            // synchronously blocking destructor cannot block signal handling.
+            _ = completion.output_discarded.cancelled() => {
+                return trigger.exit(exit, ShutdownExitReason::CleanupCompleted, "Cancellation cleanup complete; exiting.", messages);
+            }
+            _ = completion.finished.cancelled(), if awaiting_output => {
+                awaiting_output = false;
+                completion.discard_output.cancel();
             }
             signal = events.recv(), if events_open => {
                 if let Some(third) = signal {
-                    log_received_signal(third);
-                    eprintln!("Force exit after third shutdown signal.");
-                    exit.exit(130);
-                    return Supervised::ExitRequested(ShutdownExitReason::ThirdSignal);
+                    log_received_signal(messages, third);
+                    return trigger.exit(exit, ShutdownExitReason::ThirdSignal, "Force exit after third shutdown signal.", messages);
                 }
                 events_open = false;
             }
@@ -465,7 +677,7 @@ where
                 if latest != budget {
                     budget = latest;
                     cleanup_deadline.as_mut().reset(*started + budget.total());
-                    eprintln!("{}", cleanup_wait_message(budget));
+                    write_shutdown_message(messages, format_args!("{}", cleanup_wait_message(budget)));
                 }
             }
             _ = &mut cleanup_deadline => {
@@ -476,19 +688,22 @@ where
                     cleanup_deadline.as_mut().reset(*started + budget.total());
                     continue;
                 }
-                eprintln!(
-                    "Cleanup deadline expired after {}; exiting.",
-                    duration_for_log(budget.total())
-                );
-                exit.exit(130);
-                return Supervised::ExitRequested(ShutdownExitReason::DeadlineExpired);
+                let message = format!("Cleanup deadline expired after {}; exiting.", duration_for_log(budget.total()));
+                return trigger.exit(exit, ShutdownExitReason::DeadlineExpired, &message, messages);
             }
         }
     }
 }
 
-fn log_received_signal(signal: ShutdownSignal) {
-    eprintln!("\nReceived shutdown signal: {signal:?}.");
+fn log_received_signal(messages: &mut impl Write, signal: ShutdownSignal) {
+    write_shutdown_message(
+        messages,
+        format_args!("\nReceived shutdown signal: {signal:?}."),
+    );
+}
+
+fn write_shutdown_message(messages: &mut impl Write, message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(messages, "{message}");
 }
 
 fn cleanup_wait_message(budget: CleanupBudget) -> String {
@@ -517,7 +732,7 @@ pub fn duration_for_log(duration: Duration) -> String {
 /// Shutdown write access compiled only for tests of command/executor behavior.
 #[cfg(any(test, feature = "test-shutdown"))]
 pub mod testing {
-    use super::{ShutdownToken, ShutdownTrigger};
+    use super::{CleanupSection, ShutdownToken, ShutdownTrigger};
 
     #[derive(Clone, Debug)]
     pub struct TestShutdownTrigger(ShutdownTrigger);
@@ -525,6 +740,14 @@ pub mod testing {
     pub fn shutdown_channel() -> (TestShutdownTrigger, ShutdownToken) {
         let (trigger, token) = super::shutdown_channel();
         (TestShutdownTrigger(trigger), token)
+    }
+
+    /// Mint a cleanup section for tests that do not run a supervisor.
+    pub fn cleanup_section() -> CleanupSection {
+        super::shutdown_channel()
+            .1
+            .enter_cleanup_section()
+            .expect("test cleanup registry accepts registration")
     }
 
     /// Wait for cleanup-priority mode to be requested in shutdown tests.
@@ -552,6 +775,394 @@ pub mod testing {
 mod tests {
     use super::testing::cleanup_priority_requested;
     use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn running_tokens_cannot_enter_cleanup_sections() {
+        let token = ShutdownToken::running();
+        assert!(matches!(token.enter_cleanup_section(), Err(CleanupRefused)));
+        assert!(matches!(
+            token.clone().enter_cleanup_section(),
+            Err(CleanupRefused)
+        ));
+        let (_, child) = token.with_graceful_shutdown_trigger();
+        assert!(matches!(child.enter_cleanup_section(), Err(CleanupRefused)));
+    }
+
+    #[test]
+    fn cleanup_section_drop_recovers_poisoned_registry() {
+        let (trigger, token) = shutdown_channel();
+        let section = token.enter_cleanup_section().unwrap();
+        let registry = Arc::clone(token.cleanup_sections.as_ref().unwrap());
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = registry.lock().unwrap_or_else(PoisonError::into_inner);
+                panic!("poison the cleanup registry");
+            })
+            .join()
+            .is_err()
+        );
+
+        let dropped = std::panic::catch_unwind(|| drop(section));
+        assert!(
+            dropped.is_ok(),
+            "cleanup Drop must recover a poisoned mutex"
+        );
+        drop(token.enter_cleanup_section().unwrap());
+        assert!(trigger.decide_exit_without_cleanup());
+        let (exit, calls) = recording_exit();
+        let outcome: Supervised<()> = trigger.exit(
+            &exit,
+            ShutdownExitReason::NoCleanupInProgress,
+            "test exit",
+            &mut std::io::sink(),
+        );
+        assert!(matches!(outcome, Supervised::ExitRequested(_)));
+        assert_eq!(
+            *calls.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![130]
+        );
+    }
+
+    struct BrokenPipeMessages(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Write for BrokenPipeMessages {
+        fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_broken_message_sink_still_exits_without_cleanup() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(ShutdownSignal::Terminate).unwrap();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (exit, calls) = recording_exit();
+        let outcome = supervise_shutdown_events_using_writer(
+            |_| std::future::pending::<()>(),
+            ChannelEvents(rx),
+            exit,
+            BrokenPipeMessages(Arc::clone(&attempts)),
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            Supervised::ExitRequested(ShutdownExitReason::NoCleanupInProgress)
+        ));
+        assert_eq!(*calls.lock().unwrap(), vec![130]);
+        assert!(attempts.load(Ordering::SeqCst) > 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_broken_message_sink_keeps_cleanup_escalation() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..3 {
+            tx.send(ShutdownSignal::Terminate).unwrap();
+        }
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (exit, calls) = recording_exit();
+        let outcome = supervise_shutdown_events_using_writer(
+            |shutdown| {
+                let section = shutdown.enter_cleanup_section().unwrap();
+                async move {
+                    let _section = section;
+                    std::future::pending::<()>().await
+                }
+            },
+            ChannelEvents(rx),
+            exit,
+            BrokenPipeMessages(Arc::clone(&attempts)),
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            Supervised::ExitRequested(ShutdownExitReason::ThirdSignal)
+        ));
+        assert_eq!(*calls.lock().unwrap(), vec![130]);
+        assert!(attempts.load(Ordering::SeqCst) >= 5);
+    }
+
+    struct ChannelEvents(tokio::sync::mpsc::UnboundedReceiver<ShutdownSignal>);
+
+    impl ShutdownEvents for ChannelEvents {
+        async fn recv(&mut self) -> Option<ShutdownSignal> {
+            self.0.recv().await
+        }
+    }
+
+    struct RecordingExit {
+        calls: Arc<Mutex<Vec<i32>>>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl ExitProcess for RecordingExit {
+        fn exit(&self, code: i32, message: &str, messages: &mut dyn Write) {
+            let _ = writeln!(messages, "{message}");
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(code);
+            self.release.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn recording_exit() -> (RecordingExit, Arc<Mutex<Vec<i32>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        (
+            RecordingExit {
+                calls: Arc::clone(&calls),
+                release: Arc::new(AtomicBool::new(false)),
+            },
+            calls,
+        )
+    }
+
+    #[tokio::test]
+    async fn first_signal_without_cleanup_requests_immediate_exit() {
+        for signal in [ShutdownSignal::Interrupt, ShutdownSignal::Terminate] {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (exit, calls) = recording_exit();
+            tx.send(signal).unwrap();
+            let outcome = supervise_shutdown_events(
+                |shutdown| async move { shutdown.cancelled().await },
+                ChannelEvents(rx),
+                exit,
+            )
+            .await;
+            assert_eq!(
+                *calls.lock().unwrap_or_else(PoisonError::into_inner),
+                vec![130]
+            );
+            let Supervised::ExitRequested(reason) = outcome else {
+                panic!("a command without cleanup must exit on its first signal");
+            };
+            assert_eq!(reason, ShutdownExitReason::NoCleanupInProgress);
+        }
+    }
+
+    #[tokio::test]
+    async fn first_signal_with_cleanup_section_preserves_graceful_completion() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (exit, calls) = recording_exit();
+        tx.send(ShutdownSignal::Terminate).unwrap();
+        let outcome = supervise_shutdown_events(
+            |shutdown| {
+                let (_, child) = shutdown.with_graceful_shutdown_trigger();
+                let section = child.enter_cleanup_section().unwrap();
+                async move {
+                    shutdown.cancelled().await;
+                    assert_eq!(shutdown.phase(), ShutdownPhase::Graceful);
+                    drop(section);
+                    42
+                }
+            },
+            ChannelEvents(rx),
+            exit,
+        )
+        .await;
+        assert!(matches!(outcome, Supervised::Completed(42)));
+        assert!(
+            calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_section_is_refused_after_no_cleanup_exit_decision() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (exit, _) = recording_exit();
+        let saved = Arc::new(Mutex::new(None));
+        let saved_token = Arc::clone(&saved);
+        tx.send(ShutdownSignal::Terminate).unwrap();
+        supervise_shutdown_events(
+            move |shutdown| {
+                *saved_token.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(shutdown.clone());
+                async move { shutdown.cancelled().await }
+            },
+            ChannelEvents(rx),
+            exit,
+        )
+        .await;
+        let token = saved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap();
+        assert!(token.enter_cleanup_section().is_err());
+        let (_, child) = token.with_graceful_shutdown_trigger();
+        assert!(child.enter_cleanup_section().is_err());
+    }
+
+    #[tokio::test]
+    async fn cleanup_completion_drops_command_output_before_exit() {
+        struct ReturnedCleanup {
+            _section: CleanupSection,
+            cleaned: Arc<AtomicBool>,
+            _local: std::rc::Rc<()>,
+        }
+        impl Drop for ReturnedCleanup {
+            fn drop(&mut self) {
+                self.cleaned.store(true, Ordering::SeqCst);
+            }
+        }
+        struct ObserveExit {
+            cleaned: Arc<AtomicBool>,
+            observations: Arc<Mutex<Vec<(i32, bool)>>>,
+        }
+        impl ExitProcess for ObserveExit {
+            fn exit(&self, code: i32, message: &str, messages: &mut dyn Write) {
+                let _ = writeln!(messages, "{message}");
+                self.observations
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((code, self.cleaned.load(Ordering::SeqCst)));
+            }
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let exit = ObserveExit {
+            cleaned: cleaned.clone(),
+            observations: observations.clone(),
+        };
+        tx.send(ShutdownSignal::Interrupt).unwrap();
+        tx.send(ShutdownSignal::Terminate).unwrap();
+        let outcome = supervise_shutdown_events(
+            |shutdown| {
+                let section = shutdown.enter_cleanup_section().unwrap();
+                async move {
+                    cleanup_priority_requested(&shutdown).await;
+                    ReturnedCleanup {
+                        _section: section,
+                        cleaned,
+                        _local: std::rc::Rc::new(()),
+                    }
+                }
+            },
+            ChannelEvents(rx),
+            exit,
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            Supervised::ExitRequested(ShutdownExitReason::CleanupCompleted)
+        ));
+        assert_eq!(
+            *observations.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![(130, true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_cleanup_section_restores_immediate_exit() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (exit, calls) = recording_exit();
+        tx.send(ShutdownSignal::Terminate).unwrap();
+        let outcome = supervise_shutdown_events(
+            |shutdown| {
+                let first = shutdown.enter_cleanup_section().unwrap();
+                let (_, child) = shutdown.with_graceful_shutdown_trigger();
+                let second = child.enter_cleanup_section().unwrap();
+                drop(first);
+                drop(second);
+                async move { shutdown.cancelled().await }
+            },
+            ChannelEvents(rx),
+            exit,
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            Supervised::ExitRequested(ShutdownExitReason::NoCleanupInProgress)
+        ));
+        assert_eq!(
+            *calls.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![130]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synchronous_command_block_does_not_hide_shutdown_signal() {
+        assert_synchronous_block_is_supervised(false, 1, ShutdownExitReason::NoCleanupInProgress)
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synchronous_command_block_does_not_hide_cleanup_deadline() {
+        assert_synchronous_block_is_supervised(true, 2, ShutdownExitReason::DeadlineExpired).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synchronous_command_block_does_not_hide_third_signal() {
+        assert_synchronous_block_is_supervised(true, 3, ShutdownExitReason::ThirdSignal).await;
+    }
+
+    async fn assert_synchronous_block_is_supervised(
+        holds_cleanup: bool,
+        signal_count: usize,
+        expected: ShutdownExitReason,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (exit, calls) = recording_exit();
+        let release = Arc::clone(&exit.release);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            // wall-clock-ok: hang guard for readiness from the deliberately blocked command on another thread.
+            ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            for _ in 0..signal_count {
+                tx.send(ShutdownSignal::Terminate).unwrap();
+            }
+            // Keep the stream open until the blocked command has returned.
+            // wall-clock-ok: hang guard for command release by the exit fake on another thread.
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        let outcome = supervise_shutdown_events(
+            |shutdown| {
+                let section = holds_cleanup.then(|| shutdown.enter_cleanup_section().unwrap());
+                shutdown
+                    .publish_cleanup_budget(CleanupBudget::new(
+                        Duration::from_millis(50),
+                        Duration::from_millis(100),
+                    ))
+                    .unwrap();
+                async move {
+                    let _section = section;
+                    tokio::task::block_in_place(|| {
+                        ready_tx.send(()).unwrap();
+                        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                        while !release.load(Ordering::SeqCst) {
+                            // wall-clock-ok: hang guard for a deliberately synchronous command; exit must release it.
+                            if std::time::Instant::now() >= deadline {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        ready_tx.send(()).unwrap();
+                    });
+                }
+            },
+            ChannelEvents(rx),
+            exit,
+        )
+        .await;
+        sender.join().unwrap();
+        assert_eq!(
+            *calls.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![130]
+        );
+        let Supervised::ExitRequested(reason) = outcome else {
+            panic!("synchronous work must remain supervised");
+        };
+        assert_eq!(reason, expected);
+    }
 
     #[test]
     fn per_backend_cleanup_limits_and_publication_are_validated() {
@@ -603,7 +1214,8 @@ mod tests {
         }
         struct Exit;
         impl ExitProcess for Exit {
-            fn exit(&self, code: i32) {
+            fn exit(&self, code: i32, message: &str, messages: &mut dyn Write) {
+                let _ = writeln!(messages, "{message}");
                 assert_eq!(code, 130);
             }
         }
@@ -631,10 +1243,18 @@ mod tests {
                 }
                 std::future::pending::<()>().await;
             };
-            tokio::pin!(command);
-            let result =
-                finish_cleanup_before_exit(&mut command, &mut NoEvents, true, &trigger, &Exit)
-                    .await;
+            let mut publisher = tokio::task::JoinSet::new();
+            publisher.spawn(command);
+            let completion = CommandCompletion::default();
+            let result = finish_cleanup_before_exit(
+                &completion,
+                &mut NoEvents,
+                true,
+                &trigger,
+                &Exit,
+                &mut std::io::stderr(),
+            )
+            .await;
             assert!(matches!(
                 result,
                 Supervised::ExitRequested(ShutdownExitReason::DeadlineExpired)

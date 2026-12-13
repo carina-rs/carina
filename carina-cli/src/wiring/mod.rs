@@ -3739,6 +3739,14 @@ where
         let grants = grant_inputs.get()?;
         let mut cache_notices = Vec::new();
         let factory_result = tokio::task::block_in_place(|| {
+            if let Some(dir) = &runtime.hooks().provider_load_handshake_dir {
+                let _ = std::fs::write(dir.join("ready"), b"");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                // wall-clock-ok: bounded synchronous stand-in for provider compilation in child-process tests.
+                while !dir.join("proceed").exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
             tokio::runtime::Handle::current().block_on(installed.load_with(
                 runtime.user_dirs(),
                 grants,

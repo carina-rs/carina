@@ -6,7 +6,7 @@ use carina_state::{PublishedBackend, SaveFailureKind};
 use std::future::Future;
 use std::path::Path;
 
-use super::lock_heartbeat::{StateLock, StateLockRef};
+use super::lock_heartbeat::{StateLock, StateLockMode, StateLockRef};
 
 /// Project identity carried through state flushing and lock release.
 #[derive(Clone, Copy)]
@@ -67,7 +67,7 @@ pub(crate) async fn release_lock_after_execute(
 ) -> Result<(), AppError> {
     let backend = context.backend;
     let shutdown = backend.shutdown();
-    let StateLockRef::Held(lock) = lock else {
+    let StateLockMode::Held(lock) = lock.mode() else {
         return Ok(());
     };
     let release = async {
@@ -402,7 +402,7 @@ mod tests {
                 let backend = Arc::new(backend);
                 let (trigger, shutdown) = shutdown_channel();
                 let published = PublishedBackend::for_test(backend.clone(), &shutdown);
-                let lock = LockInfo::for_test("apply");
+                let lock = carina_state::HeldLock::for_test("apply");
                 let mut state = StateFile::new();
                 trigger.prioritize_cleanup();
                 let start = tokio::time::Instant::now();
@@ -431,9 +431,12 @@ mod tests {
                     backend.operations.lock().unwrap().last(),
                     Some(&"cleanup state PUT")
                 );
-                release_lock_after_execute(context, StateLockRef::Held(&lock))
-                    .await
-                    .unwrap();
+                release_lock_after_execute(
+                    context,
+                    crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
+                )
+                .await
+                .unwrap();
                 assert!(!backend.lock_held.load(Ordering::SeqCst));
             });
     }
@@ -441,7 +444,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn slow_bounded_cleanup_operations_finish_inside_the_hard_deadline() {
         let backend = Arc::new(LatencyBackend::new(Duration::from_millis(250)));
-        let lock = LockInfo::for_test("apply");
+        let lock = carina_state::HeldLock::for_test("apply");
         let mut state = StateFile::new();
         let (trigger, shutdown) = shutdown_channel();
         let published = PublishedBackend::for_test(backend.clone(), &shutdown);
@@ -464,7 +467,7 @@ mod tests {
             assert!(matches!(result, Err(AppError::Interrupted)));
             release_lock_after_execute(
                 FinalizationContext::new(&published, Path::new(".")),
-                StateLockRef::Held(&lock),
+                crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
             )
             .await
             .unwrap();
@@ -492,7 +495,7 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_millis(250),
         ));
-        let lock = LockInfo::for_test("destroy");
+        let lock = carina_state::HeldLock::for_test("destroy");
         let mut state = StateFile::new();
         let (trigger, shutdown) = shutdown_channel();
         let published = PublishedBackend::for_test(backend.clone(), &shutdown);
@@ -515,7 +518,7 @@ mod tests {
             assert!(matches!(result, Err(AppError::Interrupted)));
             release_lock_after_execute(
                 FinalizationContext::new(&published, Path::new(".")),
-                StateLockRef::Held(&lock),
+                crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
             )
             .await
             .unwrap();
@@ -546,7 +549,7 @@ mod tests {
             backend.cleanup_budget =
                 CleanupBudget::new(Duration::from_millis(400), Duration::from_secs(2));
             let backend = Arc::new(backend);
-            let lock = LockInfo::for_test("apply");
+            let lock = carina_state::HeldLock::for_test("apply");
             let mut state = StateFile::new();
             let (trigger, shutdown) = shutdown_channel();
             let published = PublishedBackend::for_test(backend.clone(), &shutdown);
@@ -596,7 +599,7 @@ mod tests {
             let backend = Arc::new(backend);
             let (trigger, shutdown) = shutdown_channel();
             let published = PublishedBackend::for_test(backend.clone(), &shutdown);
-            let lock = LockInfo::for_test("apply");
+            let lock = carina_state::HeldLock::for_test("apply");
             let mut state = StateFile::new();
             trigger.prioritize_cleanup();
             let start = tokio::time::Instant::now();
@@ -616,7 +619,7 @@ mod tests {
             assert!(matches!(result, Err(AppError::Interrupted)));
             release_lock_after_execute(
                 FinalizationContext::new(&published, Path::new(".")),
-                StateLockRef::Held(&lock),
+                crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
             )
             .await
             .unwrap();
@@ -677,26 +680,40 @@ mod tests {
             Ok(None)
         }
 
-        async fn write_state(&self, _state: &StateFile) -> BackendResult<()> {
+        async fn write_state(
+            &self,
+            _state: &StateFile,
+            _section: &carina_core::shutdown::CleanupSection,
+        ) -> BackendResult<()> {
             panic!("normal state write must not serve cancellation cleanup")
         }
 
-        async fn acquire_lock(&self, operation: &str) -> BackendResult<LockInfo> {
-            Ok(LockInfo::for_test(operation))
+        async fn acquire_lock(
+            &self,
+            operation: &str,
+            section: carina_core::shutdown::CleanupSection,
+        ) -> BackendResult<carina_state::HeldLock> {
+            Ok(carina_state::HeldLock::for_test_with_section(
+                LockInfo::for_test(operation),
+                section,
+            ))
         }
 
-        async fn release_lock(&self, _lock: &LockInfo) -> BackendResult<()> {
+        async fn release_lock(&self, _lock: &carina_state::HeldLock) -> BackendResult<()> {
             panic!("normal lock release must not serve cancellation cleanup")
         }
 
-        async fn renew_lock(&self, _lock: &LockInfo) -> BackendResult<LockInfo> {
+        async fn renew_lock(
+            &self,
+            _lock: &carina_state::HeldLock,
+        ) -> BackendResult<carina_state::HeldLock> {
             panic!("normal lock renewal must not serve cancellation cleanup")
         }
 
         async fn write_state_locked(
             &self,
             _state: &StateFile,
-            _lock: &LockInfo,
+            _lock: &carina_state::HeldLock,
         ) -> BackendResult<()> {
             panic!("normal locked write must not serve cancellation cleanup")
         }
@@ -704,7 +721,7 @@ mod tests {
         async fn write_state_locked_for_cleanup(
             &self,
             _state: &StateFile,
-            lock: &LockInfo,
+            lock: &carina_state::HeldLock,
             _permit: &carina_state::CleanupPermit<'_>,
         ) -> BackendResult<()> {
             self.operation("cleanup lock GET", self.state_operation_latency)
@@ -724,7 +741,7 @@ mod tests {
 
         async fn release_lock_for_cleanup(
             &self,
-            _lock: &LockInfo,
+            _lock: &carina_state::HeldLock,
             _permit: &carina_state::CleanupPermit<'_>,
         ) -> BackendResult<()> {
             self.operation("cleanup release GET", self.release_operation_latency)

@@ -6,20 +6,20 @@ use carina_state::{BackendError, LockedStateWriter, StateBackend, StateFile};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::commands::shared::lock_heartbeat::LockingDisabled;
+use crate::commands::shared::lock_heartbeat::UnlockedStateLock;
 use crate::error::AppError;
 
 /// State-write capability used only while effect execution is still running.
 ///
 /// The locked arm can only be obtained from the heartbeat guard, which makes
 /// the heartbeat and incremental saves share one serialized lock owner. The
-/// unlocked arm carries the explicit `--lock=false` witness.
+/// unlocked arm retains the cleanup section registered at `--lock=false`.
 #[derive(Clone)]
 pub(crate) enum MidRunStateWriter {
     Locked(LockedStateWriter),
     Unlocked {
         backend: Arc<dyn StateBackend>,
-        _disabled: LockingDisabled,
+        section: Arc<carina_core::shutdown::CleanupSection>,
     },
 }
 
@@ -28,27 +28,30 @@ impl MidRunStateWriter {
         Self::Locked(writer)
     }
 
-    pub(crate) fn unlocked(backend: Arc<dyn StateBackend>, disabled: LockingDisabled) -> Self {
+    pub(crate) fn unlocked(backend: Arc<dyn StateBackend>, unlocked: &UnlockedStateLock) -> Self {
         Self::Unlocked {
             backend,
-            _disabled: disabled,
+            section: unlocked.section_handle(),
         }
     }
 
     #[cfg(test)]
     fn unlocked_for_test(backend: Arc<dyn StateBackend>) -> Self {
-        Self::unlocked(backend, LockingDisabled::for_test())
+        Self::Unlocked {
+            backend,
+            section: Arc::new(carina_core::shutdown::testing::cleanup_section()),
+        }
     }
 
     pub(crate) async fn write_state(&self, state: &mut StateFile) -> Result<(), AppError> {
         match self {
             Self::Locked(writer) => writer.write_state(state).await.map_err(AppError::Backend),
-            Self::Unlocked {
-                backend,
-                _disabled: _,
-            } => {
+            Self::Unlocked { backend, section } => {
                 state.increment_serial();
-                backend.write_state(state).await.map_err(AppError::Backend)
+                backend
+                    .write_state(state, section.as_ref())
+                    .await
+                    .map_err(AppError::Backend)
             }
         }
     }
@@ -295,7 +298,11 @@ mod tests {
             Ok(None)
         }
 
-        async fn write_state(&self, state: &StateFile) -> BackendResult<()> {
+        async fn write_state(
+            &self,
+            state: &StateFile,
+            _section: &carina_core::shutdown::CleanupSection,
+        ) -> BackendResult<()> {
             let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
             if self.lose_lock.load(Ordering::SeqCst) {
                 self.write_completed.notify_one();
@@ -323,24 +330,35 @@ mod tests {
             Ok(())
         }
 
-        async fn acquire_lock(&self, operation: &str) -> BackendResult<LockInfo> {
-            Ok(LockInfo::for_test(operation))
+        async fn acquire_lock(
+            &self,
+            operation: &str,
+            section: carina_core::shutdown::CleanupSection,
+        ) -> BackendResult<carina_state::HeldLock> {
+            Ok(carina_state::HeldLock::for_test_with_section(
+                LockInfo::for_test(operation),
+                section,
+            ))
         }
 
-        async fn release_lock(&self, _lock: &LockInfo) -> BackendResult<()> {
+        async fn release_lock(&self, _lock: &carina_state::HeldLock) -> BackendResult<()> {
             Ok(())
         }
 
-        async fn renew_lock(&self, lock: &LockInfo) -> BackendResult<LockInfo> {
+        async fn renew_lock(
+            &self,
+            lock: &carina_state::HeldLock,
+        ) -> BackendResult<carina_state::HeldLock> {
             Ok(lock.renewed_for_test())
         }
 
         async fn write_state_locked(
             &self,
             state: &StateFile,
-            _lock: &LockInfo,
+            _lock: &carina_state::HeldLock,
         ) -> BackendResult<()> {
-            self.write_state(state).await
+            self.write_state(state, &carina_core::shutdown::testing::cleanup_section())
+                .await
         }
 
         async fn force_unlock(&self, _lock_id: &str) -> BackendResult<()> {
@@ -397,7 +415,8 @@ mod tests {
         let mut final_state = final_base.into_state();
         final_state.insert_export_json_for_test("checkpoint", serde_json::json!(99));
         let lock = StateLock::disabled_for_test();
-        let super::super::lock_heartbeat::StateLockRef::Disabled(disabled) = lock.as_ref() else {
+        let super::super::lock_heartbeat::StateLockMode::Disabled(disabled) = lock.as_ref().mode()
+        else {
             unreachable!()
         };
         save_state_unlocked(backend.as_ref(), disabled, &mut final_state)
@@ -424,7 +443,8 @@ mod tests {
         let mut final_state = final_base.into_state();
         final_state.insert_export_json_for_test("checkpoint", serde_json::json!(99));
         let lock = StateLock::disabled_for_test();
-        let super::super::lock_heartbeat::StateLockRef::Disabled(disabled) = lock.as_ref() else {
+        let super::super::lock_heartbeat::StateLockMode::Disabled(disabled) = lock.as_ref().mode()
+        else {
             unreachable!()
         };
         save_state_unlocked(backend.as_ref(), disabled, &mut final_state)

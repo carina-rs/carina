@@ -347,7 +347,11 @@ impl StateBackend for LocalBackend {
         Ok(Some(RawState::new(bytes, &state_location)))
     }
 
-    async fn write_state(&self, state: &StateFile) -> BackendResult<()> {
+    async fn write_state(
+        &self,
+        state: &StateFile,
+        _section: &carina_core::shutdown::CleanupSection,
+    ) -> BackendResult<()> {
         let state = state.clone();
         let state_path = self.state_path.clone();
         let state_write = Arc::clone(&self.state_write);
@@ -401,8 +405,12 @@ impl StateBackend for LocalBackend {
         .map_err(|error| BackendError::Io(format!("Local state write task failed: {error}")))?
     }
 
-    async fn acquire_lock(&self, operation: &str) -> BackendResult<LockInfo> {
-        let lock = LockInfo::new(operation);
+    async fn acquire_lock(
+        &self,
+        operation: &str,
+        section: carina_core::shutdown::CleanupSection,
+    ) -> BackendResult<crate::HeldLock> {
+        let lock = crate::HeldLock::new(LockInfo::new(operation), section);
         let content = serde_json::to_string_pretty(&lock)
             .map_err(|e| BackendError::Serialization(format!("Failed to serialize lock: {}", e)))?;
         loop {
@@ -510,7 +518,7 @@ impl StateBackend for LocalBackend {
         }
     }
 
-    async fn renew_lock(&self, lock: &LockInfo) -> BackendResult<LockInfo> {
+    async fn renew_lock(&self, lock: &crate::HeldLock) -> BackendResult<crate::HeldLock> {
         // Read the current lock file and verify it still belongs to us
         let content = match self.lock_path.read_to_string_async().await {
             Ok(content) => content,
@@ -567,7 +575,11 @@ impl StateBackend for LocalBackend {
         Ok(renewed)
     }
 
-    async fn write_state_locked(&self, state: &StateFile, lock: &LockInfo) -> BackendResult<()> {
+    async fn write_state_locked(
+        &self,
+        state: &StateFile,
+        lock: &crate::HeldLock,
+    ) -> BackendResult<()> {
         // Verify the lock is still held by us before writing state
         let content = match self.lock_path.read_to_string_async().await {
             Ok(c) => c,
@@ -595,10 +607,10 @@ impl StateBackend for LocalBackend {
             )));
         }
 
-        self.write_state(state).await
+        self.write_state(state, lock.cleanup_section()).await
     }
 
-    async fn release_lock(&self, lock: &LockInfo) -> BackendResult<()> {
+    async fn release_lock(&self, lock: &crate::HeldLock) -> BackendResult<()> {
         let content = match self.lock_path.read_to_string_async().await {
             Ok(c) => c,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -668,6 +680,8 @@ impl StateBackend for LocalBackend {
 
 #[cfg(test)]
 mod tests {
+    use carina_core::shutdown::testing::cleanup_section;
+
     use super::*;
     use crate::state::ResourceState;
     use carina_core::resource::{ConcreteValue, NoPlaceholder, Value};
@@ -734,10 +748,12 @@ mod tests {
                 }
 
                 // wall-clock-ok: real filesystem lock retries need a hang guard for symlink leaves.
-                let result =
-                    tokio::time::timeout(Duration::from_secs(2), backend.acquire_lock("apply"))
-                        .await
-                        .expect("a symlink leaf must fail promptly");
+                let result = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    backend.acquire_lock("apply", cleanup_section()),
+                )
+                .await
+                .expect("a symlink leaf must fail promptly");
 
                 assert_eq!(std::fs::read(&state_path).unwrap(), original);
                 let error = result.expect_err("a symlink leaf must reject lock acquisition");
@@ -777,8 +793,11 @@ mod tests {
                 alias.display().to_string()
             );
 
-            let lock = aliased.acquire_lock("apply").await.unwrap();
-            let competing = direct.acquire_lock("destroy").await;
+            let lock = aliased
+                .acquire_lock("apply", cleanup_section())
+                .await
+                .unwrap();
+            let competing = direct.acquire_lock("destroy", cleanup_section()).await;
             assert!(
                 matches!(competing, Err(BackendError::Locked { .. })),
                 "the same state file must have one lock: {competing:?}"
@@ -793,9 +812,12 @@ mod tests {
             assert!(!dir.path().join("alias.lock.recover").exists());
             drop(claim);
 
-            let lock = direct.acquire_lock("destroy").await.unwrap();
+            let lock = direct
+                .acquire_lock("destroy", cleanup_section())
+                .await
+                .unwrap();
             assert!(matches!(
-                aliased.acquire_lock("apply").await,
+                aliased.acquire_lock("apply", cleanup_section()).await,
                 Err(BackendError::Locked { .. })
             ));
             aliased.release_lock(&lock).await.unwrap();
@@ -815,7 +837,10 @@ mod tests {
         // Write state
         let mut state_file = StateFile::new();
         state_file.increment_serial();
-        backend.write_state(&state_file).await.unwrap();
+        backend
+            .write_state(&state_file, &cleanup_section())
+            .await
+            .unwrap();
 
         // Read back
         let read_state = backend.read_state().await.unwrap();
@@ -834,7 +859,10 @@ mod tests {
         let backend = LocalBackend::with_path(state_path.clone());
         let mut state_file = StateFile::new();
         state_file.increment_serial();
-        backend.write_state(&state_file).await.unwrap();
+        backend
+            .write_state(&state_file, &cleanup_section())
+            .await
+            .unwrap();
         let bytes = std::fs::read(&state_path).unwrap();
         assert_eq!(
             bytes.last().copied(),
@@ -853,7 +881,7 @@ mod tests {
         let state = StateFile::from_unchecked_resources_for_test(vec![resource.clone(), resource]);
 
         let error = backend
-            .write_state(&state)
+            .write_state(&state, &cleanup_section())
             .await
             .expect_err("duplicate identity must be rejected before serialization");
 
@@ -874,18 +902,24 @@ mod tests {
         let backend = LocalBackend::with_path(state_path);
 
         // Acquire lock
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", cleanup_section())
+            .await
+            .unwrap();
         assert_eq!(lock.operation(), "apply");
 
         // Try to acquire again - should fail
-        let result = backend.acquire_lock("plan").await;
+        let result = backend.acquire_lock("plan", cleanup_section()).await;
         assert!(result.is_err());
 
         // Release lock
         backend.release_lock(&lock).await.unwrap();
 
         // Now can acquire again
-        let lock2 = backend.acquire_lock("destroy").await.unwrap();
+        let lock2 = backend
+            .acquire_lock("destroy", cleanup_section())
+            .await
+            .unwrap();
         assert_eq!(lock2.operation(), "destroy");
         backend.release_lock(&lock2).await.unwrap();
     }
@@ -904,7 +938,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let runtime = tokio::runtime::Runtime::new().unwrap();
                     barrier.wait();
-                    runtime.block_on(backend.acquire_lock("apply"))
+                    runtime.block_on(backend.acquire_lock("apply", cleanup_section()))
                 })
             })
             .collect();
@@ -947,7 +981,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let runtime = tokio::runtime::Runtime::new().unwrap();
                     barrier.wait();
-                    runtime.block_on(backend.acquire_lock("apply"))
+                    runtime.block_on(backend.acquire_lock("apply", cleanup_section()))
                 })
             })
             .collect();
@@ -987,7 +1021,10 @@ mod tests {
         )
         .unwrap();
 
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", cleanup_section())
+            .await
+            .unwrap();
         backend.release_lock(&lock).await.unwrap();
     }
 
@@ -1054,7 +1091,10 @@ mod tests {
         // Write state
         let mut state_file = StateFile::new();
         state_file.increment_serial();
-        backend.write_state(&state_file).await.unwrap();
+        backend
+            .write_state(&state_file, &cleanup_section())
+            .await
+            .unwrap();
 
         // Verify the state file contains valid JSON (not partial/corrupt)
         let content = std::fs::read_to_string(&state_path).unwrap();
@@ -1077,11 +1117,17 @@ mod tests {
         // Write initial state
         let mut state_file = StateFile::new();
         state_file.increment_serial();
-        backend.write_state(&state_file).await.unwrap();
+        backend
+            .write_state(&state_file, &cleanup_section())
+            .await
+            .unwrap();
 
         // Overwrite with new state
         state_file.increment_serial();
-        backend.write_state(&state_file).await.unwrap();
+        backend
+            .write_state(&state_file, &cleanup_section())
+            .await
+            .unwrap();
 
         // Verify the file contains the updated state (not corrupted)
         let content = std::fs::read_to_string(&state_path).unwrap();
@@ -1112,7 +1158,10 @@ mod tests {
         std::fs::create_dir(&state_path).unwrap();
         let backend = LocalBackend::with_path(state_path.clone());
 
-        let error = backend.write_state(&StateFile::new()).await.unwrap_err();
+        let error = backend
+            .write_state(&StateFile::new(), &cleanup_section())
+            .await
+            .unwrap_err();
 
         assert!(matches!(error, BackendError::Io(_)));
         assert!(
@@ -1160,11 +1209,14 @@ mod tests {
 
         let older_write = {
             let backend = Arc::clone(&backend);
-            tokio::spawn(async move { backend.write_state(&older).await })
+            tokio::spawn(async move { backend.write_state(&older, &cleanup_section()).await })
         };
         older_started_rx.await.unwrap();
 
-        backend.write_state(&newer).await.unwrap();
+        backend
+            .write_state(&newer, &cleanup_section())
+            .await
+            .unwrap();
         {
             let (released, wake) = &*release_older;
             *released.lock().unwrap() = true;
@@ -1188,11 +1240,11 @@ mod tests {
         higher.increment_serial();
 
         LocalBackend::with_path(state_path.clone())
-            .write_state(&higher)
+            .write_state(&higher, &cleanup_section())
             .await
             .unwrap();
         LocalBackend::with_path(state_path.clone())
-            .write_state(&lower)
+            .write_state(&lower, &cleanup_section())
             .await
             .unwrap();
 
@@ -1211,7 +1263,10 @@ mod tests {
         let state_path = dir.path().join("test.state.json");
         let backend = LocalBackend::with_path(state_path);
 
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", cleanup_section())
+            .await
+            .unwrap();
         let renewed = backend.renew_lock(&lock).await.unwrap();
 
         assert_eq!(renewed.id(), lock.id());
@@ -1228,7 +1283,10 @@ mod tests {
         let state_path = dir.path().join("test.state.json");
         let backend = LocalBackend::with_path(state_path.clone());
 
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", cleanup_section())
+            .await
+            .unwrap();
 
         // Simulate another process stealing the lock by overwriting the lock file
         let thief_lock = LockInfo::new("destroy");
@@ -1245,7 +1303,10 @@ mod tests {
         let state_path = dir.path().join("test.state.json");
         let backend = LocalBackend::with_path(state_path.clone());
 
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", cleanup_section())
+            .await
+            .unwrap();
         std::fs::remove_file(state_path.with_extension("lock")).unwrap();
 
         let result = backend.renew_lock(&lock).await;
@@ -1258,7 +1319,10 @@ mod tests {
         let state_path = dir.path().join("test.state.json");
         let backend = LocalBackend::with_path(state_path.clone());
 
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", cleanup_section())
+            .await
+            .unwrap();
 
         let mut state_file = StateFile::new();
         state_file.increment_serial();
@@ -1279,7 +1343,10 @@ mod tests {
         let state_path = dir.path().join("test.state.json");
         let backend = LocalBackend::with_path(state_path.clone());
 
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", cleanup_section())
+            .await
+            .unwrap();
 
         // Simulate another process stealing the lock
         let thief_lock = LockInfo::new("destroy");
@@ -1298,7 +1365,10 @@ mod tests {
         let state_path = dir.path().join("test.state.json");
         let backend = LocalBackend::with_path(state_path.clone());
 
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", cleanup_section())
+            .await
+            .unwrap();
 
         // Remove the lock file to simulate expiration + deletion
         std::fs::remove_file(state_path.with_extension("lock")).unwrap();
@@ -1348,14 +1418,17 @@ mod tests {
                 notify.notify_one();
             }
         }));
-        let lock = backend.acquire_lock("apply").await.unwrap();
+        let lock = backend
+            .acquire_lock("apply", cleanup_section())
+            .await
+            .unwrap();
         // An active recovery claim keeps acquire pending; an ordinary held lock
         // alone returns Locked rather than entering the retry sleep.
         backend
             .recovery_path()
             .atomic_replace(&serde_json::to_vec(&LockInfo::for_test("recover")).unwrap())
             .unwrap();
-        let acquire = backend.acquire_lock("plan");
+        let acquire = backend.acquire_lock("plan", cleanup_section());
         tokio::pin!(acquire);
         let concurrent = tokio::spawn(async move {
             entered.notified().await;
@@ -1454,9 +1527,12 @@ mod tests {
         backend.read_hook = Some(Arc::new(move || read_hook.block()));
         let mut state = StateFile::new();
         state.increment_serial();
-        concurrent_task_finishes_while_io_is_pending(backend.write_state(&state), write_gate)
-            .await
-            .unwrap();
+        concurrent_task_finishes_while_io_is_pending(
+            backend.write_state(&state, &cleanup_section()),
+            write_gate,
+        )
+        .await
+        .unwrap();
         let read = concurrent_task_finishes_while_io_is_pending(backend.read_state(), read_gate)
             .await
             .unwrap()

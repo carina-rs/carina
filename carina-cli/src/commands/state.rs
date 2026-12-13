@@ -38,10 +38,12 @@ use carina_core::shutdown::{
     CleanupInterrupted, LoopShutdownPhase, LoopStep, ShutdownPhase, ShutdownToken,
 };
 use carina_core::value::RenderedKey;
+#[cfg(test)]
+use carina_state::LockInfo;
 use carina_state::lock::format_lock_expiry;
 use carina_state::{
     BackendConfig as StateBackendConfig, BackendError, BackendSelection, DeposedKey, LoadedOrphans,
-    LockInfo, ResourceState, RowBasis, StateBackend, StateFile, StateUrl, load_state_from_url,
+    ResourceState, RowBasis, StateBackend, StateFile, StateUrl, load_state_from_url,
 };
 
 use super::{
@@ -50,7 +52,7 @@ use super::{
 };
 use crate::commands::plan::{ReadOnlyProviderInputs, load_and_resolve_read_only_provider_configs};
 use crate::commands::shared::finalize::{FinalizationContext, release_lock_after_execute};
-use crate::commands::shared::lock_heartbeat::{StateLock, StateLockRef};
+use crate::commands::shared::lock_heartbeat::{StateLock, StateLockMode, StateLockRef};
 use crate::commands::shared::progress::{
     ProgressBackend, ProgressSink, RefreshPhase, emit_newline_on_interrupt,
 };
@@ -543,13 +545,13 @@ pub async fn run_state_forget(
         .await
         .map_err(AppError::Backend)?;
 
+    let section = cancel.enter_cleanup_section()?;
     println!("{}", "Acquiring state lock...".cyan(color_mode));
     let lock = backend
-        .acquire_lock("state forget")
+        .acquire_lock("state forget", section)
         .await
         .map_err(|error| map_lock_error(error, path))?;
     println!("  {} Lock acquired", "✓".green(color_mode));
-
     let reader = tokio::io::BufReader::new(tokio::io::stdin());
     let operation = run_state_forget_locked(
         runtime,
@@ -562,9 +564,10 @@ pub async fn run_state_forget(
         cancel.clone(),
     )
     .await;
+    let state_lock = StateLock::Held(lock);
     let release = release_lock_after_execute(
         FinalizationContext::new(&backend, path),
-        StateLockRef::Held(&lock),
+        state_lock.as_ref(),
     )
     .await;
     if release.is_ok() {
@@ -578,7 +581,7 @@ pub async fn run_state_forget(
 async fn run_state_forget_locked<R>(
     runtime: &crate::runtime::CommandRuntime,
     backend: &dyn StateBackend,
-    lock: &LockInfo,
+    lock: &carina_state::HeldLock,
     address: &StateBlockAddress,
     project_dir: &Path,
     auto_approve: bool,
@@ -1562,15 +1565,17 @@ pub async fn run_state_refresh(
         .await
         .map_err(AppError::Backend)?;
 
+    let section = cancel.enter_cleanup_section()?;
+
     // Acquire lock (unless --lock=false)
     let state_lock = if lock {
         println!("{}", "Acquiring state lock...".cyan(color_mode));
         let li = backend
-            .acquire_lock("refresh")
+            .acquire_lock("refresh", section)
             .await
             .map_err(|error| map_lock_error(error, path))?;
         println!("  {} Lock acquired", "✓".green(color_mode));
-        StateLock::held(li)
+        StateLock::Held(li)
     } else {
         println!(
             "{}",
@@ -1578,7 +1583,7 @@ pub async fn run_state_refresh(
                 .yellow(color_mode)
                 .bold(color_mode)
         );
-        StateLock::disabled_by_cli_flag()
+        StateLock::disabled_by_cli_flag(section)
     };
 
     let op_result = run_state_refresh_locked(
@@ -2123,11 +2128,11 @@ pub(crate) async fn run_state_refresh_locked(
     };
 
     // Save state (with or without lock validation)
-    match lock {
-        StateLockRef::Held(lock) => {
+    match lock.mode() {
+        StateLockMode::Held(lock) => {
             crate::commands::apply::save_state_locked(backend, lock, &mut state).await?
         }
-        StateLockRef::Disabled(disabled) => {
+        StateLockMode::Disabled(disabled) => {
             crate::commands::apply::save_state_unlocked(backend, disabled, &mut state).await?
         }
     }
@@ -3197,28 +3202,46 @@ mod tests {
                 .map(Some)
         }
 
-        async fn write_state(&self, _state: &StateFile) -> carina_state::BackendResult<()> {
+        async fn write_state(
+            &self,
+            _state: &StateFile,
+            _section: &carina_core::shutdown::CleanupSection,
+        ) -> carina_state::BackendResult<()> {
             Ok(())
         }
 
-        async fn acquire_lock(&self, operation: &str) -> carina_state::BackendResult<LockInfo> {
-            Ok(LockInfo::for_test(operation))
+        async fn acquire_lock(
+            &self,
+            operation: &str,
+            section: carina_core::shutdown::CleanupSection,
+        ) -> carina_state::BackendResult<carina_state::HeldLock> {
+            Ok(carina_state::HeldLock::for_test_with_section(
+                LockInfo::for_test(operation),
+                section,
+            ))
         }
 
-        async fn release_lock(&self, _lock: &LockInfo) -> carina_state::BackendResult<()> {
+        async fn release_lock(
+            &self,
+            _lock: &carina_state::HeldLock,
+        ) -> carina_state::BackendResult<()> {
             Ok(())
         }
 
-        async fn renew_lock(&self, lock: &LockInfo) -> carina_state::BackendResult<LockInfo> {
+        async fn renew_lock(
+            &self,
+            lock: &carina_state::HeldLock,
+        ) -> carina_state::BackendResult<carina_state::HeldLock> {
             Ok(lock.renewed_for_test())
         }
 
         async fn write_state_locked(
             &self,
             state: &StateFile,
-            _lock: &LockInfo,
+            _lock: &carina_state::HeldLock,
         ) -> carina_state::BackendResult<()> {
-            self.write_state(state).await
+            self.write_state(state, &carina_core::shutdown::testing::cleanup_section())
+                .await
         }
 
         async fn force_unlock(&self, _lock_id: &str) -> carina_state::BackendResult<()> {
@@ -4553,7 +4576,7 @@ mod tests {
             true,
             fixture.config_path(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            ShutdownToken::running(),
+            carina_core::shutdown::testing::shutdown_channel().1,
         )
         .await
         .expect("outcome-unknown row may be forgotten");
@@ -4574,7 +4597,7 @@ mod tests {
             true,
             fixture.config_path(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            ShutdownToken::running(),
+            carina_core::shutdown::testing::shutdown_channel().1,
         )
         .await
         .expect("the outcome-unknown current instance may be forgotten");
@@ -4617,7 +4640,7 @@ mod tests {
             true,
             fixture.config_path(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            ShutdownToken::running(),
+            carina_core::shutdown::testing::shutdown_channel().1,
         )
         .await
         .expect_err("ordinary rows cannot be forgotten");
@@ -4636,7 +4659,7 @@ mod tests {
         let fixture = state_forget_fixture(&outcome_unknown_state_fixture());
         let backend = fixture.backend_handle();
         let held = backend
-            .acquire_lock("apply")
+            .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
             .await
             .expect("hold fixture lock");
 
@@ -4647,7 +4670,7 @@ mod tests {
             true,
             fixture.config_path(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            ShutdownToken::running(),
+            carina_core::shutdown::testing::shutdown_channel().1,
         )
         .await
         .expect_err("held lock must reject state forget");

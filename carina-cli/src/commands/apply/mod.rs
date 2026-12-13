@@ -39,7 +39,7 @@ use carina_core::shutdown::ShutdownToken;
 use carina_core::upstream_exports::AdmittedRemoteBindings;
 use carina_core::value::RenderedKey;
 use carina_state::{
-    LockInfo, RowBasis, S3AutoCreate, S3Bootstrap, StateBackend, StateFile, StorageReadiness,
+    HeldLock, RowBasis, S3AutoCreate, S3Bootstrap, StateBackend, StateFile, StorageReadiness,
 };
 
 #[cfg(test)]
@@ -65,7 +65,8 @@ use crate::commands::shared::incremental_state_saver::{
     FinalStateBase, IncrementalStateSaver, MidRunStateWriter,
 };
 use crate::commands::shared::lock_heartbeat::{
-    HeartbeatOutcome, LockingDisabled, StateLock, StateLockRef, with_lock_heartbeat,
+    HeartbeatOutcome, StateLock, StateLockMode, StateLockPreparation, StateLockRef,
+    UnlockedStateLock, with_lock_heartbeat,
 };
 use crate::commands::shared::observer::{CliObserver, partial_read_detail_lines};
 use crate::commands::shared::progress::{
@@ -337,6 +338,7 @@ async fn create_checked_bootstrap_resource(
     comparison_provider: &ProviderRouter,
     id: ResourceId,
     context: BootstrapCreateContext<'_>,
+    preparation: &StateLockPreparation,
 ) -> Result<(), AppError> {
     crate::wiring::settle_type_checks(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
@@ -383,7 +385,7 @@ carina_state::ResourceState::from_provider_state_for_resource_and_schema(
                 )
                 .map_err(|source| AppError::from_resource_state_encoding(id.clone(), source))
                 })??;
-                        seed_protected_bootstrap_resource(backend, row)
+                        seed_protected_bootstrap_resource(backend, row, preparation)
                             .await
                             .map_err(|source| {
                                 let resource_address = format!(
@@ -452,7 +454,7 @@ carina_state::ResourceState::from_provider_state_for_resource_and_schema(
                             .map_err(AppError::from)
                             .and_then(|row| row);
                         let seed_error = match row {
-                            Ok(Some(row)) => seed_protected_bootstrap_resource(backend, row)
+                            Ok(Some(row)) => seed_protected_bootstrap_resource(backend, row, preparation)
                                 .await
                                 .err()
                                 .map(AppError::Backend),
@@ -498,6 +500,7 @@ async fn create_checked_bootstrap_resource_for_test(
     {
         parsed.resources.push(resource.clone()); // allow: direct — fixture test inspection
     }
+    let preparation = StateLockPreparation::for_test();
     create_checked_bootstrap_resource(
         color_mode,
         operation_provider,
@@ -511,6 +514,7 @@ async fn create_checked_bootstrap_resource_for_test(
             normalizer,
             schemas: &schemas,
         },
+        &preparation,
     )
     .await
 }
@@ -518,11 +522,12 @@ async fn create_checked_bootstrap_resource_for_test(
 async fn seed_protected_bootstrap_resource(
     backend: &dyn StateBackend,
     mut row: carina_state::ResourceState,
+    preparation: &StateLockPreparation,
 ) -> carina_state::BackendResult<()> {
     row.protected = true;
     let mut seed = StateFile::new();
     seed.upsert_resource(row)?;
-    backend.write_state(&seed).await
+    backend.write_state(&seed, preparation.section()).await
 }
 
 fn format_partial_state_bucket_create_warning(
@@ -1325,11 +1330,11 @@ pub(crate) async fn finalize_apply<S: Clone>(
     // secondary concern, so an export error must not prevent durable resource
     // writeback. Save the resource state first, then return the original
     // export error to the caller.
-    match input.lock {
-        StateLockRef::Held(lock) => {
+    match input.lock.mode() {
+        StateLockMode::Held(lock) => {
             save_state_locked_after_execute(input.backend, lock, &mut state, persistence).await?;
         }
-        StateLockRef::Disabled(disabled) => {
+        StateLockMode::Disabled(disabled) => {
             save_state_unlocked_after_execute(input.backend, disabled, &mut state, persistence)
                 .await?;
         }
@@ -1350,7 +1355,7 @@ pub(crate) async fn finalize_apply<S: Clone>(
 /// process during a long-running operation.
 pub(crate) async fn save_state_locked(
     backend: &dyn StateBackend,
-    lock: &LockInfo,
+    lock: &HeldLock,
     state: &mut StateFile,
 ) -> Result<(), AppError> {
     let renewed = backend.renew_lock(lock).await.map_err(AppError::Backend)?;
@@ -1363,7 +1368,7 @@ pub(crate) async fn save_state_locked(
 
 pub(crate) async fn save_state_locked_after_execute(
     backend: &dyn StateBackend,
-    lock: &LockInfo,
+    lock: &HeldLock,
     state: &mut StateFile,
     persistence: StatePersistence<'_>,
 ) -> Result<(), AppError> {
@@ -1385,16 +1390,19 @@ pub(crate) async fn save_state_locked_after_execute(
 /// writes using `write_state` (no lock check).
 pub(crate) async fn save_state_unlocked(
     backend: &dyn StateBackend,
-    _disabled: &LockingDisabled,
+    unlocked: &UnlockedStateLock,
     state: &mut StateFile,
 ) -> Result<(), AppError> {
     state.increment_serial();
-    backend.write_state(state).await.map_err(AppError::Backend)
+    backend
+        .write_state(state, unlocked.section())
+        .await
+        .map_err(AppError::Backend)
 }
 
 pub(crate) async fn save_state_unlocked_after_execute(
     backend: &dyn StateBackend,
-    disabled: &LockingDisabled,
+    disabled: &UnlockedStateLock,
     state: &mut StateFile,
     persistence: StatePersistence<'_>,
 ) -> Result<(), AppError> {
@@ -1403,7 +1411,7 @@ pub(crate) async fn save_state_unlocked_after_execute(
         StatePersistence::CancellationCleanup(backend) => {
             state.increment_serial();
             backend
-                .write_state_for_cleanup(state)
+                .write_state_for_cleanup(state, disabled.section())
                 .await
                 .map_err(AppError::Backend)
         }
@@ -1430,9 +1438,9 @@ pub(crate) async fn prune_legacy_data_source_rows_persist_if_changed(
     if state.remove_legacy_data_source_rows(data_sources) == 0 {
         return Ok(());
     }
-    match lock {
-        StateLockRef::Held(lock) => save_state_locked(backend, lock, state).await?,
-        StateLockRef::Disabled(disabled) => save_state_unlocked(backend, disabled, state).await?,
+    match lock.mode() {
+        StateLockMode::Held(lock) => save_state_locked(backend, lock, state).await?,
+        StateLockMode::Disabled(disabled) => save_state_unlocked(backend, disabled, state).await?,
     }
     Ok(())
 }
@@ -1480,9 +1488,9 @@ pub(crate) async fn persist_exports_only(
     })?;
     let resolution = materialize_exports(&values)?;
     let skipped_exports = resolution.write_into(color_mode, &mut state);
-    match lock {
-        StateLockRef::Held(lock) => save_state_locked(backend, lock, &mut state).await?,
-        StateLockRef::Disabled(disabled) => {
+    match lock.mode() {
+        StateLockMode::Held(lock) => save_state_locked(backend, lock, &mut state).await?,
+        StateLockMode::Disabled(disabled) => {
             save_state_unlocked(backend, disabled, &mut state).await?
         }
     }
@@ -1511,9 +1519,9 @@ async fn persist_directives_only(
     mut state: StateFile,
     directive_change_count: usize,
 ) -> Result<(), AppError> {
-    match lock {
-        StateLockRef::Held(lock) => save_state_locked(backend, lock, &mut state).await?,
-        StateLockRef::Disabled(disabled) => {
+    match lock.mode() {
+        StateLockMode::Held(lock) => save_state_locked(backend, lock, &mut state).await?,
+        StateLockMode::Disabled(disabled) => {
             save_state_unlocked(backend, disabled, &mut state).await?
         }
     }
@@ -1970,7 +1978,7 @@ pub async fn run_apply_with_factories_for_test(
             lock: true,
             parallelism: crate::DEFAULT_PARALLELISM,
             provider_context: &context,
-            cancel: ShutdownToken::running(),
+            cancel: carina_core::shutdown::testing::shutdown_channel().1,
             observer_factory: &cli_observer_factory,
         },
         move |runtime, providers, _| {
@@ -2052,7 +2060,7 @@ async fn run_apply_using(
         .map_err(AppError::Backend)?;
 
     // Must stay before acquire_lock and before operation providers are built.
-    let validated_config = prepare_apply_storage(
+    let (validated_config, preparation) = prepare_apply_storage(
         runtime,
         project,
         provider_context,
@@ -2060,6 +2068,7 @@ async fn run_apply_using(
         bootstrap_unresolved,
         backend_file.as_ref(),
         backend.as_ref(),
+        &cancel,
     )
     .await?;
     let color_mode = runtime.color_mode();
@@ -2067,12 +2076,12 @@ async fn run_apply_using(
     // Acquire lock (unless --lock=false)
     let state_lock = if lock {
         println!("{}", "Acquiring state lock...".cyan(color_mode));
-        let acquired = backend
-            .acquire_lock("apply")
+        let acquired = preparation
+            .acquire(backend.as_ref(), "apply")
             .await
             .map_err(|error| map_lock_error(error, path))?;
         println!("  {} Lock acquired", "✓".green(color_mode));
-        StateLock::held(acquired)
+        StateLock::Held(acquired)
     } else {
         println!(
             "{}",
@@ -2080,7 +2089,7 @@ async fn run_apply_using(
                 .yellow(color_mode)
                 .bold(color_mode)
         );
-        StateLock::disabled_by_cli_flag()
+        preparation.disabled_by_cli_flag()
     };
 
     symlink_retarget_test_barrier("CARINA_TEST_APPLY_LOCK_HANDSHAKE_DIR").await;
@@ -2114,6 +2123,7 @@ async fn run_apply_using(
 }
 
 /// Prepare storage before apply acquires a lock or constructs operation providers.
+#[allow(clippy::too_many_arguments)]
 async fn prepare_apply_storage(
     runtime: &crate::runtime::CommandRuntime,
     project: &ResolvedPath,
@@ -2122,173 +2132,181 @@ async fn prepare_apply_storage(
     bootstrap_unresolved: carina_core::config_loader::UnresolvedConfigSnapshot,
     backend_file: Option<&ResolvedPath>,
     backend: &dyn StateBackend,
-) -> Result<ValidatedConfig, AppError> {
+    shutdown: &ShutdownToken,
+) -> Result<(ValidatedConfig, StateLockPreparation), AppError> {
     let color_mode = runtime.color_mode();
     let base_dir = project;
-    match backend
+    let bootstrap = match backend
         .storage_readiness()
         .await
         .map_err(AppError::Backend)?
     {
-        StorageReadiness::Ready => {}
+        StorageReadiness::Ready => None,
         StorageReadiness::Unavailable(unavailable) => {
             return Err(AppError::Backend(unavailable.into_error()));
         }
-        StorageReadiness::Provisionable(bootstrap) => {
-            let storage = bootstrap.info().clone();
-            let bucket_name = storage.settings().bucket().to_owned();
-            println!(
-                "{}",
-                "State bucket not found. Running bootstrap..."
-                    .yellow(color_mode)
-                    .bold(color_mode)
-            );
+        StorageReadiness::Provisionable(bootstrap) => Some(bootstrap),
+    };
+    // One registration spans every bootstrap write, lock acquisition, and release.
+    // Read-only readiness failures and waits never acquire cleanup responsibility.
+    let preparation = StateLockPreparation::new(shutdown.enter_cleanup_section()?);
+    if let Some(bootstrap) = bootstrap {
+        let storage = bootstrap.info().clone();
+        let bucket_name = storage.settings().bucket().to_owned();
+        println!(
+            "{}",
+            "State bucket not found. Running bootstrap..."
+                .yellow(color_mode)
+                .bold(color_mode)
+        );
 
-            // Check if there's a bucket resource defined with matching name
-            let backend_resource_type = storage.resource_type();
-            let bucket_resource = validated_config.resources().parsed().find_resource_by_attr(
-                backend_resource_type,
-                "bucket",
-                &bucket_name,
-            );
-            match select_s3_bucket_bootstrap(bootstrap, bucket_resource)? {
-                S3BucketBootstrap::Declared(bucket_resource) => {
-                    println!("Found state bucket resource in configuration.");
-                    println!(
-                        "Creating bucket '{}' before other resources...",
-                        bucket_name.cyan(color_mode)
-                    );
+        // Check if there's a bucket resource defined with matching name
+        let backend_resource_type = storage.resource_type();
+        let bucket_resource = validated_config.resources().parsed().find_resource_by_attr(
+            backend_resource_type,
+            "bucket",
+            &bucket_name,
+        );
+        match select_s3_bucket_bootstrap(bootstrap, bucket_resource)? {
+            S3BucketBootstrap::Declared(bucket_resource) => {
+                println!("Found state bucket resource in configuration.");
+                println!(
+                    "Creating bucket '{}' before other resources...",
+                    bucket_name.cyan(color_mode)
+                );
 
-                    // Create the bucket resource using the factory pattern
-                    let backend_provider_name = storage.provider_name();
-                    // This is the only pre-lock path that constructs a provider.
-                    // Resolve its attributes here; every other apply path waits
-                    // for the post-reconciliation lock-held resolution below.
-                    let bootstrap_provider_inputs = load_apply_provider_inputs(
-                        runtime,
-                        validated_config.resources().parsed(),
-                        base_dir,
-                        &validated_config
-                            .context()
-                            .provider_context()
-                            .with_runtime(provider_context),
-                        validated_config.context().schemas(),
-                    )
-                    .await?;
-                    let (bucket_provider, bucket_normalizer) =
-                        create_state_bucket_bootstrap_provider(
-                            &validated_config,
-                            bootstrap_provider_inputs.configs(),
-                            backend_provider_name,
-                            validated_config.provider_plan(),
+                // Create the bucket resource using the factory pattern
+                let backend_provider_name = storage.provider_name();
+                // This is the only pre-lock path that constructs a provider.
+                // Resolve its attributes here; every other apply path waits
+                // for the post-reconciliation lock-held resolution below.
+                let bootstrap_provider_inputs = load_apply_provider_inputs(
+                    runtime,
+                    validated_config.resources().parsed(),
+                    base_dir,
+                    &validated_config
+                        .context()
+                        .provider_context()
+                        .with_runtime(provider_context),
+                    validated_config.context().schemas(),
+                )
+                .await?;
+                let (bucket_provider, bucket_normalizer) = create_state_bucket_bootstrap_provider(
+                    &validated_config,
+                    bootstrap_provider_inputs.configs(),
+                    backend_provider_name,
+                    validated_config.provider_plan(),
+                )
+                .await?;
+                // Module expansion can place a module-owned state-bucket
+                // resource in `parsed.resources`; `find_resource_by_attr`
+                // does not imply top-level ownership. Gate bootstrap with
+                // the same expanded compositions and resolved config values
+                // that are available before any provider effect runs.
+                create_checked_bootstrap_resource(
+                    color_mode,
+                    &bucket_provider,
+                    &bucket_provider,
+                    bucket_resource.id.clone(),
+                    BootstrapCreateContext {
+                        provider_context: validated_config.context().provider_context(),
+                        backend,
+                        parsed: validated_config.resources().parsed(),
+                        provider_configs: bootstrap_provider_inputs.configs(),
+                        normalizer: bucket_normalizer.as_ref(),
+                        schemas: validated_config.context().schemas(),
+                    },
+                    &preparation,
+                )
+                .await?;
+                println!(
+                    "  {} Created state bucket: {}",
+                    "✓".green(color_mode),
+                    bucket_name
+                );
+            }
+            S3BucketBootstrap::AutoCreate(auto_create) => {
+                println!(
+                    "Auto-creating state bucket: {}",
+                    bucket_name.cyan(color_mode)
+                );
+                auto_create
+                    .create(preparation.section())
+                    .await
+                    .map_err(AppError::Backend)?;
+                println!("  {} Created state bucket", "✓".green(color_mode));
+
+                let backend_provider_name = storage.provider_name();
+
+                // Append resource definition to backend file
+                let target_file = backend_file.unwrap_or(project);
+
+                let resource_code = storage.resource_definition();
+
+                append_bootstrap_resource(target_file, &resource_code)?;
+                println!(
+                    "  {} Added resource definition to {}",
+                    "✓".green(color_mode),
+                    target_file.display()
+                );
+
+                // Re-parse and re-resolve the updated configuration so the
+                // bucket resource is fully addressed (in particular: its
+                // anonymous identifier is computed) before we seed state.
+                // Without this, the seed can't use the resolved name and
+                // the differ produces phantom Create + Delete entries on
+                // the next plan (#2533). `skip_resource_validation = true`
+                // reuses the heavier preflight pipeline only for its
+                // resolve+anon-id steps; the schema validation already
+                // ran on the pre-injection configuration.
+                // Keep the authored pre-injection canonical snapshot for
+                // resource pairing; replace only the resolved snapshot so
+                // the lock-held path sees the injected bucket row.
+                validated_config = reload_apply_configuration_after_bootstrap(
+                    project,
+                    base_dir,
+                    provider_context,
+                    validated_config,
+                    bootstrap_unresolved,
+                )?;
+                let parsed = validated_config.resources().parsed();
+
+                let backend_resource_type = storage.resource_type();
+                let bucket_resource_name = parsed
+                    .find_resource_by_attr(backend_resource_type, "bucket", &bucket_name)
+                    .and_then(|r| r.id.identity().cloned())
+                    .ok_or_else(|| {
+                        format!(
+                            "Auto-injected state bucket resource '{}' not found after re-parse",
+                            bucket_name
                         )
-                        .await?;
-                    // Module expansion can place a module-owned state-bucket
-                    // resource in `parsed.resources`; `find_resource_by_attr`
-                    // does not imply top-level ownership. Gate bootstrap with
-                    // the same expanded compositions and resolved config values
-                    // that are available before any provider effect runs.
-                    create_checked_bootstrap_resource(
-                        color_mode,
-                        &bucket_provider,
-                        &bucket_provider,
-                        bucket_resource.id.clone(),
-                        BootstrapCreateContext {
-                            provider_context: validated_config.context().provider_context(),
-                            backend,
-                            parsed: validated_config.resources().parsed(),
-                            provider_configs: bootstrap_provider_inputs.configs(),
-                            normalizer: bucket_normalizer.as_ref(),
-                            schemas: validated_config.context().schemas(),
-                        },
-                    )
-                    .await?;
-                    println!(
-                        "  {} Created state bucket: {}",
-                        "✓".green(color_mode),
-                        bucket_name
-                    );
-                }
-                S3BucketBootstrap::AutoCreate(auto_create) => {
-                    println!(
-                        "Auto-creating state bucket: {}",
-                        bucket_name.cyan(color_mode)
-                    );
-                    auto_create.create().await.map_err(AppError::Backend)?;
-                    println!("  {} Created state bucket", "✓".green(color_mode));
-
-                    let backend_provider_name = storage.provider_name();
-
-                    // Append resource definition to backend file
-                    let target_file = backend_file.unwrap_or(project);
-
-                    let resource_code = storage.resource_definition();
-
-                    append_bootstrap_resource(target_file, &resource_code)?;
-                    println!(
-                        "  {} Added resource definition to {}",
-                        "✓".green(color_mode),
-                        target_file.display()
-                    );
-
-                    // Re-parse and re-resolve the updated configuration so the
-                    // bucket resource is fully addressed (in particular: its
-                    // anonymous identifier is computed) before we seed state.
-                    // Without this, the seed can't use the resolved name and
-                    // the differ produces phantom Create + Delete entries on
-                    // the next plan (#2533). `skip_resource_validation = true`
-                    // reuses the heavier preflight pipeline only for its
-                    // resolve+anon-id steps; the schema validation already
-                    // ran on the pre-injection configuration.
-                    // Keep the authored pre-injection canonical snapshot for
-                    // resource pairing; replace only the resolved snapshot so
-                    // the lock-held path sees the injected bucket row.
-                    validated_config = reload_apply_configuration_after_bootstrap(
-                        project,
-                        base_dir,
-                        provider_context,
-                        validated_config,
-                        bootstrap_unresolved,
-                    )?;
-                    let parsed = validated_config.resources().parsed();
-
-                    let backend_resource_type = storage.resource_type();
-                    let bucket_resource_name = parsed
-                        .find_resource_by_attr(backend_resource_type, "bucket", &bucket_name)
-                        .and_then(|r| r.id.identity().cloned())
-                        .ok_or_else(|| {
-                            format!(
-                                "Auto-injected state bucket resource '{}' not found after re-parse",
-                                bucket_name
-                            )
-                        })?;
-                    let initial_state = StateFile::with_managed_state_bucket(
-                        backend_provider_name,
-                        backend_resource_type,
-                        bucket_resource_name,
-                        AppliedIdentifier::new(&bucket_name).map_err(|source| {
-                            AppError::Config(format!(
-                                "State bucket has an invalid provider identifier: {source}"
-                            ))
-                        })?,
-                    )
-                    .map_err(|source| {
-                        AppError::Config(format!("Failed to encode initial state bucket: {source}"))
                     })?;
-                    backend
-                        .write_state(&initial_state)
-                        .await
-                        .map_err(AppError::Backend)?;
-                    println!(
-                        "  {} Registered state bucket as protected resource",
-                        "✓".green(color_mode)
-                    );
-                }
+                let initial_state = StateFile::with_managed_state_bucket(
+                    backend_provider_name,
+                    backend_resource_type,
+                    bucket_resource_name,
+                    AppliedIdentifier::new(&bucket_name).map_err(|source| {
+                        AppError::Config(format!(
+                            "State bucket has an invalid provider identifier: {source}"
+                        ))
+                    })?,
+                )
+                .map_err(|source| {
+                    AppError::Config(format!("Failed to encode initial state bucket: {source}"))
+                })?;
+                backend
+                    .write_state(&initial_state, preparation.section())
+                    .await
+                    .map_err(AppError::Backend)?;
+                println!(
+                    "  {} Registered state bucket as protected resource",
+                    "✓".green(color_mode)
+                );
             }
         }
     }
 
-    Ok(validated_config)
+    Ok((validated_config, preparation))
 }
 
 /// Deterministic test rendezvous, following plan's state-drift handshake.
@@ -3725,7 +3743,7 @@ pub async fn run_saved_apply_with_factories_for_test(
         true,
         crate::DEFAULT_PARALLELISM,
         &context,
-        ShutdownToken::running(),
+        carina_core::shutdown::testing::shutdown_channel().1,
         &cli_observer_factory,
         |runtime, providers, _| {
             Ok(ProviderLoad::for_test_loading(
@@ -3957,15 +3975,17 @@ async fn run_apply_from_plan_using(
         .await
         .map_err(AppError::Backend)?;
 
+    let section = cancel.enter_cleanup_section()?;
+
     // Acquire lock (unless --lock=false)
     let state_lock = if lock {
         println!("{}", "Acquiring state lock...".cyan(color_mode));
         let li = backend
-            .acquire_lock("apply")
+            .acquire_lock("apply", section)
             .await
             .map_err(|error| map_lock_error(error, &source_path))?;
         println!("  {} Lock acquired", "✓".green(color_mode));
-        StateLock::held(li)
+        StateLock::Held(li)
     } else {
         println!(
             "{}",
@@ -3973,7 +3993,7 @@ async fn run_apply_from_plan_using(
                 .yellow(color_mode)
                 .bold(color_mode)
         );
-        StateLock::disabled_by_cli_flag()
+        StateLock::disabled_by_cli_flag(section)
     };
 
     let outcome = run_apply_from_plan_locked_owned(

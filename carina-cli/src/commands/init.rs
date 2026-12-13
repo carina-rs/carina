@@ -24,6 +24,8 @@ pub enum InitError {
     AcceptedEgress(#[from] carina_provider_resolver::AcceptedEgressSourceError),
     #[error(transparent)]
     ProviderResolution(#[from] carina_provider_resolver::ResolveAllError),
+    #[error(transparent)]
+    CleanupRefused(#[from] carina_core::shutdown::CleanupRefused),
     #[error("{0}")]
     Other(String),
 }
@@ -41,6 +43,7 @@ pub async fn run_init(
     locked: bool,
     migrate_state: bool,
     force: bool,
+    shutdown: carina_core::shutdown::ShutdownToken,
 ) -> Result<(), InitError> {
     let project = carina_core::paths::ResolvedPath::new(path)
         .map_err(|error| InitError::Other(error.to_string()))?;
@@ -54,6 +57,7 @@ pub async fn run_init(
         locked,
         migrate_state,
         force,
+        shutdown,
         |install_lock, providers, mode| {
             carina_provider_resolver::resolve_all_with_egress(
                 runtime.user_dirs(),
@@ -78,6 +82,7 @@ async fn run_init_with_provider_resolver(
     locked: bool,
     migrate_state: bool,
     force: bool,
+    shutdown: carina_core::shutdown::ShutdownToken,
     resolve_providers: impl FnOnce(
         &ProviderInstallLock,
         &[carina_core::parser::ProviderLoadingConfig],
@@ -186,7 +191,8 @@ async fn run_init_with_provider_resolver(
                 );
                 migration_pending = true;
             } else {
-                match run_init_migrate_state(color_mode, path, backend_config, force)
+                let section = shutdown.enter_cleanup_section()?;
+                match run_init_migrate_state(color_mode, path, backend_config, force, &section)
                     .await
                     .map_err(|e| e.to_string())?
                 {
@@ -342,6 +348,7 @@ mod tests {
                     matches!(mode, LockMode::Locked),
                     false,
                     false,
+                    carina_core::shutdown::ShutdownToken::running(),
                     |_, _, _| {
                         called.set(true);
                         Ok(0)
@@ -375,6 +382,7 @@ mod tests {
             false,
             false,
             false,
+            carina_core::shutdown::ShutdownToken::running(),
             |install_lock, providers, mode| {
                 carina_provider_resolver::resolve_all_with_fixture_registry(
                     user_dirs,
@@ -406,6 +414,7 @@ mod tests {
             false,
             false,
             false,
+            carina_core::shutdown::ShutdownToken::running(),
             |install_lock, providers, mode| {
                 carina_provider_resolver::resolve_all_with_fixture_clients(
                     user_dirs,
@@ -684,6 +693,7 @@ mod tests {
             false,
             false,
             false,
+            carina_core::shutdown::ShutdownToken::running(),
             |install_lock, providers, mode| {
                 carina_provider_resolver::resolve_all_with_fixture_registry(
                     &user_dirs,
