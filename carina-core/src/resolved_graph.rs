@@ -373,6 +373,7 @@ pub struct ExpandedBindingIndex {
 /// The graph remains private through input admission and scheduling.
 #[derive(Debug)]
 pub struct ResolvedInitialCreatePlan {
+    input_resources: Vec<Resource>,
     graph: ExpandedBindingIndex,
     plan: crate::input_rules::FinalizedPlan,
 }
@@ -472,6 +473,10 @@ impl ResolvedInitialDeletePlan {
 }
 
 impl ResolvedInitialCreatePlan {
+    pub(crate) fn input_resources(&self) -> &[Resource] {
+        &self.input_resources
+    }
+
     /// Select the bootstrap target and ordering from the supplied configuration.
     /// The CLI authenticates and validates the configuration; this constructor
     /// retains its graph and does not accept a separate resource value.
@@ -488,8 +493,11 @@ impl ResolvedInitialCreatePlan {
             .ok_or_else(|| ExpandedGraphResolutionError::MissingBootstrapResource {
                 id: Box::new(id.clone()),
             })?;
+        let input_resources = configuration.resources.clone();
         let graph = resolve_expanded_graph(configuration.into())?;
-        graph.initial_create_plan(resource, schemas)
+        let mut plan = graph.initial_create_plan(resource, schemas)?;
+        plan.input_resources = input_resources;
+        Ok(plan)
     }
 
     /// Admit the resolved effects and retain their input obligations together
@@ -731,10 +739,12 @@ impl ExpandedBindingIndex {
         resource: Resource,
         schemas: &SchemaRegistry,
     ) -> Result<ResolvedInitialCreatePlan, ExpandedGraphResolutionError> {
+        let input_resources = vec![resource.clone()];
         let target = self.resolve_resource(resource, schemas)?;
         let mut plan = crate::plan::Plan::new();
         plan.add(crate::effect::Effect::Create(target));
         Ok(ResolvedInitialCreatePlan {
+            input_resources,
             graph: self.clone(),
             plan: crate::input_rules::FinalizedPlan::new(plan),
         })

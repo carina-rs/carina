@@ -11,8 +11,9 @@ use carina_core::parser::{
 type ExecutableSavedPlan = carina_core::saved_replay::AdmittedSavedPlanReplay;
 use carina_core::provider::{HostProvider, PersistedAttributes, ProviderRouter, ReadRequest};
 use carina_core::resource::{
-    Current, DataSource, NoPlaceholder, ResolvedResourceId, Resource, ResourceId, SavedComposition,
-    SavedDataSource, SavedModuleSource, SavedResource, SnapshotLeaf, SnapshotState as State, Value,
+    AuthoredResourceSnapshot, Current, DataSource, NoPlaceholder, ResolvedResourceId, Resource,
+    ResourceId, SavedComposition, SavedDataSource, SavedModuleSource, SnapshotLeaf,
+    SnapshotState as State, Value,
 };
 use carina_state::{RefreshRows, RefreshableCurrent, ResourceState, StateFile};
 
@@ -1335,7 +1336,7 @@ impl<P> RehydratedPlanFile<P> {
         &self.planned_secret_hashes
     }
 
-    fn unresolved_resources(&self) -> &[SavedResource] {
+    fn unresolved_resources(&self) -> &[AuthoredResourceSnapshot<SavedModuleSource, ()>] {
         self.plan_file.unresolved_resources()
     }
 
@@ -1412,7 +1413,9 @@ impl ExecutablePlanFile {
         self.plan.planned_secret_hashes()
     }
 
-    pub(super) fn unresolved_resources(&self) -> &[SavedResource] {
+    pub(super) fn unresolved_resources(
+        &self,
+    ) -> &[AuthoredResourceSnapshot<SavedModuleSource, ()>] {
         self.plan.unresolved_resources()
     }
 
@@ -1852,7 +1855,9 @@ mod tests {
         contents.state_serial = Some(locked_state.serial);
         let desired = Resource::from_id(to.clone()).into_value_snapshot();
         contents.sorted_resources.push(desired.to_snapshot());
-        contents.unresolved_resources.push(desired.to_snapshot());
+        contents.unresolved_resources.push(
+            carina_core::resource::AuthoredResourceSnapshot::for_test(desired.to_snapshot()),
+        );
         contents
             .sorted_value_destroy_dependencies
             .push(Default::default());

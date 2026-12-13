@@ -34,9 +34,9 @@ use carina_core::resource::DeferredValue;
 #[cfg(any(test, feature = "test-utils"))]
 use carina_core::resource::StateValueLeaf;
 use carina_core::resource::{
-    AbsoluteBindingAddress, CompositionSourceIdentityResolver, ConcreteValue, Current,
-    ModuleSource, NoPlaceholder, ParserPlaceholder, PlanValueKind, Resource, ResourceId,
-    SavedComposition, SavedDataSource, SavedModuleSource, SavedResource, SnapshotLeaf,
+    AbsoluteBindingAddress, AuthoredResourceSnapshot, CompositionSourceIdentityResolver,
+    ConcreteValue, Current, ModuleSource, NoPlaceholder, ParserPlaceholder, PlanValueKind,
+    Resource, ResourceId, SavedComposition, SavedDataSource, SavedModuleSource, SnapshotLeaf,
     SnapshotState, SnapshotValue, State, Value,
 };
 
@@ -58,7 +58,6 @@ use carina_core::value::PersistedValue;
 use carina_core::value::{
     PersistedExportValue, redact_secrets_in_resource,
     redact_secrets_in_resource_reusing_persisted_hashes,
-    redact_secrets_in_resource_using_evaluated,
 };
 use carina_state::{ResolvedReadBackend, S3BootstrapInfo, StateFile, StorageReadinessStatus};
 
@@ -767,8 +766,7 @@ pub struct PlanFileContents<S = ModuleSource, P = SnapshotPlan<S>, V: PlanValueK
     /// and keys by the sorted resource ID for graph membership and apply-time
     /// reference re-resolution. Dependency edges and attribute reads are already
     /// serialized on the plan effects from the uncarried authored snapshots.
-    pub unresolved_resources:
-        Vec<Resource<S, V, carina_core::resource::AbsoluteBindingAddress, ()>>,
+    pub unresolved_resources: Vec<AuthoredResourceSnapshot<S, (), V>>,
     /// Virtual resources (module-call attribute containers) emitted
     /// by module expansion at plan time (carina#3248). Persisted so
     /// the saved-plan apply path builds the same `ResolvedBindings`
@@ -916,7 +914,7 @@ where
             sorted_explicit_destroy_dependencies,
             unresolved_resources: unresolved_resources
                 .into_iter()
-                .map(Resource::from)
+                .map(AuthoredResourceSnapshot::from)
                 .collect(),
             compositions,
             data_sources: data_sources
@@ -1169,8 +1167,7 @@ struct PlanFileWire {
     sorted_value_destroy_dependencies: Vec<PersistedDestroyDependencies>,
     #[serde(deserialize_with = "deserialize_persisted_destroy_dependency_vec")]
     sorted_explicit_destroy_dependencies: Vec<PersistedDestroyDependencies>,
-    unresolved_resources:
-        Vec<Resource<SavedModuleSource, SnapshotLeaf, AbsoluteBindingAddress, ()>>,
+    unresolved_resources: Vec<AuthoredResourceSnapshot<SavedModuleSource, (), SnapshotLeaf>>,
     compositions: Vec<SavedComposition>,
     #[serde(default)]
     data_sources: Vec<
@@ -1884,11 +1881,11 @@ impl<S, V: PlanValueKind> PlanFileContents<S, Plan<S, V>, V> {
                 }
             }
         }
-        for resource in self
-            .sorted_resources
-            .iter()
-            .chain(&self.unresolved_resources)
-        {
+        for resource in self.sorted_resources.iter().chain(
+            self.unresolved_resources
+                .iter()
+                .map(AuthoredResourceSnapshot::as_resource),
+        ) {
             insert(&mut instances, &resource.id);
         }
         for data_source in self.data_sources.iter().chain(&self.data_source_origins) {
@@ -2082,11 +2079,11 @@ impl UnresolvedPlanFileContents {
                 }
             }
         }
-        for resource in self
-            .sorted_resources
-            .iter()
-            .chain(&self.unresolved_resources)
-        {
+        for resource in self.sorted_resources.iter().chain(
+            self.unresolved_resources
+                .iter()
+                .map(AuthoredResourceSnapshot::as_resource),
+        ) {
             insert(&mut instances, &resource.id);
         }
         for data_source in self.data_sources.iter().chain(&self.data_source_origins) {
@@ -2414,7 +2411,9 @@ impl PlanFile {
             })
             || plan.contains_redacted_secret_placeholders()
             || sorted_resources.iter().any(resource_contains)
-            || unresolved_resources.iter().any(resource_contains)
+            || unresolved_resources
+                .iter()
+                .any(|snapshot| resource_contains(snapshot.as_resource()))
             || compositions
                 .iter()
                 .any(SavedComposition::contains_redacted_secret_placeholder)
@@ -4145,7 +4144,7 @@ impl<V: PlanValueKind, P> ReloadedPlanFile<V, P> {
 
     pub(crate) fn unresolved_resources(
         &self,
-    ) -> &[Resource<SavedModuleSource, V, AbsoluteBindingAddress, ()>] {
+    ) -> &[AuthoredResourceSnapshot<SavedModuleSource, (), V>] {
         &self.contents.unresolved_resources
     }
 
@@ -4202,7 +4201,7 @@ pub(crate) struct LivePlanFileValues {
         carina_core::provider_text::SavedInputsResolved,
     >,
     pub(crate) plan: carina_core::saved_replay::SavedPlanReplay,
-    pub(crate) unresolved_resources: Vec<SavedResource>,
+    pub(crate) unresolved_resources: Vec<AuthoredResourceSnapshot<SavedModuleSource, ()>>,
     pub(crate) compositions: Vec<SavedComposition<NoPlaceholder>>,
     pub(crate) data_source_origins: Vec<SavedDataSource>,
     pub(crate) provider_configs: SavedProviderConfigs<NoPlaceholder>,
@@ -4301,7 +4300,7 @@ impl ReloadedPlanFile<SnapshotLeaf> {
             unresolved_resources: self
                 .unresolved_resources()
                 .iter()
-                .map(Resource::to_value_resource)
+                .map(AuthoredResourceSnapshot::to_value_resource)
                 .collect::<Result<_, _>>()?,
             compositions: self
                 .compositions()
@@ -5261,9 +5260,7 @@ fn build_plan_file_contents<E>(
             .unresolved_resources
             .iter()
             .zip(&ctx.sorted_resources)
-            .map(|(source, evaluated)| {
-                redact_secrets_in_resource_using_evaluated(source.as_resource(), evaluated)
-            })
+            .map(|(source, evaluated)| source.redacted_snapshot(evaluated))
             .collect::<Result<Vec<_>, _>>()?,
         compositions: ctx
             .compositions

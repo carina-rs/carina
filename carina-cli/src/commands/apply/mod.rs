@@ -29,10 +29,9 @@ use carina_core::plan::Plan;
 use carina_core::provider::AppliedIdentifier;
 use carina_core::provider::{self as provider_mod, HostNormalizer, HostProvider, ProviderRouter};
 use carina_core::resource::{
-    AuthoredResourceSnapshots, CanonicalAuthoredPair, CanonicalComparisonAttributes,
-    CompositionSourceIdentityResolver, Current, DataSource, ModuleSource, NoPlaceholder,
-    PlanValueKind, ResolvedResource, Resource, ResourceId, SavedDataSource, SavedModuleSource,
-    SnapshotLeaf, SnapshotState, Value,
+    AuthoredResourceSnapshot, CanonicalComparisonAttributes, CompositionSourceIdentityResolver,
+    Current, DataSource, ModuleSource, NoPlaceholder, PlanValueKind, ResolvedResource, Resource,
+    ResourceId, SavedDataSource, SavedModuleSource, SnapshotLeaf, SnapshotState, Value,
 };
 #[cfg(test)]
 use carina_core::resource::{ConcreteValue, State};
@@ -248,14 +247,9 @@ async fn prepare_bootstrap_creation(
             resource_id,
             context.schemas,
         )?;
-    let input_sources = context
-        .parsed
-        .resources
-        .iter()
-        // Bootstrap reads the canonical configuration itself; there is no
-        // separate authored view at this boundary.
-        .cloned()
-        .map(CanonicalAuthoredPair::bootstrap_self_pair)
+    let input_sources = bootstrap_plan
+        .bootstrap_pairs()
+        .into_iter()
         .map(UnresolvedResource::paired)
         .collect::<Vec<_>>();
     let wait_aliases = context
@@ -662,23 +656,20 @@ fn saved_plan_unresolved_by_resolved_id<S: Clone, D: Clone>(
         carina_core::resource::AbsoluteBindingAddress,
         D,
     >],
-    unresolved_snapshots: &AuthoredResourceSnapshots<S, ()>,
+    unresolved_snapshots: &[AuthoredResourceSnapshot<S, ()>],
     apply_target: ApplyTarget<'_>,
 ) -> Result<HashMap<ResolvedResourceId, UnresolvedResource<S>>, AppError> {
-    if sorted_resources.len() != unresolved_snapshots.snapshots().len() {
+    if sorted_resources.len() != unresolved_snapshots.len() {
         return Err(AppError::Config(format!(
             "Saved plan resource snapshot mismatch: {} sorted resources but {} unresolved resources. Re-run `{}`.",
             sorted_resources.len(),
-            unresolved_snapshots.snapshots().len(),
+            unresolved_snapshots.len(),
             apply_target.replan_command()
         )));
     }
 
     let mut by_id = HashMap::with_capacity(sorted_resources.len());
-    for (resolved, snapshot) in sorted_resources
-        .iter()
-        .zip(unresolved_snapshots.snapshots())
-    {
+    for (resolved, snapshot) in sorted_resources.iter().zip(unresolved_snapshots) {
         let unresolved = snapshot.as_resource();
         if resolved.id.provider != unresolved.id.provider
             || resolved.id.resource_type != unresolved.id.resource_type
@@ -3283,6 +3274,21 @@ impl<S, D, P: carina_core::resource::PlanValueKind> SavedPlanResourceLike
 }
 
 impl<S, D, P: carina_core::resource::PlanValueKind> SavedPlanResourceLike
+    for AuthoredResourceSnapshot<S, D, P>
+{
+    type Stage = P;
+    fn id(&self) -> &ResourceId {
+        &self.id
+    }
+    fn binding(&self) -> Option<&str> {
+        self.binding.as_ref().map(|binding| binding.as_str())
+    }
+    fn attributes(&self) -> &indexmap::IndexMap<String, Value<P>> {
+        &self.attributes
+    }
+}
+
+impl<S, D, P: carina_core::resource::PlanValueKind> SavedPlanResourceLike
     for carina_core::resource::DataSource<S, P, carina_core::resource::AbsoluteBindingAddress, D>
 {
     type Stage = P;
@@ -3568,8 +3574,8 @@ fn rehydrate_desired_plan_file_with_verified_configs(
                     plan_file.unresolved_resources(),
                     &resource_candidates,
                     apply_target,
-                    carina_core::value::rehydrate_resource_secrets,
-                    Resource::to_value_resource,
+                    AuthoredResourceSnapshot::rehydrate_secrets,
+                    AuthoredResourceSnapshot::to_value_resource,
                 )?;
 
                 let mut composition_source_identities =
@@ -4242,12 +4248,9 @@ async fn run_apply_from_plan_locked_owned(
                     target: wb.target.clone(),
                 })
                 .collect();
-            let unresolved_snapshots = AuthoredResourceSnapshots::capture(
-                rehydrated_plan_file.unresolved_resources().to_vec(),
-            );
             let unresolved_resources = saved_plan_unresolved_by_resolved_id(
                 sorted_resources,
-                &unresolved_snapshots,
+                rehydrated_plan_file.unresolved_resources(),
                 apply_target,
             )?;
             let input_sources = sorted_resources

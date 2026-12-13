@@ -452,6 +452,7 @@ fn deferred_replace_consumer_ordering_plan_file(project: &Path, state: &StateFil
             .into_iter()
             .map(Resource::into_value_snapshot)
             .map(|value| value.to_snapshot())
+            .map(carina_core::resource::AuthoredResourceSnapshot::for_test)
             .collect(),
         compositions: vec![],
         data_sources: vec![],

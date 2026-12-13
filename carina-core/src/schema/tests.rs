@@ -8513,13 +8513,19 @@ fn paired_block_name_resolution_renames_resource_ref_alias_on_both_sides() {
         ..Default::default()
     };
 
-    let (evaluated, unresolved) = resolve_config_block_names(
+    let pair = resolve_config_block_names(
         crate::module_resolver::expand_root_directory_file(evaluated),
         crate::config_loader::UnresolvedConfigSnapshot::from_parsed(unresolved),
         &schemas,
     )
     .expect("schema alias must resolve independently of the authored value shape");
 
+    let (evaluated, unresolved) = pair.into_parts();
+    let unresolved = unresolved
+        .snapshots()
+        .iter()
+        .map(|snapshot| snapshot.as_resource())
+        .collect::<Vec<_>>();
     assert!(evaluated.resources[0].attributes.contains_key("rules"));
     assert!(!evaluated.resources[0].attributes.contains_key("rule"));
     let unresolved = &unresolved[0].attributes;
@@ -8590,14 +8596,20 @@ fn paired_ambiguous_alias_uses_authored_value_shape_on_both_sides() {
         ..Default::default()
     };
 
-    let (evaluated, unresolved) = resolve_config_block_names(
+    let pair = resolve_config_block_names(
         crate::module_resolver::expand_root_directory_file(evaluated),
         crate::config_loader::UnresolvedConfigSnapshot::from_parsed(unresolved),
         &schemas,
     )
     .expect("paired resolution must use the authored ambiguous-key decision");
 
-    for resource in [&evaluated.resources[0], &unresolved[0]] {
+    let (evaluated, unresolved) = pair.into_parts();
+    let unresolved = unresolved
+        .snapshots()
+        .iter()
+        .map(|snapshot| snapshot.as_resource())
+        .collect::<Vec<_>>();
+    for resource in [&evaluated.resources[0], unresolved[0]] {
         let lifecycle = match resource.get_attr("lifecycle_configuration") {
             Some(crate::resource::Value::Concrete(crate::resource::ConcreteValue::Map(map))) => map,
             _ => panic!("expected lifecycle map"),

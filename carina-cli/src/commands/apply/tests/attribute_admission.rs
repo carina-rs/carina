@@ -103,6 +103,7 @@ async fn saved_plan_unknown_role_arn_is_checked_before_schedule_dispatch() {
                 .unresolved_resources
                 .iter()
                 .map(|resource| resource.as_resource().to_snapshot())
+                .map(carina_core::resource::AuthoredResourceSnapshot::for_test)
                 .collect(),
             compositions: Vec::new(),
             data_sources: Vec::new(),

@@ -14453,14 +14453,7 @@ pub fn resolve_file_block_names_with_schemas<
 /// Resolve block names in an evaluated configuration and its authored
 /// snapshot in one schema-aware operation.
 ///
-/// This raw primitive returns plain values and carries no pairing guarantee.
-/// Only carina-cli's validated-wiring transition may mint its canonical
-/// resource pair from these values.
-pub type ParserStageBlockNameResolution<E, D> = (
-    crate::parser::File<E, ParserPlaceholder, ParserPlaceholder, D, AbsoluteBindingAddress>,
-    Vec<Resource<ModuleSource, ParserPlaceholder, AbsoluteBindingAddress>>,
-);
-
+/// The returned owner retains the canonical configuration and typed authored snapshots.
 pub fn resolve_config_block_names<E, D>(
     mut parsed: crate::parser::File<
         E,
@@ -14471,7 +14464,10 @@ pub fn resolve_config_block_names<E, D>(
     >,
     unresolved: UnresolvedConfigSnapshot,
     registry: &SchemaRegistry,
-) -> Result<ParserStageBlockNameResolution<E, D>, Vec<BlockNameConflict>>
+) -> Result<
+    crate::resource::CanonicalConfigResourcePair<E, ParserPlaceholder, ParserPlaceholder, D>,
+    Vec<BlockNameConflict>,
+>
 where
     D: crate::parser::DeferredForPhaseTraversal<
             ParserPlaceholder,
@@ -14479,17 +14475,21 @@ where
             AbsoluteBindingAddress,
         >,
 {
-    let mut unresolved = unresolved.into_inner();
-    let mut conflicts = resolve_file_block_names_with_authored(&mut parsed, &unresolved, registry);
+    let mut unresolved = unresolved;
+    let unresolved_file = unresolved.parsed_mut();
+    let mut conflicts =
+        resolve_file_block_names_with_authored(&mut parsed, unresolved_file, registry);
     let mut seen = conflicts.iter().cloned().collect::<HashSet<_>>();
-    for conflict in resolve_file_block_names(&mut unresolved, registry) {
+    for conflict in resolve_file_block_names(unresolved_file, registry) {
         if seen.insert(conflict.clone()) {
             conflicts.push(conflict);
         }
     }
     if conflicts.is_empty() {
-        let unresolved = crate::module_resolver::expand_root_directory_file(unresolved).resources;
-        Ok((parsed, unresolved))
+        let snapshots = crate::resource::AuthoredResourceSnapshots::from_config(unresolved);
+        Ok(crate::resource::CanonicalConfigResourcePair::new(
+            parsed, snapshots,
+        ))
     } else {
         Err(conflicts)
     }

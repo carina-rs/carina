@@ -1,19 +1,17 @@
 //! Canonical resource pairs and reference-resolved authored resource views.
 
 use carina_core::resource::{PendingResourceIdentityError, ResolvedResourceId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use carina_core::binding_index::{LivePreApplyInputs, ManagedBindingStability, ResolvedBindings};
 use carina_core::config_loader::UnresolvedConfigSnapshot;
 use carina_core::data_source_value::DataSourceValues;
-use carina_core::deps::sort_resources_by_dependencies;
-use carina_core::differ::DeferredCreateTargets;
 use carina_core::effect::deps::UnresolvedResource;
 use carina_core::parser::{File, ResolvedDeferredForPhase};
 use carina_core::resource::{
     AbsoluteBindingAddress, AuthoredResourceSnapshot, AuthoredResourceSnapshots,
     CanonicalAuthoredPair, LoopSlot, ModuleSource, NoPlaceholder, ParserPlaceholder,
-    PlaceholderKind, Resource, ResourceId, Value,
+    PlaceholderKind, Resource, ResourceId,
 };
 use carina_core::schema::{BlockNameConflict, SchemaRegistry};
 
@@ -32,7 +30,7 @@ use carina_core::schema::{BlockNameConflict, SchemaRegistry};
 /// # use carina_cli::wiring::CanonicalResourcePair;
 /// # use carina_core::resource::Resource;
 /// # fn bypass(mut pair: CanonicalResourcePair<()>, arbitrary: Vec<Resource>) {
-/// pair.parsed.resources = arbitrary;
+/// pair.inner.parsed.resources = arbitrary;
 /// # }
 /// ```
 ///
@@ -64,19 +62,22 @@ pub struct CanonicalResourcePair<
     P: PlaceholderKind = NoPlaceholder,
     T: PlaceholderKind = LoopSlot,
 > {
-    parsed: File<
-        E,
-        P,
-        T,
-        ResolvedDeferredForPhase<P, T, AbsoluteBindingAddress>,
-        AbsoluteBindingAddress,
-    >,
-    unresolved: Vec<Resource<ModuleSource, P>>,
-    /// Generated prefix values captured before persisted state can replace
-    /// them with a pending re-read unknown. A post-refresh reconciliation
-    /// restores these fallbacks first, then overlays only the refreshed
-    /// current value or refreshed marker.
-    prefix_fallbacks: Vec<BTreeMap<String, Value<P>>>,
+    inner: carina_core::resource::CanonicalConfigResourcePair<E, P, T>,
+}
+
+impl<E, P: PlaceholderKind, T: PlaceholderKind> std::ops::Deref for CanonicalResourcePair<E, P, T> {
+    type Target = carina_core::resource::CanonicalConfigResourcePair<E, P, T>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<E, P: PlaceholderKind, T: PlaceholderKind> std::ops::DerefMut
+    for CanonicalResourcePair<E, P, T>
+{
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -85,7 +86,11 @@ pub(crate) struct ParserCanonicalResourcePair<'s, E> {
         's,
         carina_core::parser::ModuleResolvedFile<E>,
     >,
-    unresolved: Vec<Resource<ModuleSource, ParserPlaceholder>>,
+    unresolved: AuthoredResourceSnapshots<
+        ModuleSource,
+        carina_core::resource::UnexpandedDependencyFields,
+        ParserPlaceholder,
+    >,
 }
 
 impl<'s, E> ParserCanonicalResourcePair<'s, E> {
@@ -132,8 +137,12 @@ impl<'s, E> ParserCanonicalResourcePair<'s, E> {
         &self.parsed
     }
     #[cfg(test)]
-    pub fn unresolved(&self) -> &[Resource<ModuleSource, ParserPlaceholder>] {
-        &self.unresolved
+    pub fn unresolved(&self) -> Vec<&Resource<ModuleSource, ParserPlaceholder>> {
+        self.unresolved
+            .snapshots()
+            .iter()
+            .map(AuthoredResourceSnapshot::as_resource)
+            .collect()
     }
     pub(super) fn into_parts(
         self,
@@ -142,7 +151,11 @@ impl<'s, E> ParserCanonicalResourcePair<'s, E> {
             's,
             carina_core::parser::ModuleResolvedFile<E>,
         >,
-        Vec<Resource<ModuleSource, ParserPlaceholder>>,
+        AuthoredResourceSnapshots<
+            ModuleSource,
+            carina_core::resource::UnexpandedDependencyFields,
+            ParserPlaceholder,
+        >,
     ) {
         (self.parsed, self.unresolved)
     }
@@ -181,7 +194,7 @@ impl<'s, E> ParserCanonicalResourcePair<'s, E> {
     ) -> Self {
         Self {
             parsed: carina_core::identifier::canonicalize_file_prefixes(parsed, schemas),
-            unresolved,
+            unresolved: AuthoredResourceSnapshots::for_test(unresolved),
         }
     }
 }
@@ -196,34 +209,28 @@ impl<'s, E: carina_core::parser::IntoExpandedExportParam<AbsoluteBindingAddress>
         let schemas = self.parsed.schemas();
         let context =
             carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
-        let unresolved = self
-            .unresolved
-            .into_iter()
-            .map(|resource| resource.into_expanded(schemas))
-            .collect::<Result<_, _>>()?;
+        let unresolved = self.unresolved.into_expanded(schemas)?;
         let parsed = self.parsed.into_expanded(schemas, &context)?;
-        Ok(CanonicalResourcePair::new(parsed, unresolved))
+        Ok(CanonicalResourcePair::for_test(
+            parsed,
+            unresolved
+                .snapshots()
+                .iter()
+                .map(|snapshot| snapshot.as_resource().clone())
+                .collect(),
+        ))
     }
 }
 
 type CanonicalResourceParts<E, P, T> = (
     File<E, P, T, ResolvedDeferredForPhase<P, T, AbsoluteBindingAddress>, AbsoluteBindingAddress>,
-    Vec<Resource<ModuleSource, P>>,
+    AuthoredResourceSnapshots<ModuleSource, carina_core::resource::UnexpandedDependencyFields, P>,
 );
 
-/// Failure while canonicalizing resource values and assigning anonymous
-/// identities inside a [`CanonicalResourcePair`].
-#[derive(Debug, thiserror::Error)]
-pub enum CanonicalResourceIdentityError {
-    #[error(transparent)]
-    EnumCanonicalization(#[from] carina_core::value::EnumCanonicalizationError),
-    #[error(transparent)]
-    ProviderConfig(#[from] carina_core::value::ProviderConfigCanonicalizationError),
-    #[error(transparent)]
-    Identity(#[from] carina_core::identifier::AnonymousIdentityError),
-}
+pub use carina_core::resource::CanonicalResourceIdentityError;
 
 impl<E, P: PlaceholderKind, T: PlaceholderKind> CanonicalResourcePair<E, P, T> {
+    #[cfg(any(test, feature = "test-utils"))]
     fn new(
         parsed: File<
             E,
@@ -235,9 +242,7 @@ impl<E, P: PlaceholderKind, T: PlaceholderKind> CanonicalResourcePair<E, P, T> {
         unresolved: Vec<Resource<ModuleSource, P>>,
     ) -> Self {
         Self {
-            parsed,
-            unresolved,
-            prefix_fallbacks: Vec::new(),
+            inner: carina_core::resource::CanonicalConfigResourcePair::for_test(parsed, unresolved),
         }
     }
 
@@ -256,12 +261,9 @@ impl<E, P: PlaceholderKind, T: PlaceholderKind> CanonicalResourcePair<E, P, T> {
     }
 
     pub(super) fn into_parts(self) -> CanonicalResourceParts<E, P, T> {
-        (self.parsed, self.unresolved)
+        self.inner.into_parts()
     }
 
-    /// The canonical evaluated configuration. Callers borrow every non-resource
-    /// input from this file so it cannot drift from the resources consumed by
-    /// [`ResolvedResourceViews`].
     pub fn parsed(
         &self,
     ) -> &File<
@@ -271,71 +273,12 @@ impl<E, P: PlaceholderKind, T: PlaceholderKind> CanonicalResourcePair<E, P, T> {
         ResolvedDeferredForPhase<P, T, AbsoluteBindingAddress>,
         AbsoluteBindingAddress,
     > {
-        &self.parsed
+        self.inner.parsed()
     }
 
-    #[cfg(test)]
-    pub fn unresolved(&self) -> &[Resource<ModuleSource, P>] {
-        &self.unresolved
-    }
-
-    /// Resolve `<attribute>_prefix` meta-attributes without releasing the
-    /// canonical configuration back into an untyped `File`.
-    pub fn resolve_attr_prefixes(
-        self,
-        registry: &carina_core::schema::SchemaRegistry,
-    ) -> Result<Self, String> {
-        self.resolve_attr_prefixes_report(registry)
-            .map_err(|errors| {
-                errors
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-    }
-
-    pub(crate) fn resolve_attr_prefixes_report(
-        mut self,
-        registry: &carina_core::schema::SchemaRegistry,
-    ) -> Result<Self, Vec<carina_core::identifier::AttributePrefixFinding>> {
-        let errors =
-            carina_core::identifier::resolve_attr_prefix_findings(&mut self.parsed, registry)
-                .into_live_findings();
-        if errors.is_empty() {
-            Ok(self)
-        } else {
-            Err(errors)
-        }
-    }
-
-    /// Canonicalize values and assign anonymous identities without exposing
-    /// the mutable resource slice held by the pair.
-    pub fn canonicalize_and_compute_anonymous_identifiers(
-        &mut self,
-        registry: &carina_core::schema::SchemaRegistry,
-        providers: &[carina_core::parser::ProviderConfig<P, AbsoluteBindingAddress>],
-        factories: &[Box<dyn carina_core::provider::ProviderFactory>],
-        conflict_policy: carina_core::identifier::AnonymousIdentityConflictPolicy,
-    ) -> Result<(), CanonicalResourceIdentityError> {
-        let resources = carina_core::value::canonicalize_resources_with_schemas(
-            &mut self.parsed.resources,
-            registry,
-        )?;
-        carina_core::identifier::compute_anonymous_identifiers_with_factories(
-            resources,
-            providers,
-            factories,
-            registry,
-            conflict_policy,
-        )
-        .map_err(|error| match error {
-            carina_core::identifier::AnonymousIdentityComputationError::ProviderConfig(error) => {
-                CanonicalResourceIdentityError::ProviderConfig(error)
-            }
-            carina_core::identifier::AnonymousIdentityComputationError::Identity(error) => {
-                CanonicalResourceIdentityError::Identity(error)
-            }
+    pub fn resolve_attr_prefixes(self, registry: &SchemaRegistry) -> Result<Self, String> {
+        Ok(Self {
+            inner: self.inner.resolve_attr_prefixes(registry)?,
         })
     }
 }
@@ -347,153 +290,22 @@ impl<E> CanonicalResourcePair<E, ParserPlaceholder, ParserPlaceholder> {
         unresolved: UnresolvedConfigSnapshot,
         registry: &SchemaRegistry,
     ) -> Result<Self, Vec<BlockNameConflict>> {
-        let (parsed, unresolved) =
-            carina_core::schema::resolve_config_block_names(parsed, unresolved, registry)?;
-        Ok(Self::new(parsed, unresolved))
+        Ok(Self {
+            inner: carina_core::schema::resolve_config_block_names(parsed, unresolved, registry)?,
+        })
     }
 }
 
 impl<E> CanonicalResourcePair<E> {
     pub(super) fn from_resolved_file(
         parsed: carina_core::validation::ResolvedFile<E>,
-        unresolved: Vec<Resource>,
+        unresolved: AuthoredResourceSnapshots,
     ) -> Self {
-        Self::new(parsed.into_file(), unresolved)
-    }
-
-    /// Dependency-sort the canonical evaluated resources without releasing
-    /// the owned file or accepting a replacement resource vector.
-    pub fn sorted_resources(&self) -> Result<Vec<Resource>, String> {
-        sort_resources_by_dependencies(&self.parsed.resources)
-    }
-
-    /// Reconcile pending prefix values against state while retaining the
-    /// resolver-owned evaluated file.
-    pub fn reconcile_prefixed_names(
-        &mut self,
-        find_state: &dyn Fn(&str, &str, &str) -> Option<carina_core::identifier::PrefixStateInfo>,
-    ) {
-        let resource_count = self.parsed.resources.len(); // allow: direct — plan-time reconciliation
-        if self.prefix_fallbacks.len() != resource_count {
-            self.prefix_fallbacks = self
-                .parsed
-                .resources
-                .iter()
-                .map(|resource| {
-                    resource
-                        .prefixes
-                        .keys()
-                        .filter_map(|attribute| {
-                            resource
-                                .attributes
-                                .get(attribute)
-                                .cloned()
-                                .map(|value| (attribute.clone(), value))
-                        })
-                        .collect()
-                })
-                .collect();
+        Self {
+            inner: carina_core::resource::CanonicalConfigResourcePair::from_resolved_file(
+                parsed, unresolved,
+            ),
         }
-        carina_core::identifier::reconcile_prefixed_names(&mut self.parsed.resources, find_state);
-    }
-
-    /// Rebuild prefix-owned desired values from the post-hydration current
-    /// snapshot. Restoring the pending fallback before overlaying current
-    /// or persisted state guarantees that clearing a marker cannot retain an
-    /// unknown that came from the earlier identity pass, while an omitted
-    /// readback still reuses the stored generated name.
-    pub fn reconcile_refreshed_prefixed_names(
-        &mut self,
-        find_state: &dyn Fn(&str, &str, &str) -> Option<carina_core::identifier::PrefixStateInfo>,
-    ) {
-        let resources = &mut self.parsed.resources; // allow: direct — plan-time reconciliation
-        for (resource, fallbacks) in resources.iter_mut().zip(&self.prefix_fallbacks) {
-            for (attribute, value) in fallbacks {
-                resource.set_attr(attribute.clone(), value.clone());
-            }
-        }
-        carina_core::identifier::reconcile_prefixed_names(&mut self.parsed.resources, find_state);
-    }
-
-    /// Reconcile anonymous module-instance addresses against state without
-    /// exposing a mutable resource vector.
-    pub fn reconcile_anonymous_module_instances(
-        &mut self,
-        find_state_names_by_type: &dyn Fn(&str, &str) -> Vec<String>,
-        claims: &carina_core::identifier::StateBlockClaims,
-    ) where
-        E: carina_core::parser::ExportParamLike<NoPlaceholder, AbsoluteBindingAddress>,
-    {
-        carina_core::module_resolver::reconcile_anonymous_module_instances(
-            &mut self.parsed,
-            find_state_names_by_type,
-            claims,
-        );
-    }
-
-    /// Partition and materialize this pair's own deferred-for templates as one
-    /// atomic update of the owned evaluated file. Generated children and
-    /// retained templates both inherit canonical attribute names from the
-    /// already-resolved file.
-    pub fn expand_deferred_for_expressions(
-        &mut self,
-        bindings: &carina_core::binding_index::IterableBindings<'_>,
-        type_checks: &dyn carina_core::validation::deferred_types::ProviderTypeCheckContext,
-    ) -> Result<
-        (
-            carina_core::parser::ResolvedDeferredForExpressions,
-            DeferredCreateTargets,
-        ),
-        carina_core::parser::DeferredForExpansionError,
-    > {
-        let (selected, retained) = DeferredCreateTargets::partition_for_expansion(
-            self.parsed.take_deferred_for_expressions(),
-            bindings,
-            type_checks.catalog(),
-        );
-        self.parsed.warnings.retain(|warning| {
-            warning.kind != carina_core::parser::WarningKind::DeferredFor
-                || !retained
-                    .templates()
-                    .iter()
-                    .any(|deferred| deferred.location().matches_deferred_warning(warning))
-        });
-        self.parsed.replace_deferred_for_expressions(selected);
-        self.parsed
-            .expand_deferred_for_expressions(bindings, type_checks)?;
-        let residual = self.parsed.deferred_for_expressions().clone();
-        self.parsed
-            .deferred_for_expressions_mut()
-            .append_finalized(retained.templates().clone());
-        Ok((residual, retained))
-    }
-
-    /// Run the provider-bound desired normalization pipeline on the owned
-    /// evaluated resources and data sources.
-    pub async fn prepare_desired_side_for_plan(
-        &mut self,
-        provider_configs: &[carina_core::parser::ProviderConfig<
-            NoPlaceholder,
-            AbsoluteBindingAddress,
-        >],
-        normalizer: &dyn carina_core::provider::HostNormalizer,
-        schemas: &carina_core::schema::SchemaRegistry,
-    ) -> carina_core::provider::HostResult<()> {
-        carina_core::value::canonicalize_data_sources_with_schemas(
-            &mut self.parsed.data_sources,
-            schemas,
-        )?;
-        carina_core::executor::normalized::apply_host_desired_normalization_slice(
-            &mut self.parsed.resources,
-            provider_configs,
-            normalizer,
-            schemas,
-        )
-        .await
-    }
-
-    fn resources_for_build(&self) -> Result<(Vec<Resource>, Vec<Resource>), String> {
-        Ok((self.sorted_resources()?, self.unresolved.clone()))
     }
 }
 
@@ -551,7 +363,7 @@ impl ResolvedResourceViews {
         managed_stability: &HashMap<ResourceId, ManagedBindingStability>,
         session: &super::ValidationProviderCatalog,
     ) -> Result<(Self, Self), carina_core::resolver::ResolutionError> {
-        let (evaluated, unresolved) = resources.resources_for_build()?;
+        let (evaluated, unresolved) = resources.reference_sources()?;
         let evaluated = Self::build_inner(evaluated, &inputs, managed_stability, session)?;
         let unresolved = Self::build_inner(unresolved, &inputs, managed_stability, session)?;
         Ok((evaluated, unresolved))
@@ -572,12 +384,16 @@ impl ResolvedResourceViews {
     }
 
     fn build_inner(
-        unresolved: Vec<Resource>,
+        unresolved: AuthoredResourceSnapshots,
         inputs: &LivePreApplyInputs<'_>,
         managed_stability: &HashMap<ResourceId, ManagedBindingStability>,
         session: &super::ValidationProviderCatalog,
     ) -> Result<Self, carina_core::resolver::ResolutionError> {
-        let mut resources = unresolved.clone();
+        let mut resources = unresolved
+            .snapshots()
+            .iter()
+            .map(|snapshot| snapshot.as_resource().clone())
+            .collect::<Vec<_>>();
         let bindings = ResolvedBindings::pre_apply_live_with_stability(
             LivePreApplyInputs {
                 managed: &resources,
@@ -597,7 +413,7 @@ impl ResolvedResourceViews {
 
         Ok(Self {
             resources,
-            unresolved_resources: AuthoredResourceSnapshots::capture(unresolved),
+            unresolved_resources: unresolved,
             bindings,
         })
     }
@@ -790,7 +606,9 @@ mod tests {
     use super::*;
     use carina_core::binding_index::WaitAliasSpec;
     use carina_core::name_override::{NameOverride, NameOverrideAdmitted};
-    use carina_core::resource::{AccessPath, ConcreteValue, DeferredValue, PlanInputCurrent};
+    use carina_core::resource::{
+        AccessPath, ConcreteValue, DeferredValue, PlanInputCurrent, Value,
+    };
 
     fn absolute_binding(name: impl Into<String>) -> carina_core::resource::AbsoluteBindingAddress {
         carina_core::resource::absolute_binding_address_for_test(name)
@@ -884,7 +702,7 @@ mod tests {
         let mut canonical = resource("canonical", string("p1-generated"));
         canonical.prefixes.insert("name".into(), "p1-".into());
 
-        let snapshots = AuthoredResourceSnapshots::capture(vec![authored.clone()]);
+        let snapshots = AuthoredResourceSnapshots::for_test(vec![authored.clone()]);
         let pair = paired_unresolved_resource(&canonical, &snapshots.snapshots()[0]);
         let paired = pair.authored();
         assert_eq!(paired.id, canonical.id);

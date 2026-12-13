@@ -144,10 +144,10 @@ use carina_core::resolved_graph::DataSourceReadGraphMetadata;
 #[cfg(test)]
 use carina_core::resource::DeferredValue;
 use carina_core::resource::{
-    AbsoluteBindingAddress, BindingAddress, CanonicalAuthoredPair, ConcreteValue, Current,
-    DataSource, LiveComposition, ModuleSource, NoPlaceholder, ParserPlaceholder, PartialReadMarker,
-    PlaceholderKind, ResolvedResource, ResolvedResourceId, Resource, ResourceId,
-    SnapshotState as State, Value,
+    AbsoluteBindingAddress, AuthoredResourceSnapshots, BindingAddress, CanonicalAuthoredPair,
+    ConcreteValue, Current, DataSource, LiveComposition, ModuleSource, NoPlaceholder,
+    ParserPlaceholder, PartialReadMarker, PlaceholderKind, ResolvedResource, ResolvedResourceId,
+    Resource, ResourceId, SnapshotState as State, Value,
 };
 #[cfg(any(test, feature = "test-utils"))]
 use carina_core::schema::ValidatedResourceSchema;
@@ -966,7 +966,7 @@ impl<E> ValidationReady<ExpandedFile<E>> {
 impl<E> ValidationReady<CanonicalResourcePair<E>> {
     fn from_resolved_pair(
         parsed: carina_core::validation::ResolvedFile<E>,
-        unresolved: Vec<Resource>,
+        unresolved: AuthoredResourceSnapshots,
     ) -> Self {
         let provider_plan = parsed.provider_plan();
         Self {
@@ -1883,17 +1883,14 @@ fn resolve_pair_binding_uses<E: IntoExpandedExportParam<AbsoluteBindingAddress>>
 ) -> Result<
     (
         carina_core::validation::ResolvedFile<E::Expanded>,
-        Vec<Resource>,
+        AuthoredResourceSnapshots,
     ),
     AppError,
 > {
     require_expanded_config(pair.parsed(), base_dir)?;
     let (parsed, unresolved) = pair.into_parts();
     let parsed = resolve_file_binding_uses(parsed, base_dir, context, catalog)?;
-    let unresolved = unresolved
-        .into_iter()
-        .map(|resource| resource.into_expanded(context.schemas()))
-        .collect::<Result<_, _>>()?;
+    let unresolved = unresolved.into_expanded(context.schemas())?;
     Ok((parsed, unresolved))
 }
 
@@ -7801,7 +7798,7 @@ impl PostExpansionMode for PlanMode {
             .iter()
             .zip(inputs.paired_unresolved)
             .map(|(canonical, pair)| {
-                UnresolvedResource::paired(pair.with_canonical(canonical.as_inner().clone()))
+                UnresolvedResource::paired(pair.with_canonical(canonical.clone()))
             })
             .collect();
         PostExpansionResolvedResources {

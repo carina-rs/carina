@@ -1026,6 +1026,7 @@ fn plan_file_serde_round_trip() {
                 .into_iter()
                 .map(Resource::into_value_snapshot)
                 .map(|value| value.to_snapshot())
+                .map(carina_core::resource::AuthoredResourceSnapshot::for_test)
                 .collect(),
             current_states,
             compositions: vec![],
@@ -4031,6 +4032,7 @@ fn plan_file_serialization_redacts_secrets() {
             unresolved_resources: vec![redact_secrets_in_resource(&resource_with_secret).unwrap()]
                 .into_iter()
                 .map(|resource| resource.into_value_snapshot())
+                .map(carina_core::resource::AuthoredResourceSnapshot::for_test)
                 .collect(),
             compositions: vec![],
             data_sources: vec![],

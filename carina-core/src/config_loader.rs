@@ -403,9 +403,8 @@ impl AuthoredBindingView {
 /// This wrapper fixes the input shape for block-name resolution. Function calls
 /// may already be folded in this snapshot; it does not represent the exact
 /// authored reference graph. Core's block-name resolver consumes this value and
-/// returns its resources as plain resolved resources with no pairing guarantee;
-/// carina-cli validation wiring alone turns them into its canonical
-/// resource-pair typestate.
+/// returns a configuration owner carrying typed authored snapshots alongside
+/// the canonical resources.
 #[derive(Debug, Clone)]
 pub struct UnresolvedConfigSnapshot {
     parsed: ParsedFile,
@@ -413,10 +412,13 @@ pub struct UnresolvedConfigSnapshot {
 
 impl UnresolvedConfigSnapshot {
     /// Wrap a parsed pre-resolution snapshot for schema-aware alias
-    /// resolution. Core's block-name resolver returns its resources as plain
-    /// resolved resources with no pairing guarantee.
+    /// resolution. Core's block-name resolver preserves the authored role.
     pub fn from_parsed(parsed: ParsedFile) -> Self {
         Self { parsed }
+    }
+
+    pub(crate) fn parsed_mut(&mut self) -> &mut ParsedFile {
+        &mut self.parsed
     }
 
     pub(crate) fn into_inner(self) -> ParsedFile {

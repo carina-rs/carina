@@ -15,6 +15,7 @@ mod canonical_authored;
 pub(crate) use binding_map::BindingMapper;
 pub use canonical_authored::{
     AuthoredResourceSnapshot, AuthoredResourceSnapshots, CanonicalAuthoredPair,
+    CanonicalConfigResourcePair, CanonicalResourceIdentityError,
 };
 mod dependencies;
 pub use dependencies::{

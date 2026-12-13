@@ -287,7 +287,7 @@ fn validated_expanded_apply_config_for_test(
     .expect("the fixture's authored snapshot must resolve block aliases");
     let unresolved = snapshot
         .unresolved()
-        .iter()
+        .into_iter()
         .cloned()
         .map(|resource| resource.into_expanded(wiring.context().schemas()))
         .collect::<Result<Vec<_>, _>>()
@@ -1168,6 +1168,7 @@ for account_id in orgs.accounts {
             .into_iter()
             .map(|resource| resource.into_value_snapshot())
             .map(|value| value.to_snapshot())
+            .map(carina_core::resource::AuthoredResourceSnapshot::for_test)
             .collect(),
         compositions: Vec::new(),
         data_sources: Vec::new(),
@@ -1300,11 +1301,11 @@ async fn run_saved_plan_schema_fingerprint_case(
                 .unwrap()
                 .into_value_snapshot(),
         ],
-        unresolved_resources: vec![
+        unresolved_resources: vec![carina_core::resource::AuthoredResourceSnapshot::for_test(
             carina_core::value::redact_secrets_in_resource(&resource)
                 .unwrap()
                 .into_value_snapshot(),
-        ],
+        )],
         compositions: Vec::new(),
         data_sources: Vec::new(),
         data_source_origins: Vec::new(),
@@ -4619,6 +4620,7 @@ async fn saved_plan_apply_reconstructs_and_dispatches_deferred_data_source_read(
             .into_iter()
             .map(|resource| resource.into_value_snapshot())
             .map(|value| value.to_snapshot())
+            .map(carina_core::resource::AuthoredResourceSnapshot::for_test)
             .collect(),
         compositions: Vec::new(),
         data_sources: (vec![lookup.clone().into_value_snapshot()])
@@ -4790,6 +4792,7 @@ async fn saved_plan_apply_rejects_module_constraint_learned_from_upstream_create
         unresolved_resources: (vec![producer.into_value_snapshot(), consumer_for_unresolved])
             .into_iter()
             .map(|value| value.to_snapshot())
+            .map(carina_core::resource::AuthoredResourceSnapshot::for_test)
             .collect(),
         compositions: vec![saved_composition],
         data_sources: Vec::new(),
@@ -5465,6 +5468,7 @@ async fn saved_plan_apply_does_not_save_or_release_after_heartbeat_lock_loss() {
             .into_iter()
             .map(|resource| resource.into_value_snapshot())
             .map(|value| value.to_snapshot())
+            .map(carina_core::resource::AuthoredResourceSnapshot::for_test)
             .collect(),
         compositions: Vec::new(),
         data_sources: Vec::new(),
@@ -11187,6 +11191,7 @@ mod saved_plan_version_tests {
                 .into_iter()
                 .map(|resource| resource.into_value_snapshot())
                 .map(|value| value.to_snapshot())
+                .map(carina_core::resource::AuthoredResourceSnapshot::for_test)
                 .collect(),
             compositions: Vec::new(),
             data_sources: Vec::new(),
