@@ -3725,6 +3725,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn state_bucket_delete_request_asks_provider_to_empty_the_bucket() {
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert("aws", ResourceSchema::new("s3.Bucket").validate().unwrap());
+
+        let provider = std::sync::Arc::new(BucketDeleteRecorder::default());
+        let permit = state_bucket_delete_permit(
+            &schemas,
+            &bucket_delete_configuration("state"),
+            "aws",
+            "s3.Bucket",
+        )
+        .expect("the registered bucket schema must resolve");
+        carina_core::executor::dispatch_delete(
+            &crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider))),
+            permit,
+            &schemas,
+        )
+        .await
+        .unwrap();
+        let request = provider
+            .request
+            .lock()
+            .unwrap()
+            .take()
+            .expect("provider received delete");
+
+        assert!(request.directives().force_delete());
+    }
+
+    #[tokio::test]
     async fn state_bucket_delete_dispatches_with_scheduler_permit() {
         use carina_provider_mock::{
             ConfiguredBuiltinMock, MockBehavior, MockObservations, MockScope,
