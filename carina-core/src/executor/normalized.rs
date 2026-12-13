@@ -692,6 +692,150 @@ fn record_plaintext_copy(value: &Value) {
 #[cfg(test)]
 mod correspondence_tests {
     use super::*;
+    use crate::resource::{ApplyTimeUnknown, PendingPrefixName, PendingReRead, ReReadReason};
+
+    fn assert_unknown_name_keeps_secret_leaf_positions(unknown: ApplyTimeUnknown) {
+        let source: indexmap::IndexMap<String, Value> = indexmap::IndexMap::from([
+            (
+                "name".into(),
+                Value::Deferred(DeferredValue::Unknown(unknown.clone())),
+            ),
+            (
+                "comment".into(),
+                Value::Concrete(ConcreteValue::String("public".into())),
+            ),
+            (
+                "tags".into(),
+                Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([
+                    (
+                        "Purpose".into(),
+                        Value::Concrete(ConcreteValue::String("p".into())),
+                    ),
+                    (
+                        "SecretTag".into(),
+                        Value::Concrete(ConcreteValue::String(
+                            "issue-4745-secret-plaintext".into(),
+                        ))
+                        .into_secret(),
+                    ),
+                ]))),
+            ),
+        ]);
+        let mut target: indexmap::IndexMap<String, Value> = source
+            .iter()
+            .map(|(key, value)| (key.clone(), unwrap_secret(value)))
+            .collect();
+        RestoredSecrets::default().restore_attributes(&source, &mut target);
+
+        assert!(
+            matches!(&target["name"], Value::Deferred(DeferredValue::Unknown(actual)) if actual == &unknown),
+            "unchanged Unknown name must stay bare, never Secret: {:?}",
+            target["name"],
+        );
+        assert_eq!(target["comment"], source["comment"], "public sibling");
+        let Value::Concrete(ConcreteValue::Map(tags)) = &target["tags"] else {
+            panic!("tags container must stay public: {:?}", target["tags"]);
+        };
+        assert_eq!(
+            tags["Purpose"],
+            Value::Concrete(ConcreteValue::String("p".into())),
+        );
+        assert!(matches!(
+            &tags["SecretTag"],
+            Value::Deferred(DeferredValue::Secret(payload))
+                if payload.expose_plaintext() == &Value::Concrete(ConcreteValue::String("issue-4745-secret-plaintext".into()))
+        ));
+    }
+
+    #[test]
+    fn issue_4745_pending_prefix_name_keeps_secret_leaf_positions() {
+        assert_unknown_name_keeps_secret_leaf_positions(ApplyTimeUnknown::PendingPrefixName(
+            PendingPrefixName::new("a-".into()),
+        ));
+    }
+
+    #[test]
+    fn issue_4745_pending_reread_keeps_secret_leaf_positions() {
+        assert_unknown_name_keeps_secret_leaf_positions(ApplyTimeUnknown::PendingReRead(
+            PendingReRead::new(ReReadReason::Incomplete {
+                detail: "provider returned a partial read".into(),
+            }),
+        ));
+    }
+
+    #[test]
+    fn issue_4745_unknown_list_element_keeps_secret_leaf_positions() {
+        let pending = PendingPrefixName::new("a-".into());
+        let public = Value::Concrete(ConcreteValue::String("public".into()));
+        let secret = Value::Concrete(ConcreteValue::String("issue-4745-secret-plaintext".into()))
+            .into_secret();
+        let source: indexmap::IndexMap<String, Value> = indexmap::IndexMap::from([(
+            "items".into(),
+            Value::Concrete(ConcreteValue::List(vec![
+                Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+                    pending.clone(),
+                ))),
+                public.clone(),
+                secret.clone(),
+            ])),
+        )]);
+        let mut target: indexmap::IndexMap<String, Value> = source
+            .iter()
+            .map(|(key, value)| (key.clone(), unwrap_secret(value)))
+            .collect();
+        RestoredSecrets::default().restore_attributes(&source, &mut target);
+
+        let Value::Concrete(ConcreteValue::List(items)) = &target["items"] else {
+            panic!("list containing an unchanged Unknown must stay public, never Secret");
+        };
+        assert_eq!(items.len(), 3);
+        assert!(matches!(
+            &items[0],
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(actual))) if actual == &pending
+        ));
+        assert_eq!(items[1], public, "public list sibling");
+        assert_eq!(items[2], secret, "only the secret list leaf is restored");
+    }
+
+    #[test]
+    fn issue_4745_unknown_map_entry_keeps_secret_leaf_positions() {
+        let pending = PendingPrefixName::new("a-".into());
+        let public = Value::Concrete(ConcreteValue::String("p".into()));
+        let secret = Value::Concrete(ConcreteValue::String("issue-4745-secret-plaintext".into()))
+            .into_secret();
+        let source: indexmap::IndexMap<String, Value> = indexmap::IndexMap::from([(
+            "tags".into(),
+            Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([
+                (
+                    "Pending".into(),
+                    Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+                        pending.clone(),
+                    ))),
+                ),
+                ("Purpose".into(), public.clone()),
+                ("SecretTag".into(), secret.clone()),
+            ]))),
+        )]);
+        let mut target: indexmap::IndexMap<String, Value> = source
+            .iter()
+            .map(|(key, value)| (key.clone(), unwrap_secret(value)))
+            .collect();
+        RestoredSecrets::default().restore_attributes(&source, &mut target);
+
+        let Value::Concrete(ConcreteValue::Map(tags)) = &target["tags"] else {
+            panic!("map containing an unchanged Unknown must stay public, never Secret");
+        };
+        assert_eq!(tags.len(), 3);
+        assert!(matches!(
+            &tags["Pending"],
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(actual))) if actual == &pending
+        ));
+        assert_eq!(tags["Purpose"], public, "public map sibling");
+        assert_eq!(
+            tags["SecretTag"], secret,
+            "only the secret map leaf is restored"
+        );
+    }
 
     #[test]
     fn unchanged_recursive_secret_restoration_has_linear_correspondence_work() {
