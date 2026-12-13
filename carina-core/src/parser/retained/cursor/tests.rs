@@ -684,6 +684,57 @@ fn cursor_api_children_and_edges_share_the_judged_snapshot() {
 }
 
 #[test]
+fn issue_4745_materialized_unchanged_unknown_keeps_generation() {
+    use crate::resource::{ApplyTimeUnknown, DeferredValue, PendingPrefixName};
+
+    let slot =
+        slot("let input = 'authored'").materialized(&Value::Deferred(DeferredValue::Unknown(
+            ApplyTimeUnknown::PendingPrefixName(PendingPrefixName::new("prefix-".into())),
+        )));
+    let projection = slot.projection().unwrap().clone();
+
+    let materialized = slot.materialized(&projection);
+
+    assert_eq!(materialized.generation(), slot.generation());
+    assert!(materialized.cursor().is_ok());
+}
+
+#[test]
+fn issue_4745_synchronize_unchanged_nested_unknown_keeps_projection() {
+    use crate::resource::{ApplyTimeUnknown, ConcreteValue, DeferredValue, PendingPrefixName};
+
+    let slot =
+        slot("let input = ['authored']").materialized(&Value::Concrete(ConcreteValue::List(vec![
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+                PendingPrefixName::new("prefix-".into()),
+            ))),
+        ])));
+    let projection = slot.projection().unwrap().clone();
+    let generation = slot.generation();
+    let snapshot = slot.snapshot.clone().unwrap();
+    let Some(Value::Concrete(ConcreteValue::List(items))) = slot.projection() else {
+        panic!("expected a list projection");
+    };
+    let allocation = items.as_ptr();
+    let mut slots = AuthoredSlots::default();
+    slots.slots.insert("input".to_owned(), slot);
+
+    slots.synchronize(&indexmap::IndexMap::from([("input".into(), projection)]));
+
+    let synchronized = slots.get("input").unwrap();
+    let Some(Value::Concrete(ConcreteValue::List(items))) = synchronized.projection() else {
+        panic!("expected a list projection");
+    };
+    assert!(std::ptr::eq(allocation, items.as_ptr()));
+    assert_eq!(synchronized.generation(), generation);
+    assert!(Arc::ptr_eq(
+        synchronized.snapshot.as_ref().unwrap(),
+        &snapshot
+    ));
+    assert!(synchronized.cursor().is_ok());
+}
+
+#[test]
 fn cursor_api_rebuilding_a_projection_advances_its_generation() {
     let mut slot = slot("let input = 'before'");
     let snapshot = slot.snapshot.clone().unwrap();

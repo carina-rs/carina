@@ -1,4 +1,7 @@
-//! Measure apply-time patch augmentation on existing prefix-named resources.
+//! Updates to existing prefix-named resources send exactly the changed patch keys.
+//!
+//! Live and saved-plan applies send only `tags` for the existing resource and
+//! `comment` plus `tags` for its consumer, preserving both generated names.
 
 use std::fs;
 use std::process::{Command, Output};
@@ -87,11 +90,12 @@ fn render(output: &Output) -> String {
     )
 }
 
-fn measure_update(saved: bool) {
+fn assert_update_patch_keys(saved: bool) {
     let scenario = Scenario::new();
     scenario.run(&["init", "."]);
     scenario.run(&["apply", "--auto-approve", "."]);
     let before = scenario.json("carina.state.json");
+    // The upstream replacement changes the consumer's comment; both resources change tags.
     scenario.configuration("two", "k2");
 
     let preview = scenario.run(&["plan", "--out", "update.plan.json", "."]);
@@ -122,18 +126,15 @@ fn measure_update(saved: bool) {
         assert_eq!(keys, expected);
         let attrs = &update["to"]["attributes"];
         assert!(attrs["name"].get("String").is_some());
-        eprintln!(
-            "MEASURE saved={saved} Update {identity}: plan keys={keys:?}; to attributes={attrs}"
-        );
     }
     assert_eq!(updates, 2);
-    eprintln!("MEASURE saved={saved} plan display:\n{preview}");
 
     scenario.run(&[
         "apply",
         "--auto-approve",
         if saved { "update.plan.json" } else { "." },
     ]);
+    // The provider must receive the same exact keys as the Update effects.
     let patches = fs::read_to_string(scenario.0.path().join("patches.jsonl")).unwrap();
     let mut count = 0;
     for line in patches.lines() {
@@ -152,7 +153,6 @@ fn measure_update(saved: bool) {
             vec!["comment", "tags"]
         };
         assert_eq!(keys, expected);
-        eprintln!("MEASURE saved={saved} {resource}: patch keys={keys:?}");
         count += 1;
     }
     assert_eq!(count, 2);
@@ -174,11 +174,11 @@ fn measure_update(saved: bool) {
 }
 
 #[test]
-fn issue_4745_existing_prefix_update_live_patch_keys() {
-    measure_update(false);
+fn issue_4745_live_prefix_update_sends_only_expected_patch_keys() {
+    assert_update_patch_keys(false);
 }
 
 #[test]
-fn issue_4745_existing_prefix_update_saved_patch_keys() {
-    measure_update(true);
+fn issue_4745_saved_prefix_update_sends_only_expected_patch_keys() {
+    assert_update_patch_keys(true);
 }

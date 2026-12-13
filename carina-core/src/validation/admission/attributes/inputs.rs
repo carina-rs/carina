@@ -494,7 +494,9 @@ impl<B: BindingAddress> ResourceAttributeInputs<B> {
                         }
                         None => Some(value),
                     };
-                    if slot.projection() != source {
+                    if slot.projection().map(UnchangedSnapshot::value)
+                        != source.map(UnchangedSnapshot::value)
+                    {
                         return Err(MissingEvidence::new("resource slot/projection pairing"));
                     }
                     slot.cursor()?;
@@ -951,6 +953,59 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_4745_unchanged_unknown_projection_keeps_authored_pairing() {
+        use crate::resource::{ApplyTimeUnknown, DeferredValue, PendingPrefixName};
+
+        let catalog = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let mut parsed = crate::parser::parse_and_resolve("mock.Sink { attr = 'authored' }")
+            .unwrap()
+            .resolve_root_for_test();
+        let attributes = IndexMap::from([(
+            "attr".into(),
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+                PendingPrefixName::new("prefix-".into()),
+            ))),
+        )]);
+        parsed.resources[0]
+            .authored_slots
+            .replace_projections(&attributes);
+        parsed.resources[0].attributes = attributes;
+        let schemas = SchemaRegistry::new();
+        let configuration = crate::config_loader::load_buffer_configuration(
+            &parsed,
+            &schemas,
+            &catalog,
+            crate::upstream_exports::UpstreamTypeSource::Unavailable,
+        );
+        let judged = configuration.judged();
+        let tree = crate::parser::AnalysisTree::try_from_file(judged.file()).unwrap();
+        let resource = tree.resources().next().unwrap();
+        let values = IndexMap::from([(
+            "attr".into(),
+            resource
+                .authored_slot("attr")
+                .unwrap()
+                .projection()
+                .unwrap()
+                .clone(),
+        )]);
+
+        let inputs =
+            ResourceAttributeInputs::from_resolved_for_test(resource, &values, judged.report())
+                .unwrap();
+
+        assert!(
+            matches!(
+                inputs
+                    .input(resource, "attr", judged.report(), None)
+                    .unwrap(),
+                AttributeInput::Authored { .. }
+            ),
+            "a cloned Unknown projection must retain authored pairing"
+        );
+    }
 
     #[test]
     fn r11_missing_omitted_source_evidence_is_a_failure() {

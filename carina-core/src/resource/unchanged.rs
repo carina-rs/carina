@@ -1,8 +1,11 @@
 //! Equality for checking a value before and after a step on the same tree.
 //!
-//! `Value::eq` answers the differ's question and deliberately rejects Unknowns.
-//! This borrowed view instead compares their reasons structurally. Maps ignore
-//! insertion order; lists retain it. Diagnostic locations are not value data.
+//! `Value::eq` deliberately rejects Unknowns; this view compares their reasons.
+//! Concrete leaves follow `Value::eq`. Deferred expressions compare variant by
+//! variant, ignoring source locations: `FunctionCall` never equals `Unavailable`,
+//! `Unavailable` reasons are compared, and `ResolvedFunctionCall` compares its
+//! function table but not its source line. Maps ignore insertion order; lists
+//! retain it. Stricter comparisons only select callers' conservative "changed" path.
 
 use super::{
     AbsoluteBindingAddress, AccessExpr, BindingAddress, ConcreteValue, DeferredValue,
