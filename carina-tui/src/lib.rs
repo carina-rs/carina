@@ -10,6 +10,7 @@ mod app;
 pub mod module_info_app;
 mod module_info_ui;
 mod row;
+pub mod terminal;
 mod ui;
 
 #[cfg(test)]
@@ -30,8 +31,6 @@ fn fixture_applied_identifier(
 use std::{collections::HashMap, io};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
-use crossterm::{ExecutableCommand, execute};
 use ratatui::prelude::*;
 
 use carina_core::explicit::ExplicitFieldsView;
@@ -277,30 +276,21 @@ fn run_tui<A>(
     key_fn: impl Fn(&mut A, KeyCode) -> KeyAction,
     app: &mut A,
 ) -> io::Result<()> {
-    terminal::enable_raw_mode()?;
-    io::stdout().execute(EnterAlternateScreen)?;
+    let _session = terminal::TerminalGuard::alternate_screen()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
-    let result = (|| {
-        loop {
-            terminal.draw(|frame| draw_fn(frame, app))?;
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-                if key_fn(app, key.code) == KeyAction::Quit {
-                    return Ok(());
-                }
+    loop {
+        terminal.draw(|frame| draw_fn(frame, app))?;
+        if let Event::Key(key) = event::read()? {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            if key_fn(app, key.code) == KeyAction::Quit {
+                return Ok(());
             }
         }
-    })();
-
-    terminal::disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-
-    result
+    }
 }
 
 #[cfg(test)]

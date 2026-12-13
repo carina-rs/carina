@@ -1804,9 +1804,18 @@ pub enum AppError {
     StateLockLost { error: BackendError },
 }
 
+impl From<carina_core::shutdown::CleanupRefused> for AppError {
+    fn from(_: carina_core::shutdown::CleanupRefused) -> Self {
+        Self::Interrupted
+    }
+}
+
 impl From<crate::commands::init::InitError> for AppError {
     fn from(error: crate::commands::init::InitError) -> Self {
-        Self::Init(Box::new(error))
+        match error {
+            crate::commands::init::InitError::CleanupRefused(_) => Self::Interrupted,
+            error => Self::Init(Box::new(error)),
+        }
     }
 }
 

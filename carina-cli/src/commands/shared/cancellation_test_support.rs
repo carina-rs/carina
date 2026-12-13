@@ -7,7 +7,7 @@ use carina_core::shutdown::ShutdownToken;
 use carina_core::shutdown::testing::{
     TestShutdownTrigger, same_shutdown_channel, shutdown_channel,
 };
-use carina_state::{BackendError, BackendResult, LockInfo, RawState, StateBackend, StateFile};
+use carina_state::{BackendError, BackendResult, RawState, StateBackend, StateFile};
 use tempfile::TempDir;
 
 /// Delegates state I/O to a local backend but simulates another process taking
@@ -68,20 +68,31 @@ impl StateBackend for LockLossBackend {
         self.inner.read_state_bytes().await
     }
 
-    async fn write_state(&self, state: &StateFile) -> BackendResult<()> {
-        self.inner.write_state(state).await
+    async fn write_state(
+        &self,
+        state: &StateFile,
+        section: &carina_core::shutdown::CleanupSection,
+    ) -> BackendResult<()> {
+        self.inner.write_state(state, section).await
     }
 
-    async fn acquire_lock(&self, operation: &str) -> BackendResult<LockInfo> {
-        self.inner.acquire_lock(operation).await
+    async fn acquire_lock(
+        &self,
+        operation: &str,
+        section: carina_core::shutdown::CleanupSection,
+    ) -> BackendResult<carina_state::HeldLock> {
+        self.inner.acquire_lock(operation, section).await
     }
 
-    async fn release_lock(&self, lock: &LockInfo) -> BackendResult<()> {
+    async fn release_lock(&self, lock: &carina_state::HeldLock) -> BackendResult<()> {
         self.releases.fetch_add(1, Ordering::SeqCst);
         self.inner.release_lock(lock).await
     }
 
-    async fn renew_lock(&self, _lock: &LockInfo) -> BackendResult<LockInfo> {
+    async fn renew_lock(
+        &self,
+        _lock: &carina_state::HeldLock,
+    ) -> BackendResult<carina_state::HeldLock> {
         self.fail_renewal.notified().await;
         self.renewal_failed.notify_one();
         Err(BackendError::LockNotHeld(
@@ -89,7 +100,11 @@ impl StateBackend for LockLossBackend {
         ))
     }
 
-    async fn write_state_locked(&self, state: &StateFile, lock: &LockInfo) -> BackendResult<()> {
+    async fn write_state_locked(
+        &self,
+        state: &StateFile,
+        lock: &carina_state::HeldLock,
+    ) -> BackendResult<()> {
         self.locked_writes.fetch_add(1, Ordering::SeqCst);
         self.inner.write_state_locked(state, lock).await
     }
@@ -97,7 +112,7 @@ impl StateBackend for LockLossBackend {
     async fn write_state_locked_for_cleanup(
         &self,
         state: &StateFile,
-        lock: &LockInfo,
+        lock: &carina_state::HeldLock,
         permit: &carina_state::CleanupPermit<'_>,
     ) -> BackendResult<()> {
         self.locked_writes.fetch_add(1, Ordering::SeqCst);

@@ -831,9 +831,17 @@ async fn fn_body_dot_5_5_mock_apply_replans_cleanly() {
         carina_provider_mock::MockBehavior::default(),
         carina_provider_mock::MockScope::memory(),
     );
-    carina_cli::commands::init::run_init(&runtime, root, false, false, false, false)
-        .await
-        .unwrap();
+    carina_cli::commands::init::run_init(
+        &runtime,
+        root,
+        false,
+        false,
+        false,
+        false,
+        carina_core::shutdown::ShutdownToken::running(),
+    )
+    .await
+    .unwrap();
     carina_cli::commands::apply::run_apply_with_factories_for_test(&runtime, root, Vec::new())
         .await
         .unwrap();

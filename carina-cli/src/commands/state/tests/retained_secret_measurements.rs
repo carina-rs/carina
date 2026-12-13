@@ -456,7 +456,10 @@ async fn assert_public_desired_commands(shape: PublicDesiredCase) {
     row.binding = Some(absolute_binding("sink"));
     initial.upsert_resource(row).unwrap();
     let backend = crate::commands::local_backend_for_test(state_path.clone());
-    backend.write_state(&initial).await.unwrap();
+    backend
+        .write_state(&initial, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     let base = carina_core::paths::ResolvedPath::new(path).unwrap();
     let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
     if shape == PublicDesiredCase::CancelPreparation {

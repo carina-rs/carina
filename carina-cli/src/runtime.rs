@@ -49,6 +49,7 @@ impl BuiltinMockInputs {
 #[derive(Clone, Default)]
 pub struct InvocationHooks {
     pub plan_drift_handshake_dir: Option<PathBuf>,
+    pub provider_load_handshake_dir: Option<PathBuf>,
     pub capture_live_apply_plan: Option<PathBuf>,
     #[cfg(test)]
     test: Arc<TestInvocationHooks>,

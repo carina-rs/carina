@@ -116,7 +116,13 @@ async fn mock_backend_with_service(service: impl MockService) -> S3Backend {
 
 async fn create_bucket_and_seed_empty_state(backend: &S3Backend) {
     backend.create_bucket().await.unwrap();
-    backend.write_state(&StateFile::new()).await.unwrap();
+    backend
+        .write_state(
+            &StateFile::new(),
+            &carina_core::shutdown::testing::cleanup_section(),
+        )
+        .await
+        .unwrap();
 }
 
 struct FailingCreateBucketService {
@@ -494,7 +500,7 @@ async fn storage_readiness_capability_creates_bucket_with_public_access_blocked(
         .await
         .auto_create()
         .unwrap()
-        .create()
+        .create(&carina_core::shutdown::testing::cleanup_section())
         .await
         .unwrap();
 
@@ -676,7 +682,10 @@ async fn write_then_read_state_round_trips() {
         "precondition: the written state carries one resource",
     );
 
-    backend.write_state(&written).await.unwrap();
+    backend
+        .write_state(&written, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
 
     let read_back = backend
         .read_state()
@@ -736,8 +745,14 @@ async fn lower_serial_same_lineage_write_replaces_remote_state() {
     let mut newer = older.clone();
     newer.increment_serial();
 
-    backend.write_state(&newer).await.unwrap();
-    backend.write_state(&older).await.unwrap();
+    backend
+        .write_state(&newer, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
+    backend
+        .write_state(&older, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
 
     let persisted = backend.read_state().await.unwrap().unwrap();
     assert_eq!(persisted.lineage, older.lineage);
@@ -775,7 +790,11 @@ async fn abandoned_older_put_cannot_overwrite_a_completed_newer_put() {
 
     let older_write = {
         let backend = Arc::clone(&backend);
-        tokio::spawn(async move { backend.write_state(&older).await })
+        tokio::spawn(async move {
+            backend
+                .write_state(&older, &carina_core::shutdown::testing::cleanup_section())
+                .await
+        })
     };
     landed.notified().await;
     older_write.abort();
@@ -783,7 +802,10 @@ async fn abandoned_older_put_cannot_overwrite_a_completed_newer_put() {
     release.add_permits(1);
     completed.notified().await;
 
-    backend.write_state(&newer).await.unwrap();
+    backend
+        .write_state(&newer, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
 
     let persisted = backend.read_state().await.unwrap().unwrap();
     assert_eq!(persisted.lineage, newer.lineage);
@@ -820,7 +842,7 @@ async fn repeated_state_write_conflicts_are_bounded() {
     enabled.store(true, Ordering::SeqCst);
 
     let error = backend
-        .write_state(&state)
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
         .await
         .expect_err("every conditional state PUT should conflict");
 
@@ -855,7 +877,10 @@ async fn cleanup_state_put_timeout_retains_an_unconfirmed_outcome_after_commit()
         .await,
     );
     create_bucket_and_seed_empty_state(&backend).await;
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     let mut state = backend.read_state().await.unwrap().unwrap();
     state.increment_serial();
     let (trigger, shutdown) = carina_core::shutdown::testing::shutdown_channel();
@@ -875,7 +900,13 @@ async fn cleanup_state_put_timeout_retains_an_unconfirmed_outcome_after_commit()
     completed.notified().await;
     assert_eq!(backend.read_state().await.unwrap().unwrap().serial, 1);
     published.release_lock_for_cleanup(&lock).await.unwrap();
-    let next = backend.acquire_lock("verify release").await.unwrap();
+    let next = backend
+        .acquire_lock(
+            "verify release",
+            carina_core::shutdown::testing::cleanup_section(),
+        )
+        .await
+        .unwrap();
     assert_ne!(next.id(), lock.id());
     backend.release_lock(&next).await.unwrap();
 }
@@ -913,7 +944,10 @@ async fn cleanup_locked_write_with_cached_state_etag_uses_three_s3_calls() {
         true,
     );
     let mut state = backend.read_state().await.unwrap().unwrap();
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     state.increment_serial();
 
     enabled.store(true, Ordering::SeqCst);
@@ -985,7 +1019,13 @@ async fn published_exports_read_does_not_seed_the_state_etag_cache() {
 
     enabled.store(true, Ordering::SeqCst);
     read_published_exports(&backend).await.unwrap().unwrap();
-    backend.write_state(&next_state).await.unwrap();
+    backend
+        .write_state(
+            &next_state,
+            &carina_core::shutdown::testing::cleanup_section(),
+        )
+        .await
+        .unwrap();
     enabled.store(false, Ordering::SeqCst);
 
     let recorded: Vec<_> = calls
@@ -1031,7 +1071,10 @@ async fn cleanup_locked_write_with_known_absent_state_uses_three_s3_calls() {
 
     backend.create_bucket().await.unwrap();
     assert!(backend.read_state().await.unwrap().is_none());
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     let mut state = StateFile::new();
     state.increment_serial();
 
@@ -1091,7 +1134,10 @@ async fn acquire_then_release_lock_round_trips() {
     create_bucket_and_seed_empty_state(&backend).await;
 
     // No lock held: acquire writes the lock object and succeeds.
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
 
     // Release verifies ownership via a read, then deletes the object.
     backend.release_lock(&lock).await.unwrap();
@@ -1115,7 +1161,10 @@ async fn write_state_locked_succeeds_for_held_lock() {
     let backend = mock_backend().await;
     create_bucket_and_seed_empty_state(&backend).await;
 
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
 
     let mut state = StateFile::new();
     state.increment_serial();
@@ -1157,7 +1206,10 @@ async fn locked_state_conflict_rechecks_ownership_before_retrying() {
     create_bucket_and_seed_empty_state(backend.as_ref()).await;
 
     let initial = backend.read_state().await.unwrap().unwrap();
-    let held_lock = backend.acquire_lock("apply").await.unwrap();
+    let held_lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
 
     // Advance the object behind the backend's cached ETag so its next state
     // PUT reaches the precondition-conflict retry path.
@@ -1226,7 +1278,10 @@ async fn locked_state_conflict_rechecks_ownership_before_retrying() {
 async fn cancellation_cleanup_write_and_release_preserve_the_lock_protocol() {
     let backend = mock_backend().await;
     create_bucket_and_seed_empty_state(&backend).await;
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     let mut state = StateFile::new();
     state.increment_serial();
 
@@ -1261,7 +1316,10 @@ async fn write_state_locked_rejects_write_when_lock_not_held() {
     let backend = mock_backend().await;
     create_bucket_and_seed_empty_state(&backend).await;
 
-    let lock = backend.acquire_lock("apply").await.unwrap();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     backend.release_lock(&lock).await.unwrap();
 
     let mut state = StateFile::new();
@@ -1288,10 +1346,13 @@ async fn acquire_lock_conflicts_with_held_lock() {
     let backend = mock_backend().await;
     create_bucket_and_seed_empty_state(&backend).await;
 
-    let first = backend.acquire_lock("apply").await.unwrap();
+    let first = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
 
     let err = backend
-        .acquire_lock("plan")
+        .acquire_lock("plan", carina_core::shutdown::testing::cleanup_section())
         .await
         .expect_err("a second acquire while a fresh lock is held must conflict");
     match err {
@@ -1349,7 +1410,10 @@ async fn acquire_lock_takes_over_expired_lock() {
         .expect("planting the expired lock must succeed");
 
     // acquire_lock sees the expired lock and replaces it with a fresh one.
-    let taken_over = backend.acquire_lock("plan").await.unwrap();
+    let taken_over = backend
+        .acquire_lock("plan", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     assert_ne!(
         taken_over.id(),
         expired.id(),
@@ -1374,7 +1438,10 @@ async fn renew_lock_rejects_when_lock_was_replaced() {
     let (backend, client) = mock_backend_with_client().await;
     create_bucket_and_seed_empty_state(&backend).await;
 
-    let original = backend.acquire_lock("apply").await.unwrap();
+    let original = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
 
     // Replace the lock object out-of-band with a different lock id.
     let usurper = test_lock("plan", 3600);

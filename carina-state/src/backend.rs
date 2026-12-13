@@ -821,6 +821,31 @@ impl StorageUnavailable {
 /// This trait defines the interface for storing and retrieving state files,
 /// as well as managing locks for concurrent access control.
 ///
+/// Acquiring a lock or writing state requires a cleanup obligation:
+///
+/// ```compile_fail
+/// use carina_state::StateBackend;
+/// async fn bypass(backend: &dyn StateBackend) {
+///     backend.acquire_lock("apply").await.unwrap();
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use carina_state::{StateBackend, StateFile};
+/// async fn bypass(backend: &dyn StateBackend, state: &StateFile) {
+///     backend.write_state(state).await.unwrap();
+/// }
+/// ```
+///
+/// Lock metadata alone cannot authorize a locked state write:
+///
+/// ```compile_fail
+/// use carina_state::{StateBackend, StateFile, LockInfo};
+/// async fn bypass(backend: &dyn StateBackend, state: &StateFile, lock: &LockInfo) {
+///     backend.write_state_locked(state, lock).await.unwrap();
+/// }
+/// ```
+///
 /// A bare backend cannot enter cancellation cleanup without a publication permit:
 ///
 /// ```compile_fail
@@ -861,31 +886,43 @@ pub trait StateBackend: Send + Sync {
     /// Write the state to the backend
     ///
     /// The state's serial number should be incremented before calling this
-    async fn write_state(&self, state: &StateFile) -> BackendResult<()>;
+    async fn write_state(
+        &self,
+        state: &StateFile,
+        section: &carina_core::shutdown::CleanupSection,
+    ) -> BackendResult<()>;
 
     /// Acquire a lock for the given operation
     ///
     /// This should fail if a lock is already held by another process
     /// (unless the existing lock has expired)
-    async fn acquire_lock(&self, operation: &str) -> BackendResult<LockInfo>;
+    async fn acquire_lock(
+        &self,
+        operation: &str,
+        section: carina_core::shutdown::CleanupSection,
+    ) -> BackendResult<crate::HeldLock>;
 
     /// Release a previously acquired lock
     ///
     /// This should verify that the lock being released matches the provided lock info
-    async fn release_lock(&self, lock: &LockInfo) -> BackendResult<()>;
+    async fn release_lock(&self, lock: &crate::HeldLock) -> BackendResult<()>;
 
     /// Renew a lock by refreshing its expiration timestamp.
     ///
-    /// Returns an updated `LockInfo` with a fresh TTL.  The caller must verify
+    /// Returns an updated `HeldLock` with a fresh TTL. The caller must verify
     /// that the on-disk lock still belongs to it; if the lock was stolen the
     /// method returns `LockNotHeld`.
-    async fn renew_lock(&self, lock: &LockInfo) -> BackendResult<LockInfo>;
+    async fn renew_lock(&self, lock: &crate::HeldLock) -> BackendResult<crate::HeldLock>;
 
     /// Write state after verifying the caller still holds the lock.
     ///
     /// This prevents silent state corruption when a lock has expired and been
     /// acquired by another process.
-    async fn write_state_locked(&self, state: &StateFile, lock: &LockInfo) -> BackendResult<()>;
+    async fn write_state_locked(
+        &self,
+        state: &StateFile,
+        lock: &crate::HeldLock,
+    ) -> BackendResult<()>;
 
     /// Write state during cancellation cleanup.
     ///
@@ -896,8 +933,9 @@ pub trait StateBackend: Send + Sync {
         &self,
         state: &StateFile,
         _permit: &crate::CleanupPermit<'_>,
+        section: &carina_core::shutdown::CleanupSection,
     ) -> BackendResult<()> {
-        self.write_state(state).await
+        self.write_state(state, section).await
     }
 
     /// Renew ownership and write state during cancellation cleanup.
@@ -908,7 +946,7 @@ pub trait StateBackend: Send + Sync {
     async fn write_state_locked_for_cleanup(
         &self,
         state: &StateFile,
-        lock: &LockInfo,
+        lock: &crate::HeldLock,
         _permit: &crate::CleanupPermit<'_>,
     ) -> BackendResult<()> {
         let renewed = self.renew_lock(lock).await?;
@@ -918,7 +956,7 @@ pub trait StateBackend: Send + Sync {
     /// Release a lock during cancellation cleanup using a bounded remote path.
     async fn release_lock_for_cleanup(
         &self,
-        lock: &LockInfo,
+        lock: &crate::HeldLock,
         _permit: &crate::CleanupPermit<'_>,
     ) -> BackendResult<()> {
         self.release_lock(lock).await

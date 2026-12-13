@@ -1,4 +1,11 @@
+disallowed-macros = [
+  { path = "crossterm::execute", reason = "issue terminal commands through carina_tui::terminal::TerminalGuard; inferred screen-command values evade type-path lints" },
+  { path = "crossterm::queue", reason = "issue terminal commands through carina_tui::terminal::TerminalGuard; inferred screen-command values evade type-path lints" },
+]
+
 disallowed-types = [
+  { path = "crossterm::terminal::EnterAlternateScreen", reason = "enter terminal modes through carina_tui::terminal::TerminalGuard so signal exits can restore them" },
+  { path = "crossterm::terminal::LeaveAlternateScreen", reason = "restore recorded terminal modes through carina_tui::terminal::TerminalGuard" },
   { path = "ureq::Agent", reason = "use ProviderAgent from carina-provider-resolver/src/http_agent.rs; raw agents can bypass provider connect, resolve, and idle timeouts" },
   # Clippy cannot resolve Config::default as a method path because Default is a
   # trait. Ban the raw type to cover that constructor (including qualified calls).
@@ -7,6 +14,18 @@ disallowed-types = [
 ]
 
 disallowed-methods = [
+  { path = "crossterm::ExecutableCommand::execute", reason = "issue terminal commands through carina_tui::terminal::TerminalGuard; inferred screen-command values evade type-path lints" },
+  { path = "crossterm::QueueableCommand::queue", reason = "issue terminal commands through carina_tui::terminal::TerminalGuard; inferred screen-command values evade type-path lints" },
+  { path = "crossterm::Command::write_ansi", reason = "issue terminal commands through carina_tui::terminal::TerminalGuard so mode changes are recorded" },
+  { path = "crossterm::Command::execute_winapi", allow-invalid = true, reason = "issue terminal commands through carina_tui::terminal::TerminalGuard so mode changes are recorded" },
+  { path = "crossterm::terminal::enable_raw_mode", reason = "enter raw mode through carina_tui::terminal::TerminalGuard so signal exits can restore it" },
+  { path = "crossterm::terminal::disable_raw_mode", reason = "restore recorded raw mode through carina_tui::terminal::TerminalGuard" },
+  { path = "ratatui::init", reason = "enter terminal modes through carina_tui::terminal::TerminalGuard; construct Terminal with the guarded backend" },
+  { path = "ratatui::try_init", reason = "enter terminal modes through carina_tui::terminal::TerminalGuard; construct Terminal with the guarded backend" },
+  { path = "ratatui::init_with_options", reason = "enter raw mode through carina_tui::terminal::TerminalGuard; construct Terminal with the guarded backend" },
+  { path = "ratatui::try_init_with_options", reason = "enter raw mode through carina_tui::terminal::TerminalGuard; construct Terminal with the guarded backend" },
+  { path = "ratatui::restore", reason = "restore only the terminal modes recorded by carina_tui::terminal::TerminalGuard" },
+  { path = "ratatui::try_restore", reason = "restore only the terminal modes recorded by carina_tui::terminal::TerminalGuard" },
   { path = "ureq::RequestBuilder::config", reason = "set provider request policy through carina-provider-resolver/src/http_agent.rs::provider_agent; request configuration can remove required timeouts or add total-transfer deadlines" },
   { path = "ureq::RequestExt::with_default_agent", reason = "use ProviderAgent from carina-provider-resolver/src/http_agent.rs; the default request agent omits provider connect, resolve, and idle timeouts" },
   { path = "ureq::RequestExt::with_agent", reason = "use ProviderAgent from carina-provider-resolver/src/http_agent.rs; request extensions can bypass the provider agent constructor" },

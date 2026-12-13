@@ -11,6 +11,7 @@ pub mod moved_hint;
 pub mod output_style;
 pub mod plan_image;
 pub mod plan_summary;
+pub mod process_exit;
 pub mod runtime;
 pub mod signal;
 #[cfg(any(test, feature = "test-utils"))]

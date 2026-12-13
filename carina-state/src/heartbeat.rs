@@ -6,7 +6,7 @@ use std::sync::Mutex as StdMutex;
 use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::{BackendError, LockInfo, StateBackend};
+use crate::{BackendError, HeldLock, StateBackend};
 
 /// Starts the single renewal task that owns a state lock during execution.
 pub struct LockHeartbeat;
@@ -35,14 +35,14 @@ pub struct LockedStateWriter {
 }
 
 struct LockOwnership {
-    lock: Mutex<Option<LockInfo>>,
+    lock: Mutex<Option<HeldLock>>,
     lost_message: StdMutex<Option<String>>,
     on_lost: StdMutex<Option<Box<dyn FnOnce() + Send + 'static>>>,
     lost: Notify,
 }
 
 impl LockOwnership {
-    fn new(lock: LockInfo, on_lost: impl FnOnce() + Send + 'static) -> Self {
+    fn new(lock: HeldLock, on_lost: impl FnOnce() + Send + 'static) -> Self {
         Self {
             lock: Mutex::new(Some(lock)),
             lost_message: StdMutex::new(None),
@@ -115,7 +115,7 @@ impl LockHeartbeat {
     /// Start renewing `lock` every third of its TTL.
     pub fn start(
         backend: Arc<dyn StateBackend>,
-        lock: LockInfo,
+        lock: HeldLock,
         on_lost: impl FnOnce() + Send + 'static,
     ) -> HeartbeatGuard {
         let interval = (lock.renewal_ttl() / 3).max(Duration::from_millis(1));
@@ -207,7 +207,7 @@ impl HeartbeatGuard {
 
     /// Stop renewals, join any renewal already in progress, and recover the
     /// most recently renewed lock capability.
-    pub async fn stop(mut self) -> Result<LockInfo, LockLost> {
+    pub async fn stop(mut self) -> Result<HeldLock, LockLost> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -226,7 +226,7 @@ impl HeartbeatGuard {
     /// Cleanup priority may have only a small process-exit budget. Aborting the
     /// task is safe because the last completed lock capability lives in the
     /// guard-owned slot, not in the renewal future.
-    pub async fn stop_for_cleanup(mut self) -> Result<LockInfo, LockLost> {
+    pub async fn stop_for_cleanup(mut self) -> Result<HeldLock, LockLost> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -243,7 +243,7 @@ impl HeartbeatGuard {
         self.finish(outcome).await
     }
 
-    async fn take_lock(&self) -> LockInfo {
+    async fn take_lock(&self) -> HeldLock {
         self.ownership
             .lock
             .lock()
@@ -252,7 +252,7 @@ impl HeartbeatGuard {
             .expect("heartbeat guard must retain its lock capability")
     }
 
-    async fn finish(&self, outcome: Result<(), BackendError>) -> Result<LockInfo, LockLost> {
+    async fn finish(&self, outcome: Result<(), BackendError>) -> Result<HeldLock, LockLost> {
         let lock = self.take_lock().await;
         let outcome = match outcome {
             Ok(()) => self.ownership.lock_loss_error().map_or(Ok(()), Err),
@@ -288,7 +288,7 @@ mod tests {
     use tokio::sync::{Notify, Semaphore, oneshot};
 
     use super::LockHeartbeat;
-    use crate::{BackendError, BackendResult, LockInfo, StateBackend, StateFile};
+    use crate::{BackendError, BackendResult, HeldLock, StateBackend, StateFile};
 
     struct WarningLogger {
         messages: Mutex<Vec<String>>,
@@ -403,19 +403,30 @@ mod tests {
             Ok(None)
         }
 
-        async fn write_state(&self, _state: &StateFile) -> BackendResult<()> {
+        async fn write_state(
+            &self,
+            _state: &StateFile,
+            _section: &carina_core::shutdown::CleanupSection,
+        ) -> BackendResult<()> {
             Ok(())
         }
 
-        async fn acquire_lock(&self, operation: &str) -> BackendResult<LockInfo> {
-            Ok(LockInfo::for_test(operation))
+        async fn acquire_lock(
+            &self,
+            operation: &str,
+            section: carina_core::shutdown::CleanupSection,
+        ) -> BackendResult<crate::HeldLock> {
+            Ok(crate::HeldLock::for_test_with_section(
+                crate::LockInfo::for_test(operation),
+                section,
+            ))
         }
 
-        async fn release_lock(&self, _lock: &LockInfo) -> BackendResult<()> {
+        async fn release_lock(&self, _lock: &crate::HeldLock) -> BackendResult<()> {
             Ok(())
         }
 
-        async fn renew_lock(&self, lock: &LockInfo) -> BackendResult<LockInfo> {
+        async fn renew_lock(&self, lock: &crate::HeldLock) -> BackendResult<crate::HeldLock> {
             if self.lose_lock.load(Ordering::SeqCst) {
                 return Err(BackendError::LockNotHeld(
                     "test lock was replaced".to_string(),
@@ -452,7 +463,7 @@ mod tests {
         async fn write_state_locked(
             &self,
             _state: &StateFile,
-            lock: &LockInfo,
+            lock: &crate::HeldLock,
         ) -> BackendResult<()> {
             self.renewals_at_write
                 .store(self.renewals.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -481,7 +492,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn heartbeat_renews_and_stop_returns_the_latest_lock() {
         let backend = Arc::new(RecordingBackend::new(Duration::ZERO));
-        let lock = LockInfo::for_test_with_timeout("apply", Duration::from_millis(60));
+        let lock = HeldLock::for_test_with_timeout("apply", Duration::from_millis(60));
         let original_id = lock.id().to_owned();
         let guard =
             LockHeartbeat::start(backend.clone(), lock, || panic!("lock should not be lost"));
@@ -511,7 +522,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stop_joins_an_in_progress_renewal_before_save() {
         let backend = Arc::new(RecordingBackend::new(Duration::from_millis(50)));
-        let lock = LockInfo::for_test_with_timeout("destroy", Duration::from_millis(30));
+        let lock = HeldLock::for_test_with_timeout("destroy", Duration::from_millis(30));
         let guard =
             LockHeartbeat::start(backend.clone(), lock, || panic!("lock should not be lost"));
 
@@ -529,7 +540,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn writer_serializes_with_renewal_uses_latest_lock_and_heartbeat_continues() {
         let backend = Arc::new(RecordingBackend::new(Duration::from_millis(50)));
-        let lock = LockInfo::for_test_with_timeout("apply", Duration::from_millis(30));
+        let lock = HeldLock::for_test_with_timeout("apply", Duration::from_millis(30));
         let guard =
             LockHeartbeat::start(backend.clone(), lock, || panic!("lock should not be lost"));
         let writer = guard.writer();
@@ -577,7 +588,7 @@ mod tests {
         let backend = Arc::new(RecordingBackend::with_never_completing_renewal());
         let renewal_started = backend.renewal_started.notified();
         tokio::pin!(renewal_started);
-        let lock = LockInfo::for_test_with_timeout("destroy", Duration::from_millis(30));
+        let lock = HeldLock::for_test_with_timeout("destroy", Duration::from_millis(30));
         let lock_id = lock.id().to_owned();
         let guard =
             LockHeartbeat::start(backend.clone(), lock, || panic!("lock should not be lost"));
@@ -597,7 +608,7 @@ mod tests {
         let backend = Arc::new(RecordingBackend::with_transient_failure_script([
             true, true, false, true, true, false,
         ]));
-        let lock = LockInfo::for_test_with_timeout("apply", Duration::from_millis(30));
+        let lock = HeldLock::for_test_with_timeout("apply", Duration::from_millis(30));
         let guard =
             LockHeartbeat::start(backend.clone(), lock, || panic!("lock should not be lost"));
 
@@ -633,7 +644,7 @@ mod tests {
     async fn lock_not_held_is_reported_by_the_guard() {
         let backend = Arc::new(RecordingBackend::new(Duration::ZERO));
         backend.lose_lock.store(true, Ordering::SeqCst);
-        let lock = LockInfo::for_test_with_timeout("apply", Duration::from_millis(30));
+        let lock = HeldLock::for_test_with_timeout("apply", Duration::from_millis(30));
         let (lost_tx, lost_rx) = oneshot::channel();
         let guard = LockHeartbeat::start(backend, lock, move || {
             let _ = lost_tx.send(());

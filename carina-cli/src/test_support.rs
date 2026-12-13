@@ -12,6 +12,14 @@ use std::sync::{Arc, OnceLock};
 pub(crate) struct UnavailableStorageBackend {
     message: &'static str,
     readiness_calls: std::sync::atomic::AtomicUsize,
+    readiness_probe: Option<ReadinessShutdownProbe>,
+}
+
+#[cfg(test)]
+struct ReadinessShutdownProbe {
+    signal: tokio::sync::mpsc::UnboundedSender<carina_core::shutdown::ShutdownSignal>,
+    shutdown: carina_core::shutdown::ShutdownToken,
+    exited: Arc<tokio::sync::Notify>,
 }
 
 #[cfg(test)]
@@ -20,7 +28,22 @@ impl UnavailableStorageBackend {
         Self {
             message,
             readiness_calls: std::sync::atomic::AtomicUsize::new(0),
+            readiness_probe: None,
         }
+    }
+
+    pub(crate) fn with_shutdown_probe(
+        mut self,
+        signal: tokio::sync::mpsc::UnboundedSender<carina_core::shutdown::ShutdownSignal>,
+        shutdown: carina_core::shutdown::ShutdownToken,
+        exited: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        self.readiness_probe = Some(ReadinessShutdownProbe {
+            signal,
+            shutdown,
+            exited,
+        });
+        self
     }
 
     pub(crate) fn readiness_calls(&self) -> usize {
@@ -46,30 +69,38 @@ impl carina_state::StateBackend for UnavailableStorageBackend {
         panic!("unavailable storage bytes must not be read")
     }
 
-    async fn write_state(&self, _: &carina_state::StateFile) -> carina_state::BackendResult<()> {
+    async fn write_state(
+        &self,
+        _: &carina_state::StateFile,
+        _section: &carina_core::shutdown::CleanupSection,
+    ) -> carina_state::BackendResult<()> {
         panic!("unavailable storage must not be written")
     }
 
     async fn write_state_locked(
         &self,
         _: &carina_state::StateFile,
-        _: &carina_state::LockInfo,
+        _: &carina_state::HeldLock,
     ) -> carina_state::BackendResult<()> {
         panic!("unavailable storage must not be written under a lock")
     }
 
-    async fn acquire_lock(&self, _: &str) -> carina_state::BackendResult<carina_state::LockInfo> {
+    async fn acquire_lock(
+        &self,
+        _: &str,
+        _section: carina_core::shutdown::CleanupSection,
+    ) -> carina_state::BackendResult<carina_state::HeldLock> {
         panic!("unavailable storage must not be locked")
     }
 
-    async fn release_lock(&self, _: &carina_state::LockInfo) -> carina_state::BackendResult<()> {
+    async fn release_lock(&self, _: &carina_state::HeldLock) -> carina_state::BackendResult<()> {
         panic!("unavailable storage must not release a lock")
     }
 
     async fn renew_lock(
         &self,
-        _: &carina_state::LockInfo,
-    ) -> carina_state::BackendResult<carina_state::LockInfo> {
+        _: &carina_state::HeldLock,
+    ) -> carina_state::BackendResult<carina_state::HeldLock> {
         panic!("unavailable storage must not renew a lock")
     }
 
@@ -80,6 +111,15 @@ impl carina_state::StateBackend for UnavailableStorageBackend {
     async fn storage_readiness(
         &self,
     ) -> carina_state::BackendResult<carina_state::StorageReadiness> {
+        if let Some(probe) = &self.readiness_probe {
+            let _ = probe
+                .signal
+                .send(carina_core::shutdown::ShutdownSignal::Terminate);
+            tokio::select! {
+                _ = probe.shutdown.cancelled() => {},
+                _ = probe.exited.notified() => {},
+            }
+        }
         self.readiness_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(carina_state::StorageReadiness::Unavailable(

@@ -238,7 +238,10 @@ impl S3Bootstrap {
 
 impl S3AutoCreate {
     /// Consume the capability to create the bucket and block public access.
-    pub async fn create(self) -> BackendResult<()> {
+    pub async fn create(
+        self,
+        _section: &carina_core::shutdown::CleanupSection,
+    ) -> BackendResult<()> {
         let S3Bootstrap {
             client,
             region,
@@ -860,7 +863,7 @@ impl S3Backend {
         S3Bootstrap::new(self)
             .auto_create()
             .map_err(|error| BackendError::configuration(error.to_string()))?
-            .create()
+            .create(&carina_core::shutdown::testing::cleanup_section())
             .await
     }
 
@@ -906,13 +909,21 @@ impl StateBackend for S3Backend {
             .map(|(bytes, _)| RawState::remote(bytes, state_location)))
     }
 
-    async fn write_state(&self, state: &StateFile) -> BackendResult<()> {
+    async fn write_state(
+        &self,
+        state: &StateFile,
+        _section: &carina_core::shutdown::CleanupSection,
+    ) -> BackendResult<()> {
         self.write_state_conditionally(state, StateWriteOperation::Normal, StateWriteLock::Unlocked)
             .await
     }
 
-    async fn acquire_lock(&self, operation: &str) -> BackendResult<LockInfo> {
-        let lock = LockInfo::new(operation);
+    async fn acquire_lock(
+        &self,
+        operation: &str,
+        section: carina_core::shutdown::CleanupSection,
+    ) -> BackendResult<crate::HeldLock> {
+        let lock = crate::HeldLock::new(LockInfo::new(operation), section);
         loop {
             if self.write_lock_if_absent(&lock).await? {
                 return Ok(lock);
@@ -932,7 +943,7 @@ impl StateBackend for S3Backend {
         }
     }
 
-    async fn renew_lock(&self, lock: &LockInfo) -> BackendResult<LockInfo> {
+    async fn renew_lock(&self, lock: &crate::HeldLock) -> BackendResult<crate::HeldLock> {
         // Read the current lock and its ETag
         let Some((existing_lock, etag)) = self.read_lock_with_etag().await? else {
             return Err(BackendError::LockNotHeld(
@@ -959,7 +970,11 @@ impl StateBackend for S3Backend {
         Ok(renewed)
     }
 
-    async fn write_state_locked(&self, state: &StateFile, lock: &LockInfo) -> BackendResult<()> {
+    async fn write_state_locked(
+        &self,
+        state: &StateFile,
+        lock: &crate::HeldLock,
+    ) -> BackendResult<()> {
         self.verify_state_write_lock(lock, StateWriteOperation::Normal)
             .await?;
         self.write_state_conditionally(
@@ -974,6 +989,7 @@ impl StateBackend for S3Backend {
         &self,
         state: &StateFile,
         _permit: &crate::CleanupPermit<'_>,
+        _section: &carina_core::shutdown::CleanupSection,
     ) -> BackendResult<()> {
         self.write_state_for_cleanup_operation(state, StateWriteLock::Unlocked)
             .await
@@ -982,7 +998,7 @@ impl StateBackend for S3Backend {
     async fn write_state_locked_for_cleanup(
         &self,
         state: &StateFile,
-        lock: &LockInfo,
+        lock: &crate::HeldLock,
         _permit: &crate::CleanupPermit<'_>,
     ) -> BackendResult<()> {
         // Releasing first, or racing release against this write, is unsafe:
@@ -1020,7 +1036,7 @@ impl StateBackend for S3Backend {
             .await
     }
 
-    async fn release_lock(&self, lock: &LockInfo) -> BackendResult<()> {
+    async fn release_lock(&self, lock: &crate::HeldLock) -> BackendResult<()> {
         // Verify the lock exists and matches
         if let Some(existing_lock) = self.read_lock().await? {
             if existing_lock.id() != lock.id() {
@@ -1038,7 +1054,7 @@ impl StateBackend for S3Backend {
 
     async fn release_lock_for_cleanup(
         &self,
-        lock: &LockInfo,
+        lock: &crate::HeldLock,
         _permit: &crate::CleanupPermit<'_>,
     ) -> BackendResult<()> {
         let Some((existing_lock, _etag)) = self.read_lock_with_etag_for_cleanup().await? else {

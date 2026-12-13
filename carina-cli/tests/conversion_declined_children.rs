@@ -225,9 +225,17 @@ async fn r7_valid_union_is_accepted_in_validate_lsp_and_plan() {
         "{lsp:#?}"
     );
     let runtime = carina_cli::test_support::TestCommandRuntime::new();
-    carina_cli::commands::init::run_init(&runtime, directory.path(), false, false, false, false)
-        .await
-        .unwrap();
+    carina_cli::commands::init::run_init(
+        &runtime,
+        directory.path(),
+        false,
+        false,
+        false,
+        false,
+        carina_core::shutdown::ShutdownToken::running(),
+    )
+    .await
+    .unwrap();
     carina_cli::test_support::run_plan_with_factories(
         &runtime,
         directory.path(),
@@ -250,9 +258,17 @@ async fn r7_no_as_structural_handle_twin_keeps_mains_early_failure() {
     );
     assert!(!messages.contains("conversion_"), "{messages}");
     let runtime = carina_cli::test_support::TestCommandRuntime::new();
-    carina_cli::commands::init::run_init(&runtime, directory.path(), false, false, false, false)
-        .await
-        .unwrap();
+    carina_cli::commands::init::run_init(
+        &runtime,
+        directory.path(),
+        false,
+        false,
+        false,
+        false,
+        carina_core::shutdown::ShutdownToken::running(),
+    )
+    .await
+    .unwrap();
     let error = carina_cli::test_support::run_plan_with_factories(
         &runtime,
         directory.path(),
@@ -279,9 +295,17 @@ async fn r7_no_as_discarded_struct_keeps_validate_and_plan_success() {
         "{lsp:#?}"
     );
     let runtime = carina_cli::test_support::TestCommandRuntime::new();
-    carina_cli::commands::init::run_init(&runtime, directory.path(), false, false, false, false)
-        .await
-        .unwrap();
+    carina_cli::commands::init::run_init(
+        &runtime,
+        directory.path(),
+        false,
+        false,
+        false,
+        false,
+        carina_core::shutdown::ShutdownToken::running(),
+    )
+    .await
+    .unwrap();
     carina_cli::test_support::run_plan_with_factories(
         &runtime,
         directory.path(),
@@ -327,9 +351,17 @@ async fn r7_no_as_scalar_reference_keeps_mains_ordinary_field_error() {
     );
     assert!(lsp.iter().all(|diagnostic| !matches!(&diagnostic.code, Some(NumberOrString::String(code)) if code.starts_with("conversion_"))), "{lsp:?}");
     let runtime = carina_cli::test_support::TestCommandRuntime::new();
-    carina_cli::commands::init::run_init(&runtime, directory.path(), false, false, false, false)
-        .await
-        .unwrap();
+    carina_cli::commands::init::run_init(
+        &runtime,
+        directory.path(),
+        false,
+        false,
+        false,
+        false,
+        carina_core::shutdown::ShutdownToken::running(),
+    )
+    .await
+    .unwrap();
     let error = carina_cli::test_support::run_plan_with_factories(
         &runtime,
         directory.path(),

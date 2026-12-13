@@ -1,8 +1,8 @@
 //! Unified, command-scoped shutdown supervision.
 //!
-//! The supervisor owns both the command future and the only signal-driven
-//! process-exit capability. That API shape prevents a detached signal task
-//! from exiting while the command future still owes state and lock cleanup.
+//! Signal handling runs separately from the command task. Typed cleanup
+//! sections keep state and lock cleanup on the graceful escalation path, while
+//! commands without cleanup obligations exit on their first signal.
 
 use std::future::Future;
 #[cfg(test)]
@@ -24,9 +24,12 @@ use crate::error::AppError;
 struct ProcessExit(crate::cursor::CursorState);
 
 impl ExitProcess for ProcessExit {
-    fn exit(&self, code: i32) {
-        self.0.restore();
-        std::process::exit(code);
+    fn exit(&self, code: i32, message: &str, _messages: &mut dyn std::io::Write) {
+        crate::process_exit::exit(
+            &self.0,
+            code,
+            Some(crate::process_exit::ExitMessage::Line(message)),
+        );
     }
 }
 
@@ -176,7 +179,7 @@ mod tests {
     #[tokio::test]
     async fn terminate_and_interrupt_events_share_the_same_cancel_path() {
         // T12 contract: the supervisor treats Interrupt and Terminate identically.
-        // Both request graceful shutdown and neither calls exit on the first signal.
+        // With cleanup held, both request graceful shutdown and neither exits on the first signal.
         // This pins the design so a future change cannot accidentally introduce
         // signal-kind-specific behavior at the supervisor layer.
         for signal in [ShutdownSignal::Interrupt, ShutdownSignal::Terminate] {
@@ -193,8 +196,12 @@ mod tests {
         };
 
         let task = tokio::spawn(supervise_shutdown_events(
-            |shutdown| async move {
-                cleanup_priority_requested(&shutdown).await;
+            |shutdown| {
+                let section = shutdown.enter_cleanup_section().unwrap();
+                async move {
+                    let _section = section;
+                    cleanup_priority_requested(&shutdown).await;
+                }
             },
             SignalEvents::from_receiver(rx),
             exit,
@@ -222,12 +229,16 @@ mod tests {
         let cleanup_state_flushed = Arc::clone(&state_flushed);
         let cleanup_lock_released = Arc::clone(&lock_released);
         let supervisor = tokio::spawn(supervise_shutdown_events(
-            move |shutdown| async move {
-                shutdown.cancelled().await;
-                cleanup_priority_requested(&shutdown).await;
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                cleanup_state_flushed.store(true, Ordering::SeqCst);
-                cleanup_lock_released.store(true, Ordering::SeqCst);
+            move |shutdown| {
+                let section = shutdown.enter_cleanup_section().unwrap();
+                async move {
+                    let _section = section;
+                    shutdown.cancelled().await;
+                    cleanup_priority_requested(&shutdown).await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    cleanup_state_flushed.store(true, Ordering::SeqCst);
+                    cleanup_lock_released.store(true, Ordering::SeqCst);
+                }
             },
             SignalEvents::from_receiver(rx),
             exit,
@@ -260,10 +271,14 @@ mod tests {
         let command_state_flushed = Arc::clone(&state_flushed);
         let command_lock_released = Arc::clone(&lock_released);
         let supervisor = tokio::spawn(supervise_shutdown_events(
-            move |shutdown| async move {
-                cleanup_priority_requested(&shutdown).await;
-                command_state_flushed.store(true, Ordering::SeqCst);
-                command_lock_released.store(true, Ordering::SeqCst);
+            move |shutdown| {
+                let section = shutdown.enter_cleanup_section().unwrap();
+                async move {
+                    let _section = section;
+                    cleanup_priority_requested(&shutdown).await;
+                    command_state_flushed.store(true, Ordering::SeqCst);
+                    command_lock_released.store(true, Ordering::SeqCst);
+                }
             },
             SignalEvents::from_receiver(rx),
             exit,
@@ -311,24 +326,29 @@ mod tests {
         let command_lock_released = Arc::clone(&lock_released);
         let command_cleanup_started = Arc::clone(&cleanup_started);
         let supervisor = tokio::spawn(supervise_shutdown_events(
-            move |shutdown| async move {
-                cleanup_priority_requested(&shutdown).await;
-                let backend = carina_state::local_backend_for_test("unused.state.json");
-                let backend = carina_state::PublishedBackend::for_test(backend.into(), &shutdown);
-                let result = crate::commands::shared::finalize::finalize_after_execute(
-                    crate::commands::shared::finalize::FinalizationContext::new(
-                        &backend,
-                        std::path::Path::new("."),
-                    ),
-                    |_| async move {
-                        command_cleanup_started.notify_one();
-                        std::future::pending::<Result<(), AppError>>().await
-                    },
-                    true,
-                )
-                .await;
-                assert!(matches!(result, Err(AppError::Interrupted)));
-                command_lock_released.store(true, Ordering::SeqCst);
+            move |shutdown| {
+                let section = shutdown.enter_cleanup_section().unwrap();
+                async move {
+                    let _section = section;
+                    cleanup_priority_requested(&shutdown).await;
+                    let backend = carina_state::local_backend_for_test("unused.state.json");
+                    let backend =
+                        carina_state::PublishedBackend::for_test(backend.into(), &shutdown);
+                    let result = crate::commands::shared::finalize::finalize_after_execute(
+                        crate::commands::shared::finalize::FinalizationContext::new(
+                            &backend,
+                            std::path::Path::new("."),
+                        ),
+                        |_| async move {
+                            command_cleanup_started.notify_one();
+                            std::future::pending::<Result<(), AppError>>().await
+                        },
+                        true,
+                    )
+                    .await;
+                    assert!(matches!(result, Err(AppError::Interrupted)));
+                    command_lock_released.store(true, Ordering::SeqCst);
+                }
             },
             SignalEvents::from_receiver(rx),
             exit,
@@ -360,9 +380,13 @@ mod tests {
         };
 
         let supervisor = tokio::spawn(supervise_shutdown_events(
-            |shutdown| async move {
-                cleanup_priority_requested(&shutdown).await;
-                std::future::pending::<()>().await;
+            |shutdown| {
+                let section = shutdown.enter_cleanup_section().unwrap();
+                async move {
+                    let _section = section;
+                    cleanup_priority_requested(&shutdown).await;
+                    std::future::pending::<()>().await;
+                }
             },
             SignalEvents::from_receiver(rx),
             exit,
@@ -392,9 +416,13 @@ mod tests {
             calls: Arc::clone(&exit_calls),
         };
         let task = tokio::spawn(supervise_shutdown_events(
-            move |shutdown| async move {
-                shutdown.cancelled().await;
-                command_cancelled.store(true, Ordering::SeqCst);
+            move |shutdown| {
+                let section = shutdown.enter_cleanup_section().unwrap();
+                async move {
+                    let _section = section;
+                    shutdown.cancelled().await;
+                    command_cancelled.store(true, Ordering::SeqCst);
+                }
             },
             SignalEvents::from_receiver(rx),
             exit,
@@ -426,10 +454,14 @@ mod tests {
             calls: Arc::clone(&exit_calls),
         };
         let supervisor = tokio::spawn(supervise_shutdown_events(
-            move |shutdown| async move {
-                cleanup_priority_requested(&shutdown).await;
-                command_observed.store(true, Ordering::SeqCst);
-                std::future::pending::<()>().await;
+            move |shutdown| {
+                let section = shutdown.enter_cleanup_section().unwrap();
+                async move {
+                    let _section = section;
+                    cleanup_priority_requested(&shutdown).await;
+                    command_observed.store(true, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                }
             },
             SignalEvents::from_receiver(rx),
             exit,
@@ -451,7 +483,8 @@ mod tests {
     }
 
     impl ExitProcess for RecordingExit {
-        fn exit(&self, code: i32) {
+        fn exit(&self, code: i32, message: &str, messages: &mut dyn std::io::Write) {
+            let _ = writeln!(messages, "{message}");
             self.calls.lock().unwrap().push(code);
         }
     }
@@ -463,7 +496,8 @@ mod tests {
     }
 
     impl ExitProcess for RecordingCleanupExit {
-        fn exit(&self, code: i32) {
+        fn exit(&self, code: i32, message: &str, messages: &mut dyn std::io::Write) {
+            let _ = writeln!(messages, "{message}");
             self.observations.lock().unwrap().push((
                 code,
                 self.state_flushed.load(Ordering::SeqCst),

@@ -424,9 +424,16 @@ impl Fixture {
     async fn plan(&self) -> Json {
         self.events.lock().unwrap().clear();
         let runtime = carina_cli::test_support::TestCommandRuntime::new();
-        let init =
-            carina_cli::commands::init::run_init(&runtime, self.path(), false, false, false, false)
-                .await;
+        let init = carina_cli::commands::init::run_init(
+            &runtime,
+            self.path(),
+            false,
+            false,
+            false,
+            false,
+            carina_core::shutdown::ShutdownToken::running(),
+        )
+        .await;
         let result = match init {
             Ok(()) => {
                 carina_cli::test_support::run_plan_with_factories(

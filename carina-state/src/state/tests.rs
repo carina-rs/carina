@@ -11845,7 +11845,10 @@ async fn loaded_observation_authority_survives_an_omitted_mutable_file_view() {
                 .with_attribute("payload", persisted.as_json().clone()),
         )
         .unwrap();
-    backend.write_state(&state).await.unwrap();
+    backend
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
     let (_, authority) = ObservationStateAuthority::load(backend.as_ref())
         .await
         .unwrap();

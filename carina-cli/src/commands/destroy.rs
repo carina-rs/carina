@@ -44,8 +44,6 @@ use carina_core::shutdown::{
     CleanupInterrupted, LoopShutdownPhase, LoopStep, ShutdownPhase, ShutdownToken,
 };
 #[cfg(test)]
-use carina_state::LockInfo;
-#[cfg(test)]
 use carina_state::StateFile;
 use carina_state::{ProtectedBackendBucket, StateBackend};
 
@@ -61,7 +59,7 @@ use crate::commands::shared::finalize::{
 };
 use crate::commands::shared::incremental_state_saver::{FinalStateBase, IncrementalStateSaver};
 use crate::commands::shared::lock_heartbeat::{
-    HeartbeatOutcome, StateLock, StateLockRef, with_lock_heartbeat,
+    HeartbeatOutcome, StateLock, StateLockMode, StateLockRef, with_lock_heartbeat,
 };
 use crate::commands::shared::plan_errors::render_plan_errors;
 use crate::commands::shared::progress::{
@@ -176,15 +174,17 @@ pub async fn run_destroy(
 
     let protected_bucket = verified_backend.protected_bucket();
 
+    let section = cancel.enter_cleanup_section()?;
+
     // Acquire lock (unless --lock=false)
     let state_lock = if lock {
         println!("{}", "Acquiring state lock...".cyan(color_mode));
         let li = backend
-            .acquire_lock("destroy")
+            .acquire_lock("destroy", section)
             .await
             .map_err(|error| map_lock_error(error, path))?;
         println!("  {} Lock acquired", "✓".green(color_mode));
-        StateLock::held(li)
+        StateLock::Held(li)
     } else {
         println!(
             "{}",
@@ -192,7 +192,7 @@ pub async fn run_destroy(
                 .yellow(color_mode)
                 .bold(color_mode)
         );
-        StateLock::disabled_by_cli_flag()
+        StateLock::disabled_by_cli_flag(section)
     };
 
     let outcome = run_destroy_locked_owned(
@@ -245,7 +245,7 @@ pub async fn run_destroy_with_factories_for_test(
         true,
         backend.clone(),
         None,
-        StateLock::disabled_by_cli_flag(),
+        StateLock::disabled_by_cli_flag(carina_core::shutdown::testing::cleanup_section()),
         true,
         false,
         &project,
@@ -2167,8 +2167,8 @@ pub(crate) async fn finalize_destroy(
         DestroyStateWrite::Final,
     );
 
-    match input.lock {
-        StateLockRef::Held(lock) => {
+    match input.lock.mode() {
+        StateLockMode::Held(lock) => {
             crate::commands::apply::save_state_locked_after_execute(
                 input.backend,
                 lock,
@@ -2177,7 +2177,7 @@ pub(crate) async fn finalize_destroy(
             )
             .await?;
         }
-        StateLockRef::Disabled(disabled) => {
+        StateLockMode::Disabled(disabled) => {
             crate::commands::apply::save_state_unlocked_after_execute(
                 input.backend,
                 disabled,
@@ -2736,7 +2736,10 @@ mod tests {
         let lock_path = state_path.with_extension("lock");
         let backend: Arc<dyn StateBackend> =
             Arc::from(crate::commands::local_backend_for_test(state_path));
-        let lock = backend.acquire_lock("destroy").await.unwrap();
+        let lock = backend
+            .acquire_lock("destroy", carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
         assert!(lock_path.exists(), "fixture must hold the lock");
 
         let error = run_destroy_locked(
@@ -3000,7 +3003,10 @@ mod tests {
                 let expected_deposed = serde_json::to_value(&row.deposed).unwrap();
                 let mut state = StateFile::new();
                 state.upsert_resource(row).unwrap();
-                backend.write_state(&state).await.unwrap();
+                backend
+                    .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+                    .await
+                    .unwrap();
 
                 for run in 1..=2 {
                     let parsed = load_configuration_with_config(
@@ -3011,7 +3017,10 @@ mod tests {
                     .unwrap()
                     .parsed
                     .into_parsed();
-                    let lock = backend.acquire_lock("destroy").await.unwrap();
+                    let lock = backend
+                        .acquire_lock("destroy", carina_core::shutdown::testing::cleanup_section())
+                        .await
+                        .unwrap();
 
                     run_destroy_locked(
                         &runtime,
@@ -3165,7 +3174,8 @@ mod tests {
         let validated_config = providers
             .validate_read_only_config(parsed, &base_dir, &loaded.duplicate_declarations)
             .expect("fixture must validate");
-        let lock = LockInfo::for_test_with_timeout("destroy", Duration::from_millis(15));
+        let lock =
+            carina_state::HeldLock::for_test_with_timeout("destroy", Duration::from_millis(15));
         let backend = fixture.lock_loss_backend_handle();
 
         let destroy = run_destroy_locked_with_ctx(

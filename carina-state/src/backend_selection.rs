@@ -318,23 +318,27 @@ impl PublishedBackend {
         std::sync::Arc::clone(&self.backend)
     }
 
-    pub async fn write_state_for_cleanup(&self, state: &crate::StateFile) -> BackendResult<()> {
+    pub async fn write_state_for_cleanup(
+        &self,
+        state: &crate::StateFile,
+        section: &carina_core::shutdown::CleanupSection,
+    ) -> BackendResult<()> {
         self.backend
-            .write_state_for_cleanup(state, &CleanupPermit::new(self))
+            .write_state_for_cleanup(state, &CleanupPermit::new(self), section)
             .await
     }
 
     pub async fn write_state_locked_for_cleanup(
         &self,
         state: &crate::StateFile,
-        lock: &crate::LockInfo,
+        lock: &crate::HeldLock,
     ) -> BackendResult<()> {
         self.backend
             .write_state_locked_for_cleanup(state, lock, &CleanupPermit::new(self))
             .await
     }
 
-    pub async fn release_lock_for_cleanup(&self, lock: &crate::LockInfo) -> BackendResult<()> {
+    pub async fn release_lock_for_cleanup(&self, lock: &crate::HeldLock) -> BackendResult<()> {
         self.backend
             .release_lock_for_cleanup(lock, &CleanupPermit::new(self))
             .await
@@ -407,8 +411,12 @@ impl MigrationBackends {
         self.target.read_state().await
     }
 
-    pub async fn write_target_state(&self, state: &crate::StateFile) -> BackendResult<()> {
-        self.target.write_state(state).await
+    pub async fn write_target_state(
+        &self,
+        state: &crate::StateFile,
+        section: &carina_core::shutdown::CleanupSection,
+    ) -> BackendResult<()> {
+        self.target.write_state(state, section).await
     }
 
     pub fn local_source_path(&self) -> Option<&ResolvedPath> {
@@ -872,7 +880,10 @@ mod tests {
         let mut source_state = StateFile::new();
         source_state.lineage = "locked-old".to_string();
         LocalBackend::with_path(old_path)
-            .write_state(&source_state)
+            .write_state(
+                &source_state,
+                &carina_core::shutdown::testing::cleanup_section(),
+            )
             .await
             .unwrap();
         BackendLock::for_config(Some(&local_config("old.json")))
@@ -902,7 +913,13 @@ mod tests {
 
         let mut migrated = StateFile::new();
         migrated.lineage = "configured-new".to_string();
-        backends.write_target_state(&migrated).await.unwrap();
+        backends
+            .write_target_state(
+                &migrated,
+                &carina_core::shutdown::testing::cleanup_section(),
+            )
+            .await
+            .unwrap();
         let loaded_target = LocalBackend::with_path(new_path)
             .read_state()
             .await

@@ -49,7 +49,7 @@ use crate::commands::plan::{
     ReloadedCurrentStateEntry, SavedDataSourceValue,
 };
 use crate::commands::shared::finalize::StatePersistence;
-use crate::commands::shared::lock_heartbeat::{StateLock, StateLockRef};
+use crate::commands::shared::lock_heartbeat::StateLock;
 use crate::commands::shared::state_writeback::{
     ApplyStateSave, ApplyStateSaveInputs, ExportResolutionInputs, FinalizeApplyInput,
     PostApplyStates, build_state_after_apply, queue_state_refresh,
@@ -2556,29 +2556,47 @@ impl StateBackend for MockBackend {
     ) -> carina_state::BackendResult<Option<carina_state::RawState>> {
         carina_state::RawState::from_state(&StateFile::new(), "mock backend state").map(Some)
     }
-    async fn write_state(&self, _state: &StateFile) -> carina_state::BackendResult<()> {
+    async fn write_state(
+        &self,
+        _state: &StateFile,
+        _section: &carina_core::shutdown::CleanupSection,
+    ) -> carina_state::BackendResult<()> {
         if self.write_state_fails {
             Err(BackendError::Io("simulated write failure".to_string()))
         } else {
             Ok(())
         }
     }
-    async fn acquire_lock(&self, operation: &str) -> carina_state::BackendResult<LockInfo> {
-        Ok(LockInfo::for_test(operation))
+    async fn acquire_lock(
+        &self,
+        operation: &str,
+        section: carina_core::shutdown::CleanupSection,
+    ) -> carina_state::BackendResult<carina_state::HeldLock> {
+        Ok(carina_state::HeldLock::for_test_with_section(
+            LockInfo::for_test(operation),
+            section,
+        ))
     }
-    async fn release_lock(&self, _lock: &LockInfo) -> carina_state::BackendResult<()> {
+    async fn release_lock(
+        &self,
+        _lock: &carina_state::HeldLock,
+    ) -> carina_state::BackendResult<()> {
         self.lock_released.store(true, Ordering::SeqCst);
         Ok(())
     }
-    async fn renew_lock(&self, lock: &LockInfo) -> carina_state::BackendResult<LockInfo> {
+    async fn renew_lock(
+        &self,
+        lock: &carina_state::HeldLock,
+    ) -> carina_state::BackendResult<carina_state::HeldLock> {
         Ok(lock.renewed_for_test())
     }
     async fn write_state_locked(
         &self,
         state: &carina_state::StateFile,
-        _lock: &LockInfo,
+        _lock: &carina_state::HeldLock,
     ) -> carina_state::BackendResult<()> {
-        self.write_state(state).await
+        self.write_state(state, &carina_core::shutdown::testing::cleanup_section())
+            .await
     }
     async fn force_unlock(&self, _lock_id: &str) -> carina_state::BackendResult<()> {
         Ok(())
@@ -2599,7 +2617,12 @@ async fn lock_released_on_write_state_failure() {
         write_state_fails: true,
         lock_released: lock_released.clone(),
     };
-    let lock = LockInfo::for_test("apply");
+    let state_lock = StateLock::Held(carina_state::HeldLock::for_test("apply"));
+    let crate::commands::shared::lock_heartbeat::StateLockMode::Held(lock) =
+        state_lock.as_ref().mode()
+    else {
+        panic!("test lock must be held");
+    };
 
     let result = ApplyResult::empty();
 
@@ -2620,7 +2643,7 @@ async fn lock_released_on_write_state_failure() {
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
-            lock: StateLockRef::Held(&lock),
+            lock: state_lock.as_ref(),
             wait_aliases: &[],
             pre_resolve_compositions: &[],
         },
@@ -2629,7 +2652,7 @@ async fn lock_released_on_write_state_failure() {
     .await;
 
     // Caller always releases the lock
-    let _release = backend.release_lock(&lock).await;
+    let _release = backend.release_lock(lock).await;
 
     assert!(
         op_result.is_err(),
@@ -2673,24 +2696,41 @@ impl StateBackend for LockTrackingBackend {
     ) -> carina_state::BackendResult<Option<carina_state::RawState>> {
         carina_state::RawState::from_state(&StateFile::new(), "lock tracking test state").map(Some)
     }
-    async fn write_state(&self, _state: &StateFile) -> carina_state::BackendResult<()> {
+    async fn write_state(
+        &self,
+        _state: &StateFile,
+        _section: &carina_core::shutdown::CleanupSection,
+    ) -> carina_state::BackendResult<()> {
         self.write_state_called.store(true, Ordering::SeqCst);
         Ok(())
     }
-    async fn acquire_lock(&self, operation: &str) -> carina_state::BackendResult<LockInfo> {
-        Ok(LockInfo::for_test(operation))
+    async fn acquire_lock(
+        &self,
+        operation: &str,
+        section: carina_core::shutdown::CleanupSection,
+    ) -> carina_state::BackendResult<carina_state::HeldLock> {
+        Ok(carina_state::HeldLock::for_test_with_section(
+            LockInfo::for_test(operation),
+            section,
+        ))
     }
-    async fn release_lock(&self, _lock: &LockInfo) -> carina_state::BackendResult<()> {
+    async fn release_lock(
+        &self,
+        _lock: &carina_state::HeldLock,
+    ) -> carina_state::BackendResult<()> {
         Ok(())
     }
-    async fn renew_lock(&self, lock: &LockInfo) -> carina_state::BackendResult<LockInfo> {
+    async fn renew_lock(
+        &self,
+        lock: &carina_state::HeldLock,
+    ) -> carina_state::BackendResult<carina_state::HeldLock> {
         self.renew_lock_called.store(true, Ordering::SeqCst);
         Ok(lock.renewed_for_test())
     }
     async fn write_state_locked(
         &self,
         _state: &carina_state::StateFile,
-        _lock: &LockInfo,
+        _lock: &carina_state::HeldLock,
     ) -> carina_state::BackendResult<()> {
         self.write_state_locked_called.store(true, Ordering::SeqCst);
         Ok(())
@@ -2708,7 +2748,7 @@ impl StateBackend for LockTrackingBackend {
 #[tokio::test]
 async fn save_state_locked_calls_renew_lock_and_write_state_locked() {
     let backend = LockTrackingBackend::new();
-    let lock = LockInfo::for_test("apply");
+    let lock = carina_state::HeldLock::for_test("apply");
     let mut state = StateFile::new();
 
     let result = save_state_locked(&backend, &lock, &mut state).await;
@@ -2732,7 +2772,7 @@ async fn save_state_locked_calls_renew_lock_and_write_state_locked() {
 async fn finalize_apply_uses_write_state_locked() {
     let color_mode = crate::output_style::ColorMode::Plain;
     let backend = LockTrackingBackend::new();
-    let lock = LockInfo::for_test("apply");
+    let lock = carina_state::HeldLock::for_test("apply");
 
     let result = ApplyResult::empty();
 
@@ -2751,7 +2791,7 @@ async fn finalize_apply_uses_write_state_locked() {
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
-            lock: StateLockRef::Held(&lock),
+            lock: crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
             wait_aliases: &[],
             pre_resolve_compositions: &[],
         },
@@ -2806,25 +2846,43 @@ impl StateBackend for RefreshTestBackend {
             .map(|state| carina_state::RawState::from_state(state, "refresh test state"))
             .transpose()
     }
-    async fn write_state(&self, state: &StateFile) -> carina_state::BackendResult<()> {
+    async fn write_state(
+        &self,
+        state: &StateFile,
+        _section: &carina_core::shutdown::CleanupSection,
+    ) -> carina_state::BackendResult<()> {
         *self.written_state.lock().unwrap() = Some(state.clone());
         Ok(())
     }
-    async fn acquire_lock(&self, operation: &str) -> carina_state::BackendResult<LockInfo> {
-        Ok(LockInfo::for_test(operation))
+    async fn acquire_lock(
+        &self,
+        operation: &str,
+        section: carina_core::shutdown::CleanupSection,
+    ) -> carina_state::BackendResult<carina_state::HeldLock> {
+        Ok(carina_state::HeldLock::for_test_with_section(
+            LockInfo::for_test(operation),
+            section,
+        ))
     }
-    async fn release_lock(&self, _lock: &LockInfo) -> carina_state::BackendResult<()> {
+    async fn release_lock(
+        &self,
+        _lock: &carina_state::HeldLock,
+    ) -> carina_state::BackendResult<()> {
         Ok(())
     }
-    async fn renew_lock(&self, lock: &LockInfo) -> carina_state::BackendResult<LockInfo> {
+    async fn renew_lock(
+        &self,
+        lock: &carina_state::HeldLock,
+    ) -> carina_state::BackendResult<carina_state::HeldLock> {
         Ok(lock.renewed_for_test())
     }
     async fn write_state_locked(
         &self,
         state: &carina_state::StateFile,
-        _lock: &LockInfo,
+        _lock: &carina_state::HeldLock,
     ) -> carina_state::BackendResult<()> {
-        self.write_state(state).await
+        self.write_state(state, &carina_core::shutdown::testing::cleanup_section())
+            .await
     }
     async fn force_unlock(&self, _lock_id: &str) -> carina_state::BackendResult<()> {
         Ok(())
@@ -2867,7 +2925,7 @@ async fn state_refresh_removes_orphaned_resource_deleted_externally() {
         crate::test_support::inferred_fixture("let keep = mock.test.resource { name = 'keep' }\n");
 
     // MockProvider returns not_found for both resources (simulates external deletion)
-    let lock = LockInfo::for_test("state-refresh");
+    let lock = carina_state::HeldLock::for_test("state-refresh");
     let providers = ProviderLoad::load(
         &user_dirs,
         &parsed.providers,
@@ -2886,7 +2944,7 @@ async fn state_refresh_removes_orphaned_resource_deleted_externally() {
     let result = run_state_refresh_locked(
         validated_config,
         &backend,
-        StateLockRef::Held(&lock),
+        crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
         &carina_core::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         carina_core::shutdown::ShutdownToken::running(),
@@ -2927,7 +2985,7 @@ async fn state_refresh_locked_reconciles_deposed_generation_deleted_externally()
 
     let backend = RefreshTestBackend::new(state);
     let parsed = carina_core::parser::InferredFile::default();
-    let lock = LockInfo::for_test("state-refresh");
+    let lock = carina_state::HeldLock::for_test("state-refresh");
     let providers = ProviderLoad::load(
         &user_dirs,
         &parsed.providers,
@@ -2947,7 +3005,7 @@ async fn state_refresh_locked_reconciles_deposed_generation_deleted_externally()
     let result = run_state_refresh_locked(
         validated_config,
         &backend,
-        StateLockRef::Held(&lock),
+        crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
         &carina_core::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         carina_core::shutdown::ShutdownToken::running(),
@@ -3005,7 +3063,7 @@ async fn state_refresh_locked_updates_alive_deposed_generation() {
 
     let backend = RefreshTestBackend::new(state);
     let parsed = carina_core::parser::InferredFile::default();
-    let lock = LockInfo::for_test("state-refresh");
+    let lock = carina_state::HeldLock::for_test("state-refresh");
     let providers = ProviderLoad::load(
         &runtime,
         &parsed.providers,
@@ -3025,7 +3083,7 @@ async fn state_refresh_locked_updates_alive_deposed_generation() {
     let result = run_state_refresh_locked(
         validated_config,
         &backend,
-        StateLockRef::Held(&lock),
+        crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
         &carina_core::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         carina_core::shutdown::ShutdownToken::running(),
@@ -3057,7 +3115,9 @@ async fn save_state_unlocked_uses_write_state_without_lock() {
     let backend = LockTrackingBackend::new();
     let mut state = StateFile::new();
     let state_lock = StateLock::disabled_for_test();
-    let StateLockRef::Disabled(disabled) = state_lock.as_ref() else {
+    let crate::commands::shared::lock_heartbeat::StateLockMode::Disabled(disabled) =
+        state_lock.as_ref().mode()
+    else {
         unreachable!("test lock must be disabled");
     };
 
@@ -3135,7 +3195,7 @@ async fn finalize_apply_resolves_exports_from_execution_result_data_sources() {
     let backend = CapturingBackend {
         captured: captured.clone(),
     };
-    let lock = LockInfo::for_test("apply");
+    let lock = carina_state::HeldLock::for_test("apply");
 
     let data_source_id = ResourceId::with_provider_identity("mock", "test.lookup", "lookup", None);
     let mut data_source = DataSource::with_provider("mock", "test.lookup", "lookup", None);
@@ -3181,7 +3241,7 @@ async fn finalize_apply_resolves_exports_from_execution_result_data_sources() {
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
-            lock: StateLockRef::Held(&lock),
+            lock: crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
             wait_aliases: &[],
             pre_resolve_compositions: &[],
         },
@@ -5248,25 +5308,43 @@ impl StateBackend for CapturingBackend {
     ) -> carina_state::BackendResult<Option<carina_state::RawState>> {
         carina_state::RawState::from_state(&StateFile::new(), "capturing test state").map(Some)
     }
-    async fn write_state(&self, state: &StateFile) -> carina_state::BackendResult<()> {
+    async fn write_state(
+        &self,
+        state: &StateFile,
+        _section: &carina_core::shutdown::CleanupSection,
+    ) -> carina_state::BackendResult<()> {
         *self.captured.lock().unwrap() = Some(state.clone());
         Ok(())
     }
-    async fn acquire_lock(&self, operation: &str) -> carina_state::BackendResult<LockInfo> {
-        Ok(LockInfo::for_test(operation))
+    async fn acquire_lock(
+        &self,
+        operation: &str,
+        section: carina_core::shutdown::CleanupSection,
+    ) -> carina_state::BackendResult<carina_state::HeldLock> {
+        Ok(carina_state::HeldLock::for_test_with_section(
+            LockInfo::for_test(operation),
+            section,
+        ))
     }
-    async fn release_lock(&self, _lock: &LockInfo) -> carina_state::BackendResult<()> {
+    async fn release_lock(
+        &self,
+        _lock: &carina_state::HeldLock,
+    ) -> carina_state::BackendResult<()> {
         Ok(())
     }
-    async fn renew_lock(&self, lock: &LockInfo) -> carina_state::BackendResult<LockInfo> {
+    async fn renew_lock(
+        &self,
+        lock: &carina_state::HeldLock,
+    ) -> carina_state::BackendResult<carina_state::HeldLock> {
         Ok(lock.renewed_for_test())
     }
     async fn write_state_locked(
         &self,
         state: &carina_state::StateFile,
-        _lock: &LockInfo,
+        _lock: &carina_state::HeldLock,
     ) -> carina_state::BackendResult<()> {
-        self.write_state(state).await
+        self.write_state(state, &carina_core::shutdown::testing::cleanup_section())
+            .await
     }
     async fn force_unlock(&self, _lock_id: &str) -> carina_state::BackendResult<()> {
         Ok(())
@@ -5285,7 +5363,7 @@ async fn persist_exports_only_clears_state_exports_when_params_empty() {
     let backend = CapturingBackend {
         captured: captured.clone(),
     };
-    let lock = LockInfo::for_test("apply");
+    let lock = carina_state::HeldLock::for_test("apply");
 
     // Pre-existing state with stale exports
     let mut state_in = StateFile::new();
@@ -5294,7 +5372,7 @@ async fn persist_exports_only_clears_state_exports_when_params_empty() {
     let result = crate::commands::apply::persist_exports_only(
         color_mode,
         &backend,
-        StateLockRef::Held(&lock),
+        crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
         Some(state_in),
         &[],
         &DataSourceValues::empty(),
@@ -5328,7 +5406,7 @@ async fn persist_exports_only_writes_state_with_new_exports() {
     let backend = CapturingBackend {
         captured: captured.clone(),
     };
-    let lock = LockInfo::for_test("apply");
+    let lock = carina_state::HeldLock::for_test("apply");
 
     let export_params = vec![InferredExportParam::for_test(
         "account_id",
@@ -5341,7 +5419,7 @@ async fn persist_exports_only_writes_state_with_new_exports() {
     let result = crate::commands::apply::persist_exports_only(
         color_mode,
         &backend,
-        StateLockRef::Held(&lock),
+        crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
         Some(StateFile::new()),
         &[],
         &DataSourceValues::empty(),
@@ -5378,7 +5456,7 @@ async fn persist_exports_only_saves_state_then_errors_for_unresolved_export() {
     let backend = CapturingBackend {
         captured: captured.clone(),
     };
-    let lock = LockInfo::for_test("apply");
+    let lock = carina_state::HeldLock::for_test("apply");
     let mut state_in = StateFile::new();
     state_in.insert_export_json_for_test("role_arn", serde_json::json!("prior-arn"));
     let export_params = vec![InferredExportParam::for_test(
@@ -5392,7 +5470,7 @@ async fn persist_exports_only_saves_state_then_errors_for_unresolved_export() {
     let result = crate::commands::apply::persist_exports_only(
         color_mode,
         &backend,
-        StateLockRef::Held(&lock),
+        crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
         Some(state_in),
         &[],
         &DataSourceValues::empty(),
@@ -5436,7 +5514,7 @@ async fn finalize_apply_clears_state_exports_when_params_empty() {
     let backend = CapturingBackend {
         captured: captured.clone(),
     };
-    let lock = LockInfo::for_test("apply");
+    let lock = carina_state::HeldLock::for_test("apply");
 
     // Pre-existing state with exports left over from a previous
     // apply whose `exports {}` block has since been removed.
@@ -5467,7 +5545,7 @@ async fn finalize_apply_clears_state_exports_when_params_empty() {
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
-            lock: StateLockRef::Held(&lock),
+            lock: crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
             wait_aliases: &[],
             pre_resolve_compositions: &[],
         },
@@ -5500,7 +5578,7 @@ async fn finalize_apply_preserves_state_exports_when_params_none() {
     let backend = CapturingBackend {
         captured: captured.clone(),
     };
-    let lock = LockInfo::for_test("apply");
+    let lock = carina_state::HeldLock::for_test("apply");
 
     let mut state_in = StateFile::new();
     state_in.insert_export_json_for_test("vpc_id", serde_json::json!("vpc-0abc123"));
@@ -5517,7 +5595,7 @@ async fn finalize_apply_preserves_state_exports_when_params_none() {
             state_save_inputs: final_state_save_inputs(&[]),
             export_resolution_inputs: None,
             backend: &backend,
-            lock: StateLockRef::Held(&lock),
+            lock: crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
             wait_aliases: &[],
             pre_resolve_compositions: &[],
         },
@@ -5550,7 +5628,7 @@ async fn finalize_apply_persists_successful_state_when_one_export_is_unresolved(
     let backend = CapturingBackend {
         captured: captured.clone(),
     };
-    let lock = LockInfo::for_test("apply");
+    let lock = carina_state::HeldLock::for_test("apply");
 
     let mut resource_a = Resource::with_provider("mock", "test.resource", "a", None);
     resource_a.binding = Some(absolute_binding("a"));
@@ -5632,7 +5710,7 @@ async fn finalize_apply_persists_successful_state_when_one_export_is_unresolved(
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
-            lock: StateLockRef::Held(&lock),
+            lock: crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
             wait_aliases: &[],
             pre_resolve_compositions: &[],
         },
@@ -5688,7 +5766,7 @@ async fn finalize_apply_persists_resource_state_before_reporting_export_error() 
     let backend = CapturingBackend {
         captured: captured.clone(),
     };
-    let lock = LockInfo::for_test("apply");
+    let lock = carina_state::HeldLock::for_test("apply");
 
     let mut resource = Resource::with_provider("mock", "test.resource", "created", None);
     resource.binding = Some(absolute_binding("created"));
@@ -5749,7 +5827,7 @@ async fn finalize_apply_persists_resource_state_before_reporting_export_error() 
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
-            lock: StateLockRef::Held(&lock),
+            lock: crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
             wait_aliases: &[],
             pre_resolve_compositions: &[],
         },

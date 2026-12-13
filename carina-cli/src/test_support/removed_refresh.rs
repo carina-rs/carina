@@ -1,7 +1,7 @@
 use super::TestCommandRuntime;
 use crate::commands::{apply, destroy, plan, state};
 use carina_core::paths::ResolvedPath;
-use carina_core::{parser::ProviderContext, shutdown::ShutdownToken};
+use carina_core::{parser::ProviderContext, shutdown::testing::shutdown_channel};
 use carina_provider_mock::{MockBehavior, MockObservations, MockScope};
 use carina_state::{ResourceState, StateFile};
 use std::{fs, num::NonZeroUsize, path::PathBuf};
@@ -104,7 +104,7 @@ impl Fixture {
             true,
             NonZeroUsize::new(1).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            ShutdownToken::running(),
+            shutdown_channel().1,
         )
         .await
     }
@@ -119,7 +119,7 @@ impl Fixture {
             false,
             NonZeroUsize::new(1).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            ShutdownToken::running(),
+            shutdown_channel().1,
         )
         .await
     }
@@ -130,7 +130,7 @@ impl Fixture {
             self.dir.path(),
             true,
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            ShutdownToken::running(),
+            shutdown_channel().1,
         )
         .await
     }
@@ -283,7 +283,7 @@ async fn removed_no_refresh_saved_plan_apply() {
             true,
             NonZeroUsize::new(1).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            ShutdownToken::running(),
+            shutdown_channel().1,
         )
         .await
         .unwrap_err(),
@@ -301,7 +301,7 @@ async fn removed_no_refresh_saved_plan_apply() {
         true,
         NonZeroUsize::new(1).unwrap(),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-        ShutdownToken::running(),
+        shutdown_channel().1,
     )
     .await
     .unwrap();

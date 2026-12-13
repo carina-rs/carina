@@ -404,6 +404,7 @@ async fn round5_accepted_conversion_uses_production_plan_and_apply() {
             false,
             false,
             false,
+            carina_core::shutdown::ShutdownToken::running(),
         )
         .await
         .unwrap();
@@ -454,9 +455,17 @@ async fn round5_read_only_runs_judge_placement_without_slot_admission() {
     let runtime = carina_cli::test_support::TestCommandRuntime::new();
     let directory = tempfile::tempdir().unwrap();
     fixture(Position::Root, true, false, false).write(directory.path());
-    carina_cli::commands::init::run_init(&runtime, directory.path(), false, false, false, false)
-        .await
-        .unwrap();
+    carina_cli::commands::init::run_init(
+        &runtime,
+        directory.path(),
+        false,
+        false,
+        false,
+        false,
+        carina_core::shutdown::ShutdownToken::running(),
+    )
+    .await
+    .unwrap();
     for args in [
         ["destroy", "--auto-approve", "."],
         ["state", "refresh", "."],

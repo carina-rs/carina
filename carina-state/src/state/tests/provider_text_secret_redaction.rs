@@ -89,7 +89,7 @@ async fn persisted_read_back_failure(incomplete: bool) -> String {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("carina.state.json");
     LocalBackend::with_path(path.clone())
-        .write_state(&state)
+        .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
         .await
         .unwrap();
     let content = std::fs::read_to_string(path).unwrap();
