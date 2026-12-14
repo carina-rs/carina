@@ -7537,7 +7537,7 @@ pub(super) mod tests {
         }
 
         fn guest_env_keys(capabilities: &RuntimeCapabilities) -> HashSet<String> {
-            let ctx = build_sandboxed_wasi_ctx_with(Some(capabilities), |_| {
+            let ctx = build_sandboxed_wasi_ctx_for_capabilities(Some(capabilities), |_| {
                 Some("test-value".to_string())
             });
             let mut state = TestWasiState {
@@ -8743,12 +8743,7 @@ pub(super) mod tests {
 
         let follow_up: hyper::Uri = location.parse().unwrap();
         let resolver_calls = Arc::new(AtomicUsize::new(0));
-        for kind in [
-            Some(ProviderKind::Aws),
-            Some(ProviderKind::Untrusted),
-            Some(ProviderKind::Untrusted),
-            None,
-        ] {
+        for kind in [Some(ProviderKind::Aws), Some(ProviderKind::Untrusted), None] {
             let network = match kind {
                 Some(kind) => test_network(kind, &[]),
                 None => GuestNetwork::SchemaOnly,

@@ -11,7 +11,7 @@ snapshots. Carina v0.13.1 speaks protocol **24**, with minimum provider protocol
 
 | Protocol version | Minimum provider protocol | Change |
 |------------------|---------------------------|--------|
-| 29 | 29 | Required configuration type/secrecy records; protected explicit environment values and SecretEnv saved-plan markers. |
+| 29 | 29 | Required configuration type/secrecy records; protected explicit environment values and SecretEnv saved-plan markers. Requires WIT `carina:provider@0.4.0`; WIT 0.3.0 components are rejected. |
 | 28 | 28 | WIT 0.3.0 required exclusive provider error retryability; removed the redundant reference-error variant. |
 | 27 | 27 | Required separate String/Int identity and member records, strict layer decoding and reusable within-provider identities. |
 | 26 | 26 | Required typed input-rule conditions, Struct-local rules, and CreateOnly authoring previews; fingerprint encoding v13. |

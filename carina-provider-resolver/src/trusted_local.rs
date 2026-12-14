@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use carina_core::paths::{CanonicalPath, DisplayPath};
 
-use crate::provider_trust::{ProviderTrust, ProviderTrustClass};
+use crate::provider_trust::ProviderTrust;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GrantOrigin {
@@ -113,7 +113,7 @@ impl TrustedLocalGrants {
 
 impl TrustedLocalGrant {
     pub(crate) fn trust(&self) -> ProviderTrust {
-        ProviderTrust::trusted_local(ProviderTrustClass::Aws)
+        ProviderTrust::trusted_local_aws()
     }
 
     pub(crate) fn notice(&self) -> ProviderLoadNotice {
@@ -268,6 +268,7 @@ fn parse_grant(value: &str, origin: GrantOrigin) -> Result<TrustedLocalGrant, Gr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider_trust::ProviderTrustClass;
     use std::path::Path;
 
     #[test]

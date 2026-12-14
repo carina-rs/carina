@@ -47,13 +47,10 @@ impl ProviderTrust {
         remote_trust_shape(source).is_some()
     }
 
-    pub(crate) fn trusted_local(class: ProviderTrustClass) -> Self {
+    pub(crate) fn trusted_local_aws() -> Self {
         Self {
-            class,
-            name_requirement: match class {
-                ProviderTrustClass::Aws => ProviderNameRequirement::AwsFamily,
-                ProviderTrustClass::Untrusted => ProviderNameRequirement::Any,
-            },
+            class: ProviderTrustClass::Aws,
+            name_requirement: ProviderNameRequirement::AwsFamily,
             carina_rs_signed: false,
         }
     }

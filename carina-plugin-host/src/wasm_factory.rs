@@ -2297,17 +2297,17 @@ async fn runtime_network(
     })
 }
 
-/// A provider kind whose credential, metadata, and private-address partitions
-/// the host knows about. It is classified only from the resolver-owned
-/// verified-source identity, never from configured or guest-reported names.
+/// A provider kind whose credential imports, guest environment, metadata access,
+/// and private-address policy the host knows about. It is classified only from
+/// the resolver-owned verified-source identity, never from configured or
+/// guest-reported names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderKind {
-    /// AWS native-SDK and Cloud Control providers. Their guests receive only
-    /// region and endpoint configuration; credentials come from the typed
-    /// host import.
+    /// AWS native-SDK and Cloud Control providers. Their guests receive the
+    /// public settings in `AWS_ENV_ALLOWLIST` plus shared utilities; credentials
+    /// come from the typed host import.
     Aws,
-    /// Any provider the host has no credential partition for (e.g. the mock
-    /// provider). Receives the shared group only.
+    /// Other providers receive no credential environment, only shared utilities.
     Untrusted,
 }
 
@@ -2387,15 +2387,7 @@ fn env_keys_for_capabilities(capabilities: Option<&RuntimeCapabilities>) -> Vec<
 /// Service credentials never enter this environment.
 #[cfg(test)]
 fn build_sandboxed_wasi_ctx(capabilities: Option<&RuntimeCapabilities>) -> WasiCtx {
-    build_sandboxed_wasi_ctx_with(capabilities, |key| std::env::var(key).ok())
-}
-
-#[cfg(test)]
-fn build_sandboxed_wasi_ctx_with(
-    capabilities: Option<&RuntimeCapabilities>,
-    env_value: impl FnMut(&str) -> Option<String>,
-) -> WasiCtx {
-    build_sandboxed_wasi_ctx_for_capabilities(capabilities, env_value)
+    build_sandboxed_wasi_ctx_for_capabilities(capabilities, |key| std::env::var(key).ok())
 }
 
 fn handoff_credential<T>(

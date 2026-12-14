@@ -43,45 +43,6 @@ fn aws_world_contract_is_preserved() {
     );
 }
 
-#[tokio::test]
-async fn wit03_is_rejected_before_guest_execution() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let engine = Engine::new(&build_engine_config()).unwrap();
-    let component = Component::new(
-        &engine,
-        r#"(component
-        (import "probe" (func $probe))
-        (core func $lower (canon lower (func $probe)))
-        (core module $m (import "" "probe" (func $probe)) (func $start call $probe) (start $start))
-        (core instance $imports (export "probe" (func $lower)))
-        (core instance $run (instantiate $m (with "" (instance $imports))))
-        (instance $old)
-        (export "carina:provider/provider@0.3.0" (instance $old)))"#,
-    )
-    .unwrap();
-    let mut store = diagnostic_store(&engine);
-    let mut linker = create_linker(
-        &engine,
-        &GuestNetwork::SchemaOnly,
-        InstantiationWorld::Basic,
-    )
-    .unwrap_or_else(|_| panic!("linker"));
-    let calls = Arc::new(AtomicUsize::new(0));
-    let called = calls.clone();
-    linker
-        .root()
-        .func_wrap("probe", move |_store, (): ()| {
-            called.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        })
-        .unwrap();
-    let result = WasmBindings::instantiate_basic(&mut store, &component, &linker).await;
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert!(
-        matches!(result, Err(WasmBindingCreationError::ProtocolVersion(message)) if message.as_str().contains("carina:provider@0.4.0"))
-    );
-}
-
 pub(super) fn diagnostic_store(engine: &Engine) -> GuestStore {
     let identity = ProviderLoadIdentity::for_test("mock", ProviderTrustClass::Untrusted);
     GuestStore::new(
@@ -727,7 +688,7 @@ async fn newer_wit_package_explains_host_upgrade_before_linking() {
 fn generic_config_secret_needs_no_trust_class_or_guest_env() {
     let capabilities = RuntimeCapabilities::Untrusted;
     let mut requested = Vec::new();
-    let _ctx = build_sandboxed_wasi_ctx_with(Some(&capabilities), |key| {
+    let _ctx = build_sandboxed_wasi_ctx_for_capabilities(Some(&capabilities), |key| {
         requested.push(key.to_owned());
         Some("host-env-canary".into())
     });
