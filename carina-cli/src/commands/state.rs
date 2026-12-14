@@ -1348,7 +1348,7 @@ async fn run_state_bucket_delete(
 
     println!(
         "{}",
-        "WARNING: This will delete the state bucket and all state history."
+        "WARNING: This will delete the state bucket and every object and object version in it, including all state history."
             .red(color_mode)
             .bold(color_mode)
     );
@@ -1396,7 +1396,8 @@ async fn run_state_bucket_delete(
     )
     .await?;
 
-    // First, try to empty the bucket (delete all objects and versions)
+    // The delete requests force_delete, so the provider empties the bucket
+    // (all objects and versions) before deleting it.
     println!();
     println!("{}", "Emptying bucket...".cyan(color_mode));
 
@@ -3722,6 +3723,36 @@ mod tests {
             .expect("provider received delete");
 
         assert!(request.directives().prevent_destroy());
+    }
+
+    #[tokio::test]
+    async fn state_bucket_delete_request_asks_provider_to_empty_the_bucket() {
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert("aws", ResourceSchema::new("s3.Bucket").validate().unwrap());
+
+        let provider = std::sync::Arc::new(BucketDeleteRecorder::default());
+        let permit = state_bucket_delete_permit(
+            &schemas,
+            &bucket_delete_configuration("state"),
+            "aws",
+            "s3.Bucket",
+        )
+        .expect("the registered bucket schema must resolve");
+        carina_core::executor::dispatch_delete(
+            &crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider))),
+            permit,
+            &schemas,
+        )
+        .await
+        .unwrap();
+        let request = provider
+            .request
+            .lock()
+            .unwrap()
+            .take()
+            .expect("provider received delete");
+
+        assert!(request.directives().force_delete());
     }
 
     #[tokio::test]
