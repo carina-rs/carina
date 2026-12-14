@@ -116,8 +116,13 @@ fn collect_with_factories(
         None,
         move |runtime, providers, _path, _notices| {
             Ok((
-                ProviderLoad::for_test_with_load_errors(runtime, factories, providers, load_errors)
-                    .into_reporting(),
+                ProviderLoad::for_test_loading_with_load_errors(
+                    runtime,
+                    factories,
+                    providers,
+                    load_errors,
+                )
+                .into_reporting(),
                 None,
             ))
         },

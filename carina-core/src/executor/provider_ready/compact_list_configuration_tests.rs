@@ -70,13 +70,17 @@ fn check_callback_before_factory(compact: bool, string_or_list: bool) {
             crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::StringList(
                 strings,
             )))
-            .unwrap(),
+            .unwrap()
+            .into(),
         );
     }
     let configs = crate::parser::ResolvedProviderConfigs::from_test_configs(vec![
         crate::parser::ProviderConfig {
             name: "owner".into(),
-            attributes,
+            attributes: attributes
+                .into_iter()
+                .map(|(key, value)| (key, crate::parser::ProviderConfigValue::Resolved(value)))
+                .collect(),
             default_tags: Default::default(),
             source: None,
             version: None,

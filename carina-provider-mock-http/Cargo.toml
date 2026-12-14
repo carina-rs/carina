@@ -24,6 +24,10 @@ path = "src/aws_unused.rs"
 name = "carina-provider-mock-http-sdk-only"
 path = "src/sdk_only.rs"
 
+[[bin]]
+name = "carina-provider-mock-http-secret-explicit"
+path = "src/bin/secret_explicit.rs"
+
 [dependencies]
 carina-plugin-sdk = { path = "../carina-plugin-sdk", features = ["aws"] }
 carina-provider-mock = { path = "../carina-provider-mock" }

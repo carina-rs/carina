@@ -7,9 +7,9 @@ use crate::output_style::Colorize;
 use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
 use futures::stream::{FuturesUnordered, StreamExt};
 
-use carina_core::config_loader::{
-    load_configuration_for_bootstrap, load_configuration_with_config,
-};
+use carina_core::config_loader::load_configuration_for_bootstrap;
+#[cfg(test)]
+use carina_core::config_loader::load_configuration_with_config;
 use carina_core::data_source_value::DataSourceValue;
 #[cfg(test)]
 use carina_core::deps::sort_resources_by_dependencies;
@@ -1309,10 +1309,11 @@ async fn run_state_bucket_delete(
         .map_err(|error| AppError::Config(error.to_string()))?;
     let base_dir = &project;
     let color_mode = runtime.color_mode();
-    let loaded = load_configuration_with_config(
+    let (providers, loaded) = ProviderLoad::load_configuration(
+        runtime,
         base_dir,
         provider_context,
-        &carina_core::schema::SchemaRegistry::new(),
+        &mut crate::commands::human_provider_notices(runtime.color_mode()),
     )?;
     let duplicate_declarations = loaded.duplicate_declarations;
     let parsed = loaded.parsed;
@@ -1337,12 +1338,7 @@ async fn run_state_bucket_delete(
     // that command wiring before asking the operator to confirm deletion; the
     // resolved provider values needed for construction can wait until after
     // confirmation.
-    let providers = ProviderLoad::load(
-        runtime,
-        &parsed.providers,
-        base_dir,
-        &mut crate::commands::human_provider_notices(runtime.color_mode()),
-    )?;
+
     let validated_config =
         providers.validate_read_only_config(parsed, base_dir, &duplicate_declarations)?;
 
@@ -1529,10 +1525,11 @@ pub async fn run_state_refresh(
         .map_err(|error| AppError::Config(error.to_string()))?;
     let base_dir = &project;
     let color_mode = runtime.color_mode();
-    let loaded = load_configuration_with_config(
+    let (providers, loaded) = ProviderLoad::load_configuration(
+        runtime,
         base_dir,
         provider_context,
-        &carina_core::schema::SchemaRegistry::new(),
+        &mut crate::commands::human_provider_notices(runtime.color_mode()),
     )?;
     let duplicate_declarations = loaded.duplicate_declarations;
     let parsed = loaded.parsed;
@@ -1540,12 +1537,7 @@ pub async fn run_state_refresh(
 
     super::apply::symlink_retarget_test_barrier("CARINA_TEST_STATE_REFRESH_CONFIG_HANDSHAKE_DIR")
         .await;
-    let providers = ProviderLoad::load(
-        runtime,
-        &parsed.providers,
-        base_dir,
-        &mut crate::commands::human_provider_notices(runtime.color_mode()),
-    )?;
+
     let validated_config = providers.validate_state_refresh_config(
         parsed,
         unresolved,
@@ -3543,6 +3535,74 @@ mod tests {
                 "arn:aws:iam::123456789012:role/upstream".into()
             )))
         );
+    }
+
+    #[tokio::test]
+    async fn bucket_delete_resolves_provider_secrets() {
+        use carina_core::parser::{ProviderConfiguration, ProviderConfigurations};
+        use carina_core::schema::{AttributeType, SecretRequirement, ValidatedConfigSchema};
+        for optional in [false, true] {
+            for value in [Some("private-provider-token"), None, Some("")] {
+                let directory = tempfile::tempdir().unwrap();
+                std::fs::write(directory.path().join("main.crn"), "").unwrap();
+                std::fs::write(
+                    directory.path().join("providers.crn"),
+                    r#"provider acme { api_token = env("FOO_TOKEN") }"#,
+                )
+                .unwrap();
+                std::fs::write(directory.path().join("backend.crn"), "backend local {}\n").unwrap();
+                let context = ProviderContext::new(carina_core::EnvironmentSnapshot::new(
+                    value.map(|value| ("FOO_TOKEN".into(), value.into())),
+                ))
+                .with_config_schema(
+                    "acme",
+                    ValidatedConfigSchema::builder()
+                        .secret_attribute(
+                            "api_token",
+                            AttributeType::string(),
+                            if optional {
+                                SecretRequirement::Optional
+                            } else {
+                                SecretRequirement::Required
+                            },
+                        )
+                        .build()
+                        .unwrap(),
+                );
+                let root = carina_core::paths::ResolvedPath::new(directory.path()).unwrap();
+                let schemas = carina_core::schema::SchemaRegistry::new();
+                let loaded = load_configuration_with_config(&root, &context, &schemas).unwrap();
+                let parsed = resolve_authored_file_for_test(loaded.parsed.into_parsed(), &root);
+                let result = load_state_bucket_delete_provider_inputs(
+                    &crate::test_support::TestCommandRuntime::new()
+                        .with_environment(context.environment.clone()),
+                    &parsed,
+                    &root,
+                    &context,
+                    &schemas,
+                )
+                .await;
+                if value == Some("private-provider-token") {
+                    assert!(
+                        result
+                            .unwrap()
+                            .configs()
+                            .configurations()
+                            .first()
+                            .unwrap()
+                            .attributes()["api_token"]
+                            .secret_payload()
+                            .is_some()
+                    );
+                } else {
+                    let error = match result {
+                        Ok(_) => panic!("missing credential must fail before construction"),
+                        Err(error) => error,
+                    };
+                    assert!(error.to_string().contains("secret attribute api_token reads environment variable FOO_TOKEN, which is"), "{error}");
+                }
+            }
+        }
     }
 
     #[test]

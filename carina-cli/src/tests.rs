@@ -95,8 +95,8 @@ fn absolute_binding(spelling: &str) -> carina_core::resource::AbsoluteBindingAdd
 }
 
 #[test]
-fn saved_plan_version_is_53_for_current_state() {
-    assert_eq!(PlanFile::CURRENT_VERSION, 53);
+fn saved_plan_version_is_54_for_current_state() {
+    assert_eq!(PlanFile::CURRENT_VERSION, 54);
 }
 
 #[test]

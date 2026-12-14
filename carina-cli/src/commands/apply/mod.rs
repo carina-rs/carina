@@ -14,6 +14,7 @@ use futures::stream::{self, StreamExt};
 use carina_core::binding_index::{
     LivePreDataSourceReadInputs, ResolvedBindings, SavedPreApplyInputs, WaitAliasSpec,
 };
+#[cfg(test)]
 use carina_core::config_loader::{
     load_configuration_for_saved_rehydration, load_configuration_with_config,
 };
@@ -124,6 +125,9 @@ fn saved_plan_secret_rehydration_error(
     let carina_core::value::SecretRehydrationSiteError { location, source } = error;
     let replan = apply_target.replan_command().to_string();
     let error = match source {
+        carina_core::value::SecretRehydrationError::ProviderSecret(error) => {
+            return AppError::ProviderSecret(Box::new(error));
+        }
         carina_core::value::SecretRehydrationError::SecretInPublicPosition(error) => {
             return AppError::ValueResolution(carina_core::resolver::ResolutionError::Context {
                 context: format!("{location}: "),
@@ -181,6 +185,9 @@ fn saved_plan_secret_shape_error(
 }
 
 fn saved_plan_secret_evaluation_error(source: AppError, apply_target: ApplyTarget<'_>) -> AppError {
+    if matches!(source, AppError::ProviderSecret(_)) {
+        return source;
+    }
     AppError::SavedPlanSecretVerification(Box::new(
         SavedPlanSecretVerificationError::EvaluationUnavailable {
             replan: apply_target.replan_command().to_string(),
@@ -1948,7 +1955,7 @@ async fn run_apply_with_observer_factory(
             observer_factory,
         },
         |runtime, providers, directory| {
-            ProviderLoad::load(
+            ProviderLoad::load_loading(
                 runtime,
                 providers,
                 directory,
@@ -1982,7 +1989,7 @@ pub async fn run_apply_with_factories_for_test(
             observer_factory: &cli_observer_factory,
         },
         move |runtime, providers, _| {
-            Ok(ProviderLoad::for_test_with_provider_phase(
+            Ok(ProviderLoad::for_test_loading(
                 runtime, factories, providers,
             ))
         },
@@ -2007,7 +2014,7 @@ async fn run_apply_using(
     invocation: ApplyInvocation<'_, '_>,
     load_providers: impl FnOnce(
         &crate::runtime::CommandRuntime,
-        &[carina_core::parser::ProviderConfig<carina_core::resource::ParserPlaceholder>],
+        &[carina_core::parser::ProviderLoadingConfig],
         &ResolvedPath,
     ) -> Result<ProviderLoad, AppError>,
 ) -> Result<(), AppError> {
@@ -2023,18 +2030,14 @@ async fn run_apply_using(
         observer_factory,
     } = invocation;
     let path = project_argument;
-    let loaded = load_configuration_with_config(
-        project,
-        provider_context,
-        &carina_core::schema::SchemaRegistry::new(),
-    )?;
+    let (providers, loaded) =
+        ProviderLoad::load_configuration_using(runtime, project, provider_context, load_providers)?;
     let duplicate_declarations = loaded.duplicate_declarations;
     let bootstrap_unresolved = loaded.unresolved_parsed.clone();
     let parsed = loaded.parsed;
     let backend_file = loaded.backend_file;
 
     let base_dir = project;
-    let providers = load_providers(runtime, &parsed.providers, base_dir)?;
     let validated_config = providers.validate_config_pair(
         parsed,
         loaded.unresolved_parsed,
@@ -2348,11 +2351,11 @@ fn reload_apply_configuration_after_bootstrap(
     validated_config: ValidatedConfig,
     unresolved: carina_core::config_loader::UnresolvedConfigSnapshot,
 ) -> Result<ValidatedConfig, AppError> {
-    let reloaded = load_configuration_with_config(
-        path,
-        provider_context,
-        &carina_core::schema::SchemaRegistry::new(),
-    )?;
+    let sources = carina_core::config_loader::ProviderConfigurationSources::read(path)
+        .map_err(|error| AppError::ConfigurationLoad(Box::new(error)))?;
+    let reloaded = validated_config
+        .context()
+        .load_configuration_sources(sources, provider_context)?;
     let duplicate_declarations = reloaded.duplicate_declarations;
     validated_config.revalidate_config_pair(
         reloaded.parsed,
@@ -3907,11 +3910,9 @@ async fn run_apply_from_plan_using(
     // validation and provider-config resolution: placeholder-free plans may
     // outlive unrelated validation errors in the source configuration (R5),
     // while a valid backend edit must still require migration or replanning.
-    let loaded_current_config = load_configuration_for_saved_rehydration(
-        base_dir,
-        provider_context,
-        &carina_core::schema::SchemaRegistry::new(),
-    );
+    let loaded_current_config =
+        carina_core::config_loader::ProviderConfigurationSources::read(base_dir)
+            .and_then(|sources| providers.load_saved_candidate_sources(sources, provider_context));
     let (inspected_plan, parsed_backend) = match inspected_plan {
         InspectedPlanFile::Verified(plan) => {
             let parsed_backend = match loaded_current_config {

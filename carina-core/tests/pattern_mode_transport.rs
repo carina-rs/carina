@@ -62,6 +62,10 @@ fn nested_custom_precedence_preserves_the_complete_mode_and_reason() {
             validate: None,
             to_dsl: None,
         };
+        let record = protocol::ConfigAttribute {
+            attr_type: record,
+            secrecy: protocol::ConfigSecrecy::Public,
+        };
         let decoded = serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
         let schema =
             protocol_to_config_schema(BTreeMap::from([("value".into(), decoded)])).unwrap();

@@ -844,7 +844,8 @@ class WorkflowConditionTests(unittest.TestCase):
         source = (repo / "scripts/require-wasm-fixtures.sh").read_text()
         fixtures = ["carina-provider-mock", "carina-provider-mock-raw-float",
                     "carina-provider-mock-http", "carina-provider-mock-http-aws",
-                    "carina-provider-mock-http-aws-unused", "carina-provider-mock-http-sdk-only"]
+                    "carina-provider-mock-http-aws-unused", "carina-provider-mock-http-sdk-only",
+                    "carina-provider-mock-http-secret-explicit"]
         with tempfile.TemporaryDirectory(prefix="carina-ci-fixtures-") as temporary:
             root = Path(temporary)
             (root / "scripts").mkdir()

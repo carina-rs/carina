@@ -846,6 +846,10 @@ fn validate_and_resolve_configuration<'s>(
     directive_errors: &mut Vec<AppError>,
     secret_use_errors: &mut Vec<AppError>,
 ) -> Result<ResolvedConfig<'s>, ValidationStopped> {
+    if let Err(error) = parsed.admit_provider_secret_sources(enriched_context.catalog()) {
+        validation.push(AppError::Parse(Box::new(error)));
+        return Err(ValidationStopped::existing(validation));
+    }
     let initial_warning_count = parsed.warnings.len();
     let resolved_base = base_dir.clone();
     let base_dir = &resolved_base;

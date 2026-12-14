@@ -208,7 +208,7 @@ let verdict = ProviderError::internal_caused_by("read-back failed", source);
 
 A cause-bearing error inherits retryability automatically. Foreign errors without a Carina error in their cause chain are `Unclassified`; attach SDK or provider policy to the composed error with `with_retryability(Retryability::Transient)`. `with_retryability(Retryability::Unclassified)` explicitly clears inherited retryability. The nearest Carina error that authors a verdict in the cause chain decides the class, and an explicit `Unclassified` is final; foreign frames and Carina pass-through wrappers are skipped. Structural validation wrappers inherit from their child; validation alternatives keep a class only when every arm agrees, otherwise they are `Unclassified`. Use `DependencyBlocked` when deletion must wait for a dependent resource to go away; `is_delete_dependency()` checks only that typed class. A `Timeout`-kind error is never delete-retried, regardless of its retryability class. Throttling uses `Transient`. Message, cause and code never infer retryability. `is_transient()` is true only for `Transient`; the `Timeout` kind alone does not imply it.
 
-Diagnostics share immutable causal storage when cloned. Each handle has its own text view, so binding one handle does not change another. There is one causal parent; combining independent typed causes is unsupported. SDK encoding flattens native causes and partial reasons to protocol-28 wire records. In wasm provider code, encoding returns plain wire records containing flattened text and metadata. Error records preserve the required typed retryability class; partial reasons remain strings. Neither record retains typed sources, and the wire decoder is private to the host. Keep the authored error or diagnostic when composing another failure; use the encoded record for transport.
+Diagnostics share immutable causal storage when cloned. Each handle has its own text view, so binding one handle does not change another. There is one causal parent; combining independent typed causes is unsupported. SDK encoding flattens native causes and partial reasons to protocol-29 wire records. In wasm provider code, encoding returns plain wire records containing flattened text and metadata. Error records preserve the required typed retryability class; partial reasons remain strings. Neither record retains typed sources, and the wire decoder is private to the host. Keep the authored error or diagnostic when composing another failure; use the encoded record for transport.
 
 Reference resolution returns only `ReferenceError::AccessDenied` or
 `ReferenceError::InvalidReference`. For a temporary lookup failure, return
@@ -718,3 +718,14 @@ Native builders and `finish()` return core `ProviderResult`, attaching the origi
 ## Next steps
 
 [Testing](/providers/writing/testing/) tests these operations against a fake API, then end to end against a real account.
+
+## Receiving secret configuration
+
+Declare secrets with `ValidatedConfigSchema::builder().secret_attribute(...)`
+and choose `SecretRequirement::Required` or `Optional`. Users write a direct
+`env("NAME")`; the host rejects unset and empty variables before initialization.
+Analysis calls to `validate_config` omit secret attributes. Runtime calls and
+`initialize` receive string values through the ordinary configuration wire.
+The host inventories their SecretPayloads before callbacks, so diagnostic
+messages and causes are masked even without guest registration. Provider
+configuration is not a public resource attribute and is never copied to state.

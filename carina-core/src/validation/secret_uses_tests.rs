@@ -183,6 +183,9 @@ fn failed_secret_position_error_carries_every_finding_without_source() {
                 crate::parser::ParseDiagnostic::Finding(actual) => {
                     assert_eq!(actual.code(), finding.code())
                 }
+                crate::parser::ParseDiagnostic::ProviderSecret(actual) => {
+                    panic!("unexpected provider secret finding: {actual:?}")
+                }
                 crate::parser::ParseDiagnostic::Parser(parser) => {
                     panic!("expected authored finding: {parser:?}")
                 }

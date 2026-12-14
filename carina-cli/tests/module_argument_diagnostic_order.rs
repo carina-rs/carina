@@ -1,3 +1,6 @@
+#[path = "support/command_output.rs"]
+mod command_output;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -49,7 +52,7 @@ fn check_case(case: &str) {
             if json {
                 command.arg("--json");
             }
-            let output = command.output().unwrap();
+            let output = crate::command_output::output(&mut command);
             assert_eq!(output.status.code(), Some(1));
             if json {
                 assert!(output.stderr.is_empty(), "{output:?}");
@@ -93,7 +96,7 @@ fn undefined_module_argument_functions_fail_at_the_first_authored_call() {
         if json {
             command.arg("--json");
         }
-        let output = command.output().unwrap();
+        let output = crate::command_output::output(&mut command);
         assert_eq!(output.status.code(), Some(1));
         if json {
             let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();

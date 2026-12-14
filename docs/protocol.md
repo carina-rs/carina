@@ -1,6 +1,6 @@
 # Provider protocol versions
 
-The current protocol and minimum supported provider protocol are both **28**.
+The current protocol and minimum supported provider protocol are both **29**.
 
 Protocol 28 adds typed provider error retryability after protocol 27's
 refinement layers and protocol 26's conditional input rules. Carina v0.14.0 is
@@ -11,6 +11,7 @@ snapshots. Carina v0.13.1 speaks protocol **24**, with minimum provider protocol
 
 | Protocol version | Minimum provider protocol | Change |
 |------------------|---------------------------|--------|
+| 29 | 29 | Required configuration type/secrecy records; protected explicit environment values and SecretEnv saved-plan markers. |
 | 28 | 28 | WIT 0.3.0 required exclusive provider error retryability; removed the redundant reference-error variant. |
 | 27 | 27 | Required separate String/Int identity and member records, strict layer decoding and reusable within-provider identities. |
 | 26 | 26 | Required typed input-rule conditions, Struct-local rules, and CreateOnly authoring previews; fingerprint encoding v13. |
@@ -26,6 +27,37 @@ snapshots. Carina v0.13.1 speaks protocol **24**, with minimum provider protocol
 | 16 | 16 | Required identity mode field; declared identity hashing and nested create-only diffing. |
 | 15 | 15 | Create-progress variants, poll finality, and separate read-back budgets. |
 | 14 | 14 | Host-resolved AWS credentials through the typed AWS world. |
+
+## Version 29
+
+Each provider configuration attribute is a record with `attr_type` and a
+mandatory `secrecy`: `"Public"`, `{"Secret":"Required"}` or
+`{"Secret":"Optional"}`. Missing secrecy is a decoding error. The core's
+exhaustive conversion retains both fields through compilation and provider
+schema witnesses. Existing `ValidatedConfigSchema::validate(map_of_types)`
+explicitly declares Public attributes.
+
+A secret attribute accepts only a direct `env("NAME")` at its authored
+position. Required omission is a validation error; Optional omission leaves no
+attribute. Validation and LSP do not read the variable and withhold secret
+attributes from `validate_config`. Runtime resolution reads the command's
+immutable environment snapshot, rejects unset and empty values, and seals the
+value directly into a `SecretPayload`. The host derives diagnostic masking
+from that payload before validation and initialization callbacks; guest
+registration is unnecessary for configuration-secret masking.
+
+Saved-plan format 54 records secret provider values as
+`{"SecretEnv":{"variable":"NAME","hash":"$argon2id$..."}}`, using the
+existing Argon2id secret hash. Public fields remain in JSON and saved plans.
+Replay resolves only current checked authored recipes and verifies both the
+selected name and hash before provider construction. A saved marker grants no
+authority to read an environment variable. Destroy, state refresh and bucket
+deletion use the same protected resolution. Provider configuration stays out
+of human plan displays and state documents.
+
+Protocol 28 providers must rebuild. WIT remains `carina:provider@0.3.0`, the
+provider lock remains version 5, and state remains version 22. AWS credentials
+and existing guest registration APIs are unchanged.
 
 ## Secret input-rule predicate
 
@@ -93,9 +125,9 @@ abort a plan-time comparison on either side. The host renders
 `reference resolution temporarily failed` when an `InvalidReference` error's
 typed class is `Transient`, preserving the former variant's message.
 
-The current and minimum supported protocol are both 28. Providers built for
-protocol 27 or earlier must rebuild against the current SDK. WIT 0.1.0 and 0.2.0
-components are rejected before linking or executing guest code.
+Version 28 set the minimum supported protocol to 28. It required providers
+built for protocol 27 or earlier to rebuild. WIT 0.1.0 and 0.2.0 components
+are rejected before linking or executing guest code.
 
 ## Version 27
 
@@ -389,7 +421,7 @@ schema-fingerprint verification.
 
 Every resource schema requires an `input_rules` array, including `[]` when
 no rules are declared. Each rule requires a `scope`, a typed `target`, a stable
-lowercase dotted diagnostic `code`, and a tagged `predicate`. Current protocol-28
+lowercase dotted diagnostic `code`, and a tagged `predicate`. Current protocol-29
 examples also include the required `condition`:
 
 ```json

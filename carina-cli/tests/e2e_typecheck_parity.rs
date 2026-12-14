@@ -18,6 +18,9 @@
 //! itself also covers provider-availability regressions below, including
 //! terminal warnings, error severity, and exit codes on the same input as LSP.
 
+#[path = "support/command_output.rs"]
+mod command_output;
+
 use carina_core::parser::ParseErrorLeaf;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -1886,12 +1889,12 @@ fn assert_annotation_parity(
     expected: &[(&str, Option<&str>, &str)],
 ) {
     let fixture = write_fixture(&[("main.crn", source)]);
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_carina"))
-        .args(["validate", fixture.path().to_str().unwrap(), "--json"])
-        .env("NO_COLOR", "1")
-        .env_remove("CLICOLOR_FORCE")
-        .output()
-        .expect("run carina validate");
+    let output = crate::command_output::output(
+        std::process::Command::new(env!("CARGO_BIN_EXE_carina"))
+            .args(["validate", fixture.path().to_str().unwrap(), "--json"])
+            .env("NO_COLOR", "1")
+            .env_remove("CLICOLOR_FORCE"),
+    );
     let load_errors = if failed_provider {
         HashMap::from([(
             "broken".to_string(),
@@ -2833,6 +2836,7 @@ fn standalone_module_type_resolution_keeps_cli_location_and_lsp_range() {
     let schemas = module_call_parity_schemas();
     let strict_context = carina_core::parser::ProviderContext {
         environment: carina_core::EnvironmentSnapshot::empty(),
+        provider_config_schemas: Default::default(),
         decryptor: None,
         custom_types: carina_core::provider::provider_custom_types_from_factories(Arc::new(
             factories_for(&schemas),
@@ -8331,11 +8335,11 @@ fn pattern_modes_directory_validate_and_lsp_parity() {
                 registry
             },
         );
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_carina"))
-            .args(["validate", fixture.path().to_str().unwrap(), "--json"])
-            .env("NO_COLOR", "1")
-            .output()
-            .expect("run production validate binary");
+        let output = crate::command_output::output(
+            std::process::Command::new(env!("CARGO_BIN_EXE_carina"))
+                .args(["validate", fixture.path().to_str().unwrap(), "--json"])
+                .env("NO_COLOR", "1"),
+        );
         assert_eq!(
             output.status.success(),
             accepted,
@@ -8561,14 +8565,14 @@ fn failed_secret_attribute_matches_unwrapped_strict_cli_and_lsp_findings() {
                 .count(),
             2
         );
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_carina"))
-            .current_dir(fixture.path())
-            .env("NO_COLOR", "1")
-            .env_remove("CLICOLOR_FORCE")
-            .env_remove(MISSING)
-            .args(["validate", "."])
-            .output()
-            .unwrap();
+        let output = crate::command_output::output(
+            std::process::Command::new(env!("CARGO_BIN_EXE_carina"))
+                .current_dir(fixture.path())
+                .env("NO_COLOR", "1")
+                .env_remove("CLICOLOR_FORCE")
+                .env_remove(MISSING)
+                .args(["validate", "."]),
+        );
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty(), "{:?}", output.stdout);
         assert_eq!(

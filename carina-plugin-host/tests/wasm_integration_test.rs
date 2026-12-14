@@ -1,6 +1,8 @@
 //! Integration tests for the general mock and the isolated wasi:http probe guests.
 #[path = "support/configuration_schema.rs"]
 mod configuration_schema_fixture;
+#[path = "wasm_integration/provider_credentials.rs"]
+mod provider_credentials;
 #[path = "wasm_integration/provider_diagnostics.rs"]
 mod provider_diagnostics;
 

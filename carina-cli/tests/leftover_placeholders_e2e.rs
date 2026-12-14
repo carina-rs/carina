@@ -1,5 +1,8 @@
 //! End-to-end regressions for the parser-placeholder expansion boundary.
 
+#[path = "support/command_output.rs"]
+mod command_output;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -39,13 +42,13 @@ impl ModuleScenario {
     }
 
     fn validate(&self) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_carina"))
-            .current_dir(&self.module)
-            .env("NO_COLOR", "1")
-            .env_remove("CLICOLOR_FORCE")
-            .args(["validate", "."])
-            .output()
-            .expect("run carina validate on module")
+        crate::command_output::output(
+            Command::new(env!("CARGO_BIN_EXE_carina"))
+                .current_dir(&self.module)
+                .env("NO_COLOR", "1")
+                .env_remove("CLICOLOR_FORCE")
+                .args(["validate", "."]),
+        )
     }
 }
 
@@ -72,13 +75,13 @@ provider mock {}
     }
 
     fn carina(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_carina"))
-            .current_dir(&self.project)
-            .env("NO_COLOR", "1")
-            .env_remove("CLICOLOR_FORCE")
-            .args(args)
-            .output()
-            .expect("run carina")
+        crate::command_output::output(
+            Command::new(env!("CARGO_BIN_EXE_carina"))
+                .current_dir(&self.project)
+                .env("NO_COLOR", "1")
+                .env_remove("CLICOLOR_FORCE")
+                .args(args),
+        )
     }
 
     fn write(&self, name: &str, source: &str) {

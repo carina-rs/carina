@@ -330,7 +330,7 @@ fn resolve_fields<'a, P: crate::resource::ValueKind, B: BindingAddress>(
     declaration: &'a ConfigurationDeclaration,
     instance: &ProviderInstanceKey,
     revision: CatalogRevision,
-    attributes: &ConfigurationAttributes<crate::resource::PublicValue<P, B>>,
+    attributes: &ConfigurationAttributes<crate::parser::ResolvedProviderConfigValue<P, B>>,
 ) -> Result<Vec<ResolvedProviderField<'a, P, B>>, ProviderConfigPreparationError> {
     let mut fields = Vec::with_capacity(attributes.len());
     let mut unknown = Vec::new();
@@ -366,19 +366,16 @@ pub fn validate_keys<P: crate::resource::ValueKind, B: BindingAddress>(
             let factory = factories
                 .iter()
                 .find(|factory| factory.name() == config.name)?;
-            let declaration = ConfigurationDeclaration::provider(
-                factory.name(),
-                factory.schema_witness().config().clone(),
-            );
-            let catalog = ProviderContext::new(crate::EnvironmentSnapshot::new([]));
-            resolve_fields(
+            let witness = factory.schema_witness();
+            let schema = witness.config();
+            unknown_attribute_report(
                 &config.name,
-                &declaration,
-                &ProviderInstanceKey::new(&config.name, config.binding.clone()),
-                CatalogRevision(CatalogSnapshot::Provider(catalog.custom_types.clone())),
-                &config.attributes,
+                config
+                    .attributes
+                    .keys()
+                    .filter(|key| key.lookup(schema.parts()).is_none()),
+                schema,
             )
-            .err()
         })
         .collect();
     ProviderConfigPreparationError::collect(errors)
@@ -405,7 +402,7 @@ fn prepare_fields<M: PreparationPhase, P: PlaceholderKind, B: BindingAddress>(
     factory: &dyn ProviderFactory,
     provider_name: &str,
     binding: Option<&str>,
-    attributes: &ConfigurationAttributes<crate::resource::PublicValue<P, B>>,
+    attributes: &ConfigurationAttributes<crate::parser::ResolvedProviderConfigValue<P, B>>,
     schema: &ValidatedConfigSchema,
 ) -> Result<M::Output, ProviderConfigPreparationError> {
     let declaration = ConfigurationDeclaration::provider(factory.name(), schema.clone());
@@ -474,18 +471,9 @@ fn prepare_fields<M: PreparationPhase, P: PlaceholderKind, B: BindingAddress>(
     session
         .diagnostics()
         .dispatch_sync(|| factory.validate_config(&canonical, &session))
-        .map_err(|error| {
-            let error = if canonical.values().any(crate::value::contains_secret) {
-                error.with_redacted_message("configuration containing a secret failed validation")
-            } else {
-                error
-            };
-            ProviderConfigPreparationError::ProviderValidation {
-                provider: provider_name.to_owned(),
-                error: ProviderConfigValidationError::new(
-                    error.with_secrets(session.redaction_set()),
-                ),
-            }
+        .map_err(|error| ProviderConfigPreparationError::ProviderValidation {
+            provider: provider_name.to_owned(),
+            error: ProviderConfigValidationError::new(error.with_secrets(session.redaction_set())),
         })?;
     Ok(result)
 }
@@ -493,21 +481,43 @@ fn prepare_fields<M: PreparationPhase, P: PlaceholderKind, B: BindingAddress>(
 fn analyze<P: PlaceholderKind, B: BindingAddress>(
     factory: &dyn ProviderFactory,
     provider_name: &str,
-    attributes: &ConfigurationAttributes<crate::resource::PublicValue<P, B>>,
+    attributes: &ConfigurationAttributes<crate::parser::ProviderConfigValue<P, B>>,
 ) -> Result<AnalyzedConfiguration, ProviderConfigPreparationError> {
-    prepare_fields::<Analysis, _, _>(
-        factory,
+    let schema = factory.schema_witness().config().clone();
+    if let Some(error) = unknown_attribute_report(
         provider_name,
-        None,
-        attributes,
-        factory.schema_witness().config(),
-    )
+        attributes
+            .keys()
+            .filter(|key| key.lookup(schema.parts()).is_none()),
+        &schema,
+    ) {
+        return Err(error);
+    }
+    let public = attributes
+        .iter()
+        .filter_map(|(key, value)| {
+            if key.lookup(schema.parts()).is_some_and(|attribute| {
+                attribute.secrecy() != crate::schema::ConfigSecrecy::Public
+            }) {
+                return None;
+            }
+            match value {
+                crate::parser::ProviderConfigValue::Resolved(value) => {
+                    Some((key.clone(), value.clone()))
+                }
+                crate::parser::ProviderConfigValue::Authored(_)
+                | crate::parser::ProviderConfigValue::Saved(_)
+                | crate::parser::ProviderConfigValue::Unjudged => None,
+            }
+        })
+        .collect();
+    prepare_fields::<Analysis, _, _>(factory, provider_name, None, &public, &schema)
 }
 fn admitted<P: PlaceholderKind, B: BindingAddress>(
     factory: &dyn ProviderFactory,
     provider_name: &str,
     binding: Option<&str>,
-    attributes: &ConfigurationAttributes<crate::resource::PublicValue<P, B>>,
+    attributes: &ConfigurationAttributes<crate::parser::ResolvedProviderConfigValue<P, B>>,
     schema: &ValidatedConfigSchema,
 ) -> Result<AdmittedConfiguration<kind::ProviderConfigAttribute>, ProviderConfigPreparationError> {
     prepare_fields::<Complete, _, _>(factory, provider_name, binding, attributes, schema)
@@ -515,7 +525,7 @@ fn admitted<P: PlaceholderKind, B: BindingAddress>(
 pub fn analysis(
     factory: &dyn ProviderFactory,
     provider_name: &str,
-    attributes: &ConfigurationAttributes<crate::resource::PublicValue>,
+    attributes: &ConfigurationAttributes<crate::parser::ProviderConfigValue>,
 ) -> Result<AnalyzedConfiguration, ProviderConfigPreparationError> {
     analyze(factory, provider_name, attributes)
 }
@@ -523,7 +533,7 @@ pub fn validate_parser_provider_config(
     factory: &dyn ProviderFactory,
     provider_name: &str,
     attributes: &ConfigurationAttributes<
-        crate::resource::PublicValue<
+        crate::parser::ProviderConfigValue<
             crate::resource::ParserPlaceholder,
             crate::resource::RelativeBindingName,
         >,
@@ -535,7 +545,7 @@ pub fn validate_parser_provider_config(
 fn ready(
     factory: &dyn ProviderFactory,
     instance: &ProviderInstanceKey,
-    attributes: &ConfigurationAttributes<crate::resource::PublicValue>,
+    attributes: &ConfigurationAttributes<crate::parser::ResolvedProviderConfigValue>,
     schema: &ValidatedConfigSchema,
 ) -> Result<ProviderReadyConfig, ProviderConfigPreparationError> {
     Ok(ProviderReadyConfig::from_admitted(admitted(
@@ -626,7 +636,7 @@ fn default_construction<'a>(factory: &'a dyn ProviderFactory, config: &dyn Provi
 fn construct<'a>(
     factory: &'a dyn ProviderFactory,
     instance: &ProviderInstanceKey,
-    attributes: &ConfigurationAttributes<crate::resource::PublicValue>,
+    attributes: &ConfigurationAttributes<crate::parser::ResolvedProviderConfigValue>,
     plan: &crate::provider::ProviderPlan,
 ) -> Result<ProviderConstruction<'a>, ProviderConfigPreparationError> {
     let witness = factory.schema_witness();
@@ -654,8 +664,8 @@ pub fn construction_for_test<'a>(
             .map(|(key, value)| {
                 (
                     key.clone(),
-                    crate::resource::PublicValue::admit(value.clone())
-                        .expect("a configured session contains public attributes"),
+                    crate::parser::ResolvedProviderConfigValue::from_scoped_value(value.clone())
+                        .expect("canonical provider configuration retains provider provenance"),
                 )
             })
             .collect(),
@@ -691,8 +701,8 @@ pub(crate) fn test_configuration(
             .map(|(key, value)| {
                 (
                     key.clone(),
-                    crate::resource::PublicValue::admit(value.clone())
-                        .expect("a configured session contains public attributes"),
+                    crate::parser::ResolvedProviderConfigValue::from_scoped_value(value.clone())
+                        .expect("canonical provider configuration retains provider provenance"),
                 )
             })
             .collect(),

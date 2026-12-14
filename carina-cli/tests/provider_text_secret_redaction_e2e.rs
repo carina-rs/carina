@@ -34,6 +34,78 @@ mod observed_graft;
 
 const CHILD: &str = "CARINA_4305_PROVIDER_TEXT_CHILD";
 
+#[path = "support/provider_secrets.rs"]
+mod config_fixture;
+
+#[test]
+fn unregistered_config_secret_masks_initialize_warning_and_error() {
+    let fixture = config_fixture::Fixture::new("direct_env");
+    fixture.providers("provider acme { source = \"file://acme.wasm\" api_token = env(\"FOO_TOKEN\") region = \"init_error\" }\n");
+    let output = fixture.run(&["plan", "."], Some(config_fixture::TOKEN));
+    assert!(!output.status.success());
+    config_fixture::redacted(&output);
+    let text = config_fixture::text(&output);
+    assert!(text.contains("initialize saw api_token=(secret)"), "{text}");
+    assert!(text.contains("initialize rejected"), "{text}");
+    assert!(text.contains("nested cause (secret)"), "{text}");
+}
+#[test]
+fn unregistered_config_secret_masks_create_warning_and_error() {
+    let fixture = config_fixture::Fixture::new("direct_env");
+    fixture.providers("provider acme { source = \"file://acme.wasm\" api_token = env(\"FOO_TOKEN\") region = \"create_error\" }\n");
+    let output = fixture.run(
+        &["apply", ".", "--auto-approve"],
+        Some(config_fixture::TOKEN),
+    );
+    assert!(!output.status.success());
+    config_fixture::redacted(&output);
+    let text = config_fixture::text(&output);
+    assert!(text.contains("create saw api_token=(secret)"), "{text}");
+    assert!(text.contains("create rejected"), "{text}");
+    assert!(text.contains("nested cause (secret)"), "{text}");
+}
+#[test]
+fn config_secret_trace_is_masked() {
+    let fixture = config_fixture::Fixture::new("direct_env");
+    let output = fixture.run_traced(
+        &["apply", ".", "--auto-approve"],
+        Some(config_fixture::TOKEN),
+    );
+    config_fixture::success(&output);
+    let text = config_fixture::text(&output);
+    let trace = text
+        .lines()
+        .filter(|line| line.contains("secret-config-trace:"))
+        .collect::<Vec<_>>();
+    assert!(
+        !trace.is_empty(),
+        "provider trace output was not captured: {text}"
+    );
+    assert!(
+        trace.iter().all(|line| line.contains("trace [acme]")),
+        "{trace:?}"
+    );
+    assert!(
+        trace
+            .iter()
+            .all(|line| !line.contains(config_fixture::TOKEN)),
+        "provider trace disclosed the token canary: {trace:?}"
+    );
+    assert!(
+        trace
+            .iter()
+            .any(|line| line.contains("initialize saw api_token=(secret)")),
+        "{trace:?}"
+    );
+    assert!(
+        trace
+            .iter()
+            .any(|line| line.contains("create saw api_token=(secret)")),
+        "{trace:?}"
+    );
+    config_fixture::redacted(&output);
+}
+
 #[path = "provider_text_secret_redaction_e2e/round5.rs"]
 mod round5;
 
@@ -70,13 +142,13 @@ fn in_child_output(name: &str, exercise: impl FnOnce()) -> Option<Output> {
         exercise();
         return None;
     }
-    let output = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--exact", name, "--nocapture"])
         .env(CHILD, name)
         .env("NO_COLOR", "1")
-        .env_remove("CLICOLOR_FORCE")
-        .output()
-        .expect("capture the real CLI progress/error stderr in a child process");
+        .env_remove("CLICOLOR_FORCE");
+    let output = config_fixture::bounded_output(&mut command);
     assert!(
         output.status.success(),
         "fixture child failed before its redaction assertion:\nstdout:\n{}\nstderr:\n{}",

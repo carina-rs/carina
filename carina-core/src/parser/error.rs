@@ -341,6 +341,9 @@ pub enum ParseErrorLeaf {
     #[error("{0}")]
     ProtectedFile(Box<super::ProtectedParseFailure>),
 
+    #[error("{0}")]
+    ProviderSecret(Box<crate::validation::provider_secrets::ProviderSecretFinding>),
+
     // A pest diagnostic is a terminal, already formatted leaf. Keep it in
     // Display and do not expose it again through Error::source.
     #[error("Syntax error: {0}")]
@@ -680,7 +683,21 @@ impl ParseError {
     /// Whether this failure rejected an intrinsic outside its authored position.
     /// Protection preserves this classification without retaining error text.
     pub fn is_secret_position_failure(&self) -> bool {
-        self.secret_position_report().is_some()
+        self.secret_position_report().is_some() || self.provider_secret_finding().is_some()
+    }
+
+    pub fn provider_secret_finding(
+        &self,
+    ) -> Option<&crate::validation::provider_secrets::ProviderSecretFinding> {
+        match self.layer() {
+            ParseErrorLayer::Located { inner, .. }
+            | ParseErrorLayer::AtElement { inner, .. }
+            | ParseErrorLayer::DeferredForBodyTemplate { inner, .. } => {
+                inner.provider_secret_finding()
+            }
+            ParseErrorLayer::Leaf(ParseErrorLeaf::ProviderSecret(finding)) => Some(finding),
+            ParseErrorLayer::Leaf(_) => None,
+        }
     }
 
     /// The parser's original position judgement, without source or payload text.
@@ -693,7 +710,8 @@ impl ParseError {
             }
             ParseErrorLayer::Leaf(leaf) => match leaf {
                 ParseErrorLeaf::ProtectedFile(failure) => failure.secret_position_report(),
-                ParseErrorLeaf::RetainedEvidence(_)
+                ParseErrorLeaf::ProviderSecret(_)
+                | ParseErrorLeaf::RetainedEvidence(_)
                 | ParseErrorLeaf::InsideSecret { .. }
                 | ParseErrorLeaf::Decrypt { .. }
                 | ParseErrorLeaf::SecretInConstraint { .. }
@@ -741,7 +759,8 @@ impl ParseError {
                 ParseErrorLeaf::Decrypt { error, .. } => Some(*error),
                 ParseErrorLeaf::ProtectedFile(failure) => failure.decrypt_error(),
                 ParseErrorLeaf::Evaluation { error, .. } => error.decrypt_error(),
-                ParseErrorLeaf::RetainedEvidence(_)
+                ParseErrorLeaf::ProviderSecret(_)
+                | ParseErrorLeaf::RetainedEvidence(_)
                 | ParseErrorLeaf::InsideSecret { .. }
                 | ParseErrorLeaf::SecretInConstraint { .. }
                 | ParseErrorLeaf::InterpolationInConstraintString { .. }
@@ -785,7 +804,8 @@ impl ParseError {
             ParseErrorLayer::DeferredForBodyTemplate { .. } => None,
             ParseErrorLayer::Leaf(leaf) => match leaf {
                 ParseErrorLeaf::ProtectedFile(failure) => Some(failure),
-                ParseErrorLeaf::RetainedEvidence(_)
+                ParseErrorLeaf::ProviderSecret(_)
+                | ParseErrorLeaf::RetainedEvidence(_)
                 | ParseErrorLeaf::InsideSecret { .. }
                 | ParseErrorLeaf::Decrypt { .. }
                 | ParseErrorLeaf::SecretInConstraint { .. }
@@ -849,6 +869,7 @@ impl ParseError {
             ParseErrorLeaf::InvalidAuthoredExpression { diagnostic, .. } => diagnostic.range(),
             ParseErrorLeaf::InterpolationInConstraintString { span, .. }
             | ParseErrorLeaf::RequireOutsideArguments { span } => Some(from_span(*span)),
+            ParseErrorLeaf::ProviderSecret(finding) => Some(from_span(finding.location().span())),
             ParseErrorLeaf::ProtectedFile(failure) => Some(failure.range().clone()),
             ParseErrorLeaf::Syntax(error) => {
                 let (start, end) = match error.line_col {
@@ -1018,7 +1039,8 @@ impl ParseError {
                 | ParseErrorLeaf::UndefinedIdentifier { line, .. } => {
                     Self::Leaf(ParseErrorLeaf::InsideSecret { line })
                 }
-                ParseErrorLeaf::RetainedEvidence(_)
+                ParseErrorLeaf::ProviderSecret(_)
+                | ParseErrorLeaf::RetainedEvidence(_)
                 | ParseErrorLeaf::InterpolationInConstraintString { .. }
                 | ParseErrorLeaf::ProtectedFile(_)
                 | ParseErrorLeaf::Syntax(_)
@@ -1136,6 +1158,7 @@ impl ParseError {
             ParseErrorLayer::DeferredForBodyTemplate { .. } => None,
             ParseErrorLayer::Leaf(leaf) => match leaf {
                 ParseErrorLeaf::BackendValueNotKnown(error) => Some(error.location().file().path()),
+                ParseErrorLeaf::ProviderSecret(finding) => Some(finding.location().file().path()),
                 ParseErrorLeaf::ProtectedFile(failure) => failure
                     .secret_position_report()
                     .and_then(|report| report.findings().first())

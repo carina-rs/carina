@@ -5656,6 +5656,8 @@ fn resolve_provider_attributes_with_remote_substitutes_upstream_refs() {
         .attributes
         .get("assume_role")
         .unwrap()
+        .as_public()
+        .unwrap()
         .as_value();
     match pre {
         Value::Concrete(ConcreteValue::Map(m)) => match m.get("role_arn").unwrap() {
@@ -5734,6 +5736,8 @@ fn resolve_provider_attributes_with_remote_substitutes_upstream_refs() {
     let GenericValue::Concrete(crate::resource::ConcreteValue::Map(raw)) = parsed.providers[0]
         .attributes
         .get("assume_role")
+        .unwrap()
+        .as_public()
         .unwrap()
         .as_value()
     else {
@@ -5859,7 +5863,7 @@ fn resolve_provider_attributes_with_remote_uses_sibling_user_functions() {
         resolved.as_provider_configs()[0]
             .attributes
             .get("region")
-            .map(|value| value.as_value()),
+            .map(|value| value.as_public().unwrap().as_value()),
         Some(&crate::resource::ExpandedValue::Concrete(
             crate::resource::ExpandedConcreteValue::String("ap-northeast-1".into()),
         )),
@@ -18904,7 +18908,11 @@ fn parse_provider_expr_named_instance_in_let_binding() {
     assert!(named.version.is_none());
     assert!(named.revision.is_none());
     // Instance attributes are present.
-    match named.attributes.get("region").map(|value| value.as_value()) {
+    match named
+        .attributes
+        .get("region")
+        .map(|value| value.as_public().unwrap().as_value())
+    {
         Some(Value::Concrete(ConcreteValue::String(s))) => assert_eq!(s, "us-east-1"),
         other => panic!("expected region string attribute, got {:?}", other),
     }
@@ -19692,7 +19700,11 @@ fn parse_directory_named_instance_region_is_enum_identifier_namespaced() {
     // The parser stamps namespaced region literals as `EnumIdentifier` so the
     // host can resolve them with the provider config schema. It must not erase
     // that provenance into a string for downstream shape guessing.
-    let region_text = match us.attributes.get("region").map(|value| value.as_value()) {
+    let region_text = match us
+        .attributes
+        .get("region")
+        .map(|value| value.as_public().unwrap().as_value())
+    {
         Some(Value::Concrete(ConcreteValue::EnumIdentifier(s))) => Some(s.as_str()),
         Some(Value::Concrete(ConcreteValue::String(s))) => Some(s.expose_plaintext()),
         _ => None,
@@ -19702,7 +19714,9 @@ fn parse_directory_named_instance_region_is_enum_identifier_namespaced() {
         Some("aws.Region.us_east_1"),
         "named instance must carry its own region in either EnumIdentifier \
          or String form (got {:?}). carina#3021.",
-        us.attributes.get("region").map(|value| value.as_value())
+        us.attributes
+            .get("region")
+            .map(|value| value.as_public().unwrap().as_value())
     );
 
     // The kind default uses the same typed parser representation.
@@ -19714,7 +19728,7 @@ fn parse_directory_named_instance_region_is_enum_identifier_namespaced() {
     let default_region_text = match default
         .attributes
         .get("region")
-        .map(|value| value.as_value())
+        .map(|value| value.as_public().unwrap().as_value())
     {
         Some(Value::Concrete(ConcreteValue::EnumIdentifier(s))) => Some(s.as_str()),
         Some(Value::Concrete(ConcreteValue::String(s))) => Some(s.expose_plaintext()),
@@ -22246,7 +22260,7 @@ fn round6_interpolated_attribute_keys_keep_authored_identity() {
     );
     for (key, expected) in keys.iter().zip([1, 2]) {
         assert!(
-            matches!(parsed.providers[0].attributes.get(*key).map(|value| value.as_value()), Some(Value::Concrete(ConcreteValue::Int(value))) if *value == expected)
+            matches!(parsed.providers[0].attributes.get(*key).map(|value| value.as_public().unwrap().as_value()), Some(Value::Concrete(ConcreteValue::Int(value))) if *value == expected)
         );
     }
     let diagnostic_keys = &parsed.parser_binding_metadata.syntax().providers()[0].attributes;

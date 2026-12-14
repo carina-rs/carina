@@ -28,6 +28,11 @@ pub use protected_regions::DiagnosticFileText;
 pub(crate) use protected_regions::{AdmittedLintName, LintSource};
 mod blocks;
 mod config;
+pub mod provider_config_value;
+pub use provider_config_value::{
+    ProviderConfigValue, ResolvedProviderConfigValue, SecretEnvMarker,
+    UnresolvedProviderConfigValue,
+};
 mod context;
 mod deferred_if;
 mod dependencies;
@@ -37,7 +42,7 @@ pub use diagnostics::{
 };
 #[cfg(test)]
 mod element_tests;
-mod elements;
+pub(crate) mod elements;
 pub use dependencies::{UnexpandedDependencies, UnexpandedDependencyOperand};
 pub(crate) use elements::{AccessLocations, AccessProvenance, DeclaredProviderKinds};
 pub use elements::{
@@ -49,7 +54,7 @@ pub(crate) use entry::{AuthoredParse, scope_parse_failure};
 mod error;
 pub(crate) use error::ParseErrorLayer;
 mod evaluation;
-mod expressions;
+pub(crate) mod expressions;
 pub use expressions::validate_expr::{ConstraintStringPosition, ValidateStringLiteral};
 mod functions;
 mod grammar;
@@ -76,7 +81,7 @@ pub use resolve::{
 mod resource_body;
 mod static_eval;
 mod types;
-mod util;
+pub(crate) mod util;
 
 pub(crate) type ParsedValue = crate::resource::Value<
     crate::resource::ParserPlaceholder,
@@ -156,13 +161,14 @@ pub use entry::{
     AnonymousResourceSourceSpan, AttributeValueSourceSpans, LetBindingSourceSpans, SourceSpanIndex,
     TopLevelBlockSourceSpan, attribute_value_source_span, attribute_value_source_spans, parse_file,
     parse_file_and_resolve, parse_file_scoped, parse_provider_factory_declarations,
-    parse_syntax_inventory, top_level_anonymous_resource_spans, top_level_backend_block_spans,
+    parse_provider_loading_declarations, parse_syntax_inventory,
+    top_level_anonymous_resource_spans, top_level_backend_block_spans,
     top_level_exports_block_spans, top_level_let_binding_spans, top_level_state_block_spans,
     top_level_upstream_state_spans,
 };
 pub(crate) use entry::{
-    BindingSeed, FunctionParseScope, parse_with_directory_context, top_level_argument_names,
-    top_level_let_binding_names, top_level_user_functions_in_files,
+    BindingSeed, FunctionParseScope, parse_buffer, parse_with_directory_context,
+    top_level_argument_names, top_level_let_binding_names, top_level_user_functions_in_files,
 };
 #[cfg(test)]
 pub(crate) use entry::{parse, parse_and_resolve, parse_with_seeded_bindings};

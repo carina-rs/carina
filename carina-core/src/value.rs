@@ -240,6 +240,8 @@ impl crate::resource::InsideSecret for SerializationError {
 #[derive(Debug, Error)]
 pub enum SecretRehydrationError {
     #[error(transparent)]
+    ProviderSecret(#[from] crate::validation::provider_secrets::ProviderSecretResolutionError),
+    #[error(transparent)]
     SecretInPublicPosition(#[from] crate::resource::SecretInPublicPosition),
     #[error(transparent)]
     UnavailableSecret(#[from] UnavailableSecretError),
@@ -313,6 +315,9 @@ impl SecretRehydrationSiteError {
 
 impl std::fmt::Display for SecretRehydrationSiteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let SecretRehydrationError::ProviderSecret(error) = &self.source {
+            return std::fmt::Display::fmt(error, f);
+        }
         write!(
             f,
             "{}: {}",
@@ -6720,18 +6725,22 @@ pub(crate) fn canonicalize_provider_config_attributes_with_types<
     B: BindingAddress,
 >(
     provider_name: &str,
-    attributes: &crate::parser::ConfigurationAttributes<crate::resource::PublicValue<H, B>>,
-    attr_types: &BTreeMap<String, AttributeType>,
+    attributes: &crate::parser::ConfigurationAttributes<crate::parser::ProviderConfigValue<H, B>>,
+    attr_types: &BTreeMap<String, crate::schema::ConfigAttribute<crate::schema::Compiled>>,
 ) -> Result<
-    crate::parser::ConfigurationAttributes<crate::resource::PublicValue<H, B>>,
+    crate::parser::ConfigurationAttributes<crate::parser::ProviderConfigValue<H, B>>,
     ProviderConfigCanonicalizationError,
 > {
     let mut canonical = crate::parser::ConfigurationAttributes::with_capacity(attributes.len());
     for (attribute, value) in attributes {
+        let Some(public) = value.as_public() else {
+            canonical.insert(attribute.clone(), value.clone());
+            continue;
+        };
         let value = match attribute.lookup(attr_types) {
             Some(attr_type) => canonicalize_provider_config_with_type_and_ancestry(
                 provider_name,
-                value.as_value().clone(),
+                public.as_value().clone(),
                 attr_type,
                 crate::schema::empty_defs_for_schema_walks(),
                 crate::schema::FieldAncestry::WRITABLE,
@@ -6742,20 +6751,22 @@ pub(crate) fn canonicalize_provider_config_attributes_with_types<
                 error: Box::new(error),
             })?,
             None => {
-                if let Some(error) = unresolved_enum_identifier_type_error_in(value) {
+                if let Some(error) = unresolved_enum_identifier_type_error_in(public) {
                     return Err(ProviderConfigCanonicalizationError {
                         provider: provider_name.to_string(),
                         attribute: attribute.clone(),
                         error: Box::new(error),
                     });
                 }
-                value.as_value().clone()
+                public.as_value().clone()
             }
         };
         canonical.insert(
             attribute.clone(),
-            crate::resource::PublicValue::admit(value)
-                .expect("enum canonicalization preserves public configuration"),
+            crate::parser::ProviderConfigValue::public(
+                crate::resource::PublicValue::admit(value)
+                    .expect("canonicalization retains public configuration"),
+            ),
         );
     }
     Ok(canonical)
@@ -10249,21 +10260,28 @@ mod tests {
         let api_values: Vec<_> = providers
             .as_slice()
             .iter()
-            .map(
-                |provider| match provider.attributes.get("region").unwrap().as_value() {
+            .map(|provider| {
+                match provider
+                    .attributes
+                    .get("region")
+                    .unwrap()
+                    .as_public()
+                    .unwrap()
+                    .as_value()
+                {
                     Value::Concrete(ConcreteValue::CanonicalEnum(c)) => c.api_value().to_string(),
                     other => panic!("expected CanonicalEnum, got {other:?}"),
-                },
-            )
+                }
+            })
             .collect();
         assert_eq!(api_values, ["ap-northeast-1", "ap-northeast-1"]);
     }
 
     #[test]
     fn provider_config_accepts_identity_or_configured_provider_namespace_only() {
-        use crate::schema::{CompiledAttributeType as AttributeType, TypeIdentity};
+        use crate::schema::{AttributeType, TypeIdentity, ValidatedConfigSchema};
 
-        let attr_types = BTreeMap::from([(
+        let attr_types = ValidatedConfigSchema::validate(BTreeMap::from([(
             "region".to_string(),
             AttributeType::enum_(
                 TypeIdentity::new(Some("aws"), Vec::<String>::new(), "Region"),
@@ -10272,7 +10290,8 @@ mod tests {
                 None,
                 None,
             ),
-        )]);
+        )]))
+        .unwrap();
         let canonicalize = |provider_name: &str, raw: &str| {
             canonicalize_provider_config_attributes_with_types(
                 provider_name,
@@ -10282,7 +10301,7 @@ mod tests {
                 )]))
                 .try_into()
                 .unwrap()),
-                &attr_types,
+                attr_types.parts(),
             )
         };
 
@@ -10290,7 +10309,7 @@ mod tests {
             let accepted = canonicalize("awscc", raw)
                 .unwrap_or_else(|error| panic!("{raw} must resolve: {error}"));
             assert!(matches!(
-                accepted.get("region").map(|value| value.as_value()),
+                accepted.get("region").map(|value| value.as_public().unwrap().as_value()),
                 Some(Value::Concrete(ConcreteValue::CanonicalEnum(value)))
                     if value.identity().provider.as_deref() == Some("aws")
                         && value.api_value() == "ap-northeast-1"
@@ -10309,9 +10328,9 @@ mod tests {
 
     #[test]
     fn provider_config_alias_namespace_must_preserve_type_segments() {
-        use crate::schema::{CompiledAttributeType as AttributeType, TypeIdentity};
+        use crate::schema::{AttributeType, TypeIdentity, ValidatedConfigSchema};
 
-        let attr_types = BTreeMap::from([(
+        let attr_types = ValidatedConfigSchema::validate(BTreeMap::from([(
             "state".to_string(),
             AttributeType::enum_(
                 TypeIdentity::new(Some("origin"), ["compute", "Instance"], "State"),
@@ -10320,7 +10339,8 @@ mod tests {
                 None,
                 None,
             ),
-        )]);
+        )]))
+        .unwrap();
         let canonicalize = |raw: &str| {
             canonicalize_provider_config_attributes_with_types(
                 "configured",
@@ -10330,14 +10350,14 @@ mod tests {
                 )]))
                 .try_into()
                 .unwrap()),
-                &attr_types,
+                attr_types.parts(),
             )
         };
 
         let accepted = canonicalize("configured.compute.Instance.State.running")
             .expect("the configured provider qualifier may replace only the provider axis");
         assert!(matches!(
-            accepted.get("state").map(|value| value.as_value()),
+            accepted.get("state").map(|value| value.as_public().unwrap().as_value()),
             Some(Value::Concrete(ConcreteValue::CanonicalEnum(value)))
                 if value.identity().provider.as_deref() == Some("origin")
                     && value.identity().segments == ["compute", "Instance"]

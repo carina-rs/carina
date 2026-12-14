@@ -799,7 +799,7 @@ impl UpstreamResolveFailure {
         };
         for diagnostic in &mut diagnostics {
             match diagnostic {
-                ParseDiagnostic::Finding(_) => {}
+                ParseDiagnostic::Finding(_) | ParseDiagnostic::ProviderSecret(_) => {}
                 ParseDiagnostic::Parser(parser) => parser.map_message(|message| {
                     format!(
                         "upstream_state `{}`: failed to parse source `{}`: {message}",

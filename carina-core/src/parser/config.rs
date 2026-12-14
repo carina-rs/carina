@@ -1787,6 +1787,7 @@ pub struct ProviderContext {
     /// Resource kinds loaded from provider schemas, keyed by `(provider,
     /// resource_type)` such as `("aws", "iam.Role")`.
     pub resource_types: HashSet<(String, String)>,
+    pub provider_config_schemas: BTreeMap<String, crate::schema::ValidatedConfigSchema>,
 }
 
 impl ProviderContext {
@@ -1796,11 +1797,21 @@ impl ProviderContext {
             decryptor: None,
             custom_types: ProviderCustomTypes::default(),
             resource_types: HashSet::new(),
+            provider_config_schemas: BTreeMap::new(),
         }
     }
 
     pub fn custom_types_loaded(&self) -> bool {
         self.custom_types.is_loaded()
+    }
+
+    pub fn with_config_schema(
+        mut self,
+        provider: impl Into<String>,
+        schema: crate::schema::ValidatedConfigSchema,
+    ) -> Self {
+        self.provider_config_schemas.insert(provider.into(), schema);
+        self
     }
 
     pub fn known_custom_types(&self) -> &BTreeSet<OwnedTypeIdentity> {
@@ -1994,11 +2005,8 @@ impl std::fmt::Debug for ProviderCustomTypes {
 /// Provider kinds whose declarations request unavailable factory authority.
 /// A workspace error outside these declarations cannot make this directory's
 /// otherwise complete catalog partial. Named instances do not request plugins.
-pub fn unavailable_provider_kinds<
-    P: crate::resource::PlaceholderKind,
-    B: crate::resource::BindingAddress,
->(
-    providers: &[super::ProviderConfig<P, B>],
+pub fn unavailable_provider_kinds(
+    providers: &[super::ProviderLoadingConfig],
     loaded: &std::collections::HashSet<String>,
     load_errors: &std::collections::HashMap<String, String>,
 ) -> std::collections::BTreeSet<String> {
@@ -2006,9 +2014,9 @@ pub fn unavailable_provider_kinds<
         .iter()
         .filter(|provider| {
             provider.is_default()
-                && (!loaded.contains(&provider.name) || load_errors.contains_key(&provider.name))
+                && (!loaded.contains(provider.name()) || load_errors.contains_key(provider.name()))
         })
-        .map(|provider| provider.name.clone())
+        .map(|provider| provider.name().to_owned())
         .collect()
 }
 

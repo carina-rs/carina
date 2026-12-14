@@ -1,0 +1,2 @@
+let up = upstream_state { source = "./up" }
+let probe = acme.test.widget { name = "probe" }

@@ -74,7 +74,7 @@ impl BackendKind {
             .map(move |(name, ty)| {
                 (
                     name.as_str(),
-                    ty,
+                    ty.attr_type(),
                     declaration.required.contains(&name.as_str()),
                 )
             })

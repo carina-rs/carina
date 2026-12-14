@@ -14,6 +14,58 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 use crate::PERSISTED_SECRET_KEY;
+
+/// Configuration declaration. Secrecy is mandatory even for public attributes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigAttribute {
+    pub attr_type: AttributeType,
+    pub secrecy: ConfigSecrecy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConfigSecrecy {
+    Public,
+    Secret(SecretRequirement),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SecretRequirement {
+    Required,
+    Optional,
+}
+
+#[cfg(test)]
+mod config_secrecy_tests {
+    use super::*;
+
+    #[test]
+    fn config_secrecy_required_on_wire() {
+        let missing = serde_json::json!({"attr_type": {"type":"Bool"}});
+        let error = serde_json::from_value::<ConfigAttribute>(missing).unwrap_err();
+        assert!(error.to_string().contains("secrecy"), "{error}");
+    }
+
+    #[test]
+    fn config_secrecy_public_required_optional_round_trip() {
+        for secrecy in [
+            ConfigSecrecy::Public,
+            ConfigSecrecy::Secret(SecretRequirement::Required),
+            ConfigSecrecy::Secret(SecretRequirement::Optional),
+        ] {
+            let attribute = ConfigAttribute {
+                attr_type: AttributeType::Bool,
+                secrecy,
+            };
+            let json = serde_json::to_value(&attribute).unwrap();
+            assert!(json.get("secrecy").is_some());
+            let decoded: ConfigAttribute = serde_json::from_value(json).unwrap();
+            assert_eq!(
+                serde_json::to_value(decoded).unwrap(),
+                serde_json::to_value(attribute).unwrap()
+            );
+        }
+    }
+}
 pub use crate::{PendingPhase, PollFinality, PollRequest};
 
 fn default_true() -> bool {

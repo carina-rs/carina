@@ -835,13 +835,32 @@ pub fn protocol_to_provider_schema_witness(
 /// Convert a validated provider-config schema to protocol attribute types.
 pub fn config_schema_to_protocol(
     schema: &ValidatedConfigSchema,
-) -> Result<BTreeMap<String, protocol::AttributeType>, ProtocolConvertError> {
+) -> Result<BTreeMap<String, protocol::ConfigAttribute>, ProtocolConvertError> {
     schema
         .parts()
         .iter()
-        .map(|(name, attribute_type)| {
-            attribute_type_to_protocol(attribute_type)
-                .map(|converted| (name.clone(), converted))
+        .map(|(name, attribute)| {
+            let crate::schema::ConfigAttributeParts { attr_type, secrecy } = attribute.parts();
+            let secrecy = match secrecy {
+                crate::schema::ConfigSecrecy::Public => protocol::ConfigSecrecy::Public,
+                crate::schema::ConfigSecrecy::Secret(requirement) => {
+                    protocol::ConfigSecrecy::Secret(match requirement {
+                        crate::schema::SecretRequirement::Required => {
+                            protocol::SecretRequirement::Required
+                        }
+                        crate::schema::SecretRequirement::Optional => {
+                            protocol::SecretRequirement::Optional
+                        }
+                    })
+                }
+            };
+            attribute_type_to_protocol(attr_type)
+                .map(|attr_type| {
+                    (
+                        name.clone(),
+                        protocol::ConfigAttribute { attr_type, secrecy },
+                    )
+                })
                 .map_err(|error| error.context(format!("config attribute `{name}`")))
         })
         .collect()
@@ -1264,17 +1283,31 @@ pub fn protocol_to_resource_schemas(
 
 /// Decode protocol provider-config records and return a graph-validation witness.
 pub fn protocol_to_config_schema(
-    attribute_types: BTreeMap<String, protocol::AttributeType>,
+    attributes: BTreeMap<String, protocol::ConfigAttribute>,
 ) -> Result<ValidatedConfigSchema, SchemaDecodeError> {
-    let attribute_types = attribute_types
-        .into_iter()
-        .map(|(name, attribute_type)| {
-            protocol_to_attribute_type(&attribute_type)
-                .map(|converted| (name.clone(), converted))
-                .map_err(|error| error.prepend_attribute(&name))
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-    ValidatedConfigSchema::validate(attribute_types)
+    let mut builder = ValidatedConfigSchema::builder();
+    for (name, attribute) in attributes {
+        let protocol::ConfigAttribute { attr_type, secrecy } = attribute;
+        let attr_type = protocol_to_attribute_type(&attr_type)
+            .map_err(|error| error.prepend_attribute(&name))?;
+        builder = match secrecy {
+            protocol::ConfigSecrecy::Public => builder.attribute(name, attr_type),
+            protocol::ConfigSecrecy::Secret(requirement) => builder.secret_attribute(
+                name,
+                attr_type,
+                match requirement {
+                    protocol::SecretRequirement::Required => {
+                        crate::schema::SecretRequirement::Required
+                    }
+                    protocol::SecretRequirement::Optional => {
+                        crate::schema::SecretRequirement::Optional
+                    }
+                },
+            ),
+        };
+    }
+    builder
+        .build()
         .map_err(SchemaDecodeError::config_schema_validation)
 }
 
@@ -3171,8 +3204,9 @@ mod tests {
             to_dsl: None,
         };
         for wire in [string, legacy] {
-            let error = protocol_to_config_schema(BTreeMap::from([("value".to_string(), wire)]))
-                .expect_err("unsupported patterns must fail at schema admission");
+            let error =
+                public_config_schema_for_test(BTreeMap::from([("value".to_string(), wire)]))
+                    .expect_err("unsupported patterns must fail at schema admission");
             let source = std::error::Error::source(&error)
                 .unwrap()
                 .downcast_ref::<ConfigSchemaValidationError>()
@@ -3293,7 +3327,7 @@ mod tests {
 
     #[test]
     fn protocol_config_admission_collects_patterns_and_refs() {
-        let error = protocol_to_config_schema(BTreeMap::from([
+        let error = public_config_schema_for_test(BTreeMap::from([
             (
                 "first".into(),
                 protocol::AttributeType::List {
@@ -3453,14 +3487,14 @@ mod tests {
             }))
             .unwrap();
             let schema =
-                protocol_to_config_schema(BTreeMap::from([("value".into(), wire)])).unwrap();
+                public_config_schema_for_test(BTreeMap::from([("value".into(), wire)])).unwrap();
             let original = &schema.parts()["value"];
             let wire = attribute_type_to_protocol(original).unwrap();
             let json = serde_json::to_value(&wire).unwrap();
             assert_eq!(json["length"], serde_json::to_value(length).unwrap());
             let decoded_wire = serde_json::from_value(json.clone()).unwrap();
             let decoded =
-                protocol_to_config_schema(BTreeMap::from([("value".into(), decoded_wire)]))
+                public_config_schema_for_test(BTreeMap::from([("value".into(), decoded_wire)]))
                     .unwrap();
             assert_eq!(
                 serde_json::to_value(
@@ -3478,7 +3512,8 @@ mod tests {
             "type": "map", "inner": {"type": "String", "identity_layer": {}, "member_layer": {}}, "key": {"type": "String", "identity_layer": {}, "member_layer": {}},
         }))
         .unwrap();
-        let schema = protocol_to_config_schema(BTreeMap::from([("value".into(), wire)])).unwrap();
+        let schema =
+            public_config_schema_for_test(BTreeMap::from([("value".into(), wire)])).unwrap();
         let value: Value = Value::Concrete(ConcreteValue::Map(
             (0..11)
                 .map(|i| {
@@ -3519,7 +3554,7 @@ mod tests {
                 let json = serde_json::to_value(&wire).unwrap();
                 assert_eq!(json["elements"], serde_json::to_value(elements).unwrap());
                 let decoded_wire = serde_json::from_value(json.clone()).unwrap();
-                let decoded_schema = protocol_to_config_schema(BTreeMap::from([(
+                let decoded_schema = public_config_schema_for_test(BTreeMap::from([(
                     "value".to_string(),
                     decoded_wire,
                 )]))
@@ -5569,4 +5604,24 @@ mod explicit_pattern_mode_tests {
             assert_eq!(pattern, Some(&expected));
         }
     }
+}
+
+#[cfg(test)]
+fn public_config_schema_for_test(
+    attributes: BTreeMap<String, protocol::AttributeType>,
+) -> Result<ValidatedConfigSchema, SchemaDecodeError> {
+    protocol_to_config_schema(
+        attributes
+            .into_iter()
+            .map(|(name, attr_type)| {
+                (
+                    name,
+                    protocol::ConfigAttribute {
+                        attr_type,
+                        secrecy: protocol::ConfigSecrecy::Public,
+                    },
+                )
+            })
+            .collect(),
+    )
 }

@@ -1,5 +1,8 @@
 //! Directory regressions that must survive the value-knowledge migration.
 
+#[path = "support/command_output.rs"]
+mod command_output;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -9,18 +12,18 @@ use carina_core::effect::UnresolvedSavedEffect as Effect;
 use carina_core::resource::{ConcreteValue, Value};
 
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_carina"))
-        .current_dir(dir)
-        .env("NO_COLOR", "1")
-        .env(
-            "CARINA_MOCK_STATE_FILE",
-            dir.join("mock-provider-state.json"),
-        )
-        .env_remove("CLICOLOR_FORCE")
-        .env_remove("CARINA_4316_LAZY_MISSING")
-        .args(args)
-        .output()
-        .expect("run carina")
+    crate::command_output::output(
+        Command::new(env!("CARGO_BIN_EXE_carina"))
+            .current_dir(dir)
+            .env("NO_COLOR", "1")
+            .env(
+                "CARINA_MOCK_STATE_FILE",
+                dir.join("mock-provider-state.json"),
+            )
+            .env_remove("CLICOLOR_FORCE")
+            .env_remove("CARINA_4316_LAZY_MISSING")
+            .args(args),
+    )
 }
 
 fn success(output: &Output) {
@@ -433,17 +436,17 @@ mod protected_operations {
     };
 
     fn run(dir: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_carina"))
-            .current_dir(dir)
-            .env("NO_COLOR", "1")
-            .env(
-                "CARINA_MOCK_STATE_FILE",
-                dir.join("mock-provider-state.json"),
-            )
-            .env_remove("CLICOLOR_FORCE")
-            .args(args)
-            .output()
-            .unwrap()
+        crate::command_output::output(
+            Command::new(env!("CARGO_BIN_EXE_carina"))
+                .current_dir(dir)
+                .env("NO_COLOR", "1")
+                .env(
+                    "CARINA_MOCK_STATE_FILE",
+                    dir.join("mock-provider-state.json"),
+                )
+                .env_remove("CLICOLOR_FORCE")
+                .args(args),
+        )
     }
     fn success(output: &Output) {
         assert!(
@@ -520,17 +523,17 @@ mod evaluation_timing {
     };
 
     fn run(dir: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_carina"))
-            .current_dir(dir)
-            .env("NO_COLOR", "1")
-            .env(
-                "CARINA_MOCK_STATE_FILE",
-                dir.join("mock-provider-state.json"),
-            )
-            .env_remove("CLICOLOR_FORCE")
-            .args(args)
-            .output()
-            .unwrap()
+        crate::command_output::output(
+            Command::new(env!("CARGO_BIN_EXE_carina"))
+                .current_dir(dir)
+                .env("NO_COLOR", "1")
+                .env(
+                    "CARINA_MOCK_STATE_FILE",
+                    dir.join("mock-provider-state.json"),
+                )
+                .env_remove("CLICOLOR_FORCE")
+                .args(args),
+        )
     }
     fn success(output: &Output) {
         assert!(
@@ -617,22 +620,22 @@ mod selection_diagnostics {
         process::{Command, Output},
     };
     fn run(dir: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_carina"))
-            .current_dir(dir)
-            .env("NO_COLOR", "1")
-            .env(
-                "CARINA_MOCK_STATE_FILE",
-                dir.join("mock-provider-state.json"),
-            )
-            .env_remove("CARINA_KNOWLEDGE_MISSING_INPUT")
-            .env(
-                "CARINA_KNOWLEDGE_SELECTION_KEY",
-                "PRIVATE_SELECTION_ENV_KEY",
-            )
-            .env_remove("CLICOLOR_FORCE")
-            .args(args)
-            .output()
-            .unwrap()
+        crate::command_output::output(
+            Command::new(env!("CARGO_BIN_EXE_carina"))
+                .current_dir(dir)
+                .env("NO_COLOR", "1")
+                .env(
+                    "CARINA_MOCK_STATE_FILE",
+                    dir.join("mock-provider-state.json"),
+                )
+                .env_remove("CARINA_KNOWLEDGE_MISSING_INPUT")
+                .env(
+                    "CARINA_KNOWLEDGE_SELECTION_KEY",
+                    "PRIVATE_SELECTION_ENV_KEY",
+                )
+                .env_remove("CLICOLOR_FORCE")
+                .args(args),
+        )
     }
     fn fixture(name: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -728,19 +731,19 @@ mod reference_resolution {
         process::{Command, Output},
     };
     fn run(dir: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_carina"))
-            .current_dir(dir)
-            .env("NO_COLOR", "1")
-            .env(
-                "CARINA_MOCK_STATE_FILE",
-                dir.join("mock-provider-state.json"),
-            )
-            .env_remove("CARINA_4316_UNUSED_MISSING")
-            .env_remove("SAVED_PLAN_DEFERRED_FOR_SECRET_3990")
-            .env_remove("CLICOLOR_FORCE")
-            .args(args)
-            .output()
-            .unwrap()
+        crate::command_output::output(
+            Command::new(env!("CARGO_BIN_EXE_carina"))
+                .current_dir(dir)
+                .env("NO_COLOR", "1")
+                .env(
+                    "CARINA_MOCK_STATE_FILE",
+                    dir.join("mock-provider-state.json"),
+                )
+                .env_remove("CARINA_4316_UNUSED_MISSING")
+                .env_remove("SAVED_PLAN_DEFERRED_FOR_SECRET_3990")
+                .env_remove("CLICOLOR_FORCE")
+                .args(args),
+        )
     }
     fn fixture(name: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -914,17 +917,17 @@ mod retained_flatten_identity {
         )
         .unwrap();
         let run = |args: &[&str]| {
-            Command::new(env!("CARGO_BIN_EXE_carina"))
-                .current_dir(dir.path())
-                .env("NO_COLOR", "1")
-                .env_remove("CLICOLOR_FORCE")
-                .env(
-                    "CARINA_MOCK_STATE_FILE",
-                    dir.path().join("mock-provider-state.json"),
-                )
-                .args(args)
-                .output()
-                .unwrap()
+            crate::command_output::output(
+                Command::new(env!("CARGO_BIN_EXE_carina"))
+                    .current_dir(dir.path())
+                    .env("NO_COLOR", "1")
+                    .env_remove("CLICOLOR_FORCE")
+                    .env(
+                        "CARINA_MOCK_STATE_FILE",
+                        dir.path().join("mock-provider-state.json"),
+                    )
+                    .args(args),
+            )
         };
         let init = run(&["init", "."]);
         assert!(

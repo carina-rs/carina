@@ -136,6 +136,16 @@ fn parse_provider_config(
     ctx: &ParseContext,
     binding_name: Option<&ParserBindingName>,
 ) -> Result<ProviderConfig, ParseError> {
+    use crate::validation::provider_secrets::CheckedProviderAttribute;
+    let declaration = ctx.provider_declaration(
+        pair.clone(),
+        binding_name.map(|name| name.as_str().to_owned()),
+    );
+    let checked = crate::validation::provider_secrets::judge_declaration(
+        &declaration,
+        ctx.config,
+        &ctx.secret_position_report(),
+    )?;
     let loading = parse_provider_loading_header(pair.clone(), ctx, binding_name)?;
     let mut inner = pair.into_inner();
     next_pair(&mut inner, "provider name", "provider block")?;
@@ -151,26 +161,53 @@ fn parse_provider_config(
             if key.matches("source") || key.matches("version") || key.matches("revision") {
                 continue;
             }
-            let value = parse_expression(
-                next_pair(&mut attr_inner, "attribute value", "provider block")?,
-                ctx,
-            )?
-            .projection()
-            .expect("materialized parser expression")
-            .clone();
-            attributes.insert(key, value);
+            let expression = next_pair(&mut attr_inner, "attribute value", "provider block")?;
+            match checked.attribute(&key) {
+                CheckedProviderAttribute::Authored(recipe) => {
+                    attributes.insert(
+                        key,
+                        crate::parser::ProviderConfigValue::authored(recipe.clone()),
+                    );
+                }
+                CheckedProviderAttribute::Unjudged => {
+                    attributes.insert(key, crate::parser::ProviderConfigValue::Unjudged);
+                }
+                CheckedProviderAttribute::Public => {
+                    let value = parse_expression(expression, ctx)?
+                        .projection()
+                        .expect("materialized parser expression")
+                        .clone();
+                    attributes.insert(
+                        key,
+                        crate::parser::ProviderConfigValue::public(
+                            crate::resource::PublicValue::admit(value)?,
+                        ),
+                    );
+                }
+            }
         }
     }
 
     let mut unresolved_attributes = crate::parser::ConfigurationAttributes::new();
     let default_tags = match attributes.shift_remove("default_tags") {
-        Some(Value::Concrete(ConcreteValue::Map(tags))) => {
-            crate::parser::ConfigurationAttributes::from_literal_map(tags)
+        Some(crate::parser::ProviderConfigValue::Resolved(value)) => {
+            match value.into_scoped_value() {
+                Value::Concrete(ConcreteValue::Map(tags)) => {
+                    crate::parser::ConfigurationAttributes::from_literal_map(tags)
+                }
+                other => {
+                    unresolved_attributes.insert("default_tags".to_string(), other);
+                    crate::parser::ConfigurationAttributes::new()
+                }
+            }
         }
-        Some(other) => {
-            unresolved_attributes.insert("default_tags".to_string(), other);
+        Some(crate::parser::ProviderConfigValue::Unjudged) => {
             crate::parser::ConfigurationAttributes::new()
         }
+        Some(
+            crate::parser::ProviderConfigValue::Authored(_)
+            | crate::parser::ProviderConfigValue::Saved(_),
+        ) => return Err(crate::resource::SecretInPublicPosition.into()),
         None => crate::parser::ConfigurationAttributes::new(),
     };
 
@@ -180,7 +217,7 @@ fn parse_provider_config(
         source: loading.source().cloned(),
         version: loading.version().cloned(),
         revision: loading.revision().map(str::to_owned),
-        attributes: attributes.into_try_map(crate::resource::PublicValue::admit)?,
+        attributes,
         default_tags: default_tags.into_try_map(crate::resource::PublicValue::admit)?,
         unresolved_attributes: unresolved_attributes
             .into_try_map(crate::resource::PublicValue::admit)?,

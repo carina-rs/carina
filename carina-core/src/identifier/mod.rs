@@ -2462,7 +2462,9 @@ fn compute_resource_simhash(
             .find(|p| p.name == resource.id.provider)
         {
             for attr_name in &identity_attrs {
-                if let Some(value) = pc.attributes.get(attr_name.as_str()) {
+                if let Some(crate::parser::ProviderConfigValue::Resolved(value)) =
+                    pc.attributes.get(attr_name.as_str())
+                {
                     identity_values.insert(attr_name.clone(), deterministic_value_string(value));
                 }
             }
@@ -2872,7 +2874,9 @@ pub fn compute_anonymous_identifiers_with_provider_configs<
             .find(|p| p.name == *provider_name)
         {
             for attr_name in &identity_attrs {
-                if let Some(value) = pc.attributes.get(attr_name.as_str()) {
+                if let Some(crate::parser::ProviderConfigValue::Resolved(value)) =
+                    pc.attributes.get(attr_name.as_str())
+                {
                     identity_values.insert(attr_name.clone(), deterministic_value_string(value));
                 }
             }

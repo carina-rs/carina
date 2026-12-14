@@ -128,8 +128,8 @@ use carina_core::name_override::{NameOverride, NameOverrideSource};
 use carina_core::parser::{
     ExpandedFile, ExpandedInferredExportParam, ExpandedInferredFile, ExpandedProviderConfig,
     IntoExpandedExportParam, ProviderConfig, ProviderConfiguration, ProviderConfigurations,
-    ProviderLoadingConfig, ReadOnlyProviderConfigs, ResolvedProviderConfigs, StateBlock,
-    StateBlockAddress, WarningKind,
+    ProviderContext, ProviderLoadingConfig, ReadOnlyProviderConfigs, ResolvedProviderConfigs,
+    StateBlock, StateBlockAddress, WarningKind,
 };
 #[cfg(test)]
 use carina_core::parser::{MovedAddresses, ParseWarning};
@@ -1248,80 +1248,110 @@ pub(crate) fn failed_configuration_report<T>(
     )
 }
 
-/// Validate's failed-load recovery retains the original error and typed sibling findings.
-pub(crate) fn failed_validate_configuration(
-    path: &ResolvedPath,
-    error: AppError,
-    environment: carina_core::EnvironmentSnapshot,
-) -> (
-    Vec<AppError>,
-    Vec<carina_core::parser::ParseWarning>,
-    Vec<carina_core::parser::ParseWarning>,
-) {
-    let checks = carina_core::validation::deferred_types::TypeCheckSession::run(
-        &carina_core::parser::ProviderContext::new(environment),
-        |session| {
-            let mut errors = vec![error];
-            let mut parser_warnings = Vec::new();
-            let files = if path.is_file() {
-                vec![path.clone()]
-            } else {
-                carina_core::config_loader::find_crn_files_in_dir(path).unwrap_or_default()
-            };
-            for file in files {
-                let Ok(source) = file.read_to_string() else {
-                    continue;
+/// A failed source load retains its primary error and recovered sibling findings.
+/// Only these constructors choose recovery's schema context; report consumers
+/// cannot accidentally retry a known secret slot as an ordinary expression.
+pub(crate) struct FailedValidateConfiguration {
+    errors: Vec<AppError>,
+    provider_warnings: Vec<carina_core::parser::ParseWarning>,
+    parser_warnings: Vec<carina_core::parser::ParseWarning>,
+}
+
+impl FailedValidateConfiguration {
+    pub(crate) fn before_providers(
+        path: &ResolvedPath,
+        error: AppError,
+        environment: carina_core::EnvironmentSnapshot,
+    ) -> Self {
+        Self::recover(path, error, &ProviderContext::new(environment))
+    }
+
+    fn after_providers(path: &ResolvedPath, error: AppError, loaded: &ProviderContext) -> Self {
+        let mut context = ProviderContext::new(loaded.environment.clone());
+        context.provider_config_schemas = loaded.provider_config_schemas.clone();
+        Self::recover(path, error, &context)
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<AppError>,
+        Vec<carina_core::parser::ParseWarning>,
+        Vec<carina_core::parser::ParseWarning>,
+    ) {
+        (self.errors, self.provider_warnings, self.parser_warnings)
+    }
+
+    fn recover(path: &ResolvedPath, error: AppError, context: &ProviderContext) -> Self {
+        let checks =
+            carina_core::validation::deferred_types::TypeCheckSession::run(context, |session| {
+                let mut errors = vec![error];
+                let mut parser_warnings = Vec::new();
+                let files = if path.is_file() {
+                    vec![path.clone()]
+                } else {
+                    carina_core::config_loader::find_crn_files_in_dir(path).unwrap_or_default()
                 };
-                let mut parsed = match carina_core::parser::parse_file(
-                    &source,
-                    &file.source_label(),
-                    session.catalog(),
-                ) {
-                    Ok(parsed) => parsed,
-                    Err(_) => {
-                        // Syntax findings survive value failures such as a
-                        // duplicate let, just as they do in editor buffers.
-                        if let Ok(metadata) = carina_core::parser::parse_syntax_inventory(
-                            &source,
-                            &file.source_label(),
-                        ) {
-                            errors.extend(
-                                validation::resource_directive_findings(&metadata)
-                                    .iter()
-                                    .cloned()
-                                    .map(|finding| AppError::ResourceDirective(Box::new(finding))),
-                            );
-                        }
+                for file in files {
+                    let Ok(source) = file.read_to_string() else {
                         continue;
+                    };
+                    let mut parsed = match carina_core::config_loader::ParsedSourceBuffer::parse(
+                        &source,
+                        &file.source_label(),
+                        session.catalog(),
+                    ) {
+                        Ok(buffer) => buffer.parsed().clone(),
+                        Err(_) => {
+                            // Syntax findings survive value failures such as a
+                            // duplicate let, just as they do in editor buffers.
+                            if let Ok(metadata) = carina_core::parser::parse_syntax_inventory(
+                                &source,
+                                &file.source_label(),
+                            ) {
+                                errors.extend(
+                                    validation::resource_directive_findings(&metadata)
+                                        .iter()
+                                        .cloned()
+                                        .map(|finding| {
+                                            AppError::ResourceDirective(Box::new(finding))
+                                        }),
+                                );
+                            }
+                            continue;
+                        }
+                    };
+                    parser_warnings.extend(parsed.warnings.iter().cloned().map(|mut warning| {
+                        warning
+                            .file
+                            .get_or_insert_with(|| file.source_label().display().to_string());
+                        warning
+                    }));
+                    errors.extend(
+                        validation::resource_directive_findings(&parsed.parser_binding_metadata)
+                            .iter()
+                            .cloned()
+                            .map(|finding| AppError::ResourceDirective(Box::new(finding))),
+                    );
+                    match validation::resolve_file_type_exprs(&mut parsed, session) {
+                        Ok(findings) => errors.extend(
+                            findings
+                                .into_iter()
+                                .map(|finding| AppError::TypeResolution(Box::new(finding))),
+                        ),
+                        Err(error) => errors.push(AppError::AnalysisInvariant(error)),
                     }
-                };
-                parser_warnings.extend(parsed.warnings.iter().cloned().map(|mut warning| {
-                    warning
-                        .file
-                        .get_or_insert_with(|| file.source_label().display().to_string());
-                    warning
-                }));
-                errors.extend(
-                    validation::resource_directive_findings(&parsed.parser_binding_metadata)
-                        .iter()
-                        .cloned()
-                        .map(|finding| AppError::ResourceDirective(Box::new(finding))),
-                );
-                match validation::resolve_file_type_exprs(&mut parsed, session) {
-                    Ok(findings) => errors.extend(
-                        findings
-                            .into_iter()
-                            .map(|finding| AppError::TypeResolution(Box::new(finding))),
-                    ),
-                    Err(error) => errors.push(AppError::AnalysisInvariant(error)),
                 }
-            }
-            (errors, parser_warnings)
-        },
-    );
-    let ((mut errors, parser_warnings), sink) = settle_provider_checks(checks);
-    errors.extend(sink.errors);
-    (errors, sink.warnings, parser_warnings)
+                (errors, parser_warnings)
+            });
+        let ((mut errors, parser_warnings), sink) = settle_provider_checks(checks);
+        errors.extend(sink.errors);
+        Self {
+            errors,
+            provider_warnings: sink.warnings,
+            parser_warnings,
+        }
+    }
 }
 
 impl carina_core::validation::deferred_types::ProviderTypeCheckSink for CliTypeCheckSink<'_> {
@@ -1928,6 +1958,36 @@ impl ProviderNoticeSink {
 }
 
 impl ProviderLoad {
+    pub(crate) fn load_configuration_using(
+        runtime: &CommandRuntime,
+        project: &ResolvedPath,
+        base: &ProviderContext,
+        load: impl FnOnce(
+            &CommandRuntime,
+            &[ProviderLoadingConfig],
+            &ResolvedPath,
+        ) -> Result<Self, AppError>,
+    ) -> Result<(Self, carina_core::config_loader::LoadedConfig), AppError> {
+        let sources = carina_core::config_loader::ProviderConfigurationSources::read(project)
+            .map_err(|error| AppError::ConfigurationLoad(Box::new(error)))?;
+        let providers = load(runtime, sources.providers(), project)?;
+        let configuration = providers
+            .context
+            .load_configuration_sources(sources, base)?;
+        Ok((providers, configuration))
+    }
+
+    pub(crate) fn load_configuration(
+        runtime: &CommandRuntime,
+        project: &ResolvedPath,
+        base: &ProviderContext,
+        notices: &mut ProviderNoticeSink,
+    ) -> Result<(Self, carina_core::config_loader::LoadedConfig), AppError> {
+        Self::load_configuration_using(runtime, project, base, |runtime, providers, project| {
+            Self::load_loading(runtime, providers, project, notices)
+        })
+    }
+
     /// Retain the real paired validation source for optional desired preparation.
     /// Read-only validation remains authoritative for whether refresh may run.
     pub(crate) fn validate_state_refresh_config(
@@ -1963,6 +2023,7 @@ impl ProviderLoad {
     }
 
     /// Load the providers declared by one command configuration.
+    #[cfg(test)]
     pub(crate) fn load<P: PlaceholderKind, B: BindingAddress>(
         runtime: &CommandRuntime,
         providers: &[ProviderConfig<P, B>],
@@ -2003,18 +2064,27 @@ impl ProviderLoad {
         notices: &mut ProviderNoticeSink,
     ) -> Result<(ReportingProviderLoad, Option<AppError>), AppError> {
         let providers = provider_loading_configs(providers);
+        Self::load_reporting_loading(runtime, &providers, base_dir, notices)
+    }
+
+    pub(crate) fn load_reporting_loading(
+        runtime: &CommandRuntime,
+        providers: &[ProviderLoadingConfig],
+        base_dir: &ResolvedPath,
+        notices: &mut ProviderNoticeSink,
+    ) -> Result<(ReportingProviderLoad, Option<AppError>), AppError> {
         Ok(
-            match build_schema_factories_from_providers(runtime, &providers, base_dir, notices) {
+            match build_schema_factories_from_providers(runtime, providers, base_dir, notices) {
                 Ok((factories, load_errors)) => (
                     ReportingProviderLoad {
-                        context: WiringContext::from_loading(runtime, factories, &providers)?,
+                        context: WiringContext::from_loading(runtime, factories, providers)?,
                         load_errors,
                     },
                     None,
                 ),
                 Err(error) => (
                     ReportingProviderLoad {
-                        context: WiringContext::from_loading(runtime, Vec::new(), &providers)?,
+                        context: WiringContext::from_loading(runtime, Vec::new(), providers)?,
                         load_errors: HashMap::new(),
                     },
                     Some(error),
@@ -2220,6 +2290,20 @@ impl ProviderLoad {
     }
 
     #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn for_test_loading_with_load_errors(
+        runtime: &CommandRuntime,
+        factories: Vec<LoadedProviderFactory>,
+        provider_configs: &[ProviderLoadingConfig],
+        load_errors: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            context: WiringContext::from_loading(runtime, factories, provider_configs)
+                .expect("test mock inputs must be valid"),
+            load_errors,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_test_with_load_errors<P: PlaceholderKind, B: BindingAddress>(
         runtime: &CommandRuntime,
         factories: Vec<LoadedProviderFactory>,
@@ -2293,6 +2377,17 @@ impl From<ValidatedConfig<ExpandedInferredFile>> for ValidatedStateRefresh {
 }
 
 impl CompleteProviderLoad {
+    pub(crate) fn load_saved_candidate_sources(
+        &self,
+        sources: carina_core::config_loader::ProviderConfigurationSources,
+        base: &ProviderContext,
+    ) -> Result<
+        carina_core::config_loader::LoadedConfig,
+        carina_core::config_loader::ConfigurationLoadFailure,
+    > {
+        sources.load_saved_candidates(&self.context.loaded_providers, base)
+    }
+
     /// Check current source for secret candidates, retaining its canonical pair
     /// with this load. Provider-config value callbacks wait for verification of
     /// the recorded configuration; current keys receive host-only checks.
@@ -2379,6 +2474,23 @@ impl CheckedSavedPlanInputs {
 }
 
 impl ReportingProviderLoad {
+    pub(crate) fn load_configuration_sources(
+        &self,
+        sources: carina_core::config_loader::ProviderConfigurationSources,
+        base: &ProviderContext,
+        project: &ResolvedPath,
+    ) -> Result<carina_core::config_loader::LoadedConfig, FailedValidateConfiguration> {
+        self.context
+            .load_configuration_sources(sources, base)
+            .map_err(|error| {
+                FailedValidateConfiguration::after_providers(
+                    project,
+                    error,
+                    self.context.provider_context().as_provider_context(),
+                )
+            })
+    }
+
     pub(crate) fn validation_report<'a>(
         &'a self,
         parsed: &carina_core::config_loader::InferredRootDirectory,
@@ -3223,6 +3335,7 @@ pub(crate) fn provider_factory_source(config: &ProviderLoadingConfig) -> Option<
 }
 
 impl WiringContext {
+    #[cfg(any(test, feature = "test-utils"))]
     fn new<P: PlaceholderKind, B: BindingAddress>(
         runtime: &CommandRuntime,
         factories: Vec<LoadedProviderFactory>,
@@ -3439,6 +3552,16 @@ impl WiringContext {
         self.loaded_providers.provider_context()
     }
 
+    pub(crate) fn load_configuration_sources(
+        &self,
+        sources: carina_core::config_loader::ProviderConfigurationSources,
+        base: &ProviderContext,
+    ) -> Result<carina_core::config_loader::LoadedConfig, AppError> {
+        sources
+            .load(&self.loaded_providers, base)
+            .map_err(|error| AppError::ConfigurationLoad(Box::new(error)))
+    }
+
     pub fn schemas(&self) -> &SchemaRegistry {
         self.loaded_providers.schema_registry()
     }
@@ -3457,7 +3580,7 @@ impl WiringContext {
         load_errors: &HashMap<String, String>,
     ) -> BTreeSet<String> {
         carina_core::parser::unavailable_provider_kinds(
-            providers,
+            &provider_loading_configs(providers),
             &self.known_providers,
             load_errors,
         )
@@ -3475,6 +3598,7 @@ impl WiringContext {
             decryptor: None,
             custom_types: loaded.custom_types.with_failed_providers(unavailable),
             resource_types: loaded.resource_types.clone(),
+            provider_config_schemas: loaded.provider_config_schemas.clone(),
         }
     }
 
@@ -6685,7 +6809,16 @@ impl<'state> DeferredForExpansionPrelude<'state> {
             if let Some(config) = configs.configurations().iter().find(|config| {
                 config.name() == provider.name && config.binding() == provider.binding.as_deref()
             }) {
-                provider.attributes = config.attributes().clone();
+                provider.attributes = config
+                    .attributes()
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            key.clone(),
+                            carina_core::parser::ProviderConfigValue::Resolved(value.clone()),
+                        )
+                    })
+                    .collect();
             }
         }
         self.detect_moves(ctx, comparison_provider, data_sources, &identity, claims)
@@ -7606,7 +7739,7 @@ pub(crate) async fn prepare_refreshed_desired(
                     remote_bindings,
                     session,
                 )
-                .map_err(|error| AppError::ProviderInputResolution(Box::new(error)))
+                .map_err(AppError::from)
             },
         )
         .await,

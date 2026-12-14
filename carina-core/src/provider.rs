@@ -825,24 +825,6 @@ impl<S: TextState> ProviderFailure<S> {
         self
     }
 
-    /// Replace the message, retaining independently contextualized causes.
-    /// A captured diagnostic is the message itself, so it is suppressed in full.
-    /// Preserve the error variant, retry policy, metadata, and redaction inventories.
-    pub(crate) fn with_redacted_message(mut self, message: impl Into<String>) -> Self {
-        let redactions = self.redaction_context();
-        let text = self
-            .new_host_field(message.into())
-            .with_redaction_context(&redactions);
-        self.detail_mut().body = match self.detail().body.clone() {
-            FailureBody::Message(_) | FailureBody::Captured(_) => FailureBody::Message(text),
-            FailureBody::Context { context: _, cause } => FailureBody::Context {
-                context: text,
-                cause,
-            },
-        };
-        self.protect_fields(&redactions);
-        self
-    }
     fn protect_fields(&mut self, context: &RedactionContext) {
         let detail = self.detail_mut();
         detail.body = match detail.body.clone() {
@@ -9124,6 +9106,15 @@ impl LoadedProviderSnapshot {
         let provider_context =
             crate::parser::LoadedProviderContext::new(crate::parser::ProviderContext {
                 environment: crate::EnvironmentSnapshot::empty(),
+                provider_config_schemas: factories
+                    .iter()
+                    .map(|factory| {
+                        (
+                            factory.name().into(),
+                            factory.schema_witness().config().clone(),
+                        )
+                    })
+                    .collect(),
                 decryptor: None,
                 custom_types: provider_custom_types_from_factories(std::sync::Arc::clone(
                     &factories,
@@ -10083,6 +10074,10 @@ pub fn loaded_provider_snapshot_from_factories(
     let provider_context =
         crate::parser::LoadedProviderContext::new(crate::parser::ProviderContext {
             environment,
+            provider_config_schemas: snapshot
+                .iter()
+                .map(|factory| (factory.name.clone(), factory.witness.config().clone()))
+                .collect(),
             decryptor: None,
             custom_types,
             resource_types: crate::parser::ProviderContext::resource_types_from_schema_registry(
@@ -14768,12 +14763,12 @@ mod tests {
             assert_eq!(error.retryability(), retryability);
             assert_eq!(error.with_code("AccessDenied").retryability(), retryability);
 
+            let redactions = crate::provider_text::RedactionSet::for_test(&[&raw]);
             let error = ProviderError::api_error(raw)
                 .with_retryability(retryability)
-                .with_secrets(&crate::provider_text::RedactionSet::for_test(&[]))
-                .with_redacted_message("redacted")
+                .with_secrets(&redactions)
                 .with_code("AccessDenied");
-            assert_eq!(error.detail().context(), "redacted");
+            assert_eq!(error.detail().context(), "(secret)");
             assert_eq!(error.retryability(), retryability);
         }
     }

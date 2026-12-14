@@ -12,17 +12,18 @@ The host and the provider talk through a versioned protocol. `carina-provider-pr
 Every time Carina starts a provider, for `validate`, `plan`, `apply` or any other command that uses it, it first rejects incompatible WIT packages before linking, then checks the declared protocol before binding provider exports. It refuses to go further if either is incompatible. `carina init` only downloads and records the provider without starting it, so a mismatch shows up at the first command after `init`:
 
 ```text
-provider 'hello' was built against protocol version 27 but this host requires at least version 28; rebuild the provider against the current carina protocol
+provider 'hello' was built against protocol version 28 but this host requires at least version 29; rebuild the provider against the current carina protocol
 ```
 
 ```text
-provider 'hello' was built against protocol version 29 but this host supports up to version 28; upgrade carina to load this provider
+provider 'hello' was built against protocol version 30 but this host supports up to version 29; upgrade carina to load this provider
 ```
 
 Since v0.5.0, the first release that checks the version, every release has set the minimum equal to the protocol version it speaks, so a provider has to be built for exactly the protocol version of the Carina that loads it:
 
 | Carina release | Protocol version | Oldest provider protocol it loads |
 |----------------|------------------|-----------------------------------|
+| v0.20.0 (unreleased) | 29 | 29 |
 | v0.19.0 | 28 | 28 |
 | v0.18.0 | 28 | 28 |
 | v0.17.0 | 28 | 28 |
@@ -55,7 +56,7 @@ Since v0.5.0, the first release that checks the version, every release has set t
 
 Carina v0.14.0, v0.14.1, v0.15.0, v0.16.0, v0.17.0, v0.18.0 and v0.19.0 speak protocol 28 and require at least protocol 28 (WIT 0.3.0). Protocol 28 requires an exclusive typed error retryability class that survives transport; message, cause and code never infer retry policy. Protocol 27 requires separate identity and member constraint records for refined String and Int, including explicit empty records and rejection of unknown layer fields; within-provider identity definitions must agree, and legacy Custom bases cannot carry member constraints. Protocol 26 requires typed input-rule conditions and Struct-local rule arrays. Protocol 25 introduced typed diagnostics, discarded guest stdout/stderr, and required credential registration before adoption, including each AWS refresh through `AwsSdkParts`. `CARINA_WASI_HTTP_TRACE` is host-only, and legacy WIT packages are rejected before linking. Released Carina v0.13.0 and v0.13.1 use protocol 24; v0.12.0 and v0.12.1 use protocol 23, v0.11.0 uses protocol 21 and v0.10.0 uses protocol 19. Protocol 24 requires [explicit pattern match modes and reasons containing visible text for substring exceptions](/providers/writing/schemas/#attribute-types). Protocol 23 requires every resource schema to carry an `input_rules` array, `[]` when the resource declares no rules. Each rule names a scope (`create_only` or `every_write`), a typed target, a stable diagnostic code and a predicate, and Carina checks it on the inputs of the writes in that scope, never on read-back or state values. Protocol 22 added an optional entry-count bound to map attribute types, the same `length` shape that list types use. Providers built for protocol 27 or earlier must rebuild against the current SDK.
 
-For protocol 28 AWS configuration, use `AwsSessionMaterial`, `AwsSessionSource`, `AwsSessionFuture` and `AwsSdkParts` (SDK feature `aws`). Sources return `AwsSessionMaterial::new(credentials)` with the complete SDK value; registration retains expiry, account ID, provider name and feature/custom properties. Registration and acknowledged snapshots remain internal; snapshots cannot provide credentials independently or prepare unsigned requests. The SDK installs the refreshing provider and HTTP client together and registers every returned generation; later AWS config changes remain under caller control.
+For protocol 29 AWS configuration, use `AwsSessionMaterial`, `AwsSessionSource`, `AwsSessionFuture` and `AwsSdkParts` (SDK feature `aws`). Sources return `AwsSessionMaterial::new(credentials)` with the complete SDK value; registration retains expiry, account ID, provider name and feature/custom properties. Registration and acknowledged snapshots remain internal; snapshots cannot provide credentials independently or prepare unsigned requests. The SDK installs the refreshing provider and HTTP client together and registers every returned generation; later AWS config changes remain under caller control.
 
 Protocol 26 introduced required `InputRule.condition` and Struct `input_rules` arrays to the protocol-25 diagnostics contract, retaining WIT 0.2.0. CreateOnly input-rule violations are validate/LSP warnings with `(rejected if this resource is created)` wording and plan errors only at create-capable sites; EveryWrite violations remain errors. Carina v0.14.0, v0.14.1, v0.15.0, v0.16.0, v0.17.0, v0.18.0 and v0.19.0 require the matching protocol-28 SDK; v0.13.1 remains protocol 24/24. Schema fingerprint encoding stays v13.
 
@@ -87,6 +88,8 @@ Protocol 17 introduced the required list element policy. The host checks unique 
 Protocol 18 adds string-valued reference schema leaves and the initialized provider's `resolve-references` export. Reference validation stays offline; resolution runs when preparing planning comparisons. That snapshot required providers built for protocol 17 or earlier to rebuild against the SDK supplying those WIT bindings.
 
 Rejecting an older provider is deliberate. A protocol bump changes what crosses the boundary, and accepting a provider from the other side of the change would lose information without any error. Protocol 16, for example, replaces the schema's identity boolean with a required closed mode and changes identity from an extra create-only hash input to the complete set of hash inputs. Version-15 providers could set the boolean on mutable attributes, so a version-16 host rejected them before schema decoding and asked for a rebuild. Protocol 12 similarly added a required `write_only` flag to nested struct fields. [docs/protocol.md](https://github.com/carina-rs/carina/blob/main/docs/protocol.md) lists what each version changed.
+
+Protocol 29 requires each config entry to retain its type and mandatory secrecy, including Required/Optional for secrets. Protocol-28 components must rebuild. WIT remains 0.3.0; provider lock version 5 and AWS credential behavior are unchanged. Saved-plan format 54 adds SecretEnv markers.
 
 ## When the protocol changes
 

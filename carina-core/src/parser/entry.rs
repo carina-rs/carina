@@ -12,7 +12,7 @@ use super::blocks::attributes::{
 };
 use super::blocks::backend::parse_backend_block;
 use super::blocks::module_call::parse_module_call;
-use super::blocks::provider::parse_provider_block;
+use super::blocks::provider::{parse_provider_block, parse_provider_loading_header};
 use super::blocks::resource::parse_anonymous_resource;
 use super::blocks::state::{parse_import_state_block, parse_moved_block, parse_removed_block};
 use super::context::{
@@ -294,8 +294,37 @@ pub fn parse_file(
     config: &ProviderContext,
 ) -> Result<ParsedFile, ParseError> {
     let user_functions = resolve_top_level_user_functions(&[(path, input)], config)?;
-    let parsed = parse_with_seeded_bindings_inner(input, config, &[], &user_functions, true, path)
-        .map_err(super::resolve::RootInputFailure::into_parse_error)?;
+    let parsed = parse_with_seeded_bindings_inner(
+        input,
+        config,
+        &[],
+        &user_functions,
+        true,
+        path,
+        ProviderParseScope::Standalone,
+    )
+    .map_err(super::resolve::RootInputFailure::into_parse_error)?;
+    super::resolve::reject_cyclic_let_bindings(&parsed)?;
+    Ok(parsed)
+}
+
+/// Buffer evaluation retains syntax before the owning directory is available.
+pub(crate) fn parse_buffer(
+    input: &str,
+    path: &std::path::Path,
+    config: &ProviderContext,
+) -> Result<ParsedFile, ParseError> {
+    let user_functions = resolve_top_level_user_functions(&[(path, input)], config)?;
+    let parsed = parse_with_seeded_bindings_inner(
+        input,
+        config,
+        &[],
+        &user_functions,
+        true,
+        path,
+        ProviderParseScope::Buffer,
+    )
+    .map_err(super::resolve::RootInputFailure::into_parse_error)?;
     super::resolve::reject_cyclic_let_bindings(&parsed)?;
     Ok(parsed)
 }
@@ -336,11 +365,26 @@ pub(crate) fn scope_parse_failure<'a>(
 
 /// Read factory declarations without evaluating unrelated function/resource
 /// statements. Named provider instances do not request factory loading.
+/// The result contains loading headers only, with no configuration values.
 pub fn parse_provider_factory_declarations(
     input: &str,
     source_file: &Path,
     config: &ProviderContext,
-) -> Result<Vec<super::ParserProviderConfig>, ParseError> {
+) -> Result<Vec<super::ProviderLoadingConfig>, ParseError> {
+    Ok(
+        parse_provider_loading_declarations(input, source_file, config)?
+            .into_iter()
+            .filter(|provider| provider.binding().is_none())
+            .collect(),
+    )
+}
+
+/// Capture every provider instance's literal header without evaluating values.
+pub fn parse_provider_loading_declarations(
+    input: &str,
+    source_file: &Path,
+    config: &ProviderContext,
+) -> Result<Vec<super::ProviderLoadingConfig>, ParseError> {
     let file = Arc::new(super::preprocess_file(input)?);
     let pairs = file.parse()?;
     let ctx = ParseContext::new(config, source_file, Arc::clone(&file));
@@ -350,11 +394,29 @@ pub fn parse_provider_factory_declarations(
             .into_inner()
             .filter(|pair| pair.as_rule() == Rule::statement)
         {
-            if let Some(declaration) = statement
-                .into_inner()
-                .find(|pair| pair.as_rule() == Rule::provider_block)
-            {
-                providers.push(parse_provider_block(declaration, &ctx)?);
+            if let Some(declaration) = statement.into_inner().next() {
+                match declaration.as_rule() {
+                    Rule::provider_block => {
+                        providers.push(parse_provider_loading_header(declaration, &ctx, None)?)
+                    }
+                    Rule::let_binding => {
+                        let mut parts = declaration.into_inner();
+                        let binding = super::grammar::ParserBindingName::from_let_binding_pair(
+                            parts.next().expect("let name"),
+                        );
+                        for provider in parts
+                            .flatten()
+                            .filter(|pair| pair.as_rule() == Rule::provider_expr)
+                        {
+                            providers.push(parse_provider_loading_header(
+                                provider,
+                                &ctx,
+                                Some(&binding),
+                            )?);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -765,6 +827,7 @@ pub(crate) fn parse_with_seeded_bindings(
         &user_functions,
         true,
         std::path::Path::new("test.crn"),
+        ProviderParseScope::Standalone,
     )
     .map_err(super::resolve::RootInputFailure::into_parse_error)
 }
@@ -1003,6 +1066,7 @@ pub(crate) fn parse_with_directory_context(
     seeds: &[BindingSeed<'_>],
     user_functions: &FunctionParseScope,
     bindings_fully_classified: bool,
+    scope: crate::validation::provider_secrets::ProviderDeclarationScope,
 ) -> Result<ParsedFile, super::resolve::RootInputFailure> {
     parse_with_seeded_bindings_inner(
         input,
@@ -1011,7 +1075,14 @@ pub(crate) fn parse_with_directory_context(
         user_functions,
         bindings_fully_classified,
         source_file,
+        ProviderParseScope::Directory(scope),
     )
+}
+
+enum ProviderParseScope {
+    Standalone,
+    Directory(crate::validation::provider_secrets::ProviderDeclarationScope),
+    Buffer,
 }
 
 fn parse_with_seeded_bindings_inner(
@@ -1021,11 +1092,20 @@ fn parse_with_seeded_bindings_inner(
     seeded_user_functions: &FunctionParseScope,
     bindings_fully_classified: bool,
     source_file: &std::path::Path,
+    provider_scope: ProviderParseScope,
 ) -> Result<ParsedFile, super::resolve::RootInputFailure> {
     let preprocessed_file = Arc::new(super::preprocess_file(input)?);
     let pairs = preprocessed_file.parse()?;
-    let (syntax, directive_findings) =
+    let (mut syntax, directive_findings) =
         super::SyntaxInventory::from_pairs(pairs.clone(), &preprocessed_file, source_file);
+    use crate::validation::provider_secrets::ProviderDeclarationScope;
+    let scope = match provider_scope {
+        ProviderParseScope::Standalone => ProviderDeclarationScope::for_syntax(&syntax),
+        ProviderParseScope::Directory(scope) => scope,
+        ProviderParseScope::Buffer => ProviderDeclarationScope::Unclassified,
+    };
+    syntax.classify_provider_scope(scope);
+    crate::validation::provider_secrets::check_inventory(&syntax, config)?;
     // Bootstrap passes use provisional sibling names and exist only to
     // classify declarations. The final pass both emits source warnings and
     // evaluates static conditions against the now-typed seed table.

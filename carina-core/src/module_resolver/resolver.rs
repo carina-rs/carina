@@ -2692,8 +2692,19 @@ where
         for value in provider
             .attributes
             .values()
-            .chain(provider.default_tags.values())
-            .chain(provider.unresolved_attributes.values())
+            .filter_map(|value| match value {
+                crate::parser::ProviderConfigValue::Resolved(value) => Some(value.as_value()),
+                crate::parser::ProviderConfigValue::Authored(_)
+                | crate::parser::ProviderConfigValue::Saved(_)
+                | crate::parser::ProviderConfigValue::Unjudged => None,
+            })
+            .chain(provider.default_tags.values().map(|value| value.as_value()))
+            .chain(
+                provider
+                    .unresolved_attributes
+                    .values()
+                    .map(|value| value.as_value()),
+            )
         {
             audit(value, "provider value")?;
         }

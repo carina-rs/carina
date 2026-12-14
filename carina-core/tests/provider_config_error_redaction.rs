@@ -30,7 +30,10 @@ fn public_configuration_preserves_native_redaction_and_metadata() {
         let expected = serde_json::to_value(NativeWireFixture::to_wire(&error)).unwrap();
         let attributes = IndexMap::<String, _>::from([(
             "token".into(),
-            PublicValue::admit(Value::Concrete(ConcreteValue::String("public".into()))).unwrap(),
+            carina_core::parser::ProviderConfigValue::public(
+                PublicValue::admit(Value::Concrete(ConcreteValue::String("public".into())))
+                    .unwrap(),
+            ),
         )]);
         let failure =
             carina_core::executor::provider_ready::validate_and_canonicalize_provider_config(

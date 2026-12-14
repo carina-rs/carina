@@ -264,6 +264,9 @@ fn render_analysis_resolution_error(
                 use carina_core::parser::{ParseDiagnostic, ParseDiagnosticLocation};
                 let diagnostic = match diagnostic {
                     ParseDiagnostic::Finding(finding) => ParseDiagnostic::Finding(finding),
+                    ParseDiagnostic::ProviderSecret(finding) => {
+                        ParseDiagnostic::ProviderSecret(finding)
+                    }
                     ParseDiagnostic::Parser(mut parser) => {
                         parser.set_location(ParseDiagnosticLocation::Authored(
                             finding.location().clone(),
@@ -522,7 +525,7 @@ fn render_parse(
             .diagnostics(Some(doc.source_file()), ParseDiagnosticStyle::EditorBuffer)
             .into_iter()
             .find_map(|diagnostic| match diagnostic {
-                ParseDiagnostic::Finding(_) => None,
+                ParseDiagnostic::Finding(_) | ParseDiagnostic::ProviderSecret(_) => None,
                 ParseDiagnostic::Parser(parser) => parser.location().range(),
             })
     });
@@ -533,6 +536,9 @@ fn render_parse(
         .filter_map(|diagnostic| {
             let diagnostic = match diagnostic {
                 ParseDiagnostic::Finding(finding) => ParseDiagnostic::Finding(finding),
+                ParseDiagnostic::ProviderSecret(finding) => {
+                    ParseDiagnostic::ProviderSecret(finding)
+                }
                 ParseDiagnostic::Parser(mut parser) => {
                     parser.set_source_range(local_range.clone());
                     parser.map_message(|_| message.clone());
@@ -836,7 +842,7 @@ pub struct DiagnosticEngine {
 
 struct DirectoryProviderDeclarations {
     directory: PathBuf,
-    providers: Vec<ProviderConfig<ParserPlaceholder>>,
+    providers: Vec<carina_core::parser::ProviderLoadingConfig>,
 }
 
 struct LspTypeCheckSink<'a> {
@@ -1706,6 +1712,11 @@ impl DiagnosticRun<'_> {
                     finding.message().to_string(),
                     Some(finding.code()),
                 ),
+                ParseDiagnostic::ProviderSecret(finding) => authored(
+                    finding.location(),
+                    finding.message().into(),
+                    Some(finding.code()),
+                ),
                 ParseDiagnostic::Parser(parser) => {
                     let (message, location) = parser.into_parts();
                     match location {
@@ -1999,7 +2010,8 @@ impl DiagnosticRun<'_> {
                         )
                         .into_iter()
                         .find_map(|finding| match finding {
-                            carina_core::parser::ParseDiagnostic::Finding(_) => None,
+                            carina_core::parser::ParseDiagnostic::Finding(_)
+                            | carina_core::parser::ParseDiagnostic::ProviderSecret(_) => None,
                             carina_core::parser::ParseDiagnostic::Parser(parser) => {
                                 parser.location().range()
                             }
@@ -2007,7 +2019,8 @@ impl DiagnosticRun<'_> {
                 });
                 for finding in &mut findings {
                     match finding {
-                        carina_core::parser::ParseDiagnostic::Finding(_) => {}
+                        carina_core::parser::ParseDiagnostic::Finding(_)
+                        | carina_core::parser::ParseDiagnostic::ProviderSecret(_) => {}
                         carina_core::parser::ParseDiagnostic::Parser(parser) => {
                             parser.set_source_range(local_range.clone())
                         }
@@ -3502,7 +3515,10 @@ impl DiagnosticEngine {
     ) -> Self {
         self.directory_providers = Some(DirectoryProviderDeclarations {
             directory,
-            providers,
+            providers: providers
+                .iter()
+                .map(ProviderConfig::loading_projection)
+                .collect(),
         });
         self
     }
@@ -3768,9 +3784,9 @@ impl DiagnosticEngine {
 
     /// Apply the same default-provider failure policy to freshly parsed
     /// declarations and the declarations retained with an exact-directory state.
-    fn catalog_for_provider_declarations<P: carina_core::resource::PlaceholderKind>(
+    fn catalog_for_provider_declarations(
         &self,
-        providers: &[ProviderConfig<P>],
+        providers: &[carina_core::parser::ProviderLoadingConfig],
     ) -> carina_core::parser::ProviderContext {
         let mut loaded = self
             .provider_names
@@ -3788,8 +3804,8 @@ impl DiagnosticEngine {
             )
             .collect::<HashSet<_>>();
         if providers.iter().any(|provider| {
-            provider.name == carina_provider_mock::BUILTIN_PROVIDER_NAME
-                && provider.source.is_none()
+            provider.name() == carina_provider_mock::BUILTIN_PROVIDER_NAME
+                && provider.source().is_none()
         }) {
             loaded.insert(carina_provider_mock::BUILTIN_PROVIDER_NAME.to_string());
         }

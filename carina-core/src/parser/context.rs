@@ -390,6 +390,25 @@ impl<'cfg> ParseContext<'cfg, AuthoredDiagnosticSource> {
         )
     }
 
+    pub(super) fn provider_declaration(
+        &self,
+        pair: pest::iterators::Pair<'_, super::Rule>,
+        binding: Option<String>,
+    ) -> super::Located<super::elements::ProviderDeclaration> {
+        let source = &self.diagnostic_source;
+        let mut declaration =
+            super::elements::provider_declaration(pair, binding, &source.file, &source.path);
+        if let Some(retained) = source.syntax.as_ref().and_then(|syntax| {
+            syntax
+                .provider_declarations()
+                .iter()
+                .find(|retained| retained.secret_location == declaration.secret_location)
+        }) {
+            declaration.detail_mut().scope = retained.scope;
+        }
+        declaration
+    }
+
     pub(super) fn secret_position_report(&self) -> crate::validation::secret_uses::SecretUseReport {
         let source = &self.diagnostic_source;
         source

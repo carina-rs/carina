@@ -9,6 +9,37 @@ This page shows how to write schemas with the builder API in `carina-plugin-sdk`
 
 The schema types live in `carina_core::schema`. The SDK re-exports `carina_core` as `carina_plugin_sdk::core`, so a provider depends only on `carina-plugin-sdk`.
 
+## Secret provider configuration
+
+Provider configuration carries a type and secrecy for each attribute:
+
+```rust
+use carina_plugin_sdk::core::schema::{AttributeType, SecretRequirement, ValidatedConfigSchema};
+
+let config = ValidatedConfigSchema::builder()
+    .attribute("region", AttributeType::string())
+    .secret_attribute("api_token", AttributeType::string(), SecretRequirement::Required)
+    .secret_attribute("opt_token", AttributeType::string(), SecretRequirement::Optional)
+    .build()
+    .expect("valid provider configuration schema");
+```
+
+Return this witness from `provider_config_attribute_types`. The existing
+`ValidatedConfigSchema::validate(map_of_types)` constructor explicitly declares
+all entries Public. Public attributes keep their existing omission behavior.
+A Required secret must be supplied; an Optional secret may be omitted. There
+are no declared default environment variables in this format.
+
+Users supply secret configuration as a direct `env("NAME")`. Literals,
+interpolations, references and other calls are rejected at that attribute's
+position. `env` needs one plain string literal argument. `secret()` and
+`decrypt()` keep their existing prohibition in provider configuration.
+Validation and LSP never read the variable. Runtime rejects unset or empty
+values, retains protected payloads on the host and registers them for host
+masking before callbacks. `initialize` receives an ordinary string on the
+provider wire. JSON and saved plans keep Public fields and replace secrets
+with `SecretEnv` name/hash markers.
+
 ## A first schema
 
 A schema starts with `ResourceSchema::new` and the resource type name, without the provider prefix: a provider named `widget` that declares `widget` gets `widget.widget` in the DSL. Each attribute is added with `.attribute(...)`, and the finished draft goes through `.validate()`:

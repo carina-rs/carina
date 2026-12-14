@@ -1,0 +1,5 @@
+provider acme {
+  source = "file://acme.wasm"
+  region = "ap-northeast-1"
+  api_token = "Bearer ${env("FOO_TOKEN")}"
+}

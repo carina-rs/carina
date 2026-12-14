@@ -66,8 +66,7 @@ pub fn project(
                 )
                 .map_err(|error| error.to_string())?
                 .pop()
-                .expect("one replay provider header")
-                .loading_projection();
+                .expect("one replay provider header");
             }
         }
         projected.push((base, config));

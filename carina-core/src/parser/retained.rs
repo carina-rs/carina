@@ -6438,6 +6438,10 @@ mod judgement {
             },
             upstream,
             provider_declarations: file.parser_binding_metadata.syntax().provider_kinds(),
+            provider_sources: file
+                .parser_binding_metadata
+                .syntax()
+                .provider_source_locations(&file.providers),
         };
         let mut judged_bindings = IndexMap::new();
         for (name, expression) in &expressions.definitions {
@@ -6801,10 +6805,41 @@ mod judgement {
         module_attributes: Option<&'a IndexMap<(B, String), JudgedExpr>>,
         upstream: crate::upstream_exports::UpstreamTypeSource<'a, B>,
         provider_declarations: crate::parser::DeclaredProviderKinds<'a>,
+        provider_sources: Vec<&'a DeclarationLocation>,
         resource_source_demand: ResourceSourceDemand,
     }
 
     impl<'a, B: BindingAddress> Judge<'a, B> {
+        fn is_provider_source(&self, root: &AuthoredExpr<ParserPlaceholder, B>) -> bool {
+            self.provider_sources.iter().any(|location| {
+                location.file() == root.location.authored.file()
+                    && location.span().contains(root.location.authored.span())
+            })
+        }
+
+        fn remember_judgement(
+            &mut self,
+            root: &Arc<AuthoredExpr<ParserPlaceholder, B>>,
+            scope: DiagnosticScope,
+            demand: JudgementDemand,
+            result: JudgedExpr,
+        ) -> JudgedExpr {
+            let id = Arc::as_ptr(root) as usize;
+            self.memo.insert((id, scope, demand), result.clone());
+            if demand == JudgementDemand::Value {
+                self.by_location
+                    .insert(root.location.clone(), result.clone());
+                self.by_node
+                    .insert((root.location.instance.clone(), root.id), result.clone());
+                self.syntax_nodes
+                    .insert((root.location.instance.clone(), root.id), root.clone());
+            } else if demand == JudgementDemand::IterableType {
+                self.iterable_nodes
+                    .insert((root.location.instance.clone(), root.id), result.clone());
+            }
+            result
+        }
+
         /// Only loop-authorized syntax needs a lexical body judged before its
         /// call. Follow calls transitively, including defaults only when used.
         fn uses_body_loop_authority(&self, root: &AuthoredExpr<ParserPlaceholder, B>) -> bool {
@@ -7109,6 +7144,16 @@ mod judgement {
                 {
                     continue;
                 }
+                if self.is_provider_source(&item.node) {
+                    self.scope = item.scope;
+                    self.demand = item.demand;
+                    self.placement_owner = item.owner;
+                    self.judge_ready(&ExprValue {
+                        authored: item.node,
+                        payload: Projection::Pending,
+                    });
+                    continue;
+                }
                 let call_inputs = self.body_loop_call_inputs(&item.node);
                 if item.node.children.is_empty()
                     && !matches!(
@@ -7292,6 +7337,14 @@ mod judgement {
                         conversion::flow::MissingReferenceEdge::BindingCycle,
                     ),
                 );
+            }
+            if self.is_provider_source(root) {
+                let mut result =
+                    JudgedExpr::build(declaration().data, conversion::flow::JudgementEdges::Leaf);
+                result.data_mut().origin = Some(root.location.clone());
+                result.data_mut().authority = Some(self.authority.clone());
+                result.data_mut().diagnostic_scope = scope;
+                return self.remember_judgement(root, scope, demand, result);
             }
             let outer_placement_owner = self.placement_owner.clone();
             self.placement_owner = Self::placement_owner(root, &outer_placement_owner);
@@ -7587,19 +7640,7 @@ mod judgement {
             self.visiting.pop();
             self.scope = outer_scope;
             self.placement_owner = outer_placement_owner;
-            self.memo.insert((id, scope, demand), result.clone());
-            if demand == JudgementDemand::Value {
-                self.by_location
-                    .insert(root.location.clone(), result.clone());
-                self.by_node
-                    .insert((root.location.instance.clone(), root.id), result.clone());
-                self.syntax_nodes
-                    .insert((root.location.instance.clone(), root.id), root.clone());
-            } else if demand == JudgementDemand::IterableType {
-                self.iterable_nodes
-                    .insert((root.location.instance.clone(), root.id), result.clone());
-            }
-            result
+            self.remember_judgement(root, scope, demand, result)
         }
 
         fn refresh_module_output(&mut self, evidence: &JudgedExpr) -> JudgedExpr {

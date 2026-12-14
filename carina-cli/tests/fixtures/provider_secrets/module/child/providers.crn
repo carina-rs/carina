@@ -1,0 +1,1 @@
+provider acme { api_token = env("FOO_TOKEN") }
