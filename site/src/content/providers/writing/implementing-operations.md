@@ -737,5 +737,21 @@ With `credentials: { api_token: ["ACME_TOKEN", "ACME_TOKEN_FALLBACK"] }` in
 selects the first nonempty consented candidate only when the user omitted the
 attribute. Explicit `env("NAME")` never falls back. Validate and LSP withhold secret
 attributes; callbacks must allow those analysis inputs. Host masking is installed
-before runtime callbacks receive values. Existing WIT 0.3.0 guest registration APIs
+before runtime callbacks receive values. WIT 0.4.0 generic guest registration APIs
 remain available; default metadata does not change the guest interface.
+
+For HTTP authentication, register the received value and retain the acknowledged
+handle. `authorize_header` sends the value as a raw header, suitable for API keys:
+
+```rust
+use carina_plugin_sdk::{ProviderDiagnostics, protected_material::SecretMaterial};
+
+let secret = ProviderDiagnostics::guest()
+    .register_secret(SecretMaterial::new(token))?;
+let bearer = secret.authorize_bearer(http::Request::new(Vec::new()))?;
+let api_key = secret.authorize_header(http::Request::new(Vec::new()), "x-api-key")?;
+```
+
+Both return `RegisteredRequest` for `wasi_http::send_request`. Registration failure
+returns no operational handle. Handles and preparation errors expose no secret in
+Debug or Display; invalid header names and values are rejected before transport.

@@ -1307,6 +1307,7 @@ dependencies = [
  "carina-plugin-sdk",
  "carina-provider-mock",
  "futures",
+ "http 1.4.0",
  "serde",
  "serde_json",
 ]

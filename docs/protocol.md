@@ -56,9 +56,21 @@ authority to read an environment variable. Destroy, state refresh and bucket
 deletion use the same protected resolution. Provider configuration stays out
 of human plan displays and state documents.
 
-Protocol 28 providers must rebuild. WIT remains `carina:provider@0.3.0`, the
-provider lock uses version 6, and state remains version 22. AWS credentials
-and existing guest registration APIs are unchanged.
+Protocol 28 providers must rebuild. The current WIT package is
+`carina:provider@0.4.0`; older packages are rejected before guest execution.
+WIT 0.4.0 replaces `github-token(string)` with generic `secret(string)`.
+The SDK exposes `SecretMaterial`, `register_secret`, and opaque `RegisteredSecret`
+handles. Only acknowledged registration can authorize a `RegisteredRequest`,
+using `authorize_bearer` or `authorize_header` for a raw API-key header.
+Registration remains available for provider-created secrets and is idempotent
+when the host has already inventoried a configuration secret.
+
+There is no GitHub runtime trust class or credential environment partition.
+New services receive credentials through protected config and optional consented
+defaults. Verified official carina-rs sources retain signed egress and credential
+consent without a prompt. AWS material, worlds, credential imports and egress
+restrictions are unchanged. Protocol remains 29, provider lock 6, saved-plan 54
+and state 22.
 
 ## Declared credential defaults
 

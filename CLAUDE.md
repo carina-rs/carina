@@ -759,7 +759,7 @@ type each bullet names; read that type's rustdoc for the details.
   The reader seals selected nonempty values; core receives explicit PreReadProviderSecrets
   batches and merges only omitted declared-secret slots. Missing Required defaults
   fail before provider construction; authored env never falls back. Candidate reorder
-  is consent drift. WIT 0.3.0, state 22 and existing guest registration stay.
+  is consent drift. WIT 0.4.0 uses generic guest secret registration; state stays 22.
 - **Schema field transport**: `StructField` and `AttributeSchema` cross the
   WASM boundary as JSON via the `schemas: func() -> string` WIT export. The
   sole typed core/protocol boundary is `carina_core::protocol_convert`: the SDK
@@ -919,11 +919,15 @@ type each bullet names; read that type's rustdoc for the details.
   `diagnostics` and `protected-material` interfaces, and legacy packages are
   rejected before any guest code runs. The typed event channel
   (`ProviderEvent`, `BoundProviderEvent`), host-side masking, discard-only raw
-  WASI stdio, the registered protected material (only AWS session
-  credentials and GitHub tokens: `AwsSessionMaterial`, `AwsSdkParts`,
-  `GithubTokenMaterial`), the buffered-body WASI HTTP transport, per-call
+  WASI stdio, host config-secret masking before callbacks, registered protected
+  material (AWS session credentials and generic secrets: `AwsSessionMaterial`,
+  `AwsSdkParts`, `SecretMaterial`, opaque `RegisteredSecret`), the buffered-body WASI HTTP transport, per-call
   budgets and the consumed `ProviderSessionBuilder` are held by private
-  fields, compile_fail doctests and the provider diagnostics tests. The
+  fields, compile_fail doctests and the provider diagnostics tests. Generic
+  guest `register_secret` remains idempotent with host config masking; only its
+  acknowledgement mints `RegisteredSecret`, whose `authorize_bearer` and
+  `authorize_header` produce `RegisteredRequest`. WIT 0.4.0 removes the GitHub
+  token variant and runtime environment partition; AWS imports stay unchanged. The
   `provider-host` feature boundary, including the wasm32 `compile_error!`, is
   held by the provider-diagnostic-host-api fixtures of
   `scripts/check-provider-cause-test-api.sh` and by the manifest check in

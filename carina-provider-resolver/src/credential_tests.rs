@@ -219,15 +219,17 @@ fn credential_consent_grant_is_bound_to_verified_source_and_declaration() {
 }
 
 pub(crate) fn signed_credential_load() -> VerifiedLoad {
+    signed_credential_load_for("github.com/carina-rs/carina-provider-aws", "aws")
+}
+
+fn signed_credential_load_for(source: &str, name: &str) -> VerifiedLoad {
     use carina_core::{UserDirs, provider_source::ProviderSource};
     use sha2::{Digest, Sha256};
     let original = load(&[DECLARATION]);
     let bytes = original.bytes().as_bytes();
     let directory = tempfile::tempdir().unwrap();
     let user_dirs = UserDirs::under(directory.path());
-    let ProviderSource::Remote(source) =
-        "github.com/carina-rs/carina-provider-aws".parse().unwrap()
-    else {
+    let ProviderSource::Remote(source) = source.parse().unwrap() else {
         unreachable!()
     };
     let source = source.source_key();
@@ -241,7 +243,7 @@ pub(crate) fn signed_credential_load() -> VerifiedLoad {
         .unwrap();
     let trust = crate::ProviderTrust::from_verified_remote(&verified).unwrap();
     let identity = crate::ProviderLoadIdentity::new(
-        "aws".into(),
+        name.into(),
         trust,
         crate::ProviderLoadSource::Remote { source },
     )
@@ -261,4 +263,32 @@ fn signed_credential_record_requires_verified_identity() {
             .contains("carina-rs-signed")
     );
     assert_eq!(record.attributes(), declaration.attributes());
+}
+
+#[test]
+fn signed_github_load_retains_both_consent_witnesses() {
+    let source = "github.com/carina-rs/carina-provider-github";
+    let load = signed_credential_load_for(source, "ordinary-provider-name");
+    assert_eq!(
+        load.identity().trust().class(),
+        ProviderTrustClass::Untrusted
+    );
+    let signed = load
+        .carina_rs_signed()
+        .expect("verified official source remains signed");
+    let credentials = VerifiedCredentialDeclaration::read(&load).unwrap();
+    let record = crate::CredentialLockRecord::record_signed(&credentials, &signed).unwrap();
+    assert!(
+        toml::to_string(&record)
+            .unwrap()
+            .contains("carina-rs-signed")
+    );
+    let egress = crate::VerifiedEgressDeclaration::read(&load).unwrap();
+    let locked = crate::LockedEgress::new(
+        egress.source().clone(),
+        egress.sha256().clone(),
+        crate::EgressLockRecord::carina_rs_signed(egress.patterns().clone()),
+        &ResolvedPath::new(".").unwrap(),
+    );
+    assert!(crate::ConsentedEgress::from_lock(Some(&locked), egress, Some(signed)).is_ok());
 }

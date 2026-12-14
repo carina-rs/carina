@@ -37,9 +37,7 @@ impl ProviderFactory for CredentialValidationFactory {
         session
             .diagnostics()
             .register_protected(
-                carina_provider_protocol::diagnostics::ProtectedMaterial::GithubToken(
-                    SECRET.to_owned(),
-                ),
+                carina_provider_protocol::diagnostics::ProtectedMaterial::Secret(SECRET.to_owned()),
             )
             .expect("register the fixture credential before reporting its validation error");
         Err(fixture::round_trip(ProviderError::api_error_caused_by(

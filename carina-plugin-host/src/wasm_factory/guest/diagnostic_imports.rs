@@ -34,7 +34,7 @@ impl protected::Host for HostState {
                 secret_access_key,
                 session_token,
             }),
-            protected::Material::GithubToken(token) => wire::ProtectedMaterial::GithubToken(token),
+            protected::Material::Secret(token) => wire::ProtectedMaterial::Secret(token),
         };
         self.input_inventory()
             .diagnostics()
@@ -213,13 +213,13 @@ mod tests {
                     .data()
                     .input_inventory()
                     .diagnostics()
-                    .register_protected(ProtectedMaterial::GithubToken("x".repeat(250_000)))
+                    .register_protected(ProtectedMaterial::Secret("x".repeat(250_000)))
                     .unwrap();
                 for _ in 0..13 {
                     assert!(matches!(
                         <HostState as protected::Host>::register(
                             store.data_mut(),
-                            protected::Material::GithubToken("y".repeat(20_000))
+                            protected::Material::Secret("y".repeat(20_000))
                         ),
                         Err(protected::RegistrationError::LimitExceeded)
                     ));
@@ -227,7 +227,7 @@ mod tests {
                 assert!(
                     <HostState as protected::Host>::register(
                         store.data_mut(),
-                        protected::Material::GithubToken("z".repeat(3_000))
+                        protected::Material::Secret("z".repeat(3_000))
                     )
                     .is_ok(),
                     "rejected registrations charged a duplicate host budget"
@@ -299,7 +299,7 @@ mod tests {
                     assert!(
                         protected::Host::register(
                             store.data_mut(),
-                            protected::Material::GithubToken("prior-call-github".into())
+                            protected::Material::Secret("prior-call-secret".into())
                         )
                         .is_ok()
                     );
@@ -317,7 +317,7 @@ mod tests {
                     severity: wit::Level::Warn,
                     context: None,
                     body: wit::Payload::Diagnostic(wit::UnboundDiagnostic {
-                        text: "later-call public=visible prior-call-access prior-call-key prior-call-session prior-call-github".into(),
+                        text: "later-call public=visible prior-call-access prior-call-key prior-call-session prior-call-secret".into(),
                     }),
                 });
             }).await.unwrap();
@@ -330,7 +330,7 @@ mod tests {
                 "prior-call-access",
                 "prior-call-key",
                 "prior-call-session",
-                "prior-call-github",
+                "prior-call-secret",
             ] {
                 assert!(
                     !text.contains(secret),

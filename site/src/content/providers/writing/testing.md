@@ -371,3 +371,10 @@ nonempty selection, Required/Optional absence, explicit env precedence, masking,
 selected-name SecretEnv markers, saved replay and read/delete paths. A fallback-name
 change must reject replay even when the value is identical. See
 [init consent](/reference/cli/init/#provider-credential-consent).
+
+For WIT 0.4.0 providers, test acknowledged `register_secret` registration with both
+`authorize_bearer` and raw `authorize_header` requests. Include failed registration,
+invalid headers and repeated host/guest registration; no failure may return a
+usable request or reveal material in errors or Debug. Check config masking before
+registration as well as afterwards, and verify credential names are absent from
+the guest environment. AWS providers retain their typed credential-import tests.

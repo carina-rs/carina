@@ -26,15 +26,12 @@ impl GrantOrigin {
 pub(crate) struct TrustedLocalGrant {
     canonical_path: CanonicalPath,
     display_path: DisplayPath,
-    class: ProviderTrustClass,
     origin: GrantOrigin,
 }
 
 impl PartialEq for TrustedLocalGrant {
     fn eq(&self, other: &Self) -> bool {
-        self.canonical_path == other.canonical_path
-            && self.class == other.class
-            && self.origin == other.origin
+        self.canonical_path == other.canonical_path && self.origin == other.origin
     }
 }
 
@@ -68,9 +65,8 @@ impl fmt::Display for ProviderLoadNotice {
         match &self.0 {
             LoaderNotice::Trusted(grant) => write!(
                 f,
-                "carina: trusting local provider {} as {} ({})",
+                "carina: trusting local provider {} as aws ({})",
                 grant.display_path,
-                trust_class_name(grant.class),
                 grant.origin.label()
             ),
             LoaderNotice::ChangedArtifact { path, project } => write!(
@@ -94,7 +90,7 @@ impl TrustedLocalGrants {
     ) -> Result<Self, GrantParseError> {
         let mut grants = Vec::new();
         for value in cli_values {
-            insert_grant(&mut grants, parse_grant(value, GrantOrigin::CommandLine)?)?;
+            insert_grant(&mut grants, parse_grant(value, GrantOrigin::CommandLine)?);
         }
         if let Some(env_value) = env_value.filter(|value| !value.is_empty()) {
             for value in std::env::split_paths(env_value) {
@@ -102,7 +98,7 @@ impl TrustedLocalGrants {
                     .into_os_string()
                     .into_string()
                     .map_err(|value| GrantParseError::NonUtf8Env { value })?;
-                insert_grant(&mut grants, parse_grant(&value, GrantOrigin::Environment)?)?;
+                insert_grant(&mut grants, parse_grant(&value, GrantOrigin::Environment)?);
             }
         }
         Ok(Self(grants))
@@ -117,7 +113,7 @@ impl TrustedLocalGrants {
 
 impl TrustedLocalGrant {
     pub(crate) fn trust(&self) -> ProviderTrust {
-        ProviderTrust::trusted_local(self.class)
+        ProviderTrust::trusted_local(ProviderTrustClass::Aws)
     }
 
     pub(crate) fn notice(&self) -> ProviderLoadNotice {
@@ -156,11 +152,6 @@ pub enum GrantParseError {
     NonUtf8Env {
         value: OsString,
     },
-    ConflictingGrant {
-        path: DisplayPath,
-        first_kind: ProviderTrustClass,
-        second_kind: ProviderTrustClass,
-    },
 }
 
 impl fmt::Display for GrantParseError {
@@ -195,22 +186,11 @@ impl fmt::Display for GrantParseError {
             ),
             Self::UnknownKind { value } => write!(
                 formatter,
-                "invalid trusted local provider grant {value:?}: KIND must be aws or github"
+                "invalid trusted local provider grant {value:?}: KIND must be aws"
             ),
             Self::NonUtf8Env { value } => write!(
                 formatter,
                 "invalid CARINA_TRUST_LOCAL_PROVIDER entry {value:?}: PATH=KIND must be valid UTF-8"
-            ),
-            Self::ConflictingGrant {
-                path,
-                first_kind,
-                second_kind,
-            } => write!(
-                formatter,
-                "conflicting trusted local provider grants for {}: KIND is both {} and {}",
-                path,
-                trust_class_name(*first_kind),
-                trust_class_name(*second_kind)
             ),
         }
     }
@@ -225,25 +205,13 @@ impl std::error::Error for GrantParseError {
     }
 }
 
-fn insert_grant(
-    grants: &mut Vec<TrustedLocalGrant>,
-    grant: TrustedLocalGrant,
-) -> Result<(), GrantParseError> {
-    if let Some(existing) = grants
+fn insert_grant(grants: &mut Vec<TrustedLocalGrant>, grant: TrustedLocalGrant) {
+    if !grants
         .iter()
-        .find(|existing| existing.canonical_path == grant.canonical_path)
+        .any(|existing| existing.canonical_path == grant.canonical_path)
     {
-        if existing.class == grant.class {
-            return Ok(());
-        }
-        return Err(GrantParseError::ConflictingGrant {
-            path: grant.display_path,
-            first_kind: existing.class,
-            second_kind: grant.class,
-        });
+        grants.push(grant);
     }
-    grants.push(grant);
-    Ok(())
 }
 
 fn parse_grant(value: &str, origin: GrantOrigin) -> Result<TrustedLocalGrant, GrantParseError> {
@@ -285,29 +253,16 @@ fn parse_grant(value: &str, origin: GrantOrigin) -> Result<TrustedLocalGrant, Gr
             path: display_path,
         });
     }
-    let class = match kind {
-        "aws" => ProviderTrustClass::Aws,
-        "github" => ProviderTrustClass::GitHub,
-        _ => {
-            return Err(GrantParseError::UnknownKind {
-                value: value.to_string(),
-            });
-        }
-    };
+    if kind != "aws" {
+        return Err(GrantParseError::UnknownKind {
+            value: value.to_string(),
+        });
+    }
     Ok(TrustedLocalGrant {
         canonical_path,
         display_path,
-        class,
         origin,
     })
-}
-
-fn trust_class_name(class: ProviderTrustClass) -> &'static str {
-    match class {
-        ProviderTrustClass::Aws => "aws",
-        ProviderTrustClass::GitHub => "github",
-        ProviderTrustClass::Untrusted => "untrusted",
-    }
 }
 
 #[cfg(test)]
@@ -330,7 +285,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn grant_notice_and_conflict_preserve_symlink_path() {
+    fn grant_notice_preserves_symlink_path() {
         let temp = tempfile::tempdir().unwrap();
         let real = temp.path().join("real");
         let link = temp.path().join("link");
@@ -342,18 +297,6 @@ mod tests {
         let notice = grants.0[0].notice().to_string();
         assert!(notice.contains(&provider.display().to_string()), "{notice}");
         assert!(!notice.contains(&real.display().to_string()), "{notice}");
-
-        let error = TrustedLocalGrants::parse(
-            &[
-                grant(&real.join("provider.wasm"), "aws"),
-                grant(&provider, "github"),
-            ],
-            None,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains(&provider.display().to_string()), "{error}");
-        assert!(!error.contains(&real.display().to_string()), "{error}");
     }
 
     fn grant(path: &Path, kind: &str) -> String {
@@ -364,22 +307,22 @@ mod tests {
     fn parses_two_environment_grants_with_platform_path_separator() {
         let temp = tempfile::tempdir().unwrap();
         let aws = temp.path().join("aws.wasm");
-        let github = temp.path().join("github.wasm");
+        let awscc = temp.path().join("awscc.wasm");
         std::fs::write(&aws, b"aws").unwrap();
-        std::fs::write(&github, b"github").unwrap();
-        let env = std::env::join_paths([grant(&aws, "aws"), grant(&github, "github")]).unwrap();
+        std::fs::write(&awscc, b"awscc").unwrap();
+        let env = std::env::join_paths([grant(&aws, "aws"), grant(&awscc, "aws")]).unwrap();
 
         let grants = TrustedLocalGrants::parse(&[], env.to_str()).unwrap();
 
         let aws_path = CanonicalPath::new(&aws).unwrap();
-        let github_path = CanonicalPath::new(&github).unwrap();
+        let awscc_path = CanonicalPath::new(&awscc).unwrap();
         assert_eq!(
             grants.matching(&aws_path).unwrap().trust().class(),
             ProviderTrustClass::Aws
         );
         assert_eq!(
-            grants.matching(&github_path).unwrap().trust().class(),
-            ProviderTrustClass::GitHub
+            grants.matching(&awscc_path).unwrap().trust().class(),
+            ProviderTrustClass::Aws
         );
     }
 
@@ -427,7 +370,7 @@ mod tests {
 
         let error = TrustedLocalGrants::parse(&[grant(&provider, "azure")], None).unwrap_err();
 
-        assert!(error.to_string().contains("aws or github"));
+        assert!(error.to_string().contains("KIND must be aws"));
     }
 
     #[test]
@@ -453,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn grant_parser_rejects_conflicting_canonical_path_grants() {
+    fn grant_parser_rejects_removed_kind_for_canonical_path_alias() {
         let temp = tempfile::tempdir().unwrap();
         let provider = temp.path().join("provider.wasm");
         let nested = temp.path().join("nested");
@@ -465,8 +408,8 @@ mod tests {
         let error =
             TrustedLocalGrants::parse(&[grant(&provider, "aws")], Some(&env_value)).unwrap_err();
 
-        assert!(matches!(&error, GrantParseError::ConflictingGrant { .. }));
-        assert!(error.to_string().contains("conflicting"));
+        assert!(matches!(&error, GrantParseError::UnknownKind { .. }));
+        assert!(error.to_string().contains("KIND must be aws"));
         assert!(error.to_string().contains(&alias.display().to_string()));
     }
 
@@ -509,15 +452,28 @@ mod tests {
         let provider = temp.path().join("provider.wasm");
         std::fs::write(&provider, b"provider").unwrap();
         let canonical = CanonicalPath::new(&provider).unwrap();
-        let value = grant(&provider, "github");
+        let value = grant(&provider, "aws");
         let grants = TrustedLocalGrants::parse(&[], Some(&value)).unwrap();
 
         assert_eq!(
             grants.matching(&canonical).unwrap().notice().to_string(),
             format!(
-                "carina: trusting local provider {} as github (CARINA_TRUST_LOCAL_PROVIDER)",
+                "carina: trusting local provider {} as aws (CARINA_TRUST_LOCAL_PROVIDER)",
                 provider.display()
             )
         );
+    }
+    #[test]
+    fn github_local_trust_selector_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = temp.path().join("github.wasm");
+        std::fs::write(&provider, b"provider").unwrap();
+        let value = grant(&provider, "github");
+        for result in [
+            TrustedLocalGrants::parse(std::slice::from_ref(&value), None),
+            TrustedLocalGrants::parse(&[], Some(&value)),
+        ] {
+            assert!(matches!(result, Err(GrantParseError::UnknownKind { .. })));
+        }
     }
 }

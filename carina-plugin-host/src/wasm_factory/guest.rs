@@ -82,7 +82,7 @@ mod version_checked_bindings {
     use basic::CarinaProvider;
     use http::CarinaProviderWithHttp;
 
-    const WIT_PACKAGE_VERSION: semver::Version = semver::Version::new(0, 3, 0);
+    const WIT_PACKAGE_VERSION: semver::Version = semver::Version::new(0, 4, 0);
     fn provider_interface_export() -> String {
         [
             "carina:provider/provider@",
@@ -864,7 +864,7 @@ impl version_checked_bindings::aws_credentials::Host for HostState {
                 egress: _,
             } => Arc::clone(credentials),
             GuestNetwork::Runtime {
-                capabilities: RuntimeCapabilities::GitHub | RuntimeCapabilities::Untrusted,
+                capabilities: RuntimeCapabilities::Untrusted,
                 egress: _,
             } => {
                 return Err(WitError::ProviderFailed(
@@ -4242,7 +4242,7 @@ pub(super) mod tests {
         }
 
         const ROUND6_SESSION: &str = "round6/aws+session=token";
-        const ROUND6_GITHUB: &str = "round6/github+credential=token";
+        const ROUND6_CONFIG: &str = "round6/service+credential=token";
         struct Round6Credentials;
         impl AwsCredentialSource for Round6Credentials {
             fn current(&self) -> BoxFuture<'_, Result<AwsCredentials, AwsCredentialError>> {
@@ -4257,7 +4257,7 @@ pub(super) mod tests {
             }
         }
 
-        fn round6_credential_child(github: bool) {
+        fn round6_credential_child(config_secret: bool) {
             use wasmtime_wasi::cli::WasiCliView as _;
             use wasmtime_wasi::p2::bindings::cli::environment::Host as _;
             use wasmtime_wasi::p2::bindings::cli::stderr::Host as _;
@@ -4266,13 +4266,15 @@ pub(super) mod tests {
             let engine = Engine::new(&wasmtime::Config::new()).unwrap();
             let mut network = amazonaws_network(ProviderKind::Untrusted);
             if let GuestNetwork::Runtime { capabilities, .. } = &mut network {
-                *capabilities = if github { RuntimeCapabilities::GitHub } else { RuntimeCapabilities::Aws { credentials: Arc::new(Round6Credentials) } };
+                *capabilities = if config_secret { RuntimeCapabilities::Untrusted } else { RuntimeCapabilities::Aws { credentials: Arc::new(Round6Credentials) } };
             }
             let mut store = GuestStore::new(&engine, local_provider_label("round6"), network, None, build_store_limits(), GuestCallBudget::PRODUCTION);
             store.set_configuration_secrets(context.session().guest_inputs());
             let error = store.call(|store| async move {
-                let token = if github {
-                    store.data_mut().cli().get_environment().unwrap().into_iter().find(|(key, _)| key == "GITHUB_TOKEN").unwrap().1
+                let token = if config_secret {
+                    assert!(store.data_mut().cli().get_environment().unwrap().into_iter().all(|(key, _)| key != "SERVICE_TOKEN" && key != "GITHUB_TOKEN"));
+                    let protected: carina_core::parser::ResolvedProviderConfigValue = carina_core::parser::ResolvedProviderConfigValue::secret(carina_core::resource::SecretPayload::from_provider_env("SERVICE_TOKEN".into(), ROUND6_CONFIG.into()));
+                    guest_store::handoff_credential(store.data(), protected.secret_payload().unwrap())
                 } else {
                     <HostState as version_checked_bindings::aws_credentials::Host>::current_credentials(store.data_mut()).await.unwrap().session_token.unwrap()
                 };
@@ -4295,10 +4297,10 @@ pub(super) mod tests {
             eprintln!("{error}");
         });
         }
-        fn round6_credential_parent(github: bool) {
+        fn round6_credential_parent(config_secret: bool) {
             const CHILD: &str = "CARINA_4305_ROUND6_CREDENTIAL_CHILD";
             if std::env::var_os(CHILD).is_some() {
-                round6_credential_child(github);
+                round6_credential_child(config_secret);
                 return;
             }
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -4308,7 +4310,6 @@ pub(super) mod tests {
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
-                .env("GITHUB_TOKEN", ROUND6_GITHUB)
                 .output()
                 .unwrap();
             let stderr = String::from_utf8(output.stderr).unwrap();
@@ -4317,8 +4318,8 @@ pub(super) mod tests {
                 "{stderr}\n{}",
                 String::from_utf8_lossy(&output.stdout)
             );
-            let secret = if github {
-                ROUND6_GITHUB
+            let secret = if config_secret {
+                ROUND6_CONFIG
             } else {
                 ROUND6_SESSION
             };
@@ -4344,7 +4345,7 @@ pub(super) mod tests {
             round6_credential_parent(false);
         }
         #[test]
-        fn review_round6_guest_store_never_leaks_github_token() {
+        fn review_round6_guest_store_never_leaks_config_secret() {
             round6_credential_parent(true);
         }
 
@@ -4869,7 +4870,6 @@ pub(super) mod tests {
         });
         let class = match kind {
             ProviderKind::Aws => ProviderTrustClass::Aws,
-            ProviderKind::GitHub => ProviderTrustClass::GitHub,
             ProviderKind::Untrusted => ProviderTrustClass::Untrusted,
         };
         let load = VerifiedLoad::for_test(
@@ -4883,7 +4883,6 @@ pub(super) mod tests {
                 .unwrap();
         let capabilities = match kind {
             ProviderKind::Aws => aws_capabilities(),
-            ProviderKind::GitHub => RuntimeCapabilities::GitHub,
             ProviderKind::Untrusted => RuntimeCapabilities::Untrusted,
         };
         GuestNetwork::Runtime {
@@ -7350,7 +7349,6 @@ pub(super) mod tests {
         // the kind-less (info/schemas) instance.
         for capabilities in [
             Some(aws_capabilities()),
-            Some(RuntimeCapabilities::GitHub),
             Some(RuntimeCapabilities::Untrusted),
             None,
         ] {
@@ -7368,26 +7366,31 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn test_github_token_is_partitioned_to_github_only() {
-        // GITHUB_TOKEN reaches the github guest...
-        assert!(
-            env_keys_for_capabilities(Some(&RuntimeCapabilities::GitHub)).contains(&"GITHUB_TOKEN")
-        );
-        // ...and NEVER the aws / awscc guests (the partition is a real
-        // isolation boundary, not a flat global list).
-        assert!(!env_keys_for_capabilities(Some(&aws_capabilities())).contains(&"GITHUB_TOKEN"));
-        // ...and not the kind-less info/schemas instance either.
-        assert!(!env_keys_for_capabilities(None).contains(&"GITHUB_TOKEN"));
+    fn service_secrets_never_enter_guest_environment() {
+        for capabilities in [
+            Some(aws_capabilities()),
+            Some(RuntimeCapabilities::Untrusted),
+            None,
+        ] {
+            let keys = env_keys_for_capabilities(capabilities.as_ref());
+            for secret in [
+                "GITHUB_TOKEN",
+                "ACME_TOKEN",
+                "ACME_TOKEN_FALLBACK",
+                "OPT_TOKEN",
+            ] {
+                assert!(!keys.contains(&secret), "{secret} reached {capabilities:?}");
+            }
+        }
     }
 
     #[test]
-    fn test_aws_creds_never_reach_github_guest() {
-        // Symmetric isolation: AWS credentials must not leak into the
-        // github guest.
-        let github = env_keys_for_capabilities(Some(&RuntimeCapabilities::GitHub));
-        assert!(!github.contains(&"AWS_ACCESS_KEY_ID"));
-        assert!(!github.contains(&"AWS_SECRET_ACCESS_KEY"));
-        assert!(!github.contains(&"AWS_SESSION_TOKEN"));
+    fn test_aws_creds_never_reach_generic_guest() {
+        // AWS credentials must not enter a generic service guest.
+        let generic = env_keys_for_capabilities(Some(&RuntimeCapabilities::Untrusted));
+        assert!(!generic.contains(&"AWS_ACCESS_KEY_ID"));
+        assert!(!generic.contains(&"AWS_SECRET_ACCESS_KEY"));
+        assert!(!generic.contains(&"AWS_SESSION_TOKEN"));
     }
 
     #[test]
@@ -7395,7 +7398,6 @@ pub(super) mod tests {
         // Common sensitive/unrelated variables are in NO partition.
         for capabilities in [
             Some(aws_capabilities()),
-            Some(RuntimeCapabilities::GitHub),
             Some(RuntimeCapabilities::Untrusted),
             None,
         ] {
@@ -7511,10 +7513,6 @@ pub(super) mod tests {
 
         assert_eq!(kind("renamed", ProviderTrustClass::Aws), ProviderKind::Aws);
         assert_eq!(
-            kind("aws", ProviderTrustClass::GitHub),
-            ProviderKind::GitHub
-        );
-        assert_eq!(
             kind("aws", ProviderTrustClass::Untrusted),
             ProviderKind::Untrusted
         );
@@ -7569,15 +7567,11 @@ pub(super) mod tests {
         // group reaches it (asserted via env_keys_for_capabilities above).
         assert!(
             RuntimeCapabilities::Untrusted
-                .credential_partition()
+                .environment_variables()
                 .is_empty()
         );
         assert_eq!(
             RuntimeCapabilities::Untrusted.private_address_policy(),
-            PrivateAddressPolicy::Deny
-        );
-        assert_eq!(
-            RuntimeCapabilities::GitHub.private_address_policy(),
             PrivateAddressPolicy::Deny
         );
         assert_eq!(
@@ -7590,7 +7584,6 @@ pub(super) mod tests {
     fn imds_disable_var_is_never_exposed_to_guests() {
         for capabilities in [
             Some(aws_capabilities()),
-            Some(RuntimeCapabilities::GitHub),
             Some(RuntimeCapabilities::Untrusted),
             None,
         ] {
@@ -7613,11 +7606,7 @@ pub(super) mod tests {
 
     #[test]
     fn provider_kind_does_not_grant_amazonaws_egress() {
-        for kind in [
-            ProviderKind::Aws,
-            ProviderKind::GitHub,
-            ProviderKind::Untrusted,
-        ] {
+        for kind in [ProviderKind::Aws, ProviderKind::Untrusted] {
             let network = test_network(kind, &[]);
             assert!(
                 check_host(&network, "sts.amazonaws.com").is_err(),
@@ -7905,7 +7894,6 @@ pub(super) mod tests {
     ) -> Result<VettedDestination, DestinationDenied> {
         let capabilities = match kind {
             ProviderKind::Aws => aws_capabilities(),
-            ProviderKind::GitHub => RuntimeCapabilities::GitHub,
             ProviderKind::Untrusted => RuntimeCapabilities::Untrusted,
         };
         vet_resolved_destination(
@@ -8092,11 +8080,7 @@ pub(super) mod tests {
             ),
         ];
 
-        for kind in [
-            ProviderKind::Aws,
-            ProviderKind::GitHub,
-            ProviderKind::Untrusted,
-        ] {
+        for kind in [ProviderKind::Aws, ProviderKind::Untrusted] {
             for (name, address, expected_class, aws_allowed, other_allowed) in cases {
                 let canonical = canonical_policy_address(address);
                 assert_eq!(
@@ -8120,11 +8104,7 @@ pub(super) mod tests {
 
     #[test]
     fn ip_literal_policy_classifies_metadata_and_generically_denies_other_literals() {
-        for kind in [
-            ProviderKind::Aws,
-            ProviderKind::GitHub,
-            ProviderKind::Untrusted,
-        ] {
+        for kind in [ProviderKind::Aws, ProviderKind::Untrusted] {
             let network = amazonaws_network(kind);
             for address in ["100.100.100.200", "168.63.129.16"] {
                 assert!(matches!(
@@ -8165,17 +8145,16 @@ pub(super) mod tests {
             )
             .is_ok()
         );
-        for kind in [ProviderKind::GitHub, ProviderKind::Untrusted] {
-            assert!(matches!(
-                check_destination(
-                    &amazonaws_network(kind),
-                    "x.amazonaws.com",
-                    &[public, private],
-                ),
-                Err(DestinationDenied::PrivateAddressDenied(address))
-                    if address == private.ip()
-            ));
-        }
+        let kind = ProviderKind::Untrusted;
+        assert!(matches!(
+            check_destination(
+                &amazonaws_network(kind),
+                "x.amazonaws.com",
+                &[public, private],
+            ),
+            Err(DestinationDenied::PrivateAddressDenied(address))
+                if address == private.ip()
+        ));
     }
 
     #[test]
@@ -8208,11 +8187,7 @@ pub(super) mod tests {
     #[test]
     fn normal_amazonaws_destination_is_allowed_for_every_consented_runtime_kind() {
         let public_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 443);
-        for kind in [
-            ProviderKind::Aws,
-            ProviderKind::GitHub,
-            ProviderKind::Untrusted,
-        ] {
+        for kind in [ProviderKind::Aws, ProviderKind::Untrusted] {
             let network = amazonaws_network(kind);
             assert!(
                 check_destination(&network, "x.amazonaws.com", &[public_address]).is_ok(),
@@ -8247,11 +8222,7 @@ pub(super) mod tests {
             .parse()
             .unwrap();
         assert_eq!(uri.host(), Some("[fd00:ec2::254]"));
-        for kind in [
-            ProviderKind::Aws,
-            ProviderKind::GitHub,
-            ProviderKind::Untrusted,
-        ] {
+        for kind in [ProviderKind::Aws, ProviderKind::Untrusted] {
             assert!(matches!(
                 check_host(&amazonaws_network(kind), uri.host().unwrap()),
                 Err(DestinationDenied::MetadataWithheld(_))
@@ -8774,7 +8745,7 @@ pub(super) mod tests {
         let resolver_calls = Arc::new(AtomicUsize::new(0));
         for kind in [
             Some(ProviderKind::Aws),
-            Some(ProviderKind::GitHub),
+            Some(ProviderKind::Untrusted),
             Some(ProviderKind::Untrusted),
             None,
         ] {
@@ -10280,7 +10251,7 @@ pub(super) mod tests {
                 (export "info" (func $info))
                 (export "schemas" (func $schema))
                 (export "provider-config-attribute-types" (func $schema)))
-              (export "carina:provider/provider@0.3.0" (instance $provider)))
+              (export "carina:provider/provider@0.4.0" (instance $provider)))
         "#,
             length = info.len()
         );

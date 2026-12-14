@@ -78,3 +78,16 @@ async fn unregistered_config_secret_masks_initialize_warning_and_error() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_host_guest_secret_registration_is_idempotent() {
+    let (result, events) = secret_session("register_secret").await;
+    let _initialized = result.unwrap_or_else(|error| panic!("{error}"));
+    let text = events
+        .iter()
+        .map(|event| present_event(event).to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("registered config secret=(secret)"), "{text}");
+    assert!(!text.contains("tok-PLAINTEXT-123"), "{text}");
+}

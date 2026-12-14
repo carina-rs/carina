@@ -13826,7 +13826,7 @@ mod tests {
             inputs
                 .diagnostics()
                 .register_protected(
-                    carina_provider_protocol::diagnostics::ProtectedMaterial::GithubToken(
+                    carina_provider_protocol::diagnostics::ProtectedMaterial::Secret(
                         "fixture-token".into()
                     )
                 )

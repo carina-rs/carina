@@ -1,4 +1,5 @@
-//! Provider secrets. This guest deliberately never registers material.
+//! Provider secrets. Normal modes deliberately never register material; the
+//! register_secret mode exercises acknowledged generic registration as well.
 #[cfg(target_arch = "wasm32")]
 use carina_plugin_sdk::core::provider_text::ProviderDiagnostic;
 use carina_plugin_sdk::core::provider_text::ProviderText;
@@ -166,6 +167,38 @@ impl CarinaProvider for SecretProvider {
             _ => String::new(),
         };
         self.emit("initialize");
+        #[cfg(target_arch = "wasm32")]
+        if self.region == "register_secret" {
+            use carina_plugin_sdk::protected_material::SecretMaterial;
+            let diagnostics = ProviderDiagnostics::guest();
+            for token in &self.tokens {
+                for _ in 0..2000 {
+                    let secret = diagnostics
+                        .register_secret(SecretMaterial::new(token.clone()))
+                        .map_err(|error| {
+                            ProviderError::api_error_caused_by("secret registration failed", error)
+                        })?;
+                    let _bearer = secret
+                        .authorize_bearer(http::Request::new(Vec::new()))
+                        .map_err(|error| {
+                            ProviderError::api_error_caused_by("bearer preparation failed", error)
+                        })?;
+                    let _header = secret
+                        .authorize_header(http::Request::new(Vec::new()), "x-api-key")
+                        .map_err(|error| {
+                            ProviderError::api_error_caused_by("header preparation failed", error)
+                        })?;
+                }
+                let diagnostic = ProviderDiagnostic::message(ProviderText::new(format!(
+                    "registered config secret={token}"
+                )));
+                diagnostics.emit(ProviderEvent::diagnostic(
+                    EventLevel::Warn,
+                    "acme".into(),
+                    &diagnostic,
+                ));
+            }
+        }
         if self.region == "init_error" {
             return Err(self.error("initialize rejected"));
         }

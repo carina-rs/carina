@@ -81,7 +81,7 @@ pub struct AwsSession {
 }
 pub enum ProtectedMaterial {
     AwsSession(AwsSession),
-    GithubToken(String),
+    Secret(String),
 }
 impl ProtectedMaterial {
     pub fn values(&self) -> impl Iterator<Item = &str> {
@@ -95,7 +95,7 @@ impl ProtectedMaterial {
                 Some(secret_access_key.as_str()),
                 session_token.as_deref(),
             ],
-            Self::GithubToken(token) => [Some(token.as_str()), None, None],
+            Self::Secret(token) => [Some(token.as_str()), None, None],
         };
         values.into_iter().flatten()
     }
@@ -114,3 +114,23 @@ impl std::fmt::Display for RegistrationError {
     }
 }
 impl std::error::Error for RegistrationError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_material_is_generic_secret() {
+        let secret = ProtectedMaterial::Secret("any-service-secret".into());
+        assert_eq!(secret.values().collect::<Vec<_>>(), ["any-service-secret"]);
+        let aws = ProtectedMaterial::AwsSession(AwsSession {
+            access_key_id: "access".into(),
+            secret_access_key: "secret".into(),
+            session_token: Some("session".into()),
+        });
+        assert_eq!(
+            aws.values().collect::<Vec<_>>(),
+            ["access", "secret", "session"]
+        );
+    }
+}

@@ -6,9 +6,9 @@
 //! top:
 //!
 //! - [`send_request`] — the **generic** entry point any provider can
-//!   use to issue a plain HTTP request with only the `http` crate's
-//!   types (no AWS SDK dependency). This is how non-AWS providers (e.g.
-//!   the GitHub provider) talk to their REST APIs.
+//!   use with a `RegisteredRequest` prepared by an acknowledged
+//!   `RegisteredSecret` (`authorize_bearer` or `authorize_header`),
+//!   without an AWS SDK dependency.
 //! - `AwsSdkParts` (with feature `aws`) — installs the registered AWS credentials provider and its
 //!   `WasiHttpClient` on one config builder. The client implements `HttpClient` by
 //!   translating its `HttpRequest`/`SdkBody` into the same neutral core,
@@ -1150,7 +1150,7 @@ mod tests {
     #[cfg(all(feature = "aws", not(target_arch = "wasm32")))]
     #[tokio::test]
     async fn two_thousand_signed_requests_do_not_grow_the_inventory() {
-        use crate::protected_material::{AwsSessionMaterial, GithubTokenMaterial};
+        use crate::protected_material::{AwsSessionMaterial, SecretMaterial};
         use crate::{ProviderDiagnostics, aws_session_tests::StaticSource};
         use aws_credential_types::provider::ProvideCredentials;
         use aws_sigv4::{
@@ -1187,8 +1187,8 @@ mod tests {
             .http_client()
             .unwrap()
             .http_connector(&HttpConnectorSettings::default(), &components);
-        let github = diagnostics
-            .register_github_token(GithubTokenMaterial::new("long-lived-github".into()))
+        let secret = diagnostics
+            .register_secret(SecretMaterial::new("long-lived-service-secret".into()))
             .unwrap();
         let capture = NativeRequestCapture::start();
         for index in 0..2000 {
@@ -1225,8 +1225,10 @@ mod tests {
             let response = connector.call(request).await.unwrap();
             assert_eq!(response.status().as_u16(), 200, "AWS request {index}");
             assert!(
-                github.authorize(http::Request::new(Vec::new())).is_ok(),
-                "GitHub request {index}"
+                secret
+                    .authorize_bearer(http::Request::new(Vec::new()))
+                    .is_ok(),
+                "service request {index}"
             );
         }
         let requests = capture.finish();

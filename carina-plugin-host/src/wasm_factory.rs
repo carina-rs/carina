@@ -1310,10 +1310,7 @@ impl fmt::Display for EgressDenied {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match (self.kind, &self.label.source, &self.reason) {
             (
-                None
-                | Some(ProviderKind::Aws)
-                | Some(ProviderKind::GitHub)
-                | Some(ProviderKind::Untrusted),
+                None | Some(ProviderKind::Aws) | Some(ProviderKind::Untrusted),
                 ProviderLoadSource::LocalFile { .. } | ProviderLoadSource::Remote { source: _ },
                 DestinationDenied::HostNotAllowed
                 | DestinationDenied::MetadataWithheld(_)
@@ -2226,18 +2223,14 @@ async fn create_instance(
 /// Environment variables exposed to **every** WASM guest, regardless of
 /// provider kind.
 ///
-/// These are provider-agnostic utilities, NOT credentials. Credentials
-/// live in per-provider-kind partitions below so that one provider's
-/// secret never reaches another provider's guest.
+/// Service credentials arrive through protected provider configuration. AWS
+/// credential discovery remains in the host behind its typed import.
 const SHARED_ENV_ALLOWLIST: &[&str] = &["HOME", "RUST_LOG"];
 
 /// Region and endpoint variables exposed only to the AWS providers (`aws`,
 /// `awscc`). Credential discovery runs in the host and no credential-source
 /// configuration crosses into the guest environment.
 const AWS_ENV_ALLOWLIST: &[&str] = &["AWS_REGION", "AWS_DEFAULT_REGION", "AWS_ENDPOINT_URL"];
-
-/// Environment variables exposed only to the GitHub provider.
-const GITHUB_ENV_ALLOWLIST: &[&str] = &["GITHUB_TOKEN"];
 
 #[derive(Debug)]
 struct ProviderLabel {
@@ -2257,7 +2250,6 @@ impl ConfiguredProvider {
         let credentials = carina_provider_resolver::VerifiedCredentialDeclaration::read(load)?;
         let kind = match identity.trust().class() {
             ProviderTrustClass::Aws => ProviderKind::Aws,
-            ProviderTrustClass::GitHub => ProviderKind::GitHub,
             ProviderTrustClass::Untrusted => ProviderKind::Untrusted,
         };
         let label = Arc::new(ProviderLabel {
@@ -2287,17 +2279,16 @@ async fn runtime_network(
         ProviderKind::Aws if !imports_aws_credentials => {
             return Err(WasmProviderLoadError::AwsCredentialsImportMissing);
         }
-        ProviderKind::GitHub | ProviderKind::Untrusted if imports_aws_credentials => {
+        ProviderKind::Untrusted if imports_aws_credentials => {
             return Err(WasmProviderLoadError::AwsCredentialsRequired);
         }
-        ProviderKind::Aws | ProviderKind::GitHub | ProviderKind::Untrusted => {}
+        ProviderKind::Aws | ProviderKind::Untrusted => {}
     }
 
     let capabilities = match configured.kind {
         ProviderKind::Aws => RuntimeCapabilities::Aws {
             credentials: aws.provision().await?,
         },
-        ProviderKind::GitHub => RuntimeCapabilities::GitHub,
         ProviderKind::Untrusted => RuntimeCapabilities::Untrusted,
     };
     Ok(GuestNetwork::Runtime {
@@ -2315,8 +2306,6 @@ enum ProviderKind {
     /// region and endpoint configuration; credentials come from the typed
     /// host import.
     Aws,
-    /// The GitHub provider.
-    GitHub,
     /// Any provider the host has no credential partition for (e.g. the mock
     /// provider). Receives the shared group only.
     Untrusted,
@@ -2329,7 +2318,6 @@ pub(crate) enum RuntimeCapabilities {
     Aws {
         credentials: Arc<dyn AwsCredentialSource>,
     },
-    GitHub,
     Untrusted,
 }
 
@@ -2340,7 +2328,6 @@ impl fmt::Debug for RuntimeCapabilities {
                 .debug_struct("Aws")
                 .field("credentials", &"<credential source>")
                 .finish(),
-            Self::GitHub => formatter.write_str("GitHub"),
             Self::Untrusted => formatter.write_str("Untrusted"),
         }
     }
@@ -2357,39 +2344,16 @@ impl RuntimeCapabilities {
     fn kind(&self) -> ProviderKind {
         match self {
             Self::Aws { credentials: _ } => ProviderKind::Aws,
-            Self::GitHub => ProviderKind::GitHub,
             Self::Untrusted => ProviderKind::Untrusted,
         }
     }
 
-    /// Utility and credential environment partitions are classified once.
-    /// All values in the credential partition enter as SecretPayload; adding
-    /// another credential never requires changing the redaction collector.
-    fn environment_partition(&self) -> GuestEnvironmentPartition {
+    /// Public AWS settings are the only capability-specific guest environment.
+    fn environment_variables(&self) -> &'static [&'static str] {
         match self {
-            Self::Aws { credentials: _ } => GuestEnvironmentPartition {
-                public: AWS_ENV_ALLOWLIST,
-                secret: &[],
-            },
-            Self::GitHub => GuestEnvironmentPartition {
-                public: &[],
-                secret: GITHUB_ENV_ALLOWLIST,
-            },
-            Self::Untrusted => GuestEnvironmentPartition {
-                public: &[],
-                secret: &[],
-            },
+            Self::Aws { credentials: _ } => AWS_ENV_ALLOWLIST,
+            Self::Untrusted => &[],
         }
-    }
-    #[cfg(test)]
-    fn credential_partition(&self) -> Vec<&'static str> {
-        let partition = self.environment_partition();
-        partition
-            .public
-            .iter()
-            .chain(partition.secret)
-            .copied()
-            .collect()
     }
 
     /// Private-address policy for this kind. Metadata is withheld
@@ -2397,14 +2361,13 @@ impl RuntimeCapabilities {
     fn private_address_policy(&self) -> PrivateAddressPolicy {
         match self {
             Self::Aws { credentials: _ } => PrivateAddressPolicy::Allow,
-            Self::GitHub | Self::Untrusted => PrivateAddressPolicy::Deny,
+            Self::Untrusted => PrivateAddressPolicy::Deny,
         }
     }
 }
 
 /// Resolve the set of allowlisted env-var names a given provider's guest
-/// may receive: the shared group plus that kind's own credential
-/// partition.
+/// may receive: shared utilities plus public AWS settings when permitted.
 ///
 /// `None` is the kind-less info/schemas instance, which calls neither
 /// `initialize` nor any credentialed operation and therefore gets the shared
@@ -2413,15 +2376,15 @@ impl RuntimeCapabilities {
 fn env_keys_for_capabilities(capabilities: Option<&RuntimeCapabilities>) -> Vec<&'static str> {
     let mut keys: Vec<&'static str> = SHARED_ENV_ALLOWLIST.to_vec();
     if let Some(capabilities) = capabilities {
-        keys.extend(capabilities.credential_partition());
+        keys.extend(capabilities.environment_variables());
     }
     keys
 }
 
 /// Build a WASI context that only exposes the env vars allowlisted for
-/// `provider_kind` (its credential partition plus the shared group).
+/// runtime capabilities (public AWS settings plus the shared utilities).
 ///
-/// See [`env_keys_for_capabilities`] for the partitioning rule.
+/// Service credentials never enter this environment.
 #[cfg(test)]
 fn build_sandboxed_wasi_ctx(capabilities: Option<&RuntimeCapabilities>) -> WasiCtx {
     build_sandboxed_wasi_ctx_with(capabilities, |key| std::env::var(key).ok())
@@ -2432,20 +2395,9 @@ fn build_sandboxed_wasi_ctx_with(
     capabilities: Option<&RuntimeCapabilities>,
     env_value: impl FnMut(&str) -> Option<String>,
 ) -> WasiCtx {
-    let engine = Engine::default();
-    let inputs = carina_core::provider::ProviderValidationInputs::for_schema("").guest_inventory();
-    let store = carina_core::provider_text::GuestStoreData::new_store(&engine, (), inputs);
-    build_sandboxed_wasi_ctx_for_store(store.data(), capabilities, env_value)
+    build_sandboxed_wasi_ctx_for_capabilities(capabilities, env_value)
 }
 
-struct GuestEnvironmentPartition {
-    public: &'static [&'static str],
-    secret: &'static [&'static str],
-}
-enum GuestEnvironmentValue {
-    Public(String),
-    Secret(GuestCredential),
-}
 fn handoff_credential<T>(
     store: &carina_core::provider_text::GuestStoreData<T>,
     value: &GuestCredential,
@@ -2459,40 +2411,19 @@ fn handoff_credential<T>(
         _ => unreachable!("host credentials are constructed as strings"),
     }
 }
-fn build_sandboxed_wasi_ctx_for_store<T>(
-    store: &carina_core::provider_text::GuestStoreData<T>,
+fn build_sandboxed_wasi_ctx_for_capabilities(
     capabilities: Option<&RuntimeCapabilities>,
     mut env_value: impl FnMut(&str) -> Option<String>,
 ) -> WasiCtx {
     let mut builder = WasiCtxBuilder::new();
     builder.stdout(wasmtime_wasi::p2::pipe::SinkOutputStream);
     builder.stderr(wasmtime_wasi::p2::pipe::SinkOutputStream);
-    let partition = capabilities
-        .map(RuntimeCapabilities::environment_partition)
-        .unwrap_or(GuestEnvironmentPartition {
-            public: &[],
-            secret: &[],
-        });
-    let entries = SHARED_ENV_ALLOWLIST
-        .iter()
-        .chain(partition.public)
-        .map(|key| (*key, false))
-        .chain(partition.secret.iter().map(|key| (*key, true)));
-    for (key, secret) in entries {
+    let public = capabilities
+        .map(RuntimeCapabilities::environment_variables)
+        .unwrap_or(&[]);
+    for key in SHARED_ENV_ALLOWLIST.iter().chain(public) {
         if let Some(value) = env_value(key) {
-            let value = if secret {
-                GuestEnvironmentValue::Secret(guest_credential(value))
-            } else {
-                GuestEnvironmentValue::Public(value)
-            };
-            match value {
-                GuestEnvironmentValue::Public(value) => {
-                    builder.env(key, &value);
-                }
-                GuestEnvironmentValue::Secret(value) => {
-                    builder.env(key, handoff_credential(store, &value));
-                }
-            }
+            builder.env(key, &value);
         }
     }
     builder.build()
@@ -2533,10 +2464,9 @@ async fn create_instance_with_http(
 
 /// Instantiate only the stable provider metadata interface.
 ///
-/// The store is deliberately kind-less: it receives neither AWS nor GitHub
-/// credentials, and its HTTP hook rejects every destination. Linking the same
-/// host imports as the HTTP runtime world lets current and released providers
-/// instantiate without granting metadata calls credentials or network access.
+/// The store is deliberately kind-less: it receives no runtime credentials, and its HTTP hook rejects every destination. Linking the same
+/// host imports as the HTTP runtime world lets current providers instantiate
+/// without granting metadata calls credentials or network access.
 #[cfg(any(test, feature = "test-utils"))]
 async fn create_schema_only_bindings(
     engine: &Engine,

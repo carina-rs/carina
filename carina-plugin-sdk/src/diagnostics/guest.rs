@@ -182,7 +182,7 @@ pub(super) fn register(material: wire::ProtectedMaterial) -> Result<(), wire::Re
             secret_access_key,
             session_token,
         }),
-        wire::ProtectedMaterial::GithubToken(token) => protection::Material::GithubToken(token),
+        wire::ProtectedMaterial::Secret(token) => protection::Material::Secret(token),
     };
     protection::register(&material).map_err(|error| match error {
         protection::RegistrationError::LimitExceeded => wire::RegistrationError::LimitExceeded,

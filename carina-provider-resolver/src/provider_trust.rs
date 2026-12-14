@@ -13,7 +13,6 @@ const CARINA_RS_GITHUB_ORG_ID: &str = "260157389";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderTrustClass {
     Aws,
-    GitHub,
     Untrusted,
 }
 
@@ -53,7 +52,6 @@ impl ProviderTrust {
             class,
             name_requirement: match class {
                 ProviderTrustClass::Aws => ProviderNameRequirement::AwsFamily,
-                ProviderTrustClass::GitHub => ProviderNameRequirement::Exact("github"),
                 ProviderTrustClass::Untrusted => ProviderNameRequirement::Any,
             },
             carina_rs_signed: false,
@@ -95,10 +93,9 @@ fn remote_trust_shape(
             ProviderTrustClass::Aws,
             ProviderNameRequirement::Exact("awscc"),
         )),
-        "github.com/carina-rs/carina-provider-github" | "carina-rs/github" => Some((
-            ProviderTrustClass::GitHub,
-            ProviderNameRequirement::Exact("github"),
-        )),
+        "github.com/carina-rs/carina-provider-github" | "carina-rs/github" => {
+            Some((ProviderTrustClass::Untrusted, ProviderNameRequirement::Any))
+        }
         _ => None,
     }
 }
@@ -517,13 +514,14 @@ mod tests {
     }
 
     #[test]
-    fn official_github_provider_source_is_trusted_as_github() {
+    fn official_github_provider_source_has_generic_runtime_trust() {
         for source in [
             "github.com/carina-rs/carina-provider-github",
             "carina-rs/github",
         ] {
             let trust = classify_verified_remote(&source_key(source), None).unwrap();
-            assert_eq!(trust.class(), ProviderTrustClass::GitHub);
+            assert_eq!(trust.class(), ProviderTrustClass::Untrusted);
+            assert!(trust.is_carina_rs_signed());
         }
     }
 
@@ -625,5 +623,21 @@ mod tests {
             "carina-rs/aws".parse::<ProviderSource>().unwrap(),
             ProviderSource::Remote(RemoteSource::Registry(_))
         ));
+    }
+    #[test]
+    fn signed_github_source_has_generic_runtime_and_signed_consent() {
+        for source in [
+            "github.com/carina-rs/carina-provider-github",
+            "carina-rs/github",
+        ] {
+            let trust = classify_verified_remote(
+                &source_key(source),
+                Some(&current_signer(CARINA_RS_GITHUB_ORG_ID)),
+            )
+            .unwrap();
+            assert_eq!(trust.class(), ProviderTrustClass::Untrusted);
+            assert!(trust.is_carina_rs_signed());
+            assert_eq!(trust.name_requirement, ProviderNameRequirement::Any);
+        }
     }
 }

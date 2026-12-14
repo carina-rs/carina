@@ -38,6 +38,7 @@ carina-provider-mock = { path = "../carina-provider-mock" }
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+http = "1"
 aws-credential-types = "1"
 aws-smithy-runtime-api = { version = "1", features = ["client", "http-1x", "test-util"] }
 futures = "0.3"
