@@ -38,7 +38,7 @@ const VERSION: &str = env!("CARINA_VERSION_STRING");
 #[command(version = VERSION)]
 #[command(about = "A functional infrastructure management tool", long_about = None)]
 struct Cli {
-    /// Trust a local provider component as aws or github for this process
+    /// Trust a local provider component as aws for this process
     #[arg(
         long,
         global = true,
@@ -1377,13 +1377,13 @@ mod error_format_tests {
             "--trust-local-provider",
             "/tmp/aws.wasm=aws",
             "--trust-local-provider",
-            "/tmp/github.wasm=github",
+            "/tmp/awscc.wasm=aws",
         ])
         .unwrap();
 
         assert_eq!(
             cli.trust_local_provider,
-            ["/tmp/aws.wasm=aws", "/tmp/github.wasm=github"]
+            ["/tmp/aws.wasm=aws", "/tmp/awscc.wasm=aws"]
         );
     }
 

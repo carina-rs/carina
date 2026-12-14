@@ -11,7 +11,7 @@ snapshots. Carina v0.13.1 speaks protocol **24**, with minimum provider protocol
 
 | Protocol version | Minimum provider protocol | Change |
 |------------------|---------------------------|--------|
-| 29 | 29 | Required configuration type/secrecy records; protected explicit environment values and SecretEnv saved-plan markers. |
+| 29 | 29 | Required configuration type/secrecy records; protected explicit environment values and SecretEnv saved-plan markers. Requires WIT `carina:provider@0.4.0`; WIT 0.3.0 components are rejected. |
 | 28 | 28 | WIT 0.3.0 required exclusive provider error retryability; removed the redundant reference-error variant. |
 | 27 | 27 | Required separate String/Int identity and member records, strict layer decoding and reusable within-provider identities. |
 | 26 | 26 | Required typed input-rule conditions, Struct-local rules, and CreateOnly authoring previews; fingerprint encoding v13. |
@@ -56,9 +56,21 @@ authority to read an environment variable. Destroy, state refresh and bucket
 deletion use the same protected resolution. Provider configuration stays out
 of human plan displays and state documents.
 
-Protocol 28 providers must rebuild. WIT remains `carina:provider@0.3.0`, the
-provider lock uses version 6, and state remains version 22. AWS credentials
-and existing guest registration APIs are unchanged.
+Protocol 28 providers must rebuild. The current WIT package is
+`carina:provider@0.4.0`; older packages are rejected before guest execution.
+WIT 0.4.0 replaces `github-token(string)` with generic `secret(string)`.
+The SDK exposes `SecretMaterial`, `register_secret`, and opaque `RegisteredSecret`
+handles. Only acknowledged registration can authorize a `RegisteredRequest`,
+using `authorize_bearer` or `authorize_header` for a raw API-key header.
+Registration remains available for provider-created secrets and is idempotent
+when the host has already inventoried a configuration secret.
+
+There is no GitHub runtime trust class or credential environment partition.
+New services receive credentials through protected config and optional consented
+defaults. Verified official carina-rs sources retain signed egress and credential
+consent without a prompt. AWS material, worlds, credential imports and egress
+restrictions are unchanged. Protocol remains 29, provider lock 6, saved-plan 54
+and state 22.
 
 ## Declared credential defaults
 

@@ -1,5 +1,43 @@
 //! Distinct diagnostic API rejection probes; positive controls live beside each API.
 //!
+//! cannot_construct_or_serialize_registered_secret:
+//! ```compile_fail,E0451
+//! use carina_plugin_sdk::protected_material::RegisteredSecret;
+//! fn forge(diagnostics: carina_plugin_sdk::ProviderDiagnostics) {
+//!     let _ = RegisteredSecret { secret: "unregistered".into(), diagnostics };
+//! }
+//! ```
+//! ```compile_fail,E0277
+//! use carina_plugin_sdk::protected_material::RegisteredSecret;
+//! fn serialize(value: RegisteredSecret) { let _ = serde_json::to_string(&value); }
+//! ```
+//! registered_secret_has_no_plaintext_display:
+//! ```compile_fail,E0277
+//! use carina_plugin_sdk::protected_material::RegisteredSecret;
+//! fn expose(value: RegisteredSecret) { let _ = format!("{value}"); }
+//! ```
+//! registered_request_requires_acknowledged_material:
+//! ```compile_fail,E0599
+//! use carina_plugin_sdk::protected_material::SecretMaterial;
+//! let material = SecretMaterial::new("unregistered".into());
+//! let _ = material.authorize_bearer(http::Request::new(Vec::new()));
+//! ```
+//! ```compile_fail,E0451
+//! use carina_plugin_sdk::protected_material::RegisteredRequest;
+//! let _ = RegisteredRequest { request: http::Request::new(Vec::new()) };
+//! ```
+//! Positive controls use the acknowledged bearer and raw-header APIs:
+//! ```
+//! use carina_core::provider::ProviderValidationInputs;
+//! use carina_plugin_sdk::{ProviderDiagnostics, protected_material::{SecretMaterial, RegisteredRequest}};
+//! let inputs = ProviderValidationInputs::for_schema("acme");
+//! let diagnostics = ProviderDiagnostics::for_validation(&inputs);
+//! let secret = diagnostics.register_secret(SecretMaterial::new("secret-canary".into())).unwrap();
+//! let _: RegisteredRequest = secret.authorize_bearer(http::Request::new(Vec::new())).unwrap();
+//! let _: RegisteredRequest = secret.authorize_header(http::Request::new(Vec::new()), "x-api-key").unwrap();
+//! assert!(!format!("{secret:?}").contains("secret-canary"));
+//! ```
+//!
 //! ```compile_fail,E0308
 //! use carina_plugin_sdk::{ProviderDiagnostics, ProviderEvent, EventLevel};
 //! use carina_core::provider::ProviderError;
@@ -87,8 +125,8 @@
 //! ```
 //!
 //! ```compile_fail,E0277
-//! use carina_plugin_sdk::protected_material::RegisteredGithubToken;
-//! fn reject(value: RegisteredGithubToken) { let _ = serde_json::to_string(&value); }
+//! use carina_plugin_sdk::protected_material::RegisteredSecret;
+//! fn reject(value: RegisteredSecret) { let _ = serde_json::to_string(&value); }
 //! ```
 //!
 //! ```compile_fail,E0599

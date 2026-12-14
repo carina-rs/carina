@@ -1699,37 +1699,36 @@ async fn non_aws_kinds_never_provision_and_cannot_instantiate_an_aws_world() {
         calls: Arc::clone(&calls),
     };
 
-    for class in [ProviderTrustClass::GitHub, ProviderTrustClass::Untrusted] {
-        let cache = tempfile::tempdir().expect("create non-AWS cache tempdir");
-        let load = mock_http_aws_load_with_class(&wasm_bytes, class);
-        let locked_egress = explicit_test_egress(&load, cache.path());
-        let result = WasmProviderFactory::from_bytes_with_cache_dir_and_egress(
-            load,
-            &compiled_cache_dir(cache.path()),
-            locked_egress.as_ref(),
-            &aws,
-            &mut carina_plugin_host::WasmLoadNoticeSink::new(move |_| {}),
-        )
-        .await;
-        let error = match result {
-            Ok(_) => panic!("a non-AWS runtime must reject the AWS credential import"),
-            Err(error) => error,
-        };
+    let class = ProviderTrustClass::Untrusted;
+    let cache = tempfile::tempdir().expect("create non-AWS cache tempdir");
+    let load = mock_http_aws_load_with_class(&wasm_bytes, class);
+    let locked_egress = explicit_test_egress(&load, cache.path());
+    let result = WasmProviderFactory::from_bytes_with_cache_dir_and_egress(
+        load,
+        &compiled_cache_dir(cache.path()),
+        locked_egress.as_ref(),
+        &aws,
+        &mut carina_plugin_host::WasmLoadNoticeSink::new(move |_| {}),
+    )
+    .await;
+    let error = match result {
+        Ok(_) => panic!("a non-AWS runtime must reject the AWS credential import"),
+        Err(error) => error,
+    };
 
-        assert!(matches!(
-            error,
-            WasmProviderLoadError::AwsCredentialsRequired
-        ));
-        assert_eq!(
-            error.to_string(),
-            "this provider requires AWS credentials, which only an AWS-kind provider can receive"
-        );
-    }
+    assert!(matches!(
+        error,
+        WasmProviderLoadError::AwsCredentialsRequired
+    ));
+    assert_eq!(
+        error.to_string(),
+        "this provider requires AWS credentials, which only an AWS-kind provider can receive"
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn aws_credential_import_returns_the_sources_credentials() {
+async fn aws_capabilities_and_credential_import_are_unchanged() {
     let path = skip_if_no_aws_http_wasm!();
     let source = Arc::new(FixedAwsCredentialSource(Ok(AwsCredentials::new(
         "AKIAFROMHOST",
@@ -1997,7 +1996,6 @@ async fn provider_kinds_do_not_inherit_amazonaws_egress() {
     let aws_path = skip_if_no_aws_http_wasm!();
     for (class, path, provider_name) in [
         (ProviderTrustClass::Aws, aws_path.as_path(), "aws"),
-        (ProviderTrustClass::GitHub, http_path.as_path(), "mock_http"),
         (
             ProviderTrustClass::Untrusted,
             http_path.as_path(),

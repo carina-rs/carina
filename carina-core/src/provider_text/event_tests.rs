@@ -208,7 +208,7 @@ fn closed_context_registration_does_not_consume_inventory_budget() {
     drop(session);
     for _ in 0..2000 {
         assert_eq!(
-            channel.register_protected(ProtectedMaterial::GithubToken("closed-token".into())),
+            channel.register_protected(ProtectedMaterial::Secret("closed-token".into())),
             Err(RegistrationError::ClosedContext)
         );
     }
@@ -216,7 +216,7 @@ fn closed_context_registration_does_not_consume_inventory_budget() {
     let next = ProviderPlan::state_only().test_session("next", None, None);
     next.diagnostics()
         .inherit_host(&channel)
-        .register_protected(ProtectedMaterial::GithubToken("fresh".repeat(50_000)))
+        .register_protected(ProtectedMaterial::Secret("fresh".repeat(50_000)))
         .unwrap();
 }
 
@@ -295,7 +295,7 @@ fn guest_registration_covers_events_returned_errors_and_old_generations() {
     for token in ["guest-token-first", "guest-token-refresh"] {
         session
             .diagnostics()
-            .register_protected(ProtectedMaterial::GithubToken(token.into()))
+            .register_protected(ProtectedMaterial::Secret(token.into()))
             .unwrap();
     }
     let error = ProviderError::internal(ProviderText::new(
@@ -596,7 +596,7 @@ fn public_value_leaves_and_keys_use_the_session_redactor() {
     let (session, events, id) = value_session(false);
     session
         .diagnostics()
-        .register_protected(ProtectedMaterial::GithubToken("leaf-canary".into()))
+        .register_protected(ProtectedMaterial::Secret("leaf-canary".into()))
         .unwrap();
     let candidate = carina_provider_protocol::types::Value::String("ordinary leaf-canary".into());
     session.diagnostics().emit(ProviderEvent::value(

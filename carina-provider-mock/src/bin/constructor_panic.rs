@@ -12,11 +12,9 @@ mod fixture {
     impl Default for ConstructorPanic {
         fn default() -> Self {
             ProviderDiagnostics::guest()
-                .register_github_token(
-                    carina_plugin_sdk::protected_material::GithubTokenMaterial::new(
-                        "constructor-secret-canary".into(),
-                    ),
-                )
+                .register_secret(carina_plugin_sdk::protected_material::SecretMaterial::new(
+                    "constructor-secret-canary".into(),
+                ))
                 .expect("constructor credential registration must succeed");
             panic!("constructor keeps context constructor-secret-canary");
         }

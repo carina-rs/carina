@@ -604,3 +604,26 @@ fn assert_lsp_load_error(fixture: &Fixture, expected: &str) {
         assert!(errors["acme"].contains(expected), "{errors:?}");
     });
 }
+
+#[test]
+fn generic_registration_preserves_config_masking_and_default_consent() {
+    let fixture = Fixture::new("defaults", true);
+    fixture.init();
+    std::fs::write(
+        fixture.file("providers.crn"),
+        "provider acme { source = \"file://acme.wasm\" region = \"register_secret\" }\n",
+    )
+    .unwrap();
+    let lock_before = fixture.lock();
+    let output = fixture.run(&["apply", ".", "--auto-approve"], &[("ACME_TOKEN", TOKEN)]);
+    success(&output);
+    let text = text(&output);
+    assert!(!text.contains(TOKEN), "{text}");
+    assert!(text.contains("registered config secret=(secret)"), "{text}");
+    assert_eq!(fixture.lock(), lock_before);
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.file("carina.state.json")).unwrap()).unwrap();
+    let attributes = &state["resources"][0]["current"]["attributes"];
+    assert_eq!(attributes["received"], serde_json::json!(true));
+    assert_eq!(attributes["guest_env_absent"], serde_json::json!(true));
+}

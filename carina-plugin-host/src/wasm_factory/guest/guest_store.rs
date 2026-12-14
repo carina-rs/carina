@@ -208,7 +208,7 @@ impl GuestStore {
         };
         let mut store = GuestStoreData::new_store(engine, host_state, inputs);
         let wasi_ctx =
-            super::build_sandboxed_wasi_ctx_for_store(store.data(), capabilities.as_ref(), |key| {
+            super::build_sandboxed_wasi_ctx_for_capabilities(capabilities.as_ref(), |key| {
                 std::env::var(key).ok()
             });
         store.data_mut().wasi_ctx = wasi_ctx;

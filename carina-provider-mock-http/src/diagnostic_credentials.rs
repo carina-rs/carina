@@ -1,7 +1,7 @@
 //! Guest-derived credential diagnostics, using the paired AWS setup.
 use carina_plugin_sdk::core::provider_text::{ProviderDiagnostic, ProviderText};
 use carina_plugin_sdk::protected_material::{
-    AwsSessionFuture, AwsSessionMaterial, AwsSessionSource, GithubTokenMaterial,
+    AwsSessionFuture, AwsSessionMaterial, AwsSessionSource, SecretMaterial,
 };
 use carina_plugin_sdk::types::{ProviderError, ProviderErrorKind, ReadOutcome, ResourceId};
 use carina_plugin_sdk::{EventLevel, ProviderDiagnostics, ProviderEvent};
@@ -40,12 +40,12 @@ pub(crate) fn read(id: &ResourceId, mode: &str) -> Result<Option<ReadOutcome>, P
         futures::executor::block_on(credentials.as_ref().provide_credentials())
             .map_err(|error| ProviderError::from_diagnostic(ProviderErrorKind::Internal, error))?;
         diagnostics
-            .register_github_token(GithubTokenMaterial::new("guest-github-canary".into()))
+            .register_secret(SecretMaterial::new("guest-secret-canary".into()))
             .map_err(|error| ProviderError::from_diagnostic(ProviderErrorKind::Internal, error))?;
     }
     if mode != "__mock_diag_register_only__" {
         let diagnostic = ProviderDiagnostic::message(ProviderText::new(
-            "ordinary registered context guest-access-canary guest-key-canary guest-token-canary guest-github-canary",
+            "ordinary registered context guest-access-canary guest-key-canary guest-token-canary guest-secret-canary",
         ));
         diagnostics.emit(ProviderEvent::diagnostic(
             EventLevel::Warn,

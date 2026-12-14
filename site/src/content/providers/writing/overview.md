@@ -143,13 +143,12 @@ A provider runs with no filesystem access. It sees only these environment variab
 
 - `HOME` and `RUST_LOG`, for every provider.
 - `AWS_REGION`, `AWS_DEFAULT_REGION`, and `AWS_ENDPOINT_URL`, only for an AWS-kind provider. AWS credential variables are never passed; the AWS world receives credentials through its typed import.
-- `GITHUB_TOKEN`, only when the same user-owned record exists for the exact `carina-rs/github` artifact (including its official GitHub source), or for a matching local build explicitly granted the `github` kind.
 
 Guest stdout and stderr are discarded. Use the SDK's typed `ProviderDiagnostics` channel for warnings and other diagnostics. `CARINA_WASI_HTTP_TRACE=1` is a host-only option: it enables redacted typed HTTP traces in host output and is never forwarded to the guest.
 
 For a remote provider, the host hashes the bytes being loaded and looks for that SHA-256 and canonical source in a user-owned record under `~/.carina/trust/`. It then applies the fixed official-source allow-list. Registry records are written only after the registry signature verifies, and a signer recorded for the source must belong to `carina-rs`. A `carina-providers.lock` file or `.carina/` directory shipped in a repository cannot create this record and does not grant credentials. This also applies in CI: restoring `.carina/` without the trust directory makes official providers fail before their WebAssembly code runs, so the job must run `carina init` or persist the trust directory (`CARINA_TRUST_RECORD_DIR` can relocate it). An absent, unreadable, malformed, or non-`carina-rs` record produces an error that tells the user to run `carina init`.
 
-A local `file://` build receives no credential partition unless its canonical source path is granted with `--trust-local-provider <PATH=KIND>` or `CARINA_TRUST_LOCAL_PROVIDER`; Carina checks that the bytes being loaded still match that source file. A stale entry in `CARINA_TRUST_LOCAL_PROVIDER` makes provider-loading commands fail until it is fixed or removed. Declare ordinary settings as attributes of the `provider` block. Provider configuration must use public expressions; `secret()` and `decrypt()` are validation errors there. Credentials use the host credential interface described above. For sensitive resource inputs, users write `secret(env('NAME'))` directly at the resource attribute or a literal map/struct field along its literal path; see the [security function reference](/reference/dsl/built-in-functions/#secret).
+A local `file://` AWS build receives no AWS credential import unless its canonical source path is granted with `--trust-local-provider <PATH=aws>` or `CARINA_TRUST_LOCAL_PROVIDER`; Carina checks that the bytes being loaded still match that source file. A stale entry in `CARINA_TRUST_LOCAL_PROVIDER` makes provider-loading commands fail until it is fixed or removed. Declare ordinary settings as Public attributes of the `provider` block. Declare service credentials as Secret attributes, supplied by direct `env("NAME")` or consented defaults. The host masks config secrets before callbacks; they never enter the guest environment. `secret()` and `decrypt()` remain validation errors in provider configuration. AWS credentials use the typed host import described above. For sensitive resource inputs, users write `secret(env('NAME'))` directly at the resource attribute or a literal map/struct field along its literal path; see the [security function reference](/reference/dsl/built-in-functions/#secret).
 
 Cloud metadata addresses are withheld from every provider kind. The host may use ECS or EC2 metadata as part of its own AWS SDK credential chain, but those endpoints and credentials are never exposed through guest networking or environment variables.
 
@@ -183,3 +182,13 @@ Declare `api_token` Secret in the configuration schema. The SDK embeds a version
 bytes without guest execution and records source/declaration consent in lock 6.
 Adding, removing or reordering candidates requires renewed consent. Credential
 consent is independent of egress; see [init](/reference/cli/init/#provider-credential-consent).
+
+## Generic secret registration
+
+The current SDK uses WIT `carina:provider@0.4.0` and protocol 29. Register a secret
+with `ProviderDiagnostics::register_secret(SecretMaterial::new(value))` to obtain
+an opaque `RegisteredSecret`. Its `authorize_bearer` and `authorize_header` methods
+create `RegisteredRequest` values for the buffered WASI HTTP transport. Registration
+is required for provider-created secrets and harmless for config secrets already
+masked by the host. No service-specific trust class or environment allowlist is
+needed; verified official sources retain signed consent without a prompt.

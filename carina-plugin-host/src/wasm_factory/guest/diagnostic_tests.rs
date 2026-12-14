@@ -3,6 +3,46 @@ use carina_core::test_utils::provider_text::captured_session;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
+#[test]
+fn wit_package_is_0_4_0() {
+    assert!(
+        include_str!("../../../../carina-plugin-wit/wit/world.wit")
+            .starts_with("package carina:provider@0.4.0;")
+    );
+}
+
+#[test]
+fn protected_material_is_generic_secret() {
+    let wit = include_str!("../../../../carina-plugin-wit/wit/diagnostics.wit");
+    assert!(wit.contains("secret(string)"));
+    assert!(!wit.contains("github-token"));
+}
+
+#[test]
+fn guest_registration_remains_available() {
+    let wit = include_str!("../../../../carina-plugin-wit/wit/diagnostics.wit");
+    assert!(wit.contains("register: func(input: material) -> result<_, registration-error>"));
+}
+
+#[test]
+fn aws_world_contract_is_preserved() {
+    let wit = include_str!("../../../../carina-plugin-wit/wit/world.wit");
+    let aws = wit.split("world carina-provider-aws {").nth(1).unwrap();
+    for import in [
+        "diagnostics",
+        "protected-material",
+        "wasi:http/outgoing-handler@0.2.6",
+        "aws-credentials",
+    ] {
+        assert!(aws.contains(&format!("import {import};")));
+    }
+    assert!(
+        wit.contains(
+            "current-credentials: func() -> result<aws-credentials, aws-credential-error>"
+        )
+    );
+}
+
 pub(super) fn diagnostic_store(engine: &Engine) -> GuestStore {
     let identity = ProviderLoadIdentity::for_test("mock", ProviderTrustClass::Untrusted);
     GuestStore::new(
@@ -374,12 +414,7 @@ fn raw_wasi_stdout_and_stderr_have_no_outward_sink_at_any_lifecycle_stage() {
     for stage in ["metadata", "initialization", "runtime", "teardown"] {
         let capture = Capture::default();
         let host_output = guest_stderr::HostOutput::new(capture.clone());
-        let engine = Engine::default();
-        let inventory = carina_core::provider::ProviderPlan::state_only()
-            .test_session("raw-test", None, None)
-            .guest_inventory();
-        let owner = carina_core::provider_text::GuestStoreData::new_store(&engine, (), inventory);
-        let mut wasi = build_sandboxed_wasi_ctx_for_store(owner.data(), None, |_key| None);
+        let mut wasi = build_sandboxed_wasi_ctx_for_capabilities(None, |_key| None);
         let mut table = wasmtime::component::ResourceTable::new();
         let mut cli = WasiCliCtxView {
             ctx: wasi.cli(),
@@ -471,7 +506,7 @@ fn masked_http_fields_still_consume_the_input_size_budget() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_wit_package_is_rejected_explicitly_before_current_world_binding() {
     let engine = Engine::new(&build_engine_config()).unwrap();
-    for version in ["0.1.0", "0.2.0"] {
+    for version in ["0.1.0", "0.2.0", "0.3.0"] {
         let component = Component::new(
             &engine,
             format!(
@@ -495,7 +530,7 @@ async fn legacy_wit_package_is_rejected_explicitly_before_current_world_binding(
         .await;
         match result {
             Err(WasmBindingCreationError::ProtocolVersion(message)) => {
-                assert!(message.as_str().contains("0.3.0"))
+                assert!(message.as_str().contains("0.4.0"))
             }
             _ => panic!("old WIT must be a typed protocol incompatibility"),
         }
@@ -526,7 +561,7 @@ async fn legacy_aws_import_is_rejected_before_linking() {
         Err(WasmBindingCreationError::ProtocolVersion(message)) => {
             let text = message.as_str();
             assert!(text.contains("carina:provider@0.1.0"), "{text}");
-            assert!(text.contains("carina:provider@0.3.0"), "{text}");
+            assert!(text.contains("carina:provider@0.4.0"), "{text}");
             assert!(
                 text.contains(&format!(
                     "protocol {}",
@@ -544,7 +579,7 @@ async fn legacy_aws_import_is_rejected_before_linking() {
 #[tokio::test]
 async fn legacy_start_executes_zero_guest_code() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    for version in ["0.1.0", "0.2.0"] {
+    for version in ["0.1.0", "0.2.0", "0.3.0"] {
         let engine = Engine::new(&build_engine_config()).unwrap();
         let component = Component::new(
             &engine,
@@ -592,7 +627,7 @@ async fn legacy_start_executes_zero_guest_code() {
                         .as_str()
                         .contains(&format!("carina:provider@{version}"))
                 );
-                assert!(message.as_str().contains("carina:provider@0.3.0"));
+                assert!(message.as_str().contains("carina:provider@0.4.0"));
                 assert!(message.as_str().contains(&format!(
                     "protocol {}",
                     carina_provider_protocol::PROTOCOL_VERSION
@@ -620,7 +655,7 @@ async fn assert_wit_remediation(version: &str, remedy: &str) {
                 text.contains(&format!("carina:provider@{version}")),
                 "{text}"
             );
-            assert!(text.contains("carina:provider@0.3.0"), "{text}");
+            assert!(text.contains("carina:provider@0.4.0"), "{text}");
             assert!(
                 text.contains(&format!(
                     "protocol {}",
@@ -636,7 +671,7 @@ async fn assert_wit_remediation(version: &str, remedy: &str) {
 
 #[tokio::test]
 async fn older_wit_package_explains_provider_rebuild_before_linking() {
-    for version in ["0.1.0", "0.2.0"] {
+    for version in ["0.1.0", "0.2.0", "0.3.0"] {
         assert_wit_remediation(
             version,
             "rebuild the provider against the current carina protocol",
@@ -646,5 +681,21 @@ async fn older_wit_package_explains_provider_rebuild_before_linking() {
 }
 #[tokio::test]
 async fn newer_wit_package_explains_host_upgrade_before_linking() {
-    assert_wit_remediation("0.4.0", "upgrade Carina").await;
+    assert_wit_remediation("0.5.0", "upgrade Carina").await;
+}
+
+#[test]
+fn generic_config_secret_needs_no_trust_class_or_guest_env() {
+    let capabilities = RuntimeCapabilities::Untrusted;
+    let mut requested = Vec::new();
+    let _ctx = build_sandboxed_wasi_ctx_for_capabilities(Some(&capabilities), |key| {
+        requested.push(key.to_owned());
+        Some("host-env-canary".into())
+    });
+    assert_eq!(requested, ["HOME", "RUST_LOG"]);
+    assert!(!env_keys_for_capabilities(Some(&capabilities)).contains(&"GITHUB_TOKEN"));
+    assert_eq!(
+        capabilities.private_address_policy(),
+        PrivateAddressPolicy::Deny
+    );
 }

@@ -160,7 +160,7 @@ async fn guest_derived_credentials_are_redacted_in_the_registering_call() {
         "guest-access-canary",
         "guest-key-canary",
         "guest-token-canary",
-        "guest-github-canary",
+        "guest-secret-canary",
     ] {
         assert!(!text.contains(secret), "leaked {secret}: {text}");
     }
@@ -185,7 +185,7 @@ async fn guest_derived_credentials_are_redacted_in_the_next_export() {
         "guest-access-canary",
         "guest-key-canary",
         "guest-token-canary",
-        "guest-github-canary",
+        "guest-secret-canary",
     ] {
         assert!(!text.contains(secret), "leaked {secret}: {text}");
     }
