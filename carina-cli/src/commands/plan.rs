@@ -6500,6 +6500,7 @@ pub(crate) fn seed_cycle_guard(base_dir: &ResolvedPath) -> HashSet<CanonicalPath
 pub(crate) struct ResolvedProviderInputs<C = ResolvedProviderConfigs> {
     configs: C,
     remote_bindings: AdmittedRemoteBindings,
+    preread: crate::wiring::PreparedProviderSecrets,
 }
 
 pub(crate) type ReadOnlyProviderInputs =
@@ -6511,6 +6512,10 @@ impl<C> ResolvedProviderInputs<C> {
     }
     pub(crate) fn remote_bindings(&self) -> &AdmittedRemoteBindings {
         &self.remote_bindings
+    }
+
+    pub(crate) fn preread(&self) -> &crate::wiring::PreparedProviderSecrets {
+        &self.preread
     }
 
     pub(crate) fn into_parts(self) -> (C, AdmittedRemoteBindings) {
@@ -6574,7 +6579,7 @@ pub(crate) async fn load_and_resolve_provider_configs<
                     parsed,
                     &remote_bindings,
                     session,
-                    &preread,
+                    preread.as_preread(),
                 )
                 .map_err(provider_config_resolution_error)?;
                 carina_core::resolver::resolve_loaded_inputs(parsed, &remote_bindings, session)
@@ -6582,6 +6587,7 @@ pub(crate) async fn load_and_resolve_provider_configs<
                 Ok(ResolvedProviderInputs {
                     configs,
                     remote_bindings,
+                    preread,
                 })
             },
         )
@@ -6624,12 +6630,13 @@ pub(crate) async fn load_and_resolve_read_only_provider_configs<E>(
                     parsed,
                     &remote_bindings,
                     session,
-                    &preread,
+                    preread.as_preread(),
                 )
                 .map_err(provider_config_resolution_error)?;
                 Ok(ResolvedProviderInputs {
                     configs,
                     remote_bindings,
+                    preread,
                 })
             },
         )

@@ -178,8 +178,11 @@ consent = "explicit"
 attributes = { api_token = ["ACME_TOKEN", "ACME_TOKEN_FALLBACK"] }
 ```
 
-Adding, removing or reordering candidates requires renewed consent; init displays
-the previous and current names. An unchanged declaration reuses consent. When two
+Adding, removing or reordering candidates in a nonempty declaration requires renewed
+consent; init displays the previous and current names. When the declaration becomes
+empty, init displays the removed names and removes the credential record without
+prompting, including in non-interactive runs. Runtime commands reject a stale record
+until init updates the lock. An unchanged declaration reuses consent. When two
 sources name the same variable, init adds `(also read by SOURCE)` and still requires
 each source's consent. Named instances share their source's consent, while an authored
 `env("NAME")` selects its own variable without additional consent.

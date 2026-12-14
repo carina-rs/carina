@@ -1,6 +1,9 @@
+#[path = "support/credential_defaults.rs"]
+mod credential_defaults_fixture;
 #[path = "support/provider_secrets.rs"]
 mod fixture;
 use carina_core::paths::ResolvedPath;
+use fixture::command_output;
 use fixture::*;
 
 #[path = "../../carina-core/tests/support/provider_secrets.rs"]
@@ -606,4 +609,24 @@ fn required_default_validation_never_reads_environment_or_passes_secret_to_valid
             assert!(errors.is_empty(), "{}", cli.json);
         }
     }
+
+    // Exercise the actual guest with populated child environment values too.
+    // The fixture emits "validate_config saw ..." whenever a secret is passed.
+    let fixture = crate::credential_defaults_fixture::Fixture::new("defaults", true);
+    fixture.init();
+    let output = fixture.run(
+        &["validate", ".", "--json"],
+        &[
+            ("ACME_TOKEN", TOKEN),
+            ("OPT_TOKEN", "private-validation-optional-token"),
+        ],
+    );
+    crate::credential_defaults_fixture::success(&output);
+    let output = crate::credential_defaults_fixture::text(&output);
+    assert!(!output.contains(TOKEN), "{output}");
+    assert!(
+        !output.contains("private-validation-optional-token"),
+        "{output}"
+    );
+    assert!(!output.contains("validate_config saw"), "{output}");
 }

@@ -33,16 +33,33 @@ fn check(expression: &str, prelude: &str, expected: &str) {
 const FORM: &str = "[provider-secret-form] api_token is a secret attribute of provider acme; write env(\"NAME\") directly.";
 
 fn default_context() -> ProviderContext {
-    context().with_credential_defaults(
-        "acme",
-        std::collections::BTreeMap::from([
-            (
-                "api_token".into(),
-                vec!["ACME_TOKEN".into(), "ACME_TOKEN_FALLBACK".into()],
-            ),
-            ("opt_token".into(), vec!["OPT_TOKEN".into()]),
-        ]),
-    )
+    context()
+        .with_credential_defaults(
+            "acme",
+            std::collections::BTreeMap::from([
+                (
+                    "api_token".into(),
+                    vec!["ACME_TOKEN".into(), "ACME_TOKEN_FALLBACK".into()],
+                ),
+                ("opt_token".into(), vec!["OPT_TOKEN".into()]),
+            ]),
+        )
+        .unwrap()
+}
+
+#[test]
+fn unregistered_credential_defaults_do_not_panic() {
+    let result = ProviderContext::new(crate::EnvironmentSnapshot::empty())
+        .with_credential_defaults("unregistered", std::collections::BTreeMap::new());
+    let Err(error) = result else {
+        panic!("defaults for an unregistered provider must return a typed error");
+    };
+    assert_eq!(
+        error,
+        crate::parser::CredentialDefaultsError::UnregisteredProvider {
+            provider: "unregistered".into(),
+        }
+    );
 }
 
 #[test]
@@ -59,10 +76,12 @@ fn required_secret_with_declared_default_is_not_missing() {
 
 #[test]
 fn secret_form_suggestion_includes_declared_default() {
-    let context = default_context().with_credential_defaults(
-        "acme",
-        std::collections::BTreeMap::from([("api_token".into(), vec!["ACME_TOKEN".into()])]),
-    );
+    let context = default_context()
+        .with_credential_defaults(
+            "acme",
+            std::collections::BTreeMap::from([("api_token".into(), vec!["ACME_TOKEN".into()])]),
+        )
+        .unwrap();
     let error = parse_file_and_resolve(
         "provider acme { api_token = \"lit-tok\" }",
         std::path::Path::new("providers.crn"),

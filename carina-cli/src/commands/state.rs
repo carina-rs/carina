@@ -1965,6 +1965,7 @@ pub(crate) async fn run_state_refresh_locked(
                 orphans: &desired_orphans,
                 data_source_values: &data_source_values,
                 remote_bindings: provider_inputs.remote_bindings(),
+                preread: provider_inputs.preread(),
                 refresh_phase: &refresh_phase,
                 saved_dependencies: &saved_dep_bindings,
             };
@@ -3660,7 +3661,8 @@ mod tests {
                         ),
                         ("opt_token".into(), vec!["OPT_TOKEN".into()]),
                     ]),
-                );
+                )
+                .unwrap();
                 let root = carina_core::paths::ResolvedPath::new(directory.path()).unwrap();
                 let schemas = carina_core::schema::SchemaRegistry::new();
                 let loaded = load_configuration_with_config(&root, &context, &schemas).unwrap();

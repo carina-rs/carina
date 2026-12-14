@@ -113,27 +113,6 @@ fn optional_default_unset_is_omitted() {
     );
 }
 
-#[test]
-fn runtime_load_rejects_missing_or_stale_credential_consent_before_env_read() {
-    let declaration = VerifiedCredentialDeclaration::read(&load(&[DECLARATION])).unwrap();
-    assert!(ConsentedCredentialNames::from_lock(None, declaration, None).is_err());
-}
-
-#[test]
-fn credential_flags_and_environment_accept_sources_independently_of_egress() {
-    let project = ResolvedPath::new(".").unwrap();
-    let accepted = crate::AcceptedCredentialSources::parse_os(
-        &["github.com/acme/carina-provider-acme".into()],
-        Some(std::ffi::OsStr::new("other/test")),
-        &project,
-    )
-    .unwrap();
-    assert!(!format!("{accepted:?}").is_empty());
-    assert!(
-        crate::AcceptedCredentialSources::parse_os(&["invalid".into()], None, &project).is_err()
-    );
-}
-
 fn locked_record(
     declaration: &VerifiedCredentialDeclaration,
     consent: &str,

@@ -1,3 +1,5 @@
+#[path = "support/command_output.rs"]
+mod command_output;
 #[path = "support/credential_defaults.rs"]
 mod fixture;
 use fixture::*;
@@ -198,16 +200,14 @@ fn removed_declaration_displays_previous_names() {
     let fixture = Fixture::new("defaults", false);
     fixture.init();
     std::fs::write(fixture.file("acme.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
-    let output = fixture.run(
-        &["init", ".", "--accept-credentials", "file://acme.wasm"],
-        &[],
-    );
+    let output = fixture.run(&["init", "."], &[]);
     success(&output);
     assert!(
-        text(&output).contains("ACME_TOKEN, ACME_TOKEN_FALLBACK ->"),
+        text(&output).contains("Provider source file://acme.wasm: credential variables changed\n  api_token: ACME_TOKEN, ACME_TOKEN_FALLBACK -> \n"),
         "{}",
         text(&output)
     );
+    assert!(!text(&output).contains("Allow?"), "{}", text(&output));
     assert!(
         !String::from_utf8(fixture.lock())
             .unwrap()

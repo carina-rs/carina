@@ -102,10 +102,10 @@ use crate::output_style::{ColorMode, Colorize};
 use futures::stream::{self, StreamExt};
 
 mod credential_inputs;
-pub use credential_inputs::RuntimeCredentialCatalog;
 pub(crate) use credential_inputs::pre_read_declared_provider_secrets;
 #[cfg(test)]
 pub(crate) use credential_inputs::test_catalog as test_credential_catalog;
+pub use credential_inputs::{PreparedProviderSecrets, RuntimeCredentialCatalog};
 
 use crate::runtime::CommandRuntime;
 use carina_core::binding_index::{LivePreApplyInputs, ResolvedBindings, WaitAliasSpec};
@@ -7765,6 +7765,7 @@ pub(crate) struct RefreshedDesiredInputs<'a, 'backend> {
     pub orphans: &'a Orphans,
     pub data_source_values: &'a DataSourceValues,
     pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub preread: &'a PreparedProviderSecrets,
     pub refresh_phase: &'a RefreshPhase<'backend>,
     pub saved_dependencies:
         &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
@@ -7784,6 +7785,7 @@ pub(crate) async fn prepare_refreshed_desired(
         orphans,
         data_source_values,
         remote_bindings,
+        preread,
         refresh_phase,
         saved_dependencies,
     } = input;
@@ -7797,7 +7799,7 @@ pub(crate) async fn prepare_refreshed_desired(
                     source.parsed(),
                     remote_bindings,
                     session,
-                    &carina_core::parser::PreReadProviderSecrets::new([]),
+                    preread.as_preread(),
                 )
                 .map_err(AppError::from)
             },

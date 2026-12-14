@@ -8931,6 +8931,16 @@ fn initialize_credentials(
         return Ok(());
     }
     let previous = previous.credential_record_for_display(declaration.source(), project);
+    if declaration.attributes().is_empty() {
+        if previous.is_some() {
+            print_credential_change(&declaration, previous, declarations);
+        }
+        let names = crate::ConsentedCredentialNames::from_lock(None, declaration, None)
+            .map_err(CredentialInitializationError::Consent)?;
+        lock.record_credentials(&names, project)
+            .map_err(CredentialInitializationError::Consent)?;
+        return Ok(());
+    }
     if let Ok(names) = existing {
         lock.record_credentials(&names, project)
             .map_err(CredentialInitializationError::Consent)?;
@@ -9010,6 +9020,9 @@ fn print_credential_change(
                 );
             }
         }
+    }
+    if declaration.attributes().is_empty() {
+        return;
     }
     println!("Provider source {source} reads these environment variables as secret configuration:");
     for (attribute, names) in declaration.attributes() {

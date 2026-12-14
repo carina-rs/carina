@@ -33,6 +33,24 @@ impl RuntimeCredentialCatalog {
     }
 }
 
+/// Protected command inputs produced only by the consented pre-read adapter.
+///
+/// cannot_skip_consented_provider_preread:
+/// ```compile_fail,E0451
+/// use carina_cli::wiring::PreparedProviderSecrets;
+/// use carina_core::parser::PreReadProviderSecrets;
+/// let _ = PreparedProviderSecrets { secrets: PreReadProviderSecrets::new([]) };
+/// ```
+pub struct PreparedProviderSecrets {
+    secrets: PreReadProviderSecrets,
+}
+
+impl PreparedProviderSecrets {
+    pub(crate) fn as_preread(&self) -> &PreReadProviderSecrets {
+        &self.secrets
+    }
+}
+
 pub(super) fn load_consented_credentials(
     project: &carina_core::paths::ResolvedPath,
     load: &VerifiedLoad,
@@ -53,7 +71,7 @@ pub(crate) fn pre_read_declared_provider_secrets<E>(
     descriptions: &ProviderContext,
     environment: &EnvironmentSnapshot,
     project: &carina_core::paths::ResolvedPath,
-) -> Result<PreReadProviderSecrets, AppError> {
+) -> Result<PreparedProviderSecrets, AppError> {
     let mut secrets = Vec::new();
     for provider in &parsed.providers {
         let Some(declaration) = descriptions.provider_config_schemas.get(&provider.name) else {
@@ -101,7 +119,9 @@ pub(crate) fn pre_read_declared_provider_secrets<E>(
             }
         }
     }
-    Ok(PreReadProviderSecrets::new(secrets))
+    Ok(PreparedProviderSecrets {
+        secrets: PreReadProviderSecrets::new(secrets),
+    })
 }
 
 #[cfg(test)]
@@ -191,7 +211,8 @@ mod tests {
                 ),
                 ("opt_token".into(), vec!["OPT_TOKEN".into()]),
             ]),
-        );
+        )
+        .unwrap();
         let parsed = carina_core::parser::parse_file_and_resolve(
             &format!("provider acme {{ source = {source:?} }}"),
             std::path::Path::new("providers.crn"),

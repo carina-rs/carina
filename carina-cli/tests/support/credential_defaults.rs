@@ -1,11 +1,10 @@
 #![allow(dead_code)]
+use crate::command_output;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
-#[path = "command_output.rs"]
-mod command_output;
 pub const TOKEN: &str = "tok-PLAINTEXT-123";
 pub struct Fixture {
     root: tempfile::TempDir,

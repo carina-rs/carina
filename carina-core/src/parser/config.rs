@@ -1806,6 +1806,12 @@ impl std::ops::Deref for ProviderConfigDeclaration {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CredentialDefaultsError {
+    #[error("provider {provider} has no registered configuration schema for credential defaults")]
+    UnregisteredProvider { provider: String },
+}
+
 /// Configuration for the parser, allowing providers to inject behavior.
 ///
 /// This replaces the global `Mutex`-based decryptor registration and enables
@@ -1847,12 +1853,13 @@ impl ProviderContext {
         mut self,
         provider: impl Into<String>,
         attributes: BTreeMap<String, Vec<String>>,
-    ) -> Self {
+    ) -> Result<Self, CredentialDefaultsError> {
+        let provider = provider.into();
         self.provider_config_schemas
-            .get_mut(&provider.into())
-            .expect("default descriptions require a registered configuration schema")
+            .get_mut(&provider)
+            .ok_or(CredentialDefaultsError::UnregisteredProvider { provider })?
             .credential_defaults = attributes;
-        self
+        Ok(self)
     }
 
     pub fn with_config_schema(

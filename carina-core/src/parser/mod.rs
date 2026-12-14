@@ -150,11 +150,11 @@ pub(crate) use ast::{
 };
 pub(crate) use config::ProviderCustomTypeSource;
 pub use config::{
-    CustomTypeResolver, CustomTypeValidationError, CustomTypeValidationTarget,
-    CustomTypeValidatorFn, DecryptError, DecryptorFn, IdentifiedCustomTypeDeclaration,
-    LoadedProviderContext, NonEmptySchemaTypeOwners, OwnedTypeIdentity, ProviderConfigDeclaration,
-    ProviderContext, ProviderCustomTypes, ResolvedSchemaType, SchemaTypeOwner,
-    unavailable_provider_kinds, validate_custom_type_value,
+    CredentialDefaultsError, CustomTypeResolver, CustomTypeValidationError,
+    CustomTypeValidationTarget, CustomTypeValidatorFn, DecryptError, DecryptorFn,
+    IdentifiedCustomTypeDeclaration, LoadedProviderContext, NonEmptySchemaTypeOwners,
+    OwnedTypeIdentity, ProviderConfigDeclaration, ProviderContext, ProviderCustomTypes,
+    ResolvedSchemaType, SchemaTypeOwner, unavailable_provider_kinds, validate_custom_type_value,
 };
 #[cfg(test)]
 pub(crate) use config::{fixture_custom_type_rejection, fixture_invalid_custom_type_value};
