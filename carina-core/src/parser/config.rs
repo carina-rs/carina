@@ -1769,6 +1769,49 @@ impl crate::resource::InsideSecret for DecryptError {
 pub type DecryptorFn =
     std::sync::Arc<dyn Fn(&str, Option<&str>) -> Result<String, DecryptError> + Send + Sync>;
 
+/// One configuration declaration retains its validated schema and agreed descriptions.
+///
+/// ```compile_fail,E0308
+/// use carina_core::{parser::ProviderContext, schema::ValidatedConfigSchema};
+/// fn drop_descriptions(context: &ProviderContext) {
+///     let _: std::collections::BTreeMap<String, ValidatedConfigSchema> = context.provider_config_schemas.clone();
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct ProviderConfigDeclaration {
+    schema: crate::schema::ValidatedConfigSchema,
+    credential_defaults: BTreeMap<String, Vec<String>>,
+}
+impl ProviderConfigDeclaration {
+    pub fn new(
+        schema: crate::schema::ValidatedConfigSchema,
+        credential_defaults: BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        Self {
+            schema,
+            credential_defaults,
+        }
+    }
+    pub fn schema(&self) -> &crate::schema::ValidatedConfigSchema {
+        &self.schema
+    }
+    pub fn credential_defaults(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.credential_defaults
+    }
+}
+impl std::ops::Deref for ProviderConfigDeclaration {
+    type Target = crate::schema::ValidatedConfigSchema;
+    fn deref(&self) -> &Self::Target {
+        &self.schema
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CredentialDefaultsError {
+    #[error("provider {provider} has no registered configuration schema for credential defaults")]
+    UnregisteredProvider { provider: String },
+}
+
 /// Configuration for the parser, allowing providers to inject behavior.
 ///
 /// This replaces the global `Mutex`-based decryptor registration and enables
@@ -1787,7 +1830,7 @@ pub struct ProviderContext {
     /// Resource kinds loaded from provider schemas, keyed by `(provider,
     /// resource_type)` such as `("aws", "iam.Role")`.
     pub resource_types: HashSet<(String, String)>,
-    pub provider_config_schemas: BTreeMap<String, crate::schema::ValidatedConfigSchema>,
+    pub provider_config_schemas: BTreeMap<String, ProviderConfigDeclaration>,
 }
 
 impl ProviderContext {
@@ -1805,12 +1848,29 @@ impl ProviderContext {
         self.custom_types.is_loaded()
     }
 
+    /// Agreed names are static descriptions and confer no value-read authority.
+    pub fn with_credential_defaults(
+        mut self,
+        provider: impl Into<String>,
+        attributes: BTreeMap<String, Vec<String>>,
+    ) -> Result<Self, CredentialDefaultsError> {
+        let provider = provider.into();
+        self.provider_config_schemas
+            .get_mut(&provider)
+            .ok_or(CredentialDefaultsError::UnregisteredProvider { provider })?
+            .credential_defaults = attributes;
+        Ok(self)
+    }
+
     pub fn with_config_schema(
         mut self,
         provider: impl Into<String>,
         schema: crate::schema::ValidatedConfigSchema,
     ) -> Self {
-        self.provider_config_schemas.insert(provider.into(), schema);
+        self.provider_config_schemas.insert(
+            provider.into(),
+            ProviderConfigDeclaration::new(schema, BTreeMap::new()),
+        );
         self
     }
 

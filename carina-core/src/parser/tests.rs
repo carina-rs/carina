@@ -5698,6 +5698,7 @@ fn resolve_provider_attributes_with_remote_substitutes_upstream_refs() {
                 &expanded,
                 &crate::upstream_exports::remote_bindings_for_test(remote.clone()),
                 session,
+                &crate::parser::PreReadProviderSecrets::new([]),
             )
         },
     )
@@ -5796,6 +5797,7 @@ fn resolve_provider_attributes_with_remote_rejects_unknown_refs() {
                 &parsed,
                 &crate::upstream_exports::remote_bindings_for_test(empty.clone()),
                 session,
+                &crate::parser::PreReadProviderSecrets::new([]),
             )
         },
     )
@@ -5855,6 +5857,7 @@ fn resolve_provider_attributes_with_remote_uses_sibling_user_functions() {
                 &parsed,
                 &std::collections::BTreeMap::new(),
                 session,
+                &crate::parser::PreReadProviderSecrets::new([]),
             )
         },
     )
@@ -5919,6 +5922,7 @@ fn resolve_provider_attributes_with_remote_preserves_function_call_line() {
                 &parsed,
                 &std::collections::BTreeMap::new(),
                 session,
+                &crate::parser::PreReadProviderSecrets::new([]),
             )
         },
     )
@@ -5955,6 +5959,7 @@ fn provider_default_tags_require_known_values_in_live_and_saved_configs() {
                 &parsed,
                 &crate::upstream_exports::remote_bindings_for_test(remote.clone()),
                 session,
+                &crate::parser::PreReadProviderSecrets::new([]),
             )
         },
     )

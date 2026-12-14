@@ -101,6 +101,12 @@ use std::time::Duration;
 use crate::output_style::{ColorMode, Colorize};
 use futures::stream::{self, StreamExt};
 
+mod credential_inputs;
+pub(crate) use credential_inputs::pre_read_declared_provider_secrets;
+#[cfg(test)]
+pub(crate) use credential_inputs::test_catalog as test_credential_catalog;
+pub use credential_inputs::{PreparedProviderSecrets, RuntimeCredentialCatalog};
+
 use crate::runtime::CommandRuntime;
 use carina_core::binding_index::{LivePreApplyInputs, ResolvedBindings, WaitAliasSpec};
 use carina_core::data_source_value::{DataSourceValue, DataSourceValues};
@@ -609,6 +615,7 @@ pub struct WiringContext {
     builtin_mock: Option<ConfiguredBuiltinMock>,
     runtime: CommandRuntime,
     provider_artifacts: BTreeMap<String, LoadedProviderArtifact>,
+    credential_catalog: RuntimeCredentialCatalog,
 }
 
 /// A WASM provider factory paired with the resolver-minted identity of the
@@ -616,6 +623,7 @@ pub struct WiringContext {
 pub struct LoadedProviderFactory {
     factory: Box<dyn ProviderFactory>,
     artifact: carina_provider_resolver::LoadedArtifactIdentity,
+    credential_names: Option<carina_provider_resolver::ConsentedCredentialNames>,
 }
 
 impl LoadedProviderFactory {
@@ -639,14 +647,19 @@ impl LoadedProviderFactory {
             carina_provider_resolver::ProviderTrustClass::Untrusted,
         );
         let verified = carina_provider_resolver::VerifiedLoad::for_test(bytes, identity);
-        Self::new(factory, verified.artifact().clone())
+        Self::new(factory, verified.artifact().clone(), None)
     }
 
     fn new(
         factory: Box<dyn ProviderFactory>,
         artifact: carina_provider_resolver::LoadedArtifactIdentity,
+        credential_names: Option<carina_provider_resolver::ConsentedCredentialNames>,
     ) -> Self {
-        Self { factory, artifact }
+        Self {
+            factory,
+            artifact,
+            credential_names,
+        }
     }
 
     fn into_factory(self) -> Box<dyn ProviderFactory> {
@@ -2623,6 +2636,7 @@ impl ValidatedWiring {
                         builtin_mock: self.load.context.builtin_mock.clone(),
                         runtime: self.load.context.runtime.clone(),
                         provider_artifacts: self.load.context.provider_artifacts.clone(),
+                        credential_catalog: self.load.context.credential_catalog.clone(),
                     },
                 },
             },
@@ -2829,6 +2843,7 @@ impl<R> ValidatedConfig<R> {
                         builtin_mock: wiring.load.context.builtin_mock.clone(),
                         runtime: wiring.load.context.runtime.clone(),
                         provider_artifacts: wiring.load.context.provider_artifacts.clone(),
+                        credential_catalog: wiring.load.context.credential_catalog.clone(),
                     },
                 },
             },
@@ -3216,6 +3231,11 @@ enum ProviderFactoryNetwork {
     Runtime,
 }
 
+struct ProviderFactoryLoadScope<'a> {
+    project: &'a ResolvedPath,
+    network: ProviderFactoryNetwork,
+}
+
 struct CliAwsCredentialProvisioner {
     source: tokio::sync::OnceCell<Arc<dyn carina_plugin_host::AwsCredentialSource>>,
 }
@@ -3425,6 +3445,11 @@ impl WiringContext {
                 LoadedProviderArtifact::BuiltIn,
             );
         }
+        let credential_catalog = RuntimeCredentialCatalog::from_consented(
+            loaded_factories
+                .iter()
+                .filter_map(|loaded| loaded.credential_names.clone()),
+        );
         let factories = loaded_factories
             .into_iter()
             .map(LoadedProviderFactory::into_factory)
@@ -3470,6 +3495,7 @@ impl WiringContext {
             builtin_mock,
             runtime: runtime.clone(),
             provider_artifacts,
+            credential_catalog,
         })
     }
 
@@ -3606,6 +3632,10 @@ impl WiringContext {
         &self.provider_artifacts
     }
 
+    pub(crate) fn credential_catalog(&self) -> &RuntimeCredentialCatalog {
+        &self.credential_catalog
+    }
+
     pub(crate) fn runtime(&self) -> &CommandRuntime {
         &self.runtime
     }
@@ -3727,7 +3757,10 @@ fn build_factories_from_providers_impl(
     build_factories_from_providers_impl_using(
         runtime,
         providers,
-        base_dir,
+        ProviderFactoryLoadScope {
+            project: base_dir,
+            network,
+        },
         report_errors,
         grant_inputs,
         notices,
@@ -3795,7 +3828,10 @@ where
     build_factories_from_providers_impl_using(
         runtime,
         providers,
-        base_dir,
+        ProviderFactoryLoadScope {
+            project: base_dir,
+            network: ProviderFactoryNetwork::SchemaOnly,
+        },
         report_errors,
         grant_inputs,
         notices,
@@ -3809,7 +3845,7 @@ where
 fn build_factories_from_providers_impl_using<L, Fut>(
     runtime: &CommandRuntime,
     providers: &[ProviderLoadingConfig],
-    base_dir: &ResolvedPath,
+    scope: ProviderFactoryLoadScope<'_>,
     report_errors: bool,
     grant_inputs: &TrustedLocalGrantInputs,
     notices: &mut ProviderNoticeSink,
@@ -3827,6 +3863,10 @@ where
             ),
         >,
 {
+    let ProviderFactoryLoadScope {
+        project: base_dir,
+        network,
+    } = scope;
     let mut factories = Vec::new();
     let mut load_errors: HashMap<String, String> = HashMap::new();
     let mut attempted_default_sources = HashSet::new();
@@ -3877,12 +3917,20 @@ where
                 |notice| notices.emit(ProviderLoadEvent::Resolver(notice)),
                 |verified| {
                     let artifact = verified.artifact().clone();
-                    let loaded = loader(verified);
+                    let names = match network {
+                        ProviderFactoryNetwork::SchemaOnly => Ok(None),
+                        ProviderFactoryNetwork::Runtime => {
+                            credential_inputs::load_consented_credentials(base_dir, &verified)
+                                .map(Some)
+                        }
+                    };
+                    let loaded = names.map(|names| (loader(verified), names));
                     let collected = &mut cache_notices;
                     async move {
+                        let (loaded, names) = loaded.map_err(|error| *error)?;
                         let (result, events) = loaded.await;
                         *collected = events;
-                        result.map(|factory| (factory, artifact))
+                        result.map(|factory| (factory, artifact, names))
                     }
                 },
             ))
@@ -3892,7 +3940,7 @@ where
         }
 
         match factory_result {
-            Ok((factory, artifact)) => {
+            Ok((factory, artifact, names)) => {
                 if let Some(constraint) = config.version()
                     && let Err(message) = factory.verify_version(&constraint.raw)
                 {
@@ -3911,7 +3959,11 @@ where
                 let factory = factory.with_runtime_instantiation_error_mapper(move |error| {
                     runtime_instantiation_error_with_provenance(&runtime_artifact, error)
                 });
-                factories.push(LoadedProviderFactory::new(Box::new(factory), artifact));
+                factories.push(LoadedProviderFactory::new(
+                    Box::new(factory),
+                    artifact,
+                    names,
+                ));
             }
             Err(error) => {
                 let error = match take_unverified_official_load_error(error) {
@@ -3934,7 +3986,10 @@ where
                 // resolver-owned provenance and mode-accurate hint.
                 let reason = if matches!(
                     error.loader_error(),
-                    Some(carina_plugin_host::WasmProviderLoadError::EgressConsent(_))
+                    Some(
+                        carina_plugin_host::WasmProviderLoadError::EgressConsent(_)
+                            | carina_plugin_host::WasmProviderLoadError::CredentialConsent(_)
+                    )
                 ) {
                     format!(
                         "{error}\nRun `{}`.",
@@ -6182,6 +6237,10 @@ fn source_provider_kind_mismatch_from_load_error(
         | carina_plugin_host::WasmProviderLoadError::EgressDeclaration(_)
         | carina_plugin_host::WasmProviderLoadError::EgressLock(_)
         | carina_plugin_host::WasmProviderLoadError::EgressConsent(_)
+        | carina_plugin_host::WasmProviderLoadError::CredentialDeclaration(_)
+        | carina_plugin_host::WasmProviderLoadError::CredentialAgreement(_)
+        | carina_plugin_host::WasmProviderLoadError::CredentialConsent(_)
+        | carina_plugin_host::WasmProviderLoadError::CredentialLock(_)
         | carina_plugin_host::WasmProviderLoadError::Instantiation(_)
         | carina_plugin_host::WasmProviderLoadError::AwsCredentials(_)
         | carina_plugin_host::WasmProviderLoadError::AwsCredentialsImportMissing
@@ -7706,6 +7765,7 @@ pub(crate) struct RefreshedDesiredInputs<'a, 'backend> {
     pub orphans: &'a Orphans,
     pub data_source_values: &'a DataSourceValues,
     pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub preread: &'a PreparedProviderSecrets,
     pub refresh_phase: &'a RefreshPhase<'backend>,
     pub saved_dependencies:
         &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
@@ -7725,6 +7785,7 @@ pub(crate) async fn prepare_refreshed_desired(
         orphans,
         data_source_values,
         remote_bindings,
+        preread,
         refresh_phase,
         saved_dependencies,
     } = input;
@@ -7738,6 +7799,7 @@ pub(crate) async fn prepare_refreshed_desired(
                     source.parsed(),
                     remote_bindings,
                     session,
+                    preread.as_preread(),
                 )
                 .map_err(AppError::from)
             },
@@ -11557,7 +11619,11 @@ fn build_schema_only_factories_from_providers(
                     load_errors.insert(config.name().to_owned(), message);
                     continue;
                 }
-                factories.push(LoadedProviderFactory::new(Box::new(factory), artifact));
+                factories.push(LoadedProviderFactory::new(
+                    Box::new(factory),
+                    artifact,
+                    None,
+                ));
             }
             Err(error) => {
                 let error = match take_unverified_official_load_error(error) {

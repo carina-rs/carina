@@ -1308,6 +1308,10 @@ impl WasmProviderFactory {
         let schema_witness =
             wasm_convert::json_to_provider_schema(&schemas_json, provider_config_types)
                 .map_err(|error| provider_schema_decode_error(name, &version.to_string(), error))?;
+        let credentials = AgreedCredentialDeclaration::check(
+            configured.credentials.clone(),
+            schema_witness.config().clone(),
+        )?;
         rebuild
             .diagnostic_inputs
             .install_event_schemas(&schema_witness)
@@ -1331,6 +1335,7 @@ impl WasmProviderFactory {
             display_name,
             version,
             schema_witness: Arc::new(schema_witness),
+            credentials,
             cached_config_completions,
             cached_identity_attributes,
             enable_http,
@@ -1548,11 +1553,16 @@ impl SchemaOnlyWasmProviderFactory {
                 |error| provider_schema_decode_error(&name, &version.to_string(), error),
             )?;
 
+        let credentials = AgreedCredentialDeclaration::check(
+            configured.credentials,
+            schema_witness.config().clone(),
+        )?;
         Ok(Self {
             name,
             display_name,
             version,
             schema_witness: Arc::new(schema_witness),
+            credentials,
             cached_config_completions,
             cached_identity_attributes,
         })
@@ -4557,6 +4567,11 @@ pub(super) mod tests {
                 name: "host-owner".into(),
                 display_name: DiagnosticText::new("Host edge fixture"),
                 version: ProviderKey::from("0.0.0"),
+                credentials: AgreedCredentialDeclaration::check(
+                    ConfiguredProvider::for_test(test_load_identity("host-owner")).credentials,
+                    decoded.config().clone(),
+                )
+                .unwrap(),
                 schema_witness: Arc::new(decoded),
                 cached_config_completions: Default::default(),
                 cached_identity_attributes: Vec::new(),
@@ -4619,6 +4634,7 @@ pub(super) mod tests {
                     &parsed,
                     &std::collections::BTreeMap::new(),
                     type_checks,
+                    &carina_core::parser::PreReadProviderSecrets::new([]),
                 )
                 .expect("test configuration resolves");
                 carina_core::executor::prepare_provider_ready_config(
@@ -7397,7 +7413,7 @@ pub(super) mod tests {
     fn untrusted_identity_gets_no_credential_or_metadata_partition() {
         // An untrusted source receives only the shared group and no metadata
         // endpoint access, even when its configured name is "aws".
-        let configured = ConfiguredProvider::new(&ProviderLoadIdentity::for_test(
+        let configured = ConfiguredProvider::for_test(ProviderLoadIdentity::for_test(
             "aws",
             ProviderTrustClass::Untrusted,
         ));
@@ -7489,7 +7505,8 @@ pub(super) mod tests {
     #[test]
     fn provider_kind_comes_from_resolver_trust_identity() {
         let kind = |configured_name: &str, class| {
-            ConfiguredProvider::new(&ProviderLoadIdentity::for_test(configured_name, class)).kind
+            ConfiguredProvider::for_test(ProviderLoadIdentity::for_test(configured_name, class))
+                .kind
         };
 
         assert_eq!(kind("renamed", ProviderTrustClass::Aws), ProviderKind::Aws);
@@ -8924,10 +8941,11 @@ pub(super) mod tests {
         let bytes = std::fs::read(wasm_path).expect("read mock WASM provider");
         let engine = WasmProviderFactory::create_engine().unwrap();
         let identity = test_load_identity("mock");
+        let load = VerifiedLoad::for_test(&bytes, identity);
         let factory = WasmProviderFactory::new_uncached_configured(
             engine.clone(),
             &bytes,
-            ConfiguredProvider::new(&identity),
+            ConfiguredProvider::new(&load).unwrap(),
             GuestNetworkRequest::SchemaOnly,
             &mut WasmLoadNoticeSink::new(|_| {}),
         )

@@ -1,6 +1,9 @@
+#[path = "support/credential_defaults.rs"]
+mod credential_defaults_fixture;
 #[path = "support/provider_secrets.rs"]
 mod fixture;
 use carina_core::paths::ResolvedPath;
+use fixture::command_output;
 use fixture::*;
 
 #[path = "../../carina-core/tests/support/provider_secrets.rs"]
@@ -540,4 +543,90 @@ fn module_secret_forms_keep_cli_lsp_module_diagnostics() {
             tower_lsp::lsp_types::Position::new(0, "provider acme".len() as u32)
         );
     }
+}
+
+#[test]
+fn required_default_validation_never_reads_environment_or_passes_secret_to_validate_config() {
+    use std::sync::Arc;
+    use tower_lsp::lsp_types::{DiagnosticSeverity, NumberOrString};
+    let snapshot = Arc::new(schema_fixture::default_snapshot());
+    let engine =
+        carina_lsp::diagnostics::DiagnosticEngine::new(Arc::clone(&snapshot), vec!["acme".into()]);
+    for case in ["defaults", "defaults_literal"] {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/provider_secrets")
+            .join(case);
+        let cli = carina_cli::commands::validate::validate_diagnostics_with_factories(
+            &ResolvedPath::new(&root).unwrap(),
+            carina_cli::wiring::LoadedProviderFactory::for_test(vec![Box::new(
+                schema_fixture::DefaultFactory,
+            )]),
+            Default::default(),
+        );
+        let errors = cli.json["errors"].as_array().cloned().unwrap_or_default();
+        for name in ["main.crn", "providers.crn", "backend.crn"] {
+            let path = root.join(name);
+            let doc = carina_lsp::document::Document::new_with_path(
+                std::fs::read_to_string(&path).unwrap(),
+                path.clone(),
+                Arc::new(snapshot.provider_context().as_provider_context().clone()),
+            );
+            let all = engine.analyze(&doc, Some(&path));
+            let actual: Vec<_> = all
+                .iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .collect();
+            if case == "defaults_literal" && name == "providers.crn" {
+                assert_eq!(errors.len(), 1, "{}", cli.json);
+                assert_eq!(actual.len(), 1, "{all:?}");
+                assert_eq!(
+                    actual[0].code,
+                    Some(NumberOrString::String("provider-secret-form".into()))
+                );
+                assert_eq!(actual[0].message, errors[0]["message"].as_str().unwrap());
+                let range = &errors[0]["location"]["range"];
+                assert_eq!(
+                    u64::from(actual[0].range.start.line) + 1,
+                    range["start"]["line"].as_u64().unwrap()
+                );
+                assert_eq!(
+                    u64::from(actual[0].range.start.character) + 1,
+                    range["start"]["column"].as_u64().unwrap()
+                );
+                assert_eq!(
+                    u64::from(actual[0].range.end.line) + 1,
+                    range["end"]["line"].as_u64().unwrap()
+                );
+                assert_eq!(
+                    u64::from(actual[0].range.end.character) + 1,
+                    range["end"]["column"].as_u64().unwrap()
+                );
+            } else {
+                assert!(actual.is_empty(), "{case}/{name}: {all:?}");
+            }
+        }
+        if case == "defaults" {
+            assert!(errors.is_empty(), "{}", cli.json);
+        }
+    }
+
+    // Exercise the actual guest with populated child environment values too.
+    // The fixture emits "validate_config saw ..." whenever a secret is passed.
+    let fixture = crate::credential_defaults_fixture::Fixture::new("defaults", true);
+    fixture.init();
+    let output = fixture.run(
+        &["validate", ".", "--json"],
+        &[
+            ("ACME_TOKEN", TOKEN),
+            ("OPT_TOKEN", "private-validation-optional-token"),
+        ],
+    );
+    crate::credential_defaults_fixture::success(&output);
+    let output = crate::credential_defaults_fixture::text(&output);
+    assert!(!output.contains(TOKEN), "{output}");
+    assert!(
+        !output.contains("private-validation-optional-token"),
+        "{output}"
+    );
+    assert!(!output.contains("validate_config saw"), "{output}");
 }

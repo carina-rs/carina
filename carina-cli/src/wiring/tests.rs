@@ -89,6 +89,7 @@ async fn issue_4304_3a_review2_read_only_validation_preserves_authored_defaults(
         &project,
         &context,
         validated.context().schemas(),
+        validated.context().credential_catalog(),
     )
     .await
     .unwrap();
@@ -98,6 +99,7 @@ async fn issue_4304_3a_review2_read_only_validation_preserves_authored_defaults(
         &project,
         &context,
         validated.context().schemas(),
+        validated.context().credential_catalog(),
     )
     .await
     .unwrap();
@@ -672,6 +674,12 @@ fn non_mock_validation_does_not_resolve_invalid_mock_storage() {
             }),
             trusted_local_grants: TrustedLocalGrantInputs::new(Vec::new(), None),
             accepted_egress: Default::default(),
+            accepted_credentials: carina_provider_resolver::AcceptedCredentialSources::parse_os(
+                &[],
+                None,
+                &carina_core::paths::ResolvedPath::new("/").unwrap(),
+            )
+            .unwrap(),
             color_mode: crate::output_style::ColorMode::Plain,
             cursor: crate::cursor::CursorState::new(),
             hooks: InvocationHooks::default(),
@@ -2927,7 +2935,12 @@ fn resolved_provider_configs_from_resolved<
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         |session| {
-            carina_core::parser::resolve_provider_attributes_with_remote(&parsed, &remote, session)
+            carina_core::parser::resolve_provider_attributes_with_remote(
+                &parsed,
+                &remote,
+                session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
+            )
         },
     )
     .expect("test provider configs must resolve")
@@ -3475,6 +3488,7 @@ where
                 &parsed,
                 &carina_core::upstream_exports::remote_bindings_for_test(remote.clone()),
                 session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
             )
         },
     )
@@ -3493,6 +3507,7 @@ fn validated_provider_configs(
                 &parsed,
                 &std::collections::BTreeMap::new(),
                 session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
             )
         },
     )
@@ -14678,6 +14693,7 @@ mod kind_default_source_tests {
                     &parsed,
                     &std::collections::BTreeMap::new(),
                     session,
+                    &carina_core::parser::PreReadProviderSecrets::new([]),
                 )
             },
         )
@@ -16242,6 +16258,7 @@ exports { team_prefix: String = "x" }"#,
                     &parsed,
                     &remote_bindings,
                     session,
+                    &carina_core::parser::PreReadProviderSecrets::new([]),
                 )
             },
         )
@@ -16328,6 +16345,7 @@ exports { team_prefix: String = "x" }"#,
                     &parsed,
                     &std::collections::BTreeMap::new(),
                     session,
+                    &carina_core::parser::PreReadProviderSecrets::new([]),
                 )
             },
         )

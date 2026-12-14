@@ -354,6 +354,7 @@ fn saved_provider_configs(
                 &parsed,
                 &std::collections::BTreeMap::new(),
                 session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
             )
         },
     )

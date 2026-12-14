@@ -424,7 +424,7 @@ async fn test_precompile_cache_creation() {
     // Load from precompiled and verify the factory works
     let factory = WasmProviderFactory::from_precompiled(
         &cwasm_path,
-        test_identity("mock"),
+        test_load(&wasm, "mock"),
         &mut carina_plugin_host::WasmLoadNoticeSink::new(move |_| {}),
     )
     .await
@@ -776,17 +776,18 @@ async fn protocol_v2_is_rejected_before_current_world_binding() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn from_precompiled_classifies_failure_by_step() {
+    let wasm = wat::parse_str(NON_INSTANTIABLE_COMPONENT_WAT).unwrap();
     let source_dir = tempfile::tempdir().expect("Failed to create source temp dir");
     let cwasm_path = WasmProviderFactory::precompile(
         &engine().unwrap(),
-        test_load(NON_INSTANTIABLE_COMPONENT_WAT.as_bytes(), "mock").bytes(),
+        test_load(&wasm, "mock").bytes(),
         source_dir.path(),
     )
     .expect("test component should precompile");
 
     let bring_up_error = match WasmProviderFactory::from_precompiled(
         &cwasm_path,
-        test_identity("mock"),
+        test_load(&wasm, "mock"),
         &mut carina_plugin_host::WasmLoadNoticeSink::new(move |_| {}),
     )
     .await
@@ -803,7 +804,7 @@ async fn from_precompiled_classifies_failure_by_step() {
         .expect("Failed to corrupt precompiled component");
     let deserialization_error = match WasmProviderFactory::from_precompiled(
         &cwasm_path,
-        test_identity("mock"),
+        test_load(&wasm, "mock"),
         &mut carina_plugin_host::WasmLoadNoticeSink::new(move |_| {}),
     )
     .await
@@ -831,7 +832,7 @@ async fn precompiled_factory_is_schema_only() {
 
     let factory = WasmProviderFactory::from_precompiled(
         &cwasm_path,
-        test_identity("mock"),
+        test_load(&wasm, "mock"),
         &mut carina_plugin_host::WasmLoadNoticeSink::new(move |_| {}),
     )
     .await
@@ -846,6 +847,7 @@ async fn precompiled_factory_is_schema_only() {
                 &carina_core::parser::ExpandedInferredFile::default(),
                 &std::collections::BTreeMap::new(),
                 session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
             )
         },
     )
@@ -944,7 +946,7 @@ async fn precompile_preserves_prior_factory_mmap() {
             .expect("initial precompile should succeed");
     let factory1 = WasmProviderFactory::from_precompiled(
         &cwasm_path,
-        test_identity("mock"),
+        test_load(&wasm, "mock"),
         &mut carina_plugin_host::WasmLoadNoticeSink::new(move |_| {}),
     )
     .await
@@ -960,7 +962,7 @@ async fn precompile_preserves_prior_factory_mmap() {
 
     let factory2 = WasmProviderFactory::from_precompiled(
         &cwasm_path,
-        test_identity("mock"),
+        test_load(&wasm, "mock"),
         &mut carina_plugin_host::WasmLoadNoticeSink::new(move |_| {}),
     )
     .await

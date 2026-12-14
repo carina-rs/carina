@@ -96,14 +96,15 @@ impl ProcessInputs {
         user_dirs: carina_core::UserDirs,
         project: &Path,
         accepted: &[String],
+        credentials: &[String],
     ) -> Result<CommandRuntime, Box<AppError>> {
-        self.runtime_with_consent(user_dirs, Some((project, accepted)))
+        self.runtime_with_consent(user_dirs, Some((project, accepted, credentials)))
     }
 
     fn runtime_with_consent(
         &self,
         user_dirs: carina_core::UserDirs,
-        consent: Option<(&Path, &[String])>,
+        consent: Option<(&Path, &[String], &[String])>,
     ) -> Result<CommandRuntime, Box<AppError>> {
         let DecodedMockControls {
             state_file,
@@ -128,7 +129,7 @@ impl ProcessInputs {
             })?;
             Ok(ConfiguredBuiltinMock::new(behavior, scope))
         });
-        let accepted_egress = if let Some((project, accepted)) = consent {
+        let accepted_egress = if let Some((project, accepted, _)) = consent {
             let project = carina_core::paths::ResolvedPath::new(project)
                 .map_err(|error| carina_cli::commands::init::InitError::Other(error.to_string()))
                 .map_err(AppError::from)?;
@@ -142,6 +143,26 @@ impl ProcessInputs {
         } else {
             Default::default()
         };
+        let (project, accepted_credentials, credential_environment) =
+            if let Some((project, _, credentials)) = consent {
+                (
+                    carina_core::paths::ResolvedPath::new(project),
+                    credentials,
+                    self.environment.get("CARINA_ACCEPT_CREDENTIALS"),
+                )
+            } else {
+                (carina_core::paths::ResolvedPath::new("/"), &[][..], None)
+            };
+        let project = project
+            .map_err(|error| carina_cli::commands::init::InitError::Other(error.to_string()))
+            .map_err(AppError::from)?;
+        let accepted_credentials = carina_provider_resolver::AcceptedCredentialSources::parse_os(
+            accepted_credentials,
+            credential_environment,
+            &project,
+        )
+        .map_err(carina_cli::commands::init::InitError::AcceptedCredentials)
+        .map_err(AppError::from)?;
         Ok(CommandRuntime::new(
             user_dirs,
             CommandInputs {
@@ -154,6 +175,7 @@ impl ProcessInputs {
                         .map(std::ffi::OsStr::to_os_string),
                 ),
                 accepted_egress,
+                accepted_credentials,
                 color_mode: self.color_mode,
                 cursor: self.cursor.clone(),
                 hooks: InvocationHooks {

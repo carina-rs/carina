@@ -73,7 +73,9 @@ impl CanonicalSource {
         Self::from_provider_source(source.parse().ok()?, project_dir)
     }
 
-    pub(crate) fn from_provider_source(
+    /// Resolve a validated source in the project's persisted path coordinates.
+    /// Source identity grants no consent.
+    pub fn from_provider_source(
         source: carina_core::provider_source::ProviderSource,
         project_dir: &ResolvedPath,
     ) -> Option<Self> {
@@ -414,6 +416,10 @@ pub struct CarinaRsSigned {
 }
 
 impl CarinaRsSigned {
+    pub(crate) fn matches(&self, source: &CanonicalSource, sha256: &Sha256) -> bool {
+        &self.source == source && &self.sha256 == sha256
+    }
+
     pub(crate) fn for_load(load: &VerifiedLoad) -> Option<Self> {
         load.identity().trust().is_carina_rs_signed().then(|| Self {
             source: CanonicalSource::from_load(load),
@@ -724,7 +730,7 @@ pub(crate) fn prompt_for_explicit_consent(
     )
 }
 
-fn normalize_accepted_source(
+pub(crate) fn normalize_accepted_source(
     value: &str,
     project_dir: &ResolvedPath,
 ) -> Result<CanonicalSource, AcceptedEgressSourceError> {
@@ -783,11 +789,21 @@ pub enum AcceptedEgressSourceError {
 
 impl fmt::Display for AcceptedEgressSourceError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_for(formatter, "--accept-egress", "CARINA_ACCEPT_EGRESS")
+    }
+}
+impl AcceptedEgressSourceError {
+    pub(crate) fn fmt_for(
+        &self,
+        formatter: &mut fmt::Formatter<'_>,
+        flag: &str,
+        environment: &str,
+    ) -> fmt::Result {
         match self {
             Self::InvalidSource { value, source } => {
                 write!(
                     formatter,
-                    "invalid --accept-egress source \"{}\": ",
+                    "invalid {flag} source \"{}\": ",
                     display_untrusted(value)
                 )?;
                 match source {
@@ -808,12 +824,12 @@ impl fmt::Display for AcceptedEgressSourceError {
                 source,
             } => write!(
                 formatter,
-                "invalid --accept-egress source {value:?}: failed to canonicalize {}: {source}",
+                "invalid {flag} source {value:?}: failed to canonicalize {}: {source}",
                 path.display()
             ),
             Self::NonUtf8Environment { value } => write!(
                 formatter,
-                "invalid CARINA_ACCEPT_EGRESS entry {value:?}: source must be valid UTF-8"
+                "invalid {environment} entry {value:?}: source must be valid UTF-8"
             ),
         }
     }

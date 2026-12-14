@@ -453,6 +453,7 @@ async fn run_destroy_locked_owned(
         base_dir,
         &ctx.provider_context().with_runtime(provider_context),
         ctx.schemas(),
+ctx.credential_catalog(),
     )
     .await?;
 

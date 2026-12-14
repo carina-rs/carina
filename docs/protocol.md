@@ -38,9 +38,10 @@ schema witnesses. Existing `ValidatedConfigSchema::validate(map_of_types)`
 explicitly declares Public attributes.
 
 A secret attribute accepts only a direct `env("NAME")` at its authored
-position. Required omission is a validation error; Optional omission leaves no
-attribute. Validation and LSP do not read the variable and withhold secret
-attributes from `validate_config`. Runtime resolution reads the command's
+position. Required omission without declared defaults is a validation error;
+Optional omission without defaults leaves no attribute. Validation and LSP do
+not read the variable and withhold secret attributes from `validate_config`.
+Runtime resolution reads the command's
 immutable environment snapshot, rejects unset and empty values, and seals the
 value directly into a `SecretPayload`. The host derives diagnostic masking
 from that payload before validation and initialization callbacks; guest
@@ -49,15 +50,50 @@ registration is unnecessary for configuration-secret masking.
 Saved-plan format 54 records secret provider values as
 `{"SecretEnv":{"variable":"NAME","hash":"$argon2id$..."}}`, using the
 existing Argon2id secret hash. Public fields remain in JSON and saved plans.
-Replay resolves only current checked authored recipes and verifies both the
+Replay resolves current checked authored recipes and consented defaults, then verifies both the
 selected name and hash before provider construction. A saved marker grants no
 authority to read an environment variable. Destroy, state refresh and bucket
 deletion use the same protected resolution. Provider configuration stays out
 of human plan displays and state documents.
 
 Protocol 28 providers must rebuild. WIT remains `carina:provider@0.3.0`, the
-provider lock remains version 5, and state remains version 22. AWS credentials
+provider lock uses version 6, and state remains version 22. AWS credentials
 and existing guest registration APIs are unchanged.
+
+## Declared credential defaults
+
+A component may embed one `carina:credentials` custom section:
+
+```json
+{"version":1,"attributes":{"api_token":{"env":["ACME_TOKEN","ACME_TOKEN_FALLBACK"]}}}
+```
+
+The SDK's `credentials: { api_token: ["ACME_TOKEN", "ACME_TOKEN_FALLBACK"] }`
+argument embeds this metadata for any provider world. Attribute keys are stable;
+candidate order is significant. Empty lists, empty names, duplicate names within
+a list, `=` and NUL are rejected. Missing sections declare no defaults.
+
+Init reads retained component bytes without executing guest code or reading values.
+Runtime and schema loaders agree the declaration against the validated config schema
+before `validate_config`: each declared attribute must exist and be Secret.
+Validation and LSP accept an omitted Required secret with agreed defaults without
+reading them. A secret may have no default entry.
+
+Consent belongs to the canonical source and exact ordered declaration. Lock format 6
+stores only the consent kind and attribute-to-name lists under `[provider.credentials]`.
+Init prompts, accepts `--accept-credentials` / `CARINA_ACCEPT_CREDENTIALS`, or records
+verified carina-rs signature evidence. Credential and egress consent are independent.
+Format 5 temporarily reads as format 6 with no credential consent (carina#4741);
+older formats remain rejected. Init writes format 6.
+
+Resolver/CLI retain concrete source-bound consent witnesses. Only the resolver's
+`read_declared_secret` can read declared defaults; it selects the first nonempty
+candidate and seals it through `SecretPayload::from_provider_env`. Core receives
+an explicit `PreReadProviderSecrets` batch of protected values with selected-name
+provenance. It merges only omitted declared-secret slots and rejects a missing
+Required entry before constructing a provider. Explicit `env("NAME")` never falls
+back, and needs no additional credential consent for the authored name. Saved
+apply verifies both name and value even when a fallback contains the same value.
 
 ## Secret input-rule predicate
 

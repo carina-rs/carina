@@ -821,6 +821,7 @@ mod saved_provider_config_secret_tests {
                 &file,
                 &crate::upstream_exports::remote_bindings_for_test(HashMap::new()),
                 session,
+                &crate::parser::PreReadProviderSecrets::new([]),
             )
         })
         .unwrap_err();
@@ -888,6 +889,7 @@ mod saved_provider_config_secret_tests {
                 &file,
                 &crate::upstream_exports::remote_bindings_for_test(HashMap::new()),
                 session,
+                &crate::parser::PreReadProviderSecrets::new([]),
             )
         })
         .unwrap_err();
@@ -3517,8 +3519,9 @@ pub fn resolve_provider_attributes_with_remote<E, D>(
     parsed: &super::File<E, NoPlaceholder, LoopSlot, D, AbsoluteBindingAddress>,
     remote_bindings: &crate::upstream_exports::AdmittedRemoteBindings,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+    preread: &super::PreReadProviderSecrets,
 ) -> Result<ResolvedProviderConfigs, ProviderConfigResolutionError> {
-    ResolvedProviderConfigs::resolve_with_remote(parsed, remote_bindings, config)
+    ResolvedProviderConfigs::resolve_with_remote(parsed, remote_bindings, config, preread)
 }
 
 /// One binding snapshot serves both typed provider-configuration routes.
@@ -3610,11 +3613,13 @@ impl ProviderAttributeBindings {
         provider: &str,
         attributes: &super::ConfigurationAttributes<super::ProviderConfigValue>,
         session: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+        instance: &crate::provider::ProviderInstanceKey,
+        preread: &super::PreReadProviderSecrets,
     ) -> Result<
         super::ConfigurationAttributes<super::ProviderConfigValue>,
         ProviderConfigResolutionError,
     > {
-        attributes
+        let mut resolved: super::ConfigurationAttributes<super::ProviderConfigValue> = attributes
             .iter()
             .map(|(key, value)| {
                 let value = match value {
@@ -3642,7 +3647,30 @@ impl ProviderAttributeBindings {
                 };
                 Ok((key.clone(), value))
             })
-            .collect()
+            .collect::<Result<_, ProviderConfigResolutionError>>()?;
+        if let Some(schema) = session.catalog().provider_config_schemas.get(provider) {
+            for (attribute, candidates) in schema.credential_defaults() {
+                if resolved.contains_key(attribute.as_str()) {
+                    continue;
+                }
+                let Some(declaration) = schema.parts().get(attribute) else {
+                    continue;
+                };
+                let crate::schema::ConfigSecrecy::Secret(requirement) = declaration.secrecy()
+                else {
+                    continue;
+                };
+                if let Some(secret) = preread.get(instance, attribute) {
+                    resolved.insert(
+                        attribute.as_str(),
+                        super::ProviderConfigValue::secret(secret.clone()),
+                    );
+                } else if requirement == crate::schema::SecretRequirement::Required {
+                    return Err(crate::validation::provider_secrets::ProviderSecretResolutionError::RequiredDefault { provider: provider.into(), attribute: attribute.clone(), candidates: candidates.clone() }.into());
+                }
+            }
+        }
+        Ok(resolved)
     }
 }
 
@@ -3652,8 +3680,9 @@ impl ResolvedProviderConfigs {
         parsed: &super::File<E, NoPlaceholder, LoopSlot, D, AbsoluteBindingAddress>,
         remote: &crate::upstream_exports::AdmittedRemoteBindings,
         session: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+        preread: &super::PreReadProviderSecrets,
     ) -> Result<Self, ProviderConfigResolutionError> {
-        let providers = resolve_desired_provider_configs(parsed, remote, session)?;
+        let providers = resolve_desired_provider_configs(parsed, remote, session, preread)?;
         Self::from_resolved(providers).map_err(Into::into)
     }
 }
@@ -3662,6 +3691,7 @@ fn resolve_desired_provider_configs<E, D>(
     parsed: &super::File<E, NoPlaceholder, LoopSlot, D, AbsoluteBindingAddress>,
     remote: &crate::upstream_exports::AdmittedRemoteBindings,
     session: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+    preread: &super::PreReadProviderSecrets,
 ) -> Result<Vec<RuntimeProviderConfig>, ProviderConfigResolutionError> {
     let bindings = ProviderAttributeBindings::new(parsed, remote);
     let mut providers = Vec::with_capacity(parsed.providers.len());
@@ -3673,7 +3703,13 @@ fn resolve_desired_provider_configs<E, D>(
     )?;
     for original in &checked {
         let mut provider = original.clone();
-        provider.attributes = bindings.attributes(&original.name, &original.attributes, session)?;
+        provider.attributes = bindings.attributes(
+            &original.name,
+            &original.attributes,
+            session,
+            &crate::provider::ProviderInstanceKey::from(original),
+            preread,
+        )?;
         // Read-only validation retains the authored default map. A later
         // desired consumer must resolve it, never silently ignore it.
         if let Some(expr) = provider
@@ -3718,6 +3754,7 @@ impl ReadOnlyProviderConfigs {
         parsed: &super::File<E, NoPlaceholder, LoopSlot, D, AbsoluteBindingAddress>,
         remote: &crate::upstream_exports::AdmittedRemoteBindings,
         session: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+        preread: &super::PreReadProviderSecrets,
     ) -> Result<Self, ProviderConfigResolutionError> {
         let bindings = ProviderAttributeBindings::new(parsed, remote);
         let mut configs = Vec::with_capacity(parsed.providers.len());
@@ -3730,7 +3767,13 @@ impl ReadOnlyProviderConfigs {
         )?;
         for provider in &checked {
             let attributes = bindings
-                .attributes(&provider.name, &provider.attributes, session)?
+                .attributes(
+                    &provider.name,
+                    &provider.attributes,
+                    session,
+                    &crate::provider::ProviderInstanceKey::from(provider),
+                    preread,
+                )?
                 .into_iter()
                 .map(|(key, value)| {
                     value

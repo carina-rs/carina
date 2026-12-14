@@ -28,7 +28,9 @@ pub use protected_regions::DiagnosticFileText;
 pub(crate) use protected_regions::{AdmittedLintName, LintSource};
 mod blocks;
 mod config;
-pub mod provider_config_value;
+pub mod provider_secret_inputs;
+pub use provider_secret_inputs::PreReadProviderSecrets;
+mod provider_config_value;
 pub use provider_config_value::{
     ProviderConfigValue, ResolvedProviderConfigValue, SecretEnvMarker,
     UnresolvedProviderConfigValue,
@@ -148,11 +150,11 @@ pub(crate) use ast::{
 };
 pub(crate) use config::ProviderCustomTypeSource;
 pub use config::{
-    CustomTypeResolver, CustomTypeValidationError, CustomTypeValidationTarget,
-    CustomTypeValidatorFn, DecryptError, DecryptorFn, IdentifiedCustomTypeDeclaration,
-    LoadedProviderContext, NonEmptySchemaTypeOwners, OwnedTypeIdentity, ProviderContext,
-    ProviderCustomTypes, ResolvedSchemaType, SchemaTypeOwner, unavailable_provider_kinds,
-    validate_custom_type_value,
+    CredentialDefaultsError, CustomTypeResolver, CustomTypeValidationError,
+    CustomTypeValidationTarget, CustomTypeValidatorFn, DecryptError, DecryptorFn,
+    IdentifiedCustomTypeDeclaration, LoadedProviderContext, NonEmptySchemaTypeOwners,
+    OwnedTypeIdentity, ProviderConfigDeclaration, ProviderContext, ProviderCustomTypes,
+    ResolvedSchemaType, SchemaTypeOwner, unavailable_provider_kinds, validate_custom_type_value,
 };
 #[cfg(test)]
 pub(crate) use config::{fixture_custom_type_rejection, fixture_invalid_custom_type_value};

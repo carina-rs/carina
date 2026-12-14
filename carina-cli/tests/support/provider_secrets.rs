@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 #[path = "command_output.rs"]
-mod command_output;
+pub(crate) mod command_output;
 pub use command_output::output as bounded_output;
 
 pub const TRACE_FILTER: &str = "warn,carina=trace,carina_cli=trace,carina_core=trace,carina_plugin_host=trace,carina_provider_protocol=trace,carina_provider_resolver=trace,cranelift=warn,wasmtime=warn,regalloc2=warn,winch=warn";

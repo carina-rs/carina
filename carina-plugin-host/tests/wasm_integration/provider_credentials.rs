@@ -30,6 +30,7 @@ async fn secret_session(
                 &parsed,
                 &carina_core::upstream_exports::remote_bindings_for_test(Default::default()),
                 session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
             )
         })
         .unwrap();

@@ -151,6 +151,7 @@ fn provider_attributes_resolve_upstream_state_refs_post_load() {
                 &expanded,
                 &carina_core::upstream_exports::remote_bindings_for_test(remote.clone()),
                 session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
             )
         },
     )

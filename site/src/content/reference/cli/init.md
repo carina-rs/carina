@@ -46,9 +46,9 @@ Re-resolve all provider versions from the constraints in `providers.crn`, ignori
 
 Require the lock file to match `providers.crn` exactly. Errors if any declared provider or current egress declaration is missing from the lock file. The command never writes the lock or prompts. Intended for CI, similar to `cargo --locked`.
 
-Carina reads only provider lock format version 5. Versions 1–4, GitHub entries without an exact release tag and asset ID or revision artifact ID, and legacy signer pins are rejected in every mode. To rewrite an older lock, run `carina init [path]` with Carina v0.15.0. If it requires a recovery command such as `providers repin-discovery` or `providers repin-identity`, run that command with v0.15.0 first, then run `carina init [path]` again.
+Carina writes provider lock format 6 and also reads format 5 as a lock with no credential consent (temporary compatibility tracked by carina#4741). Versions 1–4, GitHub entries without an exact release tag and asset ID or revision artifact ID, and legacy signer pins are rejected in every mode. To rewrite an older lock, run `carina init [path]` with Carina v0.15.0. If it requires a recovery command such as `providers repin-discovery` or `providers repin-identity`, run that command with v0.15.0 first, then run `carina init [path]` again.
 
-`--upgrade` and `--locked` are mutually exclusive. `--accept-egress` also conflicts with `--locked`.
+`--upgrade` and `--locked` are mutually exclusive. `--accept-egress` and `--accept-credentials` also conflict with `--locked`.
 
 ### `--accept-egress <SOURCE>`
 
@@ -144,3 +144,50 @@ Migrate and replace a stale state already present at the new backend:
 ```bash
 carina init --migrate-state --force
 ```
+
+## Provider credential consent
+
+A provider may declare default environment variable names for its secret configuration
+attributes. Init reads these names from the component bytes without running the provider
+or reading environment values. Other than verified, allow-listed carina-rs providers,
+each source needs consent: init displays the attribute and ordered candidates, then asks
+`Allow? [y/N]` on a terminal. Refusal leaves the existing provider lock intact.
+
+Use repeatable `--accept-credentials <SOURCE>` or comma-separated
+`CARINA_ACCEPT_CREDENTIALS` in non-interactive runs. Source and relative file-path
+matching follow `--accept-egress`, but the two permissions are independent:
+
+```sh
+carina init --accept-credentials github.com/example/carina-provider-example
+CARINA_ACCEPT_CREDENTIALS='file://provider.wasm,example/provider' carina init
+```
+
+The lock records names only:
+
+```toml
+version = 6
+
+[[provider]]
+name = "example"
+source = "file://provider.wasm"
+mode = "file"
+sha256 = "..."
+
+[provider.credentials]
+consent = "explicit"
+attributes = { api_token = ["ACME_TOKEN", "ACME_TOKEN_FALLBACK"] }
+```
+
+Adding, removing or reordering candidates in a nonempty declaration requires renewed
+consent; init displays the previous and current names. When the declaration becomes
+empty, init displays the removed names and removes the credential record without
+prompting, including in non-interactive runs. Runtime commands reject a stale record
+until init updates the lock. An unchanged declaration reuses consent. When two
+sources name the same variable, init adds `(also read by SOURCE)` and still requires
+each source's consent. Named instances share their source's consent, while an authored
+`env("NAME")` selects its own variable without additional consent.
+
+`init --locked` verifies the exact declaration and never prompts or accepts changed
+permissions from the environment. A format-5 lock has no credential records, so a
+provider declaring defaults requires init consent before runtime use. Live and saved
+apply refuse missing or stale consent and direct the user to init.

@@ -534,6 +534,7 @@ mod provider_scope_evidence_tests {
                     &parsed,
                     &std::collections::BTreeMap::new(),
                     session,
+                    &carina_core::parser::PreReadProviderSecrets::new([]),
                 )
             },
         )
@@ -2919,6 +2920,7 @@ mod schema_fingerprint_tests {
                     &parsed,
                     &std::collections::BTreeMap::new(),
                     session,
+                    &carina_core::parser::PreReadProviderSecrets::new([]),
                 )
             },
         )
@@ -5908,6 +5910,7 @@ pub(crate) async fn run_plan_using(
         base_dir,
         &catalog,
         validated_config.context().schemas(),
+        validated_config.context().credential_catalog(),
     )
     .await?;
     let output: PlanOutput<'_> = match output_request {
@@ -6302,6 +6305,7 @@ pub(crate) async fn prepare_plan_identity_and_provider_inputs(
             .provider_context()
             .with_runtime(provider_context),
         validated_config.context().schemas(),
+        validated_config.context().credential_catalog(),
     )
     .await?;
 
@@ -6496,6 +6500,7 @@ pub(crate) fn seed_cycle_guard(base_dir: &ResolvedPath) -> HashSet<CanonicalPath
 pub(crate) struct ResolvedProviderInputs<C = ResolvedProviderConfigs> {
     configs: C,
     remote_bindings: AdmittedRemoteBindings,
+    preread: crate::wiring::PreparedProviderSecrets,
 }
 
 pub(crate) type ReadOnlyProviderInputs =
@@ -6507,6 +6512,10 @@ impl<C> ResolvedProviderInputs<C> {
     }
     pub(crate) fn remote_bindings(&self) -> &AdmittedRemoteBindings {
         &self.remote_bindings
+    }
+
+    pub(crate) fn preread(&self) -> &crate::wiring::PreparedProviderSecrets {
+        &self.preread
     }
 
     pub(crate) fn into_parts(self) -> (C, AdmittedRemoteBindings) {
@@ -6532,7 +6541,15 @@ pub(crate) async fn load_and_resolve_provider_configs<
     base_dir: &ResolvedPath,
     provider_context: &ProviderContext,
     schemas: &carina_core::schema::SchemaRegistry,
+    credential_catalog: &crate::wiring::RuntimeCredentialCatalog,
 ) -> Result<ResolvedProviderInputs, AppError> {
+    let preread = crate::wiring::pre_read_declared_provider_secrets(
+        credential_catalog,
+        parsed,
+        provider_context,
+        runtime.environment(),
+        base_dir,
+    )?;
     crate::wiring::settle_type_checks(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
             provider_context,
@@ -6558,14 +6575,19 @@ pub(crate) async fn load_and_resolve_provider_configs<
                         .collect::<Vec<_>>(),
                 )
                 .await?;
-                let configs =
-                    ResolvedProviderConfigs::resolve_with_remote(parsed, &remote_bindings, session)
-                        .map_err(provider_config_resolution_error)?;
+                let configs = ResolvedProviderConfigs::resolve_with_remote(
+                    parsed,
+                    &remote_bindings,
+                    session,
+                    preread.as_preread(),
+                )
+                .map_err(provider_config_resolution_error)?;
                 carina_core::resolver::resolve_loaded_inputs(parsed, &remote_bindings, session)
                     .map_err(AppError::ValueResolution)?;
                 Ok(ResolvedProviderInputs {
                     configs,
                     remote_bindings,
+                    preread,
                 })
             },
         )
@@ -6582,7 +6604,15 @@ pub(crate) async fn load_and_resolve_read_only_provider_configs<E>(
     base_dir: &ResolvedPath,
     provider_context: &ProviderContext,
     schemas: &carina_core::schema::SchemaRegistry,
+    credential_catalog: &crate::wiring::RuntimeCredentialCatalog,
 ) -> Result<ReadOnlyProviderInputs, AppError> {
+    let preread = crate::wiring::pre_read_declared_provider_secrets(
+        credential_catalog,
+        parsed,
+        provider_context,
+        runtime.environment(),
+        base_dir,
+    )?;
     crate::wiring::settle_type_checks(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
             provider_context,
@@ -6600,11 +6630,13 @@ pub(crate) async fn load_and_resolve_read_only_provider_configs<E>(
                     parsed,
                     &remote_bindings,
                     session,
+                    preread.as_preread(),
                 )
                 .map_err(provider_config_resolution_error)?;
                 Ok(ResolvedProviderInputs {
                     configs,
                     remote_bindings,
+                    preread,
                 })
             },
         )
@@ -7474,6 +7506,7 @@ mod load_upstream_states_tests {
             &ResolvedPath::new(&downstream).unwrap(),
             &context,
             &schemas,
+            &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
         )
         .await
         .expect("unrelated invalid exports must not block provider-only commands");
@@ -7517,6 +7550,7 @@ mod load_upstream_states_tests {
             &base,
             &context,
             &schemas,
+            &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
         )
         .await
         .unwrap();
@@ -7526,6 +7560,7 @@ mod load_upstream_states_tests {
             &base,
             &context,
             &schemas,
+            &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
         )
         .await
         .unwrap();
@@ -7851,6 +7886,7 @@ mod load_upstream_states_tests {
             &carina_core::paths::ResolvedPath::new(dir.path()).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &carina_core::schema::SchemaRegistry::new(),
+            &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
         )
         .await
         {
@@ -7900,6 +7936,7 @@ mod load_upstream_states_tests {
             &carina_core::paths::ResolvedPath::new(dir.path()).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &carina_core::schema::SchemaRegistry::new(),
+            &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
         )
         .await
         {
@@ -7961,6 +7998,7 @@ mod load_upstream_states_tests {
             &carina_core::paths::ResolvedPath::new(temp.path()).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &carina_core::schema::SchemaRegistry::new(),
+            &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
         )
         .await
         .expect("read/delete provider construction must not load tag-only upstreams");
@@ -8007,6 +8045,7 @@ mod load_upstream_states_tests {
             &carina_core::paths::ResolvedPath::new(&downstream).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &carina_core::schema::SchemaRegistry::new(),
+            &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
         )
         .await
         .expect("provider scope must load upstreams reached through resource attributes");
@@ -9278,6 +9317,7 @@ mod run_plan_out_tests {
                     &parsed,
                     &std::collections::BTreeMap::new(),
                     session,
+                    &carina_core::parser::PreReadProviderSecrets::new([]),
                 )
             },
         )
@@ -9716,6 +9756,7 @@ mod run_plan_out_tests {
                     &parsed,
                     &std::collections::BTreeMap::new(),
                     session,
+                    &carina_core::parser::PreReadProviderSecrets::new([]),
                 )
             },
         )
@@ -9826,6 +9867,7 @@ mod run_plan_out_tests {
                     &parsed,
                     &std::collections::BTreeMap::new(),
                     session,
+                    &carina_core::parser::PreReadProviderSecrets::new([]),
                 )
             },
         )
@@ -9972,6 +10014,7 @@ mod run_plan_out_tests {
                     &parsed,
                     &std::collections::BTreeMap::new(),
                     session,
+                    &carina_core::parser::PreReadProviderSecrets::new([]),
                 )
             },
         )
@@ -10064,6 +10107,7 @@ mod run_plan_out_tests {
                     &parsed,
                     &std::collections::BTreeMap::new(),
                     session,
+                    &carina_core::parser::PreReadProviderSecrets::new([]),
                 )
             },
         )
@@ -10160,6 +10204,7 @@ mod run_plan_out_tests {
                     &parsed,
                     &std::collections::BTreeMap::new(),
                     session,
+                    &carina_core::parser::PreReadProviderSecrets::new([]),
                 )
             },
         )
@@ -10238,6 +10283,7 @@ mod run_plan_out_tests {
                     &parsed,
                     &std::collections::BTreeMap::new(),
                     session,
+                    &carina_core::parser::PreReadProviderSecrets::new([]),
                 )
             },
         )
@@ -10290,6 +10336,7 @@ mod run_plan_out_tests {
                     &parsed,
                     &std::collections::BTreeMap::new(),
                     session,
+                    &carina_core::parser::PreReadProviderSecrets::new([]),
                 )
             },
         )

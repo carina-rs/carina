@@ -1197,7 +1197,7 @@ fn validate_reports_unsupported_lock_versions_in_human_and_json() {
     let fixture = tempfile::tempdir().unwrap();
     std::fs::write(fixture.path().join("providers.crn"), "provider mock {}\n").unwrap();
     let init = carina_core::hint::ProjectCommand::new("init", fixture.path()).to_string();
-    for version in 1..carina_provider_resolver::LockFile::CURRENT_VERSION {
+    for version in 1..5 {
         std::fs::write(
             fixture.path().join("carina-providers.lock"),
             format!("version = {version}\n"),
@@ -1210,7 +1210,7 @@ fn validate_reports_unsupported_lock_versions_in_human_and_json() {
         let message = json["errors"][0]["message"].as_str().unwrap();
         for expected in [
             format!("uses format version {version}"),
-            "reads only version 5".into(),
+            "reads versions 5 and 6".into(),
             "Carina v0.15.0".into(),
             format!("run `{init}` with v0.15.0"),
             "`providers repin-discovery` or `providers repin-identity`".into(),

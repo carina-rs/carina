@@ -729,3 +729,13 @@ Analysis calls to `validate_config` omit secret attributes. Runtime calls and
 The host inventories their SecretPayloads before callbacks, so diagnostic
 messages and causes are masked even without guest registration. Provider
 configuration is not a public resource attribute and is never copied to state.
+
+## Initializing with declared defaults
+
+With `credentials: { api_token: ["ACME_TOKEN", "ACME_TOKEN_FALLBACK"] }` in
+`export_provider!`, initialize from the supplied `api_token` config string. The host
+selects the first nonempty consented candidate only when the user omitted the
+attribute. Explicit `env("NAME")` never falls back. Validate and LSP withhold secret
+attributes; callbacks must allow those analysis inputs. Host masking is installed
+before runtime callbacks receive values. Existing WIT 0.3.0 guest registration APIs
+remain available; default metadata does not change the guest interface.

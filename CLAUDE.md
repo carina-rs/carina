@@ -742,13 +742,24 @@ type each bullet names; read that type's rustdoc for the details.
   Validated schema compilation and witness walks preserve both. The syntax-only
   provider-secret checker mints opaque recipes only for direct literal env calls.
   Analysis never reads them or sends secret attributes to validate_config.
-  Runtime reads the command EnvironmentSnapshot directly into SecretPayload;
+  Authored runtime recipes read the command EnvironmentSnapshot directly into SecretPayload;
   ProviderConfigValue keeps public constructors separate from protected storage.
   Session masking derives from payloads before callbacks. Saved-plan format 54
   stores SecretEnv selected-name/Argon2id markers and verifies fresh checked
   recipes at the existing rehydration boundary. Markers grant no env-read
   authority. ReadOnlyProviderConfigs carries the same payloads without desired
-  projections. WIT 0.3.0, lock 5, state 22 and existing guest registration stay.
+  projections. Agreed defaults come from the version-1 carina:credentials section;
+  init reads bytes only and records source/ordered-declaration consent in lock 6.
+  Format 5 temporarily reads without credential records (carina#4741).
+  ProviderConfigDeclaration keeps schemas and agreed default descriptions together
+  across context copies.
+  Resolver/CLI alone hold concrete consent witnesses. The resolver's sole declared
+  reader accepts only consent for that source and ordered declaration. Init approval
+  witnesses retain that scope, and lock witnesses look up their matching stored record.
+  The reader seals selected nonempty values; core receives explicit PreReadProviderSecrets
+  batches and merges only omitted declared-secret slots. Missing Required defaults
+  fail before provider construction; authored env never falls back. Candidate reorder
+  is consent drift. WIT 0.3.0, state 22 and existing guest registration stay.
 - **Schema field transport**: `StructField` and `AttributeSchema` cross the
   WASM boundary as JSON via the `schemas: func() -> string` WIT export. The
   sole typed core/protocol boundary is `carina_core::protocol_convert`: the SDK

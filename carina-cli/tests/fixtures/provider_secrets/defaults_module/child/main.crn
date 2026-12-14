@@ -1,0 +1,2 @@
+arguments { n: String }
+acme.test.widget { name = n }

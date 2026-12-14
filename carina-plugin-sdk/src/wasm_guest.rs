@@ -816,6 +816,14 @@ macro_rules! __carina_egress_json {
 /// ```
 #[macro_export]
 macro_rules! export_provider {
+    ($provider_type:ty, credentials: { $($attribute:ident: [$($variable:literal),* $(,)?]),* $(,)? } $(,)?) => {
+        $crate::__carina_credentials_section!($($attribute: [$($variable),*]),*);
+        $crate::export_provider!(@internal $provider_type, provider);
+    };
+    ($provider_type:ty, $world:ident, egress: [$($host:literal),* $(,)?], credentials: { $($attribute:ident: [$($variable:literal),* $(,)?]),* $(,)? } $(,)?) => {
+        $crate::__carina_credentials_section!($($attribute: [$($variable),*]),*);
+        $crate::export_provider!($provider_type, $world, egress: [$($host),*]);
+    };
     ($provider_type:ty) => {
         $crate::export_provider!(@internal $provider_type, provider);
     };
@@ -2722,6 +2730,153 @@ macro_rules! export_provider {
     };
 }
 
+// Const encoding keeps the declaration in a used section without guest execution.
+#[doc(hidden)]
+pub const fn credentials_json_size(attributes: &[(&str, &[&str])]) -> usize {
+    let mut size = b"{\"version\":1,\"attributes\":{".len() + 2;
+    let mut i = 0;
+    while i < attributes.len() {
+        let (attribute, names) = attributes[i];
+        assert!(
+            !names.is_empty(),
+            "credential candidate lists must not be empty"
+        );
+        size += if i == 0 { 0 } else { 1 };
+        size += json_string_size(attribute) + b":{\"env\":[".len() + 2;
+        let mut j = 0;
+        while j < names.len() {
+            let name = names[j].as_bytes();
+            assert!(!name.is_empty(), "credential names must not be empty");
+            let mut k = 0;
+            while k < name.len() {
+                assert!(
+                    name[k] != b'=' && name[k] != 0,
+                    "credential names cannot contain '=' or NUL"
+                );
+                k += 1;
+            }
+            k = 0;
+            while k < j {
+                assert!(
+                    !same_bytes(name, names[k].as_bytes()),
+                    "duplicate credential candidate"
+                );
+                k += 1;
+            }
+            size += json_string_size(names[j]) + if j == 0 { 0 } else { 1 };
+            j += 1;
+        }
+        i += 1;
+    }
+    size
+}
+const fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+const fn json_string_size(value: &str) -> usize {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    let mut size = 2;
+    while i < bytes.len() {
+        size += match bytes[i] {
+            b'"' | b'\\' => 2,
+            0..=31 => 6,
+            _ => 1,
+        };
+        i += 1;
+    }
+    size
+}
+const fn put<const N: usize>(output: &mut [u8; N], mut offset: usize, bytes: &[u8]) -> usize {
+    let mut i = 0;
+    while i < bytes.len() {
+        output[offset] = bytes[i];
+        offset += 1;
+        i += 1;
+    }
+    offset
+}
+const fn put_json<const N: usize>(output: &mut [u8; N], mut offset: usize, value: &str) -> usize {
+    offset = put(output, offset, b"\"");
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'"' || byte == b'\\' {
+            output[offset] = b'\\';
+            output[offset + 1] = byte;
+            offset += 2;
+        } else if byte < 32 {
+            offset = put(output, offset, b"\\u00");
+            output[offset] = b"0123456789abcdef"[(byte >> 4) as usize];
+            output[offset + 1] = b"0123456789abcdef"[(byte & 15) as usize];
+            offset += 2;
+        } else {
+            output[offset] = byte;
+            offset += 1;
+        }
+        i += 1;
+    }
+    put(output, offset, b"\"")
+}
+#[doc(hidden)]
+pub const fn credentials_json_bytes<const N: usize>(attributes: &[(&str, &[&str])]) -> [u8; N] {
+    assert!(N == credentials_json_size(attributes));
+    let mut output = [0; N];
+    let mut offset = put(&mut output, 0, b"{\"version\":1,\"attributes\":{");
+    let mut i = 0;
+    while i < attributes.len() {
+        if i != 0 {
+            offset = put(&mut output, offset, b",");
+        }
+        let (attribute, names) = attributes[i];
+        offset = put_json(&mut output, offset, attribute);
+        offset = put(&mut output, offset, b":{\"env\":[");
+        let mut j = 0;
+        while j < names.len() {
+            if j != 0 {
+                offset = put(&mut output, offset, b",");
+            }
+            offset = put_json(&mut output, offset, names[j]);
+            j += 1;
+        }
+        offset = put(&mut output, offset, b"]}");
+        i += 1;
+    }
+    let _ = put(&mut output, offset, b"}}");
+    output
+}
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __carina_credentials_json {
+    ($($attribute:ident: [$($variable:literal),* $(,)?]),* $(,)?) => {{
+        const ATTRIBUTES: &[(&str, &[&str])] = &[$((stringify!($attribute), &[$($variable),*])),*];
+        const SIZE: usize = $crate::wasm_guest::credentials_json_size(ATTRIBUTES);
+        const BYTES: [u8; SIZE] = $crate::wasm_guest::credentials_json_bytes(ATTRIBUTES);
+        match ::core::str::from_utf8(&BYTES) { Ok(value) => value, Err(_) => panic!("invalid credential declaration encoding") }
+    }};
+}
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __carina_credentials_section {
+    ($($attribute:ident: [$($variable:literal),* $(,)?]),* $(,)?) => {
+        #[used]
+        #[unsafe(link_section = "carina:credentials")]
+        static __CARINA_CREDENTIAL_DECLARATION: [u8; $crate::__carina_credentials_json!($($attribute: [$($variable),*]),*).len()] =
+            $crate::wasm_guest::egress_json_bytes($crate::__carina_credentials_json!($($attribute: [$($variable),*]),*));
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3001,4 +3156,25 @@ mod tests {
 #[doc(hidden)]
 pub fn enter_export() {
     crate::diagnostics::install_panic_hook();
+}
+
+#[cfg(test)]
+mod credential_declaration_tests {
+    #[test]
+    fn credentials_macro_emits_version1_ordered_attributes() {
+        let json = crate::__carina_credentials_json!(api_token: ["ACME_TOKEN", "ACME_TOKEN_FALLBACK"], opt_token: ["OPT_TOKEN"]);
+        let declaration: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(declaration["version"], 1);
+        assert_eq!(
+            declaration["attributes"]["api_token"]["env"],
+            serde_json::json!(["ACME_TOKEN", "ACME_TOKEN_FALLBACK"])
+        );
+    }
+    #[test]
+    fn credentials_macro_without_defaults_is_compatible() {
+        assert_eq!(
+            crate::__carina_credentials_json!(),
+            "{\"version\":1,\"attributes\":{}}"
+        );
+    }
 }

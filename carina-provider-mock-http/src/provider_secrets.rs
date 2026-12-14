@@ -1,4 +1,4 @@
-//! Explicit provider secrets. This guest deliberately never registers material.
+//! Provider secrets. This guest deliberately never registers material.
 #[cfg(target_arch = "wasm32")]
 use carina_plugin_sdk::core::provider_text::ProviderDiagnostic;
 use carina_plugin_sdk::core::provider_text::ProviderText;
@@ -68,8 +68,15 @@ impl SecretProvider {
             (
                 "guest_env_absent".into(),
                 Value::Bool(
-                    std::env::var_os("FOO_TOKEN").is_none()
-                        && std::env::var_os("OTHER_TOKEN").is_none(),
+                    [
+                        "FOO_TOKEN",
+                        "OTHER_TOKEN",
+                        "ACME_TOKEN",
+                        "ACME_TOKEN_FALLBACK",
+                        "OPT_TOKEN",
+                    ]
+                    .into_iter()
+                    .all(|name| std::env::var_os(name).is_none()),
                 ),
             ),
         ])

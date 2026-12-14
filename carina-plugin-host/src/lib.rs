@@ -1,5 +1,8 @@
 #![deny(clippy::iter_over_hash_type)]
 
+mod credentials;
+pub use credentials::{AgreedCredentialDeclaration, CredentialAgreementError};
+
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
 

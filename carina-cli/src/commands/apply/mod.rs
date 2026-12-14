@@ -2192,6 +2192,7 @@ async fn prepare_apply_storage(
                         .provider_context()
                         .with_runtime(provider_context),
                     validated_config.context().schemas(),
+                    validated_config.context().credential_catalog(),
                 )
                 .await?;
                 let (bucket_provider, bucket_normalizer) = create_state_bucket_bootstrap_provider(
@@ -2377,8 +2378,17 @@ async fn load_apply_provider_inputs<
     base_dir: &ResolvedPath,
     provider_context: &ProviderContext,
     schemas: &carina_core::schema::SchemaRegistry,
+    credential_catalog: &crate::wiring::RuntimeCredentialCatalog,
 ) -> Result<ResolvedProviderInputs, AppError> {
-    load_and_resolve_provider_configs(runtime, parsed, base_dir, provider_context, schemas).await
+    load_and_resolve_provider_configs(
+        runtime,
+        parsed,
+        base_dir,
+        provider_context,
+        schemas,
+        credential_catalog,
+    )
+    .await
 }
 
 async fn create_state_bucket_bootstrap_provider<R>(
@@ -2522,6 +2532,7 @@ async fn run_apply_locked_owned(
                     .provider_context()
                     .with_runtime(provider_context),
                 validated_config.context().schemas(),
+                validated_config.context().credential_catalog(),
             )
             .await?;
             let provider_configs = provider_inputs.configs();

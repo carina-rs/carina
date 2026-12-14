@@ -1382,6 +1382,7 @@ async fn run_state_bucket_delete(
             .provider_context()
             .with_runtime(provider_context),
         validated_config.context().schemas(),
+        validated_config.context().credential_catalog(),
     )
     .await?;
     let bucket_provider = create_state_bucket_delete_provider(
@@ -1486,6 +1487,7 @@ async fn load_state_bucket_delete_provider_inputs<E>(
     base_dir: &carina_core::paths::ResolvedPath,
     provider_context: &ProviderContext,
     schemas: &carina_core::schema::SchemaRegistry,
+    credential_catalog: &crate::wiring::RuntimeCredentialCatalog,
 ) -> Result<ReadOnlyProviderInputs, AppError> {
     load_and_resolve_read_only_provider_configs(
         runtime,
@@ -1493,6 +1495,7 @@ async fn load_state_bucket_delete_provider_inputs<E>(
         base_dir,
         provider_context,
         schemas,
+        credential_catalog,
     )
     .await
 }
@@ -1643,6 +1646,7 @@ pub(crate) async fn run_state_refresh_locked(
         base_dir,
         &ctx.provider_context().with_runtime(provider_context),
         ctx.schemas(),
+        ctx.credential_catalog(),
     )
     .await?;
 
@@ -1961,6 +1965,7 @@ pub(crate) async fn run_state_refresh_locked(
                 orphans: &desired_orphans,
                 data_source_values: &data_source_values,
                 remote_bindings: provider_inputs.remote_bindings(),
+                preread: provider_inputs.preread(),
                 refresh_phase: &refresh_phase,
                 saved_dependencies: &saved_dep_bindings,
             };
@@ -3508,6 +3513,7 @@ mod tests {
             &carina_core::paths::ResolvedPath::new(&downstream).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &carina_core::schema::SchemaRegistry::new(),
+            &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
         )
         .await
         .expect("state bucket delete provider inputs must resolve");
@@ -3580,6 +3586,7 @@ mod tests {
                     &root,
                     &context,
                     &schemas,
+                    &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
                 )
                 .await;
                 if value == Some("private-provider-token") {
@@ -3600,6 +3607,97 @@ mod tests {
                         Err(error) => error,
                     };
                     assert!(error.to_string().contains("secret attribute api_token reads environment variable FOO_TOKEN, which is"), "{error}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bucket_delete_receives_preread_defaults() {
+        use carina_core::parser::{ProviderConfiguration, ProviderConfigurations};
+        use carina_core::schema::{AttributeType, SecretRequirement, ValidatedConfigSchema};
+        for optional in [false, true] {
+            for value in [Some("private-provider-token"), None, Some("")] {
+                let directory = tempfile::tempdir().unwrap();
+                for (file, source) in [
+                    ("main.crn", ""),
+                    (
+                        "providers.crn",
+                        r#"provider acme { source = "file:///test-providers/acme.wasm" }"#,
+                    ),
+                    ("backend.crn", "backend local {}"),
+                ] {
+                    std::fs::write(directory.path().join(file), source).unwrap();
+                }
+                let context = ProviderContext::new(carina_core::EnvironmentSnapshot::new(
+                    value.map(|value| ("ACME_TOKEN".into(), value.into())),
+                ))
+                .with_config_schema(
+                    "acme",
+                    ValidatedConfigSchema::builder()
+                        .secret_attribute(
+                            "api_token",
+                            AttributeType::string(),
+                            if optional {
+                                SecretRequirement::Optional
+                            } else {
+                                SecretRequirement::Required
+                            },
+                        )
+                        .secret_attribute(
+                            "opt_token",
+                            AttributeType::string(),
+                            SecretRequirement::Optional,
+                        )
+                        .build()
+                        .unwrap(),
+                )
+                .with_credential_defaults(
+                    "acme",
+                    std::collections::BTreeMap::from([
+                        (
+                            "api_token".into(),
+                            vec!["ACME_TOKEN".into(), "ACME_TOKEN_FALLBACK".into()],
+                        ),
+                        ("opt_token".into(), vec!["OPT_TOKEN".into()]),
+                    ]),
+                )
+                .unwrap();
+                let root = carina_core::paths::ResolvedPath::new(directory.path()).unwrap();
+                let schemas = carina_core::schema::SchemaRegistry::new();
+                let loaded = load_configuration_with_config(&root, &context, &schemas).unwrap();
+                let parsed = resolve_authored_file_for_test(loaded.parsed.into_parsed(), &root);
+                let result = load_state_bucket_delete_provider_inputs(
+                    &crate::test_support::TestCommandRuntime::new()
+                        .with_environment(context.environment.clone()),
+                    &parsed,
+                    &root,
+                    &context,
+                    &schemas,
+                    &crate::wiring::test_credential_catalog(),
+                )
+                .await;
+                if value == Some("private-provider-token") {
+                    assert!(
+                        result.unwrap().configs().configurations()[0].attributes()["api_token"]
+                            .secret_payload()
+                            .is_some()
+                    );
+                } else if optional {
+                    assert!(
+                        !result.unwrap().configs().configurations()[0]
+                            .attributes()
+                            .contains_key("api_token")
+                    );
+                } else {
+                    let error = match result {
+                        Ok(_) => panic!("missing required defaults must fail"),
+                        Err(error) => error,
+                    };
+                    assert_eq!(
+                        error.to_string(),
+                        "provider acme: secret attribute api_token is required; set one of ACME_TOKEN, ACME_TOKEN_FALLBACK, or write api_token = env(\"NAME\") in the provider block"
+                    );
                 }
             }
         }
@@ -3875,6 +3973,7 @@ mod tests {
             &carina_core::paths::ResolvedPath::new(&downstream).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &carina_core::schema::SchemaRegistry::new(),
+            &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
         )
         .await
         {
@@ -3906,6 +4005,7 @@ mod tests {
             &carina_core::paths::ResolvedPath::new(&base_dir).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &carina_core::schema::SchemaRegistry::new(),
+            &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
         )
         .await
         .expect("bucket delete must not load tag-only upstream state");
@@ -3973,6 +4073,7 @@ mod tests {
             &carina_core::paths::ResolvedPath::new(temp.path()).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             &carina_core::schema::SchemaRegistry::new(),
+            &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
         )
         .await
         .expect("deferred default tags must not block bucket provider construction");
