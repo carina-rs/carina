@@ -1348,7 +1348,7 @@ async fn run_state_bucket_delete(
 
     println!(
         "{}",
-        "WARNING: This will delete the state bucket and all state history."
+        "WARNING: This will delete the state bucket and every object and object version in it, including all state history."
             .red(color_mode)
             .bold(color_mode)
     );
@@ -1396,7 +1396,8 @@ async fn run_state_bucket_delete(
     )
     .await?;
 
-    // First, try to empty the bucket (delete all objects and versions)
+    // The delete requests force_delete, so the provider empties the bucket
+    // (all objects and versions) before deleting it.
     println!();
     println!("{}", "Emptying bucket...".cyan(color_mode));
 

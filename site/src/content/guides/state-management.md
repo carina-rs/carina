@@ -128,7 +128,7 @@ To delete an auto-created state bucket, use:
 carina state bucket-delete <bucket-name> --force
 ```
 
-This is a destructive operation that removes the bucket and all state history.
+This is a destructive operation that removes the bucket and every object and object version in it, including all state history.
 
 ## Configuring the GitHub backend
 

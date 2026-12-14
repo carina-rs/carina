@@ -267,7 +267,7 @@ create normally.
 
 ### `bucket-delete`
 
-Delete the state bucket. This is a destructive operation that removes the bucket and all state history.
+Delete the state bucket. This is a destructive operation that removes the bucket and every object and object version in it, including all state history.
 
 ```bash
 carina state bucket-delete [OPTIONS] <BUCKET_NAME> [PATH]
