@@ -8890,6 +8890,11 @@ impl std::fmt::Display for CanonicalCustomTypeValue {
 /// logic (configuration validation, provider instantiation, schemas).
 /// The CLI uses factories instead of hardcoded provider name matching.
 pub trait ProviderFactory: Send + Sync {
+    /// Agreed credential descriptions, without consent or environment access.
+    fn credential_defaults(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        std::collections::BTreeMap::new()
+    }
+
     /// Provider name (e.g., "aws", "awscc")
     fn name(&self) -> &str;
 
@@ -9111,7 +9116,10 @@ impl LoadedProviderSnapshot {
                     .map(|factory| {
                         (
                             factory.name().into(),
-                            factory.schema_witness().config().clone(),
+                            crate::parser::ProviderConfigDeclaration::new(
+                                factory.schema_witness().config().clone(),
+                                factory.credential_defaults(),
+                            ),
                         )
                     })
                     .collect(),
@@ -9685,6 +9693,7 @@ struct OwnerCustomTypeIndex {
 struct ProviderFactorySchemaSnapshot {
     name: String,
     witness: ValidatedProviderSchemaWitness,
+    config: crate::parser::ProviderConfigDeclaration,
 }
 
 fn capture_provider_factory_schema_snapshot(
@@ -9692,9 +9701,17 @@ fn capture_provider_factory_schema_snapshot(
 ) -> Vec<ProviderFactorySchemaSnapshot> {
     factories
         .iter()
-        .map(|factory| ProviderFactorySchemaSnapshot {
-            name: factory.name().to_string(),
-            witness: factory.schema_witness(),
+        .map(|factory| {
+            let witness = factory.schema_witness();
+            let config = crate::parser::ProviderConfigDeclaration::new(
+                witness.config().clone(),
+                factory.credential_defaults(),
+            );
+            ProviderFactorySchemaSnapshot {
+                name: factory.name().to_string(),
+                witness,
+                config,
+            }
         })
         .collect()
 }
@@ -10076,7 +10093,7 @@ pub fn loaded_provider_snapshot_from_factories(
             environment,
             provider_config_schemas: snapshot
                 .iter()
-                .map(|factory| (factory.name.clone(), factory.witness.config().clone()))
+                .map(|factory| (factory.name.clone(), factory.config.clone()))
                 .collect(),
             decryptor: None,
             custom_types,
@@ -10603,6 +10620,10 @@ mod tests {
             .unwrap();
             let snapshots = [ProviderFactorySchemaSnapshot {
                 name: "test".into(),
+                config: crate::parser::ProviderConfigDeclaration::new(
+                    witness.config().clone(),
+                    BTreeMap::new(),
+                ),
                 witness,
             }];
             let index = build_owner_custom_type_index(&snapshots);
@@ -11702,6 +11723,10 @@ mod tests {
         ]
         .map(|(owner, kind)| ProviderFactorySchemaSnapshot {
             name: owner.into(),
+            config: crate::parser::ProviderConfigDeclaration::new(
+                ValidatedConfigSchema::validate(BTreeMap::new()).unwrap(),
+                BTreeMap::new(),
+            ),
             witness: ValidatedProviderSchemaWitness::new(
                 Vec::new(),
                 ValidatedConfigSchema::validate(BTreeMap::from([(

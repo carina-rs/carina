@@ -136,3 +136,47 @@ pub const CASES: &[(&str, &str, &str)] = &[
         "secret() and decrypt() cannot be used in provider or backend configuration.",
     ),
 ];
+
+pub struct DefaultFactory;
+impl ProviderFactory for DefaultFactory {
+    fn name(&self) -> &str {
+        Factory.name()
+    }
+    fn display_name(&self) -> &str {
+        Factory.display_name()
+    }
+    fn schemas(&self) -> Vec<ValidatedResourceSchema> {
+        Factory.schemas()
+    }
+    fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
+        Factory.schema_witness()
+    }
+    fn credential_defaults(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        std::collections::BTreeMap::from([
+            ("api_token".into(), vec!["ACME_TOKEN".into()]),
+            ("opt_token".into(), vec!["OPT_TOKEN".into()]),
+        ])
+    }
+    fn validate_config(
+        &self,
+        attributes: &CanonicalProviderConfigAttributes,
+        session: &ProviderValidationInputs,
+    ) -> ProviderResult<()> {
+        Factory.validate_config(attributes, session)
+    }
+    fn create_provider(
+        &self,
+        session: &ProviderSession,
+        mint: InitializeOutcomeMint,
+    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+        Factory.create_provider(session, mint)
+    }
+}
+
+pub fn default_snapshot() -> LoadedProviderSnapshot {
+    loaded_provider_snapshot_from_factories(
+        Arc::new(vec![Box::new(DefaultFactory)]),
+        SchemaRegistry::new(),
+        carina_core::EnvironmentSnapshot::new([]),
+    )
+}

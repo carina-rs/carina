@@ -23,6 +23,8 @@ pub enum InitError {
     #[error(transparent)]
     AcceptedEgress(#[from] carina_provider_resolver::AcceptedEgressSourceError),
     #[error(transparent)]
+    AcceptedCredentials(#[from] carina_provider_resolver::AcceptedCredentialSourceError),
+    #[error(transparent)]
     ProviderResolution(#[from] carina_provider_resolver::ResolveAllError),
     #[error(transparent)]
     CleanupRefused(#[from] carina_core::shutdown::CleanupRefused),
@@ -65,6 +67,7 @@ pub async fn run_init(
                 providers,
                 mode,
                 runtime.accepted_egress(),
+                runtime.accepted_credentials(),
                 &mut |notice| eprintln!("{notice}"),
             )
             .map(|resolved| resolved.len())
@@ -710,7 +713,7 @@ mod tests {
         .unwrap();
 
         let lock = fs::read_to_string(project.path().join("carina-providers.lock")).unwrap();
-        assert!(lock.contains("version = 5"), "{lock}");
+        assert!(lock.contains("version = 6"), "{lock}");
         assert!(
             lock.contains("signature_state = \"required_current\""),
             "{lock}"

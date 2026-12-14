@@ -347,7 +347,7 @@ fn mock_http_test_egress(
         .join("\n");
     assert!(!hosts.is_empty(), "mock HTTP provider must declare egress");
     let lock = format!(
-        "version = 5\n\n[[provider]]\nname = \"mock_http\"\nsource = {source:?}\nmode = \"file\"\nsha256 = {:?}\n\n[provider.egress]\nconsent = \"explicit\"\nhosts = [\n{hosts}\n]\n",
+        "version = 6\n\n[[provider]]\nname = \"mock_http\"\nsource = {source:?}\nmode = \"file\"\nsha256 = {:?}\n\n[provider.egress]\nconsent = \"explicit\"\nhosts = [\n{hosts}\n]\n",
         declaration.sha256().as_str(),
     );
     std::fs::write(lock_dir.join("carina-providers.lock"), lock)
@@ -442,6 +442,7 @@ fn mock_http_ready_config(
                 &parsed,
                 &std::collections::BTreeMap::new(),
                 session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
             )
         },
     )
@@ -940,6 +941,7 @@ fn resolved_provider_configs(
                 &parsed,
                 &std::collections::BTreeMap::new(),
                 session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
             )
         },
     )
@@ -954,6 +956,7 @@ fn empty_resolved_provider_configs() -> carina_core::parser::ResolvedProviderCon
                 &carina_core::parser::ExpandedInferredFile::default(),
                 &std::collections::BTreeMap::new(),
                 session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
             )
         },
     )
@@ -1675,6 +1678,7 @@ fn saved_provider_configs(
                 &parsed,
                 &std::collections::BTreeMap::new(),
                 session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
             )
         },
     )
@@ -1873,6 +1877,7 @@ async fn saved_plan_does_not_match_anonymous_legacy_compositions_by_missing_bind
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         &carina_core::schema::SchemaRegistry::new(),
+        &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
     )
     .await
     .expect("resolve empty provider config");
@@ -2446,6 +2451,7 @@ async fn state_bucket_bootstrap_prepares_resolved_upstream_provider_config() {
         &carina_core::paths::ResolvedPath::new(&downstream).unwrap(),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         &carina_core::schema::SchemaRegistry::new(),
+        &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
     )
     .await
     .expect("bootstrap provider inputs must resolve");
@@ -2494,6 +2500,7 @@ async fn apply_provider_loading_remains_all_strict_for_tag_only_upstreams() {
         &carina_core::paths::ResolvedPath::new(&base_dir).unwrap(),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         &carina_core::schema::SchemaRegistry::new(),
+        &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
     )
     .await
     {
@@ -2622,6 +2629,7 @@ async fn bootstrap_reloaded_snapshot_feeds_fresh_provider_resolution() {
         &carina_core::paths::ResolvedPath::new(&downstream).unwrap(),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         &carina_core::schema::SchemaRegistry::new(),
+        &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
     )
     .await
     .unwrap();
@@ -4153,6 +4161,7 @@ async fn plan_reads_module_data_source_and_resolves_consumer_interpolation() {
                 &expanded,
                 &std::collections::BTreeMap::new(),
                 session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
             )
         },
     )

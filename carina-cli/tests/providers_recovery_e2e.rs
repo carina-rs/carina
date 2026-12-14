@@ -20,7 +20,7 @@ const FIXTURE_ARTIFACT: &[u8] = b"registry sequence notice fixture";
 fn write_protected_lock(base_dir: &Path) {
     fs::write(
         base_dir.join("carina-providers.lock"),
-        r#"version = 5
+        r#"version = 6
 
 [registry_host."registry.carina-rs.dev"]
 discovery_pin_present = true
@@ -115,7 +115,7 @@ transparency_log_present = false
 fn write_current_signer_lock(base_dir: &Path) {
     fs::write(
         base_dir.join("carina-providers.lock"),
-        r#"version = 5
+        r#"version = 6
 
 [registry_host."registry.carina-rs.dev"]
 discovery_pin_present = true
@@ -222,7 +222,7 @@ fn write_unsigned_anchored_lock(base_dir: &Path, sequence: u64) {
     fs::write(
         base_dir.join("carina-providers.lock"),
         format!(
-            r#"version = 5
+            r#"version = 6
 
 [registry_host."registry.carina-rs.dev"]
 discovery_pin_present = true
@@ -373,7 +373,7 @@ fn pending_discovery_repin_previews_and_clears_every_pending_pin_for_the_host() 
     );
 
     let saved = fs::read_to_string(dir.path().join("carina-providers.lock")).unwrap();
-    assert!(saved.starts_with("version = 5\n"), "{saved}");
+    assert!(saved.starts_with("version = 6\n"), "{saved}");
     assert!(
         !saved.contains("migration_pending_discovery_pin"),
         "{saved}"
@@ -438,7 +438,7 @@ fn provider_recovery_on_pending_host_keeps_discovery_blocked() {
         let output = carina(dir.path(), operation, true, "");
         assert!(output.status.success(), "{operation}: {output:?}");
         let saved: toml::Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved["version"].as_integer(), Some(5));
+        assert_eq!(saved["version"].as_integer(), Some(6));
         assert_eq!(saved["registry_host"], before["registry_host"]);
         assert_eq!(
             saved["registry_host"][HOST]["migration_pending_discovery_pins"]

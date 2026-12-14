@@ -166,3 +166,20 @@ When the versions do not match, the host refuses to load the provider and tells 
 ## Next steps
 
 [Your First Provider](/providers/writing/getting-started/) builds a small provider and uses it from a configuration.
+
+## Declared secret defaults
+
+Any provider world can add ordered default names to `export_provider!`:
+
+```rust
+carina_plugin_sdk::export_provider!(
+    WidgetProvider, http, egress: ["api.example.com"],
+    credentials: { api_token: ["ACME_TOKEN", "ACME_TOKEN_FALLBACK"] },
+);
+```
+
+Declare `api_token` Secret in the configuration schema. The SDK embeds a version-1
+`carina:credentials` section; preserve it when processing the component. Init reads
+bytes without guest execution and records source/declaration consent in lock 6.
+Adding, removing or reordering candidates requires renewed consent. Credential
+consent is independent of egress; see [init](/reference/cli/init/#provider-credential-consent).

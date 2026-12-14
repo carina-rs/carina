@@ -191,7 +191,8 @@ carina apply plan.json
 ## Secret provider configuration
 
 A provider-declared secret accepts a direct `env("NAME")`, or omission when
-Optional. Required omission fails validation. Validate and LSP check syntax
+Optional or when the provider declares agreed defaults. Required omission without
+defaults fails validation. Validate and LSP check syntax
 without reading environment values; runtime rejects unset and empty variables.
 The host masks provider diagnostics before callbacks. Human plans omit provider
 configuration and state never stores it.
@@ -199,9 +200,16 @@ configuration and state never stores it.
 `plan --json` and `plan --out` contain the same document. Public provider fields
 remain visible, while secrets use
 `{"SecretEnv":{"variable":"NAME","hash":"$argon2id$..."}}`.
-Saved apply re-reads only the current configuration's checked env recipes and
+Saved apply re-reads the current configuration's checked env recipes and consented
+default candidates, then
 verifies the selected name and Argon2id hash before provider construction.
 Changing the authored name fails even if its value is identical. Unset or
 empty variables fail with the runtime environment diagnostic. Recreate the
 plan after changing a provider secret. A saved marker cannot authorize an
 environment read. Destroy and state refresh resolve the same protected values.
+
+Omitted secrets read only defaults consented for the loaded source and declaration
+by `carina init`. The first nonempty candidate wins; Optional absence creates no
+marker, and Required absence lists the candidates in the error. Explicit env calls
+never fall back. A changed selected fallback name rejects saved apply even when its
+value is identical. JSON records the selected name and Argon2id hash, never the value.

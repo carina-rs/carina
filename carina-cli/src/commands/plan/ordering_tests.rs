@@ -175,6 +175,7 @@ fn try_fixture_document(path: &Path) -> Result<FixtureDocument, String> {
                 &parsed,
                 &Default::default(),
                 session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
             )
         },
     )

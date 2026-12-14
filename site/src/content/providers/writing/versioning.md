@@ -89,7 +89,7 @@ Protocol 18 adds string-valued reference schema leaves and the initialized provi
 
 Rejecting an older provider is deliberate. A protocol bump changes what crosses the boundary, and accepting a provider from the other side of the change would lose information without any error. Protocol 16, for example, replaces the schema's identity boolean with a required closed mode and changes identity from an extra create-only hash input to the complete set of hash inputs. Version-15 providers could set the boolean on mutable attributes, so a version-16 host rejected them before schema decoding and asked for a rebuild. Protocol 12 similarly added a required `write_only` flag to nested struct fields. [docs/protocol.md](https://github.com/carina-rs/carina/blob/main/docs/protocol.md) lists what each version changed.
 
-Protocol 29 requires each config entry to retain its type and mandatory secrecy, including Required/Optional for secrets. Protocol-28 components must rebuild. WIT remains 0.3.0; provider lock version 5 and AWS credential behavior are unchanged. Saved-plan format 54 adds SecretEnv markers.
+Protocol 29 requires each config entry to retain its type and mandatory secrecy, including Required/Optional for secrets. Protocol-28 components must rebuild. WIT remains 0.3.0; AWS credential behavior is unchanged. Provider lock format 6 adds name-only credential consent; format 5 is temporarily readable without credential records (carina#4741). Saved-plan format 54 adds SecretEnv markers.
 
 ## When the protocol changes
 
@@ -111,3 +111,8 @@ Follow semver for your own version as usual. A protocol bump that forces users t
 ## Next steps
 
 [Docs Bundle](/providers/writing/docs-bundle/) describes how a provider will ship its documentation to the registry.
+
+Default credential names use the independent `carina:credentials` section version 1.
+This metadata adds no protocol, saved-plan or WIT version bump. The SDK macro embeds
+ordered candidates; the host checks them against Secret config attributes and the
+resolver binds consent to source, declaration and artifact before reading any value.

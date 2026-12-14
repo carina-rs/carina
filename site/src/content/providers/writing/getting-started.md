@@ -349,3 +349,13 @@ A GitHub source is not signature-checked, but `carina init` records the checksum
 ## Next steps
 
 [Implementing Operations](/providers/writing/implementing-operations/) covers a provider for a real, asynchronous API: pending creates, polling, updates from a patch, and errors. The mock provider in the carina repository, [`carina-provider-mock`](https://github.com/carina-rs/carina/tree/main/carina-provider-mock), is a test fixture that exercises every create outcome.
+
+## Adding default credential names
+
+After declaring a config attribute Secret, add
+`credentials: { api_token: ["ACME_TOKEN", "ACME_TOKEN_FALLBACK"] }` to the
+`export_provider!` call. Rebuild and run init again. Init displays the ordered names
+and records consent separately from egress, without executing the guest or reading
+values. Preserve the embedded `carina:credentials` section in packaging. See
+[secret configuration schemas](/providers/writing/schemas/#secret-provider-configuration)
+and [init consent](/reference/cli/init/#provider-credential-consent).

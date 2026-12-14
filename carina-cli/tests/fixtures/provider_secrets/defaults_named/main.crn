@@ -1,0 +1,7 @@
+let probe = acme.test.widget { name = "probe" }
+let stage_probe = acme.test.widget {
+  name = "stage-probe"
+  directives {
+    provider = staging
+  }
+}

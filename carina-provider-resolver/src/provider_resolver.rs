@@ -2064,6 +2064,7 @@ pub struct LockFile {
     registry_host: BTreeMap<CanonicalRegistryHostname, RegistryHostLock>,
     pub provider: Vec<LockEntry<RegistryLock>>,
     egress: BTreeMap<EgressArtifactKey, crate::EgressLockRecord>,
+    credentials: BTreeMap<EgressArtifactKey, crate::CredentialLockRecord>,
     unpinned_registry_ratchets: UnpinnedRegistryRatchets,
 }
 
@@ -2105,6 +2106,8 @@ struct SerializableCurrentProviderEntry<'a> {
     entry: &'a LockEntry<RegistryLock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     egress: Option<&'a crate::EgressLockRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credentials: Option<&'a crate::CredentialLockRecord>,
 }
 
 mod registry_lock_with_host {
@@ -2218,14 +2221,14 @@ struct LockFileVersion {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UncheckedLockFile {
+#[serde(deny_unknown_fields, bound(deserialize = "C: Deserialize<'de>"))]
+struct UncheckedLockFile<C = crate::CredentialLockRecord> {
     #[serde(rename = "version")]
     _version: u32,
     #[serde(default)]
     registry_host: BTreeMap<String, RegistryHostLock>,
     #[serde(default)]
-    provider: Vec<CurrentProviderEntry>,
+    provider: Vec<CurrentProviderEntry<C>>,
     #[serde(default)]
     unpinned_registry_ratchets: UnpinnedRegistryRatchets,
 }
@@ -2233,7 +2236,8 @@ struct UncheckedLockFile {
 /// Source and pin are decoded together: registry version pins cannot represent
 /// a GitHub artifact, and GitHub pins always contain an exact artifact ID.
 #[derive(Deserialize)]
-struct CurrentProviderEntry {
+#[serde(bound(deserialize = "C: Deserialize<'de>"))]
+struct CurrentProviderEntry<C = crate::CredentialLockRecord> {
     name: String,
     #[serde(flatten, deserialize_with = "CurrentProviderPin::deserialize")]
     pin: LockEntryKind,
@@ -2242,6 +2246,45 @@ struct CurrentProviderEntry {
     registry: Option<RegistryLock>,
     #[serde(default)]
     egress: Option<crate::EgressLockRecord>,
+    #[serde(default)]
+    credentials: Option<C>,
+}
+
+impl UncheckedLockFile<serde::de::IgnoredAny> {
+    fn without_credentials(self) -> UncheckedLockFile {
+        let Self {
+            _version,
+            registry_host,
+            provider,
+            unpinned_registry_ratchets,
+        } = self;
+        UncheckedLockFile {
+            _version,
+            registry_host,
+            provider: provider
+                .into_iter()
+                .map(|entry| {
+                    let CurrentProviderEntry {
+                        name,
+                        pin,
+                        sha256,
+                        registry,
+                        egress,
+                        credentials: _,
+                    } = entry;
+                    CurrentProviderEntry {
+                        name,
+                        pin,
+                        sha256,
+                        registry,
+                        egress,
+                        credentials: None,
+                    }
+                })
+                .collect(),
+            unpinned_registry_ratchets,
+        }
+    }
 }
 
 fn decode_registry_source<'de, D>(deserializer: D) -> Result<RegistrySource, D::Error>
@@ -2279,7 +2322,13 @@ where
 }
 
 impl CurrentProviderEntry {
-    fn into_entry(self) -> (LockEntry<RegistryLock>, Option<crate::EgressLockRecord>) {
+    fn into_entry(
+        self,
+    ) -> (
+        LockEntry<RegistryLock>,
+        Option<crate::EgressLockRecord>,
+        Option<crate::CredentialLockRecord>,
+    ) {
         (
             LockEntry {
                 name: self.name,
@@ -2288,6 +2337,7 @@ impl CurrentProviderEntry {
                 registry: self.registry,
             },
             self.egress,
+            self.credentials,
         )
     }
 }
@@ -2476,7 +2526,7 @@ impl fmt::Display for LockFileError {
                 let init = ProjectCommand::new("init", project_dir);
                 write!(
                     f,
-                    "Lock file {} uses format version {found}, but this Carina reads only version {supported}. Rewrite it with Carina v0.15.0, the last release that converts older lock formats: run `{init}` with v0.15.0, and if it reports a required recovery command (such as `providers repin-discovery` or `providers repin-identity`), run that first, then `{init}` again.",
+                    "Lock file {} uses format version {found}, but this Carina reads versions 5 and {supported}. Rewrite it with Carina v0.15.0, the last release that converts older lock formats: run `{init}` with v0.15.0, and if it reports a required recovery command (such as `providers repin-discovery` or `providers repin-identity`), run that first, then `{init}` again.",
                     path.display()
                 )
             }
@@ -2566,6 +2616,7 @@ impl Default for LockFile {
             registry_host: BTreeMap::new(),
             provider: Vec::new(),
             egress: BTreeMap::new(),
+            credentials: BTreeMap::new(),
             unpinned_registry_ratchets: UnpinnedRegistryRatchets::default(),
         }
     }
@@ -2690,8 +2741,8 @@ pub(crate) fn replace_lock_file_for_test(
 }
 
 impl LockFile {
-    /// The only supported provider lock format.
-    pub const CURRENT_VERSION: u32 = 5;
+    /// The current written format; format 5 reads without credential consent.
+    pub const CURRENT_VERSION: u32 = 6;
 
     fn registry_host_lock(&self, hostname: &str) -> Option<&RegistryHostLock> {
         self.registry_host.get(hostname)
@@ -2771,6 +2822,15 @@ impl LockFile {
                 path: path.to_path_buf(),
             })?;
         match version {
+            5 => {
+                // Temporary format-5 compatibility; remove in carina#4741.
+                // Format 5 carries no credential consent, even if a subtable was injected.
+                // Decode the original document so other records retain their
+                // original diagnostic order and spans.
+                let unchecked: UncheckedLockFile<serde::de::IgnoredAny> =
+                    parse_lock_toml(content, path)?;
+                Self::from_unchecked(unchecked.without_credentials(), path, project_dir)
+            }
             Self::CURRENT_VERSION => {
                 let unchecked: UncheckedLockFile = parse_lock_toml(content, path)?;
                 Self::from_unchecked(unchecked, path, project_dir)
@@ -2811,24 +2871,30 @@ impl LockFile {
         } = unchecked;
         let registry_host = canonicalize_registry_host_keys(registry_host, path)?;
         let mut egress = BTreeMap::new();
+        let mut credentials = BTreeMap::new();
         let provider = provider
             .into_iter()
             .map(|current| {
-                let (entry, record) = current.into_entry();
+                let (entry, record, credential_record) = current.into_entry();
+                if let Some(record) = credential_record {
+                    credentials.insert(EgressArtifactKey::from_entry(&entry), record);
+                }
                 if let Some(record) = record {
                     egress.insert(EgressArtifactKey::from_entry(&entry), record);
                 }
                 entry
             })
             .collect();
-        Self::from_parts(
+        let mut lock = Self::from_parts(
             registry_host,
             provider,
             egress,
             unpinned_registry_ratchets,
             path,
             project_dir,
-        )
+        )?;
+        lock.credentials = credentials;
+        Ok(lock)
     }
 
     fn from_parts(
@@ -2904,6 +2970,7 @@ impl LockFile {
             registry_host,
             provider,
             egress,
+            credentials: BTreeMap::new(),
             unpinned_registry_ratchets,
         };
         lock.attach_unpinned_registry_ratchets()
@@ -2922,6 +2989,7 @@ impl LockFile {
             .map(|entry| SerializableCurrentProviderEntry {
                 entry,
                 egress: self.egress.get(&EgressArtifactKey::from_entry(entry)),
+                credentials: self.credentials.get(&EgressArtifactKey::from_entry(entry)),
             })
             .collect();
         toml::to_string_pretty(&SerializableLockFile {
@@ -2985,6 +3053,63 @@ impl LockFile {
             declaration.sha256().as_str(),
             project_dir,
         )
+    }
+
+    pub fn locked_credentials(
+        &self,
+        declaration: &crate::VerifiedCredentialDeclaration,
+        project: &ResolvedPath,
+    ) -> Option<crate::LockedCredentials> {
+        crate::LockedCredentials::for_artifact(self, declaration, project)
+    }
+
+    pub(crate) fn credential_record_for_artifact(
+        &self,
+        declaration: &crate::VerifiedCredentialDeclaration,
+        project: &ResolvedPath,
+    ) -> Option<(&LockEntry<RegistryLock>, &crate::CredentialLockRecord)> {
+        let entry = self.find_by_verified_artifact(
+            declaration.source(),
+            declaration.sha256().as_str(),
+            project,
+        )?;
+        let record = self
+            .credentials
+            .get(&EgressArtifactKey::from_entry(entry))?;
+        Some((entry, record))
+    }
+
+    fn credential_record_for_display(
+        &self,
+        source: &crate::CanonicalSource,
+        project: &ResolvedPath,
+    ) -> Option<&crate::CredentialLockRecord> {
+        self.provider.iter().find_map(|entry| {
+            let locked_source =
+                crate::CanonicalSource::from_provider_source(entry.kind.source(), project)?;
+            if &locked_source != source {
+                return None;
+            }
+            self.credentials.get(&EgressArtifactKey::from_entry(entry))
+        })
+    }
+
+    fn record_credentials(
+        &mut self,
+        names: &crate::ConsentedCredentialNames,
+        project: &ResolvedPath,
+    ) -> Result<(), crate::CredentialConsentError> {
+        let declaration = names.declaration();
+        let entry = self
+            .find_by_verified_artifact(declaration.source(), declaration.sha256().as_str(), project)
+            .ok_or(crate::CredentialConsentError::DeclarationMismatch)?;
+        let key = EgressArtifactKey::from_entry(entry);
+        if declaration.attributes().is_empty() {
+            self.credentials.remove(&key);
+        } else {
+            self.credentials.insert(key, names.lock_record());
+        }
+        Ok(())
     }
 
     fn locked_egress_for_artifact(
@@ -3462,7 +3587,13 @@ impl LockFile {
             let existing = &mut self.provider[index];
             let old_key = EgressArtifactKey::from_entry(existing);
             let egress = self.egress.remove(&old_key);
+            let credentials = self.credentials.remove(&old_key);
             *existing = entry;
+            if let Some(record) = credentials {
+                self.credentials
+                    .entry(EgressArtifactKey::from_entry(existing))
+                    .or_insert(record);
+            }
             if let Some(egress) = egress {
                 self.egress
                     .entry(EgressArtifactKey::from_entry(existing))
@@ -3509,6 +3640,14 @@ pub fn load_locked_egress(
     let lock_file = loaded;
     let source = crate::CanonicalSource::from_load(load);
     Ok(lock_file.locked_egress_for_artifact(&source, load.artifact().sha256(), project_dir))
+}
+
+/// Select a credential record using the exact loaded source and artifact.
+pub fn load_locked_credentials(
+    project: &ResolvedPath,
+    declaration: &crate::VerifiedCredentialDeclaration,
+) -> Result<Option<crate::LockedCredentials>, LockFileError> {
+    Ok(LockFile::load(project)?.and_then(|lock| lock.locked_credentials(declaration, project)))
 }
 
 #[cfg(test)]
@@ -8078,6 +8217,7 @@ pub enum LockMode {
 pub enum ResolveAllError {
     LockMismatch(String),
     Egress(Box<EgressInitializationError>),
+    Credentials(Box<CredentialInitializationError>),
     Other(String),
 }
 
@@ -8086,6 +8226,7 @@ impl fmt::Display for ResolveAllError {
         match self {
             Self::LockMismatch(error) => error.fmt(formatter),
             Self::Egress(error) => error.fmt(formatter),
+            Self::Credentials(error) => error.fmt(formatter),
             Self::Other(message) => formatter.write_str(message),
         }
     }
@@ -8096,7 +8237,54 @@ impl std::error::Error for ResolveAllError {
         match self {
             Self::LockMismatch(_) => None,
             Self::Egress(error) => error.source(),
+            Self::Credentials(error) => error.source(),
             Self::Other(_) => None,
+        }
+    }
+}
+
+impl From<CredentialInitializationError> for ResolveAllError {
+    fn from(error: CredentialInitializationError) -> Self {
+        Self::Credentials(Box::new(error))
+    }
+}
+
+#[derive(Debug)]
+pub enum CredentialInitializationError {
+    Artifact(Box<ProviderArtifactLoadError<crate::CredentialSectionError>>),
+    LockedConsent(crate::CredentialConsentError),
+    Consent(crate::CredentialConsentError),
+    NonInteractive(crate::CanonicalSource),
+    Refused(crate::CanonicalSource),
+    Prompt(io::Error),
+}
+impl fmt::Display for CredentialInitializationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Artifact(error) => error.fmt(f),
+            Self::LockedConsent(error) => {
+                write!(f, "locked credential consent is missing or stale: {error}")
+            }
+            Self::Consent(error) => error.fmt(f),
+            Self::NonInteractive(source) => write!(
+                f,
+                "provider source {source} requires explicit consent to read environment variables, but stdin is not a terminal; re-run with `--accept-credentials {source}` or add the source to the comma-separated CARINA_ACCEPT_CREDENTIALS list"
+            ),
+            Self::Refused(source) => write!(
+                f,
+                "provider source {source} was not allowed to read environment variables"
+            ),
+            Self::Prompt(error) => write!(f, "failed to read credential consent: {error}"),
+        }
+    }
+}
+impl std::error::Error for CredentialInitializationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Artifact(error) => error.source(),
+            Self::LockedConsent(error) | Self::Consent(error) => error.source(),
+            Self::Prompt(error) => Some(error),
+            Self::NonInteractive(_) | Self::Refused(_) => None,
         }
     }
 }
@@ -8510,6 +8698,7 @@ pub fn resolve_all_with_egress(
     providers: &[ProviderLoadingConfig],
     mode: LockMode,
     accepted_sources: &crate::AcceptedEgressSources,
+    accepted_credentials: &crate::AcceptedCredentialSources,
     notices: &mut impl FnMut(ProviderLoadNotice),
 ) -> Result<HashMap<String, WasmArtifactPath>, ResolveAllError> {
     let github_http = UreqGithubHttp::default();
@@ -8522,7 +8711,7 @@ pub fn resolve_all_with_egress(
         mode,
         &UreqRegistryHttp::default(),
         &github,
-        ResolveEgress::Initialize(accepted_sources),
+        ResolveEgress::Initialize(accepted_sources, accepted_credentials),
         notices,
     )
 }
@@ -8600,7 +8789,10 @@ where
 #[derive(Clone, Copy)]
 enum ResolveEgress<'a> {
     Skip,
-    Initialize(&'a crate::AcceptedEgressSources),
+    Initialize(
+        &'a crate::AcceptedEgressSources,
+        &'a crate::AcceptedCredentialSources,
+    ),
 }
 
 #[allow(clippy::too_many_arguments)] // Keep the explicit typed notice policy alongside both fixture clients.
@@ -8633,6 +8825,7 @@ where
 
     let mut resolved = HashMap::new();
     let mut initialized_egress = InitializedEgressDeclarations::default();
+    let mut consent_declarations = Vec::new();
 
     for config in providers {
         let source = match config.source() {
@@ -8652,7 +8845,7 @@ where
 
         match egress {
             ResolveEgress::Skip => {}
-            ResolveEgress::Initialize(accepted_sources) => {
+            ResolveEgress::Initialize(_, _) => {
                 let installed = installed_provider_from_resolved(
                     install_lock,
                     config,
@@ -8660,20 +8853,51 @@ where
                     &artifact_path,
                     &lock_file,
                 )?;
-                let resolved_egress = resolved_egress_declaration(user_dirs, &installed, notices)?;
-                initialize_resolved_egress(
-                    base_dir,
-                    resolved_egress,
-                    &previous_lock_file,
-                    &mut lock_file,
-                    mode,
-                    accepted_sources,
-                    &mut initialized_egress,
-                )?;
+                let grants = TrustedLocalGrants::default();
+                let load = installed
+                    .verified_load::<crate::CredentialSectionError>(user_dirs, &grants, notices)
+                    .map_err(|error| CredentialInitializationError::Artifact(Box::new(error)))?;
+                let resolved_egress = resolved_egress_declaration(&installed, &load)?;
+                let declaration =
+                    crate::VerifiedCredentialDeclaration::read(&load).map_err(|error| {
+                        CredentialInitializationError::Artifact(Box::new(
+                            installed.with_load_error(error),
+                        ))
+                    })?;
+                consent_declarations.push((resolved_egress, declaration, load.carina_rs_signed()));
             }
         }
 
         resolved.insert(config.name().to_owned(), artifact_path);
+    }
+
+    if let ResolveEgress::Initialize(accepted_egress, accepted_credentials) = egress {
+        // Read every exact declaration before any prompt, including overlap notices.
+        let declarations: Vec<_> = consent_declarations
+            .iter()
+            .map(|(_, declaration, _)| declaration.clone())
+            .collect();
+        for (resolved_egress, declaration, signed) in consent_declarations {
+            initialize_resolved_egress(
+                base_dir,
+                resolved_egress,
+                &previous_lock_file,
+                &mut lock_file,
+                mode,
+                accepted_egress,
+                &mut initialized_egress,
+            )?;
+            initialize_credentials(
+                base_dir,
+                declaration,
+                signed,
+                &previous_lock_file,
+                &mut lock_file,
+                mode,
+                accepted_credentials,
+                &declarations,
+            )?;
+        }
     }
 
     if !resolved.is_empty() {
@@ -8683,6 +8907,140 @@ where
     }
 
     Ok(resolved)
+}
+
+#[allow(clippy::too_many_arguments)] // Retain the concrete declaration, signature and lock evidence alongside overlap descriptions.
+fn initialize_credentials(
+    project: &ResolvedPath,
+    declaration: crate::VerifiedCredentialDeclaration,
+    signed: Option<crate::CarinaRsSigned>,
+    previous: &LockFile,
+    lock: &mut LockFile,
+    mode: LockMode,
+    accepted: &crate::AcceptedCredentialSources,
+    declarations: &[crate::VerifiedCredentialDeclaration],
+) -> Result<(), ResolveAllError> {
+    let locked = lock.locked_credentials(&declaration, project);
+    let existing = crate::ConsentedCredentialNames::from_lock(
+        locked.as_ref(),
+        declaration.clone(),
+        signed.clone(),
+    );
+    if mode == LockMode::Locked {
+        existing.map_err(CredentialInitializationError::LockedConsent)?;
+        return Ok(());
+    }
+    let previous = previous.credential_record_for_display(declaration.source(), project);
+    if let Ok(names) = existing {
+        lock.record_credentials(&names, project)
+            .map_err(CredentialInitializationError::Consent)?;
+        return Ok(());
+    }
+    print_credential_change(&declaration, previous, declarations);
+    let names = if let Some(signed) = signed {
+        let record = crate::CredentialLockRecord::record_signed(&declaration, &signed)
+            .map_err(CredentialInitializationError::Consent)?;
+        let entry = lock
+            .find_by_verified_artifact(declaration.source(), declaration.sha256().as_str(), project)
+            .ok_or(CredentialInitializationError::Consent(
+                crate::CredentialConsentError::DeclarationMismatch,
+            ))?;
+        lock.credentials
+            .insert(EgressArtifactKey::from_entry(entry), record);
+        let locked = lock.locked_credentials(&declaration, project);
+        crate::ConsentedCredentialNames::from_lock(locked.as_ref(), declaration, Some(signed))
+            .map_err(CredentialInitializationError::Consent)?
+    } else {
+        let given = if let Some(given) = accepted.accepts(&declaration) {
+            given
+        } else {
+            if !io::stdin().is_terminal() {
+                return Err(CredentialInitializationError::NonInteractive(
+                    declaration.source().clone(),
+                )
+                .into());
+            }
+            crate::credentials::prompt_for_consent(
+                &declaration,
+                &mut io::stdin().lock(),
+                &mut io::stdout().lock(),
+            )
+            .map_err(CredentialInitializationError::Prompt)?
+            .ok_or_else(|| CredentialInitializationError::Refused(declaration.source().clone()))?
+        };
+        crate::ConsentedCredentialNames::granted(declaration, given)
+            .map_err(CredentialInitializationError::Consent)?
+    };
+    lock.record_credentials(&names, project)
+        .map_err(CredentialInitializationError::Consent)?;
+    Ok(())
+}
+
+fn print_credential_change(
+    declaration: &crate::VerifiedCredentialDeclaration,
+    previous: Option<&crate::CredentialLockRecord>,
+    declarations: &[crate::VerifiedCredentialDeclaration],
+) {
+    use carina_core::provider_source::display_untrusted;
+    let source = declaration.source();
+    if let Some(previous) = previous {
+        println!("Provider source {source}: credential variables changed");
+        let names: BTreeSet<_> = previous
+            .attributes()
+            .keys()
+            .chain(declaration.attributes().keys())
+            .collect();
+        for attribute in names {
+            let old = previous
+                .attributes()
+                .get(attribute)
+                .map(|names| names.join(", "))
+                .unwrap_or_default();
+            let new = declaration
+                .attributes()
+                .get(attribute)
+                .map(|names| names.join(", "))
+                .unwrap_or_default();
+            if old != new {
+                println!(
+                    "  {}: {} -> {}",
+                    display_untrusted(attribute),
+                    display_untrusted(&old),
+                    display_untrusted(&new)
+                );
+            }
+        }
+    }
+    println!("Provider source {source} reads these environment variables as secret configuration:");
+    for (attribute, names) in declaration.attributes() {
+        let names = names
+            .iter()
+            .map(|name| {
+                let others: BTreeSet<_> = declarations
+                    .iter()
+                    .filter(|other| {
+                        other.source() != source
+                            && other
+                                .attributes()
+                                .values()
+                                .any(|names| names.contains(name))
+                    })
+                    .map(|other| other.source().to_string())
+                    .collect();
+                if others.is_empty() {
+                    display_untrusted(name).to_string()
+                } else {
+                    format!(
+                        "{}   (also read by {})",
+                        display_untrusted(name),
+                        others.into_iter().collect::<Vec<_>>().join(", ")
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("  {}: {}", display_untrusted(attribute), names);
+    }
 }
 
 struct ResolvedEgressDeclaration {
@@ -8715,15 +9073,10 @@ struct InitializedEgressDeclarations {
 }
 
 fn resolved_egress_declaration(
-    user_dirs: &UserDirs,
     installed: &InstalledProvider,
-    notices: &mut impl FnMut(ProviderLoadNotice),
+    load: &VerifiedLoad,
 ) -> Result<ResolvedEgressDeclaration, ResolveAllError> {
-    let grants = TrustedLocalGrants::default();
-    let load = installed
-        .verified_load::<crate::EgressSectionError>(user_dirs, &grants, notices)
-        .map_err(|source| EgressInitializationError::Artifact(Box::new(source)))?;
-    let declaration = crate::VerifiedEgressDeclaration::read(&load).map_err(|source| {
+    let declaration = crate::VerifiedEgressDeclaration::read(load).map_err(|source| {
         EgressInitializationError::Artifact(Box::new(installed.with_load_error(source)))
     })?;
     Ok(ResolvedEgressDeclaration {
@@ -9168,7 +9521,7 @@ mod tests {
     #[test]
     fn github_release_lock_rejects_version_that_does_not_match_tag() {
         let error = LockFile::parse_toml_str(
-            r#"version = 5
+            r#"version = 6
 
 [[provider]]
 name = "widget"
@@ -9203,7 +9556,7 @@ sha256 = "abc"
     fn github_release_lock_rejects_injected_version_tag_and_asset_id() {
         let assert_rejected = |field: &str, version: &str, tag: &str, asset_id: &str| {
             let content = format!(
-                r#"version = 5
+                r#"version = 6
 
 [[provider]]
 name = "widget"
@@ -10469,7 +10822,7 @@ sha256 = "abc"
     }
 
     fn pending_discovery_lock_toml() -> &'static str {
-        r#"version = 5
+        r#"version = 6
 
 [registry_host."registry.carina-rs.dev"]
 discovery_pin_present = false
@@ -10544,6 +10897,7 @@ transparency_log_present = true
                 }),
             }],
             egress: BTreeMap::new(),
+            credentials: BTreeMap::new(),
             unpinned_registry_ratchets: UnpinnedRegistryRatchets::default(),
         }
     }
@@ -10967,12 +11321,13 @@ sha256 = "malformed"
                 registry: None,
             }],
             egress: BTreeMap::new(),
+            credentials: BTreeMap::new(),
             unpinned_registry_ratchets: UnpinnedRegistryRatchets::default(),
         };
         let toml_str = lock.to_toml_string().unwrap();
         assert_eq!(
             toml_str,
-            r#"version = 5
+            r#"version = 6
 
 [[provider]]
 name = "aws"
@@ -11013,13 +11368,14 @@ sha256 = "abc123"
                 registry: None,
             }],
             egress: BTreeMap::new(),
+            credentials: BTreeMap::new(),
             unpinned_registry_ratchets: UnpinnedRegistryRatchets::default(),
         };
 
         let toml_str = lock.to_toml_string().unwrap();
         assert_eq!(
             toml_str,
-            r#"version = 5
+            r#"version = 6
 
 [[provider]]
 name = "aws"
@@ -11045,7 +11401,7 @@ sha256 = "abc123"
     #[test]
     fn github_release_entry_without_asset_id_is_rejected() {
         let error = LockFile::from_toml_str(
-            r#"version = 5
+            r#"version = 6
 
 [[provider]]
 name = "widget"
@@ -11081,12 +11437,13 @@ sha256 = "abc"
                 registry: None,
             }],
             egress: BTreeMap::new(),
+            credentials: BTreeMap::new(),
             unpinned_registry_ratchets: UnpinnedRegistryRatchets::default(),
         };
         let toml_str = lock.to_toml_string().unwrap();
         assert_eq!(
             toml_str,
-            r#"version = 5
+            r#"version = 6
 
 [[provider]]
 name = "aws"
@@ -11125,12 +11482,13 @@ sha256 = "abc123"
                 "81b6910fb34e84784daac2a02c915e821b2da570",
             )],
             egress: BTreeMap::new(),
+            credentials: BTreeMap::new(),
             unpinned_registry_ratchets: UnpinnedRegistryRatchets::default(),
         };
         let toml_str = lock.to_toml_string().unwrap();
         assert_eq!(
             toml_str,
-            r#"version = 5
+            r#"version = 6
 
 [[provider]]
 name = "awscc"
@@ -11171,12 +11529,13 @@ sha256 = "abc"
                 registry: None,
             }],
             egress: BTreeMap::new(),
+            credentials: BTreeMap::new(),
             unpinned_registry_ratchets: UnpinnedRegistryRatchets::default(),
         };
         let toml_str = lock.to_toml_string().unwrap();
         assert_eq!(
             toml_str,
-            r#"version = 5
+            r#"version = 6
 
 [[provider]]
 name = "test"
@@ -11195,7 +11554,7 @@ sha256 = "abc"
 
     #[test]
     fn egress_lock_record_roundtrips_with_sorted_multiline_hosts() {
-        let input = r#"version = 5
+        let input = r#"version = 6
 
 [[provider]]
 name = "test"
@@ -11549,7 +11908,7 @@ hosts = ["z.example.com", "**.example.com", "a.example.com"]
 
     #[test]
     fn empty_egress_declaration_serializes_as_empty_array() {
-        let input = r#"version = 5
+        let input = r#"version = 6
 
 [[provider]]
 name = "test"
@@ -11568,7 +11927,7 @@ hosts = []
 
     #[test]
     fn invalid_egress_host_is_retained_as_entry_local_no_consent_state() {
-        let input = r#"version = 5
+        let input = r#"version = 6
 
 [[provider]]
 name = "test"
@@ -11697,7 +12056,7 @@ hosts = ["*.com"]
 
     #[test]
     fn egress_lock_subtable_denies_unknown_fields() {
-        let input = r#"version = 5
+        let input = r#"version = 6
 
 [[provider]]
 name = "test"
@@ -11718,7 +12077,7 @@ unexpected = true
 
     #[test]
     fn misspelled_egress_subtable_is_ignored_and_fails_closed() {
-        let input = r#"version = 5
+        let input = r#"version = 6
 
 [[provider]]
 name = "test"
@@ -11737,7 +12096,7 @@ hosts = ["api.example.com"]
 
     #[test]
     fn missing_egress_subtable_has_no_consent() {
-        let without_egress = r#"version = 5
+        let without_egress = r#"version = 6
 
 [[provider]]
 name = "test"
@@ -11760,7 +12119,7 @@ sha256 = "abc"
         let lock_path = dir.path().join("carina-providers.lock");
         fs::write(
             &lock_path,
-            r#"version = 5
+            r#"version = 6
 
 [[provider]]
 name = "awscc"
@@ -11785,7 +12144,7 @@ sha256 = "abc"
     #[test]
     fn lock_load_rejects_set_shaped_unpinned_yanks() {
         let error = LockFile::from_toml_str(
-            r#"version = 5
+            r#"version = 6
 
 [unpinned_registry_yanks]
 "carina-rs/aws" = ["0.4.0"]
@@ -12607,7 +12966,7 @@ sha256 = "abc"
             let rendered = error.to_string();
             assert!(rendered.contains(&path.display().to_string()), "{rendered}");
             assert!(rendered.contains(&format!("version {found}")), "{rendered}");
-            assert!(rendered.contains("reads only version 5"), "{rendered}");
+            assert!(rendered.contains("reads versions 5 and 6"), "{rendered}");
             assert!(rendered.contains("Carina v0.15.0"), "{rendered}");
             assert!(rendered.contains("carina init project"), "{rendered}");
             assert!(
@@ -12752,7 +13111,7 @@ sha256 = "abc"
             ),
         ] {
             let fixture = format!(
-                "version = 5\n\n[[provider]]\nname = \"widget\"\nsource = {invalid_source:?}\nmode = {mode:?}\nsha256 = \"abc\"\n{fields}\n"
+                "version = 6\n\n[[provider]]\nname = \"widget\"\nsource = {invalid_source:?}\nmode = {mode:?}\nsha256 = \"abc\"\n{fields}\n"
             );
             let path = Path::new("carina-providers.lock");
             let error = LockFile::from_toml_str(&fixture, path)
@@ -12767,8 +13126,8 @@ sha256 = "abc"
     }
 
     #[test]
-    fn reset_pending_anchor_lock_format_is_v5() {
-        assert_eq!(LockFile::CURRENT_VERSION, 5);
+    fn reset_pending_anchor_lock_format_is_v6() {
+        assert_eq!(LockFile::CURRENT_VERSION, 6);
     }
 
     #[test]
@@ -12787,7 +13146,7 @@ sha256 = "abc"
     #[test]
     fn lock_load_rejects_registry_entry_whose_host_record_is_absent() {
         let error = LockFile::from_toml_str(
-            r#"version = 5
+            r#"version = 6
 
 [[provider]]
 name = "aws"
@@ -12979,7 +13338,7 @@ discovery_pin_present = false
 
     #[test]
     fn v5_single_pending_discovery_pin_loads_and_normalizes_to_an_array() {
-        let serialized = r#"version = 5
+        let serialized = r#"version = 6
 
 [registry_host."registry.carina-rs.dev"]
 discovery_pin_present = false
@@ -12997,7 +13356,7 @@ discovery_sha256 = "legacy-discovery-sha256"
         .expect("v5 locks with the single-pin alias must remain readable");
         let lock = loaded;
         let normalized = lock.to_toml_string().unwrap();
-        assert!(normalized.starts_with("version = 5\n"), "{normalized}");
+        assert!(normalized.starts_with("version = 6\n"), "{normalized}");
         let normalized: toml::Value = toml::from_str(&normalized).unwrap();
         let host = normalized
             .get("registry_host")
@@ -13016,7 +13375,7 @@ discovery_sha256 = "legacy-discovery-sha256"
     #[test]
     fn v5_empty_pending_discovery_pin_array_is_rejected() {
         let error = LockFile::from_toml_str(
-            r#"version = 5
+            r#"version = 6
 
 [registry_host."registry.carina-rs.dev"]
 discovery_pin_present = false
@@ -13037,7 +13396,7 @@ migration_pending_discovery_pins = []
 
     #[test]
     fn one_registry_host_pin_round_trips_for_multiple_provider_entries() {
-        let serialized = r#"version = 5
+        let serialized = r#"version = 6
 
 [registry_host."registry.carina-rs.dev"]
 discovery_pin_present = true
@@ -13508,7 +13867,7 @@ sha256 = "3bd19254ba60717dabdc12c663ef96e0be72e5a2fbc192cf3a5d15ef6578f14f"
     #[test]
     fn identity_pin_conflict_error_names_the_offending_provider_records() {
         let error = LockFile::from_toml_str(
-            r#"version = 5
+            r#"version = 6
 
 [unpinned_registry_ratchets."carina-rs/aws"]
 sequence_present = false
@@ -13643,7 +14002,7 @@ transparency_log_present = false
 
     #[test]
     fn v5_unpinned_registry_ratchet_rejects_misspelled_signer_field() {
-        let misspelled = r#"version = 5
+        let misspelled = r#"version = 6
 
 [unpinned_registry_ratchets."carina-rs/aws"]
 sequence_present = false
@@ -13747,7 +14106,7 @@ transparency_log_present = false
     #[test]
     fn existing_registry_locks_default_sticky_yanked_set_to_empty() {
         let serialized = fully_protected_lock_toml();
-        assert!(serialized.starts_with("version = 5\n"), "{serialized}");
+        assert!(serialized.starts_with("version = 6\n"), "{serialized}");
         assert!(!serialized.contains("yanked_versions"), "{serialized}");
 
         let lock =
@@ -13755,8 +14114,8 @@ transparency_log_present = false
         let registry = lock.provider[0].registry.as_ref().unwrap();
         assert!(registry.yanked_versions().is_empty());
         assert!(
-            lock.to_toml_string().unwrap().starts_with("version = 5\n"),
-            "the defaulted yank set must remain stable within lock format v5"
+            lock.to_toml_string().unwrap().starts_with("version = 6\n"),
+            "the defaulted yank set must remain stable within lock format v6"
         );
     }
 
@@ -13787,10 +14146,11 @@ transparency_log_present = false
                 }),
             }],
             egress: BTreeMap::new(),
+            credentials: BTreeMap::new(),
             unpinned_registry_ratchets: UnpinnedRegistryRatchets::default(),
         };
         let expected = format!(
-            r#"version = 5
+            r#"version = 6
 
 [registry_host."registry.carina-rs.dev"]
 discovery_pin_present = true
@@ -14845,7 +15205,7 @@ transparency_log_present = false
 
         lock.save(&lock_path).unwrap();
         let saved = fs::read_to_string(&lock_path).unwrap();
-        assert!(saved.starts_with("version = 5\n"), "{saved}");
+        assert!(saved.starts_with("version = 6\n"), "{saved}");
         assert!(
             saved.contains("sequence_anchor_reset_pending = true"),
             "{saved}"
@@ -15528,7 +15888,7 @@ transparency_log_present = false
 
     #[test]
     fn registry_ratchet_storage_load_attaches_unpinned_to_provider() {
-        let serialized = r#"version = 5
+        let serialized = r#"version = 6
 
 [registry_host."registry.carina-rs.dev"]
 discovery_pin_present = true
@@ -16073,7 +16433,7 @@ transparency_log_present = true
         fs::write(&configured, b"configured provider").unwrap();
         fs::write(
             provider_lock_path(project.path()),
-            r#"version = 5
+            r#"version = 6
 
 [[provider]]
 name = "orphan"
@@ -18677,6 +19037,7 @@ hosts = ["api.example.com"]
                 }),
             }],
             egress: BTreeMap::new(),
+            credentials: BTreeMap::new(),
             unpinned_registry_ratchets: UnpinnedRegistryRatchets::default(),
         };
         let before = lock_file.to_toml_string().unwrap();
@@ -19082,7 +19443,7 @@ hosts = ["api.example.com"]
         let dir = tempfile::tempdir().unwrap();
         let lock_path = dir.path().join("carina-providers.lock");
         let one_sided_pin = format!(
-            r#"version = 5
+            r#"version = 6
 
 [registry_host."registry.carina-rs.dev"]
 discovery_pin_present = true
@@ -24965,5 +25326,51 @@ transparency_log_present = false
             default_tags: Default::default(),
         };
         assert!(check_lock_mismatch(&loading_configs(&[cfg]), &lock, LockMode::Normal).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod credential_format_tests {
+    use super::*;
+    #[test]
+    fn format5_lock_reads_as_format6_without_credentials() {
+        let lock =
+            LockFile::from_toml_str("version = 5\n", Path::new("carina-providers.lock")).unwrap();
+        assert_eq!(lock.version, 6);
+        assert!(lock.to_toml_string().unwrap().starts_with("version = 6"));
+    }
+    #[test]
+    fn init_rewrites_format5_lock_as_format6() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("carina-providers.lock");
+        std::fs::write(&path, "version = 5\n").unwrap();
+        let lock = LockFile::load_from_path(&path).unwrap().unwrap();
+        lock.save(&path).unwrap();
+        assert!(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .starts_with("version = 6")
+        );
+    }
+    #[test]
+    fn signed_provider_credentials_record_without_prompt() {
+        let load = crate::credential_tests::signed_credential_load();
+        let declaration = crate::VerifiedCredentialDeclaration::read(&load).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let project = ResolvedPath::new(directory.path()).unwrap();
+        let mut lock = LockFile::from_toml_str(&format!("version = 6\n[[provider]]\nname = 'aws'\nsource = {:?}\nmode = 'release'\nversion = '0.1.0'\ntag = 'v0.1.0'\nasset_id = 42\nsha256 = {:?}\n", declaration.source().to_string(), declaration.sha256().as_str()), &directory.path().join("carina-providers.lock")).unwrap();
+        let accepted = crate::AcceptedCredentialSources::parse_os(&[], None, &project).unwrap();
+        initialize_credentials(
+            &project,
+            declaration.clone(),
+            load.carina_rs_signed(),
+            &LockFile::default(),
+            &mut lock,
+            LockMode::Normal,
+            &accepted,
+            &[declaration],
+        )
+        .unwrap();
+        assert!(lock.to_toml_string().unwrap().contains("carina-rs-signed"));
     }
 }

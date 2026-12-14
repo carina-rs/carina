@@ -237,11 +237,14 @@ enum Commands {
         upgrade: bool,
         /// Require the lock file to match providers.crn exactly; error if any
         /// provider is missing from the lock. Intended for CI (like cargo --locked).
-        #[arg(long, conflicts_with_all = ["upgrade", "accept_egress"])]
+        #[arg(long, conflicts_with_all = ["upgrade", "accept_egress", "accept_credentials"])]
         locked: bool,
         /// Accept the provider-declared egress hosts for this canonical source
         #[arg(long, value_name = "SOURCE", action = clap::ArgAction::Append)]
         accept_egress: Vec<String>,
+        /// Accept declared credential variable names for this canonical source
+        #[arg(long, value_name = "SOURCE", action = clap::ArgAction::Append)]
+        accept_credentials: Vec<String>,
         /// Migrate the state file from the backend recorded in
         /// carina-backend.lock to the currently configured backend when
         /// they differ. Without this flag, init only warns about a backend
@@ -625,11 +628,17 @@ async fn main() {
                     upgrade,
                     locked,
                     accept_egress,
+                    accept_credentials,
                     migrate_state,
                     force,
                 } => {
                     let runtime = inputs
-                        .init_runtime(resolve_user_dirs()?, &path, &accept_egress)
+                        .init_runtime(
+                            resolve_user_dirs()?,
+                            &path,
+                            &accept_egress,
+                            &accept_credentials,
+                        )
                         .map_err(|error| *error)?;
                     commands::init::run_init(
                         &runtime,

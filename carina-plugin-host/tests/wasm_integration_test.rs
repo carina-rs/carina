@@ -962,7 +962,7 @@ fn explicit_test_egress(
         return None;
     }
     let lock = format!(
-        "version = 5\n\n[[provider]]\nname = \"ignored-consent-name\"\nsource = {source:?}\nmode = \"file\"\nsha256 = {sha256:?}\n\n[provider.egress]\nconsent = \"explicit\"\nhosts = [\n{hosts}\n]\n"
+        "version = 6\n\n[[provider]]\nname = \"ignored-consent-name\"\nsource = {source:?}\nmode = \"file\"\nsha256 = {sha256:?}\n\n[provider.egress]\nconsent = \"explicit\"\nhosts = [\n{hosts}\n]\n"
     );
     std::fs::write(lock_dir.join("carina-providers.lock"), lock).expect("write test egress lock");
     let lock = LockFile::load(&carina_core::paths::ResolvedPath::new(lock_dir).unwrap())
@@ -1405,6 +1405,7 @@ fn resolved_provider_config(
                 &parsed,
                 &std::collections::BTreeMap::new(),
                 session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
             )
         },
     )

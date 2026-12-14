@@ -32,6 +32,124 @@ fn check(expression: &str, prelude: &str, expected: &str) {
 
 const FORM: &str = "[provider-secret-form] api_token is a secret attribute of provider acme; write env(\"NAME\") directly.";
 
+fn default_context() -> ProviderContext {
+    context().with_credential_defaults(
+        "acme",
+        std::collections::BTreeMap::from([
+            (
+                "api_token".into(),
+                vec!["ACME_TOKEN".into(), "ACME_TOKEN_FALLBACK".into()],
+            ),
+            ("opt_token".into(), vec!["OPT_TOKEN".into()]),
+        ]),
+    )
+}
+
+#[test]
+fn required_secret_with_declared_default_is_not_missing() {
+    assert!(
+        parse_file_and_resolve(
+            "provider acme {}",
+            std::path::Path::new("providers.crn"),
+            &default_context()
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn secret_form_suggestion_includes_declared_default() {
+    let context = default_context().with_credential_defaults(
+        "acme",
+        std::collections::BTreeMap::from([("api_token".into(), vec!["ACME_TOKEN".into()])]),
+    );
+    let error = parse_file_and_resolve(
+        "provider acme { api_token = \"lit-tok\" }",
+        std::path::Path::new("providers.crn"),
+        &context,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("write env(\"NAME\") directly, or omit it to read ACME_TOKEN."),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("lit-tok"));
+}
+
+fn resolve_defaults(
+    body: &str,
+    batch: &crate::parser::PreReadProviderSecrets,
+) -> Result<crate::parser::ResolvedProviderConfigs, crate::parser::ProviderConfigResolutionError> {
+    let context = default_context();
+    let parsed = parse_file_and_resolve(
+        &format!("provider acme {{ {body} }}"),
+        std::path::Path::new("providers.crn"),
+        &context,
+    )
+    .unwrap()
+    .into_expanded(&crate::schema::SchemaRegistry::new(), &context)
+    .unwrap();
+    crate::validation::deferred_types::with_session_for_test(&context, |session| {
+        crate::parser::ResolvedProviderConfigs::resolve_with_remote(
+            &parsed,
+            &crate::upstream_exports::remote_bindings_for_test(Default::default()),
+            session,
+            batch,
+        )
+    })
+}
+
+#[test]
+fn missing_preread_required_entry_reports_default_candidates() {
+    let error = resolve_defaults("", &crate::parser::PreReadProviderSecrets::new([])).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "provider acme: secret attribute api_token is required; set one of ACME_TOKEN, ACME_TOKEN_FALLBACK, or write api_token = env(\"NAME\") in the provider block"
+    );
+}
+
+#[test]
+fn preread_default_cannot_override_authored_or_public_config() {
+    use crate::{provider::ProviderInstanceKey, resource::SecretPayload};
+    let key = ProviderInstanceKey::new("acme", None);
+    let batch = crate::parser::PreReadProviderSecrets::new([
+        (
+            (key.clone(), "api_token".into()),
+            SecretPayload::from_provider_env("ACME_TOKEN".into(), "private-default".into()),
+        ),
+        (
+            (key, "region".into()),
+            SecretPayload::from_provider_env("ACME_TOKEN".into(), "private-default".into()),
+        ),
+    ]);
+    let error = resolve_defaults(
+        "api_token = env(\"AUTHORED_UNSET\") region = \"public\"",
+        &batch,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "provider acme: secret attribute api_token reads environment variable AUTHORED_UNSET, which is not set"
+    );
+    let resolved = resolve_defaults("region = \"public\"", &batch).unwrap();
+    let json = serde_json::to_value(
+        crate::parser::SavedProviderConfigs::from(&resolved)
+            .redact_secrets()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        json[0]["attributes"]["region"],
+        serde_json::json!({"String":"public"})
+    );
+    assert_eq!(
+        json[0]["attributes"]["api_token"]["SecretEnv"]["variable"],
+        "ACME_TOKEN"
+    );
+}
+
 #[test]
 fn factory_discovery_keeps_headers_before_secret_validation() {
     for body in ["", "api_token = \"lit-tok\"", "api_token = env(n)"] {
@@ -68,7 +186,7 @@ fn provider_source_discovery_precedes_binding_environment_evaluation() {
         fn schema_witness(&self) -> crate::schema::ValidatedProviderSchemaWitness {
             crate::schema::ValidatedProviderSchemaWitness::new(
                 vec![],
-                context().provider_config_schemas["acme"].clone(),
+                context().provider_config_schemas["acme"].schema().clone(),
                 Default::default(),
                 vec![],
             )
@@ -222,6 +340,7 @@ fn resolve(
             &parsed,
             &crate::upstream_exports::remote_bindings_for_test(Default::default()),
             session,
+            &crate::parser::PreReadProviderSecrets::new([]),
         )
     })
 }
@@ -341,7 +460,7 @@ fn provider_config_wire_preserves_secret_scope() {
     use crate::resource::{DeferredValue, Value};
     let resolved = resolve("FOO_TOKEN", Some("private-provider-token"), false).unwrap();
     let factory = crate::test_utils::configuration::ConfigFactory::new(
-        context().provider_config_schemas["acme"].clone(),
+        context().provider_config_schemas["acme"].schema().clone(),
     )
     .named("acme");
     let ready =
@@ -389,6 +508,7 @@ fn read_only_provider_configs_keep_secret_payload() {
             &parsed,
             &crate::upstream_exports::remote_bindings_for_test(Default::default()),
             session,
+            &crate::parser::PreReadProviderSecrets::new([]),
         )
         .unwrap();
         assert!(
@@ -416,7 +536,7 @@ fn config_secret_is_masked_before_validate_and_initialize() {
         fn schema_witness(&self) -> crate::schema::ValidatedProviderSchemaWitness {
             crate::schema::ValidatedProviderSchemaWitness::new(
                 vec![],
-                context().provider_config_schemas["acme"].clone(),
+                context().provider_config_schemas["acme"].schema().clone(),
                 Default::default(),
                 vec![],
             )
@@ -452,4 +572,82 @@ fn config_secret_is_masked_before_validate_and_initialize() {
     assert!(text.contains("validate saw (secret)"), "{text}");
     assert!(text.contains("nested (secret)"), "{text}");
     assert!(!text.contains("private-provider-token"), "{text}");
+}
+
+#[test]
+fn credential_defaults_survive_provider_source_loading() {
+    use crate::provider::*;
+    struct Factory;
+    impl ProviderFactory for Factory {
+        fn name(&self) -> &str {
+            "acme"
+        }
+        fn display_name(&self) -> &str {
+            "Acme"
+        }
+        fn schemas(&self) -> Vec<crate::schema::ValidatedResourceSchema> {
+            vec![]
+        }
+        fn schema_witness(&self) -> crate::schema::ValidatedProviderSchemaWitness {
+            crate::schema::ValidatedProviderSchemaWitness::new(
+                vec![],
+                ValidatedConfigSchema::builder()
+                    .secret_attribute(
+                        "api_token",
+                        AttributeType::string(),
+                        SecretRequirement::Required,
+                    )
+                    .build()
+                    .unwrap(),
+                Default::default(),
+                vec![],
+            )
+            .unwrap()
+        }
+        fn credential_defaults(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+            std::collections::BTreeMap::from([("api_token".into(), vec!["ACME_TOKEN".into()])])
+        }
+        fn validate_config(
+            &self,
+            attributes: &CanonicalProviderConfigAttributes,
+            _: &ProviderValidationInputs,
+        ) -> ProviderResult<()> {
+            assert!(!attributes.contains_key("api_token"));
+            Ok(())
+        }
+        fn create_provider(
+            &self,
+            _: &ProviderSession,
+            _: InitializeOutcomeMint,
+        ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+            Box::pin(async { panic!("analysis cannot initialize") })
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    for (file, source) in [
+        ("main.crn", "let marker = true"),
+        (
+            "providers.crn",
+            "provider acme { source = 'file://acme.wasm' }",
+        ),
+        ("backend.crn", "backend local {}"),
+    ] {
+        std::fs::write(directory.path().join(file), source).unwrap();
+    }
+    let root = crate::paths::ResolvedPath::new(directory.path()).unwrap();
+    let sources = crate::config_loader::ProviderConfigurationSources::read(&root).unwrap();
+    let snapshot = loaded_provider_snapshot_from_factories(
+        std::sync::Arc::new(vec![Box::new(Factory)]),
+        Default::default(),
+        crate::EnvironmentSnapshot::empty(),
+    );
+    assert!(
+        sources
+            .load(
+                &snapshot,
+                &ProviderContext::new(crate::EnvironmentSnapshot::empty())
+            )
+            .is_ok(),
+        "source loading must retain agreed defaults without reading them"
+    );
 }

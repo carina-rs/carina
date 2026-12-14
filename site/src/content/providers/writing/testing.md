@@ -356,3 +356,18 @@ without guest secret registration. Check that JSON/out retain Public fields
 and only SecretEnv name/Argon2id markers, and that saved apply rejects a
 changed value or selected variable before mutations. Include destroy, refresh
 and bucket-deletion configuration resolution without contacting a real cloud.
+
+## Testing declared secret defaults
+
+Use a local component and a directory fixture with `main.crn`, `providers.crn` and
+`backend.crn`. Inject environment values into child commands and isolate HOME. Verify
+that init reads the `carina:credentials` section without guest execution, rejects
+invalid names, and records only names after separate credential consent. Exercise
+candidate reordering, signed evidence, stale locks and overlapping sources.
+
+Validate and LSP must agree on complete diagnostic codes, messages and spans without
+reading defaults or passing secrets to `validate_config`. At runtime check first
+nonempty selection, Required/Optional absence, explicit env precedence, masking,
+selected-name SecretEnv markers, saved replay and read/delete paths. A fallback-name
+change must reject replay even when the value is identical. See
+[init consent](/reference/cli/init/#provider-credential-consent).

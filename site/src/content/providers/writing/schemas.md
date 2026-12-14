@@ -27,8 +27,11 @@ let config = ValidatedConfigSchema::builder()
 Return this witness from `provider_config_attribute_types`. The existing
 `ValidatedConfigSchema::validate(map_of_types)` constructor explicitly declares
 all entries Public. Public attributes keep their existing omission behavior.
-A Required secret must be supplied; an Optional secret may be omitted. There
-are no declared default environment variables in this format.
+A Required secret must be supplied or have agreed defaults; an Optional secret may
+be omitted. Use `credentials: { api_token: ["ACME_TOKEN", "ACME_TOKEN_FALLBACK"] }`
+in `export_provider!` to declare ordered default names. Every declared attribute
+must exist in this schema and be Secret. The host checks this before validation
+callbacks. Without a section entry, Required omission remains an error.
 
 Users supply secret configuration as a direct `env("NAME")`. Literals,
 interpolations, references and other calls are rejected at that attribute's

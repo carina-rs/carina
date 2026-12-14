@@ -1639,6 +1639,7 @@ mod tests {
                     &parsed,
                     &std::collections::BTreeMap::new(),
                     session,
+                    &carina_core::parser::PreReadProviderSecrets::new([]),
                 )
             },
         )
@@ -2551,6 +2552,7 @@ mod tests {
                     &base,
                     context.context().provider_context().as_provider_context(),
                     context.context().schemas(),
+                    context.context().credential_catalog(),
                 )
                 .await
                 .unwrap();

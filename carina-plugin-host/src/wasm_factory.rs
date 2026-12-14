@@ -31,6 +31,7 @@ use wasmtime_wasi::random::WasiRandom;
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiView};
 use wasmtime_wasi_http::WasiHttpCtx;
 
+use crate::AgreedCredentialDeclaration;
 use carina_core::UserDirs;
 use carina_core::effect::PlanOp;
 use carina_core::provider::{
@@ -62,9 +63,11 @@ use carina_core::wait::BindingPattern;
 use carina_core::wait::predicate::AttrPath;
 use carina_provider_resolver::{
     ArtifactSha256, ConsentedEgress, EgressSectionError, LockedEgress, ProviderArtifactBytes,
-    ProviderLoadIdentity, ProviderLoadSource, ProviderTrustClass, VerifiedEgressDeclaration,
-    VerifiedLoad,
+    ProviderLoadSource, ProviderTrustClass, VerifiedEgressDeclaration, VerifiedLoad,
 };
+
+#[cfg(test)]
+use carina_provider_resolver::ProviderLoadIdentity;
 
 use carina_provider_protocol::http_trace::TraceUri;
 use carina_provider_protocol::types as proto;
@@ -720,6 +723,10 @@ pub enum WasmProviderLoadError {
     EgressLock(carina_provider_resolver::LockedEgressLoadError),
     /// The selected lock record did not authorize the exact loaded declaration.
     EgressConsent(carina_provider_resolver::EgressConsentError),
+    CredentialDeclaration(carina_provider_resolver::CredentialSectionError),
+    CredentialAgreement(crate::CredentialAgreementError),
+    CredentialConsent(carina_provider_resolver::CredentialConsentError),
+    CredentialLock(carina_provider_resolver::LockFileError),
     /// `Component::deserialize_file` rejected a precompiled cache entry.
     PrecompiledDeserialization(PrecompiledComponentDeserializationError),
     /// The component could not be instantiated as a Carina provider.
@@ -748,6 +755,10 @@ impl fmt::Display for WasmProviderLoadError {
             WasmProviderLoadError::EgressDeclaration(error) => error.fmt(f),
             WasmProviderLoadError::EgressLock(error) => error.fmt(f),
             WasmProviderLoadError::EgressConsent(error) => error.fmt(f),
+            Self::CredentialDeclaration(error) => error.fmt(f),
+            Self::CredentialAgreement(error) => error.fmt(f),
+            Self::CredentialConsent(error) => error.fmt(f),
+            Self::CredentialLock(error) => error.fmt(f),
             WasmProviderLoadError::PrecompiledDeserialization(error) => error.fmt(f),
             WasmProviderLoadError::Instantiation(error) => error.fmt(f),
             WasmProviderLoadError::ProviderNameMismatch {
@@ -775,6 +786,10 @@ impl std::error::Error for WasmProviderLoadError {
         match self {
             Self::EgressLock(source) => source.source(),
             Self::EgressConsent(source) => source.source(),
+            Self::CredentialDeclaration(error) => Some(error),
+            Self::CredentialAgreement(error) => Some(error),
+            Self::CredentialConsent(error) => Some(error),
+            Self::CredentialLock(error) => Some(error),
             Self::Metadata(source) => Some(source.captured()),
             Self::EgressDeclaration(_)
             | Self::PrecompiledDeserialization(_)
@@ -812,6 +827,27 @@ impl WasmProviderLoadError {
 impl From<ProviderInstantiationError> for WasmProviderLoadError {
     fn from(error: ProviderInstantiationError) -> Self {
         WasmProviderLoadError::Instantiation(error)
+    }
+}
+
+impl From<carina_provider_resolver::CredentialSectionError> for WasmProviderLoadError {
+    fn from(error: carina_provider_resolver::CredentialSectionError) -> Self {
+        Self::CredentialDeclaration(error)
+    }
+}
+impl From<crate::CredentialAgreementError> for WasmProviderLoadError {
+    fn from(error: crate::CredentialAgreementError) -> Self {
+        Self::CredentialAgreement(error)
+    }
+}
+impl From<carina_provider_resolver::CredentialConsentError> for WasmProviderLoadError {
+    fn from(error: carina_provider_resolver::CredentialConsentError) -> Self {
+        Self::CredentialConsent(error)
+    }
+}
+impl From<carina_provider_resolver::LockFileError> for WasmProviderLoadError {
+    fn from(error: carina_provider_resolver::LockFileError) -> Self {
+        Self::CredentialLock(error)
     }
 }
 
@@ -1114,7 +1150,7 @@ fn test_explicit_egress(declaration: &VerifiedEgressDeclaration) -> LockedEgress
     std::fs::write(
         directory.path().join("carina-providers.lock"),
         format!(
-            "version = 5\n\n[[provider]]\nname = \"not-consent-identity\"\nsource = {source:?}\nmode = \"file\"\nsha256 = {sha256:?}\n\n[provider.egress]\nconsent = \"explicit\"\nhosts = [\n{hosts}\n]\n"
+            "version = 6\n\n[[provider]]\nname = \"not-consent-identity\"\nsource = {source:?}\nmode = \"file\"\nsha256 = {sha256:?}\n\n[provider.egress]\nconsent = \"explicit\"\nhosts = [\n{hosts}\n]\n"
         ),
     )
     .expect("write egress lock");
@@ -2212,10 +2248,13 @@ struct ProviderLabel {
 struct ConfiguredProvider {
     label: Arc<ProviderLabel>,
     kind: ProviderKind,
+    credentials: carina_provider_resolver::VerifiedCredentialDeclaration,
 }
 
 impl ConfiguredProvider {
-    fn new(identity: &ProviderLoadIdentity) -> Self {
+    fn new(load: &VerifiedLoad) -> Result<Self, WasmProviderLoadError> {
+        let identity = load.identity();
+        let credentials = carina_provider_resolver::VerifiedCredentialDeclaration::read(load)?;
         let kind = match identity.trust().class() {
             ProviderTrustClass::Aws => ProviderKind::Aws,
             ProviderTrustClass::GitHub => ProviderKind::GitHub,
@@ -2225,7 +2264,15 @@ impl ConfiguredProvider {
             name: identity.configured_name().to_string(),
             source: identity.source().clone(),
         });
-        Self { label, kind }
+        Ok(Self {
+            label,
+            kind,
+            credentials,
+        })
+    }
+    #[cfg(test)]
+    fn for_test(identity: ProviderLoadIdentity) -> Self {
+        Self::new(&VerifiedLoad::for_test(b"\0asm\x0d\0\x01\0", identity)).unwrap()
     }
 }
 
@@ -3679,6 +3726,7 @@ pub struct WasmProviderFactory {
     display_name: DiagnosticText,
     version: ProviderKey,
     schema_witness: Arc<ValidatedProviderSchemaWitness>,
+    credentials: AgreedCredentialDeclaration,
     cached_config_completions: ProviderConfigCompletions,
     cached_identity_attributes: Vec<String>,
     enable_http: bool,
@@ -3720,6 +3768,7 @@ pub struct SchemaOnlyWasmProviderFactory {
     display_name: DiagnosticText,
     version: ProviderKey,
     schema_witness: Arc<ValidatedProviderSchemaWitness>,
+    credentials: AgreedCredentialDeclaration,
     cached_config_completions: ProviderConfigCompletions,
     cached_identity_attributes: Vec<String>,
 }
@@ -3869,7 +3918,7 @@ impl WasmProviderFactory {
     ) -> Result<Self, WasmProviderLoadError> {
         (async {
             VerifiedEgressDeclaration::read(&load)?;
-            let configured = ConfiguredProvider::new(load.identity());
+            let configured = ConfiguredProvider::new(&load)?;
             let wasm_bytes = load.bytes().clone();
             let cache_dir = user_dirs.compiled_wasm_cache_dir().to_path_buf();
             let load: BoxFuture<'_, Result<Self, WasmProviderLoadError>> = Box::pin(async move {
@@ -3895,7 +3944,7 @@ impl WasmProviderFactory {
     ) -> Result<Self, WasmProviderLoadError> {
         (async {
             VerifiedEgressDeclaration::read(&load)?;
-            let configured = ConfiguredProvider::new(load.identity());
+            let configured = ConfiguredProvider::new(&load)?;
             Self::from_bytes_with_cache_dir_configured(
                 load.bytes(),
                 cache_dir,
@@ -3921,7 +3970,7 @@ impl WasmProviderFactory {
             let declaration = VerifiedEgressDeclaration::read(&load)?;
             let egress =
                 ConsentedEgress::from_lock(locked_egress, declaration, load.carina_rs_signed())?;
-            let configured = ConfiguredProvider::new(load.identity());
+            let configured = ConfiguredProvider::new(&load)?;
             let wasm_bytes = load.bytes().clone();
             let cache_dir = user_dirs.compiled_wasm_cache_dir().to_path_buf();
             Self::from_bytes_with_cache_dir_configured(
@@ -3949,7 +3998,7 @@ impl WasmProviderFactory {
             let declaration = VerifiedEgressDeclaration::read(&load)?;
             let egress =
                 ConsentedEgress::from_lock(locked_egress, declaration, load.carina_rs_signed())?;
-            let configured = ConfiguredProvider::new(load.identity());
+            let configured = ConfiguredProvider::new(&load)?;
             Self::from_bytes_with_cache_dir_configured(
                 load.bytes(),
                 cache_dir,
@@ -4034,7 +4083,7 @@ impl WasmProviderFactory {
         let load = VerifiedLoad::for_test(wasm_bytes, identity);
         let declaration = VerifiedEgressDeclaration::read(&load)?;
         let locked_egress = test_explicit_egress(&declaration);
-        let configured = ConfiguredProvider::new(load.identity());
+        let configured = ConfiguredProvider::new(&load)?;
         let egress =
             ConsentedEgress::from_lock(Some(&locked_egress), declaration, load.carina_rs_signed())?;
         Self::new_uncached_configured(
@@ -4137,7 +4186,7 @@ impl WasmProviderFactory {
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn from_precompiled(
         cwasm_path: &Path,
-        identity: ProviderLoadIdentity,
+        load: VerifiedLoad,
         notices: &mut WasmLoadNoticeSink,
     ) -> Result<Self, WasmProviderLoadError> {
         (async {
@@ -4150,7 +4199,7 @@ impl WasmProviderFactory {
                 engine,
                 component,
                 epoch_ticker,
-                ConfiguredProvider::new(&identity),
+                ConfiguredProvider::new(&load)?,
                 GuestNetworkRequest::SchemaOnly,
                 notices,
             )
@@ -4221,7 +4270,7 @@ impl SchemaOnlyWasmProviderFactory {
         notices: &mut WasmLoadNoticeSink,
     ) -> Result<Self, WasmProviderLoadError> {
         (async {
-            let configured = ConfiguredProvider::new(load.identity());
+            let configured = ConfiguredProvider::new(&load)?;
             let engine = WasmProviderFactory::create_engine()?;
             // Schema-only loading performs no filesystem writes. A cold
             // precompile cache would create directories and publish native code.
@@ -4402,6 +4451,9 @@ impl ProviderFactory for SchemaOnlyWasmProviderFactory {
     fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
         self.schema_witness.as_ref().clone()
     }
+    fn credential_defaults(&self) -> BTreeMap<String, Vec<String>> {
+        self.credentials.attributes().clone()
+    }
 
     fn identity_attributes(&self) -> Vec<&str> {
         self.cached_identity_attributes
@@ -4481,6 +4533,9 @@ impl ProviderFactory for WasmProviderFactory {
 
     fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
         self.schema_witness.as_ref().clone()
+    }
+    fn credential_defaults(&self) -> BTreeMap<String, Vec<String>> {
+        self.credentials.attributes().clone()
     }
 }
 

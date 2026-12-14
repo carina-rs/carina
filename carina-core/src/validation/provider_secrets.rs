@@ -50,9 +50,19 @@ impl AuthoredProviderSecret {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderSecretDiagnostic {
-    Form { provider: String, attribute: String },
-    EnvArgument { provider: String, attribute: String },
-    Missing { provider: String, attribute: String },
+    Form {
+        provider: String,
+        attribute: String,
+        defaults: Vec<String>,
+    },
+    EnvArgument {
+        provider: String,
+        attribute: String,
+    },
+    Missing {
+        provider: String,
+        attribute: String,
+    },
 }
 impl ProviderSecretDiagnostic {
     pub fn code(&self) -> &'static str {
@@ -67,11 +77,23 @@ impl ProviderSecretDiagnostic {
             Self::Form {
                 provider,
                 attribute,
-            } => format!(
-                "{} is a secret attribute of provider {}; write env(\"NAME\") directly.",
-                DiagnosticText::new(attribute),
-                DiagnosticText::new(provider)
-            ),
+                defaults,
+            } => {
+                if defaults.is_empty() {
+                    format!(
+                        "{} is a secret attribute of provider {}; write env(\"NAME\") directly.",
+                        DiagnosticText::new(attribute),
+                        DiagnosticText::new(provider)
+                    )
+                } else {
+                    format!(
+                        "{} is a secret attribute of provider {}; write env(\"NAME\") directly, or omit it to read {}.",
+                        DiagnosticText::new(attribute),
+                        DiagnosticText::new(provider),
+                        candidate_names(defaults)
+                    )
+                }
+            }
             Self::EnvArgument {
                 provider,
                 attribute,
@@ -153,6 +175,23 @@ pub enum ProviderSecretResolutionError {
         plan = crate::hint::ProjectCommand::new("plan", std::path::Path::new("."))
     )]
     Changed { provider: String, attribute: String },
+    #[error("provider {provider}: secret attribute {attribute} is required; set {names}, or write {attribute} = env(\"NAME\") in the provider block", names = candidate_names(candidates))]
+    RequiredDefault {
+        provider: String,
+        attribute: String,
+        candidates: Vec<String>,
+    },
+}
+
+fn candidate_names(names: &[String]) -> String {
+    let names = names
+        .iter()
+        .map(|name| crate::provider_text::DiagnosticText::new(name).to_string())
+        .collect::<Vec<_>>();
+    match names.as_slice() {
+        [name] => name.clone(),
+        _ => format!("one of {}", names.join(", ")),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,11 +200,17 @@ pub(crate) enum ProviderSecretForm {
     EnvArgument,
 }
 impl ProviderSecretForm {
-    fn diagnostic(self, provider: &str, attribute: &str) -> ProviderSecretDiagnostic {
+    fn diagnostic(
+        self,
+        provider: &str,
+        attribute: &str,
+        defaults: &[String],
+    ) -> ProviderSecretDiagnostic {
         match self {
             Self::Form => ProviderSecretDiagnostic::Form {
                 provider: provider.into(),
                 attribute: attribute.into(),
+                defaults: defaults.to_vec(),
             },
             Self::EnvArgument => ProviderSecretDiagnostic::EnvArgument {
                 provider: provider.into(),
@@ -275,6 +320,11 @@ pub(crate) fn judge_declaration(
         let ConfigSecrecy::Secret(requirement) = attribute.secrecy() else {
             continue;
         };
+        let defaults = schema
+            .credential_defaults()
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let authored = declaration
             .attributes
             .iter()
@@ -297,14 +347,14 @@ pub(crate) fn judge_declaration(
                         ParseError::Leaf(ParseErrorLeaf::ProviderSecret(Box::new(
                             ProviderSecretFinding::new(
                                 authored.value_location.clone(),
-                                reason.diagnostic(&declaration.name, name),
+                                reason.diagnostic(&declaration.name, name, defaults),
                             ),
                         )))
                     })?;
                     checked
                         .secrets
                         .push((authored.key.clone(), Some(recipe.clone())));
-                } else if requirement == SecretRequirement::Required {
+                } else if requirement == SecretRequirement::Required && defaults.is_empty() {
                     return Err(ParseError::Leaf(ParseErrorLeaf::ProviderSecret(Box::new(
                         ProviderSecretFinding::new(
                             declaration.secret_location.clone(),

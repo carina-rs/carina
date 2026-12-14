@@ -75,6 +75,7 @@ fn mock_saved_provider_configs() -> SavedProviderConfigs {
                 &parsed,
                 &std::collections::BTreeMap::new(),
                 session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
             )
         },
     )

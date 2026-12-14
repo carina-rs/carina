@@ -60,6 +60,7 @@ pub struct CommandInputs {
     pub builtin_mock: BuiltinMockInputs,
     pub trusted_local_grants: TrustedLocalGrantInputs,
     pub accepted_egress: carina_provider_resolver::AcceptedEgressSources,
+    pub accepted_credentials: carina_provider_resolver::AcceptedCredentialSources,
     pub color_mode: ColorMode,
     pub cursor: CursorState,
     pub hooks: InvocationHooks,
@@ -140,6 +141,12 @@ impl CommandRuntime {
     pub(crate) fn grants(&self) -> &TrustedLocalGrantInputs {
         &self.state.inputs.trusted_local_grants
     }
+    pub(crate) fn accepted_credentials(
+        &self,
+    ) -> &carina_provider_resolver::AcceptedCredentialSources {
+        &self.state.inputs.accepted_credentials
+    }
+
     pub(crate) fn accepted_egress(&self) -> &carina_provider_resolver::AcceptedEgressSources {
         &self.state.inputs.accepted_egress
     }

@@ -1,6 +1,14 @@
 //! Provider resolution: download, cache, and verify provider WASM components.
 
+mod credentials;
 mod egress;
+pub use credentials::{
+    AcceptedCredentialSourceError, AcceptedCredentialSources, ConsentedCredentialNames,
+    CredentialConsentError, CredentialLockRecord, CredentialSectionError, LockedCredentials,
+    VerifiedCredentialDeclaration, read_declared_secret,
+};
+#[cfg(test)]
+mod credential_tests;
 mod github;
 mod github_location;
 mod http_agent;

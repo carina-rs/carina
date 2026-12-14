@@ -349,6 +349,13 @@ impl TestCommandRuntime {
                 builtin_mock: BuiltinMockInputs::deferred(move || Ok(configured)),
                 trusted_local_grants: TrustedLocalGrantInputs::new(Vec::new(), None),
                 accepted_egress: Default::default(),
+                accepted_credentials:
+                    carina_provider_resolver::AcceptedCredentialSources::parse_os(
+                        &[],
+                        None,
+                        &carina_core::paths::ResolvedPath::new("/").unwrap(),
+                    )
+                    .unwrap(),
                 color_mode: self.color_mode,
                 cursor: CursorState::new(),
                 hooks: self.hooks.clone(),
