@@ -18670,6 +18670,121 @@ hosts = ["api.example.com"]
         );
     }
 
+    fn assert_fresh_home_registry_lock_pin(mode: LockMode, origin_bytes: &[u8]) {
+        let project = tempfile::tempdir().unwrap();
+        let user_root = tempfile::tempdir().unwrap();
+        let user_dirs = UserDirs::under(user_root.path());
+        let source = "carina-rs/aws";
+        let locked_sha256 = sha256_bytes(SIGNED_FIXTURE_ARTIFACT);
+        assert!(fs::read_dir(user_root.path()).unwrap().next().is_none());
+        assert!(!user_trust_record_exists(
+            &user_dirs,
+            &locked_sha256,
+            &source_key(source),
+        ));
+
+        let mut lock = LockFile::default();
+        lock.upsert_registry(
+            LockEntry {
+                name: "aws".into(),
+                kind: LockEntryKind::Version {
+                    source: registry_source(source),
+                    version: SIGNED_FIXTURE_VERSION.into(),
+                    constraint: Some(SIGNED_FIXTURE_VERSION.into()),
+                },
+                sha256: locked_sha256.clone(),
+                registry: Some(RegistryLock {
+                    resolved_hostname: "registry.carina-rs.dev".into(),
+                    sequence: RegistrySequence::Present(7),
+                    sequence_anchor: RegistrySequenceAnchor::Established(7),
+                    valid_until_present: true,
+                    yanked_versions: YankedRegistryVersions::default(),
+                    signature: signed_fixture_pin(),
+                    transparency_log_present: false,
+                }),
+            },
+            registry_host_lock("https://registry.carina-rs.dev/v1/providers/"),
+        )
+        .unwrap();
+        let lock_path = provider_lock_path(project.path());
+        lock.save(&lock_path).unwrap();
+        let lock_before = fs::read(&lock_path).unwrap();
+        let wasm_path = cache_path_wasm(
+            &ResolvedPath::new(project.path()).unwrap(),
+            &source_key(source),
+            SIGNED_FIXTURE_VERSION,
+        );
+        assert!(!wasm_path.exists());
+        assert!(!user_dirs.plugin_cache_dir().exists());
+        let artifact_url = "https://downloads.example.test/aws.wasm";
+        let http = signed_registry_http(SIGNED_FIXTURE_BUNDLE, 200)
+            .downloadable_bytes(artifact_url, origin_bytes);
+        let mut config = provider_config(source, None);
+        config.name = "aws".into();
+        config.version = Some(VersionConstraint::parse(SIGNED_FIXTURE_VERSION).unwrap());
+        let result = resolve_all_with_http(
+            &user_dirs,
+            project.path(),
+            &loading_configs(&[config]),
+            mode,
+            &http,
+        );
+
+        if mode == LockMode::Locked {
+            assert_eq!(fs::read(&lock_path).unwrap(), lock_before);
+        }
+        assert_eq!(http.request_count(artifact_url), 1);
+        if origin_bytes != SIGNED_FIXTURE_ARTIFACT {
+            assert!(!user_dirs.trust_record_dir().exists());
+            assert!(!user_trust_record_exists(
+                &user_dirs,
+                &locked_sha256,
+                &source_key(source),
+            ));
+            assert!(!user_trust_record_exists(
+                &user_dirs,
+                &sha256_bytes(origin_bytes),
+                &source_key(source),
+            ));
+            assert!(!wasm_path.exists());
+            let error = result.expect_err("registry bytes must match the committed lock checksum");
+            assert!(
+                error.contains("sha256")
+                    && error.contains(&locked_sha256)
+                    && error.contains(&sha256_bytes(origin_bytes)),
+                "expected an origin checksum rejection, got: {error}"
+            );
+        } else {
+            let resolved = result.unwrap_or_else(|error| {
+                panic!("a matching registry lock must work on a fresh HOME: {error}")
+            });
+            let installed = resolved.get("aws").unwrap();
+            assert_eq!(installed.as_path(), wasm_path.as_path());
+            assert_eq!(fs::read(installed.as_path()).unwrap(), origin_bytes);
+            assert!(user_trust_record_exists(
+                &user_dirs,
+                &locked_sha256,
+                &source_key(source),
+            ));
+            assert_eq!(http.request_count(SIGNED_FIXTURE_BUNDLE_URL), 1);
+        }
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_registry_normal_verifies_origin() {
+        assert_fresh_home_registry_lock_pin(LockMode::Normal, SIGNED_FIXTURE_ARTIFACT);
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_registry_locked_verifies_origin() {
+        assert_fresh_home_registry_lock_pin(LockMode::Locked, SIGNED_FIXTURE_ARTIFACT);
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_registry_locked_rejects_mismatching_origin() {
+        assert_fresh_home_registry_lock_pin(LockMode::Locked, b"changed registry provider");
+    }
+
     #[test]
     fn registry_signed_origin_install_records_non_carina_signer_and_refuses_load() {
         let project = tempfile::tempdir().unwrap();
@@ -22480,6 +22595,119 @@ transparency_log_present = false
         assert_eq!(fs::read(global_wasm.as_path()).unwrap(), expected_bytes);
         assert_eq!(fs::read(&lock_path).unwrap(), lock_before);
         assert_eq!(github_http.requested_urls(), [release_url, asset_url]);
+    }
+
+    const FRESH_HOME_LOCKED_RELEASE_BYTES: &[u8] = b"lock-matching release provider";
+
+    fn assert_fresh_home_release_lock_pin(mode: LockMode, origin_bytes: &[u8]) {
+        let project = tempfile::tempdir().unwrap();
+        let user_root = tempfile::tempdir().unwrap();
+        let user_dirs = UserDirs::under(user_root.path());
+        let source = "github.com/carina-rs/carina-provider-awscc";
+        let version = "0.1.0";
+        let locked_sha256 = sha256_bytes(FRESH_HOME_LOCKED_RELEASE_BYTES);
+        assert!(fs::read_dir(user_root.path()).unwrap().next().is_none());
+        assert!(!user_trust_record_exists(
+            &user_dirs,
+            &locked_sha256,
+            &source_key(source),
+        ));
+
+        let mut lock = LockFile::default();
+        lock.upsert(LockEntry {
+            name: "awscc".into(),
+            kind: LockEntryKind::GithubRelease {
+                source: github_source(source),
+                version: Version::parse(version).unwrap(),
+                tag: ReleaseTag::from_lock(format!("v{version}")),
+                asset_id: release_asset_id(42),
+                constraint: Some(version.into()),
+            },
+            sha256: locked_sha256.clone(),
+            registry: None,
+        });
+        let lock_path = provider_lock_path(project.path());
+        lock.save(&lock_path).unwrap();
+        let lock_before = fs::read(&lock_path).unwrap();
+        let wasm_path = cache_path_wasm(
+            &ResolvedPath::new(project.path()).unwrap(),
+            &source_key(source),
+            version,
+        );
+        assert!(!wasm_path.exists());
+        assert!(!user_dirs.plugin_cache_dir().exists());
+        let release_url = github_release_by_tag_url(source, "v0.1.0");
+        let asset_url = github_asset_url(source, 42);
+        let http = FixtureGithubHttp::default()
+            .json(
+                &release_url,
+                r#"{"tag_name":"v0.1.0","assets":[{"name":"provider.wasm","id":42}]}"#,
+            )
+            .bytes(&asset_url, origin_bytes);
+        let github = GithubApi::new(&http, None);
+        let mut config = provider_config(source, None);
+        config.version = Some(VersionConstraint::parse(version).unwrap());
+        let result = resolve_all_with_github_in(
+            &user_dirs,
+            project.path(),
+            &loading_configs(&[config]),
+            mode,
+            &FixtureRegistryHttp::default(),
+            &github,
+        );
+
+        if mode == LockMode::Locked {
+            assert_eq!(fs::read(&lock_path).unwrap(), lock_before);
+        }
+        assert_eq!(http.requested_urls(), [release_url, asset_url]);
+        if origin_bytes != FRESH_HOME_LOCKED_RELEASE_BYTES {
+            assert!(!user_dirs.trust_record_dir().exists());
+            assert!(!user_trust_record_exists(
+                &user_dirs,
+                &locked_sha256,
+                &source_key(source),
+            ));
+            assert!(!user_trust_record_exists(
+                &user_dirs,
+                &sha256_bytes(origin_bytes),
+                &source_key(source),
+            ));
+            assert!(!wasm_path.exists());
+            let error = result.expect_err("release bytes must match the committed lock checksum");
+            assert!(
+                error.contains("sha256")
+                    && error.contains(&locked_sha256)
+                    && error.contains(&sha256_bytes(origin_bytes)),
+                "expected an origin checksum rejection, got: {error}"
+            );
+        } else {
+            let resolved = result.unwrap_or_else(|error| {
+                panic!("a matching release lock must work on a fresh HOME: {error}")
+            });
+            let installed = resolved.get("awscc").unwrap();
+            assert_eq!(installed.as_path(), wasm_path.as_path());
+            assert_eq!(fs::read(installed.as_path()).unwrap(), origin_bytes);
+            assert!(user_trust_record_exists(
+                &user_dirs,
+                &locked_sha256,
+                &source_key(source),
+            ));
+        }
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_release_normal_verifies_origin() {
+        assert_fresh_home_release_lock_pin(LockMode::Normal, FRESH_HOME_LOCKED_RELEASE_BYTES);
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_release_locked_verifies_origin() {
+        assert_fresh_home_release_lock_pin(LockMode::Locked, FRESH_HOME_LOCKED_RELEASE_BYTES);
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_release_locked_rejects_mismatching_origin() {
+        assert_fresh_home_release_lock_pin(LockMode::Locked, b"changed release provider");
     }
 
     #[test]

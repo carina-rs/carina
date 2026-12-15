@@ -2851,6 +2851,152 @@ mod tests {
         format!("{:x}", Sha256::digest(bytes))
     }
 
+    const FRESH_HOME_LOCKED_REVISION_BYTES: &[u8] = b"lock-matching revision provider";
+
+    fn assert_fresh_home_revision_lock_pin(mode: LockMode, origin_bytes: &[u8]) {
+        let project = tempfile::tempdir().unwrap();
+        let user_root = tempfile::tempdir().unwrap();
+        let user_dirs = UserDirs::under(user_root.path());
+        let source = test_source();
+        let source_key = source.source_key();
+        let locked_sha256 = sha256_bytes(FRESH_HOME_LOCKED_REVISION_BYTES);
+        assert!(
+            std::fs::read_dir(user_root.path())
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        assert!(!crate::user_trust::user_trust_record_exists(
+            &user_dirs,
+            &locked_sha256,
+            &source_key,
+        ));
+
+        let mut lock_file = crate::provider_resolver::LockFile::default();
+        lock_file.upsert(LockEntry {
+            name: "aws".into(),
+            kind: crate::provider_resolver::LockEntryKind::Revision {
+                source: source.clone(),
+                revision: TEST_SHA.into(),
+                resolved_sha: test_sha(),
+                artifact_id: test_artifact_id(42),
+            },
+            sha256: locked_sha256.clone(),
+            registry: None,
+        });
+        let lock_path = crate::provider_resolver::provider_lock_path(project.path());
+        lock_file.save(&lock_path).unwrap();
+        let lock_before = std::fs::read(&lock_path).unwrap();
+        let lock_model_before = lock_file.to_toml_string().unwrap();
+        let install_lock = ProviderInstallLock::acquire(
+            &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
+        )
+        .unwrap();
+        let mut guarded = install_lock.load_lock_file().unwrap().unwrap();
+        let wasm_path = cache_path_revision(install_lock.project_dir(), &source, &test_sha());
+        assert!(!wasm_path.exists());
+        assert!(!user_dirs.plugin_cache_dir().exists());
+
+        let listed_runs = Cell::new(0);
+        let inspected_ids = RefCell::new(Vec::new());
+        let downloaded_ids = RefCell::new(Vec::new());
+        let result = resolve_provider_by_revision_with(
+            &user_dirs,
+            &mut guarded,
+            &source,
+            TEST_SHA,
+            "aws",
+            mode,
+            RevisionGithubOps {
+                resolve_ref: || panic!("the committed lock must supply the resolved SHA"),
+                list_runs: |sha: CommitSha| {
+                    assert_eq!(sha, test_sha());
+                    listed_runs.set(listed_runs.get() + 1);
+                    Ok(vec![workflow_run_id(7)])
+                },
+                list_artifacts: |run: WorkflowRunId| {
+                    assert_eq!(run, workflow_run_id(7));
+                    Ok(vec![artifact("replacement-build", 99, false)])
+                },
+                artifact_head_sha: |id: ArtifactId| {
+                    inspected_ids.borrow_mut().push(id.get());
+                    Ok(Some(test_sha()))
+                },
+                download_artifact: |id: ArtifactId| {
+                    assert!(matches!(id.get(), 42 | 99), "unexpected artifact {id}");
+                    downloaded_ids.borrow_mut().push(id.get());
+                    assert!(!user_dirs.trust_record_dir().exists());
+                    Ok(artifact_zip(&[("provider.wasm", origin_bytes)]))
+                },
+            },
+        );
+
+        if mode == LockMode::Locked {
+            assert_eq!(guarded.to_toml_string().unwrap(), lock_model_before);
+            assert_eq!(std::fs::read(&lock_path).unwrap(), lock_before);
+        }
+        if origin_bytes != FRESH_HOME_LOCKED_REVISION_BYTES {
+            assert!(!user_dirs.trust_record_dir().exists());
+            assert!(!crate::user_trust::user_trust_record_exists(
+                &user_dirs,
+                &locked_sha256,
+                &source_key,
+            ));
+            assert!(!crate::user_trust::user_trust_record_exists(
+                &user_dirs,
+                &sha256_bytes(origin_bytes),
+                &source_key,
+            ));
+            assert!(!wasm_path.exists());
+            let error = result.expect_err("origin bytes must match the committed lock checksum");
+            assert!(
+                error.contains("sha256")
+                    && error.contains(&locked_sha256)
+                    && error.contains(&sha256_bytes(origin_bytes)),
+                "expected an origin checksum rejection, got: {error}"
+            );
+        } else {
+            let (installed, resolved_sha) = result.unwrap_or_else(|error| {
+                panic!("a matching revision lock must work on a fresh HOME: {error}")
+            });
+            assert_eq!(installed.as_path(), wasm_path.as_path());
+            assert_eq!(resolved_sha, test_sha());
+            assert_eq!(std::fs::read(installed.as_path()).unwrap(), origin_bytes);
+            assert!(crate::user_trust::user_trust_record_exists(
+                &user_dirs,
+                &locked_sha256,
+                &source_key,
+            ));
+            if mode == LockMode::Locked {
+                guarded.save().unwrap();
+                assert_eq!(std::fs::read(&lock_path).unwrap(), lock_before);
+            }
+        }
+        assert_eq!(
+            listed_runs.get(),
+            0,
+            "a replayable locked artifact must not list workflow runs; downloaded artifact ids: {:?}",
+            downloaded_ids.borrow()
+        );
+        assert_eq!(*inspected_ids.borrow(), vec![42]);
+        assert_eq!(*downloaded_ids.borrow(), vec![42]);
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_revision_normal_replays_origin() {
+        assert_fresh_home_revision_lock_pin(LockMode::Normal, FRESH_HOME_LOCKED_REVISION_BYTES);
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_revision_locked_replays_origin() {
+        assert_fresh_home_revision_lock_pin(LockMode::Locked, FRESH_HOME_LOCKED_REVISION_BYTES);
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_revision_locked_rejects_mismatching_origin() {
+        assert_fresh_home_revision_lock_pin(LockMode::Locked, b"changed revision provider");
+    }
+
     #[test]
     fn verified_revision_download_writes_user_trust_record() {
         let project = tempfile::tempdir().unwrap();
