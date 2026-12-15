@@ -207,7 +207,7 @@ fn complete_state_lookup_from(state: &StateFile, current: &str) -> Vec<Completio
 
 #[derive(clap::Subcommand)]
 pub enum StateCommands {
-    /// Delete state bucket (requires --force flag)
+    /// Delete the state bucket and everything in it (asks for the bucket name unless --force is given)
     BucketDelete {
         /// Name of the bucket to delete
         bucket_name: String,
