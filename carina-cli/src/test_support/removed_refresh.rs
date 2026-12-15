@@ -88,8 +88,6 @@ impl Fixture {
             false,
             refresh,
             true,
-            false,
-            false,
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         )
         .await

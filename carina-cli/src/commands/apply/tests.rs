@@ -2412,8 +2412,6 @@ let secret_resource = mock.test.resource {{
         false,
         false,
         false,
-        false,
-        false,
         fixture.provider_context(),
     )
     .await
@@ -5104,8 +5102,6 @@ async fn issue_4304_3a_review3_plan_out_refuses_missing_upstream_default_tags() 
             false,
             false,
             json,
-            false,
-            false,
             &context,
         )
         .await;

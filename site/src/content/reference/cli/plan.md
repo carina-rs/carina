@@ -12,8 +12,7 @@ carina plan [OPTIONS] [PATH]
 
 **PATH** defaults to `.` (current directory). It must be a directory containing one or more `.crn` files — single-file paths are rejected.
 
-KMS references may require `kms:DescribeKey` during planning, independently of
-`--check-iam`. See [KMS reference planning permissions](/guides/aws-credentials/#kms-reference-planning-permissions), including key-policy authorization and first-use initialization of AWS-managed keys.
+KMS references may require `kms:DescribeKey` during planning. See [KMS reference planning permissions](/guides/aws-credentials/#kms-reference-planning-permissions), including key-policy authorization and first-use initialization of AWS-managed keys.
 
 ## Flags
 
@@ -294,18 +293,6 @@ carina plan --image-theme dark --image plan-dark.png
   <source media="(prefers-color-scheme: dark)" srcset="plan-dark.png">
   <img src="plan-light.png" alt="carina plan">
 </picture>
-```
-
-### `--check-iam`
-
-Before showing the plan, check whether the AWS identity from the host's default credential chain has the IAM actions the providers declare for the planned effects. Provider-instance `assume_role` identities are not selected by this check, so its caller may differ from the identity executing `apply`. Carina uses `iam:SimulatePrincipalPolicy`, and falls back to reading the role's policies (`iam:GetRolePolicy`, `iam:ListAttachedRolePolicies`) when simulation is denied. Missing actions are reported per effect as warnings; the plan does not fail. If the caller identity or its policies cannot be read, the check is skipped with a warning.
-
-### `--strict-iam`
-
-With `--check-iam`, exit with code `1` instead of warning when permissions are missing. Requires `--check-iam`.
-
-```bash
-carina plan --check-iam --strict-iam
 ```
 
 ## State Locking
