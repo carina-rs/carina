@@ -114,14 +114,6 @@ enum Commands {
         /// Output plan as JSON
         #[arg(long)]
         json: bool,
-
-        /// Pre-check apply role's IAM permissions against the actions providers declare. Emits warnings; does not fail the plan.
-        #[arg(long)]
-        check_iam: bool,
-
-        /// With --check-iam, fail (exit 1) instead of warning when permissions are missing. Requires --check-iam.
-        #[arg(long, requires = "check_iam")]
-        strict_iam: bool,
     },
     /// Apply changes to reach the desired state
     Apply {
@@ -426,8 +418,6 @@ async fn main() {
             tui,
             refresh,
             json,
-            check_iam,
-            strict_iam,
         } = cli.command
         {
             // Inline theme detection temporarily enters raw mode, so it must
@@ -455,8 +445,6 @@ async fn main() {
                 tui,
                 refresh,
                 json,
-                check_iam,
-                strict_iam,
                 &provider_context,
             )
             .await
@@ -1365,8 +1353,13 @@ mod error_format_tests {
     }
 
     #[test]
-    fn plan_check_iam_flag_parses() {
-        assert!(Cli::try_parse_from(["carina", "plan", "--check-iam"]).is_ok());
+    fn plan_iam_flags_are_unknown_arguments() {
+        for flag in ["--check-iam", "--strict-iam"] {
+            let error = Cli::try_parse_from(["carina", "plan", flag])
+                .err()
+                .expect("removed flag must be rejected");
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
     }
 
     #[test]
@@ -1639,23 +1632,6 @@ mod error_format_tests {
     }
 
     #[test]
-    fn plan_iam_flags_have_help_text() {
-        let command = Cli::command();
-        let plan = command
-            .get_subcommands()
-            .find(|cmd| cmd.get_name() == "plan")
-            .expect("plan subcommand exists");
-
-        for id in ["check_iam", "strict_iam"] {
-            let arg = plan
-                .get_arguments()
-                .find(|arg| arg.get_id() == id)
-                .unwrap_or_else(|| panic!("{id} argument exists"));
-            assert!(arg.get_help().is_some(), "{id} should have help text");
-        }
-    }
-
-    #[test]
     fn init_migrate_state_help_describes_pending_migration() {
         let mut command = Cli::command();
         command.build();
@@ -1675,16 +1651,6 @@ mod error_format_tests {
             ),
             "{help}"
         );
-    }
-
-    #[test]
-    fn plan_strict_iam_requires_check_iam() {
-        assert!(Cli::try_parse_from(["carina", "plan", "--strict-iam"]).is_err());
-    }
-
-    #[test]
-    fn plan_check_iam_with_strict_iam_parses() {
-        assert!(Cli::try_parse_from(["carina", "plan", "--check-iam", "--strict-iam"]).is_ok());
     }
 
     #[test]

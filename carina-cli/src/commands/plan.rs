@@ -5737,8 +5737,6 @@ pub async fn run_plan(
     tui: bool,
     refresh: bool,
     json: bool,
-    check_iam: bool,
-    strict_iam: bool,
     provider_context: &ProviderContext,
 ) -> Result<bool, AppError> {
     run_plan_using(
@@ -5751,8 +5749,6 @@ pub async fn run_plan(
         tui,
         refresh,
         json,
-        check_iam,
-        strict_iam,
         provider_context,
         |runtime, providers, directory| {
             ProviderLoad::load_loading(
@@ -5789,8 +5785,6 @@ pub(crate) async fn run_plan_using(
     tui: bool,
     refresh: bool,
     json: bool,
-    check_iam: bool,
-    strict_iam: bool,
     provider_context: &ProviderContext,
     load_providers: impl FnOnce(
         &crate::runtime::CommandRuntime,
@@ -5989,23 +5983,6 @@ pub(crate) async fn run_plan_using(
         }
     };
 
-    let iam_preflight_result = if check_iam {
-        let result = crate::commands::iam_preflight::run_iam_preflight(
-            ctx.plan.as_plan(),
-            &ctx.provider,
-            ctx_wiring.schemas(),
-            strict_iam,
-        )
-        .await?;
-        Some(result)
-    } else {
-        None
-    };
-    let iam_strict_failed = strict_iam
-        && iam_preflight_result
-            .as_ref()
-            .is_some_and(crate::commands::iam_preflight::should_fail_strict);
-
     // Resolve exports against the same pre-apply binding view used for their
     // display and reject secrets that were hidden behind references during
     // the earlier syntax-level validation pass.
@@ -6103,9 +6080,6 @@ pub(crate) async fn run_plan_using(
         }
         eprint!("{}", ctx.name_override_cleanup);
         moved_hints.eprint(color_mode);
-        if let Some(result) = iam_preflight_result.as_ref() {
-            crate::commands::iam_preflight::emit_warnings(color_mode, result);
-        }
         Some(plan_file)
     } else {
         match planned {
@@ -6147,27 +6121,8 @@ pub(crate) async fn run_plan_using(
             );
         }
         moved_hints.eprint(color_mode);
-        if let Some(result) = iam_preflight_result.as_ref() {
-            if tui {
-                crate::commands::iam_preflight::emit_warnings(color_mode, result);
-            } else {
-                crate::commands::iam_preflight::print_warnings(color_mode, result);
-            }
-        }
         None
     };
-
-    if iam_strict_failed {
-        eprintln!(
-            "{}",
-            "Error: IAM preflight check failed in strict mode"
-                .red(color_mode)
-                .bold(color_mode)
-        );
-        return Err(AppError::Validation(
-            "IAM preflight check failed in strict mode".to_string(),
-        ));
-    }
 
     let plan_output = if let PlanOutput::Saveable {
         provider_configs,
@@ -8939,8 +8894,6 @@ exports { region: String = "ap-northeast-1" }"#,
             false,
             false,
             true,
-            false,
-            false,
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         )
         .await
@@ -9054,8 +9007,6 @@ exports { region: String = "ap-northeast-1" }"#,
             false,
             false,
             false,
-            false,
-            false,
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         )
         .await
@@ -9147,8 +9098,6 @@ mod run_plan_out_tests {
             false,
             false,
             true,
-            false,
-            false,
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         )
         .await
@@ -9191,8 +9140,6 @@ mod run_plan_out_tests {
             false,
             false,
             true,
-            false,
-            false,
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         )
         .await
@@ -9432,8 +9379,6 @@ mod run_plan_out_tests {
             false,
             false,
             true,
-            false,
-            false,
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
             |runtime, providers, _| {
                 Ok(crate::wiring::ProviderLoad::for_test_loading(
@@ -9491,8 +9436,6 @@ mod run_plan_out_tests {
             false,
             false,
             true,
-            false,
-            false,
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         )
         .await
@@ -9536,8 +9479,6 @@ mod run_plan_out_tests {
             false,
             false,
             true,
-            false,
-            false,
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         )
         .await;
