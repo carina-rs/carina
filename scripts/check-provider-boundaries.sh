@@ -18,7 +18,7 @@ import sys
 import tomllib
 
 ROOT = Path.cwd()
-HIT = re.compile(r"(?<![A-Za-z])aws|Aws(?:cc)?(?![a-z])|AWS|amazonaws|\bRegion\b")
+HIT = re.compile(r"(?<![A-Za-z])aws|Aws(?:cc)?(?![a-z])|(?<![A-Za-z])AWS|amazonaws|\bRegion\b")
 TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
 RAW_STRING = re.compile(r'(?:br|cr|r)(#*)"')
 CHAR = re.compile(r"(?:b)?'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|[^\n])|[^'\\\n])'")
@@ -31,6 +31,14 @@ OWNERS = {
     "carina#4765", "carina#4766", "carina#4768", "carina-plugin-wit#47", "permanent",
 }
 errors = []
+
+
+def read_text(path):
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        filename = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
+        raise ValueError(f"{filename}: {error}") from error
 
 
 @dataclass
@@ -237,7 +245,7 @@ class RustWalker:
         self.skipped_includes = set()
         self.active = set()
 
-    def included(self, path, tokens, crate_dir):
+    def included(self, path, tokens, crate_dir, source):
         pairs = delimiters(tokens)
         for index, token in enumerate(tokens):
             if token.value in {"include", "include_str", "include_bytes"} and token.kind == "code":
@@ -247,8 +255,11 @@ class RustWalker:
                 parts = arguments(tokens[index + 3:end])
                 target = literal_string(parts[0], crate_dir) if len(parts) == 1 else None
                 if target is None:
-                    self.skipped_includes.add((path, token.start))
-                    continue
+                    if token.value == "include_bytes":
+                        self.skipped_includes.add((path, token.start))
+                        continue
+                    line = source.count("\n", 0, token.start) + 1
+                    raise ValueError(f"cannot follow non-literal {token.value}! at {path.relative_to(ROOT)}:{line}")
                 child = (path.parent / target).resolve()
                 if not child.is_file():
                     raise ValueError(f"{path.relative_to(ROOT)}: {token.value}! file not found: {child}")
@@ -261,7 +272,7 @@ class RustWalker:
                     # Markdown is user documentation, outside the host provider boundary.
                     continue
                 else:
-                    self.text[child] = child.read_text(errors="replace")
+                    self.text[child] = read_text(child)
             if token.value == "#" and index + 1 < len(tokens) and tokens[index + 1].value == "[":
                 end = pairs[index + 1]
                 attr = tokens[index + 2:end]
@@ -271,7 +282,7 @@ class RustWalker:
                         child = (crate_dir / "src" / target).resolve()
                         if not child.is_file():
                             raise ValueError(f"{path.relative_to(ROOT)}: grammar file not found: {child}")
-                        self.text[child] = child.read_text(errors="replace")
+                        self.text[child] = read_text(child)
 
     def file(self, path, crate_dir, mod_rs=False):
         path = path.resolve()
@@ -281,7 +292,7 @@ class RustWalker:
         if path in self.active:
             raise ValueError(f"recursive module: {path.relative_to(ROOT)}")
         self.active.add(path)
-        source = path.read_text()
+        source = read_text(path)
         tokens, clean = lex(source)
         pairs = delimiters(tokens)
         # Crate roots and #[path] inclusions both have mod.rs directory rules.
@@ -382,9 +393,9 @@ class RustWalker:
                         if override is None:
                             defaults = [directory / f"{name}.rs", directory / name / "mod.rs"]
                             found = [candidate for candidate in defaults if candidate.is_file()]
-                            if len(found) != 1:
+                            if len(found) > 1 or not found and not alternatives:
                                 raise ValueError(f"expected one module file for {name} in {directory.relative_to(ROOT)}")
-                            candidates.append((found[0], False))
+                            candidates.extend((candidate, False) for candidate in found)
                         else:
                             candidates.append((path_directory / override, True))
                         for child, overridden in candidates:
@@ -411,7 +422,7 @@ class RustWalker:
         clean = "".join(clean)
         # Scan attributes too (e.g. doc = include_str!), after test-only items
         # have been blanked, so their includes cannot pull test data into scope.
-        self.included(path, [token for token in tokens if not clean[token.start].isspace()], crate_dir)
+        self.included(path, [token for token in tokens if not clean[token.start].isspace()], crate_dir, source)
         self.scanned[key] = (source, clean)
         self.active.remove(path)
 
@@ -454,7 +465,7 @@ def toml_production(source):
 
 
 def scan_tree():
-    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+    workspace = tomllib.loads(read_text(ROOT / "Cargo.toml"))["workspace"]
     manifests = {ROOT / "Cargo.toml"}
     walker = RustWalker()
     members = set()
@@ -472,7 +483,7 @@ def scan_tree():
             continue
         visited.add(member)
         manifest = member / "Cargo.toml"
-        data = tomllib.loads(manifest.read_text())
+        data = tomllib.loads(read_text(manifest))
         # Cargo auto-members need not appear in workspace.members. Follow only
         # production/build dependencies, including target and inherited tables.
         for table in [data, *data.get("target", {}).values()]:
@@ -507,7 +518,10 @@ def scan_tree():
         for path in roots:
             if path.is_file():
                 walker.file(path, member, mod_rs=True)
-    sources = {path: (path.read_text(), toml_production(path.read_text())) for path in manifests}
+    sources = {}
+    for path in manifests:
+        source = read_text(path)
+        sources[path] = source, toml_production(source)
     for (path, _, _), (source, clean) in walker.scanned.items():
         if path in sources:
             # The same source may be reached as both a crate root and a module.
@@ -518,7 +532,7 @@ def scan_tree():
     if not wit_files:
         errors.append("carina-plugin-wit/wit: the submodule must be checked out (no .wit files found)")
     for path in wit_files:
-        source = path.read_text()
+        source = read_text(path)
         sources[path] = source, "".join(lex(source, "wit")[1])
     # Embedded grammars ignore comments; other text keeps every line even when
     # the same file is also reached as Rust, TOML or WIT source.
@@ -551,7 +565,7 @@ def read_allowlist():
         return []
     entries, previous = [], None
     seen, path_tokens = set(), set()
-    for number, line in enumerate(path.read_text().splitlines(), 1):
+    for number, line in enumerate(read_text(path).splitlines(), 1):
         if not line.strip() or line.startswith("#"):
             continue
         location = f"scripts/provider-boundary-allowlist.txt:{number}"
@@ -563,10 +577,10 @@ def read_allowlist():
             errors.append(f"{location}: duplicate allowlist entry")
         seen.add(line)
         fields = line.split(" | ")
-        if len(fields) != 5:
-            errors.append(f"{location}: expected exactly 5 fields separated by ' | '")
+        if len(fields) != 4:
+            errors.append(f"{location}: expected exactly 4 fields separated by ' | '")
             continue
-        filename, token_field, count, owner, reason = fields
+        filename, token_field, owner, reason = fields
         if not filename or Path(filename).is_absolute() or ".." in Path(filename).parts:
             errors.append(f"{location}: path must be relative to the repository root")
         if owner not in OWNERS:
@@ -578,19 +592,24 @@ def read_allowlist():
                 errors.append(f"{location}: permanent is allowed only for the S3 state backend paths")
             if "s3 state backend" not in reason.lower():
                 errors.append(f"{location}: permanent reason must mention the S3 state backend")
-        tokens = token_field.split(",")
-        if any(not token or token != token.strip() for token in tokens):
-            errors.append(f"{location}: tokens must be a comma-separated list of non-empty literal tokens without surrounding whitespace")
-            continue
-        for token in tokens:
+        tokens = {}
+        for spec in token_field.split(","):
+            token, separator, count = spec.rpartition("=")
+            if not spec or spec != spec.strip() or separator and (not token or token != token.strip()):
+                errors.append(f"{location}: tokens must be a comma-separated list of non-empty literal tokens without surrounding whitespace")
+                continue
+            if not separator:
+                errors.append(f"{location}: tokens must use token=count")
+                continue
             key = (filename, token)
             if key in path_tokens:
                 errors.append(f"{location}: duplicate allowlist token {token!r} for {filename}; a token may appear only once per path")
             path_tokens.add(key)
-        if not re.fullmatch(r"[1-9][0-9]*", count):
-            errors.append(f"{location}: count must be a positive integer")
-            continue
-        entries.append((filename, tokens, int(count), owner, location))
+            if not re.fullmatch(r"0|[1-9][0-9]*", count):
+                errors.append(f"{location}: count for token {token!r} must be a non-negative integer")
+                continue
+            tokens[token] = int(count)
+        entries.append((filename, tokens, owner, location))
     return entries
 
 
@@ -602,17 +621,17 @@ try:
     by_path = defaultdict(list)
     for occurrence in occurrences:
         by_path[occurrence[0]].append(occurrence)
-    for path, tokens, expected, owner, location in entries:
+    for path, tokens, owner, location in entries:
         matches = {item for item in by_path[path] if item[3] in tokens}
         name = f"{location}: {path} | {','.join(tokens)}"
-        if not matches:
+        if not matches and any(tokens.values()):
             errors.append(f"stale allowlist entry {name}; remove it")
-        actual = len(matches)
-        if actual != expected:
-            errors.append(f"allowlist count mismatch {name}: expected {expected} occurrence(s), actual {actual}")
-        present = {item[3] for item in matches}
-        for token in tokens:
-            if token not in present:
+        actual_counts = Counter(item[3] for item in matches)
+        for token, expected in tokens.items():
+            actual = actual_counts[token]
+            if actual != expected:
+                errors.append(f"allowlist count mismatch {location}: {path} | {token}: expected {expected} occurrence(s), actual {actual}")
+            if actual == 0 and expected > 0:
                 errors.append(f"stale allowlist token {token!r} in {name}; remove it")
         counts[owner] += len(matches)
         allowed.update(matches)
@@ -622,7 +641,7 @@ try:
     for error in errors:
         print("VIOLATION (provider boundary scan): " + error)
     print(f"  Scanned {file_count} files ({rust_count} production Rust files); {len(occurrences)} production occurrence(s), {len(entries)} allowlist entry/entries.")
-    print(f"  Skipped {skipped_includes} non-literal include site(s).")
+    print(f"  Skipped {skipped_includes} non-literal include_bytes! site(s).")
     for owner, count in sorted(counts.items()):
         print(f"  {owner}: {count} production occurrence(s)")
     violation_count = len(occurrences.keys() - allowed) + len(errors)
@@ -646,9 +665,19 @@ import sys
 import tomllib
 
 violations = []
-workspace = tomllib.loads(Path('Cargo.toml').read_text()).get('workspace', {}).get('dependencies', {})
+
+
+def read_manifest(path):
+    try:
+        return tomllib.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        print(f'VIOLATION (provider diagnostic authority): {path}: {error}')
+        sys.exit(1)
+
+
+workspace = read_manifest(Path('Cargo.toml')).get('workspace', {}).get('dependencies', {})
 for manifest in sorted(Path('.').glob('*/Cargo.toml')):
-    data = tomllib.loads(manifest.read_text())
+    data = read_manifest(manifest)
     name = data['package']['name']
     if not (name == 'carina-plugin-sdk' or name.startswith('carina-provider-') and name not in {'carina-provider-protocol', 'carina-provider-resolver'}):
         continue
