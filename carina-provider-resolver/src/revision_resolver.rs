@@ -1290,22 +1290,16 @@ mod verified_revision_artifact {
 
         pub(super) fn into_verified(
             self,
-            lock_file: &crate::provider_resolver::LockFile,
+            source: &GithubSource,
+            revision: &str,
             sha: &CommitSha,
         ) -> Result<VerifiedArtifact, String> {
-            let entry = lock_file
-                .find_by_source_key_and_sha(self.source(), sha)
-                .ok_or_else(|| {
-                    format!(
-                        "resolved provider source {} has no matching lock entry",
-                        self.source()
-                    )
-                })?;
+            // First-use bytes need their newly produced entry for verification.
+            // Existing witnesses are rebound at the common remote resolver seam.
+            let entry = revision_lock_entry(source, &self, revision, sha);
             match self.content {
-                RevisionArtifactContent::Verified(artifact) => {
-                    artifact.with_lock_entry(entry, &self.name)
-                }
-                RevisionArtifactContent::FirstUse(artifact) => artifact.verify(entry, &self.name),
+                RevisionArtifactContent::Verified(artifact) => Ok(*artifact),
+                RevisionArtifactContent::FirstUse(artifact) => artifact.verify(&entry, &self.name),
             }
             .map_err(|error| error.to_string())
         }
@@ -1703,7 +1697,7 @@ where
                 &pin.resolved_sha,
             ));
         }
-        return Ok((verified.into_verified(lock_file, &sha)?, sha));
+        return Ok((verified.into_verified(source, revision, &sha)?, sha));
     }
 
     if mode != LockMode::Upgrade
@@ -1745,7 +1739,7 @@ where
             source,
             sha.short()
         );
-        return Ok((verified.into_verified(lock_file, &sha)?, sha));
+        return Ok((verified.into_verified(source, revision, &sha)?, sha));
     }
 
     // 3. Download from CI artifacts
@@ -1832,7 +1826,7 @@ where
 
     eprintln!("Installed provider '{}' ({source}@{})", name, sha.short());
 
-    Ok((verified.into_verified(lock_file, &sha)?, sha))
+    Ok((verified.into_verified(source, revision, &sha)?, sha))
 }
 
 #[cfg(test)]

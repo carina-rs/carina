@@ -1340,8 +1340,25 @@ pub(crate) fn lookup_revision_artifact_pin<'a>(
     resolved_sha: &CommitSha,
     provider_name: &'a str,
 ) -> ArtifactPin<'a, RevisionArtifactPin> {
+    // Prefer this revision's slot when several rows share a commit. The SHA
+    // fallback still protects unchanged content when a revision is renamed.
     let pinned = lock_file
-        .find_by_source_key_and_sha(source, resolved_sha)
+        .provider
+        .iter()
+        .find(|entry| {
+            matches!(
+                &entry.kind,
+                LockEntryKind::Revision {
+                    source: locked_source,
+                    revision: locked_revision,
+                    resolved_sha: locked_sha,
+                    ..
+                } if &locked_source.source_key() == source
+                    && locked_revision == revision
+                    && locked_sha == resolved_sha
+            )
+        })
+        .or_else(|| lock_file.find_by_source_key_and_sha(source, resolved_sha))
         .and_then(|entry| match &entry.kind {
             LockEntryKind::Revision {
                 source: _,

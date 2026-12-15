@@ -7697,16 +7697,19 @@ where
     G: GithubHttp + ?Sized,
 {
     let install_lock = lock_file.install_lock();
-    match (source, config.revision()) {
-        (ProviderSource::File(file_source), _) => {
-            resolve_file_provider(install_lock, config.name(), file_source, lock_file).map(|path| {
-                ResolvedProviderArtifact::File {
+    let remote_source = match source {
+        ProviderSource::File(file_source) => {
+            return resolve_file_provider(install_lock, config.name(), file_source, lock_file).map(
+                |path| ResolvedProviderArtifact::File {
                     path,
                     source: file_source.clone(),
-                }
-            })
+                },
+            );
         }
-        (ProviderSource::Remote(RemoteSource::Registry(registry_source)), Some(revision)) => {
+        ProviderSource::Remote(remote_source) => remote_source,
+    };
+    let artifact = match (remote_source, config.revision()) {
+        (RemoteSource::Registry(registry_source), Some(revision)) => {
             resolve_registry_revision_with_http(
                 user_dirs,
                 registry_source,
@@ -7715,10 +7718,9 @@ where
                 lock_file,
                 mode,
                 registry_http,
-            )
-            .map(|artifact| ResolvedProviderArtifact::Remote(Box::new(artifact)))
+            )?
         }
-        (ProviderSource::Remote(RemoteSource::GithubDirect(github_source)), Some(revision)) => {
+        (RemoteSource::GithubDirect(github_source), Some(revision)) => {
             let (artifact, _sha) = crate::revision_resolver::resolve_provider_by_revision_with_api(
                 user_dirs,
                 lock_file,
@@ -7728,9 +7730,9 @@ where
                 mode,
                 github,
             )?;
-            Ok(ResolvedProviderArtifact::Remote(Box::new(artifact)))
+            artifact
         }
-        (ProviderSource::Remote(RemoteSource::Registry(registry_source)), None) => {
+        (RemoteSource::Registry(registry_source), None) => {
             let source_key = registry_source.source_key();
             let version = if mode != LockMode::Upgrade {
                 try_reuse_locked_registry_version(&source_key, config.version(), lock_file)
@@ -7758,17 +7760,9 @@ where
                 registry_http,
             )?;
             annotate_version_lock_entry(&source_key, &version, config.version(), lock_file);
-            let entry = lock_file
-                .find_by_source_key_and_version(&source_key, &version)
-                .ok_or_else(|| {
-                    format!("resolved provider source {source_key} has no matching lock entry")
-                })?;
-            let artifact = artifact
-                .with_lock_entry(entry, config.name())
-                .map_err(|error| error.to_string())?;
-            Ok(ResolvedProviderArtifact::Remote(Box::new(artifact)))
+            artifact
         }
-        (ProviderSource::Remote(RemoteSource::GithubDirect(github_source)), None) => {
+        (RemoteSource::GithubDirect(github_source), None) => {
             let source_key = github_source.source_key();
             let release = resolve_github_release(
                 github_source,
@@ -7793,17 +7787,21 @@ where
                 config.version(),
                 lock_file,
             );
-            let entry = lock_file
-                .find_by_source_key_and_version(&source_key, &release.version().to_string())
-                .ok_or_else(|| {
-                    format!("resolved provider source {source_key} has no matching lock entry")
-                })?;
-            let artifact = artifact
-                .with_lock_entry(entry, config.name())
-                .map_err(|error| error.to_string())?;
-            Ok(ResolvedProviderArtifact::Remote(Box::new(artifact)))
+            artifact
         }
-    }
+    };
+    let entry = lock_file
+        .find_by_remote_config(config, remote_source)
+        .ok_or_else(|| {
+            format!(
+                "resolved provider source {} has no matching lock entry",
+                remote_source.source_key()
+            )
+        })?;
+    let artifact = artifact
+        .with_lock_entry(entry, config.name())
+        .map_err(|error| error.to_string())?;
+    Ok(ResolvedProviderArtifact::Remote(Box::new(artifact)))
 }
 
 fn resolve_file_provider(
@@ -20353,6 +20351,245 @@ transparency_log_present = false
         assert!(error.contains("api.github.com"), "{error}");
         assert!(error.contains("no data received"), "{error}");
         assert!(error.contains("release asset id 42"), "{error}");
+    }
+
+    #[test]
+    fn revision_configs_at_same_sha_retain_their_own_lock_rows() {
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        // Each checksum needs its own origin trust record, so the second
+        // revision downloads its bytes despite sharing the first cache path.
+        let source = "github.com/carina-rs/carina-provider-awscc";
+        let repo = RepoSlug::try_from(&github_source(source)).unwrap();
+        let sha = commit_sha(TEST_COMMIT_SHA);
+        let main_bytes = b"provider from main".as_slice();
+        let sha_bytes = b"provider from SHA".as_slice();
+        let mut main_config = provider_config(source, Some("main"));
+        main_config.name = "weather_main".into();
+        let mut sha_config = provider_config(source, Some(sha.as_str()));
+        sha_config.name = "weather_sha".into();
+        let configs = loading_configs(&[main_config, sha_config]);
+        // Keep both resolution slots, including their distinct artifact pins.
+        let lock = LockFile {
+            provider: configs
+                .iter()
+                .zip([(42, main_bytes), (99, sha_bytes)])
+                .map(|(config, (artifact_id, bytes))| LockEntry {
+                    name: config.name().into(),
+                    kind: LockEntryKind::Revision {
+                        source: github_source(source),
+                        revision: config.revision().unwrap().into(),
+                        resolved_sha: sha.clone(),
+                        artifact_id: ArtifactId::from_lock(artifact_id),
+                    },
+                    sha256: sha256_bytes(bytes),
+                    registry: None,
+                })
+                .collect(),
+            ..LockFile::default()
+        };
+        let expected_rows = lock.provider.clone();
+        let http = FixtureGithubHttp::default().json(
+            repo.commit_url(&crate::github_location::GitRef::new(sha.to_string()).unwrap())
+                .unwrap()
+                .as_str(),
+            format!(r#"{{"sha":"{sha}"}}"#),
+        );
+        let http = github_revision_artifact_fixture(http, source, 42, main_bytes);
+        let http = github_revision_artifact_fixture(http, source, 99, sha_bytes);
+        let github = GithubApi::new(&http, Some("fixture-token"));
+        let install_lock =
+            ProviderInstallLock::acquire(&ResolvedPath::new(project.path()).unwrap()).unwrap();
+        let mut lock = install_lock.guard_lock_file_for_test(lock);
+        let registry = FixtureRegistryHttp::default();
+        let mut artifacts = Vec::new();
+
+        for config in &configs {
+            let resolved = super::resolve_config_with_clients(
+                &user_dirs,
+                config,
+                config.source().unwrap(),
+                &mut lock,
+                LockMode::Normal,
+                &registry,
+                &github,
+            )
+            .expect("each revision must resolve against its own lock row");
+            let ResolvedProviderArtifact::Remote(artifact) = resolved else {
+                panic!("expected a remote revision artifact");
+            };
+            artifacts.push(artifact);
+        }
+
+        for ((artifact, entry), bytes) in artifacts
+            .iter()
+            .zip(&expected_rows)
+            .zip([main_bytes, sha_bytes])
+        {
+            let expected =
+                lock_artifact_selection(install_lock.project_dir(), entry, "weather").unwrap();
+            assert_eq!(artifact.pin(), &expected.pin);
+            assert_eq!(artifact.sha256(), entry.sha256);
+            assert_eq!(artifact.bytes().as_bytes(), bytes);
+        }
+        assert_eq!(lock.provider.len(), expected_rows.len());
+        for (actual, expected) in lock.provider.iter().zip(&expected_rows) {
+            assert_eq!(actual.name, expected.name);
+            assert_eq!(actual.kind, expected.kind);
+            assert_eq!(actual.sha256, expected.sha256);
+        }
+        let urls = http.requested_urls();
+        for id in [42, 99] {
+            assert!(urls.contains(&repo.artifact_zip_url(artifact_id(id)).unwrap().to_string()));
+        }
+    }
+
+    fn github_revision_artifact_fixture(
+        http: FixtureGithubHttp,
+        source: &str,
+        artifact_id: u64,
+        bytes: &[u8],
+    ) -> FixtureGithubHttp {
+        let repo = RepoSlug::try_from(&github_source(source)).unwrap();
+        let artifact_id = ArtifactId::from_lock(artifact_id);
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("provider.wasm", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+        http.json(
+            repo.artifact_url(artifact_id).unwrap().as_str(),
+            format!(r#"{{"workflow_run":{{"head_sha":"{TEST_COMMIT_SHA}"}}}}"#),
+        )
+        .bytes(
+            repo.artifact_zip_url(artifact_id).unwrap().as_str(),
+            zip.finish().unwrap().into_inner(),
+        )
+    }
+
+    #[test]
+    fn revision_normal_recovery_returns_final_lock_pin() {
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        let source = "github.com/acme/weather";
+        let bytes = b"recovered provider";
+        let config = provider_config(source, Some("main")).loading_projection();
+        let mut entry = revision_entry(source, "main", TEST_COMMIT_SHA);
+        entry.sha256 = sha256_bytes(bytes);
+        let mut lock = LockFile::default();
+        lock.upsert(entry);
+        let http = FixtureGithubHttp::default()
+            .response(
+                "https://api.github.com/repos/acme/weather/actions/artifacts/42",
+                404,
+                b"not found",
+                &[],
+            )
+            .json(
+                &format!("https://api.github.com/repos/acme/weather/actions/runs?head_sha={TEST_COMMIT_SHA}&status=success&event=push&per_page=100"),
+                format!(r#"{{"workflow_runs":[{{"id":7,"event":"push","head_sha":"{TEST_COMMIT_SHA}","head_repository":{{"full_name":"acme/weather"}}}}]}}"#),
+            )
+            .json(
+                "https://api.github.com/repos/acme/weather/actions/runs/7/artifacts?per_page=100",
+                r#"{"artifacts":[{"id":99,"name":"replacement-build","expired":false}]}"#,
+            );
+        let http = github_revision_artifact_fixture(http, source, 99, bytes);
+        let github = GithubApi::new(&http, Some("fixture-token"));
+        let install_lock =
+            ProviderInstallLock::acquire(&ResolvedPath::new(project.path()).unwrap()).unwrap();
+        let mut lock = install_lock.guard_lock_file_for_test(lock);
+
+        let resolved = super::resolve_config_with_clients(
+            &user_dirs,
+            &config,
+            config.source().unwrap(),
+            &mut lock,
+            LockMode::Normal,
+            &FixtureRegistryHttp::default(),
+            &github,
+        )
+        .expect("the missing pin should recover from matching origin bytes");
+        let ResolvedProviderArtifact::Remote(artifact) = resolved else {
+            panic!("expected a remote revision artifact");
+        };
+        assert!(matches!(
+            artifact.pin(),
+            LockedProviderPin::Revision { artifact_id, .. } if artifact_id.get() == 99
+        ));
+        lock.save().unwrap();
+        let persisted = install_lock.load_lock_file().unwrap().unwrap();
+        let entry = persisted
+            .find_by_remote_config(&config, &provider_source(source))
+            .unwrap();
+        let final_selection =
+            lock_artifact_selection(install_lock.project_dir(), entry, config.name()).unwrap();
+        assert_eq!(artifact.pin(), &final_selection.pin);
+        assert_eq!(artifact.sha256(), entry.sha256);
+        assert_eq!(artifact.bytes().as_bytes(), bytes);
+    }
+
+    #[test]
+    fn github_release_normal_resolution_returns_final_lock_pin() {
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        let source = "github.com/acme/widget";
+        let bytes = b"locked release provider";
+        let config = versioned_config(source, "~0.1").loading_projection();
+        let mut lock = LockFile::default();
+        lock.upsert(LockEntry {
+            name: "previous_alias".into(),
+            kind: LockEntryKind::GithubRelease {
+                source: github_source(source),
+                version: Version::parse("0.1.0").unwrap(),
+                tag: ReleaseTag::from_lock("v0.1.0".into()),
+                asset_id: release_asset_id(42),
+                constraint: Some("^0.1".into()),
+            },
+            sha256: sha256_bytes(bytes),
+            registry: None,
+        });
+        let release_url = github_release_by_tag_url(source, "v0.1.0");
+        let asset_url = github_asset_url(source, 42);
+        let http = FixtureGithubHttp::default()
+            .json(
+                &release_url,
+                r#"{"tag_name":"v0.1.0","assets":[{"name":"provider.wasm","id":42}]}"#,
+            )
+            .bytes(&asset_url, bytes);
+        let github = GithubApi::new(&http, None);
+        let install_lock =
+            ProviderInstallLock::acquire(&ResolvedPath::new(project.path()).unwrap()).unwrap();
+        let mut lock = install_lock.guard_lock_file_for_test(lock);
+
+        let resolved = super::resolve_config_with_clients(
+            &user_dirs,
+            &config,
+            config.source().unwrap(),
+            &mut lock,
+            LockMode::Normal,
+            &FixtureRegistryHttp::default(),
+            &github,
+        )
+        .expect("the release should retain its pin after recording and annotation");
+        let ResolvedProviderArtifact::Remote(artifact) = resolved else {
+            panic!("expected a remote release artifact");
+        };
+        lock.save().unwrap();
+        let persisted = install_lock.load_lock_file().unwrap().unwrap();
+        let entry = persisted
+            .find_by_remote_config(&config, &provider_source(source))
+            .unwrap();
+        assert_eq!(entry.name, config.name());
+        assert!(matches!(
+            &entry.kind,
+            LockEntryKind::GithubRelease { constraint, .. }
+                if constraint.as_deref() == Some("~0.1")
+        ));
+        let final_selection =
+            lock_artifact_selection(install_lock.project_dir(), entry, config.name()).unwrap();
+        assert_eq!(artifact.pin(), &final_selection.pin);
+        assert_eq!(artifact.sha256(), entry.sha256);
+        assert_eq!(artifact.bytes().as_bytes(), bytes);
+        assert_eq!(http.requested_urls(), [release_url, asset_url]);
     }
 
     #[test]
