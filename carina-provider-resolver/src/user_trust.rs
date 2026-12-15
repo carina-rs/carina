@@ -14,9 +14,48 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::provider_resolver::RegistrySignatureProtection;
+use crate::provider_trust::ProviderTrust;
 use crate::verified_artifact::OriginDownloadProof;
 
 const USER_TRUST_RECORD_VERSION: u32 = 1;
+
+/// Permission to reuse machine-local cache bytes for one source and SHA-256.
+///
+/// The crate-private constructor checks the existing user-owned trust record
+/// for allow-listed sources. Other sources do not require a trust record.
+/// Private fields prevent callers from bypassing that check.
+#[derive(Debug)]
+pub(crate) struct CacheReusePermit {
+    source: RemoteSourceKey,
+    sha256: String,
+}
+
+impl CacheReusePermit {
+    pub(crate) fn check(
+        user_dirs: &UserDirs,
+        sha256: &str,
+        source: &RemoteSourceKey,
+    ) -> Option<Self> {
+        if !ProviderTrust::remote_source_is_allowlisted(source)
+            || user_trust_record_exists(user_dirs, sha256, source)
+        {
+            Some(Self {
+                source: source.clone(),
+                sha256: sha256.to_string(),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub(crate) fn matches(&self, sha256: &str, source: &RemoteSourceKey) -> bool {
+        self.sha256 == sha256 && self.source == *source
+    }
+}
 
 /// A user-owned attestation that this exact provider content was downloaded
 /// from its canonical origin.

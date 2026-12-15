@@ -42,7 +42,9 @@ use crate::provider_trust::{
 };
 use crate::signing;
 use crate::trusted_local::{ProviderLoadNotice, TrustedLocalGrants};
-use crate::user_trust::{load_user_verified_identity, user_trust_record_exists};
+#[cfg(test)]
+use crate::user_trust::user_trust_record_exists;
+use crate::user_trust::{CacheReusePermit, load_user_verified_identity};
 use crate::verified_artifact::{
     DownloadedArtifact, GithubReleaseArtifactPin, LoadedArtifactIdentity, LockArtifactSelection,
     ProviderArtifactBytes, VerifiedArtifact, VerifiedArtifactError, VerifiedLoad,
@@ -6571,15 +6573,15 @@ fn sha256_digest_hex(digest: &Sha256) -> String {
 }
 
 fn hash_and_check(
+    permit: &CacheReusePermit,
     wasm_path: &ResolvedPath,
-    expected_shasum: &str,
     context: &str,
     project_dir: &ResolvedPath,
 ) -> Result<Sha256, String> {
     let file = wasm_path
         .open_read()
         .map_err(|error| format!("Failed to hash WASM binary: {error}"))?;
-    hash_and_check_reader(file, expected_shasum, context, project_dir)
+    hash_and_check_reader(file, permit.sha256(), context, project_dir)
 }
 
 fn hash_and_check_reader(
@@ -6604,6 +6606,7 @@ enum RegistryArtifactState<'a> {
     Cached {
         install_lock: &'a ProviderInstallLock,
         path: WasmArtifactPath,
+        permit: CacheReusePermit,
     },
     Staged {
         artifact: StagedArtifact<'a>,
@@ -6636,29 +6639,32 @@ impl VerifiedRegistryArtifact<'_> {
         self.digest.clone()
     }
 
-    fn path(&self) -> &WasmArtifactPath {
-        match &self.state {
-            RegistryArtifactState::Cached { path, .. }
-            | RegistryArtifactState::Staged { path, .. } => path,
-        }
-    }
-
     fn is_origin_download(&self) -> bool {
         matches!(&self.state, RegistryArtifactState::Staged { .. })
     }
 
     fn remove_if_cached(self) {
-        if let RegistryArtifactState::Cached { install_lock, path } = self.state {
+        if let RegistryArtifactState::Cached {
+            install_lock, path, ..
+        } = self.state
+        {
             let _ = install_lock.remove_project_artifact(&path);
         }
     }
 
-    fn publish(self) -> io::Result<WasmArtifactPath> {
+    fn publish(
+        self,
+        lock_entry: &LockEntry,
+        name: &str,
+    ) -> Result<VerifiedArtifact, VerifiedArtifactError> {
         match self.state {
-            RegistryArtifactState::Cached { path, .. } => Ok(path),
-            RegistryArtifactState::Staged { artifact, path } => {
-                artifact.publish()?;
-                Ok(path)
+            RegistryArtifactState::Cached {
+                install_lock,
+                permit,
+                ..
+            } => VerifiedArtifact::from_cache(&permit, lock_entry, name, install_lock),
+            RegistryArtifactState::Staged { artifact, .. } => {
+                crate::verified_artifact::publish_cached(artifact, lock_entry, name)
             }
         }
     }
@@ -6706,16 +6712,17 @@ fn obtain_registry_artifact<'lock, H: RegistryHttp>(
         .project_artifact(&path)
         .map_err(|error| RegistryArtifactError::Invalid(error.to_string()))?;
     let (state, digest) = if io_path.exists()
-        && (!ProviderTrust::remote_source_is_allowlisted(source)
-            || user_trust_record_exists(user_dirs, expected_shasum, source))
+        && let Some(permit) = CacheReusePermit::check(user_dirs, expected_shasum, source)
     {
-        match hash_and_check(
-            &io_path,
-            expected_shasum,
-            &format!("cached {context}"),
-            project_dir,
-        ) {
-            Ok(digest) => (RegistryArtifactState::Cached { install_lock, path }, digest),
+        match hash_and_check(&permit, &io_path, &format!("cached {context}"), project_dir) {
+            Ok(digest) => (
+                RegistryArtifactState::Cached {
+                    install_lock,
+                    path,
+                    permit,
+                },
+                digest,
+            ),
             Err(error) => {
                 let _ = install_lock.remove_project_artifact(&path);
                 return Err(RegistryArtifactError::Invalid(error));
@@ -6941,7 +6948,7 @@ fn resolve_registry_provider_with_http<H: RegistryHttp>(
     name: &str,
     lock_file: &mut GuardedLockFile<'_>,
     http: &H,
-) -> Result<WasmArtifactPath, String> {
+) -> Result<VerifiedArtifact, String> {
     let install_lock = lock_file.install_lock();
     let project_dir = install_lock.project_dir();
     let existing_host = lock_file.registry_host_lock(source.hostname()).cloned();
@@ -6986,7 +6993,7 @@ fn resolve_registry_revision_with_http<H: RegistryHttp>(
     lock_file: &mut GuardedLockFile<'_>,
     mode: LockMode,
     http: &H,
-) -> Result<WasmArtifactPath, String> {
+) -> Result<VerifiedArtifact, String> {
     let install_lock = lock_file.install_lock();
     let project_dir = install_lock.project_dir();
     let source_key = source.source_key();
@@ -7126,7 +7133,7 @@ fn accept_registry_download_with_http<H: RegistryHttp>(
     pending: PendingRegistryDownload<'_>,
     persistent_lock: &mut PersistentLockFile<'_, '_>,
     http: &H,
-) -> Result<WasmArtifactPath, String> {
+) -> Result<VerifiedArtifact, String> {
     let PendingRegistryDownload {
         source,
         source_key,
@@ -7230,13 +7237,15 @@ fn accept_registry_download_with_http<H: RegistryHttp>(
         }
     };
 
-    let artifact_path = artifact.path().display().clone();
-    let artifact = artifact.publish().map_err(|error| {
-        format!(
-            "Failed to publish provider artifact {}: {error}",
-            artifact_path
-        )
-    })?;
+    let entry = LockEntry {
+        name: name.to_string(),
+        kind: kind.clone(),
+        sha256: download.shasum.clone(),
+        registry: None,
+    };
+    let artifact = artifact
+        .publish(&entry, name)
+        .map_err(|error| error.to_string())?;
 
     if let Some((_, acceptance)) = &verified_signature {
         let transition = acceptance.transition.clone();
@@ -7412,7 +7421,7 @@ fn resolve_github_provider_with_clients<G>(
     name: &str,
     lock_file: &mut GuardedLockFile<'_>,
     github: &GithubApi<'_, G>,
-) -> Result<WasmArtifactPath, String>
+) -> Result<VerifiedArtifact, String>
 where
     G: GithubHttp + ?Sized,
 {
@@ -7425,18 +7434,20 @@ where
     let artifact_pin = lookup_github_release_artifact_pin(lock_file, &source_key, version, name);
 
     // Machine-local caches are accelerators, not trust anchors. Without both a
-    // matching lock pin and a user-owned trust record, project and global cache
-    // entries are skipped and the artifact is downloaded from its origin.
+    // matching lock pin and cache permission, project and global cache entries
+    // are skipped and the artifact is downloaded from its origin. Allow-listed
+    // sources need a user-owned trust record for that permission.
     // This deliberately preserves issue #2032 only for user-verified cache hits.
     let wasm_path = cache_path_github_release(project_dir, &source_key, version);
     if install_lock
         .project_artifact(&wasm_path)
         .map_err(|error| error.to_string())?
         .exists()
-        && let Some((lock_entry, pin)) = artifact_pin.pinned(user_dirs)
+        && let Some((lock_entry, pin)) = artifact_pin.lock_pin()
+        && let Some(permit) = artifact_pin.cache_reuse_permit(user_dirs)
     {
         let pin = pin.clone();
-        let verified = match VerifiedArtifact::from_existing(lock_entry, name, install_lock) {
+        let verified = match VerifiedArtifact::from_cache(&permit, lock_entry, name, install_lock) {
             Ok(verified) => verified,
             Err(VerifiedArtifactError::ChecksumMismatch(mismatch)) => {
                 let removal = install_lock.remove_project_artifact(&wasm_path);
@@ -7445,16 +7456,18 @@ where
             Err(VerifiedArtifactError::Other(message)) => return Err(message),
         };
         record_verified_github_release_pin(lock_file, &verified, source, pin, resolved, name);
-        return Ok(verified.path().clone());
+        return Ok(verified);
     }
 
-    // A global cache hit is usable only with the same existing lock pin.
-    if let Some((lock_entry, pin)) = artifact_pin.pinned(user_dirs)
+    // A global cache hit requires the same lock pin and cache permission.
+    if let Some((lock_entry, pin)) = artifact_pin.lock_pin()
+        && let Some(permit) = artifact_pin.cache_reuse_permit(user_dirs)
         && let Some(global_wasm) = global_cache_path_github_release(user_dirs, &source_key, version)
         && global_wasm.as_path().exists()
     {
         let pin = pin.clone();
         let verified = match install_project_artifact_from_global_cache(
+            &permit,
             install_lock,
             &ResolvedPath::new(global_wasm.as_path()).map_err(|error| error.to_string())?,
             &wasm_path,
@@ -7473,7 +7486,7 @@ where
             "Installed WASM provider '{}' from global cache ({}@{})",
             name, source_key, version
         );
-        return Ok(verified.path().clone());
+        return Ok(verified);
     }
 
     let verified_asset = resolved.verified_asset_for_download(&repo, github)?;
@@ -7504,18 +7517,13 @@ where
         .write_all(&bytes)
         .map_err(|error| format!("Failed to write downloaded file: {error}"))?;
 
-    let installed_path = match publish_download(user_dirs, staged, artifact_pin, download_location)?
-    {
+    let artifact = match publish_download(user_dirs, staged, artifact_pin, download_location)? {
         DownloadedArtifact::Verified { artifact, pin } => {
             record_verified_github_release_pin(lock_file, &artifact, source, pin, resolved, name);
-            artifact.path().clone()
+            *artifact
         }
-        DownloadedArtifact::FirstUse {
-            path,
-            sha256,
-            source: _,
-        } => {
-            lock_file.upsert(LockEntry {
+        DownloadedArtifact::FirstUse(artifact) => {
+            let entry = LockEntry {
                 name: name.to_string(),
                 kind: LockEntryKind::GithubRelease {
                     source: source.clone(),
@@ -7524,17 +7532,21 @@ where
                     asset_id,
                     constraint: constraint.map(|constraint| constraint.raw.clone()),
                 },
-                sha256,
+                sha256: artifact.sha256().to_string(),
                 registry: None,
-            });
-            path
+            };
+            let verified = artifact
+                .verify(&entry, name)
+                .map_err(|error| error.to_string())?;
+            lock_file.upsert(entry);
+            verified
         }
     };
     // Save to global cache
     if let Some(global_wasm) = global_cache_path_github_release(user_dirs, &source_key, version) {
         let _ = install_global_artifact_atomically(
             &install_lock
-                .project_artifact(&installed_path)
+                .project_artifact(artifact.path())
                 .map_err(|error| error.to_string())?,
             &global_wasm,
         );
@@ -7543,7 +7555,32 @@ where
         "Installed WASM provider '{}' ({}@{})",
         name, source_key, version
     );
-    Ok(installed_path)
+    Ok(artifact)
+}
+
+#[derive(Debug)]
+enum ResolvedProviderArtifact {
+    File {
+        path: WasmArtifactPath,
+        source: FileSource,
+    },
+    Remote(Box<VerifiedArtifact>),
+}
+
+impl ResolvedProviderArtifact {
+    fn path(&self) -> &WasmArtifactPath {
+        match self {
+            Self::File { path, .. } => path,
+            Self::Remote(artifact) => artifact.path(),
+        }
+    }
+
+    fn into_path(self) -> WasmArtifactPath {
+        match self {
+            Self::File { path, .. } => path,
+            Self::Remote(artifact) => artifact.path().clone(),
+        }
+    }
 }
 
 /// Resolve a single provider config with lock file management.
@@ -7597,7 +7634,7 @@ fn resolve_single_config_with_http<H: RegistryHttp>(
         .save()
         .map_err(|e| format!("Failed to save carina-providers.lock: {e}"))?;
 
-    Ok(artifact_path)
+    Ok(artifact_path.into_path())
 }
 
 fn resolve_config_with_http<H: RegistryHttp>(
@@ -7607,7 +7644,7 @@ fn resolve_config_with_http<H: RegistryHttp>(
     lock_file: &mut GuardedLockFile<'_>,
     mode: LockMode,
     http: &H,
-) -> Result<WasmArtifactPath, String> {
+) -> Result<ResolvedProviderArtifact, String> {
     let github_http = UreqGithubHttp::default();
     let token_provider = EnvironmentGithubTokenProvider;
     let github = GithubApi::with_token_provider(&github_http, &token_provider);
@@ -7622,7 +7659,7 @@ fn resolve_config_with_clients<R, G>(
     mode: LockMode,
     registry_http: &R,
     github: &GithubApi<'_, G>,
-) -> Result<WasmArtifactPath, String>
+) -> Result<ResolvedProviderArtifact, String>
 where
     R: RegistryHttp,
     G: GithubHttp + ?Sized,
@@ -7654,7 +7691,7 @@ fn resolve_config_unnamed<R, G>(
     mode: LockMode,
     registry_http: &R,
     github: &GithubApi<'_, G>,
-) -> Result<WasmArtifactPath, String>
+) -> Result<ResolvedProviderArtifact, String>
 where
     R: RegistryHttp,
     G: GithubHttp + ?Sized,
@@ -7662,7 +7699,12 @@ where
     let install_lock = lock_file.install_lock();
     match (source, config.revision()) {
         (ProviderSource::File(file_source), _) => {
-            resolve_file_provider(install_lock, config.name(), file_source, lock_file)
+            resolve_file_provider(install_lock, config.name(), file_source, lock_file).map(|path| {
+                ResolvedProviderArtifact::File {
+                    path,
+                    source: file_source.clone(),
+                }
+            })
         }
         (ProviderSource::Remote(RemoteSource::Registry(registry_source)), Some(revision)) => {
             resolve_registry_revision_with_http(
@@ -7674,9 +7716,10 @@ where
                 mode,
                 registry_http,
             )
+            .map(|artifact| ResolvedProviderArtifact::Remote(Box::new(artifact)))
         }
         (ProviderSource::Remote(RemoteSource::GithubDirect(github_source)), Some(revision)) => {
-            let (path, _sha) = crate::revision_resolver::resolve_provider_by_revision_with_api(
+            let (artifact, _sha) = crate::revision_resolver::resolve_provider_by_revision_with_api(
                 user_dirs,
                 lock_file,
                 github_source,
@@ -7685,7 +7728,7 @@ where
                 mode,
                 github,
             )?;
-            Ok(path)
+            Ok(ResolvedProviderArtifact::Remote(Box::new(artifact)))
         }
         (ProviderSource::Remote(RemoteSource::Registry(registry_source)), None) => {
             let source_key = registry_source.source_key();
@@ -7705,7 +7748,7 @@ where
                     registry_http,
                 )
             })?;
-            let path = resolve_registry_provider_with_http(
+            let artifact = resolve_registry_provider_with_http(
                 user_dirs,
                 registry_source,
                 &source_key,
@@ -7715,7 +7758,15 @@ where
                 registry_http,
             )?;
             annotate_version_lock_entry(&source_key, &version, config.version(), lock_file);
-            Ok(path)
+            let entry = lock_file
+                .find_by_source_key_and_version(&source_key, &version)
+                .ok_or_else(|| {
+                    format!("resolved provider source {source_key} has no matching lock entry")
+                })?;
+            let artifact = artifact
+                .with_lock_entry(entry, config.name())
+                .map_err(|error| error.to_string())?;
+            Ok(ResolvedProviderArtifact::Remote(Box::new(artifact)))
         }
         (ProviderSource::Remote(RemoteSource::GithubDirect(github_source)), None) => {
             let source_key = github_source.source_key();
@@ -7727,7 +7778,7 @@ where
                 mode,
                 github,
             )?;
-            let path = resolve_github_provider_with_clients(
+            let artifact = resolve_github_provider_with_clients(
                 user_dirs,
                 github_source,
                 &release,
@@ -7742,7 +7793,15 @@ where
                 config.version(),
                 lock_file,
             );
-            Ok(path)
+            let entry = lock_file
+                .find_by_source_key_and_version(&source_key, &release.version().to_string())
+                .ok_or_else(|| {
+                    format!("resolved provider source {source_key} has no matching lock entry")
+                })?;
+            let artifact = artifact
+                .with_lock_entry(entry, config.name())
+                .map_err(|error| error.to_string())?;
+            Ok(ResolvedProviderArtifact::Remote(Box::new(artifact)))
         }
     }
 }
@@ -8833,7 +8892,7 @@ where
             None => continue,
         };
 
-        let artifact_path = resolve_config_with_clients(
+        let artifact = resolve_config_with_clients(
             user_dirs,
             config,
             source,
@@ -8843,16 +8902,11 @@ where
             github,
         )?;
 
+        let artifact_path = artifact.path().clone();
         match egress {
             ResolveEgress::Skip => {}
             ResolveEgress::Initialize(_, _) => {
-                let installed = installed_provider_from_resolved(
-                    install_lock,
-                    config,
-                    source,
-                    &artifact_path,
-                    &lock_file,
-                )?;
+                let installed = installed_provider_from_resolved(install_lock, config, artifact)?;
                 let grants = TrustedLocalGrants::default();
                 let load = installed
                     .verified_load::<crate::CredentialSectionError>(user_dirs, &grants, notices)
@@ -9252,38 +9306,27 @@ fn explicit_consent_given(
 fn installed_provider_from_resolved(
     install_lock: &ProviderInstallLock,
     config: &ProviderLoadingConfig,
-    source: &ProviderSource,
-    artifact_path: &WasmArtifactPath,
-    lock_file: &LockFile,
+    artifact: ResolvedProviderArtifact,
 ) -> Result<InstalledProvider, ResolveAllError> {
     let base_dir = install_lock.project_dir();
-    match source {
-        ProviderSource::File(file_source) => InstalledProvider::file_source_at(
+    match artifact {
+        ResolvedProviderArtifact::File {
+            path: artifact_path,
+            source: file_source,
+        } => InstalledProvider::file_source_at(
             artifact_path.clone(),
             config.name().to_owned(),
-            file_source.clone(),
+            file_source,
             base_dir,
             &install_lock
-                .project_artifact(artifact_path)
+                .project_artifact(&artifact_path)
                 .map_err(|error| ResolveAllError::Other(error.to_string()))?,
         )
         .map_err(ResolveAllError::Other),
-        ProviderSource::Remote(remote_source) => {
-            let entry = lock_file
-                .find_by_remote_config(config, remote_source)
-                .ok_or_else(|| {
-                    ResolveAllError::Other(format!(
-                        "resolved provider source {} has no matching lock entry",
-                        remote_source.source_key()
-                    ))
-                })?;
-            let verified = VerifiedArtifact::from_existing(entry, config.name(), install_lock)
-                .map_err(|error| ResolveAllError::Other(error.to_string()))?;
-            Ok(InstalledProvider::from_verified(
-                verified,
-                config.name().to_owned(),
-            ))
-        }
+        ResolvedProviderArtifact::Remote(verified) => Ok(InstalledProvider::from_verified(
+            *verified,
+            config.name().to_owned(),
+        )),
     }
 }
 
@@ -9763,6 +9806,7 @@ sha256 = "abc"
                 lock_file,
                 github,
             )
+            .map(|artifact| artifact.path().clone())
         })
     }
 
@@ -9832,6 +9876,7 @@ sha256 = "abc"
                 )
             }
         })
+        .map(|artifact| artifact.path().clone())
     }
 
     fn resolve_single_config_with_http<H: RegistryHttp>(
@@ -9863,7 +9908,7 @@ sha256 = "abc"
         lock_file
             .save()
             .map_err(|error| format!("Failed to save carina-providers.lock: {error}"))?;
-        Ok(path)
+        Ok(path.into_path())
     }
 
     fn resolve_all_with_http<H: RegistryHttp>(
@@ -9944,6 +9989,7 @@ sha256 = "abc"
             super::resolve_registry_revision_with_http(
                 user_dirs, source, revision, name, lock_file, mode, http,
             )
+            .map(|artifact| artifact.path().clone())
         })
     }
 
@@ -16233,6 +16279,7 @@ transparency_log_present = true
 
     #[test]
     fn registry_checksum_mismatch_hint_uses_project_dir() {
+        let user_dirs = carina_core::TestUserDirs::new();
         let dir = tempfile::tempdir().unwrap();
         let artifact = dir
             .path()
@@ -16241,8 +16288,9 @@ transparency_log_present = true
         fs::write(&artifact, b"tampered").unwrap();
 
         let error = hash_and_check(
+            &CacheReusePermit::check(&user_dirs, "expected-shasum", &source_key("example/aws"))
+                .unwrap(),
             &carina_core::paths::ResolvedPath::new(&artifact).unwrap(),
-            "expected-shasum",
             "cached registry provider 'aws'",
             &carina_core::paths::ResolvedPath::new(Path::new("infra/foo")).unwrap(),
         )
@@ -16256,6 +16304,7 @@ transparency_log_present = true
 
     #[test]
     fn version_cache_checksum_mismatch_hint_uses_project_dir() {
+        let user_dirs = carina_core::TestUserDirs::new();
         let dir = tempfile::tempdir().unwrap();
         let project_dir = dir.path().join("infra/foo");
         let source = "carina-rs/aws";
@@ -16267,11 +16316,34 @@ transparency_log_present = true
         fs::create_dir_all(artifact.parent().unwrap()).unwrap();
         fs::write(&artifact, b"tampered").unwrap();
         let mut lock = LockFile::default();
-        lock.upsert(version_entry(source, "1.0.0"));
+        let mut entry = version_entry(source, "1.0.0");
+        entry.sha256 = "00".repeat(32);
+        lock.upsert(entry);
+        let entry = lock
+            .find_by_source_key_and_version(&source_key(source), "1.0.0")
+            .unwrap();
+        record_verified_registry_origin_download(
+            &user_dirs,
+            &source_key(source),
+            "https://downloads.example.test/aws.wasm",
+            &entry.sha256,
+            &signed_fixture_pin(),
+            &verified_signer(
+                SIGNED_FIXTURE_IDENTITY,
+                SIGNED_FIXTURE_ISSUER,
+                "260157389",
+                "123",
+                "refs/heads/main",
+                "https://github.com/carina-rs/carina-provider-aws/.github/workflows/ci.yml",
+            ),
+        )
+        .unwrap();
+        let permit =
+            CacheReusePermit::check(&user_dirs, &entry.sha256, &source_key(source)).unwrap();
 
-        let error = VerifiedArtifact::from_existing(
-            lock.find_by_source_key_and_version(&source_key(source), "1.0.0")
-                .unwrap(),
+        let error = VerifiedArtifact::from_cache(
+            &permit,
+            entry,
             "aws",
             &ProviderInstallLock::acquire(
                 &carina_core::paths::ResolvedPath::new(&project_dir).unwrap(),
@@ -18749,7 +18821,7 @@ hosts = ["api.example.com"]
             assert!(!wasm_path.exists());
             let error = result.expect_err("registry bytes must match the committed lock checksum");
             assert!(
-                error.contains("sha256")
+                error.to_ascii_lowercase().contains("sha256")
                     && error.contains(&locked_sha256)
                     && error.contains(&sha256_bytes(origin_bytes)),
                 "expected an origin checksum rejection, got: {error}"
@@ -23958,6 +24030,7 @@ transparency_log_present = false
     #[cfg(unix)]
     #[test]
     fn init_egress_read_keeps_waiting_install_directory_pin() {
+        let user_dirs = carina_core::TestUserDirs::new();
         for remote in [false, true] {
             for populated_replacement in [false, true] {
                 let temp = tempfile::tempdir().unwrap();
@@ -24028,12 +24101,39 @@ transparency_log_present = false
                         .unwrap();
                 }
 
+                let resolved = match source {
+                    ProviderSource::Remote(remote_source) => {
+                        let source_key = remote_source.source_key();
+                        let entry = lock.find_by_source_key(&source_key).unwrap();
+                        record_test_github_origin_download(
+                            &user_dirs,
+                            &source_key,
+                            &entry.sha256,
+                            None,
+                        )
+                        .unwrap();
+                        let permit =
+                            CacheReusePermit::check(&user_dirs, &entry.sha256, &source_key)
+                                .unwrap();
+                        let verified =
+                            VerifiedArtifact::from_cache(&permit, entry, &config.name, &guard)
+                                .unwrap();
+                        guard
+                            .project_artifact(&artifact)
+                            .unwrap()
+                            .atomic_replace(b"changed after resolution")
+                            .unwrap();
+                        ResolvedProviderArtifact::Remote(Box::new(verified))
+                    }
+                    ProviderSource::File(file_source) => ResolvedProviderArtifact::File {
+                        path: artifact.clone(),
+                        source: file_source.clone(),
+                    },
+                };
                 let installed = installed_provider_from_resolved(
                     &guard,
                     &config.loading_projection(),
-                    source,
-                    &artifact,
-                    &lock,
+                    resolved,
                 )
                 .unwrap();
 

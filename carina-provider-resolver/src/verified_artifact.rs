@@ -23,7 +23,7 @@ use crate::provider_resolver::{
 use crate::provider_trust::{ProviderLoadIdentity, ProviderTrust};
 use crate::revision_resolver::cache_path_revision;
 use crate::signing::VerifiedSignerIdentity;
-use crate::user_trust::{UserTrustRecord, user_trust_record_exists};
+use crate::user_trust::{CacheReusePermit, UserTrustRecord};
 use crate::version_resolver::VerifiedReleaseAsset;
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -768,24 +768,22 @@ pub(crate) enum ArtifactPin<'a, P, R = RegistryLock> {
 }
 
 impl<P, R> ArtifactPin<'_, P, R> {
-    /// Return the lock pin when the cache is safe to reuse. Allow-listed
-    /// sources additionally require a valid user-owned trust record for the
-    /// same content/source pair; other sources cannot gain trust from a record.
-    pub(crate) fn pinned(&self, user_dirs: &UserDirs) -> Option<(&LockEntry<R>, &P)> {
+    /// Return the matching lock row and artifact coordinates, independently of
+    /// whether this user may reuse a machine-local cache artifact.
+    pub(crate) fn lock_pin(&self) -> Option<(&LockEntry<R>, &P)> {
         match self {
             Self::Pinned {
-                lock_entry,
-                provider_name: _,
-                pin,
-                source,
-            } if !ProviderTrust::remote_source_is_allowlisted(source)
-                || user_trust_record_exists(user_dirs, &lock_entry.sha256, source) =>
-            {
-                Some((lock_entry, pin))
-            }
-            Self::Pinned { .. } => None,
+                lock_entry, pin, ..
+            } => Some((lock_entry, pin)),
             Self::Unpinned { .. } => None,
         }
+    }
+
+    /// Check cache reuse separately from lock-row selection. Cache readers
+    /// require the returned permission in addition to a matching lock row.
+    pub(crate) fn cache_reuse_permit(&self, user_dirs: &UserDirs) -> Option<CacheReusePermit> {
+        let (lock_entry, _) = self.lock_pin()?;
+        CacheReusePermit::check(user_dirs, &lock_entry.sha256, self.source())
     }
 
     fn source(&self) -> &RemoteSourceKey {
@@ -925,19 +923,55 @@ pub(crate) enum DownloadedArtifact<P> {
         artifact: Box<VerifiedArtifact>,
         pin: P,
     },
-    FirstUse {
-        path: WasmArtifactPath,
-        sha256: String,
-        source: RemoteSourceKey,
-    },
+    FirstUse(Box<PublishedArtifact>),
 }
 
 impl<P> DownloadedArtifact<P> {
     fn sha256(&self) -> &str {
         match self {
             Self::Verified { artifact, .. } => artifact.sha256(),
-            Self::FirstUse { sha256, .. } => sha256,
+            Self::FirstUse(artifact) => artifact.sha256(),
         }
+    }
+}
+
+/// Retained first-use bytes. Only publishing a staged download can create this
+/// witness; attaching the new lock entry never reads a machine-local cache.
+#[derive(Debug)]
+pub(crate) struct PublishedArtifact {
+    path: WasmArtifactPath,
+    bytes: ProviderArtifactBytes,
+    sha256: String,
+    source: RemoteSourceKey,
+    project_dir: ResolvedPath,
+}
+
+impl PublishedArtifact {
+    pub(crate) fn path(&self) -> &WasmArtifactPath {
+        &self.path
+    }
+
+    pub(crate) fn source(&self) -> &RemoteSourceKey {
+        &self.source
+    }
+
+    pub(crate) fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub(crate) fn verify<R>(
+        self,
+        lock_entry: &LockEntry<R>,
+        provider_name: &str,
+    ) -> Result<VerifiedArtifact, VerifiedArtifactError> {
+        VerifiedArtifact::verify_retained_bytes(
+            self.bytes,
+            self.path,
+            &self.source,
+            &self.project_dir,
+            lock_entry,
+            provider_name,
+        )
     }
 }
 
@@ -1096,14 +1130,64 @@ impl VerifiedArtifact {
         &self.pin
     }
 
-    pub(crate) fn from_existing<R>(
+    pub(crate) fn from_cache<R>(
+        permit: &CacheReusePermit,
         lock_entry: &LockEntry<R>,
         provider_name: &str,
         install_lock: &ProviderInstallLock,
     ) -> Result<Self, VerifiedArtifactError> {
+        require_cache_reuse_permit(permit, lock_entry)?;
         let selection = guarded_lock_artifact_selection(install_lock, lock_entry, provider_name)
             .map_err(VerifiedArtifactError::Other)?;
         Self::from_selection(selection, provider_name, install_lock.project_dir())
+    }
+
+    /// Bind retained, verified bytes to the final lock identity after resolution
+    /// updates artifact coordinates. This never reopens the installed path.
+    pub(crate) fn with_lock_entry<R>(
+        self,
+        lock_entry: &LockEntry<R>,
+        provider_name: &str,
+    ) -> Result<Self, VerifiedArtifactError> {
+        Self::verify_retained_bytes(
+            self.bytes,
+            self.path,
+            &self.source,
+            &self.project_dir,
+            lock_entry,
+            provider_name,
+        )
+    }
+
+    fn verify_retained_bytes<R>(
+        bytes: ProviderArtifactBytes,
+        path: WasmArtifactPath,
+        source: &RemoteSourceKey,
+        project_dir: &ResolvedPath,
+        lock_entry: &LockEntry<R>,
+        provider_name: &str,
+    ) -> Result<Self, VerifiedArtifactError> {
+        let selection = lock_artifact_selection(project_dir, lock_entry, provider_name)
+            .map_err(VerifiedArtifactError::Other)?;
+        if selection.published_path != path || &selection.source != source {
+            return Err(VerifiedArtifactError::Other(format!(
+                "Published provider artifact {} does not match lock-selected path {}",
+                path.display(),
+                selection.published_path.display(),
+            )));
+        }
+        Self::verify_bytes_at(
+            bytes,
+            path,
+            LockArtifactIdentity {
+                lock_entry,
+                source: selection.source,
+                locked_identity: &selection.locked_identity,
+                pin: selection.pin,
+            },
+            provider_name,
+            project_dir,
+        )
     }
 
     pub(crate) fn from_selection<R>(
@@ -1169,6 +1253,21 @@ impl VerifiedArtifact {
             project_dir: project_dir.clone(),
             pin,
         })
+    }
+}
+
+pub(crate) fn require_cache_reuse_permit<R>(
+    permit: &CacheReusePermit,
+    lock_entry: &LockEntry<R>,
+) -> Result<(), VerifiedArtifactError> {
+    if let ProviderSource::Remote(source) = lock_entry.kind.source()
+        && permit.matches(&lock_entry.sha256, &source.source_key())
+    {
+        Ok(())
+    } else {
+        Err(VerifiedArtifactError::Other(
+            "Cache reuse permission does not match the provider lock entry".to_string(),
+        ))
     }
 }
 
@@ -1356,13 +1455,14 @@ fn publish_download_verified<R, P>(
         ArtifactPin::Unpinned {
             first_use: FirstUse { source },
         } => {
-            let sha256 = staged
+            let bytes = staged
                 .read_bytes()
-                .map(|bytes| hash_artifact(&bytes).to_string())
+                .map(|bytes| ProviderArtifactBytes::new(Arc::from(bytes)))
                 .map_err(|error| {
                     VerifiedArtifactError::Other(format!("Failed to hash WASM binary: {error}"))
                 })?;
             let path = staged.destination().clone();
+            let project_dir = staged.project_dir().clone();
             let published_path = path.display().clone();
             staged.publish().map_err(|error| {
                 VerifiedArtifactError::Other(format!(
@@ -1370,11 +1470,13 @@ fn publish_download_verified<R, P>(
                     published_path
                 ))
             })?;
-            Ok(DownloadedArtifact::FirstUse {
+            Ok(DownloadedArtifact::FirstUse(Box::new(PublishedArtifact {
                 path,
-                sha256,
+                sha256: bytes.sha256().to_string(),
+                bytes,
                 source,
-            })
+                project_dir,
+            })))
         }
     }
 }

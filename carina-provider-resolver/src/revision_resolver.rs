@@ -23,6 +23,7 @@ use crate::install_lock::{
     global_cache_artifact_path, install_global_artifact_atomically,
 };
 use crate::provider_resolver::{LockMode, WasmArtifactPath};
+use crate::user_trust::CacheReusePermit;
 use crate::verified_artifact::{
     ArtifactPin, DownloadedArtifact, GithubRevisionDownloadLocation, RevisionArtifactPin,
     VerifiedArtifact, VerifiedArtifactError, lookup_revision_artifact_pin,
@@ -872,21 +873,14 @@ fn locked_artifact_error(
 }
 
 struct RevisionArtifactLocation<'a> {
-    user_dirs: &'a UserDirs,
     source: &'a GithubSource,
     sha: &'a CommitSha,
     project_dir: &'a ResolvedPath,
 }
 
 impl<'a> RevisionArtifactLocation<'a> {
-    fn new(
-        user_dirs: &'a UserDirs,
-        source: &'a GithubSource,
-        sha: &'a CommitSha,
-        project_dir: &'a ResolvedPath,
-    ) -> Self {
+    fn new(source: &'a GithubSource, sha: &'a CommitSha, project_dir: &'a ResolvedPath) -> Self {
         Self {
-            user_dirs,
             source,
             sha,
             project_dir,
@@ -911,12 +905,11 @@ where
     Z: IntoRevisionArtifactDownload,
 {
     let RevisionArtifactLocation {
-        user_dirs,
         source,
         sha,
         project_dir,
     } = location;
-    let pin_state = if artifact_pin.pinned(user_dirs).is_some() {
+    let pin_state = if artifact_pin.lock_pin().is_some() {
         RevisionArtifactPinState::Pinned
     } else {
         RevisionArtifactPinState::Unpinned
@@ -925,7 +918,7 @@ where
     let mut fallback_run_ids = None;
     let mut recovery = None;
     if mode != LockMode::Upgrade
-        && let Some((_lock_entry, pin)) = artifact_pin.pinned(user_dirs)
+        && let Some((_lock_entry, pin)) = artifact_pin.lock_pin()
     {
         match replay_locked_artifact(
             source,
@@ -1208,10 +1201,13 @@ mod verified_revision_artifact {
 
     pub(super) struct VerifiedRevisionArtifact {
         provenance: RevisionArtifactProvenance,
-        path: WasmArtifactPath,
-        source: RemoteSourceKey,
         name: String,
-        sha256: String,
+        content: RevisionArtifactContent,
+    }
+
+    enum RevisionArtifactContent {
+        Verified(Box<VerifiedArtifact>),
+        FirstUse(Box<crate::verified_artifact::PublishedArtifact>),
     }
 
     pub(super) enum PublishedRevisionArtifact {
@@ -1233,27 +1229,21 @@ mod verified_revision_artifact {
     impl VerifiedRevisionArtifact {
         fn new(
             provenance: RevisionArtifactProvenance,
-            path: WasmArtifactPath,
-            source: RemoteSourceKey,
             name: &str,
-            sha256: String,
+            content: RevisionArtifactContent,
         ) -> Self {
             Self {
                 provenance,
-                path,
-                source,
                 name: name.to_string(),
-                sha256,
+                content,
             }
         }
 
         fn from_cached(artifact_id: ArtifactId, artifact: VerifiedArtifact, name: &str) -> Self {
             Self::new(
                 RevisionArtifactProvenance::Cached(artifact_id),
-                artifact.path().clone(),
-                artifact.source().clone(),
                 name,
-                artifact.sha256().to_string(),
+                RevisionArtifactContent::Verified(Box::new(artifact)),
             )
         }
 
@@ -1264,10 +1254,8 @@ mod verified_revision_artifact {
         ) -> Self {
             Self::new(
                 RevisionArtifactProvenance::Downloaded(selected.download_location().clone()),
-                artifact.path().clone(),
-                artifact.source().clone(),
                 name,
-                artifact.sha256().to_string(),
+                RevisionArtifactContent::Verified(Box::new(artifact)),
             )
         }
 
@@ -1276,7 +1264,10 @@ mod verified_revision_artifact {
         }
 
         pub(super) fn path(&self) -> &WasmArtifactPath {
-            &self.path
+            match &self.content {
+                RevisionArtifactContent::Verified(artifact) => artifact.path(),
+                RevisionArtifactContent::FirstUse(artifact) => artifact.path(),
+            }
         }
 
         pub(super) fn name(&self) -> &str {
@@ -1284,7 +1275,39 @@ mod verified_revision_artifact {
         }
 
         pub(super) fn sha256(&self) -> &str {
-            &self.sha256
+            match &self.content {
+                RevisionArtifactContent::Verified(artifact) => artifact.sha256(),
+                RevisionArtifactContent::FirstUse(artifact) => artifact.sha256(),
+            }
+        }
+
+        fn source(&self) -> &RemoteSourceKey {
+            match &self.content {
+                RevisionArtifactContent::Verified(artifact) => artifact.source(),
+                RevisionArtifactContent::FirstUse(artifact) => artifact.source(),
+            }
+        }
+
+        pub(super) fn into_verified(
+            self,
+            lock_file: &crate::provider_resolver::LockFile,
+            sha: &CommitSha,
+        ) -> Result<VerifiedArtifact, String> {
+            let entry = lock_file
+                .find_by_source_key_and_sha(self.source(), sha)
+                .ok_or_else(|| {
+                    format!(
+                        "resolved provider source {} has no matching lock entry",
+                        self.source()
+                    )
+                })?;
+            match self.content {
+                RevisionArtifactContent::Verified(artifact) => {
+                    artifact.with_lock_entry(entry, &self.name)
+                }
+                RevisionArtifactContent::FirstUse(artifact) => artifact.verify(entry, &self.name),
+            }
+            .map_err(|error| error.to_string())
         }
 
         fn record_origin_download(&self, user_dirs: &UserDirs) -> Result<(), String> {
@@ -1295,21 +1318,22 @@ mod verified_revision_artifact {
             };
             record_verified_revision_origin_download(
                 user_dirs,
-                &self.source,
+                self.source(),
                 location.clone(),
-                &self.sha256,
+                self.sha256(),
             )
             .map_err(String::from)
         }
     }
 
     pub(super) fn from_existing<R>(
+        permit: &CacheReusePermit,
         cached: &CachedRevisionArtifact,
         lock_entry: &crate::provider_resolver::LockEntry<R>,
         name: &str,
         install_lock: &ProviderInstallLock,
     ) -> Result<VerifiedRevisionArtifact, VerifiedArtifactError> {
-        let artifact = VerifiedArtifact::from_existing(lock_entry, name, install_lock)?;
+        let artifact = VerifiedArtifact::from_cache(permit, lock_entry, name, install_lock)?;
         if install_lock
             .project_artifact(artifact.path())
             .map_err(|error| VerifiedArtifactError::Other(error.to_string()))?
@@ -1330,6 +1354,7 @@ mod verified_revision_artifact {
     }
 
     pub(super) fn install_project_artifact_from_global_cache<R>(
+        permit: &CacheReusePermit,
         cached: &CachedRevisionArtifact,
         install_lock: &ProviderInstallLock,
         destination: &WasmArtifactPath,
@@ -1341,6 +1366,7 @@ mod verified_revision_artifact {
             .map_err(|error| VerifiedArtifactError::Other(error.to_string()))?;
         revision_artifact_cache::publish(&target, cached.artifact_id(), || {
             crate::install_lock::install_project_artifact_from_global_cache(
+                permit,
                 install_lock,
                 cached.path(),
                 destination,
@@ -1369,17 +1395,13 @@ mod verified_revision_artifact {
                 artifact: VerifiedRevisionArtifact::from_downloaded(selected, *artifact, name),
                 pin,
             },
-            DownloadedArtifact::FirstUse {
-                path,
-                sha256,
-                source,
-            } => PublishedRevisionArtifact::FirstUse(VerifiedRevisionArtifact::new(
-                RevisionArtifactProvenance::Downloaded(selected.download_location().clone()),
-                path,
-                source,
-                name,
-                sha256,
-            )),
+            DownloadedArtifact::FirstUse(artifact) => {
+                PublishedRevisionArtifact::FirstUse(VerifiedRevisionArtifact::new(
+                    RevisionArtifactProvenance::Downloaded(selected.download_location().clone()),
+                    name,
+                    RevisionArtifactContent::FirstUse(artifact),
+                ))
+            }
         }
     }
 
@@ -1558,6 +1580,7 @@ pub fn resolve_provider_by_revision(
     let http = UreqGithubHttp::default();
     let api = GithubApi::new(&http, Some(&token));
     resolve_provider_by_revision_with_api(user_dirs, lock_file, source, revision, name, mode, &api)
+        .map(|(artifact, sha)| (artifact.path().clone(), sha))
 }
 
 pub(crate) fn resolve_provider_by_revision_with_api<H: GithubHttp + ?Sized>(
@@ -1568,7 +1591,7 @@ pub(crate) fn resolve_provider_by_revision_with_api<H: GithubHttp + ?Sized>(
     name: &str,
     mode: LockMode,
     api: &GithubApi<'_, H>,
-) -> Result<(WasmArtifactPath, CommitSha), String> {
+) -> Result<(VerifiedArtifact, CommitSha), String> {
     let (repo, git_ref) = validate_revision_location(source, revision)?;
     resolve_provider_by_revision_with(
         user_dirs,
@@ -1595,7 +1618,7 @@ fn resolve_provider_by_revision_with<R, F, A, M, D, Z>(
     name: &str,
     mode: LockMode,
     github: RevisionGithubOps<R, F, A, M, D>,
-) -> Result<(WasmArtifactPath, CommitSha), String>
+) -> Result<(VerifiedArtifact, CommitSha), String>
 where
     R: FnMut() -> Result<CommitSha, String>,
     F: FnMut(CommitSha) -> Result<Vec<WorkflowRunId>, String>,
@@ -1637,18 +1660,19 @@ where
     };
 
     let artifact_pin = lookup_revision_artifact_pin(lock_file, &source_key, revision, &sha, name);
-    if mode == LockMode::Locked && artifact_pin.pinned(user_dirs).is_none() {
+    if mode == LockMode::Locked && artifact_pin.lock_pin().is_none() {
         return Err(format!(
             "Locked resolution for provider '{name}' has no matching revision entry"
         ));
     }
 
     // As in version mode, machine-local artifacts are never first-use trust
-    // anchors. A project or global cache entry without this exact revision pin
-    // is skipped in favor of a fresh origin download.
+    // anchors. Reuse requires this exact revision pin and cache permission;
+    // allow-listed sources need a user-owned trust record for the same bytes.
     let wasm_path = cache_path_revision(base_dir, source, &sha);
     if mode != LockMode::Upgrade
-        && let Some((lock_entry, pin)) = artifact_pin.pinned(user_dirs)
+        && let Some((lock_entry, pin)) = artifact_pin.lock_pin()
+        && let Some(permit) = artifact_pin.cache_reuse_permit(user_dirs)
         && let Some(cached) = install_lock
             .project_artifact(&wasm_path)
             .ok()
@@ -1656,6 +1680,7 @@ where
     {
         let pin = pin.clone();
         let verified = match verified_revision_artifact::from_existing(
+            &permit,
             &cached,
             lock_entry,
             name,
@@ -1678,11 +1703,12 @@ where
                 &pin.resolved_sha,
             ));
         }
-        return Ok((verified.path().clone(), sha));
+        return Ok((verified.into_verified(lock_file, &sha)?, sha));
     }
 
     if mode != LockMode::Upgrade
-        && let Some((lock_entry, pin)) = artifact_pin.pinned(user_dirs)
+        && let Some((lock_entry, pin)) = artifact_pin.lock_pin()
+        && let Some(permit) = artifact_pin.cache_reuse_permit(user_dirs)
         && let Some(global_wasm) = global_cache_path_revision(user_dirs, source, &sha)
         && let Some(cached) = ResolvedPath::new(global_wasm.as_path())
             .ok()
@@ -1690,6 +1716,7 @@ where
     {
         let pin = pin.clone();
         let verified = match verified_revision_artifact::install_project_artifact_from_global_cache(
+            &permit,
             &cached,
             install_lock,
             &wasm_path,
@@ -1718,7 +1745,7 @@ where
             source,
             sha.short()
         );
-        return Ok((verified.path().clone(), sha));
+        return Ok((verified.into_verified(lock_file, &sha)?, sha));
     }
 
     // 3. Download from CI artifacts
@@ -1730,14 +1757,14 @@ where
 
     let selected = resolve_revision_artifact(
         &artifact_pin,
-        RevisionArtifactLocation::new(user_dirs, source, &sha, base_dir),
+        RevisionArtifactLocation::new(source, &sha, base_dir),
         mode,
         || list_runs(sha.clone()),
         &mut list_artifacts,
         &mut artifact_head_sha,
         &mut download_artifact,
     )?;
-    let unchanged_revision = artifact_pin.pinned(user_dirs).is_some();
+    let unchanged_revision = artifact_pin.lock_pin().is_some();
     let published = if unchanged_revision {
         verified_revision_artifact::publish_unchanged_revision_download(
             user_dirs,
@@ -1805,7 +1832,7 @@ where
 
     eprintln!("Installed provider '{}' ({source}@{})", name, sha.short());
 
-    Ok((installed_path, sha))
+    Ok((verified.into_verified(lock_file, &sha)?, sha))
 }
 
 #[cfg(test)]
@@ -1980,6 +2007,7 @@ mod tests {
 
     #[test]
     fn checksum_mismatch_hint_uses_lock_derived_path_and_project_dir() {
+        let user_dirs = carina_core::TestUserDirs::new();
         let dir = tempfile::tempdir().unwrap();
         let project_dir = dir.path().join("infra/foo");
         let source = test_source();
@@ -1998,10 +2026,20 @@ mod tests {
                 resolved_sha: test_sha(),
                 artifact_id: test_artifact_id(42),
             },
-            sha256: "expected".into(),
+            sha256: "00".repeat(32),
             registry: None::<RegistryLock>,
         };
-        let nested = VerifiedArtifact::from_existing(
+        crate::verified_artifact::record_test_github_origin_download(
+            &user_dirs,
+            &source.source_key(),
+            &lock_entry.sha256,
+            None,
+        )
+        .unwrap();
+        let permit =
+            CacheReusePermit::check(&user_dirs, &lock_entry.sha256, &source.source_key()).unwrap();
+        let nested = VerifiedArtifact::from_cache(
+            &permit,
             &lock_entry,
             "aws",
             &ProviderInstallLock::acquire(
@@ -2853,7 +2891,19 @@ mod tests {
 
     const FRESH_HOME_LOCKED_REVISION_BYTES: &[u8] = b"lock-matching revision provider";
 
-    fn assert_fresh_home_revision_lock_pin(mode: LockMode, origin_bytes: &[u8]) {
+    #[derive(Clone, Copy)]
+    enum FreshHomeRevisionReplay {
+        Available,
+        Expired,
+        DifferentCommit,
+    }
+
+    fn assert_fresh_home_revision_lock_pin(
+        mode: LockMode,
+        origin_bytes: &[u8],
+        populate_caches: bool,
+        replay: FreshHomeRevisionReplay,
+    ) {
         let project = tempfile::tempdir().unwrap();
         let user_root = tempfile::tempdir().unwrap();
         let user_dirs = UserDirs::under(user_root.path());
@@ -2896,8 +2946,25 @@ mod tests {
         let wasm_path = cache_path_revision(install_lock.project_dir(), &source, &test_sha());
         assert!(!wasm_path.exists());
         assert!(!user_dirs.plugin_cache_dir().exists());
+        if populate_caches {
+            let global_path = global_cache_path_revision(&user_dirs, &source, &test_sha()).unwrap();
+            for path in [wasm_path.as_path(), global_path.as_path()] {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, FRESH_HOME_LOCKED_REVISION_BYTES).unwrap();
+                write_revision_cache_metadata_for_test(path, test_artifact_id(42));
+                let cached = revision_artifact_cache::read(
+                    &ResolvedPath::new(path).unwrap(),
+                    test_artifact_id(42),
+                )
+                .expect("the lock-matching cache must be populated with valid metadata");
+                assert_eq!(cached.artifact_id(), test_artifact_id(42));
+                assert_eq!(sha256_file(cached.path()).unwrap(), locked_sha256);
+            }
+            assert!(!user_dirs.trust_record_dir().exists());
+        }
 
         let listed_runs = Cell::new(0);
+        let listed_artifacts = Cell::new(0);
         let inspected_ids = RefCell::new(Vec::new());
         let downloaded_ids = RefCell::new(Vec::new());
         let result = resolve_provider_by_revision_with(
@@ -2916,25 +2983,38 @@ mod tests {
                 },
                 list_artifacts: |run: WorkflowRunId| {
                     assert_eq!(run, workflow_run_id(7));
-                    Ok(vec![artifact("replacement-build", 99, false)])
+                    listed_artifacts.set(listed_artifacts.get() + 1);
+                    Ok(vec![
+                        artifact("expired-build", 42, true),
+                        artifact("replacement-build", 99, false),
+                    ])
                 },
                 artifact_head_sha: |id: ArtifactId| {
+                    assert_eq!(id.get(), 42);
                     inspected_ids.borrow_mut().push(id.get());
-                    Ok(Some(test_sha()))
+                    match replay {
+                        FreshHomeRevisionReplay::DifferentCommit => Ok(Some(commit_sha(OTHER_SHA))),
+                        FreshHomeRevisionReplay::Available | FreshHomeRevisionReplay::Expired => {
+                            Ok(Some(test_sha()))
+                        }
+                    }
                 },
                 download_artifact: |id: ArtifactId| {
                     assert!(matches!(id.get(), 42 | 99), "unexpected artifact {id}");
                     downloaded_ids.borrow_mut().push(id.get());
                     assert!(!user_dirs.trust_record_dir().exists());
+                    if id.get() == 42 && matches!(replay, FreshHomeRevisionReplay::Expired) {
+                        return Err(ArtifactDownloadError::missing_or_gone(410));
+                    }
                     Ok(artifact_zip(&[("provider.wasm", origin_bytes)]))
                 },
             },
         );
 
-        if mode == LockMode::Locked {
-            assert_eq!(guarded.to_toml_string().unwrap(), lock_model_before);
-            assert_eq!(std::fs::read(&lock_path).unwrap(), lock_before);
-        }
+        assert_eq!(guarded.to_toml_string().unwrap(), lock_model_before);
+        assert_eq!(std::fs::read(&lock_path).unwrap(), lock_before);
+        guarded.save().unwrap();
+        assert_eq!(std::fs::read(&lock_path).unwrap(), lock_before);
         if origin_bytes != FRESH_HOME_LOCKED_REVISION_BYTES {
             assert!(!user_dirs.trust_record_dir().exists());
             assert!(!crate::user_trust::user_trust_record_exists(
@@ -2959,42 +3039,129 @@ mod tests {
             let (installed, resolved_sha) = result.unwrap_or_else(|error| {
                 panic!("a matching revision lock must work on a fresh HOME: {error}")
             });
-            assert_eq!(installed.as_path(), wasm_path.as_path());
+            assert_eq!(installed.path().as_path(), wasm_path.as_path());
             assert_eq!(resolved_sha, test_sha());
-            assert_eq!(std::fs::read(installed.as_path()).unwrap(), origin_bytes);
+            assert_eq!(
+                std::fs::read(installed.path().as_path()).unwrap(),
+                origin_bytes
+            );
+            assert_eq!(installed.bytes().as_bytes(), origin_bytes);
+            assert_eq!(installed.sha256(), locked_sha256);
+            assert!(
+                matches!(installed.pin(), crate::provider_resolver::LockedProviderPin::Revision {
+                artifact_id, ..
+            } if artifact_id.get() == 42)
+            );
             assert!(crate::user_trust::user_trust_record_exists(
                 &user_dirs,
                 &locked_sha256,
                 &source_key,
             ));
-            if mode == LockMode::Locked {
-                guarded.save().unwrap();
-                assert_eq!(std::fs::read(&lock_path).unwrap(), lock_before);
-            }
+            assert_eq!(trust_record_files(user_dirs.trust_record_dir()).len(), 1);
         }
-        assert_eq!(
-            listed_runs.get(),
-            0,
-            "a replayable locked artifact must not list workflow runs; downloaded artifact ids: {:?}",
-            downloaded_ids.borrow()
-        );
+        let expected_listings = match replay {
+            FreshHomeRevisionReplay::Available => 0,
+            FreshHomeRevisionReplay::Expired | FreshHomeRevisionReplay::DifferentCommit => 1,
+        };
+        assert_eq!(listed_runs.get(), expected_listings);
+        assert_eq!(listed_artifacts.get(), expected_listings);
         assert_eq!(*inspected_ids.borrow(), vec![42]);
-        assert_eq!(*downloaded_ids.borrow(), vec![42]);
+        let expected_downloads = match replay {
+            FreshHomeRevisionReplay::Available => vec![42],
+            FreshHomeRevisionReplay::Expired => vec![42, 99],
+            FreshHomeRevisionReplay::DifferentCommit => vec![99],
+        };
+        assert_eq!(*downloaded_ids.borrow(), expected_downloads);
     }
 
     #[test]
     fn fresh_home_lock_pin_revision_normal_replays_origin() {
-        assert_fresh_home_revision_lock_pin(LockMode::Normal, FRESH_HOME_LOCKED_REVISION_BYTES);
+        assert_fresh_home_revision_lock_pin(
+            LockMode::Normal,
+            FRESH_HOME_LOCKED_REVISION_BYTES,
+            false,
+            FreshHomeRevisionReplay::Available,
+        );
     }
 
     #[test]
     fn fresh_home_lock_pin_revision_locked_replays_origin() {
-        assert_fresh_home_revision_lock_pin(LockMode::Locked, FRESH_HOME_LOCKED_REVISION_BYTES);
+        assert_fresh_home_revision_lock_pin(
+            LockMode::Locked,
+            FRESH_HOME_LOCKED_REVISION_BYTES,
+            false,
+            FreshHomeRevisionReplay::Available,
+        );
     }
 
     #[test]
     fn fresh_home_lock_pin_revision_locked_rejects_mismatching_origin() {
-        assert_fresh_home_revision_lock_pin(LockMode::Locked, b"changed revision provider");
+        assert_fresh_home_revision_lock_pin(
+            LockMode::Locked,
+            b"changed revision provider",
+            false,
+            FreshHomeRevisionReplay::Available,
+        );
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_revision_normal_skips_populated_caches() {
+        assert_fresh_home_revision_lock_pin(
+            LockMode::Normal,
+            FRESH_HOME_LOCKED_REVISION_BYTES,
+            true,
+            FreshHomeRevisionReplay::Available,
+        );
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_revision_locked_skips_populated_caches() {
+        assert_fresh_home_revision_lock_pin(
+            LockMode::Locked,
+            FRESH_HOME_LOCKED_REVISION_BYTES,
+            true,
+            FreshHomeRevisionReplay::Available,
+        );
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_revision_locked_recovers_expired_artifact_by_content() {
+        assert_fresh_home_revision_lock_pin(
+            LockMode::Locked,
+            FRESH_HOME_LOCKED_REVISION_BYTES,
+            false,
+            FreshHomeRevisionReplay::Expired,
+        );
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_revision_locked_rejects_mismatching_expired_replacement() {
+        assert_fresh_home_revision_lock_pin(
+            LockMode::Locked,
+            b"changed revision provider",
+            false,
+            FreshHomeRevisionReplay::Expired,
+        );
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_revision_locked_recovers_different_commit_by_content() {
+        assert_fresh_home_revision_lock_pin(
+            LockMode::Locked,
+            FRESH_HOME_LOCKED_REVISION_BYTES,
+            false,
+            FreshHomeRevisionReplay::DifferentCommit,
+        );
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_revision_locked_rejects_mismatching_different_commit_replacement() {
+        assert_fresh_home_revision_lock_pin(
+            LockMode::Locked,
+            b"changed revision provider",
+            false,
+            FreshHomeRevisionReplay::DifferentCommit,
+        );
     }
 
     #[test]
@@ -3045,7 +3212,7 @@ mod tests {
 
         let sha256 = sha256_bytes(wasm);
         assert_eq!(resolved_sha, test_sha());
-        assert_eq!(std::fs::read(installed.as_path()).unwrap(), wasm);
+        assert_eq!(std::fs::read(installed.path().as_path()).unwrap(), wasm);
         assert!(
             crate::user_trust::load_user_verified_identity(
                 &user_dirs,
@@ -3057,7 +3224,7 @@ mod tests {
         );
         assert_eq!(trust_record_files(user_dirs.trust_record_dir()).len(), 1);
         assert_eq!(
-            std::fs::read_to_string(revision_sidecar_path(installed.as_path()))
+            std::fs::read_to_string(revision_sidecar_path(installed.path().as_path()))
                 .unwrap()
                 .trim(),
             "42"
@@ -3104,7 +3271,21 @@ mod tests {
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
         )
         .unwrap();
+        let source_key = source.source_key();
+        assert!(CacheReusePermit::check(&user_dirs, &lock_entry.sha256, &source_key).is_none());
+        assert!(trust_record_files(trust).is_empty());
+        crate::verified_artifact::record_test_github_origin_download(
+            &user_dirs,
+            &source_key,
+            &lock_entry.sha256,
+            None,
+        )
+        .unwrap();
+        let record_path = trust_record_files(trust).pop().unwrap();
+        let record_before = std::fs::read(&record_path).unwrap();
+        let permit = CacheReusePermit::check(&user_dirs, &lock_entry.sha256, &source_key).unwrap();
         let installed = verified_revision_artifact::install_project_artifact_from_global_cache(
+            &permit,
             &cached,
             &install_lock,
             &destination,
@@ -3115,7 +3296,8 @@ mod tests {
 
         assert_eq!(installed.artifact_id(), test_artifact_id(42));
         assert_eq!(std::fs::read(installed.path().as_path()).unwrap(), wasm);
-        assert!(trust_record_files(trust).is_empty());
+        assert_eq!(trust_record_files(trust), vec![record_path.clone()]);
+        assert_eq!(std::fs::read(&record_path).unwrap(), record_before);
     }
 
     #[test]
@@ -3236,7 +3418,7 @@ mod tests {
 
         assert_eq!(resolved_sha, test_sha());
         assert_eq!(
-            std::fs::read(installed.as_path()).unwrap(),
+            std::fs::read(installed.path().as_path()).unwrap(),
             b"eligible provider"
         );
         assert!(matches!(
@@ -3597,7 +3779,6 @@ mod tests {
 
     #[test]
     fn revision_artifact_first_use_expiry_remedy_does_not_claim_a_sha256_pin() {
-        let user_dirs = carina_core::TestUserDirs::new();
         let lock_file = crate::provider_resolver::LockFile::default();
         let source = test_source();
         let pin = lookup_revision_artifact_pin(
@@ -3611,7 +3792,6 @@ mod tests {
         let error = resolve_revision_artifact(
             &pin,
             RevisionArtifactLocation::new(
-                &user_dirs,
                 &source,
                 &test_sha(),
                 &carina_core::paths::ResolvedPath::new(Path::new("infra/project")).unwrap(),
@@ -3752,7 +3932,6 @@ mod tests {
         let selected = resolve_revision_artifact(
             &pin,
             RevisionArtifactLocation::new(
-                &user_dirs,
                 &test_source(),
                 &test_sha(),
                 &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
@@ -3804,7 +3983,6 @@ mod tests {
         let selected = resolve_revision_artifact(
             &pin,
             RevisionArtifactLocation::new(
-                &user_dirs,
                 &test_source(),
                 &test_sha(),
                 &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
@@ -3880,7 +4058,7 @@ mod tests {
         .expect("matching content should recover an unavailable pin");
 
         assert_eq!(resolved_sha, test_sha());
-        assert_eq!(std::fs::read(installed.as_path()).unwrap(), wasm);
+        assert_eq!(std::fs::read(installed.path().as_path()).unwrap(), wasm);
         let entry = guarded
             .find_by_source_key_and_sha(&source.source_key(), &test_sha())
             .unwrap();
@@ -4141,7 +4319,6 @@ mod tests {
             let selected = resolve_revision_artifact(
                 &pin,
                 RevisionArtifactLocation::new(
-                    &user_dirs,
                     &test_source(),
                     &test_sha(),
                     &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
@@ -4247,7 +4424,6 @@ mod tests {
         let selected = resolve_revision_artifact(
             &pin,
             RevisionArtifactLocation::new(
-                &user_dirs,
                 &test_source(),
                 &test_sha(),
                 &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
@@ -4298,7 +4474,6 @@ mod tests {
         let error = resolve_revision_artifact(
             &pin,
             RevisionArtifactLocation::new(
-                &user_dirs,
                 &test_source(),
                 &test_sha(),
                 &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
@@ -4354,7 +4529,6 @@ mod tests {
         let selected = resolve_revision_artifact(
             &pin,
             RevisionArtifactLocation::new(
-                &user_dirs,
                 &test_source(),
                 &test_sha(),
                 &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
@@ -4411,7 +4585,6 @@ mod tests {
         let selected = resolve_revision_artifact(
             &pin,
             RevisionArtifactLocation::new(
-                &user_dirs,
                 &test_source(),
                 &test_sha(),
                 &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
@@ -4521,7 +4694,7 @@ mod tests {
         .expect("an artifact ID from another commit must recover by hash at the pinned commit");
 
         assert_eq!(resolved_sha, test_sha());
-        assert_eq!(std::fs::read(installed.as_path()).unwrap(), wasm);
+        assert_eq!(std::fs::read(installed.path().as_path()).unwrap(), wasm);
         assert!(matches!(
             guarded
                 .find_by_source_key_and_sha(&source.source_key(), &test_sha())
@@ -4567,7 +4740,6 @@ mod tests {
         let selected = resolve_revision_artifact(
             &pin,
             RevisionArtifactLocation::new(
-                &user_dirs,
                 &source,
                 &test_sha(),
                 &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
@@ -4633,7 +4805,6 @@ mod tests {
         let selected = resolve_revision_artifact(
             &pin,
             RevisionArtifactLocation::new(
-                &user_dirs,
                 &test_source(),
                 &test_sha(),
                 &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
@@ -4704,7 +4875,6 @@ mod tests {
         let selected = resolve_revision_artifact(
             &pin,
             RevisionArtifactLocation::new(
-                &user_dirs,
                 &source,
                 &test_sha(),
                 &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
@@ -4762,7 +4932,6 @@ mod tests {
         let error = resolve_revision_artifact(
             &pin,
             RevisionArtifactLocation::new(
-                &user_dirs,
                 &test_source(),
                 &test_sha(),
                 &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
@@ -4900,7 +5069,6 @@ mod tests {
         let selected = resolve_revision_artifact(
             &pin,
             RevisionArtifactLocation::new(
-                &user_dirs,
                 &test_source(),
                 &test_sha(),
                 &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
@@ -4962,7 +5130,6 @@ mod tests {
         let selected = resolve_revision_artifact(
             &pin,
             RevisionArtifactLocation::new(
-                &user_dirs,
                 &test_source(),
                 &test_sha(),
                 &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
@@ -5287,7 +5454,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(resolved_sha, test_sha());
-        assert_eq!(std::fs::read(installed.as_path()).unwrap(), wasm);
+        assert_eq!(std::fs::read(installed.path().as_path()).unwrap(), wasm);
         let entry = guarded
             .find_by_source_key_and_sha(&source.source_key(), &test_sha())
             .unwrap();
@@ -5352,7 +5519,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(resolved_sha, moved_sha);
-        assert_eq!(std::fs::read(installed.as_path()).unwrap(), moved_wasm);
+        assert_eq!(
+            std::fs::read(installed.path().as_path()).unwrap(),
+            moved_wasm
+        );
         let entry = guarded
             .find_by_source_key_and_sha(&source.source_key(), &moved_sha)
             .unwrap();
