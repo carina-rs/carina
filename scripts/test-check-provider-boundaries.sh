@@ -29,12 +29,19 @@ EOF
 }
 
 assert_accepted() {
-    local output
+    local output expected
     valid_fixtures=$((valid_fixtures + 1))
     if ! output=$(bash "$checker" "${2:-$fixture}" 2>&1); then
         printf 'FAIL: rejected %s:\n%s\n' "$1" "$output" >&2
         failures=$((failures + 1))
     else
+        for expected in "${@:3}"; do
+            if [[ "$output" != *"$expected"* ]]; then
+                printf 'FAIL: unexpected diagnostic for %s (missing %s):\n%s\n' "$1" "$expected" "$output" >&2
+                failures=$((failures + 1))
+                return
+            fi
+        done
         printf 'PASS: accepted %s\n' "$1"
         if [[ "${2:-}" == "$repo_root" ]]; then
             printf '%s\n' "$output"
@@ -61,6 +68,12 @@ assert_rejected() {
     printf 'PASS: rejected %s\n' "$description"
 }
 
+make_crate() {
+    mkdir -p "$fixture/$1/src"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "${2:-fixture-dependency}" > "$fixture/$1/Cargo.toml"
+    printf 'pub fn clean() {}\n' > "$fixture/$1/src/lib.rs"
+}
+
 reset_fixture
 assert_accepted 'a clean tree'
 
@@ -69,11 +82,36 @@ assert_rejected 'a new production literal' \
     'VIOLATION (provider name / AWS identifier): host/src/lib.rs:1: aws' \
     'const PROVIDER: &str = "aws";'
 
-printf 'host/src/lib.rs | aws | carina#4766 | Move credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/lib.rs | aws | 1 | carina#4766 | Move credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_accepted 'an allowlisted occurrence'
 
 printf 'const PROVIDER: &str = "awscc";\n' > "$fixture/host/src/lib.rs"
 assert_rejected 'fullmatch rather than a token prefix' 'host/src/lib.rs:1: awscc' 'stale allowlist entry' 'remove it'
+
+reset_fixture
+printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/lib.rs"
+printf 'host/src/lib.rs | aws | 1 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'const ANOTHER: &str = "aws";\n' >> "$fixture/host/src/lib.rs"
+assert_rejected 'one more occurrence of an existing allowlisted token' \
+    'allowlist count mismatch' 'host/src/lib.rs | aws' 'expected 1 occurrence(s), actual 2'
+printf 'host/src/lib.rs | aws | 3 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+assert_rejected 'one fewer occurrence while an entry still matches' 'expected 3 occurrence(s), actual 2'
+printf 'const VALUE: &str = "aws aws";\n' > "$fixture/host/src/lib.rs"
+printf 'host/src/lib.rs | aws | 1 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+assert_rejected 'repeated allowlisted tokens on the same line' 'expected 1 occurrence(s), actual 2'
+printf 'host/src/lib.rs | aws | 2 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+assert_accepted 'two distinct occurrences on the same line'
+printf 'host/src/lib.rs | aws,awscc | 2 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+assert_rejected 'a stale token in an entry whose total count still matches' "stale allowlist token 'awscc'"
+printf 'const VALUE: &str = "aws awscc";\n' > "$fixture/host/src/lib.rs"
+assert_accepted 'a comma-separated list of literal tokens'
+printf 'const VALUE: &str = "aws.aws";\n' > "$fixture/host/src/lib.rs"
+printf 'host/src/lib.rs | aws.aws | 1 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+assert_accepted 'multiple HIT matches within one literal token count once'
+printf 'const VALUE: &str = "awsXaws";\n' > "$fixture/host/src/lib.rs"
+assert_rejected 'literal dots cannot match arbitrary characters' 'host/src/lib.rs:1: awsXaws' "stale allowlist token 'aws.aws'"
+printf 'host/src/lib.rs | aws.* | 1 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+assert_rejected 'a regex wildcard has no allowlist authority' 'host/src/lib.rs:1: awsXaws' "stale allowlist token 'aws.*'"
 
 reset_fixture
 cat > "$fixture/host/src/lib.rs" <<'EOF'
@@ -160,6 +198,14 @@ printf 'struct Live { #[cfg(test)] hidden: bool, visible: Aws }\n' >> "$fixture/
 assert_rejected 'a production field following a test-only field' 'visible: Aws'
 
 reset_fixture
+printf 'enum E { #[cfg(test)] A = 1 << 2, Aws = 8, }\n' > "$fixture/host/src/lib.rs"
+assert_rejected 'a production enum discriminant after a test-only shift' 'host/src/lib.rs:1: Aws' 'Total: 1 provider name / AWS identifier violation(s).'
+printf 'fn f() { S { #[cfg(test)] a: x < y, b: "aws" }; }\n' > "$fixture/host/src/lib.rs"
+assert_rejected 'a production struct-expression field after a test-only comparison' 'host/src/lib.rs:1: aws' 'Total: 1 provider name / AWS identifier violation(s).'
+printf 'fn f() { match x { #[cfg(test)] a if x < y => 0, _ => "aws", } }\n' > "$fixture/host/src/lib.rs"
+assert_rejected 'a production match arm after a test-only comparison' 'host/src/lib.rs:1: aws'
+
+reset_fixture
 printf 'mod x;\n' > "$fixture/host/src/lib.rs"
 printf '#![cfg(test)]\nconst VALUE: &str = "aws";\nmod absent;\n' > "$fixture/host/src/x.rs"
 assert_accepted 'a file with an inner test cfg'
@@ -222,12 +268,194 @@ for layout in flat directory inline nested-inline path path-in-file path-in-inli
     assert_rejected "$layout module resolution" "host/src/$leaf:1: aws"
 done
 
-for root in src/main.rs src/bin/tool.rs build.rs; do
+for predicate in 'unix' 'not(test)' 'any(test, unix)'; do
+    reset_fixture
+    printf '#[cfg_attr(%s, path = "alternate.rs")]\nmod selected;\n' "$predicate" > "$fixture/host/src/lib.rs"
+    printf 'pub fn clean() {}\n' > "$fixture/host/src/selected.rs"
+    printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/alternate.rs"
+    assert_rejected "a cfg_attr($predicate) module path" 'host/src/alternate.rs:1: aws'
+    printf 'pub fn clean() {}\n' > "$fixture/host/src/alternate.rs"
+    printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/selected.rs"
+    assert_rejected "the default alongside a cfg_attr($predicate) path" 'host/src/selected.rs:1: aws'
+done
+
+for path in first second third; do
+    reset_fixture
+    cat > "$fixture/host/src/lib.rs" <<'EOF'
+#[cfg_attr(unix, path = "first.rs", path = "second.rs")]
+#[cfg_attr(feature = "production", path = "third.rs")]
+mod selected;
+EOF
+    for candidate in first second third selected; do
+        printf 'pub fn clean() {}\n' > "$fixture/host/src/$candidate.rs"
+    done
+    printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/$path.rs"
+    assert_rejected "every cfg_attr candidate ($path)" "host/src/$path.rs:1: aws"
+done
+
+for predicate in 'test' 'any(test, feature = "test-utils")' 'all(test, unix)'; do
+    reset_fixture
+    printf '#[cfg_attr(%s, path = "aws_tests.rs")]\nmod selected;\n' "$predicate" > "$fixture/host/src/lib.rs"
+    printf 'pub fn clean() {}\n' > "$fixture/host/src/selected.rs"
+    assert_accepted "a missing test-only cfg_attr($predicate) path"
+    printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/aws_tests.rs"
+    assert_accepted "an existing test-only cfg_attr($predicate) path"
+done
+
+reset_fixture
+printf '#[cfg_attr(unix, path = "missing.rs")]\nmod selected;\n' > "$fixture/host/src/lib.rs"
+touch "$fixture/host/src/selected.rs"
+assert_rejected 'a missing production-capable cfg_attr path' 'module file not found: host/src/missing.rs'
+
+reset_fixture
+printf 'include!("nested/fragment.rs");\n' > "$fixture/host/src/lib.rs"
+mkdir -p "$fixture/host/src/nested"
+cat > "$fixture/host/src/nested/fragment.rs" <<'EOF'
+// aws is only a comment
+#[cfg(test)] const TEST: &str = "aws";
+include!("leaf.rs");
+EOF
+printf 'pub fn clean() {}\n' > "$fixture/host/src/nested/leaf.rs"
+assert_accepted 'transitive include! files are Rust with comments and test cfgs'
+printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/nested/leaf.rs"
+assert_rejected 'transitive include! paths relative to each including file' 'host/src/nested/leaf.rs:1: aws'
+
+for macro in include include_str include_bytes; do
+    reset_fixture
+    printf 'mod nested;\n' > "$fixture/host/src/lib.rs"
+    printf '%s!(concat!(env!("CARGO_MANIFEST_DIR"), "/data/", "fragment",));\n' "$macro" > "$fixture/host/src/nested.rs"
+    mkdir -p "$fixture/host/data"
+    printf 'const VALUE: &str = "aws";\n' > "$fixture/host/data/fragment"
+    if [[ "$macro" == include_bytes ]]; then
+        assert_accepted "$macro! with CARGO_MANIFEST_DIR skips binary assets from a nested module"
+    else
+        assert_rejected "$macro! with CARGO_MANIFEST_DIR from a nested module" 'host/data/fragment:1: aws'
+    fi
+    rm "$fixture/host/data/fragment"
+    assert_rejected "a missing $macro! concat literal target" "$macro! file not found:"
+done
+
+for macro in include_str include_bytes; do
+    reset_fixture
+    printf 'const VALUE: &str = %s!(r#"data.txt"#);\n' "$macro" > "$fixture/host/src/lib.rs"
+    cat > "$fixture/host/src/data.txt" <<'EOF'
+// aws
+#[cfg(test)]
+"AWS"
+EOF
+    if [[ "$macro" == include_bytes ]]; then
+        assert_accepted 'include_bytes! skips assets even with a text extension'
+    else
+        assert_rejected 'include_str! scans every line of other targets as plain text' \
+            'host/src/data.txt:1: aws' 'host/src/data.txt:3: AWS' 'Total: 2 provider name / AWS identifier violation(s).'
+    fi
+    rm "$fixture/host/src/data.txt"
+    assert_rejected "a missing $macro! literal target" "$macro! file not found:"
+done
+
+reset_fixture
+printf 'include!("absent.rs");\n' > "$fixture/host/src/lib.rs"
+assert_rejected 'a missing include! literal target' 'include! file not found:'
+
+reset_fixture
+printf 'const BYTES: &[u8] = include_bytes!("data.bin");\n' > "$fixture/host/src/lib.rs"
+printf '\377\376\naws\n' > "$fixture/host/src/data.bin"
+assert_accepted 'include_bytes! skips binary assets containing aws and non-UTF-8 bytes'
+rm "$fixture/host/src/data.bin"
+assert_rejected 'a missing include_bytes! binary asset' 'include_bytes! file not found:'
+
+for inclusion in grammar include_str; do
+    reset_fixture
+    printf 'mod nested { mod parser; }\n' > "$fixture/host/src/lib.rs"
+    mkdir -p "$fixture/host/src/nested"
+    if [[ "$inclusion" == grammar ]]; then
+        printf '#[grammar = "syntax.pest"]\nstruct Parser;\n' > "$fixture/host/src/nested/parser.rs"
+        missing_message='grammar file not found:'
+    else
+        printf 'const GRAMMAR: &str = include_str!("../syntax.pest");\n' > "$fixture/host/src/nested/parser.rs"
+        missing_message='include_str! file not found:'
+    fi
+    printf '// aws\nword = { "clean" } // AWS\n' > "$fixture/host/src/syntax.pest"
+    assert_accepted "$inclusion pest grammar ignores line comments"
+    printf 'provider = { "aws" }\n' >> "$fixture/host/src/syntax.pest"
+    assert_rejected "$inclusion pest grammar scans string literals" \
+        'host/src/syntax.pest:3: aws' 'Total: 1 provider name / AWS identifier violation(s).'
+    printf 'word = { "//aws" }\n' > "$fixture/host/src/syntax.pest"
+    assert_rejected "$inclusion pest grammar keeps comment markers inside strings" \
+        'host/src/syntax.pest:1: aws' 'Total: 1 provider name / AWS identifier violation(s).'
+    rm "$fixture/host/src/syntax.pest"
+    assert_rejected "a missing $inclusion pest grammar target" "$missing_message"
+done
+
+for extension in md mdx; do
+    reset_fixture
+    printf '#![doc = include_str!("notes.%s")]\nconst TEXT: &str = include_str!("notes.%s");\n' \
+        "$extension" "$extension" > "$fixture/host/src/lib.rs"
+    printf '# User documentation\naws\n' > "$fixture/host/src/notes.$extension"
+    assert_accepted "embedded .$extension user documentation containing aws"
+    rm "$fixture/host/src/notes.$extension"
+    assert_rejected "a missing include_str! .$extension document" 'include_str! file not found:'
+done
+
+reset_fixture
+printf '#![doc = include_str!("notes.txt")]\npub fn clean() {}\n' > "$fixture/host/src/lib.rs"
+printf '// aws\n' > "$fixture/host/src/notes.txt"
+assert_rejected 'include_str! of plain text in an inner documentation attribute' 'host/src/notes.txt:1: aws'
+
+reset_fixture
+printf 'const TEXT: &str = include_str!("../../carina-plugin-wit/wit/world.wit");\n' > "$fixture/host/src/lib.rs"
+printf '// aws\n' >> "$fixture/carina-plugin-wit/wit/world.wit"
+assert_rejected 'an embedded WIT file keeps comments when also scanned as WIT' 'carina-plugin-wit/wit/world.wit:3: aws'
+
+reset_fixture
+printf 'mod embedded;\nconst TEXT: &str = include_str!("embedded.rs");\n' > "$fixture/host/src/lib.rs"
+printf '// AWS\n#[cfg(test)] const TEST: &str = "aws";\n' > "$fixture/host/src/embedded.rs"
+assert_rejected 'an embedded Rust file keeps test data when also scanned as Rust' \
+    'host/src/embedded.rs:1: AWS' 'host/src/embedded.rs:2: aws'
+
+reset_fixture
+cat > "$fixture/host/src/lib.rs" <<'EOF'
+#[cfg(test)] const TEST: &str = include_str!("missing.txt");
+#[cfg(test)] include!("missing.rs");
+#[cfg(test)] #[grammar = "missing.pest"] struct Parser;
+#[cfg(test)] const BYTES: &[u8] = include_bytes!(env!("OUT_DIR"));
+EOF
+assert_accepted 'test-only includes and grammars are not followed or counted' "$fixture" 'Skipped 0 non-literal include site(s).'
+cat > "$fixture/host/src/lib.rs" <<'EOF'
+include!(concat!(env!("OUT_DIR"), "/generated.rs"));
+const TEXT: &str = include_str!(env!("GENERATED_TEXT"));
+const BYTES: &[u8] = include_bytes!(GENERATED_PATH);
+EOF
+assert_accepted 'non-literal include sites are skipped and counted' "$fixture" 'Skipped 3 non-literal include site(s).'
+
+for root in src/main.rs src/bin/tool.rs src/bin/tool/main.rs build.rs; do
     reset_fixture
     mkdir -p "$(dirname "$fixture/host/$root")"
     printf 'fn main() { let _ = "aws"; }\n' > "$fixture/host/$root"
     assert_rejected "the $root crate root" "host/$root:1: aws"
 done
+
+for kind in lib bin build; do
+    reset_fixture
+    case "$kind" in
+        lib) printf '[lib]\npath = "custom/entry.rs"\n' >> "$fixture/host/Cargo.toml" ;;
+        bin) printf '[[bin]]\nname = "tool"\npath = "custom/entry.rs"\n' >> "$fixture/host/Cargo.toml" ;;
+        build) printf 'build = "custom/entry.rs"\n' >> "$fixture/host/Cargo.toml" ;;
+    esac
+    mkdir -p "$fixture/host/custom"
+    printf 'mod leaf;\n' > "$fixture/host/custom/entry.rs"
+    printf 'const VALUE: &str = "aws";\n' > "$fixture/host/custom/leaf.rs"
+    assert_rejected "a custom $kind crate root and its module" 'host/custom/leaf.rs:1: aws'
+    rm "$fixture/host/custom/entry.rs"
+    assert_rejected "a missing explicit $kind crate root" 'crate root not found: host/custom/entry.rs'
+done
+
+reset_fixture
+printf 'build = false\n' >> "$fixture/host/Cargo.toml"
+printf 'fn main() { let _ = "aws"; }\n' > "$fixture/host/build.rs"
+assert_accepted 'package.build = false disables build.rs'
+printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/lib.rs"
+assert_rejected 'disabling the build script still scans the library' 'host/src/lib.rs:1: aws'
 
 reset_fixture
 cat > "$fixture/host/src/lib.rs" <<'EOF'
@@ -244,7 +472,7 @@ assert_accepted 'line, nested block and doc comments; draws/laws; chars versus l
 printf 'const URL: &str = "https://service.amazonaws.com";\n' >> "$fixture/host/src/lib.rs"
 assert_rejected 'comment markers inside a string' 'service.amazonaws.com'
 
-for token in Region AWS_ACCESS_KEY_ID Aws AwsCredentials awscc amazonaws; do
+for token in Region AWS_ACCESS_KEY_ID Aws AwsCredentials AwsccProvider awscc amazonaws; do
     reset_fixture
     printf 'struct %s;\n' "$token" > "$fixture/host/src/lib.rs"
     assert_rejected "the $token identifier" "host/src/lib.rs:1: $token"
@@ -306,6 +534,68 @@ for name in carina-provider-foo carina-provider-protocol carina-provider-resolve
     fi
 done
 
+for section in dependencies build-dependencies 'target.'\''cfg(unix)'\''.dependencies' 'target.'\''cfg(windows)'\''.build-dependencies'; do
+    reset_fixture
+    printf '\n[%s]\nlocal = { path = "../deps/one" }\n' "$section" >> "$fixture/host/Cargo.toml"
+    make_crate deps/one
+    printf 'const VALUE: &str = "aws";\n' > "$fixture/deps/one/src/lib.rs"
+    assert_rejected "an auto-member through $section" 'deps/one/src/lib.rs:1: aws'
+    printf 'pub fn clean() {}\n' > "$fixture/deps/one/src/lib.rs"
+    printf 'description = "aws"\n' >> "$fixture/deps/one/Cargo.toml"
+    assert_rejected "the auto-member manifest through $section" 'deps/one/Cargo.toml:4: aws'
+done
+
+reset_fixture
+printf '\n[dependencies]\none = { path = "../deps/one" }\n' >> "$fixture/host/Cargo.toml"
+make_crate deps/one
+make_crate deps/two
+printf '[build-dependencies]\ntwo = { path = "../two" }\n' >> "$fixture/deps/one/Cargo.toml"
+printf '[target.'\''cfg(unix)'\''.dependencies]\none = { path = "../one" }\n' >> "$fixture/deps/two/Cargo.toml"
+assert_accepted 'transitive path dependencies with a cycle'
+printf 'const VALUE: &str = "aws";\n' > "$fixture/deps/two/src/lib.rs"
+assert_rejected 'a transitive auto-member reached through a build dependency' 'deps/two/src/lib.rs:1: aws'
+
+reset_fixture
+printf '[workspace.dependencies]\nlocal = { path = "deps/one" }\n' >> "$fixture/Cargo.toml"
+printf '\n[target.'\''cfg(unix)'\''.build-dependencies]\nlocal = { workspace = true }\n' >> "$fixture/host/Cargo.toml"
+make_crate deps/one
+printf 'const VALUE: &str = "aws";\n' > "$fixture/deps/one/src/lib.rs"
+assert_rejected 'an inherited workspace path resolved relative to the repository' 'deps/one/src/lib.rs:1: aws'
+
+for section in dev-dependencies 'target.'\''cfg(unix)'\''.dev-dependencies'; do
+    reset_fixture
+    printf '\n[%s]\nlocal = { path = "../deps/one" }\n' "$section" >> "$fixture/host/Cargo.toml"
+    make_crate deps/one
+    printf 'description = "aws"\n' >> "$fixture/deps/one/Cargo.toml"
+    printf 'const VALUE: &str = "aws";\n' > "$fixture/deps/one/src/lib.rs"
+    assert_accepted "a path used only by $section"
+done
+
+for target in ../vendor/local ../../external; do
+    reset_fixture
+    printf '\n[dependencies]\nlocal = { path = "%s" }\n' "$target" >> "$fixture/host/Cargo.toml"
+    mkdir -p "$fixture/host/$target/src"
+    printf 'not valid TOML\n' > "$fixture/host/$target/Cargo.toml"
+    printf 'const VALUE: &str = "aws";\n' > "$fixture/host/$target/src/lib.rs"
+    assert_accepted "a path dependency outside the scan boundary ($target)"
+done
+
+for name in carina-provider-foo carina-provider-protocol carina-provider-resolver; do
+    reset_fixture
+    printf '\n[dependencies]\nlocal = { path = "../deps/one" }\n' >> "$fixture/host/Cargo.toml"
+    make_crate deps/one "$name"
+    printf 'const VALUE: &str = "aws";\n' > "$fixture/deps/one/src/lib.rs"
+    if [[ "$name" == carina-provider-foo ]]; then
+        assert_accepted 'a provider auto-member is excluded by package name'
+        make_crate deps/two
+        printf '[dependencies]\ntwo = { path = "../two" }\n' >> "$fixture/deps/one/Cargo.toml"
+        printf 'const VALUE: &str = "aws";\n' > "$fixture/deps/two/src/lib.rs"
+        assert_rejected 'a host auto-member reached through an excluded provider' 'deps/two/src/lib.rs:1: aws'
+    else
+        assert_rejected "the auto-member $name host exception" 'deps/one/src/lib.rs:1: aws'
+    fi
+done
+
 reset_fixture
 printf 'interface aws-credentials {}\n' >> "$fixture/carina-plugin-wit/wit/world.wit"
 assert_rejected 'a WIT provider identifier' 'carina-plugin-wit/wit/world.wit:3: aws-credentials'
@@ -315,36 +605,58 @@ mkdir -p "$fixture/carina-plugin-wit/wit"
 assert_rejected 'a WIT directory without .wit files' 'the submodule must be checked out'
 
 reset_fixture
-printf 'host/src/lib.rs | aws | carina#4766 | Removed code\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/lib.rs | aws | 1 | carina#4766 | Removed code\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_rejected 'a no-longer-matching allowlist entry' 'stale allowlist entry' 'remove it'
-printf 'host/src/missing.rs | aws | carina#4766 | Removed file\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/missing.rs | aws | 1 | carina#4766 | Removed file\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_rejected 'an allowlist entry for a missing file' 'stale allowlist entry' 'remove it'
 
 reset_fixture
 printf 'const VALUE: &str = "aws awscc";\n' > "$fixture/host/src/lib.rs"
 cat > "$fixture/scripts/provider-boundary-allowlist.txt" <<'EOF'
-host/src/lib.rs | awscc | carina#4766 | Credential wiring
-host/src/lib.rs | aws | carina#4766 | Credential wiring
+host/src/lib.rs | awscc | 1 | carina#4766 | Credential wiring
+host/src/lib.rs | aws | 1 | carina#4766 | Credential wiring
 EOF
 assert_rejected 'unsorted allowlist entries' 'allowlist entries must be in sorted byte order'
 cat > "$fixture/scripts/provider-boundary-allowlist.txt" <<'EOF'
-host/src/lib.rs | aws|awscc | carina#4766 | Credential wiring
-host/src/lib.rs | aws|awscc | carina#4766 | Credential wiring
+host/src/lib.rs | aws,awscc | 2 | carina#4766 | Credential wiring
+host/src/lib.rs | aws,awscc | 2 | carina#4766 | Credential wiring
 EOF
 assert_rejected 'duplicate allowlist entries' 'duplicate allowlist entry'
 
-for invalid in fields regex owner reason permanent; do
+cat > "$fixture/scripts/provider-boundary-allowlist.txt" <<'EOF'
+host/src/lib.rs | aws,awscc | 2 | carina#4766 | Credential wiring
+host/src/lib.rs | awscc | 1 | carina#4762 | Account guard
+EOF
+assert_rejected 'the same token assigned to multiple entries in a path' "duplicate allowlist token 'awscc' for host/src/lib.rs"
+printf 'host/src/lib.rs | aws,aws | 2 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+assert_rejected 'the same token repeated within one entry' "duplicate allowlist token 'aws' for host/src/lib.rs"
+
+for invalid in fields empty-token padded-token zero negative fraction count-text owner arbitrary-issue other-wit-issue reason permanent; do
     reset_fixture
     printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/lib.rs"
     case "$invalid" in
-        fields) entry='host/src/lib.rs | aws | carina#4766'; message='expected exactly 4 fields' ;;
-        regex) entry='host/src/lib.rs | [ | carina#4766 | Credential wiring'; message='invalid token-regex' ;;
-        owner) entry='host/src/lib.rs | aws | untracked | Credential wiring'; message='invalid owner' ;;
-        reason) entry='host/src/lib.rs | aws | carina#4766 | '; message='reason must be non-empty' ;;
-        permanent) entry='host/src/lib.rs | aws | permanent | S3 state backend'; message='permanent is allowed only for the S3 state backend paths' ;;
+        fields) entry='host/src/lib.rs | aws | carina#4766 | Credential wiring'; message='expected exactly 5 fields' ;;
+        empty-token) entry='host/src/lib.rs | aws, | 1 | carina#4766 | Credential wiring'; message='non-empty literal tokens' ;;
+        padded-token) entry='host/src/lib.rs | aws, awscc | 1 | carina#4766 | Credential wiring'; message='without surrounding whitespace' ;;
+        zero) entry='host/src/lib.rs | aws | 0 | carina#4766 | Credential wiring'; message='count must be a positive integer' ;;
+        negative) entry='host/src/lib.rs | aws | -1 | carina#4766 | Credential wiring'; message='count must be a positive integer' ;;
+        fraction) entry='host/src/lib.rs | aws | 1.0 | carina#4766 | Credential wiring'; message='count must be a positive integer' ;;
+        count-text) entry='host/src/lib.rs | aws | one | carina#4766 | Credential wiring'; message='count must be a positive integer' ;;
+        owner) entry='host/src/lib.rs | aws | 1 | untracked | Credential wiring'; message='invalid owner' ;;
+        arbitrary-issue) entry='host/src/lib.rs | aws | 1 | carina#9999 | Credential wiring'; message='invalid owner' ;;
+        other-wit-issue) entry='host/src/lib.rs | aws | 1 | carina-plugin-wit#48 | Credential wiring'; message='invalid owner' ;;
+        reason) entry='host/src/lib.rs | aws | 1 | carina#4766 | '; message='reason must be non-empty' ;;
+        permanent) entry='host/src/lib.rs | aws | 1 | permanent | S3 state backend'; message='permanent is allowed only for the S3 state backend paths' ;;
     esac
     printf '%s\n' "$entry" > "$fixture/scripts/provider-boundary-allowlist.txt"
     assert_rejected "invalid allowlist $invalid" "$message"
+done
+
+for owner in carina#4759 carina#4760 carina#4762 carina#4763 carina#4764 carina#4765 carina#4766 carina#4768 carina-plugin-wit#47; do
+    reset_fixture
+    printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/lib.rs"
+    printf 'host/src/lib.rs | aws | 1 | %s | Tracked removal\n' "$owner" > "$fixture/scripts/provider-boundary-allowlist.txt"
+    assert_accepted "the tracked owner $owner"
 done
 
 reset_fixture
@@ -355,13 +667,13 @@ printf 'mod backends;\n' > "$fixture/carina-state/src/lib.rs"
 printf 'mod s3;\n' > "$fixture/carina-state/src/backends/mod.rs"
 printf 'const PROVIDER: &str = "aws";\n' > "$fixture/carina-state/src/backends/s3.rs"
 cat > "$fixture/scripts/provider-boundary-allowlist.txt" <<'EOF'
-carina-state/Cargo.toml | aws-config | permanent | S3 state backend
-carina-state/src/backends/s3.rs | aws | permanent | S3 state backend
+carina-state/Cargo.toml | aws-config | 1 | permanent | S3 state backend
+carina-state/src/backends/s3.rs | aws | 1 | permanent | S3 state backend
 EOF
 assert_accepted 'the isolated permanent S3 state backend exception'
 cat > "$fixture/scripts/provider-boundary-allowlist.txt" <<'EOF'
-carina-state/Cargo.toml | aws-config | permanent | Dependency
-carina-state/src/backends/s3.rs | aws | permanent | S3 state backend
+carina-state/Cargo.toml | aws-config | 1 | permanent | Dependency
+carina-state/src/backends/s3.rs | aws | 1 | permanent | S3 state backend
 EOF
 assert_rejected 'a permanent entry without the required reason' 'permanent reason must mention the S3 state backend'
 
