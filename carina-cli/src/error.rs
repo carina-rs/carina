@@ -1040,6 +1040,10 @@ pub struct TypeCheckDiagnostics {
 /// command chooses whether a saved snapshot makes that failure drift.
 #[derive(Debug)]
 pub(crate) enum UpstreamLoadFailure {
+    MissingState {
+        binding: String,
+        source: Box<carina_core::paths::ResolvedPath>,
+    },
     Admission {
         error: Box<carina_core::upstream_exports::UpstreamExportAdmissionError>,
         diagnostics: Vec<String>,
@@ -1057,6 +1061,11 @@ impl From<AppError> for UpstreamLoadFailure {
 impl From<UpstreamLoadFailure> for AppError {
     fn from(failure: UpstreamLoadFailure) -> Self {
         match failure {
+            UpstreamLoadFailure::MissingState { binding, source } => Self::Config(format!(
+                "upstream_state '{}': no state found at {}",
+                binding,
+                source.display()
+            )),
             UpstreamLoadFailure::Admission { error, diagnostics } => {
                 let error = Self::UpstreamExportAdmission(error);
                 if diagnostics.is_empty() {

@@ -52,8 +52,9 @@ use carina_core::parser::{
 use super::{DriftCommand, verify_for_mutation};
 use crate::DetailLevel;
 use crate::commands::plan::{
-    CheckExportsPreApplyInput, LivePlanFileValues, PlanFile, PlanFileDecodeError, ReloadedPlanFile,
-    ResolvedProviderInputs, SavedDataSourceValue, load_and_resolve_provider_configs,
+    CheckExportsPreApplyInput, LivePlanFileValues, LoadedUpstreamBindings, PlanFile,
+    PlanFileDecodeError, ReloadedPlanFile, ResolvedProviderInputs, SavedDataSourceValue,
+    load_and_resolve_provider_configs,
 };
 use crate::commands::shared::effect_execution::{
     execute_import_effects, execute_state_only_effects,
@@ -969,7 +970,7 @@ async fn verify_upstream_snapshot(
         .map_err(|error| {
             classify_upstream_snapshot_error(source.binding.as_str(), apply_target, error)
         })?;
-        current.extend(loaded);
+        current.extend(loaded.as_admitted().clone());
     }
     diff_upstream_snapshot(snapshot, &current, apply_target).map_err(AppError::Config)
 }
@@ -991,6 +992,7 @@ pub(crate) fn classify_upstream_snapshot_error(
         crate::error::UpstreamLoadFailure::DroppedSavedKeys => {
             AppError::Config(upstream_snapshot_drift(binding, apply_target))
         }
+        error @ crate::error::UpstreamLoadFailure::MissingState { .. } => error.into(),
         crate::error::UpstreamLoadFailure::Other(error) => *error,
     }
 }
@@ -1323,6 +1325,7 @@ pub(crate) async fn finalize_apply<S: Clone>(
             sorted_resources: export_inputs.resources,
             pre_resolve_compositions: input.pre_resolve_compositions,
             post_apply_states: &post_apply_states,
+            remote_bindings: export_inputs.remote_bindings,
             schemas: input.state_save_inputs.schemas(),
             wait_aliases: input.wait_aliases,
             provider_context: export_inputs.provider_context,
@@ -1480,6 +1483,7 @@ pub(crate) async fn persist_exports_only(
     wait_aliases: &[carina_core::binding_index::WaitAliasSpec],
     managed_current: &HashMap<ResourceId, Current>,
     provider_context: &LoadedProviderContext,
+    remote_bindings: &LoadedUpstreamBindings,
 ) -> Result<(), AppError> {
     let mut state = state_file.unwrap_or_default();
     let post_apply_states =
@@ -1489,6 +1493,7 @@ pub(crate) async fn persist_exports_only(
         sorted_resources,
         pre_resolve_compositions,
         post_apply_states: &post_apply_states,
+        remote_bindings,
         schemas,
         wait_aliases,
         provider_context,
@@ -2438,6 +2443,7 @@ struct SourceApplyPersistExports {
     wait_aliases: Vec<WaitAliasSpec>,
     managed_current: HashMap<ResourceId, Current>,
     data_source_values: DataSourceValues,
+    remote_bindings: LoadedUpstreamBindings,
     directive_change_count: usize,
     export_change_count: usize,
 }
@@ -2450,6 +2456,7 @@ struct SourceApplyExecuted {
     state_base: FinalStateBase,
     state_save_inputs: Arc<ApplyStateSaveInputs>,
     data_source_values: DataSourceValues,
+    remote_bindings: LoadedUpstreamBindings,
     checked_exports: CheckedApplyExports,
     wait_aliases: Vec<WaitAliasSpec>,
     pre_resolve_compositions: Vec<carina_core::resource::LiveComposition>,
@@ -2869,6 +2876,7 @@ async fn run_apply_locked_owned(
                         wait_aliases,
                         managed_current,
                         data_source_values,
+                        remote_bindings: remote_bindings.clone(),
                         directive_change_count,
                         export_change_count: export_changes.len(),
                     },
@@ -3029,6 +3037,7 @@ async fn run_apply_locked_owned(
                     state_base,
                     state_save_inputs,
                     data_source_values,
+                    remote_bindings: remote_bindings.clone(),
                     checked_exports: checked_exports_pre_apply,
                     wait_aliases,
                     pre_resolve_compositions,
@@ -3063,6 +3072,7 @@ async fn run_apply_locked_owned(
                     wait_aliases,
                     managed_current,
                     data_source_values,
+                    remote_bindings,
                     directive_change_count,
                     export_change_count,
                 } = *context;
@@ -3089,6 +3099,7 @@ async fn run_apply_locked_owned(
                         &wait_aliases,
                         &managed_current,
                         validated_config.context().provider_context(),
+                        &remote_bindings,
                     )
                     .await?;
                     if directive_change_count > 0 {
@@ -3110,6 +3121,7 @@ async fn run_apply_locked_owned(
                     state_base,
                     state_save_inputs,
                     data_source_values,
+                    remote_bindings,
                     checked_exports,
                     wait_aliases,
                     pre_resolve_compositions,
@@ -3144,6 +3156,7 @@ async fn run_apply_locked_owned(
                                 export_resolution_inputs: Some(ExportResolutionInputs {
                                     export_params: &checked_exports,
                                     data_source_values: &data_source_values,
+                                    remote_bindings: &remote_bindings,
                                     resources: &export_resources,
                                     provider_context: &provider_context,
                                 }),
@@ -4344,7 +4357,7 @@ async fn run_apply_from_plan_locked_owned(
                 compositions: plan_compositions,
                 managed_current: &pre_apply_input_current,
                 data_source_values: &data_source_values,
-                remote_bindings: &upstream_snapshot,
+                remote_bindings: upstream_snapshot.as_admitted(),
                 wait_aliases: &wait_aliases,
             });
             bindings.apply_plan_stability(

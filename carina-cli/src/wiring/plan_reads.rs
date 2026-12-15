@@ -224,7 +224,7 @@ where
         &reconciled.0.state.orphans,
         reads.compositions,
         reads.data_sources,
-        reads.remote_bindings,
+        reads.remote_bindings.as_admitted(),
         &reconciled.0.wait_aliases,
         &reads.graph_metadata,
     )?;

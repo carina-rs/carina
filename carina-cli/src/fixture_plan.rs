@@ -21,7 +21,7 @@ use carina_core::schema::{
     AttributeSchema, AttributeType, DslTransform, ResourceSchema, SchemaRegistry, StructField,
     TypeIdentity, ValidatedResourceSchema,
 };
-use carina_state::{PublishedExports, StateFile, load_state};
+use carina_state::{StateFile, load_state};
 
 use crate::commands::plan::compute_export_diffs;
 use crate::commands::shared::state_writeback::persisted_directive_changes;
@@ -532,51 +532,17 @@ where
     )
     .expect("fixture deferred-for prelude must resolve");
 
-    // Fixture plans use the same missing-state contract as the CLI loader.
-    let mut remote_bindings: carina_core::upstream_exports::AdmittedRemoteBindings =
-        Default::default();
-    for us in &parsed.upstream_states {
-        let dir = base_dir.join(&us.source).unwrap();
-        let state_path = dir
-            .join(carina_state::LocalBackend::DEFAULT_STATE_FILE)
-            .unwrap();
-        let exports = state_path
-            .read()
-            .ok()
-            .map(|bytes| PublishedExports::from_state_bytes(&bytes))
-            .transpose()?
-            .ok_or_else(|| {
-                AppError::Config(format!(
-                    "upstream_state '{}': no state found at {}",
-                    us.binding,
-                    dir.display()
-                ))
-            })?;
-        let bindings = carina_core::validation::deferred_types::with_session_for_test(
-            &carina_core::parser::ProviderContext::new(runtime.environment().clone()),
-            |session| {
-                carina_core::upstream_exports::ResolvedUpstreamSource::for_test(
-                    us.binding.as_str(),
-                    None,
-                )
-                .decode_and_admit(
-                    exports
-                        .values()
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value)),
-                    session,
-                )
-                .map_err(|error| AppError::UpstreamExportAdmission(Box::new(error)))
-            },
-        )?;
-        remote_bindings.insert(us.binding.to_string(), bindings);
-    }
+    let remote_bindings = crate::commands::plan::load_fixture_upstream_states(
+        &parsed.upstream_states,
+        base_dir,
+        &carina_core::parser::ProviderContext::new(runtime.environment().clone()),
+    )?;
     let resolved_provider_configs = carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::ProviderContext::new(runtime.environment().clone()),
         |session| {
             carina_core::parser::resolve_provider_attributes_with_remote(
                 parsed,
-                &remote_bindings,
+                remote_bindings.as_admitted(),
                 session,
                 &carina_core::parser::PreReadProviderSecrets::new([]),
             )
@@ -585,7 +551,13 @@ where
     .expect("fixture provider configs must resolve");
     carina_core::validation::deferred_types::with_session_for_test(
         wiring.provider_context(),
-        |session| carina_core::resolver::resolve_loaded_inputs(parsed, &remote_bindings, session),
+        |session| {
+            carina_core::resolver::resolve_loaded_inputs(
+                parsed,
+                remote_bindings.as_admitted(),
+                session,
+            )
+        },
     )
     .map_err(AppError::ValueResolution)?;
     let raw_provider_configs = resolved_provider_configs.as_provider_configs();

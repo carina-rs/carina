@@ -6331,7 +6331,7 @@ pub(crate) struct CheckExportsPreApplyInput<'a, D = ()> {
     pub compositions: &'a [carina_core::resource::LiveComposition],
     pub managed_current: &'a HashMap<ResourceId, Current>,
     pub data_source_values: &'a carina_core::data_source_value::DataSourceValues,
-    pub remote_bindings: &'a AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     /// Persisted secret shapes that classify provider-returned plaintext before
     /// it enters export resolution.
     pub state_file: Option<&'a StateFile>,
@@ -6367,7 +6367,7 @@ pub(crate) fn check_exports_pre_apply<D>(
                             compositions: input.compositions,
                             managed_current: input.managed_current,
                             data_source_values: input.data_source_values,
-                            remote_bindings: input.remote_bindings,
+                            remote_bindings: input.remote_bindings.as_admitted(),
                             wait_aliases: input.wait_aliases,
                         },
                         input.plan,
@@ -6499,8 +6499,24 @@ pub(crate) fn seed_cycle_guard(base_dir: &ResolvedPath) -> HashSet<CanonicalPath
 /// parameter keeps read/delete results distinct from desired-input results.
 pub(crate) struct ResolvedProviderInputs<C = ResolvedProviderConfigs> {
     configs: C,
-    remote_bindings: AdmittedRemoteBindings,
+    remote_bindings: LoadedUpstreamBindings,
     preread: crate::wiring::PreparedProviderSecrets,
+}
+
+/// Upstream bindings produced by the shared loader, including an empty result
+/// when no upstreams are needed. Wiring cannot substitute an unfilled map.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadedUpstreamBindings(AdmittedRemoteBindings);
+
+impl LoadedUpstreamBindings {
+    pub(crate) fn as_admitted(&self) -> &AdmittedRemoteBindings {
+        &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(bindings: AdmittedRemoteBindings) -> Self {
+        Self(bindings)
+    }
 }
 
 pub(crate) type ReadOnlyProviderInputs =
@@ -6510,7 +6526,7 @@ impl<C> ResolvedProviderInputs<C> {
     pub(crate) fn configs(&self) -> &C {
         &self.configs
     }
-    pub(crate) fn remote_bindings(&self) -> &AdmittedRemoteBindings {
+    pub(crate) fn remote_bindings(&self) -> &LoadedUpstreamBindings {
         &self.remote_bindings
     }
 
@@ -6518,7 +6534,7 @@ impl<C> ResolvedProviderInputs<C> {
         &self.preread
     }
 
-    pub(crate) fn into_parts(self) -> (C, AdmittedRemoteBindings) {
+    pub(crate) fn into_parts(self) -> (C, LoadedUpstreamBindings) {
         (self.configs, self.remote_bindings)
     }
 }
@@ -6577,13 +6593,17 @@ pub(crate) async fn load_and_resolve_provider_configs<
                 .await?;
                 let configs = ResolvedProviderConfigs::resolve_with_remote(
                     parsed,
-                    &remote_bindings,
+                    remote_bindings.as_admitted(),
                     session,
                     preread.as_preread(),
                 )
                 .map_err(provider_config_resolution_error)?;
-                carina_core::resolver::resolve_loaded_inputs(parsed, &remote_bindings, session)
-                    .map_err(AppError::ValueResolution)?;
+                carina_core::resolver::resolve_loaded_inputs(
+                    parsed,
+                    remote_bindings.as_admitted(),
+                    session,
+                )
+                .map_err(AppError::ValueResolution)?;
                 Ok(ResolvedProviderInputs {
                     configs,
                     remote_bindings,
@@ -6606,6 +6626,63 @@ pub(crate) async fn load_and_resolve_read_only_provider_configs<E>(
     schemas: &carina_core::schema::SchemaRegistry,
     credential_catalog: &crate::wiring::RuntimeCredentialCatalog,
 ) -> Result<ReadOnlyProviderInputs, AppError> {
+    load_and_resolve_read_only_provider_inputs(
+        runtime,
+        parsed,
+        base_dir,
+        provider_context,
+        schemas,
+        credential_catalog,
+        &[],
+    )
+    .await
+}
+
+/// Refresh also reads exports and data-source inputs. Their missing upstreams
+/// remain unknown, while construction-time provider dependencies stay strict.
+pub(crate) async fn load_and_resolve_refresh_provider_configs<
+    E: carina_core::parser::ExportParamLike<NoPlaceholder, AbsoluteBindingAddress>,
+>(
+    runtime: &crate::runtime::CommandRuntime,
+    parsed: &carina_core::parser::ExpandedFile<E>,
+    base_dir: &ResolvedPath,
+    provider_context: &ProviderContext,
+    schemas: &carina_core::schema::SchemaRegistry,
+    credential_catalog: &crate::wiring::RuntimeCredentialCatalog,
+) -> Result<ReadOnlyProviderInputs, AppError> {
+    let refresh_values = parsed
+        .export_params
+        .iter()
+        .filter_map(|export| export.value())
+        .chain(
+            parsed
+                .data_sources
+                .iter()
+                .flat_map(|source| source.attributes.values()),
+        )
+        .cloned()
+        .collect::<Vec<_>>();
+    load_and_resolve_read_only_provider_inputs(
+        runtime,
+        parsed,
+        base_dir,
+        provider_context,
+        schemas,
+        credential_catalog,
+        &refresh_values,
+    )
+    .await
+}
+
+async fn load_and_resolve_read_only_provider_inputs<E>(
+    runtime: &crate::runtime::CommandRuntime,
+    parsed: &carina_core::parser::ExpandedFile<E>,
+    base_dir: &ResolvedPath,
+    provider_context: &ProviderContext,
+    schemas: &carina_core::schema::SchemaRegistry,
+    credential_catalog: &crate::wiring::RuntimeCredentialCatalog,
+    refresh_values: &[Value],
+) -> Result<ReadOnlyProviderInputs, AppError> {
     let preread = crate::wiring::pre_read_declared_provider_secrets(
         credential_catalog,
         parsed,
@@ -6624,11 +6701,12 @@ pub(crate) async fn load_and_resolve_read_only_provider_configs<E>(
                     provider_context,
                     &mut seed_cycle_guard(base_dir),
                     schemas,
+                    refresh_values,
                 )
                 .await?;
                 let configs = carina_core::parser::ReadOnlyProviderConfigs::resolve_with_remote(
                     parsed,
-                    &remote_bindings,
+                    remote_bindings.as_admitted(),
                     session,
                     preread.as_preread(),
                 )
@@ -6656,8 +6734,14 @@ struct ProviderAttributeRequirement {
 struct ProviderReferencedUpstream {
     upstream: UpstreamState<AbsoluteBindingAddress>,
     required_by: ProviderAttributeRequirement,
-    keys: Option<HashSet<carina_core::resource::DependencyKey<String>>>,
+    keys: SelectedUpstreamKeys,
 }
+
+type SelectedUpstreamKeys = Option<HashSet<carina_core::resource::DependencyKey<String>>>;
+type UpstreamValueReference = (
+    carina_core::resource::DependencyKey<AbsoluteBindingAddress>,
+    Option<carina_core::resource::DependencyKey<String>>,
+);
 
 async fn load_provider_referenced_upstream_states<E>(
     runtime: &crate::runtime::CommandRuntime,
@@ -6666,43 +6750,157 @@ async fn load_provider_referenced_upstream_states<E>(
     provider_context: &ProviderContext,
     cycle_guard: &mut HashSet<CanonicalPath>,
     schemas: &carina_core::schema::SchemaRegistry,
-) -> Result<AdmittedRemoteBindings, AppError> {
+    refresh_values: &[Value],
+) -> Result<LoadedUpstreamBindings, AppError> {
     let mut remote_bindings = AdmittedRemoteBindings::new();
-    for referenced in provider_referenced_upstream_states(parsed) {
-        let ProviderReferencedUpstream {
-            upstream,
-            required_by,
-            keys,
-        } = referenced;
-        let loaded = load_selected_upstream_states(
+    let mut referenced = upstream_keys_referenced_by_values(parsed, refresh_values);
+    let providers = provider_referenced_upstream_states(parsed);
+    for provider in &providers {
+        referenced
+            .entry(provider.upstream.binding.clone())
+            .and_modify(|keys| merge_selected_upstream_keys(keys, &provider.keys))
+            .or_insert_with(|| provider.keys.clone());
+    }
+    for upstream in &parsed.upstream_states {
+        let Some(keys) = referenced.get(&upstream.binding) else {
+            continue;
+        };
+        let required_by = providers
+            .iter()
+            .find(|provider| provider.upstream.binding == upstream.binding)
+            .map(|provider| &provider.required_by);
+        let loaded = load_selected_upstream_states_with_authored_payloads(
             runtime,
-            std::slice::from_ref(&upstream),
+            std::slice::from_ref(upstream),
             base_dir,
             provider_context,
             cycle_guard,
             schemas,
             keys.as_ref(),
+            refresh_values,
         )
-        .await
-        .map_err(AppError::from)
-        .map_err(|error| AppError::ProviderReferencedUpstream {
-            provider: required_by.provider,
-            attribute: required_by.attribute,
-            error: Box::new(
-                if required_by
-                    .diagnostic_path
-                    .as_ref()
-                    .is_some_and(carina_core::resource::DiagnosticPath::is_secret)
-                {
-                    AppError::Config(carina_core::resource::INSIDE_SECRET_MESSAGE.into())
-                } else {
-                    error
-                },
-            ),
-        })?;
-        remote_bindings.extend(loaded);
+        .await;
+        let loaded = match loaded {
+            Ok(loaded) => loaded,
+            Err(crate::error::UpstreamLoadFailure::MissingState { .. })
+                if required_by.is_none() =>
+            {
+                continue;
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                let Some(required_by) = required_by else {
+                    return Err(error);
+                };
+                return Err(AppError::ProviderReferencedUpstream {
+                    provider: required_by.provider.clone(),
+                    attribute: required_by.attribute.clone(),
+                    error: Box::new(
+                        if required_by
+                            .diagnostic_path
+                            .as_ref()
+                            .is_some_and(carina_core::resource::DiagnosticPath::is_secret)
+                        {
+                            AppError::Config(carina_core::resource::INSIDE_SECRET_MESSAGE.into())
+                        } else {
+                            error
+                        },
+                    ),
+                });
+            }
+        };
+        remote_bindings.extend(loaded.0);
     }
-    Ok(remote_bindings)
+    Ok(LoadedUpstreamBindings(remote_bindings))
+}
+
+fn merge_selected_upstream_keys(
+    keys: &mut SelectedUpstreamKeys,
+    additional: &SelectedUpstreamKeys,
+) {
+    match (keys, additional) {
+        (keys, None) => *keys = None,
+        (Some(keys), Some(additional)) => keys.extend(additional.iter().cloned()),
+        (None, Some(_)) => {}
+    }
+}
+
+/// Follow only fields reachable from export expressions and data-source
+/// inputs. Unrelated managed inputs and provider default tags are not roots.
+fn upstream_keys_referenced_by_values<E>(
+    parsed: &carina_core::parser::ExpandedFile<E>,
+    values: &[Value],
+) -> BTreeMap<AbsoluteBindingAddress, SelectedUpstreamKeys> {
+    fn enqueue(value: &Value, pending: &mut VecDeque<UpstreamValueReference>) {
+        value.visit_resource_refs_for_diagnostics(&mut |reference, _| {
+            let identity = reference.identity();
+            pending.push_back((identity.binding_key(), Some(identity.attribute_key())));
+        });
+        value.visit_binding_refs_for_diagnostics(&mut |reference| {
+            pending.push_back((reference.identity(), None));
+        });
+    }
+
+    let mut pending = VecDeque::new();
+    for value in values {
+        enqueue(value, &mut pending);
+    }
+    let mut visited = HashSet::new();
+    let mut referenced = BTreeMap::new();
+    while let Some((binding, attribute)) = pending.pop_front() {
+        if !visited.insert((binding.clone(), attribute.clone())) {
+            continue;
+        }
+        if let Some(upstream) = parsed
+            .upstream_states
+            .iter()
+            .find(|upstream| binding.matches(&upstream.binding))
+        {
+            let keys = attribute.map(|key| HashSet::from([key]));
+            referenced
+                .entry(upstream.binding.clone())
+                .and_modify(|previous| merge_selected_upstream_keys(previous, &keys))
+                .or_insert(keys);
+            continue;
+        }
+        let Some(resource) = parsed.iter_top_level_resources().find(|resource| {
+            resource
+                .binding_address()
+                .is_some_and(|key| binding.matches(key))
+        }) else {
+            continue;
+        };
+        let attributes = match resource {
+            carina_core::parser::TopLevelResourceRef::Resource(resource) => {
+                std::borrow::Cow::Borrowed(&resource.attributes)
+            }
+            carina_core::parser::TopLevelResourceRef::DataSource(source) => {
+                std::borrow::Cow::Borrowed(&source.attributes)
+            }
+            carina_core::parser::TopLevelResourceRef::LiveComposition(composition) => {
+                std::borrow::Cow::Owned(
+                    composition
+                        .signature
+                        .attributes
+                        .iter()
+                        .filter_map(|(name, attribute)| {
+                            attribute.value().map(|value| (name.clone(), value))
+                        })
+                        .collect(),
+                )
+            }
+        };
+        if let Some(attribute) = attribute {
+            if let Some(value) = attribute.lookup_indexmap(&attributes) {
+                enqueue(value, &mut pending);
+            }
+        } else {
+            for value in attributes.values() {
+                enqueue(value, &mut pending);
+            }
+        }
+    }
+    referenced
 }
 
 /// Find the upstream bindings needed to resolve construction-time provider
@@ -6890,7 +7088,8 @@ fn provider_referenced_upstream_states<E>(
 /// being resolved. An upstream whose source canonicalizes to a path already in
 /// the guard is a cycle (A → B → A) and produces an error naming the path.
 ///
-/// A missing state file is an error for every command using this loader.
+/// A missing state is a typed failure. Desired commands retain it as a load
+/// error; refresh can omit that upstream without masking other failures.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn load_selected_upstream_states<B: carina_core::resource::BindingAddress>(
     runtime: &crate::runtime::CommandRuntime,
@@ -6900,7 +7099,7 @@ pub(crate) async fn load_selected_upstream_states<B: carina_core::resource::Bind
     cycle_guard: &mut HashSet<CanonicalPath>,
     schemas: &carina_core::schema::SchemaRegistry,
     selected_keys: Option<&HashSet<carina_core::resource::DependencyKey<String>>>,
-) -> Result<AdmittedRemoteBindings, crate::error::UpstreamLoadFailure> {
+) -> Result<LoadedUpstreamBindings, crate::error::UpstreamLoadFailure> {
     load_selected_upstream_states_with_authored_payloads(
         runtime,
         upstream_states,
@@ -6926,7 +7125,7 @@ async fn load_selected_upstream_states_with_authored_payloads<
     schemas: &carina_core::schema::SchemaRegistry,
     selected_keys: Option<&HashSet<carina_core::resource::DependencyKey<String>>>,
     authored: &[Value],
-) -> Result<AdmittedRemoteBindings, crate::error::UpstreamLoadFailure> {
+) -> Result<LoadedUpstreamBindings, crate::error::UpstreamLoadFailure> {
     let mut result = AdmittedRemoteBindings::new();
 
     for us in upstream_states {
@@ -6994,17 +7193,15 @@ async fn load_selected_upstream_states_with_authored_payloads<
                 result.insert(metadata.binding().to_owned(), exports);
             }
             None => {
-                return Err(AppError::Config(format!(
-                    "upstream_state '{}': no state found at {}",
-                    us.binding,
-                    source_abs.display()
-                ))
-                .into());
+                return Err(crate::error::UpstreamLoadFailure::MissingState {
+                    binding: us.binding.to_string(),
+                    source: Box::new(source_abs.clone()),
+                });
             }
         }
     }
 
-    Ok(result)
+    Ok(LoadedUpstreamBindings(result))
 }
 
 /// A saved snapshot must retain every planned key and still pass admission.
@@ -7017,7 +7214,7 @@ pub(crate) fn admit_saved_upstream_snapshot(
     schemas: &carina_core::schema::SchemaRegistry,
     values: &BTreeMap<String, BTreeMap<String, Value>>,
     apply_target: crate::commands::apply::ApplyTarget<'_>,
-) -> Result<AdmittedRemoteBindings, AppError> {
+) -> Result<LoadedUpstreamBindings, AppError> {
     let mut admitted = AdmittedRemoteBindings::new();
     for source in sources {
         let binding = source.binding.to_string();
@@ -7055,7 +7252,54 @@ pub(crate) fn admit_saved_upstream_snapshot(
         })?;
         admitted.insert(binding, exports);
     }
-    Ok(admitted)
+    Ok(LoadedUpstreamBindings(admitted))
+}
+
+/// Fixture-only loader retaining the fixture source and admission policy.
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) fn load_fixture_upstream_states(
+    upstream_states: &[UpstreamState<AbsoluteBindingAddress>],
+    base_dir: &ResolvedPath,
+    provider_context: &ProviderContext,
+) -> Result<LoadedUpstreamBindings, AppError> {
+    let mut remote_bindings = AdmittedRemoteBindings::new();
+    for us in upstream_states {
+        let dir = base_dir.join(&us.source).unwrap();
+        let state_path = dir
+            .join(carina_state::LocalBackend::DEFAULT_STATE_FILE)
+            .unwrap();
+        let exports = state_path
+            .read()
+            .ok()
+            .map(|bytes| carina_state::PublishedExports::from_state_bytes(&bytes))
+            .transpose()?
+            .ok_or_else(|| {
+                AppError::Config(format!(
+                    "upstream_state '{}': no state found at {}",
+                    us.binding,
+                    dir.display()
+                ))
+            })?;
+        let bindings = carina_core::validation::deferred_types::with_session_for_test(
+            provider_context,
+            |session| {
+                carina_core::upstream_exports::ResolvedUpstreamSource::for_test(
+                    us.binding.as_str(),
+                    None,
+                )
+                .decode_and_admit(
+                    exports
+                        .values()
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value)),
+                    session,
+                )
+                .map_err(|error| AppError::UpstreamExportAdmission(Box::new(error)))
+            },
+        )?;
+        remote_bindings.insert(us.binding.to_string(), bindings);
+    }
+    Ok(LoadedUpstreamBindings(remote_bindings))
 }
 
 #[cfg(test)]
@@ -7076,6 +7320,7 @@ pub(crate) async fn load_upstream_states<B: carina_core::resource::BindingAddres
         None,
     )
     .await
+    .map(|loaded| loaded.0)
     .map_err(AppError::from)
 }
 
@@ -7262,6 +7507,7 @@ mod load_upstream_states_tests {
                 None,
             )
             .await
+            .map(|loaded| loaded.0)
             .map_err(AppError::from)
             .expect("plan and live-apply loaders must use bootstrap parsing");
             assert_eq!(
@@ -7286,7 +7532,7 @@ mod load_upstream_states_tests {
                 crate::commands::apply::ApplyTarget::Project(&downstream),
             )
             .expect("saved-apply admission must also use bootstrap parsing");
-            assert_eq!(saved, loaded);
+            assert_eq!(saved.as_admitted(), &loaded);
 
             let managed_current = HashMap::new();
             let data_source_values =
@@ -7338,6 +7584,7 @@ mod load_upstream_states_tests {
                     None,
                 )
                 .await
+                .map(|loaded| loaded.0)
                 .map_err(AppError::from)
                 .unwrap();
                 assert_eq!(
@@ -7431,6 +7678,7 @@ mod load_upstream_states_tests {
             None,
         )
         .await
+        .map(|loaded| loaded.0)
         .map_err(AppError::from)
         .unwrap();
         assert_eq!(
@@ -7449,6 +7697,7 @@ mod load_upstream_states_tests {
             None,
         )
         .await
+        .map(|loaded| loaded.0)
         .map_err(AppError::from)
         .expect("one command must reuse its captured source metadata");
         assert_eq!(
@@ -7466,6 +7715,7 @@ mod load_upstream_states_tests {
                 None,
             )
             .await
+            .map(|loaded| loaded.0)
             .map_err(AppError::from)
             .is_err(),
             "a new command must parse source again"
@@ -7510,9 +7760,9 @@ mod load_upstream_states_tests {
         )
         .await
         .expect("unrelated invalid exports must not block provider-only commands");
-        assert_eq!(loaded.remote_bindings()["mgmt"].len(), 2);
-        assert!(loaded.remote_bindings()["mgmt"].contains_key("region"));
-        assert!(!loaded.remote_bindings()["mgmt"].contains_key("unrelated"));
+        assert_eq!(loaded.remote_bindings().as_admitted()["mgmt"].len(), 2);
+        assert!(loaded.remote_bindings().as_admitted()["mgmt"].contains_key("region"));
+        assert!(!loaded.remote_bindings().as_admitted()["mgmt"].contains_key("unrelated"));
     }
 
     #[tokio::test]
@@ -7703,6 +7953,7 @@ mod load_upstream_states_tests {
                 None,
             )
             .await
+            .map(|loaded| loaded.0)
             .map_err(AppError::from)
             .unwrap();
             let error = load_selected_upstream_states(
@@ -7715,6 +7966,7 @@ mod load_upstream_states_tests {
                 None,
             )
             .await
+            .map(|loaded| loaded.0)
             .map_err(AppError::from)
             .expect_err("unloaded metadata must not bypass a subsequent loaded source-type check");
             assert!(
@@ -7792,6 +8044,7 @@ mod load_upstream_states_tests {
             None,
         )
         .await
+        .map(|loaded| loaded.0)
         .map_err(AppError::from)
         .unwrap();
         assert!(valid["orgs"].contains_key("claim"));
@@ -7806,6 +8059,7 @@ mod load_upstream_states_tests {
             None,
         )
         .await
+        .map(|loaded| loaded.0)
         .map_err(AppError::from)
         .unwrap_err();
         assert!(error.to_string().contains("orgs.claim"), "{error}");

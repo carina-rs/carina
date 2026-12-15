@@ -39,7 +39,7 @@ use carina_state::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::commands::plan::MovedOrigins;
+use crate::commands::plan::{LoadedUpstreamBindings, MovedOrigins};
 use crate::commands::shared::incremental_state_saver::FinalStateBase;
 use crate::commands::shared::lock_heartbeat::StateLockRef;
 use crate::error::AppError;
@@ -391,6 +391,7 @@ pub(crate) struct ExportResolutionInputs<'a> {
     /// Total post-read outcomes. Apply-time reads replace their deferred
     /// entries before this reaches export resolution.
     pub data_source_values: &'a DataSourceValues,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub resources: &'a [Resource<
         ModuleSource,
         carina_core::resource::NoPlaceholder,
@@ -657,6 +658,7 @@ pub(crate) struct ResolveExportValuesPostApplyInput<'a, D = ()> {
     >],
     pub pre_resolve_compositions: &'a [carina_core::resource::LiveComposition],
     pub post_apply_states: &'a PostApplyStates,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub schemas: &'a SchemaRegistry,
     pub wait_aliases: &'a [carina_core::binding_index::WaitAliasSpec],
     pub provider_context: &'a carina_core::parser::LoadedProviderContext,
@@ -709,7 +711,7 @@ pub(crate) fn resolve_export_values_post_apply<D>(
                         compositions: &[],
                         managed_current: &plan_input_current,
                         data_source_values: input.post_apply_states.data_source_values(),
-                        remote_bindings: &Default::default(),
+                        remote_bindings: input.remote_bindings.as_admitted(),
                         wait_aliases: input.wait_aliases,
                     },
                 );
@@ -781,6 +783,12 @@ pub(crate) fn materialize_exports(
                     skipped.push(SkippedExport {
                         name: param.name.clone(),
                         reason: "unresolved interpolation".into(),
+                    });
+                }
+                Err(SerializationError::UnresolvedCoalesce { .. }) => {
+                    skipped.push(SkippedExport {
+                        name: param.name.clone(),
+                        reason: "unresolved coalesce expression".into(),
                     });
                 }
                 Err(SerializationError::UnresolvedFunctionCall { name, .. }) => {
@@ -8233,6 +8241,7 @@ mod export_writeback_tests {
             sorted_resources: &[],
             pre_resolve_compositions: &[],
             post_apply_states: &post_apply_states,
+            remote_bindings: &LoadedUpstreamBindings::for_test(Default::default()),
             schemas: &carina_core::schema::SchemaRegistry::new(),
             wait_aliases: &[],
             provider_context: &carina_core::parser::LoadedProviderContext::empty_for_test(),
@@ -8343,6 +8352,7 @@ mod export_writeback_tests {
             sorted_resources: std::slice::from_ref(&resource),
             pre_resolve_compositions: &[],
             post_apply_states: &post_apply_states,
+            remote_bindings: &LoadedUpstreamBindings::for_test(Default::default()),
             schemas: &carina_core::schema::SchemaRegistry::new(),
             wait_aliases: &[],
             provider_context: &carina_core::parser::LoadedProviderContext::empty_for_test(),

@@ -141,7 +141,7 @@ impl Fixture {
         .expect("write downstream configuration");
     }
 
-    fn add_unused_upstream(&self) {
+    fn add_unused_upstream(&self) -> PathBuf {
         let other = self.root.path().join("other");
         fs::create_dir(&other).expect("create unrelated upstream directory");
         for (name, contents) in [
@@ -152,8 +152,9 @@ impl Fixture {
             fs::write(other.join(name), contents).expect("write unrelated upstream configuration");
         }
         run_success(&other, &["init"]);
+        run_success(&other, &["apply", "--auto-approve"]);
         self.write_up_main("let other = upstream_state { source = \"../other\" }");
-        assert!(!other.join("carina.state.json").exists());
+        other
     }
 
     fn apply_base(&self) {
@@ -307,11 +308,17 @@ fn state_refresh_skips_data_source_when_upstream_state_is_missing() {
 #[test]
 fn state_refresh_ignores_unused_upstream_without_state() {
     let fixture = Fixture::new("exports { x = base.x }\n");
-    fixture.add_unused_upstream();
+    let other = fixture.add_unused_upstream();
     let before = fixture.apply_up();
     assert_eq!(before["exports"], json!({ "x": "k-1" }));
     fixture.write_base("k-2");
     fixture.apply_base();
+
+    fs::rename(
+        other.join("carina.state.json"),
+        other.join("carina.state.json.saved"),
+    )
+    .expect("move unrelated upstream state away");
 
     let output = run(&fixture.up, &["state", "refresh"]);
     assert_refresh_succeeded(&output);
