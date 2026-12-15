@@ -1,0 +1,61 @@
+# Format: path | token-regex | owner | reason
+# Entries only shrink; remove stale entries.
+# Owners must be open issues in carina#4768's checklist (or the permanent S3 state backend).
+Cargo.toml | carina-credentials-aws|carina-plugin-bindings-aws|carina-plugin-bindings-aws-credentials | carina#4766 | host-side AWS credential resolution; aws world bindings and SDK aws feature
+carina-cli/Cargo.toml | aws-config|aws-credential-types|aws-sdk-kms | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt; aws-config also serves IAM preflight (#4760)
+carina-cli/Cargo.toml | aws-sdk-iam|aws-sdk-sts | carina#4760 | plan --check-iam IAM preflight, removed
+carina-cli/Cargo.toml | aws-sdk-s3 | carina#4768 | S3 SDK used only by test-utils code; no child issue yet
+carina-cli/Cargo.toml | carina-credentials-aws | carina#4766 | host-side AWS credential resolution
+carina-cli/src/commands/iam_preflight.rs | AWS|aws|aws_config|aws_sdk_iam|aws_sdk_sts|awscc | carina#4760 | plan --check-iam IAM preflight, removed
+carina-cli/src/commands/mod.rs | aws | carina#4768 | Provider-specific hints and examples; no child issue yet
+carina-cli/src/commands/state.rs | awscc\.ec2\.Vpc | carina#4768 | Provider-specific hints and examples; no child issue yet
+carina-cli/src/display/mod.rs | AWS | carina#4768 | Provider-specific hints and examples; no child issue yet
+carina-cli/src/error.rs | AWS|AWS_ACCESS_KEY_ID|AWS_PROFILE|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AwsCredentialError|AwsCredentialStartupError|AwsCredentials|aws | carina#4766 | host AWS credential startup errors and advice (also shared account-guard tokens)
+carina-cli/src/error.rs | aws-vault | carina#4762 | CLI parses the provider account-guard error text
+carina-cli/src/kms.rs | aws_credential_types|aws_sdk_kms | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
+carina-cli/src/main.rs | aws_config|aws_sdk_kms | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
+carina-cli/src/wiring/mod.rs | AwsCredentialError|AwsCredentialProvisioner|AwsCredentialSource|AwsCredentialStartupError|AwsCredentials|AwsCredentialsImportMissing|AwsCredentialsRequired|AwsSdkCredentialSource|CliAwsCredentialProvisioner|aws|aws\.as_ref|carina_credentials_aws | carina#4766 | host-side AWS credential resolution
+carina-core/src/builtins/mod.rs | AWS | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
+carina-core/src/parser/config.rs | AWS | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
+carina-core/src/plan_tree.rs | com\.amazonaws\. | carina#4765 | AWS-specific plan display or LSP hint/example
+carina-core/src/validation/admission/configuration/backend.rs | AWS_PROVIDER_NAME|Region|aws | carina#4764 | S3 backend region uses the aws.Region identity
+carina-credentials-aws/Cargo.toml | aws-config|aws-credential-types|carina-credentials-aws | carina#4766 | host-side AWS credential resolution
+carina-credentials-aws/src/lib.rs | AWS|AwsCredentialError|AwsCredentialSource|AwsCredentials|AwsSdkCredentialSource|aws|aws_config|aws_credential_types | carina#4766 | host-side AWS credential resolution
+carina-lsp/src/completion/mod.rs | \.Region|\.Region\. | carina#4765 | AWS-specific plan display or LSP hint/example
+carina-lsp/src/completion/top_level.rs | aws|aws\.Region\.|aws\.s3\.Bucket|awscc\.ec2\.Vpc | carina#4765 | AWS-specific plan display or LSP hint/example
+carina-lsp/src/completion/values.rs | \.Region\.|Region\.|aws | carina#4765 | AWS-specific plan display or LSP hint/example
+carina-lsp/src/diagnostics/checks.rs | aws\.\.\. | carina#4765 | AWS-specific plan display or LSP hint/example
+carina-lsp/src/factories.rs | aws | carina#4765 | AWS-specific plan display or LSP hint/example
+carina-lsp/src/hover.rs | \.Region\.|AWS|Region|aws|aws\.Region\.ap_northeast_1|aws\.ec2\.Vpc|aws\.s3\.Bucket|aws_code|awscc\.ec2\.Vpc | carina#4765 | AWS-specific plan display or LSP hint/example
+carina-plugin-bindings-aws-credentials/Cargo.toml | carina-plugin-bindings-aws-credentials | carina#4766 | aws world bindings and SDK aws feature
+carina-plugin-bindings-aws-credentials/src/lib.rs | aws-credentials|aws-credentials-client|carina-plugin-sdk-aws-credentials | carina#4766 | aws world bindings and SDK aws feature
+carina-plugin-bindings-aws/Cargo.toml | carina-plugin-bindings-aws|carina-plugin-bindings-aws-credentials | carina#4766 | aws world bindings and SDK aws feature
+carina-plugin-bindings-aws/src/lib.rs | aws-credentials|aws_credentials|carina-provider-aws|carina_plugin_bindings_aws_credentials | carina#4766 | aws world bindings and SDK aws feature
+carina-plugin-host/src/lib.rs | AwsCredentialError|AwsCredentialProvisioner|AwsCredentialSource|AwsCredentials | carina#4766 | host-side AWS credential resolution
+carina-plugin-host/src/wasm_factory.rs | AWS|AWS-kind|AWS_CREDENTIALS_INTERFACE|AWS_DEFAULT_REGION|AWS_ENDPOINT_URL|AWS_ENV_ALLOWLIST|AWS_REGION|Aws|AwsCredentialError|AwsCredentialProvisioner|AwsCredentialSource|AwsCredentials|AwsCredentialsImportMissing|AwsCredentialsRequired|add_aws_credentials_to_linker|aws|aws-credentials|aws\.provision|component_imports\.imports_aws_credentials|imports_aws_credentials | carina#4766 | host-side AWS credential resolution; Aws trust class and aws/awscc source matching
+carina-plugin-host/src/wasm_factory/guest.rs | AWS|Aws|AwsCredentialError|AwsCredentials|add_aws_credentials_to_linker|aws|aws_credentials|carina-provider-aws | carina#4766 | host-side AWS credential resolution; aws world bindings and SDK aws feature
+carina-plugin-host/src/wasm_factory/guest/diagnostic_imports.rs | AwsSession | carina#4766 | aws-session protected material
+carina-plugin-sdk/Cargo.toml | aws-smithy-runtime-api|aws-smithy-types|aws-types | carina#4768 | AWS SDK HTTP adapter; no child issue yet, moves to the providers in stage 3
+carina-plugin-sdk/Cargo.toml | aws|aws-credential-types|carina-plugin-bindings-aws|carina-plugin-bindings-aws-credentials | carina#4766 | aws world bindings and SDK aws feature
+carina-plugin-sdk/src/__private.rs | aws|carina_plugin_bindings_aws | carina#4766 | aws world bindings and SDK aws feature
+carina-plugin-sdk/src/aws_credentials.rs | AWS|AWS-kind|AwsCredentialError|AwsCredentials|aws_credentials|carina_plugin_bindings_aws_credentials | carina#4766 | aws world bindings and SDK aws feature
+carina-plugin-sdk/src/diagnostics/guest.rs | AwsSession | carina#4766 | aws-session protected material
+carina-plugin-sdk/src/lib.rs | aws|aws_credentials | carina#4766 | aws world bindings and SDK aws feature
+carina-plugin-sdk/src/protected_material.rs | AWS|AwsSessionFuture|AwsSessionMaterial|AwsSessionSource|aws | carina#4766 | aws-session protected material
+carina-plugin-sdk/src/protected_material/aws.rs | AWS|AwsSession|AwsSessionFuture|AwsSessionMaterial|AwsSessionSource|RegisteredAwsSession|aws_credential_types|register_aws_session | carina#4766 | aws-session protected material
+carina-plugin-sdk/src/wasi_http.rs | \.register_aws_session|AWS|AwsSdkParts|AwsSessionSource|RegisteredAwsCredentials|aws|aws_credential_types | carina#4766 | aws world bindings and SDK aws feature; aws-session protected material
+carina-plugin-sdk/src/wasi_http.rs | aws_smithy_runtime_api|aws_smithy_types|aws_types | carina#4768 | AWS SDK HTTP adapter; no child issue yet, moves to the providers in stage 3
+carina-plugin-sdk/src/wasi_http_body.rs | AWS|aws|aws_smithy_types | carina#4768 | AWS SDK HTTP adapter; no child issue yet, moves to the providers in stage 3
+carina-plugin-sdk/src/wasm_guest.rs | __CARINA_AWS_CREDENTIALS_IMPORT|__carina_keep_aws_credentials_import|aws|aws_credentials | carina#4766 | aws world bindings and SDK aws feature
+carina-plugin-wit/wit/diagnostics.wit | aws-session | carina-plugin-wit#47 | Remove aws-credentials interface, carina-provider-aws world, and aws-session material
+carina-plugin-wit/wit/world.wit | aws-credential-error|aws-credentials|carina-provider-aws | carina-plugin-wit#47 | Remove aws-credentials interface, carina-provider-aws world, and aws-session material
+carina-provider-protocol/src/diagnostics.rs | AwsSession | carina#4766 | aws-session protected material
+carina-provider-protocol/src/types.rs | Region | carina#4768 | reference templates fixed to partition/region/account; no child issue yet
+carina-provider-resolver/src/provider_resolver.rs | aws | carina#4768 | Provider-specific hints and examples; no child issue yet
+carina-provider-resolver/src/provider_trust.rs | Aws|AwsFamily|aws|awscc|carina-provider-aws|carina-provider-awscc|trusted_local_aws | carina#4766 | Aws trust class and aws/awscc source matching
+carina-provider-resolver/src/trusted_local.rs | aws|trusted_local_aws | carina#4766 | Aws trust class and aws/awscc source matching
+carina-state/Cargo.toml | aws-config|aws-sdk-s3 | permanent | S3 state backend
+carina-state/src/backend.rs | AWS|Aws|AwsError|aws_err_display|aws_message|aws_request_id|aws_sdk_s3|err\.aws_message|self\.aws_message|self\.aws_message\.is_some|with_aws_message | carina#4768 | S3 error variant lives in the shared backend module; no child issue yet
+carina-state/src/backends/mod.rs | aws | carina#4763 | state bucket bootstrap looks up a provider named aws
+carina-state/src/backends/s3.rs | AWS_REGION|Aws|AwsError|Region|aws_config|aws_sdk_s3 | permanent | S3 state backend
+carina-tui/src/ui/detail.rs | AWS | carina#4768 | Provider-specific hints and examples; no child issue yet

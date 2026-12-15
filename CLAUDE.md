@@ -477,6 +477,17 @@ touches aws" / "awscc looks unrelated" intuitions kept being wrong.
 Search both provider repos for the symbol or protocol surface you
 changed before declaring a PR complete.
 
+**Host code does not name providers** (carina#4768). `scripts/check-provider-boundaries.sh`
+scans the production code of every workspace crate except providers
+(`carina-provider-*` other than protocol and resolver) and the WIT for `aws`,
+`Aws`, `AWS`, `amazonaws` and `Region`. Test-only code (cfg-gated by `test`,
+`doctest`, `test-utils`, `test-shutdown`), comments and dev-dependencies are
+not scanned. Every existing hit is listed in
+`scripts/provider-boundary-allowlist.txt` with the issue that removes it; an
+entry that matches nothing fails the check, so the list only shrinks. Remove
+the entry in the PR that removes the code; never add one for new code. The S3
+state backend is the only permanent entry.
+
 ## DSL Parser
 
 The parser uses [pest](https://pest.rs/) grammar defined in `carina-core/src/parser/carina.pest`. Key constructs:
