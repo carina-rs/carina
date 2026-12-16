@@ -1,0 +1,6 @@
+let r = mock.test.value_kinds {
+  name = "value-kinds"
+  count = 42
+  enabled = true
+  ratio = 1.25
+}

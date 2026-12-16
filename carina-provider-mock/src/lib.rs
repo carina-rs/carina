@@ -35,6 +35,7 @@ pub use behavior::*;
 pub use scope::MockScope;
 
 pub const BUILTIN_PROVIDER_NAME: &str = "mock";
+pub const VALUE_KINDS_DEFAULT: &str = "schema-default";
 const WRITE_ONLY_PASSWORD_ATTRIBUTE: &str = "password";
 const NESTED_WRITE_ONLY_ATTRIBUTE: &str = "oidc_config";
 const NESTED_WRITE_ONLY_FIELD: &str = "client_secret";
@@ -469,6 +470,54 @@ pub fn builtin_schemas() -> Vec<ValidatedResourceSchema> {
         .collect()
 }
 
+/// Portable export-value fixture exposed by the WASM mock for older CLIs.
+pub fn value_kinds_schema() -> ResourceSchema {
+    ResourceSchema::new("test.value_kinds")
+        .attribute(
+            AttributeSchema::required("name", AttributeType::string())
+                .create_only()
+                .build(),
+        )
+        .attribute(AttributeSchema::optional("count", AttributeType::int()).build())
+        .attribute(AttributeSchema::optional("enabled", AttributeType::bool()).build())
+        .attribute(AttributeSchema::optional("ratio", AttributeType::float()).build())
+        .attribute(
+            AttributeSchema::optional(
+                "mode",
+                AttributeType::enum_with_base(
+                    carina_core::schema::TypeIdentity::new(
+                        Some("mock"),
+                        ["test", "value_kinds"],
+                        "Mode",
+                    ),
+                    AttributeType::refined_string(
+                        None,
+                        Some(carina_core::schema::PatternSpec::new(
+                            "read-(only|write)",
+                            carina_core::schema::PatternMatch::Full,
+                        )),
+                        None,
+                        None,
+                    ),
+                    None,
+                    Vec::new(),
+                    None,
+                    Some(carina_core::schema::DslTransform::HyphenToUnderscore),
+                ),
+            )
+            .build(),
+        )
+        .attribute(
+            AttributeSchema::optional("defaulted", AttributeType::string())
+                .with_default(Value::Concrete(ConcreteValue::String(
+                    VALUE_KINDS_DEFAULT.into(),
+                )))
+                .build(),
+        )
+        .attribute(AttributeSchema::optional("normalized", AttributeType::string()).build())
+        .with_unique_name_attribute("name")
+}
+
 /// Both modes deliberately share the same unanchored source for transport/e2e tests.
 pub fn pattern_mode_schema() -> ResourceSchema {
     use carina_core::schema::{PatternMatch, PatternReason, PatternSpec};
@@ -741,6 +790,7 @@ pub fn generated_attribute(
             .or(identity)
             .map(|identity| ("identifier", format!("{identity}-id"))),
         "route53.HostedZone" => identity.map(|identity| ("id", format!("{identity}-id"))),
+        "test.value_kinds" => Some(("defaulted", VALUE_KINDS_DEFAULT.to_owned())),
         _ => None,
     }
 }

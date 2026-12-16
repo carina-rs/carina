@@ -59,7 +59,7 @@ use crate::commands::shared::lock_heartbeat::{StateLock, StateLockMode, StateLoc
 use crate::commands::shared::progress::{
     ProgressBackend, ProgressSink, RefreshPhase, emit_newline_on_interrupt,
 };
-use crate::commands::shared::state_writeback::SkippedExports;
+use crate::commands::shared::state_writeback::{NoProviderWrites, SkippedExports};
 use crate::commands::state_output::{StateShowCurrentKind, StateShowDocument, StateShowResource};
 use crate::cursor::CursorReveal;
 use crate::error::AppError;
@@ -1610,6 +1610,11 @@ pub async fn run_state_refresh(
     release_result
 }
 
+/// State available to exports only after the read-only refresh path completes.
+pub(super) struct RefreshedState<'a> {
+    state: &'a StateFile,
+}
+
 pub(crate) async fn run_state_refresh_locked(
     validated_config: impl Into<crate::wiring::ValidatedStateRefresh>,
     backend: &dyn StateBackend,
@@ -2060,6 +2065,7 @@ pub(crate) async fn run_state_refresh_locked(
 
     // Re-resolve exports using refreshed state
     let skipped_exports = if !parsed.export_params.is_empty() {
+        let refreshed_state = RefreshedState { state: &state };
         let wait_aliases: Vec<carina_core::binding_index::WaitAliasSpec> = parsed
             .wait_bindings
             .iter()
@@ -2070,10 +2076,16 @@ pub(crate) async fn run_state_refresh_locked(
         // `ResourceRef` snapshots that post-apply export resolution
         // re-resolution needs (#3169 / #3177).
         let post_apply_states =
-            crate::commands::shared::state_writeback::PostApplyStates::from_current_and_state(
+            crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
+                NoProviderWrites::from_state_refresh(&refreshed_state),
+                &sorted_resources
+                    .iter()
+                    .cloned()
+                    .map(carina_core::resource::Resource::into_value_snapshot)
+                    .collect::<Vec<_>>(),
                 &managed_current,
                 &data_source_values,
-                &state,
+                refreshed_state.state,
             );
         let plan_input_current = carina_core::resource::into_plan_input_current_map(
             managed_current.clone(),
@@ -2111,7 +2123,6 @@ pub(crate) async fn run_state_refresh_locked(
         let values = crate::commands::shared::state_writeback::resolve_export_values_post_apply(
             crate::commands::shared::state_writeback::ResolveExportValuesPostApplyInput {
                 export_params: &checked_exports,
-                sorted_resources: &sorted_resources,
                 pre_resolve_compositions: &parsed.compositions,
                 post_apply_states: &post_apply_states,
                 remote_bindings: provider_inputs.remote_bindings(),

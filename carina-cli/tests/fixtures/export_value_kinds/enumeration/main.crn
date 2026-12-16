@@ -1,0 +1,4 @@
+let r = mock.test.value_kinds {
+  name = "enum-value"
+  mode = mock.test.value_kinds.Mode.read_only
+}

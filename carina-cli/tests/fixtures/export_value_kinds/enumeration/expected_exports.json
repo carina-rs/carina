@@ -1,0 +1,15 @@
+{
+    "value": {
+      "$enum": {
+        "api_value": "read-only",
+        "identity": {
+          "kind": "Mode",
+          "provider": "mock",
+          "segments": [
+            "test",
+            "value_kinds"
+          ]
+        }
+      }
+    }
+  }

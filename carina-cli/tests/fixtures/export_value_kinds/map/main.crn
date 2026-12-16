@@ -1,0 +1,4 @@
+let r = mock.test.resource {
+  name = "map"
+  tags = { zebra = "last", alpha = "first" }
+}
