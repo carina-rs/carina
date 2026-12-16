@@ -381,6 +381,53 @@ pub(super) fn coalesce_operator_offset(source: &str) -> usize {
 mod tests {
     use super::*;
 
+    /// CARINA_GRAMMAR_INPUTS: newline-separated file paths; CARINA_GRAMMAR_OUTPUT: new directory.
+    #[test]
+    #[ignore = "manual grammar/formatter corpus measurement"]
+    fn measure_grammar_corpus() -> Result<(), Box<dyn std::error::Error>> {
+        use std::fmt::Write as _;
+        use std::{env, fs, path::PathBuf};
+
+        fn dump(pair: pest::iterators::Pair<'_, Rule>, depth: usize, output: &mut String) {
+            let span = pair.as_span();
+            writeln!(
+                output,
+                "{}{:?} {}..{}",
+                "  ".repeat(depth),
+                pair.as_rule(),
+                span.start(),
+                span.end()
+            )
+            .unwrap();
+            for child in pair.into_inner() {
+                dump(child, depth + 1, output);
+            }
+        }
+
+        let inputs = fs::read_to_string(env::var("CARINA_GRAMMAR_INPUTS")?)?;
+        let output_dir = PathBuf::from(env::var("CARINA_GRAMMAR_OUTPUT")?);
+        fs::create_dir(&output_dir)?;
+        fs::write(output_dir.join("inputs.txt"), &inputs)?;
+        for (index, path) in inputs.lines().enumerate() {
+            let source = fs::read_to_string(path)?;
+            let tree = match CarinaParser::parse(Rule::file, &source) {
+                Ok(pairs) => {
+                    let mut output = String::new();
+                    for pair in pairs {
+                        dump(pair, 0, &mut output);
+                    }
+                    output
+                }
+                Err(error) => format!("ERROR: {error}\n"),
+            };
+            let formatted = crate::formatter::format(&source, &Default::default())
+                .unwrap_or_else(|error| format!("ERROR: {error}\n"));
+            fs::write(output_dir.join(format!("{index:04}.tree.txt")), tree)?;
+            fs::write(output_dir.join(format!("{index:04}.fmt.txt")), formatted)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn misplaced_require_reports_keyword_range() {
         for (source, line, column) in [
