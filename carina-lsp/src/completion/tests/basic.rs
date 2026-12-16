@@ -930,8 +930,145 @@ fn provider_source_completion_advertises_registry_and_github_forms() {
 
     assert_eq!(
         source.detail.as_deref(),
-        Some("Provider source (e.g., carina-rs/aws; alternatively github.com/owner/repo)")
+        Some("Provider source (e.g., carina-rs/<name>; alternatively github.com/owner/repo)")
     );
+}
+
+fn display_hint_provider() -> CompletionProvider {
+    let regions = [
+        ("acme.Location.us_central1", "Iowa"),
+        ("acme.geography.Area.eu_west1", "Belgium"),
+        ("acme2.Location.ca_central1", "Montreal"),
+        ("aws.Region.ap_northeast_1", "Asia Pacific (Tokyo)"),
+        ("awscc.Region.ap_northeast_1", "Asia Pacific (Tokyo)"),
+    ]
+    .into_iter()
+    .map(|(value, description)| CompletionValue {
+        value: value.into(),
+        description: description.into(),
+    })
+    .collect();
+    CompletionProvider::new(
+        Arc::new(SchemaRegistry::new()),
+        ["acme", "acme2", "aws", "awscc"].map(String::from).to_vec(),
+        regions,
+        vec![],
+    )
+}
+
+#[test]
+fn issue4765_region_completions_follow_provider_data() {
+    let provider = display_hint_provider();
+    for (name, expected) in [
+        (
+            "acme",
+            vec!["acme.Location.us_central1", "acme.geography.Area.eu_west1"],
+        ),
+        ("aws", vec!["aws.Region.ap_northeast_1"]),
+        ("awscc", vec!["awscc.Region.ap_northeast_1"]),
+    ] {
+        let source = format!("provider {name} {{\n  region = ");
+        let position = crate::position::byte_offset_to_position(&source, source.len()).unwrap();
+        let items = provider.complete_for_test(&create_document(&source), position, None);
+        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, expected, "provider {name}");
+    }
+}
+
+#[test]
+fn issue4765_region_context_uses_supplied_markers() {
+    let provider = display_hint_provider();
+    for (marker, name) in [
+        ("acme.Location", "acme"),
+        ("acme.Location.", "acme"),
+        ("acme.Location.us_", "acme"),
+        ("acme.geography.Area.", "acme"),
+        ("aws.Region.", "aws"),
+        ("awscc.Region", "awscc"),
+    ] {
+        let source = format!("let location = {marker}");
+        let position = crate::position::byte_offset_to_position(&source, source.len()).unwrap();
+        let context = provider.get_completion_context(&source, position);
+        assert!(
+            matches!(&context, CompletionContext::AfterProviderRegion { provider_name, .. } if provider_name == name),
+            "{source}: {context:?}"
+        );
+    }
+    let source = "let location = acme.Region.";
+    assert!(
+        !matches!(
+            provider.get_completion_context(source, Position::new(0, source.len() as u32)),
+            CompletionContext::AfterProviderRegion { .. }
+        ),
+        "a marker absent from the supplied values must not trigger region completion"
+    );
+}
+
+#[test]
+fn issue4765_region_completions_filter_typed_marker() {
+    let provider = display_hint_provider();
+    for (marker, expected, description) in [
+        ("acme.Location", "acme.Location.us_central1", "Iowa"),
+        ("acme.Location.", "acme.Location.us_central1", "Iowa"),
+        ("acme.Location.us_", "acme.Location.us_central1", "Iowa"),
+        (
+            "acme.geography.Area.",
+            "acme.geography.Area.eu_west1",
+            "Belgium",
+        ),
+        (
+            "aws.Region.",
+            "aws.Region.ap_northeast_1",
+            "Asia Pacific (Tokyo)",
+        ),
+        (
+            "awscc.Region",
+            "awscc.Region.ap_northeast_1",
+            "Asia Pacific (Tokyo)",
+        ),
+    ] {
+        let source = format!("let location = {marker}");
+        let position = crate::position::byte_offset_to_position(&source, source.len()).unwrap();
+        let items = provider.complete_for_test(&create_document(&source), position, None);
+        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, [expected], "{source}");
+        assert_eq!(items[0].insert_text.as_deref(), Some(expected));
+        assert_eq!(items[0].detail.as_deref(), Some(description));
+        assert_eq!(items[0].kind, Some(CompletionItemKind::ENUM_MEMBER));
+    }
+}
+
+#[test]
+fn issue4765_availability_zones_use_provider_and_last_segment() {
+    let provider = display_hint_provider();
+    let identity =
+        carina_core::schema::TypeIdentity::new(Some("acme"), ["AvailabilityZone"], "ZoneName");
+    let items = provider.availability_zone_completions(&identity);
+    assert_eq!(items.len(), 8, "{items:?}");
+    for (code, name) in [("us_central1", "Iowa"), ("eu_west1", "Belgium")] {
+        for letter in ['a', 'b', 'c', 'd'] {
+            let label = format!("acme.AvailabilityZone.ZoneName.{code}{letter}");
+            let item = find_completion(&items, &label);
+            assert_eq!(item.insert_text.as_deref(), Some(label.as_str()));
+            assert_eq!(
+                item.detail.as_deref(),
+                Some(format!("{name} Zone {letter}").as_str())
+            );
+        }
+    }
+}
+
+#[test]
+fn issue4765_availability_zones_without_provider_use_all_values() {
+    let provider = display_hint_provider();
+    let identity =
+        carina_core::schema::TypeIdentity::new(None::<&str>, ["AvailabilityZone"], "ZoneName");
+    let items = provider.availability_zone_completions(&identity);
+    assert_eq!(items.len(), 16, "{items:?}");
+    for code in ["us_central1", "eu_west1", "ca_central1", "ap_northeast_1"] {
+        let label = format!("AvailabilityZone.ZoneName.{code}a");
+        find_completion(&items, &label);
+    }
 }
 
 #[test]
@@ -2313,9 +2450,7 @@ inner {
 /// `arn:partition:service:region:account:resource` snippet — its
 /// shape is too loose to satisfy the type's constraints, and a
 /// properly-typed binding ref (offered separately via the
-/// `<binding>.<field>` path) is the right candidate. The generic
-/// snippet stays available for the bare `Arn` type. See #2621
-/// (post-#2621-mvp tightening).
+/// `<binding>.<field>` path) is the right candidate.
 #[test]
 fn module_call_value_completion_specific_arn_type_skips_generic_snippet() {
     use std::fs;

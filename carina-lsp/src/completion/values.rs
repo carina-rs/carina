@@ -1086,22 +1086,6 @@ impl CompletionProvider {
                     },
                 ..
             } if id.kind == "Ipv6Cidr" => self.ipv6_cidr_completions(),
-            // Generic ARN snippet only for the bare `Arn` type. Specific
-            // ARN families (`IamRoleArn`, `IamPolicyArn`,
-            // `IamOidcProviderArn`, `KmsKeyArn`, …) already have shape
-            // constraints that the generic `arn:partition:service:…`
-            // template can't satisfy — surfacing it for those types is
-            // pure noise next to a properly-typed binding ref. Per-
-            // family snippets can be added as additional arms later if
-            // the per-type formats are useful enough to justify the
-            // surface. See #2621.
-            Shape::String {
-                identity_layer:
-                    carina_core::schema::StringIdentityParts {
-                        identity: Some(id), ..
-                    },
-                ..
-            } if id.kind == "Arn" => self.arn_completions(),
             // AvailabilityZone is split into two distinct types post-S2.5:
             // `aws.AvailabilityZone.ZoneName` and `aws.AvailabilityZone.ZoneId`.
             // The `kind` axis is `"ZoneName"` / `"ZoneId"`; `"AvailabilityZone"`
@@ -1393,7 +1377,7 @@ impl CompletionProvider {
                 label: "source".to_string(),
                 kind: Some(CompletionItemKind::PROPERTY),
                 detail: Some(
-                    "Provider source (e.g., carina-rs/aws; alternatively github.com/owner/repo)"
+                    "Provider source (e.g., carina-rs/<name>; alternatively github.com/owner/repo)"
                         .to_string(),
                 ),
                 insert_text: Some("source = \"$0\"".to_string()),
@@ -2120,11 +2104,13 @@ impl CompletionProvider {
     pub(super) fn region_completions_for_provider(
         &self,
         provider_name: &str,
+        region_prefix: Option<&str>,
     ) -> Vec<CompletionItem> {
-        let prefix = format!("{}.Region.", provider_name);
+        let provider_prefix = format!("{provider_name}.");
+        let prefix = region_prefix.unwrap_or(&provider_prefix);
         self.region_completions_data
             .iter()
-            .filter(|c| c.value.starts_with(&prefix))
+            .filter(|c| c.value.starts_with(prefix))
             .map(|c| CompletionItem {
                 label: c.value.clone(),
                 kind: Some(CompletionItemKind::ENUM_MEMBER),
@@ -2177,19 +2163,6 @@ impl CompletionProvider {
                 ..Default::default()
             })
             .collect()
-    }
-
-    pub(super) fn arn_completions(&self) -> Vec<CompletionItem> {
-        vec![CompletionItem {
-            label: "'arn:aws:...'".to_string(),
-            kind: Some(CompletionItemKind::VALUE),
-            insert_text: Some(
-                "'arn:aws:${1:service}:${2:region}:${3:account}:${4:resource}'".to_string(),
-            ),
-            insert_text_format: Some(InsertTextFormat::SNIPPET),
-            detail: Some("ARN format: Arn:partition:service:region:account:resource".to_string()),
-            ..Default::default()
-        }]
     }
 
     pub(super) fn ref_type_completions(
@@ -2321,21 +2294,19 @@ impl CompletionProvider {
         &self,
         identity: &TypeIdentity,
     ) -> Vec<CompletionItem> {
-        // Region prefix is derived from the same provider axis as the
-        // sink identity, so the AZ candidates align with the regions the
-        // provider actually exposes. A bare (provider: None) AZ identity
-        // — should one ever appear — falls back to the unqualified
-        // `Region.` prefix.
-        let region_prefix = match identity.provider.as_deref() {
-            Some(p) => format!("{}.Region.", p),
-            None => "Region.".to_string(),
-        };
+        // Match the provider's first dotted segment; an identity without a
+        // provider uses all supplied region values, regardless of their markers.
+        let provider_prefix = identity.provider.as_ref().map(|p| format!("{p}."));
         let region_names: std::collections::HashMap<String, String> = self
             .region_completions_data
             .iter()
-            .filter(|c| c.value.starts_with(&region_prefix))
+            .filter(|c| {
+                provider_prefix
+                    .as_deref()
+                    .is_none_or(|prefix| c.value.starts_with(prefix))
+            })
             .filter_map(|c| {
-                let region_code = c.value.strip_prefix(&region_prefix)?;
+                let region_code = c.value.rsplit('.').next()?;
                 // Extract short name from description like "Asia Pacific (Tokyo)" -> "Tokyo"
                 let short_name = c
                     .description

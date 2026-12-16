@@ -6,7 +6,6 @@
   "patterns": [
     { "include": "#comments" },
     { "include": "#keywords" },
-    { "include": "#regions" },
     { "include": "#resource-types" },
     { "include": "#types" },
     { "include": "#strings" },
@@ -79,15 +78,7 @@
       "patterns": [
         {
           "name": "support.class.carina",
-          "match": "\\b(aws|awscc|gcp|azure)\\.[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)*\\b"
-        }
-      ]
-    },
-    "regions": {
-      "patterns": [
-        {
-          "name": "constant.other.region.carina",
-          "match": "\\baws\\.Region\\.[a-z][a-z0-9_]*\\b"
+          "match": "\\b[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*\\.[A-Z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)*\\b"
         }
       ]
     },

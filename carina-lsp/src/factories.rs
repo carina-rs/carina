@@ -20,7 +20,7 @@ impl std::fmt::Display for InstallRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             InstallRejection::MissingSource => f.write_str(
-                "no source configured. Add `source = 'carina-rs/aws'` for a registry provider, or `source = 'github.com/owner/repo'` for a direct GitHub source.",
+                "no source configured. Add `source = 'carina-rs/<name>'` for a registry provider, or `source = 'github.com/owner/repo'` for a direct GitHub source.",
             ),
             InstallRejection::ResolutionFailed { message } => f.write_str(message),
         }
@@ -384,7 +384,7 @@ mod tests {
 
         assert_eq!(
             rendered,
-            "no source configured. Add `source = 'carina-rs/aws'` for a registry provider, or `source = 'github.com/owner/repo'` for a direct GitHub source."
+            "no source configured. Add `source = 'carina-rs/<name>'` for a registry provider, or `source = 'github.com/owner/repo'` for a direct GitHub source."
         );
     }
 
