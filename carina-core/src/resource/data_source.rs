@@ -18,7 +18,7 @@ use super::{
     AbsoluteBindingAddress, BindingAddress, DependencyRoute, Directives, ModuleSource,
     NoPlaceholder, ParserPlaceholder, PersistedDestroyDependencies, ProviderModuleSource,
     RelativeBindingName, ResolvedDependencies, ResolvedDependencyReads, ResolvedResourceId,
-    ResourceId, ResourceIdentity, ResourceIdentityState, SavedModuleSource,
+    ResourceId, ResourceIdentity, ResourceIdentityState, SameContent, SavedModuleSource,
     UnexpandedDependencyFields, Value, ValueKind,
 };
 
@@ -92,6 +92,46 @@ pub struct DataSource<
     /// Parser-owned declaration provenance; absent on programmatic/state nodes.
     #[serde(skip)]
     pub declaration: crate::parser::DeclarationProvenance,
+}
+
+impl<S: PartialEq, P: ValueKind + Eq, B: BindingAddress, D: PartialEq> SameContent
+    for DataSource<S, P, B, D>
+where
+    Directives<B, P>: SameContent,
+{
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            attributes: left_attributes,
+            authored_slots: left_authored_slots,
+            directives: left_directives,
+            binding: left_binding,
+            dependencies: left_dependencies,
+            module_source: left_module_source,
+            quoted_string_attrs: left_quoted_string_attrs,
+            declaration: left_declaration,
+        } = self;
+        let Self {
+            id: right_id,
+            attributes: right_attributes,
+            authored_slots: right_authored_slots,
+            directives: right_directives,
+            binding: right_binding,
+            dependencies: right_dependencies,
+            module_source: right_module_source,
+            quoted_string_attrs: right_quoted_string_attrs,
+            declaration: right_declaration,
+        } = other;
+        left_id == right_id
+            && left_attributes.same_content(right_attributes)
+            && left_authored_slots == right_authored_slots
+            && left_directives.same_content(right_directives)
+            && left_binding == right_binding
+            && left_dependencies == right_dependencies
+            && left_module_source == right_module_source
+            && left_quoted_string_attrs == right_quoted_string_attrs
+            && left_declaration == right_declaration
+    }
 }
 
 impl<S: PartialEq, B: BindingAddress, D: PartialEq> crate::resource::DifferEq

@@ -344,6 +344,27 @@ pub struct DirectiveExpr<B: BindingAddress = RelativeBindingName> {
     origin: ArgumentValueOrigin,
 }
 
+impl<B: BindingAddress> SameContent for DirectiveExpr<B> {
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            value: left_value,
+            source: left_source,
+            argument_sources: left_argument_sources,
+            origin: left_origin,
+        } = self;
+        let Self {
+            value: right_value,
+            source: right_source,
+            argument_sources: right_argument_sources,
+            origin: right_origin,
+        } = other;
+        left_value.same_content(right_value)
+            && left_source == right_source
+            && left_argument_sources == right_argument_sources
+            && left_origin == right_origin
+    }
+}
+
 impl<B: BindingAddress> crate::resource::DifferEq for DirectiveExpr<B> {
     fn differ_eq(&self, other: &Self) -> bool {
         let Self {

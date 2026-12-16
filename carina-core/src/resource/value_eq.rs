@@ -388,6 +388,9 @@ impl<T: DifferEq + ?Sized> DifferEq for std::sync::Arc<T> {
 }
 
 #[cfg(test)]
+mod parser_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{DifferEq, SameContent};
     use crate::resource::{

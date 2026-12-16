@@ -8248,6 +8248,37 @@ pub struct Directives<B: BindingAddress = AbsoluteBindingAddress, P: ValueKind =
     pub provider_instance: Option<String>,
 }
 
+impl<P: ValueKind + Eq, B: BindingAddress> SameContent for Directives<B, P>
+where
+    P::DirectiveBool<B>: SameContent,
+    P::DirectivePreventDestroy<B>: SameContent,
+{
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            force_delete: left_force_delete,
+            create_before_destroy: left_create_before_destroy,
+            prevent_destroy: left_prevent_destroy,
+            depends_on_diagnostic_sources: left_depends_on_diagnostic_sources,
+            ignore_changes: left_ignore_changes,
+            provider_instance: left_provider_instance,
+        } = self;
+        let Self {
+            force_delete: right_force_delete,
+            create_before_destroy: right_create_before_destroy,
+            prevent_destroy: right_prevent_destroy,
+            depends_on_diagnostic_sources: right_depends_on_diagnostic_sources,
+            ignore_changes: right_ignore_changes,
+            provider_instance: right_provider_instance,
+        } = other;
+        left_force_delete.same_content(right_force_delete)
+            && left_create_before_destroy.same_content(right_create_before_destroy)
+            && left_prevent_destroy.same_content(right_prevent_destroy)
+            && left_depends_on_diagnostic_sources == right_depends_on_diagnostic_sources
+            && left_ignore_changes == right_ignore_changes
+            && left_provider_instance == right_provider_instance
+    }
+}
+
 impl<B: BindingAddress> crate::resource::DifferEq for Directives<B, ParserPlaceholder> {
     fn differ_eq(&self, other: &Self) -> bool {
         let Self {
@@ -9229,6 +9260,58 @@ pub struct Resource<
     /// Parser-owned declaration provenance; absent on programmatic/state nodes.
     #[serde(skip)]
     pub declaration: crate::parser::DeclarationProvenance,
+}
+
+impl<S: PartialEq, P: ValueKind + Eq, B: BindingAddress, D: PartialEq> SameContent
+    for Resource<S, P, B, D>
+where
+    Directives<B, P>: SameContent,
+{
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            attributes: left_attributes,
+            authored_slots: left_authored_slots,
+            directives: left_directives,
+            resolved_ignore_changes: left_resolved_ignore_changes,
+            prefixes: left_prefixes,
+            binding: left_binding,
+            dependencies: left_dependencies,
+            module_source: left_module_source,
+            default_tag_keys: left_default_tag_keys,
+            loop_provenance: left_loop_provenance,
+            quoted_string_attrs: left_quoted_string_attrs,
+            declaration: left_declaration,
+        } = self;
+        let Self {
+            id: right_id,
+            attributes: right_attributes,
+            authored_slots: right_authored_slots,
+            directives: right_directives,
+            resolved_ignore_changes: right_resolved_ignore_changes,
+            prefixes: right_prefixes,
+            binding: right_binding,
+            dependencies: right_dependencies,
+            module_source: right_module_source,
+            default_tag_keys: right_default_tag_keys,
+            loop_provenance: right_loop_provenance,
+            quoted_string_attrs: right_quoted_string_attrs,
+            declaration: right_declaration,
+        } = other;
+        left_id == right_id
+            && left_attributes.same_content(right_attributes)
+            && left_authored_slots == right_authored_slots
+            && left_directives.same_content(right_directives)
+            && left_resolved_ignore_changes == right_resolved_ignore_changes
+            && left_prefixes == right_prefixes
+            && left_binding == right_binding
+            && left_dependencies == right_dependencies
+            && left_module_source == right_module_source
+            && left_default_tag_keys == right_default_tag_keys
+            && left_loop_provenance == right_loop_provenance
+            && left_quoted_string_attrs == right_quoted_string_attrs
+            && left_declaration == right_declaration
+    }
 }
 
 impl<S: PartialEq, B: BindingAddress, D: PartialEq> crate::resource::DifferEq

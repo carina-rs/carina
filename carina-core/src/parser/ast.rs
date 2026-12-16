@@ -2815,6 +2815,147 @@ pub enum ValidateExpr<P: ValueKind = NoPlaceholder, B: BindingAddress = Absolute
     Null,
 }
 
+impl<P: ValueKind + Eq, B: BindingAddress> SameContent for ValidateExpr<P, B> {
+    fn same_content(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bool(left_value), Self::Bool(right_value)) => left_value == right_value,
+            (Self::Int(left_value), Self::Int(right_value)) => left_value == right_value,
+            (Self::Float(left_value), Self::Float(right_value)) => left_value == right_value,
+            (Self::Duration(left_value), Self::Duration(right_value)) => left_value == right_value,
+            (Self::String(left_value), Self::String(right_value)) => left_value == right_value,
+            (Self::Var(left_name), Self::Var(right_name)) => left_name == right_name,
+            (
+                Self::Access {
+                    argument: left_argument,
+                    path: left_path,
+                },
+                Self::Access {
+                    argument: right_argument,
+                    path: right_path,
+                },
+            ) => left_argument == right_argument && left_path == right_path,
+            (
+                Self::BoundArgument {
+                    argument: left_argument,
+                    operand: left_operand,
+                    value: left_value,
+                },
+                Self::BoundArgument {
+                    argument: right_argument,
+                    operand: right_operand,
+                    value: right_value,
+                },
+            ) => {
+                left_argument == right_argument
+                    && left_operand == right_operand
+                    && left_value.same_content(right_value)
+            }
+            (
+                Self::IntegerArithmetic {
+                    lhs: left_lhs,
+                    op: left_op,
+                    rhs: left_rhs,
+                    operator_span: left_operator_span,
+                },
+                Self::IntegerArithmetic {
+                    lhs: right_lhs,
+                    op: right_op,
+                    rhs: right_rhs,
+                    operator_span: right_operator_span,
+                },
+            ) => {
+                left_lhs.same_content(right_lhs)
+                    && left_op == right_op
+                    && left_rhs.same_content(right_rhs)
+                    && left_operator_span == right_operator_span
+            }
+            (
+                Self::Compare {
+                    lhs: left_lhs,
+                    op: left_op,
+                    rhs: left_rhs,
+                },
+                Self::Compare {
+                    lhs: right_lhs,
+                    op: right_op,
+                    rhs: right_rhs,
+                },
+            ) => {
+                left_lhs.same_content(right_lhs)
+                    && left_op == right_op
+                    && left_rhs.same_content(right_rhs)
+            }
+            (Self::And(left_lhs, left_rhs), Self::And(right_lhs, right_rhs)) => {
+                left_lhs.same_content(right_lhs) && left_rhs.same_content(right_rhs)
+            }
+            (Self::Or(left_lhs, left_rhs), Self::Or(right_lhs, right_rhs)) => {
+                left_lhs.same_content(right_lhs) && left_rhs.same_content(right_rhs)
+            }
+            (Self::Not(left_value), Self::Not(right_value)) => left_value.same_content(right_value),
+            (
+                Self::FunctionCall {
+                    name: left_name,
+                    args: left_args,
+                },
+                Self::FunctionCall {
+                    name: right_name,
+                    args: right_args,
+                },
+            ) => left_name == right_name && left_args.same_content(right_args),
+            (Self::Null, Self::Null) => true,
+            (Self::Bool(_left_value), _right) => false,
+            (Self::Int(_left_value), _right) => false,
+            (Self::Float(_left_value), _right) => false,
+            (Self::Duration(_left_value), _right) => false,
+            (Self::String(_left_value), _right) => false,
+            (Self::Var(_left_name), _right) => false,
+            (
+                Self::Access {
+                    argument: _left_argument,
+                    path: _left_path,
+                },
+                _right,
+            ) => false,
+            (
+                Self::BoundArgument {
+                    argument: _left_argument,
+                    operand: _left_operand,
+                    value: _left_value,
+                },
+                _right,
+            ) => false,
+            (
+                Self::IntegerArithmetic {
+                    lhs: _left_lhs,
+                    op: _left_op,
+                    rhs: _left_rhs,
+                    operator_span: _left_operator_span,
+                },
+                _right,
+            ) => false,
+            (
+                Self::Compare {
+                    lhs: _left_lhs,
+                    op: _left_op,
+                    rhs: _left_rhs,
+                },
+                _right,
+            ) => false,
+            (Self::And(_left_lhs, _left_rhs), _right) => false,
+            (Self::Or(_left_lhs, _left_rhs), _right) => false,
+            (Self::Not(_left_value), _right) => false,
+            (
+                Self::FunctionCall {
+                    name: _left_name,
+                    args: _left_args,
+                },
+                _right,
+            ) => false,
+            (Self::Null, _right) => false,
+        }
+    }
+}
+
 impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for ValidateExpr<P, B> {
     fn differ_eq(&self, other: &Self) -> bool {
         let variant = |value: &Self| match value {
@@ -3304,6 +3445,19 @@ pub enum BoundaryExpression<
     Handle(UnexpandedResourceHandle<B>),
 }
 
+impl<P: ValueKind + Eq, B: BindingAddress> SameContent for BoundaryExpression<P, B> {
+    fn same_content(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Value(left_value), Self::Value(right_value)) => {
+                left_value.same_content(right_value)
+            }
+            (Self::Handle(left_handle), Self::Handle(right_handle)) => left_handle == right_handle,
+            (Self::Value(_left_value), _right) => false,
+            (Self::Handle(_left_handle), _right) => false,
+        }
+    }
+}
+
 impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for BoundaryExpression<P, B> {
     fn differ_eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -3529,6 +3683,27 @@ pub struct ParsedExportParam<
     pub static_type: Option<TypeExpr>,
     pub value: Option<BoundaryExpression<P, B>>,
     source: DeclarationSource,
+}
+
+impl<P: ValueKind + Eq, B: BindingAddress> SameContent for ParsedExportParam<P, B> {
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            name: left_name,
+            static_type: left_static_type,
+            value: left_value,
+            // Source locations and judgement metadata were excluded by PartialEq.
+            source: _left_source,
+        } = self;
+        let Self {
+            name: right_name,
+            static_type: right_static_type,
+            value: right_value,
+            source: _right_source,
+        } = other;
+        left_name == right_name
+            && left_static_type == right_static_type
+            && left_value.same_content(right_value)
+    }
 }
 
 impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for ParsedExportParam<P, B> {
@@ -4058,6 +4233,55 @@ pub enum StateBlock<P: ValueKind = NoPlaceholder, B: BindingAddress = AbsoluteBi
         /// Same-type source and destination addresses.
         addresses: MovedAddresses,
     },
+}
+
+impl<P: ValueKind + Eq, B: BindingAddress> SameContent for StateBlock<P, B> {
+    fn same_content(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Import {
+                    to: left_to,
+                    to_span: left_to_span,
+                    id: left_id,
+                },
+                Self::Import {
+                    to: right_to,
+                    to_span: right_to_span,
+                    id: right_id,
+                },
+            ) => {
+                left_to == right_to
+                    && left_to_span == right_to_span
+                    && left_id.same_content(right_id)
+            }
+            (Self::Removed { from: left_from }, Self::Removed { from: right_from }) => {
+                left_from == right_from
+            }
+            (
+                Self::Moved {
+                    addresses: left_addresses,
+                },
+                Self::Moved {
+                    addresses: right_addresses,
+                },
+            ) => left_addresses == right_addresses,
+            (
+                Self::Import {
+                    to: _left_to,
+                    to_span: _left_to_span,
+                    id: _left_id,
+                },
+                _right,
+            ) => false,
+            (Self::Removed { from: _left_from }, _right) => false,
+            (
+                Self::Moved {
+                    addresses: _left_addresses,
+                },
+                _right,
+            ) => false,
+        }
+    }
 }
 
 impl<B: BindingAddress> StateBlock<ParserPlaceholder, B> {
