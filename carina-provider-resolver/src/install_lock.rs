@@ -9,7 +9,10 @@ use carina_core::paths::{DisplayPath, ResolvedPath};
 use crate::provider_resolver::{
     LockEntry, LockFile, LockFileError, RegistrySequenceNotice, WasmArtifactPath,
 };
-use crate::verified_artifact::{VerifiedArtifact, VerifiedArtifactError, publish_cached};
+use crate::user_trust::CacheReusePermit;
+use crate::verified_artifact::{
+    VerifiedArtifact, VerifiedArtifactError, publish_cached, require_cache_reuse_permit,
+};
 
 #[cfg(test)]
 thread_local! {
@@ -322,12 +325,14 @@ pub(crate) fn install_project_artifact_atomically(
 }
 
 pub(crate) fn install_project_artifact_from_global_cache<R>(
+    permit: &CacheReusePermit,
     install_lock: &ProviderInstallLock,
     source: &ResolvedPath,
     destination: &WasmArtifactPath,
     lock_entry: &LockEntry<R>,
     provider_name: &str,
 ) -> Result<VerifiedArtifact, VerifiedArtifactError> {
+    require_cache_reuse_permit(permit, lock_entry)?;
     let staged = StagedArtifact::from_source_for_project(install_lock, source, destination)
         .map_err(|error| {
             VerifiedArtifactError::Other(format!("Failed to link/copy from global cache: {error}"))

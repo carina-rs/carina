@@ -42,7 +42,9 @@ use crate::provider_trust::{
 };
 use crate::signing;
 use crate::trusted_local::{ProviderLoadNotice, TrustedLocalGrants};
-use crate::user_trust::{load_user_verified_identity, user_trust_record_exists};
+#[cfg(test)]
+use crate::user_trust::user_trust_record_exists;
+use crate::user_trust::{CacheReusePermit, load_user_verified_identity};
 use crate::verified_artifact::{
     DownloadedArtifact, GithubReleaseArtifactPin, LoadedArtifactIdentity, LockArtifactSelection,
     ProviderArtifactBytes, VerifiedArtifact, VerifiedArtifactError, VerifiedLoad,
@@ -6571,15 +6573,15 @@ fn sha256_digest_hex(digest: &Sha256) -> String {
 }
 
 fn hash_and_check(
+    permit: &CacheReusePermit,
     wasm_path: &ResolvedPath,
-    expected_shasum: &str,
     context: &str,
     project_dir: &ResolvedPath,
 ) -> Result<Sha256, String> {
     let file = wasm_path
         .open_read()
         .map_err(|error| format!("Failed to hash WASM binary: {error}"))?;
-    hash_and_check_reader(file, expected_shasum, context, project_dir)
+    hash_and_check_reader(file, permit.sha256(), context, project_dir)
 }
 
 fn hash_and_check_reader(
@@ -6604,6 +6606,7 @@ enum RegistryArtifactState<'a> {
     Cached {
         install_lock: &'a ProviderInstallLock,
         path: WasmArtifactPath,
+        permit: CacheReusePermit,
     },
     Staged {
         artifact: StagedArtifact<'a>,
@@ -6636,29 +6639,32 @@ impl VerifiedRegistryArtifact<'_> {
         self.digest.clone()
     }
 
-    fn path(&self) -> &WasmArtifactPath {
-        match &self.state {
-            RegistryArtifactState::Cached { path, .. }
-            | RegistryArtifactState::Staged { path, .. } => path,
-        }
-    }
-
     fn is_origin_download(&self) -> bool {
         matches!(&self.state, RegistryArtifactState::Staged { .. })
     }
 
     fn remove_if_cached(self) {
-        if let RegistryArtifactState::Cached { install_lock, path } = self.state {
+        if let RegistryArtifactState::Cached {
+            install_lock, path, ..
+        } = self.state
+        {
             let _ = install_lock.remove_project_artifact(&path);
         }
     }
 
-    fn publish(self) -> io::Result<WasmArtifactPath> {
+    fn publish(
+        self,
+        lock_entry: &LockEntry,
+        name: &str,
+    ) -> Result<VerifiedArtifact, VerifiedArtifactError> {
         match self.state {
-            RegistryArtifactState::Cached { path, .. } => Ok(path),
-            RegistryArtifactState::Staged { artifact, path } => {
-                artifact.publish()?;
-                Ok(path)
+            RegistryArtifactState::Cached {
+                install_lock,
+                permit,
+                ..
+            } => VerifiedArtifact::from_cache(&permit, lock_entry, name, install_lock),
+            RegistryArtifactState::Staged { artifact, .. } => {
+                crate::verified_artifact::publish_cached(artifact, lock_entry, name)
             }
         }
     }
@@ -6706,16 +6712,17 @@ fn obtain_registry_artifact<'lock, H: RegistryHttp>(
         .project_artifact(&path)
         .map_err(|error| RegistryArtifactError::Invalid(error.to_string()))?;
     let (state, digest) = if io_path.exists()
-        && (!ProviderTrust::remote_source_is_allowlisted(source)
-            || user_trust_record_exists(user_dirs, expected_shasum, source))
+        && let Some(permit) = CacheReusePermit::check(user_dirs, expected_shasum, source)
     {
-        match hash_and_check(
-            &io_path,
-            expected_shasum,
-            &format!("cached {context}"),
-            project_dir,
-        ) {
-            Ok(digest) => (RegistryArtifactState::Cached { install_lock, path }, digest),
+        match hash_and_check(&permit, &io_path, &format!("cached {context}"), project_dir) {
+            Ok(digest) => (
+                RegistryArtifactState::Cached {
+                    install_lock,
+                    path,
+                    permit,
+                },
+                digest,
+            ),
             Err(error) => {
                 let _ = install_lock.remove_project_artifact(&path);
                 return Err(RegistryArtifactError::Invalid(error));
@@ -6941,7 +6948,7 @@ fn resolve_registry_provider_with_http<H: RegistryHttp>(
     name: &str,
     lock_file: &mut GuardedLockFile<'_>,
     http: &H,
-) -> Result<WasmArtifactPath, String> {
+) -> Result<VerifiedArtifact, String> {
     let install_lock = lock_file.install_lock();
     let project_dir = install_lock.project_dir();
     let existing_host = lock_file.registry_host_lock(source.hostname()).cloned();
@@ -6986,7 +6993,7 @@ fn resolve_registry_revision_with_http<H: RegistryHttp>(
     lock_file: &mut GuardedLockFile<'_>,
     mode: LockMode,
     http: &H,
-) -> Result<WasmArtifactPath, String> {
+) -> Result<VerifiedArtifact, String> {
     let install_lock = lock_file.install_lock();
     let project_dir = install_lock.project_dir();
     let source_key = source.source_key();
@@ -7126,7 +7133,7 @@ fn accept_registry_download_with_http<H: RegistryHttp>(
     pending: PendingRegistryDownload<'_>,
     persistent_lock: &mut PersistentLockFile<'_, '_>,
     http: &H,
-) -> Result<WasmArtifactPath, String> {
+) -> Result<VerifiedArtifact, String> {
     let PendingRegistryDownload {
         source,
         source_key,
@@ -7230,13 +7237,15 @@ fn accept_registry_download_with_http<H: RegistryHttp>(
         }
     };
 
-    let artifact_path = artifact.path().display().clone();
-    let artifact = artifact.publish().map_err(|error| {
-        format!(
-            "Failed to publish provider artifact {}: {error}",
-            artifact_path
-        )
-    })?;
+    let entry = LockEntry {
+        name: name.to_string(),
+        kind: kind.clone(),
+        sha256: download.shasum.clone(),
+        registry: None,
+    };
+    let artifact = artifact
+        .publish(&entry, name)
+        .map_err(|error| error.to_string())?;
 
     if let Some((_, acceptance)) = &verified_signature {
         let transition = acceptance.transition.clone();
@@ -7412,7 +7421,7 @@ fn resolve_github_provider_with_clients<G>(
     name: &str,
     lock_file: &mut GuardedLockFile<'_>,
     github: &GithubApi<'_, G>,
-) -> Result<WasmArtifactPath, String>
+) -> Result<VerifiedArtifact, String>
 where
     G: GithubHttp + ?Sized,
 {
@@ -7425,18 +7434,20 @@ where
     let artifact_pin = lookup_github_release_artifact_pin(lock_file, &source_key, version, name);
 
     // Machine-local caches are accelerators, not trust anchors. Without both a
-    // matching lock pin and a user-owned trust record, project and global cache
-    // entries are skipped and the artifact is downloaded from its origin.
+    // matching lock pin and cache permission, project and global cache entries
+    // are skipped and the artifact is downloaded from its origin. Allow-listed
+    // sources need a user-owned trust record for that permission.
     // This deliberately preserves issue #2032 only for user-verified cache hits.
     let wasm_path = cache_path_github_release(project_dir, &source_key, version);
     if install_lock
         .project_artifact(&wasm_path)
         .map_err(|error| error.to_string())?
         .exists()
-        && let Some((lock_entry, pin)) = artifact_pin.pinned(user_dirs)
+        && let Some((lock_entry, pin)) = artifact_pin.lock_pin()
+        && let Some(permit) = artifact_pin.cache_reuse_permit(user_dirs)
     {
         let pin = pin.clone();
-        let verified = match VerifiedArtifact::from_existing(lock_entry, name, install_lock) {
+        let verified = match VerifiedArtifact::from_cache(&permit, lock_entry, name, install_lock) {
             Ok(verified) => verified,
             Err(VerifiedArtifactError::ChecksumMismatch(mismatch)) => {
                 let removal = install_lock.remove_project_artifact(&wasm_path);
@@ -7445,16 +7456,18 @@ where
             Err(VerifiedArtifactError::Other(message)) => return Err(message),
         };
         record_verified_github_release_pin(lock_file, &verified, source, pin, resolved, name);
-        return Ok(verified.path().clone());
+        return Ok(verified);
     }
 
-    // A global cache hit is usable only with the same existing lock pin.
-    if let Some((lock_entry, pin)) = artifact_pin.pinned(user_dirs)
+    // A global cache hit requires the same lock pin and cache permission.
+    if let Some((lock_entry, pin)) = artifact_pin.lock_pin()
+        && let Some(permit) = artifact_pin.cache_reuse_permit(user_dirs)
         && let Some(global_wasm) = global_cache_path_github_release(user_dirs, &source_key, version)
         && global_wasm.as_path().exists()
     {
         let pin = pin.clone();
         let verified = match install_project_artifact_from_global_cache(
+            &permit,
             install_lock,
             &ResolvedPath::new(global_wasm.as_path()).map_err(|error| error.to_string())?,
             &wasm_path,
@@ -7473,7 +7486,7 @@ where
             "Installed WASM provider '{}' from global cache ({}@{})",
             name, source_key, version
         );
-        return Ok(verified.path().clone());
+        return Ok(verified);
     }
 
     let verified_asset = resolved.verified_asset_for_download(&repo, github)?;
@@ -7504,18 +7517,13 @@ where
         .write_all(&bytes)
         .map_err(|error| format!("Failed to write downloaded file: {error}"))?;
 
-    let installed_path = match publish_download(user_dirs, staged, artifact_pin, download_location)?
-    {
+    let artifact = match publish_download(user_dirs, staged, artifact_pin, download_location)? {
         DownloadedArtifact::Verified { artifact, pin } => {
             record_verified_github_release_pin(lock_file, &artifact, source, pin, resolved, name);
-            artifact.path().clone()
+            *artifact
         }
-        DownloadedArtifact::FirstUse {
-            path,
-            sha256,
-            source: _,
-        } => {
-            lock_file.upsert(LockEntry {
+        DownloadedArtifact::FirstUse(artifact) => {
+            let entry = LockEntry {
                 name: name.to_string(),
                 kind: LockEntryKind::GithubRelease {
                     source: source.clone(),
@@ -7524,17 +7532,21 @@ where
                     asset_id,
                     constraint: constraint.map(|constraint| constraint.raw.clone()),
                 },
-                sha256,
+                sha256: artifact.sha256().to_string(),
                 registry: None,
-            });
-            path
+            };
+            let verified = artifact
+                .verify(&entry, name)
+                .map_err(|error| error.to_string())?;
+            lock_file.upsert(entry);
+            verified
         }
     };
     // Save to global cache
     if let Some(global_wasm) = global_cache_path_github_release(user_dirs, &source_key, version) {
         let _ = install_global_artifact_atomically(
             &install_lock
-                .project_artifact(&installed_path)
+                .project_artifact(artifact.path())
                 .map_err(|error| error.to_string())?,
             &global_wasm,
         );
@@ -7543,7 +7555,32 @@ where
         "Installed WASM provider '{}' ({}@{})",
         name, source_key, version
     );
-    Ok(installed_path)
+    Ok(artifact)
+}
+
+#[derive(Debug)]
+enum ResolvedProviderArtifact {
+    File {
+        path: WasmArtifactPath,
+        source: FileSource,
+    },
+    Remote(Box<VerifiedArtifact>),
+}
+
+impl ResolvedProviderArtifact {
+    fn path(&self) -> &WasmArtifactPath {
+        match self {
+            Self::File { path, .. } => path,
+            Self::Remote(artifact) => artifact.path(),
+        }
+    }
+
+    fn into_path(self) -> WasmArtifactPath {
+        match self {
+            Self::File { path, .. } => path,
+            Self::Remote(artifact) => artifact.path().clone(),
+        }
+    }
 }
 
 /// Resolve a single provider config with lock file management.
@@ -7597,7 +7634,7 @@ fn resolve_single_config_with_http<H: RegistryHttp>(
         .save()
         .map_err(|e| format!("Failed to save carina-providers.lock: {e}"))?;
 
-    Ok(artifact_path)
+    Ok(artifact_path.into_path())
 }
 
 fn resolve_config_with_http<H: RegistryHttp>(
@@ -7607,7 +7644,7 @@ fn resolve_config_with_http<H: RegistryHttp>(
     lock_file: &mut GuardedLockFile<'_>,
     mode: LockMode,
     http: &H,
-) -> Result<WasmArtifactPath, String> {
+) -> Result<ResolvedProviderArtifact, String> {
     let github_http = UreqGithubHttp::default();
     let token_provider = EnvironmentGithubTokenProvider;
     let github = GithubApi::with_token_provider(&github_http, &token_provider);
@@ -7622,7 +7659,7 @@ fn resolve_config_with_clients<R, G>(
     mode: LockMode,
     registry_http: &R,
     github: &GithubApi<'_, G>,
-) -> Result<WasmArtifactPath, String>
+) -> Result<ResolvedProviderArtifact, String>
 where
     R: RegistryHttp,
     G: GithubHttp + ?Sized,
@@ -7654,17 +7691,25 @@ fn resolve_config_unnamed<R, G>(
     mode: LockMode,
     registry_http: &R,
     github: &GithubApi<'_, G>,
-) -> Result<WasmArtifactPath, String>
+) -> Result<ResolvedProviderArtifact, String>
 where
     R: RegistryHttp,
     G: GithubHttp + ?Sized,
 {
     let install_lock = lock_file.install_lock();
-    match (source, config.revision()) {
-        (ProviderSource::File(file_source), _) => {
-            resolve_file_provider(install_lock, config.name(), file_source, lock_file)
+    let remote_source = match source {
+        ProviderSource::File(file_source) => {
+            return resolve_file_provider(install_lock, config.name(), file_source, lock_file).map(
+                |path| ResolvedProviderArtifact::File {
+                    path,
+                    source: file_source.clone(),
+                },
+            );
         }
-        (ProviderSource::Remote(RemoteSource::Registry(registry_source)), Some(revision)) => {
+        ProviderSource::Remote(remote_source) => remote_source,
+    };
+    let artifact = match (remote_source, config.revision()) {
+        (RemoteSource::Registry(registry_source), Some(revision)) => {
             resolve_registry_revision_with_http(
                 user_dirs,
                 registry_source,
@@ -7673,10 +7718,10 @@ where
                 lock_file,
                 mode,
                 registry_http,
-            )
+            )?
         }
-        (ProviderSource::Remote(RemoteSource::GithubDirect(github_source)), Some(revision)) => {
-            let (path, _sha) = crate::revision_resolver::resolve_provider_by_revision_with_api(
+        (RemoteSource::GithubDirect(github_source), Some(revision)) => {
+            let (artifact, _sha) = crate::revision_resolver::resolve_provider_by_revision_with_api(
                 user_dirs,
                 lock_file,
                 github_source,
@@ -7685,9 +7730,9 @@ where
                 mode,
                 github,
             )?;
-            Ok(path)
+            artifact
         }
-        (ProviderSource::Remote(RemoteSource::Registry(registry_source)), None) => {
+        (RemoteSource::Registry(registry_source), None) => {
             let source_key = registry_source.source_key();
             let version = if mode != LockMode::Upgrade {
                 try_reuse_locked_registry_version(&source_key, config.version(), lock_file)
@@ -7705,7 +7750,7 @@ where
                     registry_http,
                 )
             })?;
-            let path = resolve_registry_provider_with_http(
+            let artifact = resolve_registry_provider_with_http(
                 user_dirs,
                 registry_source,
                 &source_key,
@@ -7715,9 +7760,9 @@ where
                 registry_http,
             )?;
             annotate_version_lock_entry(&source_key, &version, config.version(), lock_file);
-            Ok(path)
+            artifact
         }
-        (ProviderSource::Remote(RemoteSource::GithubDirect(github_source)), None) => {
+        (RemoteSource::GithubDirect(github_source), None) => {
             let source_key = github_source.source_key();
             let release = resolve_github_release(
                 github_source,
@@ -7727,7 +7772,7 @@ where
                 mode,
                 github,
             )?;
-            let path = resolve_github_provider_with_clients(
+            let artifact = resolve_github_provider_with_clients(
                 user_dirs,
                 github_source,
                 &release,
@@ -7742,9 +7787,21 @@ where
                 config.version(),
                 lock_file,
             );
-            Ok(path)
+            artifact
         }
-    }
+    };
+    let entry = lock_file
+        .find_by_remote_config(config, remote_source)
+        .ok_or_else(|| {
+            format!(
+                "resolved provider source {} has no matching lock entry",
+                remote_source.source_key()
+            )
+        })?;
+    let artifact = artifact
+        .with_lock_entry(entry, config.name())
+        .map_err(|error| error.to_string())?;
+    Ok(ResolvedProviderArtifact::Remote(Box::new(artifact)))
 }
 
 fn resolve_file_provider(
@@ -8833,7 +8890,7 @@ where
             None => continue,
         };
 
-        let artifact_path = resolve_config_with_clients(
+        let artifact = resolve_config_with_clients(
             user_dirs,
             config,
             source,
@@ -8843,16 +8900,11 @@ where
             github,
         )?;
 
+        let artifact_path = artifact.path().clone();
         match egress {
             ResolveEgress::Skip => {}
             ResolveEgress::Initialize(_, _) => {
-                let installed = installed_provider_from_resolved(
-                    install_lock,
-                    config,
-                    source,
-                    &artifact_path,
-                    &lock_file,
-                )?;
+                let installed = installed_provider_from_resolved(install_lock, config, artifact)?;
                 let grants = TrustedLocalGrants::default();
                 let load = installed
                     .verified_load::<crate::CredentialSectionError>(user_dirs, &grants, notices)
@@ -9252,38 +9304,27 @@ fn explicit_consent_given(
 fn installed_provider_from_resolved(
     install_lock: &ProviderInstallLock,
     config: &ProviderLoadingConfig,
-    source: &ProviderSource,
-    artifact_path: &WasmArtifactPath,
-    lock_file: &LockFile,
+    artifact: ResolvedProviderArtifact,
 ) -> Result<InstalledProvider, ResolveAllError> {
     let base_dir = install_lock.project_dir();
-    match source {
-        ProviderSource::File(file_source) => InstalledProvider::file_source_at(
+    match artifact {
+        ResolvedProviderArtifact::File {
+            path: artifact_path,
+            source: file_source,
+        } => InstalledProvider::file_source_at(
             artifact_path.clone(),
             config.name().to_owned(),
-            file_source.clone(),
+            file_source,
             base_dir,
             &install_lock
-                .project_artifact(artifact_path)
+                .project_artifact(&artifact_path)
                 .map_err(|error| ResolveAllError::Other(error.to_string()))?,
         )
         .map_err(ResolveAllError::Other),
-        ProviderSource::Remote(remote_source) => {
-            let entry = lock_file
-                .find_by_remote_config(config, remote_source)
-                .ok_or_else(|| {
-                    ResolveAllError::Other(format!(
-                        "resolved provider source {} has no matching lock entry",
-                        remote_source.source_key()
-                    ))
-                })?;
-            let verified = VerifiedArtifact::from_existing(entry, config.name(), install_lock)
-                .map_err(|error| ResolveAllError::Other(error.to_string()))?;
-            Ok(InstalledProvider::from_verified(
-                verified,
-                config.name().to_owned(),
-            ))
-        }
+        ResolvedProviderArtifact::Remote(verified) => Ok(InstalledProvider::from_verified(
+            *verified,
+            config.name().to_owned(),
+        )),
     }
 }
 
@@ -9763,6 +9804,7 @@ sha256 = "abc"
                 lock_file,
                 github,
             )
+            .map(|artifact| artifact.path().clone())
         })
     }
 
@@ -9832,6 +9874,7 @@ sha256 = "abc"
                 )
             }
         })
+        .map(|artifact| artifact.path().clone())
     }
 
     fn resolve_single_config_with_http<H: RegistryHttp>(
@@ -9863,7 +9906,7 @@ sha256 = "abc"
         lock_file
             .save()
             .map_err(|error| format!("Failed to save carina-providers.lock: {error}"))?;
-        Ok(path)
+        Ok(path.into_path())
     }
 
     fn resolve_all_with_http<H: RegistryHttp>(
@@ -9944,6 +9987,7 @@ sha256 = "abc"
             super::resolve_registry_revision_with_http(
                 user_dirs, source, revision, name, lock_file, mode, http,
             )
+            .map(|artifact| artifact.path().clone())
         })
     }
 
@@ -16233,6 +16277,7 @@ transparency_log_present = true
 
     #[test]
     fn registry_checksum_mismatch_hint_uses_project_dir() {
+        let user_dirs = carina_core::TestUserDirs::new();
         let dir = tempfile::tempdir().unwrap();
         let artifact = dir
             .path()
@@ -16241,8 +16286,9 @@ transparency_log_present = true
         fs::write(&artifact, b"tampered").unwrap();
 
         let error = hash_and_check(
+            &CacheReusePermit::check(&user_dirs, "expected-shasum", &source_key("example/aws"))
+                .unwrap(),
             &carina_core::paths::ResolvedPath::new(&artifact).unwrap(),
-            "expected-shasum",
             "cached registry provider 'aws'",
             &carina_core::paths::ResolvedPath::new(Path::new("infra/foo")).unwrap(),
         )
@@ -16256,6 +16302,7 @@ transparency_log_present = true
 
     #[test]
     fn version_cache_checksum_mismatch_hint_uses_project_dir() {
+        let user_dirs = carina_core::TestUserDirs::new();
         let dir = tempfile::tempdir().unwrap();
         let project_dir = dir.path().join("infra/foo");
         let source = "carina-rs/aws";
@@ -16267,11 +16314,34 @@ transparency_log_present = true
         fs::create_dir_all(artifact.parent().unwrap()).unwrap();
         fs::write(&artifact, b"tampered").unwrap();
         let mut lock = LockFile::default();
-        lock.upsert(version_entry(source, "1.0.0"));
+        let mut entry = version_entry(source, "1.0.0");
+        entry.sha256 = "00".repeat(32);
+        lock.upsert(entry);
+        let entry = lock
+            .find_by_source_key_and_version(&source_key(source), "1.0.0")
+            .unwrap();
+        record_verified_registry_origin_download(
+            &user_dirs,
+            &source_key(source),
+            "https://downloads.example.test/aws.wasm",
+            &entry.sha256,
+            &signed_fixture_pin(),
+            &verified_signer(
+                SIGNED_FIXTURE_IDENTITY,
+                SIGNED_FIXTURE_ISSUER,
+                "260157389",
+                "123",
+                "refs/heads/main",
+                "https://github.com/carina-rs/carina-provider-aws/.github/workflows/ci.yml",
+            ),
+        )
+        .unwrap();
+        let permit =
+            CacheReusePermit::check(&user_dirs, &entry.sha256, &source_key(source)).unwrap();
 
-        let error = VerifiedArtifact::from_existing(
-            lock.find_by_source_key_and_version(&source_key(source), "1.0.0")
-                .unwrap(),
+        let error = VerifiedArtifact::from_cache(
+            &permit,
+            entry,
             "aws",
             &ProviderInstallLock::acquire(
                 &carina_core::paths::ResolvedPath::new(&project_dir).unwrap(),
@@ -18670,6 +18740,121 @@ hosts = ["api.example.com"]
         );
     }
 
+    fn assert_fresh_home_registry_lock_pin(mode: LockMode, origin_bytes: &[u8]) {
+        let project = tempfile::tempdir().unwrap();
+        let user_root = tempfile::tempdir().unwrap();
+        let user_dirs = UserDirs::under(user_root.path());
+        let source = "carina-rs/aws";
+        let locked_sha256 = sha256_bytes(SIGNED_FIXTURE_ARTIFACT);
+        assert!(fs::read_dir(user_root.path()).unwrap().next().is_none());
+        assert!(!user_trust_record_exists(
+            &user_dirs,
+            &locked_sha256,
+            &source_key(source),
+        ));
+
+        let mut lock = LockFile::default();
+        lock.upsert_registry(
+            LockEntry {
+                name: "aws".into(),
+                kind: LockEntryKind::Version {
+                    source: registry_source(source),
+                    version: SIGNED_FIXTURE_VERSION.into(),
+                    constraint: Some(SIGNED_FIXTURE_VERSION.into()),
+                },
+                sha256: locked_sha256.clone(),
+                registry: Some(RegistryLock {
+                    resolved_hostname: "registry.carina-rs.dev".into(),
+                    sequence: RegistrySequence::Present(7),
+                    sequence_anchor: RegistrySequenceAnchor::Established(7),
+                    valid_until_present: true,
+                    yanked_versions: YankedRegistryVersions::default(),
+                    signature: signed_fixture_pin(),
+                    transparency_log_present: false,
+                }),
+            },
+            registry_host_lock("https://registry.carina-rs.dev/v1/providers/"),
+        )
+        .unwrap();
+        let lock_path = provider_lock_path(project.path());
+        lock.save(&lock_path).unwrap();
+        let lock_before = fs::read(&lock_path).unwrap();
+        let wasm_path = cache_path_wasm(
+            &ResolvedPath::new(project.path()).unwrap(),
+            &source_key(source),
+            SIGNED_FIXTURE_VERSION,
+        );
+        assert!(!wasm_path.exists());
+        assert!(!user_dirs.plugin_cache_dir().exists());
+        let artifact_url = "https://downloads.example.test/aws.wasm";
+        let http = signed_registry_http(SIGNED_FIXTURE_BUNDLE, 200)
+            .downloadable_bytes(artifact_url, origin_bytes);
+        let mut config = provider_config(source, None);
+        config.name = "aws".into();
+        config.version = Some(VersionConstraint::parse(SIGNED_FIXTURE_VERSION).unwrap());
+        let result = resolve_all_with_http(
+            &user_dirs,
+            project.path(),
+            &loading_configs(&[config]),
+            mode,
+            &http,
+        );
+
+        if mode == LockMode::Locked {
+            assert_eq!(fs::read(&lock_path).unwrap(), lock_before);
+        }
+        assert_eq!(http.request_count(artifact_url), 1);
+        if origin_bytes != SIGNED_FIXTURE_ARTIFACT {
+            assert!(!user_dirs.trust_record_dir().exists());
+            assert!(!user_trust_record_exists(
+                &user_dirs,
+                &locked_sha256,
+                &source_key(source),
+            ));
+            assert!(!user_trust_record_exists(
+                &user_dirs,
+                &sha256_bytes(origin_bytes),
+                &source_key(source),
+            ));
+            assert!(!wasm_path.exists());
+            let error = result.expect_err("registry bytes must match the committed lock checksum");
+            assert!(
+                error.to_ascii_lowercase().contains("sha256")
+                    && error.contains(&locked_sha256)
+                    && error.contains(&sha256_bytes(origin_bytes)),
+                "expected an origin checksum rejection, got: {error}"
+            );
+        } else {
+            let resolved = result.unwrap_or_else(|error| {
+                panic!("a matching registry lock must work on a fresh HOME: {error}")
+            });
+            let installed = resolved.get("aws").unwrap();
+            assert_eq!(installed.as_path(), wasm_path.as_path());
+            assert_eq!(fs::read(installed.as_path()).unwrap(), origin_bytes);
+            assert!(user_trust_record_exists(
+                &user_dirs,
+                &locked_sha256,
+                &source_key(source),
+            ));
+            assert_eq!(http.request_count(SIGNED_FIXTURE_BUNDLE_URL), 1);
+        }
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_registry_normal_verifies_origin() {
+        assert_fresh_home_registry_lock_pin(LockMode::Normal, SIGNED_FIXTURE_ARTIFACT);
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_registry_locked_verifies_origin() {
+        assert_fresh_home_registry_lock_pin(LockMode::Locked, SIGNED_FIXTURE_ARTIFACT);
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_registry_locked_rejects_mismatching_origin() {
+        assert_fresh_home_registry_lock_pin(LockMode::Locked, b"changed registry provider");
+    }
+
     #[test]
     fn registry_signed_origin_install_records_non_carina_signer_and_refuses_load() {
         let project = tempfile::tempdir().unwrap();
@@ -20166,6 +20351,245 @@ transparency_log_present = false
         assert!(error.contains("api.github.com"), "{error}");
         assert!(error.contains("no data received"), "{error}");
         assert!(error.contains("release asset id 42"), "{error}");
+    }
+
+    #[test]
+    fn revision_configs_at_same_sha_retain_their_own_lock_rows() {
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        // Each checksum needs its own origin trust record, so the second
+        // revision downloads its bytes despite sharing the first cache path.
+        let source = "github.com/carina-rs/carina-provider-awscc";
+        let repo = RepoSlug::try_from(&github_source(source)).unwrap();
+        let sha = commit_sha(TEST_COMMIT_SHA);
+        let main_bytes = b"provider from main".as_slice();
+        let sha_bytes = b"provider from SHA".as_slice();
+        let mut main_config = provider_config(source, Some("main"));
+        main_config.name = "weather_main".into();
+        let mut sha_config = provider_config(source, Some(sha.as_str()));
+        sha_config.name = "weather_sha".into();
+        let configs = loading_configs(&[main_config, sha_config]);
+        // Keep both resolution slots, including their distinct artifact pins.
+        let lock = LockFile {
+            provider: configs
+                .iter()
+                .zip([(42, main_bytes), (99, sha_bytes)])
+                .map(|(config, (artifact_id, bytes))| LockEntry {
+                    name: config.name().into(),
+                    kind: LockEntryKind::Revision {
+                        source: github_source(source),
+                        revision: config.revision().unwrap().into(),
+                        resolved_sha: sha.clone(),
+                        artifact_id: ArtifactId::from_lock(artifact_id),
+                    },
+                    sha256: sha256_bytes(bytes),
+                    registry: None,
+                })
+                .collect(),
+            ..LockFile::default()
+        };
+        let expected_rows = lock.provider.clone();
+        let http = FixtureGithubHttp::default().json(
+            repo.commit_url(&crate::github_location::GitRef::new(sha.to_string()).unwrap())
+                .unwrap()
+                .as_str(),
+            format!(r#"{{"sha":"{sha}"}}"#),
+        );
+        let http = github_revision_artifact_fixture(http, source, 42, main_bytes);
+        let http = github_revision_artifact_fixture(http, source, 99, sha_bytes);
+        let github = GithubApi::new(&http, Some("fixture-token"));
+        let install_lock =
+            ProviderInstallLock::acquire(&ResolvedPath::new(project.path()).unwrap()).unwrap();
+        let mut lock = install_lock.guard_lock_file_for_test(lock);
+        let registry = FixtureRegistryHttp::default();
+        let mut artifacts = Vec::new();
+
+        for config in &configs {
+            let resolved = super::resolve_config_with_clients(
+                &user_dirs,
+                config,
+                config.source().unwrap(),
+                &mut lock,
+                LockMode::Normal,
+                &registry,
+                &github,
+            )
+            .expect("each revision must resolve against its own lock row");
+            let ResolvedProviderArtifact::Remote(artifact) = resolved else {
+                panic!("expected a remote revision artifact");
+            };
+            artifacts.push(artifact);
+        }
+
+        for ((artifact, entry), bytes) in artifacts
+            .iter()
+            .zip(&expected_rows)
+            .zip([main_bytes, sha_bytes])
+        {
+            let expected =
+                lock_artifact_selection(install_lock.project_dir(), entry, "weather").unwrap();
+            assert_eq!(artifact.pin(), &expected.pin);
+            assert_eq!(artifact.sha256(), entry.sha256);
+            assert_eq!(artifact.bytes().as_bytes(), bytes);
+        }
+        assert_eq!(lock.provider.len(), expected_rows.len());
+        for (actual, expected) in lock.provider.iter().zip(&expected_rows) {
+            assert_eq!(actual.name, expected.name);
+            assert_eq!(actual.kind, expected.kind);
+            assert_eq!(actual.sha256, expected.sha256);
+        }
+        let urls = http.requested_urls();
+        for id in [42, 99] {
+            assert!(urls.contains(&repo.artifact_zip_url(artifact_id(id)).unwrap().to_string()));
+        }
+    }
+
+    fn github_revision_artifact_fixture(
+        http: FixtureGithubHttp,
+        source: &str,
+        artifact_id: u64,
+        bytes: &[u8],
+    ) -> FixtureGithubHttp {
+        let repo = RepoSlug::try_from(&github_source(source)).unwrap();
+        let artifact_id = ArtifactId::from_lock(artifact_id);
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("provider.wasm", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+        http.json(
+            repo.artifact_url(artifact_id).unwrap().as_str(),
+            format!(r#"{{"workflow_run":{{"head_sha":"{TEST_COMMIT_SHA}"}}}}"#),
+        )
+        .bytes(
+            repo.artifact_zip_url(artifact_id).unwrap().as_str(),
+            zip.finish().unwrap().into_inner(),
+        )
+    }
+
+    #[test]
+    fn revision_normal_recovery_returns_final_lock_pin() {
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        let source = "github.com/acme/weather";
+        let bytes = b"recovered provider";
+        let config = provider_config(source, Some("main")).loading_projection();
+        let mut entry = revision_entry(source, "main", TEST_COMMIT_SHA);
+        entry.sha256 = sha256_bytes(bytes);
+        let mut lock = LockFile::default();
+        lock.upsert(entry);
+        let http = FixtureGithubHttp::default()
+            .response(
+                "https://api.github.com/repos/acme/weather/actions/artifacts/42",
+                404,
+                b"not found",
+                &[],
+            )
+            .json(
+                &format!("https://api.github.com/repos/acme/weather/actions/runs?head_sha={TEST_COMMIT_SHA}&status=success&event=push&per_page=100"),
+                format!(r#"{{"workflow_runs":[{{"id":7,"event":"push","head_sha":"{TEST_COMMIT_SHA}","head_repository":{{"full_name":"acme/weather"}}}}]}}"#),
+            )
+            .json(
+                "https://api.github.com/repos/acme/weather/actions/runs/7/artifacts?per_page=100",
+                r#"{"artifacts":[{"id":99,"name":"replacement-build","expired":false}]}"#,
+            );
+        let http = github_revision_artifact_fixture(http, source, 99, bytes);
+        let github = GithubApi::new(&http, Some("fixture-token"));
+        let install_lock =
+            ProviderInstallLock::acquire(&ResolvedPath::new(project.path()).unwrap()).unwrap();
+        let mut lock = install_lock.guard_lock_file_for_test(lock);
+
+        let resolved = super::resolve_config_with_clients(
+            &user_dirs,
+            &config,
+            config.source().unwrap(),
+            &mut lock,
+            LockMode::Normal,
+            &FixtureRegistryHttp::default(),
+            &github,
+        )
+        .expect("the missing pin should recover from matching origin bytes");
+        let ResolvedProviderArtifact::Remote(artifact) = resolved else {
+            panic!("expected a remote revision artifact");
+        };
+        assert!(matches!(
+            artifact.pin(),
+            LockedProviderPin::Revision { artifact_id, .. } if artifact_id.get() == 99
+        ));
+        lock.save().unwrap();
+        let persisted = install_lock.load_lock_file().unwrap().unwrap();
+        let entry = persisted
+            .find_by_remote_config(&config, &provider_source(source))
+            .unwrap();
+        let final_selection =
+            lock_artifact_selection(install_lock.project_dir(), entry, config.name()).unwrap();
+        assert_eq!(artifact.pin(), &final_selection.pin);
+        assert_eq!(artifact.sha256(), entry.sha256);
+        assert_eq!(artifact.bytes().as_bytes(), bytes);
+    }
+
+    #[test]
+    fn github_release_normal_resolution_returns_final_lock_pin() {
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        let source = "github.com/acme/widget";
+        let bytes = b"locked release provider";
+        let config = versioned_config(source, "~0.1").loading_projection();
+        let mut lock = LockFile::default();
+        lock.upsert(LockEntry {
+            name: "previous_alias".into(),
+            kind: LockEntryKind::GithubRelease {
+                source: github_source(source),
+                version: Version::parse("0.1.0").unwrap(),
+                tag: ReleaseTag::from_lock("v0.1.0".into()),
+                asset_id: release_asset_id(42),
+                constraint: Some("^0.1".into()),
+            },
+            sha256: sha256_bytes(bytes),
+            registry: None,
+        });
+        let release_url = github_release_by_tag_url(source, "v0.1.0");
+        let asset_url = github_asset_url(source, 42);
+        let http = FixtureGithubHttp::default()
+            .json(
+                &release_url,
+                r#"{"tag_name":"v0.1.0","assets":[{"name":"provider.wasm","id":42}]}"#,
+            )
+            .bytes(&asset_url, bytes);
+        let github = GithubApi::new(&http, None);
+        let install_lock =
+            ProviderInstallLock::acquire(&ResolvedPath::new(project.path()).unwrap()).unwrap();
+        let mut lock = install_lock.guard_lock_file_for_test(lock);
+
+        let resolved = super::resolve_config_with_clients(
+            &user_dirs,
+            &config,
+            config.source().unwrap(),
+            &mut lock,
+            LockMode::Normal,
+            &FixtureRegistryHttp::default(),
+            &github,
+        )
+        .expect("the release should retain its pin after recording and annotation");
+        let ResolvedProviderArtifact::Remote(artifact) = resolved else {
+            panic!("expected a remote release artifact");
+        };
+        lock.save().unwrap();
+        let persisted = install_lock.load_lock_file().unwrap().unwrap();
+        let entry = persisted
+            .find_by_remote_config(&config, &provider_source(source))
+            .unwrap();
+        assert_eq!(entry.name, config.name());
+        assert!(matches!(
+            &entry.kind,
+            LockEntryKind::GithubRelease { constraint, .. }
+                if constraint.as_deref() == Some("~0.1")
+        ));
+        let final_selection =
+            lock_artifact_selection(install_lock.project_dir(), entry, config.name()).unwrap();
+        assert_eq!(artifact.pin(), &final_selection.pin);
+        assert_eq!(artifact.sha256(), entry.sha256);
+        assert_eq!(artifact.bytes().as_bytes(), bytes);
+        assert_eq!(http.requested_urls(), [release_url, asset_url]);
     }
 
     #[test]
@@ -22482,6 +22906,119 @@ transparency_log_present = false
         assert_eq!(github_http.requested_urls(), [release_url, asset_url]);
     }
 
+    const FRESH_HOME_LOCKED_RELEASE_BYTES: &[u8] = b"lock-matching release provider";
+
+    fn assert_fresh_home_release_lock_pin(mode: LockMode, origin_bytes: &[u8]) {
+        let project = tempfile::tempdir().unwrap();
+        let user_root = tempfile::tempdir().unwrap();
+        let user_dirs = UserDirs::under(user_root.path());
+        let source = "github.com/carina-rs/carina-provider-awscc";
+        let version = "0.1.0";
+        let locked_sha256 = sha256_bytes(FRESH_HOME_LOCKED_RELEASE_BYTES);
+        assert!(fs::read_dir(user_root.path()).unwrap().next().is_none());
+        assert!(!user_trust_record_exists(
+            &user_dirs,
+            &locked_sha256,
+            &source_key(source),
+        ));
+
+        let mut lock = LockFile::default();
+        lock.upsert(LockEntry {
+            name: "awscc".into(),
+            kind: LockEntryKind::GithubRelease {
+                source: github_source(source),
+                version: Version::parse(version).unwrap(),
+                tag: ReleaseTag::from_lock(format!("v{version}")),
+                asset_id: release_asset_id(42),
+                constraint: Some(version.into()),
+            },
+            sha256: locked_sha256.clone(),
+            registry: None,
+        });
+        let lock_path = provider_lock_path(project.path());
+        lock.save(&lock_path).unwrap();
+        let lock_before = fs::read(&lock_path).unwrap();
+        let wasm_path = cache_path_wasm(
+            &ResolvedPath::new(project.path()).unwrap(),
+            &source_key(source),
+            version,
+        );
+        assert!(!wasm_path.exists());
+        assert!(!user_dirs.plugin_cache_dir().exists());
+        let release_url = github_release_by_tag_url(source, "v0.1.0");
+        let asset_url = github_asset_url(source, 42);
+        let http = FixtureGithubHttp::default()
+            .json(
+                &release_url,
+                r#"{"tag_name":"v0.1.0","assets":[{"name":"provider.wasm","id":42}]}"#,
+            )
+            .bytes(&asset_url, origin_bytes);
+        let github = GithubApi::new(&http, None);
+        let mut config = provider_config(source, None);
+        config.version = Some(VersionConstraint::parse(version).unwrap());
+        let result = resolve_all_with_github_in(
+            &user_dirs,
+            project.path(),
+            &loading_configs(&[config]),
+            mode,
+            &FixtureRegistryHttp::default(),
+            &github,
+        );
+
+        if mode == LockMode::Locked {
+            assert_eq!(fs::read(&lock_path).unwrap(), lock_before);
+        }
+        assert_eq!(http.requested_urls(), [release_url, asset_url]);
+        if origin_bytes != FRESH_HOME_LOCKED_RELEASE_BYTES {
+            assert!(!user_dirs.trust_record_dir().exists());
+            assert!(!user_trust_record_exists(
+                &user_dirs,
+                &locked_sha256,
+                &source_key(source),
+            ));
+            assert!(!user_trust_record_exists(
+                &user_dirs,
+                &sha256_bytes(origin_bytes),
+                &source_key(source),
+            ));
+            assert!(!wasm_path.exists());
+            let error = result.expect_err("release bytes must match the committed lock checksum");
+            assert!(
+                error.contains("sha256")
+                    && error.contains(&locked_sha256)
+                    && error.contains(&sha256_bytes(origin_bytes)),
+                "expected an origin checksum rejection, got: {error}"
+            );
+        } else {
+            let resolved = result.unwrap_or_else(|error| {
+                panic!("a matching release lock must work on a fresh HOME: {error}")
+            });
+            let installed = resolved.get("awscc").unwrap();
+            assert_eq!(installed.as_path(), wasm_path.as_path());
+            assert_eq!(fs::read(installed.as_path()).unwrap(), origin_bytes);
+            assert!(user_trust_record_exists(
+                &user_dirs,
+                &locked_sha256,
+                &source_key(source),
+            ));
+        }
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_release_normal_verifies_origin() {
+        assert_fresh_home_release_lock_pin(LockMode::Normal, FRESH_HOME_LOCKED_RELEASE_BYTES);
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_release_locked_verifies_origin() {
+        assert_fresh_home_release_lock_pin(LockMode::Locked, FRESH_HOME_LOCKED_RELEASE_BYTES);
+    }
+
+    #[test]
+    fn fresh_home_lock_pin_release_locked_rejects_mismatching_origin() {
+        assert_fresh_home_release_lock_pin(LockMode::Locked, b"changed release provider");
+    }
+
     #[test]
     fn github_origin_install_writes_user_trust_and_loads_as_aws() {
         let project = tempfile::tempdir().unwrap();
@@ -23730,6 +24267,7 @@ transparency_log_present = false
     #[cfg(unix)]
     #[test]
     fn init_egress_read_keeps_waiting_install_directory_pin() {
+        let user_dirs = carina_core::TestUserDirs::new();
         for remote in [false, true] {
             for populated_replacement in [false, true] {
                 let temp = tempfile::tempdir().unwrap();
@@ -23800,12 +24338,39 @@ transparency_log_present = false
                         .unwrap();
                 }
 
+                let resolved = match source {
+                    ProviderSource::Remote(remote_source) => {
+                        let source_key = remote_source.source_key();
+                        let entry = lock.find_by_source_key(&source_key).unwrap();
+                        record_test_github_origin_download(
+                            &user_dirs,
+                            &source_key,
+                            &entry.sha256,
+                            None,
+                        )
+                        .unwrap();
+                        let permit =
+                            CacheReusePermit::check(&user_dirs, &entry.sha256, &source_key)
+                                .unwrap();
+                        let verified =
+                            VerifiedArtifact::from_cache(&permit, entry, &config.name, &guard)
+                                .unwrap();
+                        guard
+                            .project_artifact(&artifact)
+                            .unwrap()
+                            .atomic_replace(b"changed after resolution")
+                            .unwrap();
+                        ResolvedProviderArtifact::Remote(Box::new(verified))
+                    }
+                    ProviderSource::File(file_source) => ResolvedProviderArtifact::File {
+                        path: artifact.clone(),
+                        source: file_source.clone(),
+                    },
+                };
                 let installed = installed_provider_from_resolved(
                     &guard,
                     &config.loading_projection(),
-                    source,
-                    &artifact,
-                    &lock,
+                    resolved,
                 )
                 .unwrap();
 
