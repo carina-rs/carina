@@ -77,7 +77,7 @@ fn functions_keep_directory_declaration_order_after_forward_resolution() {
             .collect::<Vec<_>>(),
         ["zebra", "mango", "alpha", "bravo"],
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         parsed.variables["result"].as_value(),
         carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
             "works".into()
@@ -279,7 +279,7 @@ fn duplicate_sibling_functions_keep_the_existing_last_definition_and_rejection()
             .collect::<Vec<_>>(),
         ["zebra", "mango", "alpha"]
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         parsed.parsed().variables["result"].as_value(),
         carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
             "last".into()

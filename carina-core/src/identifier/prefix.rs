@@ -3119,7 +3119,7 @@ mod tests {
                     panic!("a materialized element has one per-file source")
                 }
             };
-            assert_eq!(
+            crate::assert_differ_eq!(
                 projected["name"],
                 owner.values()["name"],
                 "source matching must preserve the element's own value"
@@ -3209,8 +3209,8 @@ mod tests {
                     panic!("a unique deferred declaration supplies the per-file value")
                 }
             };
-            assert_eq!(projected["name"], template.attributes()["name"]);
-            assert_ne!(projected["name"], owner.values()["name"]);
+            crate::assert_differ_eq!(projected["name"], template.attributes()["name"]);
+            crate::assert_differ_ne!(projected["name"], owner.values()["name"]);
         }
     }
 
@@ -3278,7 +3278,7 @@ mod tests {
             serde_json::to_value(&projected["name"]).unwrap(),
             serde_json::to_value(&owner.attributes()["name"]).unwrap()
         );
-        assert_eq!(projected["other"], reference);
+        crate::assert_differ_eq!(projected["other"], reference);
         assert_eq!(projected.len(), 2);
         assert!(!projected.contains_key("name_prefix"));
         assert!(!projected.contains_key("foreign"));

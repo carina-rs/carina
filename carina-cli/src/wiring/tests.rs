@@ -104,11 +104,11 @@ async fn issue_4304_3a_review2_read_only_validation_preserves_authored_defaults(
     .await
     .unwrap();
     let authored = &validated.resources().providers[0].default_tags;
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         authored.get("Owner").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String("carina".into())))
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         &desired.configs().as_provider_configs()[0].default_tags,
         authored
     );
@@ -3086,7 +3086,7 @@ async fn shared_desired_pipeline_runs_host_default_tag_normalization() {
     else {
         panic!("merged tags must be a map")
     };
-    assert_eq!(tags.get("SecretTag"), Some(&public_tag));
+    carina_core::assert_differ_eq!(tags.get("SecretTag"), Some(&public_tag));
 }
 
 #[tokio::test]
@@ -3784,11 +3784,12 @@ async fn post_reconcile_managed_set_promotes_transformed_orphan_for_bindings_and
             states: &'a mut carina_core::provider::StateTransformMap,
         ) -> BoxFuture<'a, ProviderResult<()>> {
             for state in states.values_mut().filter(|state| state.exists) {
-                if state.attributes.get("status")
-                    == Some(&Value::Concrete(ConcreteValue::String(
+                if carina_core::resource::DifferEq::differ_eq(
+                    &(state.attributes.get("status")),
+                    &(Some(&Value::Concrete(ConcreteValue::String(
                         "provider-alias".into(),
-                    )))
-                {
+                    )))),
+                ) {
                     state.attributes.insert(
                         "status".to_string(),
                         Value::Concrete(ConcreteValue::String("canonical".into())),
@@ -3941,11 +3942,11 @@ async fn post_reconcile_managed_set_promotes_transformed_orphan_for_bindings_and
         .read_states()
         .find_map(|(id, state)| (id == &data_source_id).then_some(state))
         .expect("configured data source remains read");
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         data_source_state.attributes.get("status"),
         Some(&Value::Concrete(ConcreteValue::String("canonical".into())))
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         data_source_state.attributes.get("restored"),
         Some(&Value::Concrete(ConcreteValue::String("saved".into())))
     );
@@ -3975,7 +3976,7 @@ async fn post_reconcile_managed_set_promotes_transformed_orphan_for_bindings_and
         remote_bindings: &Default::default(),
         wait_aliases: &[],
     });
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         resources
             .bindings()
             .get("resource")
@@ -4100,7 +4101,7 @@ async fn combined_hydration_keeps_managed_state_out_of_same_id_data_source() {
         }
     };
     assert_eq!(state.partial_read, Some(marker));
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         state.attributes.get("managed_saved"),
         Some(&Value::Concrete(ConcreteValue::String(
             "saved-value".into()
@@ -5246,7 +5247,7 @@ let shared = read test.shared.Type {}
             panic!("managed orphan unexpectedly has an unknown create outcome: {unknown:?}")
         }
     };
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         orphan_state.attributes.get("managed_saved"),
         Some(&Value::Concrete(ConcreteValue::String(
             "managed-write-only-value".into()
@@ -5586,7 +5587,7 @@ fn normalize_state_with_ctx_prepares_config_inside_time_enabled_multithread_runt
     .expect("provider validation should run inside a time-enabled compatible runtime");
 
     assert!(validated.load(Ordering::SeqCst));
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         *received_region.lock().unwrap(),
         Some(Value::Concrete(ConcreteValue::String(
             "resolved-region".into()
@@ -5717,7 +5718,7 @@ fn state_bucket_config_prefers_default_then_first_named_then_implicit_empty() {
         construction.session().configuration().instance(),
         &provider_mod::ProviderInstanceKey::new("capture", None)
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         construction
             .session()
             .configuration()
@@ -5743,7 +5744,7 @@ fn state_bucket_config_prefers_default_then_first_named_then_implicit_empty() {
         construction.session().configuration().instance(),
         &provider_mod::ProviderInstanceKey::new("capture", None)
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         construction
             .session()
             .configuration()
@@ -10166,7 +10167,7 @@ async fn anonymous_cascade_child_create_uses_unresolved_source_after_state_ident
         .iter()
         .find(|(id, _)| id.contains(".ec2.Subnet."))
         .unwrap_or_else(|| panic!("subnet create missing from calls: {create_calls:?}"));
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         subnet_call.1.get("vpc_id"),
         Some(&string("vpc-new")),
         "anonymous subnet create must re-resolve vpc.vpc_id from the replacement VPC state. \
@@ -10351,7 +10352,7 @@ fn resolve_data_source_refs_replaces_resource_ref_with_concrete_value() {
     let DataSourceRefreshResolution::Resolved(resolved_mizzy) = &resolved[0] else {
         panic!("current-state-backed data source must be refreshable: {resolved:?}");
     };
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         resolved_mizzy.get_attr("identity_store_id"),
         Some(&Value::Concrete(ConcreteValue::String(
             identity_store_id.into()
@@ -10359,7 +10360,7 @@ fn resolve_data_source_refs_replaces_resource_ref_with_concrete_value() {
         "identity_store_id should be resolved to the concrete state value, \
          not a ResourceRef"
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         resolved_mizzy.get_attr("user_name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "gosukenator@gmail.com".into()
@@ -14151,7 +14152,7 @@ mod expand_same_config_deferred_for_tests {
         // carina#3136: the chained loop-var ref is now substituted from
         // the real refreshed element — `name` is the concrete String,
         // not an unresolved ResourceRef.
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             record_sets[0].get_attr("name"),
             Some(&Value::Concrete(ConcreteValue::String(
                 "_a1.r.example.com".into()
@@ -14161,7 +14162,7 @@ mod expand_same_config_deferred_for_tests {
         );
         // And the nested access inside a list literal
         // (`resource_records = [opt.resource_record.value]`) resolves too.
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             record_sets[0].get_attr("resource_records"),
             Some(&Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::String("_a1.acm-validations.aws.".into()))
@@ -16172,7 +16173,7 @@ mod resolved_value_constraint_gate {
         ] {
             assert!(rendered.contains(expected), "{rendered}");
         }
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             composition.signature.arguments["value"].value(),
             &source,
             "plan evaluation must not replace the stored source expression"
@@ -16443,7 +16444,7 @@ exports { team_prefix: String = "x" }"#,
             .expect("unknown module argument must remain pending");
 
         assert_eq!(composition.signature.pending_constraints.len(), 1);
-        assert_eq!(composition.signature.arguments["value"].value(), &source);
+        carina_core::assert_differ_eq!(composition.signature.arguments["value"].value(), &source);
     }
 
     #[tokio::test]
@@ -16462,7 +16463,7 @@ exports { team_prefix: String = "x" }"#,
             .expect("an unpublished argument must remain pending during planning");
 
         assert_eq!(composition.signature.pending_constraints.len(), 1);
-        assert_eq!(composition.signature.arguments["value"].value(), &source);
+        carina_core::assert_differ_eq!(composition.signature.arguments["value"].value(), &source);
     }
 
     #[tokio::test]

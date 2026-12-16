@@ -2088,7 +2088,7 @@ mod post_apply_states_tests {
             .read_states()
             .find_map(|(id, state)| (id == &ds_id).then_some(state))
             .expect("data-source entry must survive merge");
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             entry.attributes.get("arns").cloned(),
             ds_attrs.get("arns").map(|value| value.to_snapshot()),
         );
@@ -2244,7 +2244,7 @@ mod post_apply_states_tests {
             }
             Current::MissingIdentifier(state) => {
                 assert!(state.state().exists);
-                assert_eq!(
+                carina_core::assert_differ_eq!(
                     state.state().attributes.get("name"),
                     Some(&Value::Concrete(ConcreteValue::String("main".into())))
                 );
@@ -2695,7 +2695,7 @@ mod apply_state_save_tests {
             &row.stored_explicit_for_test().authored_for_assertion(),
             ExplicitFields::Struct { .. }
         ));
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             row.persisted_attributes().unwrap().to_values(),
             fresh.to_snapshot().attributes,
             "canonical identities must not replace provider observation bytes"
@@ -3377,7 +3377,7 @@ mod apply_state_save_tests {
             .find_resource_for_id(id)
             .and_then(ResourceState::persisted_attributes)
             .expect("fixture row has applied attributes");
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             attributes.get("password"),
             expected.map(|value| Value::Concrete(ConcreteValue::String(value.into())))
         );
@@ -4250,7 +4250,7 @@ mod apply_state_save_tests {
             .and_then(ResourceState::persisted_attributes)
             .expect("observed row has applied attributes");
 
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             attributes.get("name"),
             Some(Value::Concrete(ConcreteValue::String("cloud-name".into())))
         );
@@ -4318,7 +4318,7 @@ mod apply_state_save_tests {
             .persisted_attributes()
             .expect("observed row has attributes");
 
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             attributes.get("password"),
             Some(Value::Concrete(ConcreteValue::String(
                 "sent-password".into()
@@ -5959,7 +5959,7 @@ mod apply_state_save_tests {
         );
         assert_eq!(row.deposed.len(), 1);
         assert_eq!(row.deposed[0].identifier, "vpc-old");
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             row.deposed[0].persisted_attributes().get("cidr_block"),
             carina_core::value::json_to_dsl_value(&serde_json::json!("10.0.0.0/16"))
                 .unwrap()
@@ -6674,7 +6674,7 @@ mod apply_state_save_tests {
         let row = saved
             .find_resource("awscc", "db.Instance", "main")
             .expect("row should be saved");
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             row.persisted_attributes()
                 .expect("row has applied attributes")
                 .get("password"),
@@ -6767,7 +6767,7 @@ mod apply_state_save_tests {
         let row = saved
             .find_resource("mock", "test.resource", "plain-marker")
             .expect("applied row must be saved");
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             row.persisted_attributes()
                 .expect("row has applied attributes")
                 .get("password"),
@@ -6846,7 +6846,7 @@ mod apply_state_save_tests {
         let row = saved
             .find_resource("awscc", "db.Instance", "main")
             .expect("row should be saved");
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             row.persisted_attributes()
                 .expect("row has applied attributes")
                 .get("password"),
@@ -7415,7 +7415,7 @@ mod apply_state_save_tests {
             .find_resource("aws", "route53.Record", "validation_records[0]")
             .expect("new child row should be persisted");
         let deposed = row.deposed.first().expect("old instance should be deposed");
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             deposed.persisted_attributes().get("name"),
             carina_core::value::json_to_dsl_value(&serde_json::json!("old.example.com"))
                 .unwrap()
@@ -7567,7 +7567,7 @@ mod apply_state_save_tests {
         assert_eq!(deposed.identifier, "old-record-id");
         assert_eq!(deposed.key, replacement_west_key);
         assert_eq!(deposed.provider_instance.as_deref(), Some("west"));
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             deposed.persisted_attributes().get("name"),
             carina_core::value::json_to_dsl_value(&serde_json::json!("newer"))
                 .unwrap()
@@ -8033,7 +8033,7 @@ mod apply_state_save_tests {
         assert_eq!(row.deposed.len(), 1);
         assert_eq!(row.deposed[0].identifier, "bucket-old-id");
         assert_eq!(row.deposed[0].provider_instance, None);
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             row.deposed[0].persisted_attributes().get("bucket_name"),
             carina_core::value::json_to_dsl_value(&serde_json::json!("old-name"))
                 .unwrap()
@@ -8717,7 +8717,7 @@ mod stage4_unknown_err_tests {
         let row = ResourceState::from_provider_state("test.Resource", "main", "mock", &state)
             .expect("attribute writeback succeeds");
 
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             row.persisted_attributes()
                 .expect("row has applied attributes")
                 .get("payload"),
@@ -8733,7 +8733,7 @@ mod stage4_unknown_err_tests {
                     .decode_and_admit([("payload".into(), &export_json)], session)
             })
             .unwrap();
-        assert_eq!(admitted.get("payload").cloned(), Some(value));
+        carina_core::assert_differ_eq!(admitted.get("payload").cloned(), Some(value));
     }
 
     #[test]

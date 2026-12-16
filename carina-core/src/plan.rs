@@ -642,7 +642,7 @@ impl std::fmt::Display for PlanErrorDisplay<'_> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ReplaceDisplayMetadata {
     /// Index into `Plan.effects` for the Create half of this replace.
     pub create_idx: usize,
@@ -661,6 +661,36 @@ pub(crate) struct ReplaceDisplayMetadata {
     /// may contain secrets (the redaction walker visits this field
     /// in Phase 7).
     pub previous_attributes: BTreeMap<String, SnapshotValue>,
+}
+
+impl crate::resource::DifferEq for ReplaceDisplayMetadata {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            create_idx: left_create_idx,
+            delete_idx: left_delete_idx,
+            create_before_destroy: left_create_before_destroy,
+            changed_create_only: left_changed_create_only,
+            cascade_ref_hints: left_cascade_ref_hints,
+            previous_attributes: left_previous_attributes,
+        } = self;
+        let Self {
+            create_idx: right_create_idx,
+            delete_idx: right_delete_idx,
+            create_before_destroy: right_create_before_destroy,
+            changed_create_only: right_changed_create_only,
+            cascade_ref_hints: right_cascade_ref_hints,
+            previous_attributes: right_previous_attributes,
+        } = other;
+        left_create_idx == right_create_idx
+            && left_delete_idx == right_delete_idx
+            && left_create_before_destroy == right_create_before_destroy
+            && left_changed_create_only == right_changed_create_only
+            && left_cascade_ref_hints == right_cascade_ref_hints
+            && crate::resource::DifferEq::differ_eq(
+                left_previous_attributes,
+                right_previous_attributes,
+            )
+    }
 }
 
 /// Borrowed public view of replacement display metadata.
@@ -856,19 +886,6 @@ pub struct Plan<S = ModuleSource, V: PlanValueKind = NoPlaceholder> {
     destroy_ordering_notices: Vec<DestroyOrderingNotice>,
 }
 
-impl<S: PartialEq, V: PlanValueKind> PartialEq for Plan<S, V> {
-    fn eq(&self, other: &Self) -> bool {
-        self.effects == other.effects
-            && self.satisfied_waits == other.satisfied_waits
-            && self.replacement_inputs == other.replacement_inputs
-            && self.ignored_change_summaries == other.ignored_change_summaries
-            && self.replace_display == other.replace_display
-            && self.errors == other.errors
-            && self.abandoned_deposed == other.abandoned_deposed
-            && self.destroy_ordering_notices == other.destroy_ordering_notices
-    }
-}
-
 impl<S, V: PlanValueKind> Default for Plan<S, V> {
     fn default() -> Self {
         Self {
@@ -950,12 +967,6 @@ impl<S, V: PlanValueKind> std::ops::Deref for AdmittedPlan<S, V> {
     }
 }
 
-impl<S: PartialEq, V: PlanValueKind> PartialEq for AdmittedPlan<S, V> {
-    fn eq(&self, other: &Self) -> bool {
-        self.plan == other.plan
-    }
-}
-
 impl<S, V: PlanValueKind> AdmittedPlan<S, V> {
     pub fn into_unadmitted(self) -> Plan<S, V> {
         self.plan
@@ -976,7 +987,7 @@ impl<S: Clone, V: PlanValueKind> AdmittedPlan<S, V> {
 /// Effects decoded from a user-supplied saved-plan file, before schema resolution.
 /// The CLI checks source authenticity, lineage, serial and schema fingerprints.
 /// Deserialization alone does not establish those checks.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnresolvedSavedPlan {
     effects: Vec<UnresolvedSavedEffect>,
     #[serde(
@@ -2615,7 +2626,7 @@ mod tests {
         assert!(metadata.create_before_destroy);
         assert_eq!(metadata.changed_create_only, expected_changed_create_only);
         assert_eq!(metadata.cascade_ref_hints, expected_cascade_ref_hints);
-        assert_eq!(metadata.previous_attributes, expected_previous_attributes);
+        crate::assert_differ_eq!(metadata.previous_attributes, expected_previous_attributes);
     }
 
     #[test]
@@ -2636,7 +2647,7 @@ mod tests {
         assert!(info.create_before_destroy);
         assert_eq!(info.changed_create_only, &*expected_changed);
         assert_eq!(info.cascade_ref_hints, expected_hints.as_slice());
-        assert_eq!(info.previous_attributes, &expected_previous_attributes);
+        crate::assert_differ_eq!(info.previous_attributes, &expected_previous_attributes);
     }
 
     #[test]
@@ -2711,7 +2722,7 @@ mod tests {
         let deserialized = deserialize_plan(&json);
 
         assert_eq!(deserialized.effects().len(), 2);
-        assert_eq!(deserialized.replace_display, expected_replace_display);
+        crate::assert_differ_eq!(deserialized.replace_display, expected_replace_display);
     }
 
     #[test]
@@ -2755,7 +2766,7 @@ mod tests {
                 _ => None,
             })
             .expect("replacement keeps its create endpoint");
-        assert_eq!(
+        crate::assert_differ_eq!(
             created.get_attr("name"),
             Some(&Value::Concrete(crate::resource::ConcreteValue::String(
                 "main".into()
@@ -3043,6 +3054,6 @@ mod tests {
         let deserialized = deserialize_plan(&json);
         assert_eq!(plan.effects().len(), deserialized.effects().len());
         let saved = SavedPlan::from(crate::test_support::snapshot_plan(&plan));
-        assert_eq!(saved.effects(), deserialized.effects());
+        crate::assert_differ_eq!(saved.effects(), deserialized.effects());
     }
 }

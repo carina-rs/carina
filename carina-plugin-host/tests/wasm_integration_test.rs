@@ -384,7 +384,7 @@ async fn wire_boundary_default_tag_fails_before_native_and_guest_crud() {
             let Value::Concrete(ConcreteValue::Map(tags)) = &state.attributes["tags"] else {
                 panic!()
             };
-            assert_eq!(
+            carina_core::assert_differ_eq!(
                 tags["unrelated"],
                 Value::Concrete(ConcreteValue::String("valid".into()))
             );
@@ -1748,13 +1748,13 @@ async fn aws_capabilities_and_credential_import_are_unchanged() {
         .await
         .expect("the guest should receive host credentials");
 
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         state.attributes.get("access_key_id"),
         Some(&Value::Concrete(ConcreteValue::String(
             "AKIAFROMHOST".into()
         )))
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         state.attributes.get("has_session_token"),
         Some(&Value::Concrete(ConcreteValue::Bool(true)))
     );
@@ -1816,11 +1816,11 @@ async fn each_guest_call_asks_the_host_source() {
         .await
         .expect("second guest credential request should succeed");
 
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         first.attributes.get("access_key_id"),
         Some(&Value::Concrete(ConcreteValue::String("AKIAFIRST".into())))
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         second.attributes.get("access_key_id"),
         Some(&Value::Concrete(ConcreteValue::String("AKIASECOND".into())))
     );
@@ -2675,7 +2675,7 @@ async fn test_wasm_pending_create_polls_until_success() {
             .expect("a completed create has an identifier"),
     );
     assert!(state.exists);
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         state.attributes.get("__mock_create_polls_served__"),
         Some(&Value::Concrete(ConcreteValue::Int(i64::from(
             PENDING_POLLS
@@ -2707,7 +2707,7 @@ async fn test_wasm_create_read_back_completes_within_budget() {
             .expect("read-back should settle within the default budget"),
     );
 
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         state.attributes.get("computed"),
         Some(&Value::Concrete(ConcreteValue::String("ready".into())))
     );
@@ -2855,11 +2855,11 @@ async fn test_wasm_resumed_saved_read_back_from_fresh_instance_reads_by_identifi
     };
     assert_eq!(resumed.identifier().as_str(), identifier);
     let state = resumed.observed_state();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         state.attributes.get("read_identifier"),
         Some(&Value::Concrete(ConcreteValue::String(identifier.into()))),
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         state.attributes.get("computed"),
         Some(&Value::Concrete(ConcreteValue::String("ready".into()))),
     );
@@ -2948,7 +2948,7 @@ async fn test_wasm_create_read_back_budget_returns_partial_then_refresh_complete
         .await
         .expect("the next refresh should re-read the created resource")
         .into_state();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         refreshed.attributes.get("computed"),
         Some(&Value::Concrete(ConcreteValue::String("ready".into())))
     );
@@ -3162,12 +3162,12 @@ async fn test_wasm_fresh_read_uses_updated_read_back_controls() {
         .await
         .unwrap()
         .into_state();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         state.attributes.get("computed"),
         Some(&Value::Concrete(ConcreteValue::String("ready".into()))),
         "a new instance must read the updated payload, not the create-time payload",
     );
-    assert_ne!(
+    carina_core::assert_differ_ne!(
         state.attributes.get("value"),
         Some(&Value::Concrete(ConcreteValue::Int(1)))
     );
@@ -3212,11 +3212,11 @@ async fn test_wasm_pending_update_polls_until_success() {
         .expect("pending update should settle")
         .into_state_for_writeback();
 
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         state.attributes.get("value"),
         Some(&Value::Concrete(ConcreteValue::Int(2)))
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         state.attributes.get("__mock_update_polls_served__"),
         Some(&Value::Concrete(ConcreteValue::Int(i64::from(
             PENDING_POLLS
@@ -3263,7 +3263,7 @@ async fn test_wasm_update_read_back_completes_within_budget() {
         .await
         .expect("update read-back should settle within the default budget")
         .into_state_for_writeback();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         state.attributes.get("computed"),
         Some(&Value::Concrete(ConcreteValue::String("ready".into())))
     );
@@ -3328,7 +3328,7 @@ async fn test_wasm_update_read_back_budget_returns_partial_then_refresh_complete
         .await
         .expect("the next refresh should re-read the updated resource")
         .into_state();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         refreshed.attributes.get("computed"),
         Some(&Value::Concrete(ConcreteValue::String("ready".into())))
     );
@@ -3396,7 +3396,7 @@ async fn test_wasm_update_read_back_phase_regression_is_protocol_violation_and_r
         .await
         .expect("the retained update identifier must remain usable for recovery")
         .into_state();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         recovered.attributes.get("value"),
         Some(&Value::Concrete(ConcreteValue::Int(2)))
     );
@@ -3490,7 +3490,7 @@ async fn test_wasm_pending_create_can_settle_on_final_poll_at_deadline() {
             .expect("the final poll at the schema deadline should be allowed"),
     );
 
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         state.attributes.get("__mock_create_polls_served__"),
         Some(&Value::Concrete(ConcreteValue::Int(i64::from(
             PENDING_POLLS
@@ -5157,17 +5157,17 @@ async fn test_wasm_mock_provider_create_and_read() {
     )
     .expect("the created identifier is non-empty");
     assert_minted_mock_identifier(created_identifier.as_str());
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         created.attributes.get("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "my-resource".into()
         )))
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         created.attributes.get("region"),
         Some(&Value::Concrete(ConcreteValue::String("us-east-1".into())))
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         created.attributes.get("count"),
         Some(&Value::Concrete(ConcreteValue::Int(42)))
     );
@@ -5183,17 +5183,17 @@ async fn test_wasm_mock_provider_create_and_read() {
         read_state.identifier.as_deref(),
         Some(created_identifier.as_str())
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         read_state.attributes.get("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "my-resource".into()
         )))
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         read_state.attributes.get("region"),
         Some(&Value::Concrete(ConcreteValue::String("us-east-1".into())))
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         read_state.attributes.get("count"),
         Some(&Value::Concrete(ConcreteValue::Int(42)))
     );
@@ -5267,7 +5267,7 @@ async fn test_wasm_mock_provider_update_and_delete() {
             .await
             .expect("create should succeed"),
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         created.attributes.get("color"),
         Some(&Value::Concrete(ConcreteValue::String("red".into())))
     );
@@ -5297,16 +5297,16 @@ async fn test_wasm_mock_provider_update_and_delete() {
         .await
         .expect("update should succeed")
         .into_state_for_writeback();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         updated.attributes.get("color"),
         Some(&Value::Concrete(ConcreteValue::String("blue".into())))
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         updated.attributes.get("added"),
         Some(&Value::Concrete(ConcreteValue::Int(20)))
     );
     assert!(!updated.attributes.contains_key("removed"));
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         updated.attributes.get("reassert_token"),
         Some(&Value::Concrete(ConcreteValue::String("token".into())))
     );
@@ -5321,19 +5321,19 @@ async fn test_wasm_mock_provider_update_and_delete() {
         panic!("__mock_patch_ops__ should be a list, got {echoed:?}");
     };
     assert_eq!(ops.len(), 4);
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         ops[0],
         Value::Concrete(ConcreteValue::String("add:added".into()))
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         ops[1],
         Value::Concrete(ConcreteValue::String("replace:color".into()))
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         ops[2],
         Value::Concrete(ConcreteValue::String("remove:removed".into()))
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         ops[3],
         Value::Concrete(ConcreteValue::String("reassert:reassert_token".into()))
     );
@@ -5346,7 +5346,7 @@ async fn test_wasm_mock_provider_update_and_delete() {
         .await
         .expect("read should not error")
         .into_state();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         read_state.attributes.get("color"),
         Some(&Value::Concrete(ConcreteValue::String("blue".into())))
     );
@@ -5407,7 +5407,7 @@ async fn test_wasm_update_accepts_redacted_secret_in_current_state() {
         .expect("persisted current-state secrets must cross the update boundary")
         .into_state_for_writeback();
 
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         updated.attributes.get("color"),
         Some(&Value::Concrete(ConcreteValue::String("blue".into())))
     );
@@ -5452,11 +5452,11 @@ async fn test_wasm_update_carries_unchanged_redacted_secret_into_outcome() {
         .expect("unchanged persisted secrets must cross the update outcome boundary")
         .into_state_for_writeback();
 
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         updated.attributes.get("color"),
         Some(&Value::Concrete(ConcreteValue::String("blue".into())))
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         updated.attributes.get("persisted_token"),
         Some(&persisted_secret),
         "the provider must carry the typed stored secret forward unchanged",
@@ -5528,11 +5528,11 @@ async fn test_wasm_update_preserves_cloud_attribute_with_nested_stored_secret_fo
         .await
         .expect("read after update should succeed")
         .into_state();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         read.attributes.get("payload"),
         Some(&cloud_payload.to_snapshot())
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         read.attributes.get("color"),
         Some(&Value::Concrete(ConcreteValue::String("blue".into())))
     );
@@ -5558,7 +5558,7 @@ async fn test_wasm_mock_provider_normalizer() {
     }]);
     let original_attrs = resources[0].resolved_attributes();
     normalizer.normalize_desired(&mut resources).await.unwrap();
-    assert_eq!(resources[0].resolved_attributes(), original_attrs);
+    carina_core::assert_differ_eq!(resources[0].resolved_attributes(), original_attrs);
 
     // normalize_state: mock provider returns states unchanged
     let id = ResourceId::with_provider_identity("mock", "test.resource", "norm-test", None);
@@ -5578,11 +5578,11 @@ async fn test_wasm_mock_provider_normalizer() {
         .await
         .unwrap();
     let result_state = states.values().next().unwrap();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         result_state.attributes.get("key"),
         Some(&Value::Concrete(ConcreteValue::String("value".into())))
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         result_state.attributes.get("__mock_normalized_state__"),
         Some(&Value::Concrete(ConcreteValue::Bool(true))),
         "resolved-state normalization returned by the guest must be applied"
@@ -5620,14 +5620,14 @@ async fn test_wasm_mock_provider_normalizer() {
         .unwrap();
 
     assert_eq!(pending_states.len(), 2);
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         pending_states[&first_id]
             .attributes
             .get("__mock_normalized_state__"),
         Some(&Value::Concrete(ConcreteValue::String("first".into()))),
         "the first pending state must receive its own normalized WASM result"
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         pending_states[&second_id]
             .attributes
             .get("__mock_normalized_state__"),
@@ -5828,7 +5828,7 @@ async fn test_wasm_normalize_desired_preserves_ref_and_unknown_bearing_attribute
         .await
         .expect("the WASM boundary must hide values its transport cannot encode");
 
-    assert_eq!(resources[0].get_attr("tags"), Some(&expected_tags));
+    carina_core::assert_differ_eq!(resources[0].get_attr("tags"), Some(&expected_tags));
     assert!(matches!(
         resources[0].get_attr("pending"),
         Some(Value::Concrete(ConcreteValue::List(values)))
@@ -5903,9 +5903,9 @@ async fn wasm_normalize_desired_edits_known_leaves_in_mixed_containers() {
         3,
         "known apex must be removed beside deferred leaves"
     );
-    assert_eq!(names[0], string("www.example.com"));
+    carina_core::assert_differ_eq!(names[0], string("www.example.com"));
     assert!(
-        matches!(&names[1], Value::Deferred(DeferredValue::Secret(inner)) if inner.plaintext_for_test() == &string("private-leaf"))
+        matches!(&names[1], Value::Deferred(DeferredValue::Secret(inner)) if carina_core::resource::DifferEq::differ_eq(&(inner.plaintext_for_test()), &(&string("private-leaf"))))
     );
     assert!(matches!(
         &names[2],
@@ -5921,7 +5921,7 @@ async fn wasm_normalize_desired_edits_known_leaves_in_mixed_containers() {
     else {
         panic!("known rule must receive its default")
     };
-    assert_eq!(default.get("status"), Some(&string("Disabled")));
+    carina_core::assert_differ_eq!(default.get("status"), Some(&string("Disabled")));
     assert!(matches!(
         rule.get("id"),
         Some(Value::Deferred(DeferredValue::Secret(_)))
@@ -5934,8 +5934,8 @@ async fn wasm_normalize_desired_edits_known_leaves_in_mixed_containers() {
     else {
         panic!()
     };
-    assert_eq!(alias.get("dns_name"), Some(&string("target.example.com")));
-    assert_eq!(
+    carina_core::assert_differ_eq!(alias.get("dns_name"), Some(&string("target.example.com")));
+    carina_core::assert_differ_eq!(
         alias.get("$carina_deferred"),
         Some(&Value::Concrete(ConcreteValue::Int(42)))
     );
@@ -6014,14 +6014,14 @@ async fn http_wasm_normalize_desired_preserves_leaf_handles() {
     else {
         panic!()
     };
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         inner.plaintext_for_test(),
         &Value::Concrete(ConcreteValue::String("http-private".into()))
     );
     let Some(Value::Concrete(ConcreteValue::List(items))) = resources[0].get_attr("items") else {
         panic!()
     };
-    assert_eq!(items[0], reference);
+    carina_core::assert_differ_eq!(items[0], reference);
     assert!(matches!(
         &items[1],
         Value::Deferred(DeferredValue::Secret(_))
@@ -6030,7 +6030,7 @@ async fn http_wasm_normalize_desired_preserves_leaf_handles() {
     else {
         panic!()
     };
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         literal.get("$carina_deferred"),
         Some(&Value::Concrete(ConcreteValue::Int(0)))
     );
@@ -6063,7 +6063,7 @@ async fn wasm_normalize_desired_accepts_and_restores_deferred_required_together_
         .await
         .expect("a deferred companion must postpone the required-together check");
 
-    assert_eq!(resources[0].get_attr("companion"), Some(&deferred));
+    carina_core::assert_differ_eq!(resources[0].get_attr("companion"), Some(&deferred));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6095,7 +6095,7 @@ async fn test_wasm_pending_state_accepts_one_rekeyed_result_and_rejects_zero_res
     normalize_provider_states(normalizer.as_ref(), &mut rekeyed_states)
         .await
         .expect("a single pending result is correlated by position, not guest key");
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         rekeyed_states[&rekeyed_id]
             .attributes
             .get("__mock_normalized_state__"),
@@ -6145,7 +6145,7 @@ async fn test_wasm_pending_state_accepts_one_rekeyed_result_and_rejects_zero_res
     )
     .await
     .expect("a single pending hydrate result is correlated by position, not guest key");
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         hydrate_states[&hydrate_id]
             .attributes
             .get("__mock_hydrated_read_state__"),
@@ -6230,7 +6230,7 @@ async fn test_wasm_resolved_wire_key_collisions_are_normalized_one_at_a_time() {
         .unwrap();
 
     for (id, expected) in [(&first_id, "first"), (&second_id, "second")] {
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             states[id].attributes.get("__mock_normalized_state__"),
             Some(&Value::Concrete(ConcreteValue::String(
                 expected.to_string().into()
@@ -6274,7 +6274,7 @@ async fn test_wasm_resolved_wire_key_collisions_are_normalized_one_at_a_time() {
     .unwrap();
 
     for (id, expected) in [(&first_id, "first"), (&second_id, "second")] {
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             hydrate_states[id]
                 .attributes
                 .get("__mock_hydrated_read_state__"),
@@ -6375,7 +6375,7 @@ async fn test_wasm_normalizer_rejects_missing_and_extra_state_keys_atomically() 
         let result = normalize_provider_states(normalizer.as_ref(), &mut states).await;
 
         assert!(result.is_err(), "{identity} must be rejected");
-        assert_eq!(states, before, "key mismatches must be atomic");
+        carina_core::assert_differ_eq!(states, before, "key mismatches must be atomic");
     }
 
     for identity in [
@@ -6417,7 +6417,7 @@ async fn test_wasm_normalizer_rejects_missing_and_extra_state_keys_atomically() 
         .await;
 
         assert!(result.is_err(), "{identity} must be rejected");
-        assert_eq!(states, before, "key mismatches must be atomic");
+        carina_core::assert_differ_eq!(states, before, "key mismatches must be atomic");
     }
 }
 
@@ -6531,19 +6531,19 @@ async fn test_wasm_hydrate_keeps_marker_strings_plain_top_level_and_nested() {
     .await
     .expect("hydrate persisted strings and typed secrets");
 
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         states[&top_plain_id]
             .attributes
             .get("__mock_hydrated_read_state__"),
         Some(&plain),
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         states[&top_secret_id]
             .attributes
             .get("__mock_hydrated_read_state__"),
         Some(&redacted),
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         states[&nested_id]
             .attributes
             .get("__mock_hydrated_read_state__"),
@@ -6664,7 +6664,7 @@ async fn test_wasm_normalize_state_trap_is_an_error_and_does_not_mutate_state() 
         .expect_err("a guest normalizer trap must become a normalizer error");
 
     assert!(error.to_string().contains("normalize_state"));
-    assert_eq!(states, before, "guest traps must be atomic");
+    carina_core::assert_differ_eq!(states, before, "guest traps must be atomic");
 
     let create_id = ResourceId::with_provider_identity("mock", "test.resource", "after-trap", None);
     let resource = Resource::with_provider("mock", "test.resource", "after-trap", None);
@@ -6866,8 +6866,9 @@ async fn test_wasm_provider_normalizer_errors_are_structured_and_do_not_poison_i
             .as_deref(),
         Some("mock")
     );
-    assert_eq!(
-        desired_resources, desired_before,
+    carina_core::assert_differ_eq!(
+        desired_resources,
+        desired_before,
         "provider normalizer errors must be atomic and restore stripped attributes"
     );
 
@@ -6917,7 +6918,7 @@ async fn test_wasm_provider_normalizer_errors_are_structured_and_do_not_poison_i
             .map(|id| id.as_resource_id()),
         Some(&id)
     );
-    assert_eq!(states, before, "provider normalizer errors must be atomic");
+    carina_core::assert_differ_eq!(states, before, "provider normalizer errors must be atomic");
 
     normalizer
         .normalize_desired(&mut recovery_resources)
@@ -6958,8 +6959,9 @@ async fn test_wasm_provider_normalizer_errors_are_structured_and_do_not_poison_i
             .map(|id| id.as_resource_id()),
         Some(&hydrate_id)
     );
-    assert_eq!(
-        hydrate_states, hydrate_before,
+    carina_core::assert_differ_eq!(
+        hydrate_states,
+        hydrate_before,
         "provider hydration errors must be atomic"
     );
 
@@ -7009,7 +7011,7 @@ async fn test_wasm_normalizer_rejects_out_of_range_duration_without_mutating_res
 
     assert!(error.to_string().contains("duration"));
     assert!(error.detail().cause().is_some());
-    assert_eq!(resources, before, "failed encoding must be atomic");
+    carina_core::assert_differ_eq!(resources, before, "failed encoding must be atomic");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -7040,7 +7042,7 @@ async fn test_wasm_normalize_state_rejects_unresolved_enum_without_mutation() {
         .expect_err("unresolved enum identifiers must fail boundary encoding");
 
     assert!(error.to_string().contains("unresolved enum identifier"));
-    assert_eq!(states, before, "failed encoding must be atomic");
+    carina_core::assert_differ_eq!(states, before, "failed encoding must be atomic");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -7075,7 +7077,7 @@ async fn test_wasm_hydrate_rejects_unresolved_enum_without_mutation() {
     .expect_err("unresolved saved enum identifiers must fail boundary encoding");
 
     assert!(error.to_string().contains("unresolved enum identifier"));
-    assert_eq!(states, before, "failed encoding must be atomic");
+    carina_core::assert_differ_eq!(states, before, "failed encoding must be atomic");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -7100,7 +7102,7 @@ async fn test_wasm_normalize_desired_preserves_secret() {
 
     normalizer.normalize_desired(&mut resources).await.unwrap();
 
-    assert_eq!(resources[0].get_attr("api_key"), Some(&secret));
+    carina_core::assert_differ_eq!(resources[0].get_attr("api_key"), Some(&secret));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -7146,7 +7148,7 @@ async fn test_wasm_mock_provider_hydrate_read_state_preserves_host_ids() {
     for (index, id) in ids.iter().enumerate() {
         let state = &states[id];
         assert_eq!(&state.id, id, "the original host ResourceId must survive");
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             state.attributes.get("__mock_hydrated_read_state__"),
             Some(&Value::Concrete(ConcreteValue::String(
                 format!("marker-{index}").into()
@@ -7218,19 +7220,19 @@ async fn test_wasm_mock_provider_read_data_source_dispatches_override() {
                 .expect("read_data_source should dispatch to the plugin override");
 
             assert!(state.exists, "state should be marked as existing");
-            assert_eq!(
+            carina_core::assert_differ_eq!(
                 state.attributes.get("__mock_read_data_source__"),
                 Some(&Value::Concrete(ConcreteValue::Bool(true))),
                 "sentinel attribute must be present — proves the plugin override ran"
             );
-            assert_eq!(
+            carina_core::assert_differ_eq!(
                 state.attributes.get("identity_store_id"),
                 Some(&Value::Concrete(ConcreteValue::String(
                     "d-1234567890".into()
                 ))),
                 "input attributes must cross the WASM boundary unchanged"
             );
-            assert_eq!(
+            carina_core::assert_differ_eq!(
                 state.attributes.get("user_name"),
                 Some(&Value::Concrete(ConcreteValue::String(
                     "alice@example.com".into()
@@ -7401,7 +7403,7 @@ async fn raw_float_normalization_outputs_are_rejected_atomically() {
             .await
             .unwrap_err();
         assert_raw_float_cause(&error, category, "normalize_desired");
-        assert_eq!(resources, before);
+        carina_core::assert_differ_eq!(resources, before);
         let id = ResourceId::with_provider_identity("mock", "test.resource", selector, None);
         let mut states = HashMap::from([(
             id.clone(),
@@ -7412,7 +7414,7 @@ async fn raw_float_normalization_outputs_are_rejected_atomically() {
             .await
             .unwrap_err();
         assert_raw_float_cause(&error, category, "normalize_state");
-        assert_eq!(states, before);
+        carina_core::assert_differ_eq!(states, before);
         let saved = lifted_saved_attrs([(id.clone(), HashMap::new())]);
         let error = hydrate_provider_states(
             normalizer.as_ref(),
@@ -7422,7 +7424,7 @@ async fn raw_float_normalization_outputs_are_rejected_atomically() {
         .await
         .unwrap_err();
         assert_raw_float_cause(&error, category, "hydrate_read_state");
-        assert_eq!(states, before);
+        carina_core::assert_differ_eq!(states, before);
     }
 }
 

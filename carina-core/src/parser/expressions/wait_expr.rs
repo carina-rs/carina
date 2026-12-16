@@ -515,8 +515,8 @@ mod tests {
     #[test]
     fn parses_string_rhs() {
         let we = parse_one("wait cert {\n    until = cert.status == \"ISSUED\"\n}");
-        assert_eq!(
-            we.until_predicate.rhs,
+        crate::assert_differ_eq!(
+            we.until_predicate.rhs.to_value(),
             Value::Concrete(ConcreteValue::String("ISSUED".into()))
         );
     }
@@ -543,8 +543,8 @@ mod tests {
     #[test]
     fn parses_int_rhs() {
         let we = parse_one("wait job {\n    until = job.completed_steps == 10\n}");
-        assert_eq!(
-            we.until_predicate.rhs,
+        crate::assert_differ_eq!(
+            we.until_predicate.rhs.to_value(),
             Value::Concrete(ConcreteValue::Int(10))
         );
     }
@@ -552,8 +552,8 @@ mod tests {
     #[test]
     fn parses_bool_rhs() {
         let we = parse_one("wait flag {\n    until = flag.enabled == true\n}");
-        assert_eq!(
-            we.until_predicate.rhs,
+        crate::assert_differ_eq!(
+            we.until_predicate.rhs.to_value(),
             Value::Concrete(ConcreteValue::Bool(true))
         );
     }

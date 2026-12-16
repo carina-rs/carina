@@ -1037,7 +1037,7 @@ pub enum ConfigurationBlock {
     Exports,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct SyntaxInventory<
     B: crate::resource::BindingAddress = crate::resource::RelativeBindingName,
 > {

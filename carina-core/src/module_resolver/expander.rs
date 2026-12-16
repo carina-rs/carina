@@ -2,6 +2,7 @@
 //! reference rewriting.
 
 use crate::parser::ParseErrorLeaf;
+use crate::resource::SameContent;
 use crate::resource::ValueKind;
 use crate::validation::secret_uses::SecretUses;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -665,7 +666,7 @@ impl<P: TypeResolutionPolicy> ModuleResolver<'_, P> {
                                 .is_some_and(|argument| argument.forwarded_from_enclosing_parameter)
                         },
                     );
-                if next != current.argument
+                if !next.same_content(&current.argument)
                     || caller_reference != current.caller_reference
                     || forwarded_from_enclosing_parameter
                         != current.forwarded_from_enclosing_parameter
@@ -4816,7 +4817,7 @@ mod tests {
             )),
         ]));
         let value = value.resolve_root(&crate::resource::RootScope::new());
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::value_walk::select_expanded_module_ifs_with_conditions(&value)
                 .unwrap()
                 .0,

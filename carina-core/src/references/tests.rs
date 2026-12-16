@@ -928,7 +928,7 @@ async fn round9_scalar_to_list_union_enumerates_planning_and_display_operands() 
         string("alias/saved"),
     );
     let id = &fixture.desired[0].id;
-    assert_eq!(
+    crate::assert_differ_eq!(
         fixture.desired[0].attributes["key"],
         string("alias/desired")
     );
@@ -974,11 +974,11 @@ async fn round9_scalar_to_list_union_enumerates_planning_and_display_operands() 
         .await
         .expect("fresh display preparation must enumerate canonical historical operands too");
     check_batch();
-    assert_eq!(
+    crate::assert_differ_eq!(
         fixture.desired[0].attributes["key"],
         string("alias/desired")
     );
-    assert_eq!(fixture.saved.get(id).unwrap(), &saved_before);
+    crate::assert_differ_eq!(fixture.saved.get(id).unwrap(), &saved_before);
 }
 
 #[tokio::test]
@@ -1324,7 +1324,7 @@ async fn unequal_raw_references_compare_only_canonical_identity_and_preserve_raw
         );
         let witness = fixture.prepare().await.unwrap();
         assert!(fixture.plan(&witness).unwrap().effects().is_empty());
-        assert_eq!(fixture.desired[0].attributes["key"], string("alias/live"));
+        crate::assert_differ_eq!(fixture.desired[0].attributes["key"], string("alias/live"));
         let calls = fixture.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].len(), 2);
@@ -1384,7 +1384,7 @@ async fn arn_returning_resource_detects_repoint_and_region_account_differences()
             let witness = fixture.prepare().await.unwrap();
             let plan = fixture.plan(&witness).unwrap();
             assert!(!plan.effects().is_empty());
-            assert_eq!(fixture.desired[0].attributes["key"], string("alias/live"));
+            crate::assert_differ_eq!(fixture.desired[0].attributes["key"], string("alias/live"));
         }
     }
 }
@@ -1666,7 +1666,7 @@ async fn accepted_write_only_reference_fallback_uses_the_same_identity_rules() {
     );
     let witness = fixture.prepare().await.unwrap();
     assert!(fixture.plan(&witness).unwrap().effects().is_empty());
-    assert_eq!(
+    crate::assert_differ_eq!(
         fixture.saved.get(&fixture.desired[0].id).unwrap()["key"],
         (string("key/a")).to_snapshot()
     );
@@ -2423,7 +2423,7 @@ async fn apply_concrete_plan_reference_reresolves_without_widening_equivalent_pa
             }
         );
         if target_key == "key/b" {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 updates[0]
                     .patch()
                     .ops

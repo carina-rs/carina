@@ -4570,7 +4570,7 @@ async fn valid_checked_values_preserve_create_payload_and_update_patch() {
 
     assert_eq!(result.success_count, 2);
     assert_eq!(result.failure_count(), 0);
-    assert_eq!(
+    crate::assert_differ_eq!(
         provider.captured_create_resources()[0].get_attr("target"),
         Some(&create_value)
     );
@@ -4581,7 +4581,7 @@ async fn valid_checked_values_preserve_create_payload_and_update_patch() {
         .iter()
         .find(|op| op.key() == "target")
         .expect("valid target must remain in the update patch");
-    assert_eq!(target.sent_value(), Some(&update_value));
+    crate::assert_differ_eq!(target.sent_value(), Some(&update_value));
     assert!(
         requests[0].patch().ops.iter().any(
             |op| matches!(op, crate::provider::PatchOp::Reassert { key, .. } if key == "token")
@@ -7193,7 +7193,7 @@ async fn test_apply_renormalizes_after_resolution() {
 
     let captured = provider.captured_create_resources();
     assert_eq!(captured.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         captured[0].get_attr("marker"),
         Some(&Value::Concrete(ConcreteValue::String("CANONICAL".into()))),
         "apply path must re-run normalize_desired so the provider \
@@ -7702,7 +7702,7 @@ async fn test_apply_reapplies_canonicalize_stage() {
 
     let captured = provider.captured_create_resources();
     assert_eq!(captured.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         captured[0].get_attr("subject"),
         Some(&Value::Concrete(ConcreteValue::StringList(vec![
             "repo:foo:*".into()
@@ -7779,7 +7779,7 @@ async fn test_apply_renormalizes_update_path() {
         .iter()
         .find(|op| op.key() == "marker")
         .expect("patch must contain the changed `marker` attribute");
-    assert_eq!(
+    crate::assert_differ_eq!(
         marker_op.sent_value(),
         Some(&Value::Concrete(ConcreteValue::String("CANONICAL".into()))),
         "Update patch must carry the re-normalized value, not raw DSL"
@@ -7882,15 +7882,15 @@ async fn test_apply_update_patch_preserves_provider_default_tags() {
             tags_op.sent_value()
         );
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         tags.get("Name"),
         Some(&Value::Concrete(ConcreteValue::String("v1".into())))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         tags.get("ManagedBy"),
         Some(&Value::Concrete(ConcreteValue::String("carina".into())))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         tags.get("Project"),
         Some(&Value::Concrete(ConcreteValue::String("issue-3480".into())))
     );
@@ -8178,7 +8178,7 @@ async fn test_apply_effective_changed_includes_resource_ref_changed_during_resol
         .iter()
         .find(|op| op.key() == "description")
         .expect("apply-time resolved ResourceRef must be added to the patch");
-    assert_eq!(
+    crate::assert_differ_eq!(
         description_op.sent_value(),
         Some(&Value::Concrete(ConcreteValue::String("new".into())))
     );
@@ -8460,14 +8460,14 @@ async fn test_apply_renormalizes_nested_value_under_ref_bearing_resource() {
     let Some(Value::Concrete(ConcreteValue::Map(cfg))) = b.get_attr("config") else {
         panic!("expected config Map on b, got {:?}", b.get_attr("config"));
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         cfg.get("marker"),
         Some(&Value::Concrete(ConcreteValue::String("CANONICAL".into()))),
         "nested value under a ref-bearing resource must be \
          re-normalized at apply, not reverted to raw DSL"
     );
     // The ref itself must still have resolved correctly.
-    assert_eq!(
+    crate::assert_differ_eq!(
         b.get_attr("ref_a"),
         Some(&Value::Concrete(ConcreteValue::String("id-123".into()))),
         "ResourceRef must resolve from a's post-create state"
@@ -8538,7 +8538,7 @@ async fn apply_resolves_field_access_through_aliased_for_expanded_address() {
         })
         .expect("consumer")
         .clone();
-    assert_eq!(
+    crate::assert_differ_eq!(
         consumer.get_attr("name"),
         Some(&Value::root_resource_ref("roles[0]", "identifier", vec![])),
         "alias access must be canonical before apply"
@@ -8598,7 +8598,7 @@ async fn apply_resolves_field_access_through_aliased_for_expanded_address() {
         .iter()
         .find(|resource| resource.id == consumer.id)
         .expect("consumer reached provider");
-    assert_eq!(
+    crate::assert_differ_eq!(
         applied_consumer.get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("role-0-id".into())))
     );
@@ -10156,7 +10156,7 @@ async fn update_protocol_violation_preserves_identifier_for_recovery_refresh() {
         panic!("failed update recovery changed the current-state classification")
     };
     assert_eq!(recovered.identifier().as_str(), "stable-update-id");
-    assert_eq!(
+    crate::assert_differ_eq!(
         recovered.state().attributes.get("recovered"),
         Some(&(Value::Concrete(ConcreteValue::Bool(true))).to_snapshot())
     );
@@ -10305,7 +10305,7 @@ async fn test_resource_ref_resolved_from_predecessor_state() {
     // Second call should be subnet with resolved vpc_id
     assert_eq!(create_calls[1].0, subnet_id.to_string());
     let subnet_attrs = &create_calls[1].1;
-    assert_eq!(
+    crate::assert_differ_eq!(
         subnet_attrs.get("vpc_id"),
         Some(&Value::Concrete(ConcreteValue::String("vpc-12345".into()))),
         "Subnet's vpc_id should be resolved from VPC state, got: {:?}",
@@ -10764,7 +10764,7 @@ async fn cascading_replacement_child_create_uses_new_parent_binding() {
         .iter()
         .find(|(id, _)| id == "ec2.Subnet.subnet")
         .unwrap_or_else(|| panic!("subnet create missing from calls: {calls:?}"));
-    assert_eq!(
+    crate::assert_differ_eq!(
         subnet_create.1.get("vpc_id"),
         Some(&Value::Concrete(ConcreteValue::String("vpc-new".into()))),
         "subnet create must resolve vpc.vpc_id from the replacement VPC state; calls: {calls:?}"
@@ -11592,7 +11592,7 @@ async fn test_chained_index_then_nested_field_resolves_from_post_create_state() 
     let (record_call_id, record_attrs) = &calls[1];
     assert_eq!(record_call_id, &record_id.to_string());
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         record_attrs.get("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "_abc.example.com.".into()
@@ -11604,7 +11604,7 @@ async fn test_chained_index_then_nested_field_resolves_from_post_create_state() 
     let resource_records = record_attrs
         .get("resource_records")
         .expect("record must carry `resource_records` attribute");
-    assert_eq!(
+    crate::assert_differ_eq!(
         resource_records,
         &Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
             ConcreteValue::String("_xyz.acm-validations.aws.".into())
@@ -12981,7 +12981,7 @@ async fn test_data_source_read_state_resolves_for_downstream_resource() {
     let resolved = role_attrs
         .get("assume_role_policy_document_arns")
         .expect("downstream attr must be present in the create call");
-    assert_eq!(
+    crate::assert_differ_eq!(
         resolved,
         &Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
             ConcreteValue::String(arn_value.to_string().into())
@@ -13132,7 +13132,7 @@ async fn test_apply_time_data_source_read_publishes_for_downstream_resource() {
 
     let read_requests = provider.captured_data_source_reads();
     assert_eq!(read_requests.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         read_requests[0].get_attr("filter"),
         Some(&Value::Concrete(ConcreteValue::String(
             "target-generated".into()
@@ -13145,7 +13145,7 @@ async fn test_apply_time_data_source_read_publishes_for_downstream_resource() {
         .iter()
         .find(|resource| resource.id == consumer_id)
         .expect("consumer create request should be captured");
-    assert_eq!(
+    crate::assert_differ_eq!(
         consumer_create.get_attr("description"),
         Some(&Value::Concrete(ConcreteValue::String(
             "target-generated".into()
@@ -14883,7 +14883,7 @@ fn review6_4283_historical_secret_rehydration_preserves_approval_order() {
         let Effect::DeferredReplace(payload) = &restored.effects()[0] else {
             panic!("historical restoration changed the deferred endpoint");
         };
-        assert_eq!(payload.deletes[0].previous_attributes, verified.attributes);
+        crate::assert_differ_eq!(payload.deletes[0].previous_attributes, verified.attributes);
         assert_eq!(
             payload.display_glyph(),
             if create_first { "+/-" } else { "-/+" },

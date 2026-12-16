@@ -2383,7 +2383,7 @@ mod tests {
         let DataSourceValue::Read(verified) = &rehydrated.data_source_values()[0].value else {
             panic!("read outcome changed variants")
         };
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             verified.attributes.get("token"),
             Some(&plaintext.to_snapshot())
         );
@@ -2578,18 +2578,22 @@ mod tests {
                 let received = received.lock().unwrap();
                 for event in received.iter() {
                     assert!(
-                        recorded.iter().any(|config| config
-                            .attributes
-                            .clone()
-                            .into_try_map(|value| Ok::<_, std::convert::Infallible>(
-                                value.as_public().unwrap().as_value().clone()
-                            ))
-                            .unwrap()
-                            == event.attributes),
+                        recorded
+                            .iter()
+                            .any(|config| carina_core::resource::DifferEq::differ_eq(
+                                &(config
+                                    .attributes
+                                    .clone()
+                                    .into_try_map(|value| Ok::<_, std::convert::Infallible>(
+                                        value.as_public().unwrap().as_value().clone()
+                                    ))
+                                    .unwrap()),
+                                &(event.attributes)
+                            )),
                         "{event:?}"
                     );
                     if event.phase != "validate" {
-                        assert_eq!(
+                        carina_core::assert_differ_eq!(
                             event.attributes,
                             recorded
                                 .iter()

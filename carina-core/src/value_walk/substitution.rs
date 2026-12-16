@@ -653,7 +653,7 @@ mod argument_tests {
             Value::Deferred(DeferredValue::FunctionCall { .. })
         ));
         if let Value::Deferred(DeferredValue::FunctionCall { args, .. }) = product.value {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 args[0].value(),
                 Some(&AuthoredValue::Concrete(ConcreteValue::Int(2)))
             );

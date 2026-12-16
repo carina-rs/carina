@@ -680,10 +680,13 @@ mod tests {
             .unwrap();
             for (prepared, authored) in prepared.into_iter().zip(&queries) {
                 if completed {
-                    assert_eq!(prepared.attributes["name_regex"], text("k2"));
-                    assert_eq!(prepared.attributes["identifier"], text("old-id"));
+                    carina_core::assert_differ_eq!(prepared.attributes["name_regex"], text("k2"));
+                    carina_core::assert_differ_eq!(
+                        prepared.attributes["identifier"],
+                        text("old-id")
+                    );
                 } else {
-                    assert_eq!(prepared.attributes, authored.attributes);
+                    carina_core::assert_differ_eq!(prepared.attributes, authored.attributes);
                 }
                 assert_eq!(
                     prepared.attributes.keys().collect::<Vec<_>>(),
@@ -697,7 +700,7 @@ mod tests {
                     &std::iter::once(ResolvedResourceId::new(managed[0].id.clone())).collect()
                 );
             }
-            assert_eq!(values.data_sources(), &queries);
+            carina_core::assert_differ_eq!(values.data_sources(), queries.as_slice());
         }
     }
 

@@ -529,8 +529,11 @@ mod tests {
                         let Effect::Create(prepared) = &scheduled.effects()[0] else {
                             unreachable!()
                         };
-                        assert_eq!(prepared.get_attr("name"), target.get_attr("name"));
-                        assert_eq!(
+                        crate::assert_differ_eq!(
+                            prepared.get_attr("name"),
+                            target.get_attr("name")
+                        );
+                        crate::assert_differ_eq!(
                             permit.request().resource().as_resource().get_attr("name"),
                             prepared.get_attr("name")
                         );

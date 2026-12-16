@@ -1557,7 +1557,7 @@ fn longer_reference_chain_resolves_from_state_for_legacy_identity_migration() {
     )
     .expect("historical identity fixture remains available");
 
-    assert_eq!(resolved, Some(concrete_string("resolved-name")));
+    crate::assert_differ_eq!(resolved, Some(concrete_string("resolved-name")));
 }
 
 #[test]
@@ -1586,7 +1586,7 @@ fn historical_identity_binding_selects_siblings_and_rejects_hashes_with_typed_pa
             .collect()
     };
     let ordinary = Value::root_resource_ref("source", "details", vec!["name".to_string()]);
-    assert_eq!(
+    crate::assert_differ_eq!(
         resolve_deferred_create_only_value(
             &ordinary,
             &find_state,
@@ -2856,15 +2856,15 @@ fn test_carry_prefix_canonicalization_preserves_authored_expressions() {
 
     let original_attributes = authored.attributes.clone();
     carry_prefix_canonicalization(&canonical, &mut authored);
-    assert_eq!(authored.attributes, original_attributes);
+    crate::assert_differ_eq!(authored.attributes, original_attributes);
     assert!(authored.prefixes.is_empty());
 
     canonical.prefixes.insert("name".into(), "consumer-".into());
     carry_prefix_canonicalization(&canonical, &mut authored);
     assert!(!authored.attributes.contains_key("name_prefix"));
-    assert_eq!(authored.attributes["name"], canonical.attributes["name"]);
+    crate::assert_differ_eq!(authored.attributes["name"], canonical.attributes["name"]);
     assert_eq!(authored.prefixes, canonical.prefixes);
-    assert_eq!(authored.attributes["comment"], expression);
+    crate::assert_differ_eq!(authored.attributes["comment"], expression);
 }
 
 #[test]
@@ -2990,7 +2990,7 @@ fn test_reconcile_prefixed_names_reuses_state_name_when_prefix_matches() {
     });
 
     // Matching prefix provenance fixes the pending name to the existing value.
-    assert_eq!(
+    crate::assert_differ_eq!(
         resources[0].get_attr("bucket_name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "my-app-existing1".into()
@@ -10306,14 +10306,14 @@ fn identity_projection_evaluates_env_from_the_caller_snapshot() {
         let Some(DesiredCreateOnlyValue::Resolved(actual)) = create_only.values.get("name") else {
             panic!("the state-backed env call must resolve for create-only comparison");
         };
-        assert_eq!(actual.value, concrete_string(expected));
+        crate::assert_differ_eq!(actual.value, concrete_string(expected));
         let identity =
             DesiredIdentityValues::from_resource(&desired, &schema, &find_state, &context)
                 .expect("environment-backed identity material is available");
         let Some(DesiredIdentityValue::Resolved(actual)) = identity.values.values().next() else {
             panic!("the state-backed env call must resolve for declared-identity comparison");
         };
-        assert_eq!(actual.value, concrete_string(expected));
+        crate::assert_differ_eq!(actual.value, concrete_string(expected));
     }
 }
 

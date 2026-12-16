@@ -189,15 +189,15 @@ mod tests {
 
     #[test]
     fn basic_subnet_calculation() {
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("10.0.0.0/16", 8, 0).unwrap(),
             Value::Concrete(ConcreteValue::String("10.0.0.0/24".into()))
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("10.0.0.0/16", 8, 1).unwrap(),
             Value::Concrete(ConcreteValue::String("10.0.1.0/24".into()))
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("10.0.0.0/16", 8, 2).unwrap(),
             Value::Concrete(ConcreteValue::String("10.0.2.0/24".into()))
         );
@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn subnet_255() {
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("10.0.0.0/16", 8, 255).unwrap(),
             Value::Concrete(ConcreteValue::String("10.0.255.0/24".into()))
         );
@@ -213,15 +213,15 @@ mod tests {
 
     #[test]
     fn slash_8_to_slash_16() {
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("10.0.0.0/8", 8, 0).unwrap(),
             Value::Concrete(ConcreteValue::String("10.0.0.0/16".into()))
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("10.0.0.0/8", 8, 1).unwrap(),
             Value::Concrete(ConcreteValue::String("10.1.0.0/16".into()))
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("10.0.0.0/8", 8, 255).unwrap(),
             Value::Concrete(ConcreteValue::String("10.255.0.0/16".into()))
         );
@@ -229,15 +229,15 @@ mod tests {
 
     #[test]
     fn slash_24_to_slash_28() {
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("192.168.1.0/24", 4, 0).unwrap(),
             Value::Concrete(ConcreteValue::String("192.168.1.0/28".into()))
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("192.168.1.0/24", 4, 1).unwrap(),
             Value::Concrete(ConcreteValue::String("192.168.1.16/28".into()))
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("192.168.1.0/24", 4, 15).unwrap(),
             Value::Concrete(ConcreteValue::String("192.168.1.240/28".into()))
         );
@@ -245,11 +245,11 @@ mod tests {
 
     #[test]
     fn slash_0_base() {
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("0.0.0.0/0", 8, 0).unwrap(),
             Value::Concrete(ConcreteValue::String("0.0.0.0/8".into()))
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("0.0.0.0/0", 8, 10).unwrap(),
             Value::Concrete(ConcreteValue::String("10.0.0.0/8".into()))
         );
@@ -258,11 +258,11 @@ mod tests {
     #[test]
     fn single_host_subnet() {
         // /24 + 8 newbits = /32
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("192.168.1.0/24", 8, 0).unwrap(),
             Value::Concrete(ConcreteValue::String("192.168.1.0/32".into()))
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("192.168.1.0/24", 8, 42).unwrap(),
             Value::Concrete(ConcreteValue::String("192.168.1.42/32".into()))
         );
@@ -270,11 +270,11 @@ mod tests {
 
     #[test]
     fn newbits_1_halves_network() {
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("10.0.0.0/16", 1, 0).unwrap(),
             Value::Concrete(ConcreteValue::String("10.0.0.0/17".into()))
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("10.0.0.0/16", 1, 1).unwrap(),
             Value::Concrete(ConcreteValue::String("10.0.128.0/17".into()))
         );
@@ -388,7 +388,7 @@ mod tests {
     #[test]
     fn base_address_masked_to_network() {
         // Even if the input has host bits set, they are masked off
-        assert_eq!(
+        crate::assert_differ_eq!(
             cidr_subnet("10.0.0.5/16", 8, 1).unwrap(),
             Value::Concrete(ConcreteValue::String("10.0.1.0/24".into()))
         );

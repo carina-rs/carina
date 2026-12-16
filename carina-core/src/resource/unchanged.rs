@@ -1,6 +1,6 @@
 //! Equality for checking a value before and after a step on the same tree.
 //!
-//! Concrete leaves follow `Value::eq`; unknowns compare by reason. Deferred
+//! Concrete leaves follow `DifferEq`; unknowns compare by reason. Deferred
 //! expressions compare variant by variant, ignoring source locations and other
 //! diagnostic metadata (`source_line`, `source_file`, `source_expression`, display
 //! roots). Function calls compare by name and arguments, ignoring function tables
@@ -8,54 +8,13 @@
 //! Maps ignore insertion order; lists retain it.
 
 use super::{
-    AbsoluteBindingAddress, AccessExpr, BindingAddress, ConcreteValue, DeferredValue,
-    FunctionArgument, InterpolationPart, NoPlaceholder, StructuralOperand, Value, ValueKind,
+    AccessExpr, BindingAddress, ConcreteValue, DeferredValue, FunctionArgument, InterpolationPart,
+    StructuralOperand, Value, ValueKind,
 };
 use indexmap::IndexMap;
 
 #[cfg(test)]
 mod tests;
-
-/// A comparison-only view. It cannot expose or convert back to a `Value`, and
-/// deliberately has no Debug/Display implementation: it may borrow plaintext.
-pub(crate) struct UnchangedSnapshot<
-    'a,
-    P: ValueKind + Eq = NoPlaceholder,
-    B: BindingAddress = AbsoluteBindingAddress,
-> {
-    root: Root<'a, P, B>,
-}
-
-enum Root<'a, P: ValueKind + Eq, B: BindingAddress> {
-    Value(&'a Value<P, B>),
-    Attributes(&'a IndexMap<String, Value<P, B>>),
-}
-
-impl<'a, P: ValueKind + Eq, B: BindingAddress> UnchangedSnapshot<'a, P, B> {
-    pub(crate) fn value(value: &'a Value<P, B>) -> Self {
-        Self {
-            root: Root::Value(value),
-        }
-    }
-
-    pub(crate) fn attributes(attributes: &'a IndexMap<String, Value<P, B>>) -> Self {
-        Self {
-            root: Root::Attributes(attributes),
-        }
-    }
-}
-
-impl<P: ValueKind + Eq, B: BindingAddress> PartialEq for UnchangedSnapshot<'_, P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        match (&self.root, &other.root) {
-            (Root::Value(a), Root::Value(b)) => same_value(a, b),
-            (Root::Attributes(a), Root::Attributes(b)) => same_map(a, b),
-            (Root::Value(_), Root::Attributes(_)) | (Root::Attributes(_), Root::Value(_)) => false,
-        }
-    }
-}
-
-impl<P: ValueKind + Eq, B: BindingAddress> Eq for UnchangedSnapshot<'_, P, B> {}
 
 fn same_slice<T>(a: &[T], b: &[T], compare: impl Fn(&T, &T) -> bool) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| compare(a, b))
@@ -78,7 +37,10 @@ fn same_map<P: ValueKind + Eq, B: BindingAddress>(
             .all(|(key, a)| b.get(key).is_some_and(|b| same_value(a, b)))
 }
 
-fn same_value<P: ValueKind + Eq, B: BindingAddress>(a: &Value<P, B>, b: &Value<P, B>) -> bool {
+pub(super) fn same_value<P: ValueKind + Eq, B: BindingAddress>(
+    a: &Value<P, B>,
+    b: &Value<P, B>,
+) -> bool {
     match a {
         Value::Reference(never) => match *P::no_reference_payload(never) {},
         Value::Conversion(never) => match *P::no_conversion_payload(never) {},
@@ -243,12 +205,12 @@ fn same_deferred<P: ValueKind + Eq, B: BindingAddress>(
         DeferredValue::FunctionCall {
             name: a,
             args: aa,
-            source_line: _,
+            source_line: _source_line,
         } => {
             let DeferredValue::FunctionCall {
                 name: b,
                 args: ba,
-                source_line: _,
+                source_line: _source_line,
             } = b
             else {
                 return false;
@@ -259,13 +221,13 @@ fn same_deferred<P: ValueKind + Eq, B: BindingAddress>(
             name: a,
             args: aa,
             reason: ar,
-            source_line: _,
+            source_line: _source_line,
         } => {
             let DeferredValue::Unavailable {
                 name: b,
                 args: ba,
                 reason: br,
-                source_line: _,
+                source_line: _source_line,
             } = b
             else {
                 return false;
@@ -274,15 +236,15 @@ fn same_deferred<P: ValueKind + Eq, B: BindingAddress>(
         }
         DeferredValue::ResolvedFunctionCall {
             function: a,
-            functions: _,
+            functions: _functions,
             args: aa,
-            source_line: _,
+            source_line: _source_line,
         } => {
             let DeferredValue::ResolvedFunctionCall {
                 function: b,
-                functions: _,
+                functions: _functions,
                 args: ba,
-                source_line: _,
+                source_line: _source_line,
             } = b
             else {
                 return false;
@@ -305,33 +267,33 @@ fn same_deferred<P: ValueKind + Eq, B: BindingAddress>(
             } = b.as_ref();
             let crate::parser::DeferredIfCondition {
                 value: a,
-                source_file: _,
-                source_line: _,
-                source_expression: _,
-                node_id: _,
+                source_file: _source_file,
+                source_line: _source_line,
+                source_expression: _source_expression,
+                node_id: _node_id,
             } = ac;
             let crate::parser::DeferredIfCondition {
                 value: b,
-                source_file: _,
-                source_line: _,
-                source_expression: _,
-                node_id: _,
+                source_file: _source_file,
+                source_line: _source_line,
+                source_expression: _source_expression,
+                node_id: _node_id,
             } = bc;
             same_value(a, b) && same_value(at, bt) && same_value(ae, be)
         }
         DeferredValue::Access(AccessExpr {
             base: a,
             step: ast,
-            source_line: _,
-            display_root: _,
-            reference: _,
+            source_line: _source_line,
+            display_root: _display_root,
+            reference: _reference,
         }) => {
             let DeferredValue::Access(AccessExpr {
                 base: b,
                 step: bst,
-                source_line: _,
-                display_root: _,
-                reference: _,
+                source_line: _source_line,
+                display_root: _display_root,
+                reference: _reference,
             }) = b
             else {
                 return false;

@@ -72,7 +72,7 @@ impl Deref for AnalyzedConfiguration {
 /// use carina_core::provider::{ProviderPlan, ProviderReadyConfig};
 /// fn session(config: &ProviderReadyConfig) {
 ///     let session = ProviderPlan::state_only().session(config);
-///     assert_eq!(session.configuration().attributes(), config.attributes());
+///     carina_core::assert_differ_eq!(session.configuration().attributes(), config.attributes());
 /// }
 /// ```
 /// Configuration pending admission cannot be named; resource pending work remains available.

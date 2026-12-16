@@ -33,9 +33,10 @@ impl Provider for LateEcho {
         request: CreateRequest,
         attempt: CreateAttempt,
     ) -> BoxFuture<'_, Result<CreateOutcome, CreateFailure>> {
-        if request.resource().as_resource().attributes.get("name")
-            == Some(&string("deferred-source"))
-        {
+        if carina_core::resource::DifferEq::differ_eq(
+            &(request.resource().as_resource().attributes.get("name")),
+            &(Some(&string("deferred-source"))),
+        ) {
             return Box::pin(async move {
                 Ok(attempt
                     .issued(

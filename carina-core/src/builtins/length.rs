@@ -50,14 +50,14 @@ mod tests {
             Value::Concrete(ConcreteValue::Int(3)),
         ]))];
         let result = evaluate_builtin("length", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::Int(3)));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(3)));
     }
 
     #[test]
     fn length_empty_list() {
         let args = vec![Value::Concrete(ConcreteValue::List(vec![]))];
         let result = evaluate_builtin("length", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::Int(0)));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(0)));
     }
 
     #[test]
@@ -67,28 +67,28 @@ mod tests {
             ("b".to_string(), Value::Concrete(ConcreteValue::Int(2))),
         ])))];
         let result = evaluate_builtin("length", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::Int(2)));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(2)));
     }
 
     #[test]
     fn length_empty_map() {
         let args = vec![Value::Concrete(ConcreteValue::Map(IndexMap::new()))];
         let result = evaluate_builtin("length", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::Int(0)));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(0)));
     }
 
     #[test]
     fn length_string() {
         let args = vec![Value::Concrete(ConcreteValue::String("hello".into()))];
         let result = evaluate_builtin("length", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::Int(5)));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(5)));
     }
 
     #[test]
     fn length_empty_string() {
         let args = vec![Value::Concrete(ConcreteValue::String("".into()))];
         let result = evaluate_builtin("length", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::Int(0)));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(0)));
     }
 
     #[test]

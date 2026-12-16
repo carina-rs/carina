@@ -296,7 +296,7 @@ pub fn compute_unchanged_count<R: ReferenceEquality>(
 }
 
 /// Result of computing a map diff between two maps.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct MapDiff {
     /// Keys added in the new map (sorted).
     pub added: Vec<MapDiffEntry>,
@@ -307,14 +307,14 @@ pub struct MapDiff {
 }
 
 /// A single added or removed map entry.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct MapDiffEntry {
     pub key: String,
     pub value: crate::resource::SnapshotValue,
 }
 
 /// A changed map entry with old and new values.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct MapDiffChanged {
     pub key: String,
     pub old_value: crate::resource::SnapshotValue,
@@ -963,11 +963,11 @@ mod tests {
         assert_eq!(diff.removed.len(), 0);
         assert_eq!(diff.changed.len(), 1);
         assert_eq!(diff.changed[0].key, "key1");
-        assert_eq!(
+        crate::assert_differ_eq!(
             diff.changed[0].old_value,
             Value::Concrete(ConcreteValue::String("old_val".into()))
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             diff.changed[0].new_value,
             Value::Concrete(ConcreteValue::String("new_val".into()))
         );

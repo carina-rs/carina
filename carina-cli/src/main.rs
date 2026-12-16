@@ -1152,7 +1152,7 @@ mod error_format_tests {
                 assert_eq!(to.provider, "aws");
                 assert_eq!(to.resource_type, "s3.Bucket");
                 assert_eq!(to.name_str(), "state_bucket");
-                assert_eq!(
+                carina_core::assert_differ_eq!(
                     id,
                     &carina_core::resource::Value::Concrete(
                         carina_core::resource::ConcreteValue::String("state'bucket".into())

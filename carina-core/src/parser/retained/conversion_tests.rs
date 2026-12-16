@@ -551,7 +551,7 @@ fn conversion_cursor_wrapper_keeps_typed_path_and_operand_value() {
         .expressions()
         .binding(&RelativeBindingName::new("converted"))
         .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         expression.projection(),
         Some(&Value::Concrete(crate::resource::ConcreteValue::String(
             "ok".into()

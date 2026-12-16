@@ -461,7 +461,7 @@ impl HistoricalDisplayAttributes {
 
 /// Output-neutral representation of a detail row for plan display.
 /// Both CLI and TUI consume these to render effect details.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum DetailRow {
     /// Input eligibility cannot yet be decided for this exact desired write slot.
     PendingInput {
@@ -567,11 +567,394 @@ pub enum DetailRow {
     },
 }
 
+impl crate::resource::DifferEq for DetailRow {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let variant = |value: &Self| match value {
+            Self::PendingInput {
+                path: _kind_path,
+                codes: _kind_codes,
+            } => 0,
+            Self::Text { text: _kind_text } => 1,
+            Self::ReleasedListKey {
+                attribute: _kind_attribute,
+                key: _kind_key,
+                retained_value: _kind_retained_value,
+            } => 2,
+            Self::Attribute {
+                key: _kind_key,
+                value: _kind_value,
+                ref_binding: _kind_ref_binding,
+                annotation: _kind_annotation,
+            } => 3,
+            Self::MapExpanded {
+                key: _kind_key,
+                entries: _kind_entries,
+            } => 4,
+            Self::PrettyAttribute {
+                key: _kind_key,
+                value: _kind_value,
+            } => 5,
+            Self::Changed {
+                key: _kind_key,
+                old: _kind_old,
+                new: _kind_new,
+            } => 6,
+            Self::ChangedForcesReplacement {
+                key: _kind_key,
+                old: _kind_old,
+                new: _kind_new,
+            } => 7,
+            Self::MapDiff {
+                key: _kind_key,
+                entries: _kind_entries,
+            } => 8,
+            Self::MapDiffForcesReplacement {
+                key: _kind_key,
+                entries: _kind_entries,
+            } => 9,
+            Self::ListOfMapsDiff {
+                key: _kind_key,
+                block: _kind_block,
+            } => 10,
+            Self::ListOfMapsDiffForcesReplacement {
+                key: _kind_key,
+                block: _kind_block,
+            } => 11,
+            Self::ForceReplaceMapHeader { key: _kind_key } => 12,
+            Self::ForceReplaceListOfMapsHeader { key: _kind_key } => 13,
+            Self::StringListDiff {
+                key: _kind_key,
+                unchanged: _kind_unchanged,
+                added: _kind_added,
+                removed: _kind_removed,
+            } => 14,
+            Self::StringListDiffForcesReplacement {
+                key: _kind_key,
+                unchanged: _kind_unchanged,
+                added: _kind_added,
+                removed: _kind_removed,
+            } => 15,
+            Self::Removed {
+                key: _kind_key,
+                old: _kind_old,
+            } => 16,
+            Self::Default {
+                key: _kind_key,
+                value: _kind_value,
+            } => 17,
+            Self::ReadOnly { key: _kind_key } => 18,
+            Self::HiddenUnchanged { count: _kind_count } => 19,
+            Self::ReplaceRemoved {
+                key: _kind_key,
+                old: _kind_old,
+            } => 20,
+            Self::ReplaceCascade {
+                key: _kind_key,
+                old: _kind_old,
+                new: _kind_new,
+            } => 21,
+        };
+        if variant(self) != variant(other) {
+            return false;
+        }
+        match self {
+            Self::PendingInput {
+                path: left_path,
+                codes: left_codes,
+            } => {
+                let Self::PendingInput {
+                    path: right_path,
+                    codes: right_codes,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_path == right_path && left_codes == right_codes
+            }
+            Self::Text { text: left_text } => {
+                let Self::Text { text: right_text } = other else {
+                    unreachable!("matching variants")
+                };
+                left_text == right_text
+            }
+            Self::ReleasedListKey {
+                attribute: left_attribute,
+                key: left_key,
+                retained_value: left_retained_value,
+            } => {
+                let Self::ReleasedListKey {
+                    attribute: right_attribute,
+                    key: right_key,
+                    retained_value: right_retained_value,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_attribute == right_attribute
+                    && left_key == right_key
+                    && left_retained_value == right_retained_value
+            }
+            Self::Attribute {
+                key: left_key,
+                value: left_value,
+                ref_binding: left_ref_binding,
+                annotation: left_annotation,
+            } => {
+                let Self::Attribute {
+                    key: right_key,
+                    value: right_value,
+                    ref_binding: right_ref_binding,
+                    annotation: right_annotation,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+                    && left_value == right_value
+                    && left_ref_binding == right_ref_binding
+                    && left_annotation == right_annotation
+            }
+            Self::MapExpanded {
+                key: left_key,
+                entries: left_entries,
+            } => {
+                let Self::MapExpanded {
+                    key: right_key,
+                    entries: right_entries,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+                    && crate::resource::DifferEq::differ_eq(left_entries, right_entries)
+            }
+            Self::PrettyAttribute {
+                key: left_key,
+                value: left_value,
+            } => {
+                let Self::PrettyAttribute {
+                    key: right_key,
+                    value: right_value,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+                    && crate::resource::DifferEq::differ_eq(left_value, right_value)
+            }
+            Self::Changed {
+                key: left_key,
+                old: left_old,
+                new: left_new,
+            } => {
+                let Self::Changed {
+                    key: right_key,
+                    old: right_old,
+                    new: right_new,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key && left_old == right_old && left_new == right_new
+            }
+            Self::ChangedForcesReplacement {
+                key: left_key,
+                old: left_old,
+                new: left_new,
+            } => {
+                let Self::ChangedForcesReplacement {
+                    key: right_key,
+                    old: right_old,
+                    new: right_new,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key && left_old == right_old && left_new == right_new
+            }
+            Self::MapDiff {
+                key: left_key,
+                entries: left_entries,
+            } => {
+                let Self::MapDiff {
+                    key: right_key,
+                    entries: right_entries,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+                    && crate::resource::DifferEq::differ_eq(left_entries, right_entries)
+            }
+            Self::MapDiffForcesReplacement {
+                key: left_key,
+                entries: left_entries,
+            } => {
+                let Self::MapDiffForcesReplacement {
+                    key: right_key,
+                    entries: right_entries,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+                    && crate::resource::DifferEq::differ_eq(left_entries, right_entries)
+            }
+            Self::ListOfMapsDiff {
+                key: left_key,
+                block: left_block,
+            } => {
+                let Self::ListOfMapsDiff {
+                    key: right_key,
+                    block: right_block,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+                    && crate::resource::DifferEq::differ_eq(left_block, right_block)
+            }
+            Self::ListOfMapsDiffForcesReplacement {
+                key: left_key,
+                block: left_block,
+            } => {
+                let Self::ListOfMapsDiffForcesReplacement {
+                    key: right_key,
+                    block: right_block,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+                    && crate::resource::DifferEq::differ_eq(left_block, right_block)
+            }
+            Self::ForceReplaceMapHeader { key: left_key } => {
+                let Self::ForceReplaceMapHeader { key: right_key } = other else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+            }
+            Self::ForceReplaceListOfMapsHeader { key: left_key } => {
+                let Self::ForceReplaceListOfMapsHeader { key: right_key } = other else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+            }
+            Self::StringListDiff {
+                key: left_key,
+                unchanged: left_unchanged,
+                added: left_added,
+                removed: left_removed,
+            } => {
+                let Self::StringListDiff {
+                    key: right_key,
+                    unchanged: right_unchanged,
+                    added: right_added,
+                    removed: right_removed,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+                    && left_unchanged == right_unchanged
+                    && left_added == right_added
+                    && left_removed == right_removed
+            }
+            Self::StringListDiffForcesReplacement {
+                key: left_key,
+                unchanged: left_unchanged,
+                added: left_added,
+                removed: left_removed,
+            } => {
+                let Self::StringListDiffForcesReplacement {
+                    key: right_key,
+                    unchanged: right_unchanged,
+                    added: right_added,
+                    removed: right_removed,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+                    && left_unchanged == right_unchanged
+                    && left_added == right_added
+                    && left_removed == right_removed
+            }
+            Self::Removed {
+                key: left_key,
+                old: left_old,
+            } => {
+                let Self::Removed {
+                    key: right_key,
+                    old: right_old,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key && left_old == right_old
+            }
+            Self::Default {
+                key: left_key,
+                value: left_value,
+            } => {
+                let Self::Default {
+                    key: right_key,
+                    value: right_value,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key && left_value == right_value
+            }
+            Self::ReadOnly { key: left_key } => {
+                let Self::ReadOnly { key: right_key } = other else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+            }
+            Self::HiddenUnchanged { count: left_count } => {
+                let Self::HiddenUnchanged { count: right_count } = other else {
+                    unreachable!("matching variants")
+                };
+                left_count == right_count
+            }
+            Self::ReplaceRemoved {
+                key: left_key,
+                old: left_old,
+            } => {
+                let Self::ReplaceRemoved {
+                    key: right_key,
+                    old: right_old,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key && left_old == right_old
+            }
+            Self::ReplaceCascade {
+                key: left_key,
+                old: left_old,
+                new: left_new,
+            } => {
+                let Self::ReplaceCascade {
+                    key: right_key,
+                    old: right_old,
+                    new: right_new,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key && left_old == right_old && left_new == right_new
+            }
+        }
+    }
+}
+
 /// A single entry in an expanded map (e.g., tags with default_tags annotation).
 ///
 /// The value retains its structure behind [`PrettyValue`] so frontends can
 /// supply their actual indentation without gaining access to the raw value.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct MapExpandedEntry {
     pub key: RenderedKey,
     pub value: PrettyValue,
@@ -579,8 +962,26 @@ pub struct MapExpandedEntry {
     pub annotation: Option<String>,
 }
 
+impl crate::resource::DifferEq for MapExpandedEntry {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            key: left_key,
+            value: left_value,
+            annotation: left_annotation,
+        } = self;
+        let Self {
+            key: right_key,
+            value: right_value,
+            annotation: right_annotation,
+        } = other;
+        left_key == right_key
+            && crate::resource::DifferEq::differ_eq(left_value, right_value)
+            && left_annotation == right_annotation
+    }
+}
+
 /// A map diff entry (key-level diff)
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum MapDiffEntryIR {
     Added {
         key: RenderedKey,
@@ -628,17 +1029,177 @@ pub enum MapDiffEntryIR {
     },
 }
 
+impl crate::resource::DifferEq for MapDiffEntryIR {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let variant = |value: &Self| match value {
+            Self::Added {
+                key: _kind_key,
+                value: _kind_value,
+                annotation: _kind_annotation,
+            } => 0,
+            Self::Removed {
+                key: _kind_key,
+                value: _kind_value,
+            } => 1,
+            Self::Changed {
+                key: _kind_key,
+                old: _kind_old,
+                new: _kind_new,
+                annotation: _kind_annotation,
+            } => 2,
+            Self::NestedMapDiff {
+                key: _kind_key,
+                entries: _kind_entries,
+            } => 3,
+            Self::NestedListOfMapsDiff {
+                key: _kind_key,
+                block: _kind_block,
+            } => 4,
+            Self::StringListChanged {
+                key: _kind_key,
+                unchanged: _kind_unchanged,
+                added: _kind_added,
+                removed: _kind_removed,
+            } => 5,
+        };
+        if variant(self) != variant(other) {
+            return false;
+        }
+        match self {
+            Self::Added {
+                key: left_key,
+                value: left_value,
+                annotation: left_annotation,
+            } => {
+                let Self::Added {
+                    key: right_key,
+                    value: right_value,
+                    annotation: right_annotation,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+                    && left_value == right_value
+                    && left_annotation == right_annotation
+            }
+            Self::Removed {
+                key: left_key,
+                value: left_value,
+            } => {
+                let Self::Removed {
+                    key: right_key,
+                    value: right_value,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key && left_value == right_value
+            }
+            Self::Changed {
+                key: left_key,
+                old: left_old,
+                new: left_new,
+                annotation: left_annotation,
+            } => {
+                let Self::Changed {
+                    key: right_key,
+                    old: right_old,
+                    new: right_new,
+                    annotation: right_annotation,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+                    && left_old == right_old
+                    && left_new == right_new
+                    && left_annotation == right_annotation
+            }
+            Self::NestedMapDiff {
+                key: left_key,
+                entries: left_entries,
+            } => {
+                let Self::NestedMapDiff {
+                    key: right_key,
+                    entries: right_entries,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+                    && crate::resource::DifferEq::differ_eq(left_entries, right_entries)
+            }
+            Self::NestedListOfMapsDiff {
+                key: left_key,
+                block: left_block,
+            } => {
+                let Self::NestedListOfMapsDiff {
+                    key: right_key,
+                    block: right_block,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+                    && crate::resource::DifferEq::differ_eq(left_block, right_block)
+            }
+            Self::StringListChanged {
+                key: left_key,
+                unchanged: left_unchanged,
+                added: left_added,
+                removed: left_removed,
+            } => {
+                let Self::StringListChanged {
+                    key: right_key,
+                    unchanged: right_unchanged,
+                    added: right_added,
+                    removed: right_removed,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_key == right_key
+                    && left_unchanged == right_unchanged
+                    && left_added == right_added
+                    && left_removed == right_removed
+            }
+        }
+    }
+}
+
 /// A list-of-maps diff bundle whose constructor refuses the
 /// "everything empty" shape (#2910). The IR builder converts via
 /// [`NonEmptyListOfMapsBlock::from_parts`] and only pushes the parent
 /// row when conversion succeeds, so renderers never see a section
 /// header with nothing under it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct NonEmptyListOfMapsBlock {
     unchanged: Vec<RenderedValue>,
     modified: Vec<ListOfMapsDiffModified>,
     added: Vec<ListOfMapsDiffItem>,
     removed: Vec<ListOfMapsDiffItem>,
+}
+
+impl crate::resource::DifferEq for NonEmptyListOfMapsBlock {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            unchanged: left_unchanged,
+            modified: left_modified,
+            added: left_added,
+            removed: left_removed,
+        } = self;
+        let Self {
+            unchanged: right_unchanged,
+            modified: right_modified,
+            added: right_added,
+            removed: right_removed,
+        } = other;
+        left_unchanged == right_unchanged
+            && crate::resource::DifferEq::differ_eq(left_modified, right_modified)
+            && crate::resource::DifferEq::differ_eq(left_added, right_added)
+            && crate::resource::DifferEq::differ_eq(left_removed, right_removed)
+    }
 }
 
 impl NonEmptyListOfMapsBlock {
@@ -678,10 +1239,22 @@ impl NonEmptyListOfMapsBlock {
 ///
 /// Fields retain their structure behind [`PrettyValue`] so renderers can
 /// supply their actual indent column without gaining access to raw values.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ListOfMapsDiffItem {
     /// Map fields in the order they should be rendered (alphabetical).
     pub fields: Vec<(RenderedKey, PrettyValue)>,
+}
+
+impl crate::resource::DifferEq for ListOfMapsDiffItem {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            fields: left_fields,
+        } = self;
+        let Self {
+            fields: right_fields,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_fields, right_fields)
+    }
 }
 
 /// Whether a `ListOfMapsDiffItem` is a wholly-added or wholly-removed
@@ -699,7 +1272,7 @@ pub enum ListOfMapsDiffItemKind {
 /// definition unchanged and the IR builder drops it (#2886) rather
 /// than synthesize a `~ {}` row. Renderers therefore do not need to
 /// guard against an empty `fields` shape.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ListOfMapsDiffModified {
     pub fields: NonEmptyVec<ListOfMapsDiffField>,
     /// Number of unchanged fields filtered out of `fields`. Set to a
@@ -710,8 +1283,23 @@ pub struct ListOfMapsDiffModified {
     pub hidden_unchanged_count: usize,
 }
 
+impl crate::resource::DifferEq for ListOfMapsDiffModified {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            fields: left_fields,
+            hidden_unchanged_count: left_hidden_unchanged_count,
+        } = self;
+        let Self {
+            fields: right_fields,
+            hidden_unchanged_count: right_hidden_unchanged_count,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_fields, right_fields)
+            && left_hidden_unchanged_count == right_hidden_unchanged_count
+    }
+}
+
 /// A single field in a modified list-of-maps item
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum ListOfMapsDiffField {
     /// Field value changed
     Changed {
@@ -732,6 +1320,129 @@ pub enum ListOfMapsDiffField {
         added: Vec<RenderedValue>,
         removed: Vec<RenderedValue>,
     },
+}
+
+impl crate::resource::DifferEq for ListOfMapsDiffField {
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Changed {
+                    key: left_key,
+                    old: left_old,
+                    new: left_new,
+                },
+                Self::Changed {
+                    key: right_key,
+                    old: right_old,
+                    new: right_new,
+                },
+            ) => left_key == right_key && left_old == right_old && left_new == right_new,
+            (
+                Self::NestedMapChanged {
+                    key: left_key,
+                    entries: left_entries,
+                },
+                Self::NestedMapChanged {
+                    key: right_key,
+                    entries: right_entries,
+                },
+            ) => {
+                left_key == right_key
+                    && crate::resource::DifferEq::differ_eq(left_entries, right_entries)
+            }
+            (
+                Self::StringListChanged {
+                    key: left_key,
+                    unchanged: left_unchanged,
+                    added: left_added,
+                    removed: left_removed,
+                },
+                Self::StringListChanged {
+                    key: right_key,
+                    unchanged: right_unchanged,
+                    added: right_added,
+                    removed: right_removed,
+                },
+            ) => {
+                left_key == right_key
+                    && left_unchanged == right_unchanged
+                    && left_added == right_added
+                    && left_removed == right_removed
+            }
+            (
+                Self::Changed {
+                    key: _left_key,
+                    old: _left_old,
+                    new: _left_new,
+                },
+                Self::NestedMapChanged {
+                    key: _right_key,
+                    entries: _right_entries,
+                },
+            ) => false,
+            (
+                Self::Changed {
+                    key: _left_key,
+                    old: _left_old,
+                    new: _left_new,
+                },
+                Self::StringListChanged {
+                    key: _right_key,
+                    unchanged: _right_unchanged,
+                    added: _right_added,
+                    removed: _right_removed,
+                },
+            ) => false,
+            (
+                Self::NestedMapChanged {
+                    key: _left_key,
+                    entries: _left_entries,
+                },
+                Self::Changed {
+                    key: _right_key,
+                    old: _right_old,
+                    new: _right_new,
+                },
+            ) => false,
+            (
+                Self::NestedMapChanged {
+                    key: _left_key,
+                    entries: _left_entries,
+                },
+                Self::StringListChanged {
+                    key: _right_key,
+                    unchanged: _right_unchanged,
+                    added: _right_added,
+                    removed: _right_removed,
+                },
+            ) => false,
+            (
+                Self::StringListChanged {
+                    key: _left_key,
+                    unchanged: _left_unchanged,
+                    added: _left_added,
+                    removed: _left_removed,
+                },
+                Self::Changed {
+                    key: _right_key,
+                    old: _right_old,
+                    new: _right_new,
+                },
+            ) => false,
+            (
+                Self::StringListChanged {
+                    key: _left_key,
+                    unchanged: _left_unchanged,
+                    added: _left_added,
+                    removed: _left_removed,
+                },
+                Self::NestedMapChanged {
+                    key: _right_key,
+                    entries: _right_entries,
+                },
+            ) => false,
+        }
+    }
 }
 
 /// A plan and its display rows, released together by a clean recording pass.
@@ -3573,7 +4284,10 @@ mod tests {
     #[test]
     fn newly_authored_tags_do_not_render_additions_when_current_matches() {
         let rows = newly_authored_tag_rows("carina-rs/infra");
-        assert_eq!(rows, [DetailRow::HiddenUnchanged { count: 2 }]);
+        crate::assert_differ_eq!(
+            (rows).as_slice(),
+            ([DetailRow::HiddenUnchanged { count: 2 }]).as_slice()
+        );
     }
 
     #[test]
@@ -3587,9 +4301,9 @@ mod tests {
             panic!("only tags should change: {rows:#?}");
         };
         assert_eq!(key, "tags");
-        assert_eq!(
+        crate::assert_differ_eq!(
             entries.as_slice(),
-            &[MapDiffEntryIR::Changed {
+            [MapDiffEntryIR::Changed {
                 key: rendered_key("Repository"),
                 old: render_value(&Value::Concrete(ConcreteValue::String(
                     "carina-rs/other".into()
@@ -3599,6 +4313,7 @@ mod tests {
                 ))),
                 annotation: None,
             },]
+            .as_slice()
         );
     }
 
@@ -3738,7 +4453,10 @@ mod tests {
             };
 
             let rows = build_detail_rows(&effect, None, DetailLevel::Full, None, Some(&explicit));
-            assert_eq!(rows, [DetailRow::HiddenUnchanged { count: 1 }]);
+            crate::assert_differ_eq!(
+                (rows).as_slice(),
+                ([DetailRow::HiddenUnchanged { count: 1 }]).as_slice()
+            );
         }
     }
 
@@ -3797,7 +4515,10 @@ mod tests {
             };
             let rows = build_detail_rows(&effect, None, DetailLevel::Full, None, Some(&explicit));
             if description == "x" {
-                assert_eq!(rows, [DetailRow::HiddenUnchanged { count: 1 }]);
+                crate::assert_differ_eq!(
+                    (rows).as_slice(),
+                    ([DetailRow::HiddenUnchanged { count: 1 }]).as_slice()
+                );
                 continue;
             }
             let [DetailRow::ListOfMapsDiff { key, block }] = rows.as_slice() else {
@@ -4969,9 +5690,9 @@ mod tests {
             })
             .expect("tags must render as a map diff");
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             entries,
-            [
+            ([
                 MapDiffEntryIR::Added {
                     key: rendered_key("Added"),
                     value: render_string_text("added"),
@@ -4993,7 +5714,8 @@ mod tests {
                     new: render_string_text("user-new"),
                     annotation: None,
                 },
-            ]
+            ])
+            .as_slice()
         );
     }
 
@@ -5031,9 +5753,9 @@ mod tests {
             })
             .expect("tags must render as a map diff");
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             entries,
-            [
+            ([
                 MapDiffEntryIR::Added {
                     key: rendered_key("ManagedBy"),
                     value: render_string_text("carina"),
@@ -5044,7 +5766,8 @@ mod tests {
                     value: render_string_text("x"),
                     annotation: Some("# default_tags".to_string()),
                 },
-            ]
+            ])
+            .as_slice()
         );
     }
 
@@ -5153,9 +5876,9 @@ mod tests {
             })
             .expect("tags must render as a map diff during replacement");
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             entries,
-            [
+            ([
                 MapDiffEntryIR::Added {
                     key: rendered_key("Added"),
                     value: render_string_text("added"),
@@ -5177,7 +5900,8 @@ mod tests {
                     new: render_string_text("user-new"),
                     annotation: None,
                 },
-            ]
+            ])
+            .as_slice()
         );
     }
 
@@ -5494,7 +6218,7 @@ mod tests {
             DetailComparisons::Planning(&crate::references::prepare_empty_for_tests()),
         );
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             rows,
             vec![DetailRow::ChangedForcesReplacement {
                 key: "cidr_block".to_string(),
@@ -5632,7 +6356,7 @@ mod tests {
 
         let rows = build_detail_rows(&effect, None, DetailLevel::Explicit, None, None);
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             rows,
             vec![DetailRow::ListOfMapsDiff {
                 key: "rules".to_string(),
@@ -6015,13 +6739,13 @@ mod tests {
                 assert_eq!(key, "tags");
                 assert_eq!(entries.len(), 2);
                 assert_eq!(entries[0].key.plain(), "Environment");
-                assert_eq!(
+                crate::assert_differ_eq!(
                     entries[0].value.value(),
                     &Value::Concrete(ConcreteValue::String("prod".into())).to_snapshot()
                 );
                 assert!(entries[0].annotation.is_none());
                 assert_eq!(entries[1].key.plain(), "Name");
-                assert_eq!(
+                crate::assert_differ_eq!(
                     entries[1].value.value(),
                     &Value::Concrete(ConcreteValue::String("test".into())).to_snapshot()
                 );
@@ -6140,7 +6864,7 @@ mod tests {
                 assert_eq!(key, "tags");
                 assert_eq!(entries.len(), 1);
                 assert_eq!(entries[0].key.plain(), "Name");
-                assert_eq!(
+                crate::assert_differ_eq!(
                     entries[0].value.value(),
                     &Value::Concrete(ConcreteValue::String("test".into())).to_snapshot()
                 );
@@ -6258,7 +6982,7 @@ mod tests {
             None,
         );
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             rows,
             vec![DetailRow::ReplaceRemoved {
                 key: "legacy_token".to_string(),
@@ -6291,7 +7015,7 @@ mod tests {
         let rows =
             replace_rows_for_test(from, to, &["settings"], DetailLevel::Explicit, vec![], None);
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             rows,
             vec![DetailRow::MapDiffForcesReplacement {
                 key: "settings".to_string(),
@@ -6333,7 +7057,7 @@ mod tests {
         let to = Resource::new("test.Widget", "beta");
         let rows = replace_rows_for_test(from, to, &["rules"], DetailLevel::Explicit, vec![], None);
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             rows,
             vec![DetailRow::ListOfMapsDiffForcesReplacement {
                 key: "rules".to_string(),
@@ -7261,7 +7985,7 @@ mod tests {
     /// Count/row consistency (carina#3073 Risk): in Full mode the
     /// enum-equal `policy` produces no `~` row, so it must be folded
     /// into the `HiddenUnchanged` tally instead of vanishing. A
-    /// schema-blind count would treat `policy` as changed (PartialEq
+    /// schema-blind count would treat `policy` as changed (DifferEq
     /// unequal) and the attribute would be neither rendered nor
     /// counted — the displayed total would not add up.
     #[test]

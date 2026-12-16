@@ -64,10 +64,25 @@ impl UpstreamExportType {
 /// [`UpstreamExports`]. `value` is currently always `Some` (the parser requires
 /// `name = expr`) but is kept `Option` for forward compatibility with
 /// future grammar widenings.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct UpstreamExportEntry {
     pub static_type: UpstreamExportType,
     pub value: Option<Value<ParserPlaceholder, AbsoluteBindingAddress>>,
+}
+
+impl crate::resource::DifferEq for UpstreamExportEntry {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            static_type: left_static_type,
+            value: left_value,
+        } = self;
+        let Self {
+            static_type: right_static_type,
+            value: right_value,
+        } = other;
+        left_static_type == right_static_type
+            && crate::resource::DifferEq::differ_eq(left_value, right_value)
+    }
 }
 
 /// Exports for a single `upstream_state` binding: export name → entry.
@@ -3226,7 +3241,7 @@ mod tests {
                 .unwrap()
             });
         assert!(errs2.is_empty());
-        assert_eq!(got, got2);
+        crate::assert_differ_eq!(got, got2);
     }
 
     #[test]

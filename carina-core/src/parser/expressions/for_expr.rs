@@ -1086,7 +1086,7 @@ mod knowledge_tests {
             panic!("parse-time membership remains usable")
         };
         assert_eq!(items.len(), 2);
-        assert_eq!(
+        crate::assert_differ_eq!(
             items[0].diagnostic_value(),
             &Value::Concrete(ConcreteValue::Int(7))
         );

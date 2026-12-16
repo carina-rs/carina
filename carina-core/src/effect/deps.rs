@@ -920,9 +920,9 @@ mod tests {
         let source = paired.as_resource();
         assert_eq!(source.id, canonical.id);
         assert_eq!(source.prefixes, canonical.prefixes);
-        assert_eq!(source.attributes["name"], canonical.attributes["name"]);
+        crate::assert_differ_eq!(source.attributes["name"], canonical.attributes["name"]);
         assert!(!source.attributes.contains_key("name_prefix"));
-        assert_eq!(source.attributes["comment"], expression);
+        crate::assert_differ_eq!(source.attributes["comment"], expression);
     }
 
     #[test]

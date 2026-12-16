@@ -841,7 +841,7 @@ mod discharge_tests {
             HashMap::from([("output".into(), text("fits"))]),
             BindingValueSource::Local,
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             pending.discharge(&resolved, session).unwrap().value(),
             &text("fits")
         );

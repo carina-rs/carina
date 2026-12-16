@@ -75,10 +75,25 @@ pub struct PreparedWrite<R> {
 
 /// Host writeback values and request membership from one prepared create.
 /// Only [`PreparedWrite`] can construct this pairing.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct PreparedCreateWriteback {
     attributes: SecretPreservingAttributes,
     sent_attributes: SentAttributes,
+}
+
+impl crate::resource::DifferEq for PreparedCreateWriteback {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            attributes: left_attributes,
+            sent_attributes: left_sent_attributes,
+        } = self;
+        let Self {
+            attributes: right_attributes,
+            sent_attributes: right_sent_attributes,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
+            && left_sent_attributes == right_sent_attributes
+    }
 }
 
 impl PreparedCreateWriteback {
@@ -915,7 +930,7 @@ mod tests {
                 let Value::Concrete(ConcreteValue::Map(config)) = config else {
                     panic!("config map")
                 };
-                assert_eq!(
+                crate::assert_differ_eq!(
                     config["payload"],
                     Value::Concrete(ConcreteValue::List(vec![text("x")])),
                     "rule evidence keeps the legacy ordinary divergent subtree"
@@ -1049,7 +1064,10 @@ mod tests {
                         // The wire payload is identical in both cases. The
                         // rule must read the retained protected source tree.
                         let attributes = request.resource().as_resource().resolved_attributes();
-                        assert_eq!(attributes.get("value"), Some(&text("DO-NOT-PRINT")));
+                        crate::assert_differ_eq!(
+                            attributes.get("value"),
+                            Some(&text("DO-NOT-PRINT"))
+                        );
                         let writeback = SecretPreservingAttributes::from_provider_values(
                             &attributes,
                             &attributes,
@@ -1540,7 +1558,7 @@ mod tests {
                                 };
                                 let prepared = create.authorize(write);
                                 assert_eq!(value, "valid-name");
-                                assert_eq!(
+                                crate::assert_differ_eq!(
                                     prepared.request().resource().attributes["name"],
                                     string(value)
                                 );
@@ -1600,7 +1618,7 @@ mod tests {
                                 assert!(
                                     value == "valid-name" || scope == InputRuleScope::CreateOnly
                                 );
-                                assert_eq!(
+                                crate::assert_differ_eq!(
                                     prepared.request().patch().ops[0].sent_value(),
                                     Some(&string(value))
                                 );

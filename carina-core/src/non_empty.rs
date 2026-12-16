@@ -9,6 +9,14 @@ pub struct NonEmptyVec<T> {
     inner: Vec<T>,
 }
 
+impl<T: crate::resource::DifferEq> crate::resource::DifferEq for NonEmptyVec<T> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self { inner: left_inner } = self;
+        let Self { inner: right_inner } = other;
+        crate::resource::DifferEq::differ_eq(left_inner, right_inner)
+    }
+}
+
 impl<T> NonEmptyVec<T> {
     pub fn from_vec(v: Vec<T>) -> Option<Self> {
         if v.is_empty() {

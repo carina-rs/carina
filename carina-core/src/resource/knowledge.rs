@@ -322,7 +322,7 @@ mod decision_contract {
         let apply = value
             .knowledge(&KnowledgeContext::apply(&bindings))
             .unwrap();
-        assert_eq!(KnownValue::from_apply(apply).unwrap().to_value(), value);
+        crate::assert_differ_eq!(KnownValue::from_apply(apply).unwrap().to_value(), value);
     }
 
     #[test]

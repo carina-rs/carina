@@ -436,7 +436,7 @@ fn transform_restores_secret_wrapper() {
     .value;
     assert!(matches!(result,
         Value::Deferred(DeferredValue::Secret(payload))
-            if payload.plaintext_for_test() == &int(41)
+            if crate::resource::DifferEq::differ_eq(&(payload.plaintext_for_test()), &(&int(41)))
     ));
 }
 
@@ -1496,7 +1496,7 @@ fn r4_changed_access_uses_canonical_selection_before_lazy_fallback() {
     )
     .unwrap()
     .value;
-    assert_eq!(result, Value::Concrete(ConcreteValue::Int(41)));
+    crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(41)));
 }
 
 #[test]
@@ -1729,20 +1729,23 @@ fn r4_distinct_captured_definition_occurrences_are_rewritten_once_each() {
         ..
     }) = rewritten
     {
-        assert_eq!(
+        crate::assert_differ_eq!(
             function.params[0]
                 .default
                 .as_ref()
                 .map(crate::resource::PublicValue::as_value),
             Some(&Value::Concrete(ConcreteValue::Int(1)))
         );
-        assert_eq!(
-            function.local_lets[0].1,
+        crate::assert_differ_eq!(
+            *(function.local_lets[0].1).as_value(),
             Value::Concrete(ConcreteValue::Int(2))
         );
-        assert_eq!(function.body.value, Value::Concrete(ConcreteValue::Int(3)));
-        assert_eq!(
-            functions["helper"].body.value,
+        crate::assert_differ_eq!(
+            *(function.body.value).as_value(),
+            Value::Concrete(ConcreteValue::Int(3))
+        );
+        crate::assert_differ_eq!(
+            *(functions["helper"].body.value).as_value(),
             Value::Concrete(ConcreteValue::Int(4))
         );
     }
@@ -2035,9 +2038,12 @@ fn r4_equal_named_callee_and_scope_entries_are_distinct_stored_definitions() {
         ..
     }) = rewritten
     {
-        assert_eq!(function.body.value, Value::Concrete(ConcreteValue::Int(73)));
-        assert_eq!(
-            functions["called"].body.value,
+        crate::assert_differ_eq!(
+            *(function.body.value).as_value(),
+            Value::Concrete(ConcreteValue::Int(73))
+        );
+        crate::assert_differ_eq!(
+            *(functions["called"].body.value).as_value(),
             Value::Concrete(ConcreteValue::Int(999))
         );
         assert!(!std::ptr::eq(function.as_ref(), &functions["called"]));
@@ -2092,8 +2098,9 @@ fn r4_authored_root_constructors_resolve_aliases_to_canonical_leaf_paths() {
         let rewritten = rewrite_owned(root, value.clone(), &mut Carry::default())
             .unwrap()
             .value;
-        assert_eq!(
-            rewritten, value,
+        crate::assert_differ_eq!(
+            rewritten,
+            value,
             "path normalization must preserve authored input keys"
         );
     }
@@ -2146,7 +2153,7 @@ fn r4_argument_only_rewrite_preserves_unchanged_function_and_scope_arcs() {
         {
             assert!(Arc::ptr_eq(function, &old_function));
             assert!(Arc::ptr_eq(functions, &old_scope));
-            assert_eq!(
+            crate::assert_differ_eq!(
                 args[0].value(),
                 Some(&Value::Concrete(ConcreteValue::Int(41)))
             );
@@ -2218,7 +2225,7 @@ fn r4_changed_snapshot_access_uses_the_existing_snapshot_selection_seam() {
     )
     .unwrap()
     .value;
-    assert_eq!(result, Value::Concrete(ConcreteValue::Int(41)));
+    crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(41)));
 }
 
 #[test]
@@ -2561,7 +2568,7 @@ fn parser_substitution_preserves_captured_lexical_scopes_and_arc_identity() {
         {
             assert!(Arc::ptr_eq(callee, &function));
             assert!(Arc::ptr_eq(scope, &functions));
-            assert_eq!(args[0].walker_value(), &replacement);
+            crate::assert_differ_eq!(args[0].walker_value(), &replacement);
         }
     }
 }
@@ -2629,7 +2636,7 @@ fn parser_policy_selection_preserves_secret_and_does_not_evaluate_inactive_opera
     for expression in [conditional, coalesce] {
         let result =
             rewrite_parser_value(&expression, RewritePosition::Value, &mut Select).unwrap();
-        assert_eq!(result, selected);
+        crate::assert_differ_eq!(result, selected);
     }
 }
 

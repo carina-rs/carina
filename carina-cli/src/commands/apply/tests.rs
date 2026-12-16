@@ -1418,7 +1418,7 @@ fn concurrent_cli_invocations_keep_mock_runtime_separate() {
                 assert!(!operations.contains("removed.Widget"));
                 let saved = fixture.read_state().await;
                 let row = saved.find_resource("mock", "test.resource", "orphan").unwrap();
-                assert_eq!(row.persisted_attributes().unwrap().get("name"), Some(string_value("scope-b").to_snapshot()));
+                carina_core::assert_differ_eq!(row.persisted_attributes().unwrap().get("name"), Some(string_value("scope-b").to_snapshot()));
             });
         });
         a.join().unwrap();
@@ -2475,7 +2475,7 @@ async fn state_bucket_bootstrap_prepares_resolved_upstream_provider_config() {
     .await
     .expect("bootstrap must construct the provider from resolved inputs");
 
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         received_role_arn.lock().unwrap().as_ref(),
         Some(&Value::Concrete(ConcreteValue::String(
             "arn:aws:iam::123456789012:role/upstream".into()
@@ -2633,7 +2633,7 @@ async fn bootstrap_reloaded_snapshot_feeds_fresh_provider_resolution() {
     )
     .await
     .unwrap();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         stale_inputs.configs().as_provider_configs()[0]
             .attributes
             .get("role_arn")
@@ -2682,7 +2682,7 @@ async fn bootstrap_reloaded_snapshot_feeds_fresh_provider_resolution() {
     .await
     .expect("the production locked path must resolve providers from the reloaded snapshot");
 
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         received_role_arn.lock().unwrap().as_ref(),
         Some(&Value::Concrete(ConcreteValue::String(
             "arn:aws:iam::222222222222:role/new".into()
@@ -4206,7 +4206,7 @@ async fn plan_reads_module_data_source_and_resolves_consumer_interpolation() {
             _ => None,
         })
         .expect("module consumer must have a create effect");
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         consumer.attributes.get("description"),
         Some(&string_value("role:existing")),
         "the module-scoped interpolation must resolve before planning"
@@ -4258,7 +4258,7 @@ async fn apply_reads_module_data_source_and_resolves_consumer_interpolation() {
     let consumer = created_roles
         .get("registry_publish.consumer")
         .expect("module consumer must be created");
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         consumer.get("description"),
         Some(&string_value("role:existing")),
         "apply must not send a deferred interpolation to the provider"
@@ -4700,7 +4700,7 @@ async fn saved_plan_apply_reconstructs_and_dispatches_deferred_data_source_read(
     let consumer = state
         .find_resource("mock", "test.resource", "consumer")
         .expect("consumer should be persisted");
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         consumer
             .persisted_attributes()
             .expect("consumer has applied attributes")
@@ -5768,7 +5768,7 @@ async fn run_apply_locked_defers_value_resolvable_data_source_read_until_referen
         1,
         "read must execute exactly once at apply time, not once during refresh and again at apply"
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         *shared.consumer_description.lock().unwrap(),
         Some(Value::Concrete(ConcreteValue::String(
             "carina-acc-test-3666-target".into()
@@ -6182,7 +6182,7 @@ awscc.ec2.Subnet {{
         .iter()
         .find(|(id, _)| id.contains(".ec2.Subnet."))
         .unwrap_or_else(|| panic!("subnet create missing from calls: {create_calls:?}"));
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         subnet_call.1.get("vpc_id"),
         Some(&string_value("vpc-new")),
         "anonymous subnet create must re-resolve vpc.vpc_id from the replacement VPC state; calls: {create_calls:?}"
@@ -6277,7 +6277,7 @@ async fn post_apply_plan_refreshes_existing_resource_data_source_and_is_idempote
         .as_ref()
         .and_then(|state| state.find_resource("mock", "iam.Role", "target_role"))
         .expect("target role must be persisted before post-apply plan");
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         target_state
             .persisted_attributes()
             .expect("target has applied attributes")
@@ -6287,7 +6287,7 @@ async fn post_apply_plan_refreshes_existing_resource_data_source_and_is_idempote
             .map(|value| value.to_snapshot()),
         "fixture must mirror AWS read-back defaults that are absent from config"
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         target_state
             .persisted_attributes()
             .expect("target has applied attributes")
@@ -7071,7 +7071,7 @@ let consumer = mock.iam.Role {{
         2,
         "both deferred reads should execute exactly once at apply time"
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         *shared.consumer_description.lock().unwrap(),
         Some(Value::Concrete(ConcreteValue::String(
             "carina-acc-test-3666-target".into()
@@ -8623,7 +8623,7 @@ fn build_state_after_apply_finds_write_only_with_provider_prefix() {
     let saved = result
         .find_resource("awscc", "ec2.Vpc", "my-vpc")
         .expect("resource should exist in state");
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         saved
             .persisted_attributes()
             .expect("saved resource has applied attributes")
@@ -9073,7 +9073,7 @@ fn block_unique_name_attribute_state_roundtrip() {
     if let Value::Concrete(ConcreteValue::List(items)) = operating_regions {
         assert_eq!(items.len(), 1);
         if let Value::Concrete(ConcreteValue::Map(map)) = &items[0] {
-            assert_eq!(
+            carina_core::assert_differ_eq!(
                 map.get("region_name"),
                 Some(&Value::Concrete(ConcreteValue::String(
                     "ap-northeast-1".into()
@@ -9202,7 +9202,7 @@ fn move_plus_update_keeps_post_update_attributes() {
     let new_row = saved
         .find_resource("awscc", "ec2.Tag", "tag_new")
         .expect("new row must exist");
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         new_row
             .persisted_attributes()
             .expect("new row has applied attributes")
@@ -9304,7 +9304,7 @@ fn move_alone_carries_attributes_via_managed_current() {
         Some("my-bucket"),
         "identifier carried over via managed_current",
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         new_row
             .persisted_attributes()
             .expect("new row has applied attributes")
@@ -10632,7 +10632,7 @@ mod apply_deferred_for_parity {
             1,
             "apply materializes one RecordSet per domain_validation_options entry"
         );
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             record_sets[0].get_attr("name"),
             Some(&Value::Concrete(ConcreteValue::String(
                 "_a1.r.example.com".into()

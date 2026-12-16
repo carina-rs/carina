@@ -791,7 +791,7 @@ impl OutcomeUnknownRow<'_> {
 /// Converting to planner input preserves malformed rows as existing states
 /// without identifiers, so the differ emits
 /// [`carina_core::plan::PlanErrorKind::MissingProviderIdentifier`].
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct LoadedOrphans {
     by_id: carina_core::differ::Orphans,
 }

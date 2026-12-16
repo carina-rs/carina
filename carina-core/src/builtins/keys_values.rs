@@ -54,7 +54,7 @@ mod tests {
             ("c".to_string(), Value::Concrete(ConcreteValue::Int(3))),
         ])))];
         let result = evaluate_builtin("keys", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::String("a".into())),
@@ -68,7 +68,7 @@ mod tests {
     fn keys_empty_map() {
         let args = vec![Value::Concrete(ConcreteValue::Map(IndexMap::new()))];
         let result = evaluate_builtin("keys", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::List(vec![])));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::List(vec![])));
     }
 
     #[test]
@@ -78,7 +78,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("value".into())),
         )])))];
         let result = evaluate_builtin("keys", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
                 ConcreteValue::String("only".into())
@@ -123,7 +123,7 @@ mod tests {
         ])))];
         let result = evaluate_builtin("values", &args).unwrap();
         // Values should be ordered by sorted keys: a=1, b=2, c=3
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::Int(1)),
@@ -137,7 +137,7 @@ mod tests {
     fn values_empty_map() {
         let args = vec![Value::Concrete(ConcreteValue::Map(IndexMap::new()))];
         let result = evaluate_builtin("values", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::List(vec![])));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::List(vec![])));
     }
 
     #[test]
@@ -151,7 +151,7 @@ mod tests {
         ])))];
         let result = evaluate_builtin("values", &args).unwrap();
         // Sorted by key: count=42, name="test"
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::Int(42)),

@@ -407,7 +407,7 @@ fn resolve_refs_for_plan_chains_through_virtual_in_multi_file_fixture() {
         .iter()
         .find(|r| r.id.resource_type == "iam.RolePolicy")
         .expect("RolePolicy");
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         policy.get_attr("role_name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "carina-bootstrap".into()

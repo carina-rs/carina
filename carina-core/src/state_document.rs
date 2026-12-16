@@ -190,7 +190,7 @@ pub fn decode_persisted_exports(
 ///
 /// The tagged shape is the persistence invariant: an applied
 /// identifier and provider continuation token cannot be represented together.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CurrentInstance {
     /// The row retains only deposed generations.

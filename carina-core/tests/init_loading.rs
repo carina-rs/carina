@@ -29,7 +29,7 @@ fn assert_path(files: &[(&str, &str)], expected: &str) {
     let loaded = load(files);
     let backend = loaded.backend().unwrap();
     assert_eq!(backend.backend_type, "local");
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         backend.attributes["path"].as_value(),
         &Value::Concrete(ConcreteValue::String(expected.into())),
     );
@@ -129,7 +129,7 @@ fn backend_namespaced_enum_identifiers_match_the_whole_loader() {
             &SchemaRegistry::new(),
         )
         .unwrap();
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             init.backend().unwrap().attributes["region"].as_value(),
             &Value::Concrete(ConcreteValue::enum_identifier(expected)),
             "{declaration}; region = {expression}",
@@ -1002,7 +1002,7 @@ fn loading_preserves_repeated_default_provider_headers() {
             .iter()
             .all(|provider| provider.is_default())
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         loaded.backend().unwrap().attributes["path"].as_value(),
         &Value::Concrete(ConcreteValue::String("state.json".into()))
     );

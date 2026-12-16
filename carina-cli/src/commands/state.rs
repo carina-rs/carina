@@ -3283,7 +3283,7 @@ mod tests {
         .await
         .expect("state refresh must construct the provider from resolved upstream attributes");
 
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             *received_role_arn.lock().unwrap(),
             Some(Value::Concrete(ConcreteValue::String(
                 "arn:aws:iam::123456789012:role/upstream".into()
@@ -3535,7 +3535,7 @@ mod tests {
         .await
         .expect("state bucket delete must create from the resolved value");
 
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             received_role_arn.lock().unwrap().as_ref(),
             Some(&Value::Concrete(ConcreteValue::String(
                 "arn:aws:iam::123456789012:role/upstream".into()
@@ -4027,7 +4027,7 @@ mod tests {
         )
         .await
         .expect("bucket delete must construct without resolving default tags");
-        assert_eq!(*received_role_arn.lock().unwrap(), None);
+        carina_core::assert_differ_eq!(*received_role_arn.lock().unwrap(), None);
     }
 
     #[tokio::test]
@@ -4095,7 +4095,7 @@ mod tests {
         )
         .await
         .expect("bucket delete must use the real prepared-provider path");
-        assert_eq!(*received_role_arn.lock().unwrap(), None);
+        carina_core::assert_differ_eq!(*received_role_arn.lock().unwrap(), None);
     }
 
     struct ModuleConstraintRefreshFactory {
@@ -6182,7 +6182,7 @@ mod tests {
             row.identifier().map(|value| value.as_str()),
             Some("vpc-current")
         );
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             row.persisted_attributes()
                 .expect("row has applied attributes")
                 .get("vpc_id"),
@@ -6194,13 +6194,13 @@ mod tests {
         assert_eq!(row.deposed[0].key, alive_key);
         assert_eq!(row.deposed[0].identifier, "vpc-alive");
         assert_eq!(row.deposed[0].provider_instance.as_deref(), Some("west"));
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             row.deposed[0].persisted_attributes().get("vpc_id"),
             carina_core::value::json_to_dsl_value(&json!("vpc-alive"))
                 .unwrap()
                 .map(|value| value.to_snapshot())
         );
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             row.deposed[0].persisted_attributes().get("cidr_block"),
             carina_core::value::json_to_dsl_value(&json!("10.0.1.0/16"))
                 .unwrap()
@@ -6338,13 +6338,13 @@ mod tests {
             .unwrap()
             .deposed[0]
             .persisted_attributes();
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             attributes.get("password"),
             carina_core::value::json_to_dsl_value(&json!("previous-password"))
                 .unwrap()
                 .map(|value| value.to_snapshot())
         );
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             attributes.get("endpoint"),
             carina_core::value::json_to_dsl_value(&json!("new.example"))
                 .unwrap()
@@ -6418,7 +6418,7 @@ mod tests {
             .unwrap()
             .deposed[0]
             .persisted_attributes();
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             attributes.get("password"),
             carina_core::value::json_to_dsl_value(&json!("previous-password"))
                 .unwrap()
@@ -6559,13 +6559,13 @@ mod tests {
             .unwrap()
             .deposed[0]
             .persisted_attributes();
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             attributes.get("endpoint"),
             carina_core::value::json_to_dsl_value(&json!("db.example"))
                 .unwrap()
                 .map(|value| value.to_snapshot())
         );
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             attributes.get("password"),
             carina_core::value::json_to_dsl_value(&json!("old-hash"))
                 .unwrap()
@@ -6877,7 +6877,7 @@ mod tests {
                 if children.contains_key("cidr_block")
         ));
         assert_eq!(refreshed.write_only_attributes(), ["token"]);
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             refreshed
                 .persisted_attributes()
                 .expect("refreshed orphan has attributes")
@@ -7714,7 +7714,7 @@ mod tests {
         .expect("state refresh should write the refreshed row");
 
         let row = state.find_resource("awscc", "db.Instance", "main").unwrap();
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             row.persisted_attributes()
                 .expect("row has applied attributes")
                 .get("password"),
@@ -7774,7 +7774,7 @@ mod tests {
         let row = state
             .find_resource("awscc", "db.Instance", "main")
             .expect("refreshed row must remain");
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             row.persisted_attributes()
                 .expect("row has applied attributes")
                 .get("password"),
@@ -7849,13 +7849,13 @@ mod tests {
             .unwrap()
             .deposed[0]
             .persisted_attributes();
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             attrs.get("endpoint"),
             carina_core::value::json_to_dsl_value(&json!("new.example"))
                 .unwrap()
                 .map(|value| value.to_snapshot())
         );
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             attrs.get("description"),
             carina_core::value::json_to_dsl_value(&json!("kept from state"))
                 .unwrap()
@@ -8109,7 +8109,7 @@ mod tests {
         let row = state.find_resource("awscc", "ec2.Vpc", "main").unwrap();
         assert_eq!(row.deposed.len(), 1);
         assert_eq!(row.deposed[0].key, key);
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             row.deposed[0].persisted_attributes().get("vpc_id"),
             carina_core::value::json_to_dsl_value(&json!("vpc-old"))
                 .unwrap()

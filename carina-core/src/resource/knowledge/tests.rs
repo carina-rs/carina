@@ -40,7 +40,7 @@ fn partial_collection_keeps_membership_and_original_reference_selectors() {
                     entries.keys().copied().collect::<Vec<_>>(),
                     ["key.with.dots", "known"]
                 );
-                assert_eq!(entries["key.with.dots"].to_value(), reference);
+                crate::assert_differ_eq!(entries["key.with.dots"].to_value(), reference);
             }
             ShapeView::List(_) => panic!("map shape"),
         },
@@ -98,7 +98,7 @@ fn secret_never_dispatches_to_an_ordinary_callback_at_any_knowledge_level() {
         panic!("secret knowledge is transparent, data is protected");
     };
     known.visit(|_| panic!("plaintext view escaped"), |_| ());
-    assert_eq!(known.to_value(), protected);
+    crate::assert_differ_eq!(known.to_value(), protected);
 
     let value: V = secret(V::Deferred(DeferredValue::Unknown(
         ApplyTimeUnknown::PendingReRead(PendingReRead::not_found()),
@@ -178,7 +178,7 @@ fn classified_path_selection_keeps_known_siblings_of_attempted_failures() {
         proof.clone().into_known(),
         Err(KnowledgeError::Unavailable { .. })
     ));
-    assert_eq!(
+    crate::assert_differ_eq!(
         select_classified_segment(
             (&proof).into(),
             PathSegment::Field {
@@ -709,7 +709,7 @@ fn access_step_does_not_classify_unselected_children() {
         .unwrap()
         .into_value()
         .unwrap();
-        assert_eq!(result, V::Concrete(ConcreteValue::Int(7)));
+        crate::assert_differ_eq!(result, V::Concrete(ConcreteValue::Int(7)));
     });
 }
 #[test]

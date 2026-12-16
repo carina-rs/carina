@@ -1616,7 +1616,7 @@ mod tests {
         ];
         for (input, identity, expected) in cases {
             let actual = expand_enum_shorthand(input, identity);
-            assert_eq!(actual, *expected, "input={input:?} identity={identity:?}",);
+            crate::assert_differ_eq!(actual, *expected, "input={input:?} identity={identity:?}",);
         }
     }
 
@@ -1863,7 +1863,7 @@ mod tests {
             "resource present in registry must have its state lifted"
         );
         // Schema-less resource: untouched, no panic.
-        assert_eq!(
+        crate::assert_differ_eq!(
             saved[&unknown.id]["whatever"],
             Value::Concrete(ConcreteValue::String("Allow".into())),
             "resource absent from registry is skipped unchanged"
@@ -1961,6 +1961,6 @@ mod tests {
         let quoted: crate::resource::ExpandedValue =
             Value::Concrete(ConcreteValue::String("A.json".into()));
 
-        assert_eq!(lift_enum_leaves(&quoted, &attr_type), None);
+        crate::assert_differ_eq!(lift_enum_leaves(&quoted, &attr_type), None);
     }
 }

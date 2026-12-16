@@ -915,7 +915,7 @@ let v = g(input)
         let final_body = &resolved.user_functions["g"].body;
         assert_eq!(args.len(), 1);
         assert_eq!(args[0].pending_parameter(), Some("input"));
-        assert_eq!(function.body.value, final_body.value);
+        crate::assert_differ_eq!(function.body.value, final_body.value);
         assert_eq!(function.body.location, final_body.location);
         assert_eq!(function.body.source_line, final_body.source_line);
         assert_eq!(
@@ -990,7 +990,7 @@ fn inner(x: String): String { "${x}-${s}" }
         panic!("root binding resolution must retain outer's call")
     };
     let final_body = &resolved.user_functions["inner"].body;
-    assert_eq!(function.body.value, final_body.value);
+    crate::assert_differ_eq!(function.body.value, final_body.value);
     assert_eq!(function.body.location, final_body.location);
     assert_eq!(function.body.source_line, final_body.source_line);
     assert_eq!(
@@ -1152,7 +1152,7 @@ fn share_fn_forward_directory_deferred_consumers_capture_bootstrap_or_local_body
         let final_body = &resolved.user_functions["g"].body;
         assert_eq!(args.len(), 1);
         assert_eq!(args[0].pending_parameter(), Some("input"));
-        assert_eq!(function.body.value, final_body.value);
+        crate::assert_differ_eq!(function.body.value, final_body.value);
         assert_eq!(function.body.location, final_body.location);
         assert_eq!(function.body.source_line, final_body.source_line);
         assert!(final_body.source_file.is_some());
@@ -1236,7 +1236,7 @@ fn share_fn_forward_directory_function_body_captures_bootstrap_callee_and_scope(
         panic!("root binding resolution must retain outer's call")
     };
     let final_body = &resolved.user_functions["inner"].body;
-    assert_eq!(function.body.value, final_body.value);
+    crate::assert_differ_eq!(function.body.value, final_body.value);
     assert_eq!(function.body.location, final_body.location);
     assert_eq!(function.body.source_line, final_body.source_line);
     assert!(final_body.source_file.is_some());
@@ -1456,7 +1456,7 @@ fn strict_coalesce_default_preserves_failures_and_folds_successes() {
     else {
         panic!("retained coalesce")
     };
-    assert_eq!(default.as_ref(), &Value::Concrete(ConcreteValue::Int(2)));
+    crate::assert_differ_eq!(default.as_ref(), &Value::Concrete(ConcreteValue::Int(2)));
 }
 
 #[test]
@@ -1730,7 +1730,7 @@ fn inspect_4495_evaluated_body_failure_and_authored_secret_result_pins() {
     let Value::Deferred(DeferredValue::Secret(inner)) = protected else {
         panic!("authored attribute lost protection")
     };
-    assert_eq!(inner.expose_plaintext(), &public);
+    crate::assert_differ_eq!(inner.expose_plaintext(), &public);
     assert!(!format!("{protected:?}").contains("private-4495"));
     // Binding expansion and saved verification must preserve the evaluated
     // Secret too; use the normal root resolver to cross that phase boundary.

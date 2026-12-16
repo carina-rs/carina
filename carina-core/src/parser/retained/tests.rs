@@ -543,7 +543,7 @@ fn single_reference_interpolation_preserves_child_judgement_and_literal_folding(
                     .map(|proof| proof.into_classification()),
                 Ok(crate::resource::knowledge::Classification::Known(_))
             ) {
-                assert_eq!(
+                crate::assert_differ_eq!(
                     parsed.variables["wrapped"].as_value(),
                     parsed.variables["direct"].as_value()
                 );
@@ -578,7 +578,7 @@ fn single_reference_interpolation_stringifies_non_string_scalars() {
         assert!(admit_expression(wrapped, &TypeExpr::String).is_ok());
         assert!(admit_expression(wrapped, &TypeExpr::Int).is_err());
         if let Some(expected) = expected {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 parsed.variables["wrapped"].as_value(),
                 crate::resource::PublicValue::admit(Value::Concrete(
                     crate::resource::ConcreteValue::String(expected.into())

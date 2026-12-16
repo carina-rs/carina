@@ -701,14 +701,14 @@ mod tests {
         assert!(!settings.auto_create());
 
         let projected = resolved.to_parser_config();
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             projected
                 .attributes
                 .get("encrypt")
                 .map(|value| value.as_value()),
             Some(&Value::Concrete(ConcreteValue::Bool(false)))
         );
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             projected
                 .attributes
                 .get("auto_create")

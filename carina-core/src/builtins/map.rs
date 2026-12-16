@@ -172,7 +172,7 @@ mod tests {
             ])),
         ];
         let result = evaluate_builtin("map", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::String("id-1".into())),
@@ -205,11 +205,11 @@ mod tests {
         let result = evaluate_builtin("map", &args).unwrap();
         match result {
             Value::Concrete(ConcreteValue::Map(m)) => {
-                assert_eq!(
+                crate::assert_differ_eq!(
                     m.get("a"),
                     Some(&Value::Concrete(ConcreteValue::String("1".into())))
                 );
-                assert_eq!(
+                crate::assert_differ_eq!(
                     m.get("b"),
                     Some(&Value::Concrete(ConcreteValue::String("2".into())))
                 );
@@ -225,7 +225,7 @@ mod tests {
             Value::Concrete(ConcreteValue::List(vec![])),
         ];
         let result = evaluate_builtin("map", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::List(vec![])));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::List(vec![])));
     }
 
     #[test]

@@ -1497,7 +1497,7 @@ fn unique_enum_list_read_side_fits_and_canonicalizes_duplicate_api_spellings() {
             );
             2
         ]));
-        assert_eq!(
+        crate::assert_differ_eq!(
             Schema::flat(list.clone())
                 .canonicalize_state(state.clone())
                 .into_present(),
@@ -5204,7 +5204,7 @@ fn write_only_walkers_treat_dangling_refs_as_opaque() {
             .is_empty(),
         "an opaque dangling Ref cannot contribute known write-only leaves"
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         schema.strip_write_only_leaves("config", &read_value),
         read_value,
         "stripping must preserve the value behind a dangling Ref"
@@ -8524,7 +8524,7 @@ fn paired_block_name_resolution_renames_resource_ref_alias_on_both_sides() {
     assert!(evaluated.resources[0].attributes.contains_key("rules"));
     assert!(!evaluated.resources[0].attributes.contains_key("rule"));
     let unresolved = &unresolved[0].attributes;
-    assert_eq!(unresolved.get("rules"), Some(&resolved_unresolved_ref));
+    crate::assert_differ_eq!(unresolved.get("rules"), Some(&resolved_unresolved_ref));
     assert!(!unresolved.contains_key("rule"));
 }
 
@@ -8610,7 +8610,7 @@ fn paired_ambiguous_alias_uses_authored_value_shape_on_both_sides() {
         Some(crate::resource::Value::Concrete(crate::resource::ConcreteValue::Map(map))) => map,
         _ => panic!("expected unresolved lifecycle map"),
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         unresolved_lifecycle.get("transition"),
         Some(&resolved_unresolved_ref)
     );
@@ -15654,7 +15654,7 @@ fn canonicalize_union_selects_the_struct_that_accepts_all_fields() {
     else {
         panic!("non-empty Union value must remain present");
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         canonicalized,
         union_map(vec![
             ("a", Value::Concrete(ConcreteValue::String("s".into())),),
@@ -15704,7 +15704,7 @@ fn canonicalize_union_ref_selects_the_struct_that_accepts_all_fields() {
     else {
         panic!("non-empty Ref-to-Struct value must remain present");
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         canonicalized,
         union_map(vec![
             ("a", Value::Concrete(ConcreteValue::String("s".into())),),
@@ -17214,7 +17214,7 @@ fn lift_state_enums_is_idempotent_and_preserves_invalid() {
     else {
         panic!("map");
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         p2["version"],
         Value::Concrete(ConcreteValue::String("1999-01-01".into())),
         "unrecognized member must stay String (validator still rejects it)"
@@ -17251,12 +17251,12 @@ fn dynamic_enum_lift_raw_string_requires_transform_and_structural_dsl_member() {
         attrs.remove("availability_zone").unwrap()
     }
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         lifted_value("foo_bar_42"),
         Value::Concrete(ConcreteValue::String("foo_bar_42".into())),
         "raw strings whose transform is a no-op must stay String"
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         lifted_value("Active"),
         Value::Concrete(ConcreteValue::String("Active".into())),
         "uppercase raw strings must stay String"
@@ -17270,7 +17270,7 @@ fn dynamic_enum_lift_raw_string_requires_transform_and_structural_dsl_member() {
         ),
         "structural API-form dynamic enum strings must lift"
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         lifted_value("123_abc"),
         Value::Concrete(ConcreteValue::String("123_abc".into())),
         "raw strings that already look DSL-like but start with a digit must stay String"

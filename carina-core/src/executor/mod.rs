@@ -450,7 +450,7 @@ pub async fn dispatch_poll_create<P: HostProvider + ?Sized>(
 /// Update `sent` contains exactly the attributes for which the accepted patch
 /// carried a value. Removals stay separate so writeback can drop a previously
 /// persisted write-only value without treating the absent desired value as sent.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct AcceptedRequest {
     kind: AcceptedRequestKind,
     sent_attributes: SentAttributes,

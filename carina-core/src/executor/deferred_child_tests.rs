@@ -708,7 +708,7 @@ async fn import_returns_snapshot_and_reports_display_before_read() {
     let ImportOutcome::Imported(imported) = outcome else {
         panic!("expected imported snapshot: {outcome:?}");
     };
-    assert_eq!(imported, state);
+    crate::assert_differ_eq!(imported, state);
     assert_eq!(provider.calls(), [("read".into(), id.to_string())]);
 }
 
@@ -870,7 +870,7 @@ async fn deferred_takeover_import_shutdown_preserves_ownership_and_checkpoints()
     assert_eq!(result.success_count, 0);
     assert!(result.applied_states.is_empty());
     assert!(result.runtime_synthesized_resources.is_empty());
-    assert_eq!(result.managed_current, current);
+    crate::assert_differ_eq!(result.managed_current, current);
     assert!(
         observer
             .events()
@@ -884,6 +884,6 @@ async fn deferred_takeover_import_shutdown_preserves_ownership_and_checkpoints()
     for checkpoint in checkpoints.iter() {
         assert!(checkpoint.applied_states.is_empty());
         assert!(checkpoint.runtime_synthesized_resources.is_empty());
-        assert_eq!(checkpoint.managed_current, current);
+        crate::assert_differ_eq!(checkpoint.managed_current, current);
     }
 }

@@ -104,7 +104,7 @@ impl ProviderFactory for ConfigFactory {
         session: &ProviderSession,
         _: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
-        assert_eq!(
+        crate::assert_differ_eq!(
             self.seen.lock().unwrap().last().unwrap(),
             session.configuration().attributes()
         );

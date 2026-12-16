@@ -471,7 +471,7 @@ async fn input_discharge_delete_first_retains_normalized_request_across_delete()
         "{events:?}"
     );
     assert_eq!(normalizer.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         provider.captured_create_resources()[1].attributes["name"],
         string("exact-prepared-name")
     );
@@ -512,7 +512,7 @@ async fn input_discharge_normalization_invalidates_static_proof_before_delete() 
     assert_eq!(result.failure_count(), 1, "{events:?}");
     assert_eq!(result.failures()[0].kind().label(), "input rule violation");
     assert!(provider.calls().is_empty());
-    assert_eq!(result.managed_current.get(&consumer().id), Some(&old));
+    crate::assert_differ_eq!(result.managed_current.get(&consumer().id), Some(&old));
 }
 
 #[tokio::test]
@@ -683,7 +683,7 @@ async fn input_discharge_unknown_create_sends_exact_prepared_request_once() {
     let captured = provider.captured_create_resources();
     let writes: Vec<_> = captured.iter().filter(|r| r.id == consumer().id).collect();
     assert_eq!(writes.len(), 1);
-    assert_eq!(writes[0].attributes["name"], string("valid-prepared-name"));
+    crate::assert_differ_eq!(writes[0].attributes["name"], string("valid-prepared-name"));
 }
 
 #[tokio::test]
@@ -879,7 +879,7 @@ async fn input_discharge_violation_is_typed_value_free_and_preserves_both_replac
             vec![("create".into(), source().id.to_string())]
         );
         if order.is_some() {
-            assert_eq!(result.managed_current.get(&consumer().id), Some(&old));
+            crate::assert_differ_eq!(result.managed_current.get(&consumer().id), Some(&old));
             assert!(result.successfully_deleted.is_empty());
         }
     }
@@ -930,7 +930,7 @@ async fn input_discharge_every_write_update_uses_runtime_value() {
         let requests = provider.captured_update_requests();
         if value == "valid-update" {
             assert_eq!(requests.len(), 1);
-            assert_eq!(
+            crate::assert_differ_eq!(
                 requests[0].patch().ops[0].sent_value(),
                 Some(&string(value))
             );
@@ -1029,7 +1029,7 @@ async fn input_discharge_refreshes_resolved_guard_outside_the_update_patch() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].patch().ops.len(), 1);
     assert_eq!(requests[0].patch().ops[0].key(), "target");
-    assert_eq!(
+    crate::assert_differ_eq!(
         requests[0].patch().ops[0].sent_value(),
         Some(&string("valid-update"))
     );
@@ -1323,7 +1323,7 @@ async fn input_discharge_deferred_cohort_is_checked_before_children_or_absorbed_
                     provider.calls().len(),
                     values.len() + if replace { 2 } else { 0 }
                 );
-                assert_eq!(
+                crate::assert_differ_eq!(
                     provider
                         .captured_create_resources()
                         .iter()
@@ -1338,7 +1338,7 @@ async fn input_discharge_deferred_cohort_is_checked_before_children_or_absorbed_
                     provider.calls().is_empty(),
                     "the entire cohort must be prepared first"
                 );
-                assert_eq!(result.managed_current, current);
+                crate::assert_differ_eq!(result.managed_current, current);
                 assert!(!format!("{:?} {events:?}", result.failures()).contains("192.168.123.234"));
             }
         }
@@ -1377,7 +1377,7 @@ async fn input_discharge_failed_prerequisite_preserves_old_resource() {
         provider.calls(),
         vec![("create".into(), source().id.to_string())]
     );
-    assert_eq!(result.managed_current.get(&consumer().id), Some(&old));
+    crate::assert_differ_eq!(result.managed_current.get(&consumer().id), Some(&old));
 }
 
 #[tokio::test]
@@ -1433,7 +1433,7 @@ async fn input_discharge_resume_unissued_checks_and_issued_skips() {
                 provider.calls(),
                 vec![("create".into(), consumer().id.to_string())]
             );
-            assert_eq!(
+            crate::assert_differ_eq!(
                 provider.captured_create_resources()[0].attributes["name"],
                 string(value)
             );
@@ -1512,8 +1512,8 @@ async fn input_discharge_default_tags_are_checked_in_the_sent_projection() {
             let Value::Concrete(ConcreteValue::Map(tags)) = &captured[1].attributes["tags"] else {
                 panic!("merged tags")
             };
-            assert_eq!(tags[key], string("default"));
-            assert_eq!(tags["safe"], string("authored"));
+            crate::assert_differ_eq!(tags[key], string("default"));
+            crate::assert_differ_eq!(tags["safe"], string("authored"));
         } else {
             assert_eq!(
                 (result.success_count, result.failure_count()),
@@ -1574,7 +1574,7 @@ async fn input_discharge_genuine_preparation_cycle_releases_no_delete() {
         "{events:?}"
     );
     assert!(provider.calls().is_empty());
-    assert_eq!(result.managed_current, current);
+    crate::assert_differ_eq!(result.managed_current, current);
     assert_eq!(
         result.failure_count(),
         4,
@@ -2088,7 +2088,7 @@ async fn input_discharge_identifierless_conflicting_resume_checks_before_old_del
                     < call_position(&calls, "create", &target.id.to_string()),
                 "{calls:?}"
             );
-            assert_eq!(
+            crate::assert_differ_eq!(
                 provider.captured_create_resources()[1].attributes["name"],
                 string("valid-name")
             );
@@ -2286,7 +2286,7 @@ async fn prefix_request_retry_and_resume_reuse_value() {
     // Request retries borrow/clone this prepared request, not its pending source.
     for _ in 0..3 {
         let retry = write.request().clone();
-        assert_eq!(
+        crate::assert_differ_eq!(
             retry.resource().as_resource().get_attr("name"),
             Some(&original)
         );
@@ -2304,7 +2304,7 @@ async fn prefix_request_retry_and_resume_reuse_value() {
             panic!("identifier-less continuation");
         };
         resume = attempt.repend(crate::provider::PendingToken::new("same-process"));
-        assert_eq!(
+        crate::assert_differ_eq!(
             request.resource().as_resource().get_attr("name"),
             Some(&original)
         );
@@ -2313,7 +2313,7 @@ async fn prefix_request_retry_and_resume_reuse_value() {
         panic!()
     };
     let _resend = attempt.resend();
-    assert_eq!(
+    crate::assert_differ_eq!(
         request.resource().as_resource().get_attr("name"),
         Some(&original)
     );

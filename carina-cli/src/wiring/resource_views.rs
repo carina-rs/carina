@@ -898,7 +898,7 @@ mod tests {
 
         let paired = paired_unresolved_resource(&canonical, &authored);
         assert_eq!(paired.id, canonical.id);
-        assert_eq!(paired.attributes, authored.attributes);
+        carina_core::assert_differ_eq!(paired.attributes, authored.attributes);
         assert_eq!(paired.prefixes, authored.prefixes);
         assert_eq!(paired.binding, authored.binding);
     }

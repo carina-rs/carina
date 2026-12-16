@@ -204,7 +204,7 @@ mod tests {
             (i64::MAX - 1, i64::MAX),
         ] {
             for (a, b) in [(smaller, larger), (larger, smaller)] {
-                assert_eq!(
+                crate::assert_differ_eq!(
                     evaluate_builtin(
                         "min",
                         &[
@@ -227,7 +227,7 @@ mod tests {
             (i64::MAX - 1, i64::MAX),
         ] {
             for (a, b) in [(larger, smaller), (smaller, larger)] {
-                assert_eq!(
+                crate::assert_differ_eq!(
                     evaluate_builtin(
                         "max",
                         &[
@@ -250,7 +250,7 @@ mod tests {
             Value::Concrete(ConcreteValue::Float(crate::finite(9_007_199_254_740_992.0))),
         ];
         for args in [args.clone(), [args[1].clone(), args[0].clone()]] {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 evaluate_builtin("min", &args).unwrap(),
                 Value::Concrete(ConcreteValue::Float(crate::finite(9_007_199_254_740_992.0))),
             );
@@ -286,7 +286,7 @@ mod tests {
             Value::Concrete(ConcreteValue::Float(crate::finite(1.5))),
         ];
         for args in [args.clone(), [args[1].clone(), args[0].clone()]] {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 evaluate_builtin("max", &args).unwrap(),
                 Value::Concrete(ConcreteValue::Float(crate::finite(9_007_199_254_740_992.0))),
             );
@@ -305,7 +305,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::Int(3)));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(3)));
     }
 
     #[test]
@@ -318,7 +318,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::Int(3)));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(3)));
     }
 
     #[test]
@@ -331,7 +331,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::Int(4)));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(4)));
     }
 
     #[test]
@@ -344,7 +344,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::Float(crate::finite(1.0)))
         );
@@ -360,7 +360,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::Float(crate::finite(1.0)))
         );
@@ -376,7 +376,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::Float(crate::finite(2.0)))
         );
@@ -392,7 +392,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::Int(-3)));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(-3)));
     }
 
     #[test]
@@ -449,7 +449,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::Int(5)));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(5)));
     }
 
     #[test]
@@ -462,7 +462,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::Int(5)));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(5)));
     }
 
     #[test]
@@ -475,7 +475,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::Int(4)));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(4)));
     }
 
     #[test]
@@ -488,7 +488,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::Float(crate::finite(2.5)))
         );
@@ -504,7 +504,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::Float(crate::finite(2.5)))
         );
@@ -520,7 +520,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::Float(crate::finite(3.5)))
         );
@@ -536,7 +536,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::Int(5)));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(5)));
     }
 
     #[test]

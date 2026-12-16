@@ -147,7 +147,7 @@ fn issue_4304_3a_merge_4a_admits_upstream_values_used_only_by_default_tags() {
     let (upstream, downstream) = write_fixture(root.path());
     write_default_tag_consumer(&downstream);
     write_exports(&upstream, serde_json::json!({"count": 73, "unused": true}));
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         planned_source_tag(&downstream),
         Value::Concrete(ConcreteValue::String("73".into()))
     );
@@ -177,7 +177,7 @@ fn issue_4304_3a_merge_4a_dropped_upstream_tag_key_uses_known_fallback() {
     let (upstream, downstream) = write_fixture(root.path());
     write_default_tag_consumer(&downstream);
     write_exports(&upstream, serde_json::json!({"count": 73, "unused": true}));
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         planned_source_tag(&downstream),
         Value::Concrete(ConcreteValue::String("73".into()))
     );
@@ -193,7 +193,7 @@ fn issue_4304_3a_merge_4a_dropped_upstream_tag_key_uses_known_fallback() {
         &upstream,
         serde_json::json!({"count": {"stale": "must not be consumed"}, "unused": true}),
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         planned_source_tag(&downstream),
         Value::Concrete(ConcreteValue::String("901".into()))
     );
@@ -209,7 +209,7 @@ fn issue_4304_3a_merge_4a_default_tag_saved_apply_checks_source_drift() {
     let (upstream, downstream) = write_fixture(root.path());
     write_default_tag_consumer(&downstream);
     write_exports(&upstream, serde_json::json!({"count": 73, "unused": true}));
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         planned_source_tag(&downstream),
         Value::Concrete(ConcreteValue::String("73".into()))
     );

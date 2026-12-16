@@ -488,7 +488,7 @@ fn replacing_candidate_value_carries_all_original_obligations() {
                     )
                     .unwrap();
                 assert_eq!(replaced.obligations, original.obligations);
-                assert_eq!(replaced.value, resolved);
+                crate::assert_differ_eq!(replaced.value, resolved);
                 assert_eq!(replaced.obligations.identity, boundary.identity);
             });
         },
@@ -594,7 +594,7 @@ fn needs_local_without_pending_sites_remains_pending() {
                     .expect_err("NeedsLocal must retain its obligation even without pending sites");
                 assert!(pending.sites().is_empty());
                 assert!(pending.local_obligation().is_some());
-                assert_eq!(
+                crate::assert_differ_eq!(
                     pending
                         .discharge(&ResolvedBindings::default(), session)
                         .unwrap()
@@ -1141,10 +1141,10 @@ fn plan_retains_apply_sites_and_discharge_places_fitting_value() {
                     BindingValueSource::Local,
                 );
                 let placed = pending.discharge(&resolved, session).unwrap();
-                assert_eq!(placed.value(), &text("fits"));
+                crate::assert_differ_eq!(placed.value(), &text("fits"));
                 let mut slot = TypedSlot::new(destination.clone());
                 slot.place(placed).unwrap();
-                assert_eq!(slot.value(), Some(&text("fits")));
+                crate::assert_differ_eq!(slot.value(), Some(&text("fits")));
             })
         },
     );
@@ -1258,7 +1258,7 @@ fn slot_identity_mismatches_do_not_mutate() {
                         }
                     }
                     assert_eq!(slot.place(wrong), Err(mismatch));
-                    assert_eq!(slot.value(), Some(&text("original")));
+                    crate::assert_differ_eq!(slot.value(), Some(&text("original")));
                 }
             })
         },
@@ -1426,12 +1426,12 @@ fn infra_case(binding: &str, nested: bool, uuid: bool) {
                 .unwrap_err();
             let apply = pending.discharge(&resolved, session);
             if fits {
-                assert_eq!(
+                crate::assert_differ_eq!(
                     plan.unwrap().ready().unwrap().value(),
                     &wrap(text(&output)),
                     "{binding}"
                 );
-                assert_eq!(apply.unwrap().value(), &wrap(text(&output)), "{binding}");
+                crate::assert_differ_eq!(apply.unwrap().value(), &wrap(text(&output)), "{binding}");
                 literal.unwrap().ready().unwrap();
             } else {
                 let literal = literal.unwrap_err();
@@ -1558,7 +1558,7 @@ fn pending_is_holdable_and_discharged_for_every_assignment_kind() {
             HashMap::from([("output".into(), text("ok"))]),
             BindingValueSource::Local,
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             pending.discharge(&resolved, session).unwrap().value(),
             &text("ok")
         );
@@ -1717,7 +1717,7 @@ fn active_failure_is_an_error_but_unselected_fallback_failure_is_lazy() {
                 )
                 .unwrap();
                 let (candidate, context) = Candidate::plan(proof, session);
-                assert_eq!(
+                crate::assert_differ_eq!(
                     admit(destination, candidate, &context)
                         .unwrap()
                         .ready()
@@ -2030,7 +2030,7 @@ fn schema_and_contract_lookups_agree_at_apply_and_discharge() {
             };
             assert_eq!(identity.provider_names().collect::<Vec<_>>(), vec!["test"]);
             counter.fetch_add(1, Ordering::SeqCst);
-            if value == &text("rejected") {
+            if crate::resource::DifferEq::differ_eq(&(value), &(&text("rejected"))) {
                 Err(crate::parser::CustomTypeValidationError::Rejected {
                     owner: "test".into(),
                     identity: identity.identity().clone(),
@@ -2110,7 +2110,7 @@ fn schema_and_contract_lookups_agree_at_apply_and_discharge() {
                         pending.discharge(&resolved, session);
                     for result in [applied, discharged] {
                         if accepted {
-                            assert_eq!(result.unwrap().value(), &output);
+                            crate::assert_differ_eq!(result.unwrap().value(), &output);
                         } else {
                             assert_eq!(result.unwrap_err(), constraints(expected.clone()));
                         }
@@ -2179,7 +2179,7 @@ fn data_source_attributes_use_the_same_local_obligation_and_discharge() {
             HashMap::from([("output".into(), text("fits"))]),
             BindingValueSource::Local,
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             pending
                 .clone()
                 .discharge(&resolved, session)
@@ -3496,7 +3496,7 @@ pub(crate) fn check_conversion_pending_discharge(
                     session,
                 )
                 .map_err(|error| error.to_string())?;
-                assert_eq!(
+                crate::assert_differ_eq!(
                     &value,
                     &Value::Concrete(crate::resource::ConcreteValue::String(text.into()))
                 );

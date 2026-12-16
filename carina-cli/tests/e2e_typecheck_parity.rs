@@ -5324,7 +5324,7 @@ awscc.cloudfront.Distribution {
         .iter()
         .find(|resource| resource.id.resource_type == "cloudfront.Distribution")
         .expect("expanded module resource");
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         expanded.get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "caller-value".into()

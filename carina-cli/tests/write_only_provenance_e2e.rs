@@ -354,7 +354,7 @@ fn failed_update_does_not_acknowledge_write_only_value_and_next_plan_retries_it(
         .find_resource("mock", "test.resource", "r1")
         .and_then(|row| row.persisted_attributes())
         .and_then(|attributes| attributes.get("password"));
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         password,
         Some(Value::Concrete(ConcreteValue::String("old".into()))),
         "failed update must keep the last accepted write-only value"
@@ -393,7 +393,7 @@ fn adding_and_changing_updatable_write_only_value_converges() {
     let state_text = fs::read_to_string(scenario.project.join("carina.state.json"))
         .expect("read state after adding password");
     let state = load_state(&state_text).expect("state after adding password must decode");
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         state
             .find_resource("mock", "test.resource", "r1")
             .and_then(|row| row.persisted_attributes())

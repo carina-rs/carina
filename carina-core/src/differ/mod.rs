@@ -338,7 +338,7 @@ pub(crate) fn managed_binding_stability_for_resources<'a, D: 'a + Clone>(
 
 /// Provider-observed state paired with all host-owned planning metadata for a
 /// resource that is no longer present in the desired configuration.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Orphan {
     current: Current,
     binding: Option<AbsoluteBindingAddress>,
@@ -1043,7 +1043,7 @@ pub fn binding_matches_deferred_template<B: crate::resource::BindingAddress>(
 }
 
 /// Result of a diff operation
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Diff {
     /// Resource does not exist -> needs creation
     Create(
@@ -1070,6 +1070,97 @@ pub enum Diff {
     NoChange(ResourceId),
     /// Resource exists but not in desired state -> needs deletion
     Delete(ResourceId),
+}
+
+impl crate::resource::DifferEq for Diff {
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Create(left_0), Self::Create(right_0)) => {
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            (
+                Self::Update {
+                    id: left_id,
+                    from: left_from,
+                    to: left_to,
+                    changed_attributes: left_changed_attributes,
+                },
+                Self::Update {
+                    id: right_id,
+                    from: right_from,
+                    to: right_to,
+                    changed_attributes: right_changed_attributes,
+                },
+            ) => {
+                left_id == right_id
+                    && crate::resource::DifferEq::differ_eq(left_from, right_from)
+                    && crate::resource::DifferEq::differ_eq(left_to, right_to)
+                    && left_changed_attributes == right_changed_attributes
+            }
+            (Self::NoChange(left_0), Self::NoChange(right_0)) => left_0 == right_0,
+            (Self::Delete(left_0), Self::Delete(right_0)) => left_0 == right_0,
+            (
+                Self::Create(_left_0),
+                Self::Update {
+                    id: _right_id,
+                    from: _right_from,
+                    to: _right_to,
+                    changed_attributes: _right_changed_attributes,
+                },
+            ) => false,
+            (Self::Create(_left_0), Self::NoChange(_right_0)) => false,
+            (Self::Create(_left_0), Self::Delete(_right_0)) => false,
+            (
+                Self::Update {
+                    id: _left_id,
+                    from: _left_from,
+                    to: _left_to,
+                    changed_attributes: _left_changed_attributes,
+                },
+                Self::Create(_right_0),
+            ) => false,
+            (
+                Self::Update {
+                    id: _left_id,
+                    from: _left_from,
+                    to: _left_to,
+                    changed_attributes: _left_changed_attributes,
+                },
+                Self::NoChange(_right_0),
+            ) => false,
+            (
+                Self::Update {
+                    id: _left_id,
+                    from: _left_from,
+                    to: _left_to,
+                    changed_attributes: _left_changed_attributes,
+                },
+                Self::Delete(_right_0),
+            ) => false,
+            (Self::NoChange(_left_0), Self::Create(_right_0)) => false,
+            (
+                Self::NoChange(_left_0),
+                Self::Update {
+                    id: _right_id,
+                    from: _right_from,
+                    to: _right_to,
+                    changed_attributes: _right_changed_attributes,
+                },
+            ) => false,
+            (Self::NoChange(_left_0), Self::Delete(_right_0)) => false,
+            (Self::Delete(_left_0), Self::Create(_right_0)) => false,
+            (
+                Self::Delete(_left_0),
+                Self::Update {
+                    id: _right_id,
+                    from: _right_from,
+                    to: _right_to,
+                    changed_attributes: _right_changed_attributes,
+                },
+            ) => false,
+            (Self::Delete(_left_0), Self::NoChange(_right_0)) => false,
+        }
+    }
 }
 
 impl Diff {

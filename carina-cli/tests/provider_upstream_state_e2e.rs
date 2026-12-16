@@ -165,7 +165,7 @@ fn provider_attributes_resolve_upstream_state_refs_post_load() {
     let Value::Concrete(ConcreteValue::Map(m)) = assume else {
         panic!("expected Map for assume_role post-resolve, got: {assume:?}");
     };
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         m.get("role_arn"),
         Some(&Value::Concrete(ConcreteValue::String(
             "arn:aws:iam::412038850359:role/carina-route53-delegation-writer"
@@ -174,7 +174,7 @@ fn provider_attributes_resolve_upstream_state_refs_post_load() {
         ))),
         "role_arn must be substituted from the upstream binding; got: {m:?}",
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         m.get("session_name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "carina-test".into()

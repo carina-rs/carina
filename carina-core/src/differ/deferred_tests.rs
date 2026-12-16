@@ -101,11 +101,11 @@ fn review5_4283_deferred_absorption_uses_the_recorded_generation_snapshot() {
     let Effect::DeferredReplace(payload) = &plan.effects()[1] else {
         panic!("current row should be absorbed while its deposed row stays independent");
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         payload.deletes[0].previous_attributes,
         current.previous_attributes
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         plan.previous_delete_attributes(&deposed.instance_key()),
         Some(deposed.previous_attributes)
     );

@@ -641,7 +641,7 @@ async fn ignored_write_only_parent_is_not_in_sent_attributes_and_writeback_keeps
         .find_resource_for_id(&id)
         .and_then(ResourceState::persisted_attributes)
         .and_then(|attributes| attributes.get("password"));
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         password,
         Some(Value::Concrete(ConcreteValue::String("create-time".into()))),
         "writeback must retain the last accepted create-time write-only value"
@@ -720,7 +720,7 @@ async fn refresh_pending_states_updates_saved_state_from_provider_read() {
     .unwrap();
 
     let saved_resource = saved.find_resource("aws", "s3.Bucket", "bucket").unwrap();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         saved_resource
             .persisted_attributes()
             .expect("saved resource has applied attributes")
@@ -859,7 +859,7 @@ async fn refresh_pending_states_does_not_overwrite_with_stale_snapshot_when_refr
     .unwrap();
 
     let saved_resource = saved.find_resource("aws", "s3.Bucket", "bucket").unwrap();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         saved_resource
             .persisted_attributes()
             .expect("saved resource has applied attributes")
@@ -1342,7 +1342,7 @@ fn test_reconcile_prefixed_names_reuses_state_name_when_prefix_matches() {
     reconcile_prefixed_names(&mut resources, &Some(state_file));
 
     // Matching prefix provenance fixes the pending name to the existing value.
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         resources[0].get_attr("bucket_name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "my-app-existing1".into()
@@ -3099,7 +3099,7 @@ async fn state_refresh_locked_updates_alive_deposed_generation() {
         .find_resource("", "s3.Bucket", "alive-deposed-bucket")
         .expect("shell row should remain while the deposed generation is alive");
     assert_eq!(row.deposed.len(), 1);
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         row.deposed[0].persisted_attributes().get("status"),
         carina_core::value::json_to_dsl_value(&json!("alive"))
             .unwrap()
@@ -3458,7 +3458,7 @@ fn refresh_false_uses_cached_state_from_state_file() {
         Some("my-bucket-id".to_string()),
         "Identifier should come from state file"
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         cached_state.attributes.get("bucket_name"),
         Some(&Value::Concrete(ConcreteValue::String("my-bucket".into()))),
         "Attributes should come from state file"
@@ -3799,7 +3799,7 @@ fn build_state_after_apply_persists_write_only_attributes() {
     let saved_resource = saved.find_resource("awscc", "ec2.Vpc", "my-vpc").unwrap();
 
     // The write-only attribute should be persisted from the desired resource
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         saved_resource
             .persisted_attributes()
             .expect("saved resource has applied attributes")
@@ -3816,7 +3816,7 @@ fn build_state_after_apply_persists_write_only_attributes() {
     );
 
     // The regular attribute should also be there
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         saved_resource
             .persisted_attributes()
             .expect("saved resource has applied attributes")
@@ -4024,7 +4024,7 @@ fn build_state_after_apply_write_only_detects_value_change() {
     let saved_resource = saved.find_resource("awscc", "ec2.Vpc", "my-vpc").unwrap();
 
     // The write-only attribute should have the NEW value (24, not 16)
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         saved_resource
             .persisted_attributes()
             .expect("saved resource has applied attributes")

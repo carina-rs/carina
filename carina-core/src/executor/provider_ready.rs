@@ -100,12 +100,6 @@ pub struct ProviderReady<T: ResourceWirePayload, K: RechecksResolved = kind::Res
     kind: std::marker::PhantomData<K>,
 }
 
-impl<T: ResourceWirePayload + PartialEq, K: RechecksResolved> PartialEq for ProviderReady<T, K> {
-    fn eq(&self, other: &Self) -> bool {
-        self.admission == other.admission && self.directives == other.directives
-    }
-}
-
 impl<T: ResourceWirePayload, K: RechecksResolved> ProviderReady<T, K> {
     fn settled(
         pending: crate::validation::deferred_types::PendingProviderTypeChecks<
@@ -175,7 +169,7 @@ impl<T: ResourceWirePayload, K: RechecksResolved> Deref for ProviderReady<T, K> 
 /// Preparation binds the exact transport payload to its protected source.
 /// Only the two constructors below may strip annotations; callers of final
 /// admission cannot supply a separate, potentially mismatched diagnostic map.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct DispatchPayload<T> {
     payload: T,
     diagnostic_attributes: IndexMap<String, Value>,
@@ -2144,7 +2138,7 @@ mod provider_config_tests {
                 let ready = prepare_provider_ready_resource_after_resolution(input, &context)
                     .await
                     .expect("state StringList items receive only local validation at apply");
-                assert_eq!(
+                crate::assert_differ_eq!(
                     ready.as_resource().resolved_attributes().get("value"),
                     Some(&value)
                 );
@@ -2659,7 +2653,7 @@ mod provider_config_tests {
                         .await;
                         if observed == "old" {
                             let request = result.expect("valid observed graft is admitted");
-                            assert_eq!(
+                            crate::assert_differ_eq!(
                                 request.patch().ops[0].sent_value(),
                                 Some(&config(observed, 256)),
                             );
@@ -2995,7 +2989,7 @@ mod provider_config_tests {
                         let Value::Concrete(ConcreteValue::Map(tags)) = tags else {
                             panic!("expected merged tag map: {tags:?}");
                         };
-                        assert_eq!(tags.get("Owner"), Some(&text("mine")));
+                        crate::assert_differ_eq!(tags.get("Owner"), Some(&text("mine")));
                         assert!(!ready.as_resource().default_tag_keys.contains("Owner"));
                         if fixture == "entry_count" {
                             assert_eq!(tags.len(), 2, "overrides must not count as extra entries");
@@ -3137,7 +3131,7 @@ mod provider_config_tests {
                             else {
                                 panic!("expected tag map");
                             };
-                            assert_eq!(tags.get("Owner"), Some(&text(expected)));
+                            crate::assert_differ_eq!(tags.get("Owner"), Some(&text(expected)));
                         }
                         let resource = file
                             .resources
@@ -4371,7 +4365,10 @@ mod provider_config_tests {
         let ready = prepare_provider_ready_config(&factory, resolved.iter().next().unwrap())
             .expect("valid provider config must be prepared");
 
-        assert_eq!(ready.attributes(), &attributes);
+        assert_eq!(ready.attributes().len(), attributes.len());
+        for (key, expected) in &attributes {
+            crate::assert_differ_eq!(ready.attributes().get(key), Some(expected));
+        }
         assert_eq!(factory.validate_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -4601,7 +4598,7 @@ mod provider_config_tests {
             },
         )
         .unwrap();
-        assert_eq!(ready.as_inner()["password"], value);
+        crate::assert_differ_eq!(ready.as_inner()["password"], value);
         let wire = ready.wire().get("password").unwrap();
         assert!(wire.is_secret());
         assert_eq!(

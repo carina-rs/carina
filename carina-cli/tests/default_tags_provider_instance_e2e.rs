@@ -120,7 +120,7 @@ let second_resource = mock.test.resource {
         .find(|resource| resource.id.provider_instance.as_deref() == Some("second"))
         .expect("named-instance resource must be present");
 
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         tags(default_resource),
         &IndexMap::from([(
             "Inst".to_string(),
@@ -128,7 +128,7 @@ let second_resource = mock.test.resource {
         )]),
         "default-instance resources must not receive the named instance's tags"
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         tags(second_resource),
         &IndexMap::from([
             (
@@ -182,7 +182,7 @@ let b = mock.test.resource {
         .expect("resource b must be present");
     let resource = &plan.sorted_resources[resource_index];
 
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         tags(resource).get("ManagedBy"),
         Some(&Value::Concrete(ConcreteValue::String("carina".into()))),
         "the plan must include provider defaults in a ref-bearing tags map"

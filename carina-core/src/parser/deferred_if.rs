@@ -27,23 +27,26 @@ pub struct DeferredIfCondition<
     pub(crate) node_id: Option<super::retained::NodeId>,
 }
 
-impl<P: ValueKind, B: BindingAddress> PartialEq for DeferredIfCondition<P, B> {
-    fn eq(&self, other: &Self) -> bool {
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for DeferredIfCondition<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
         let Self {
-            value: a,
-            source_file: af,
-            source_line: al,
-            source_expression: ae,
-            node_id: _,
+            value: left_value,
+            source_file: left_source_file,
+            source_line: left_source_line,
+            source_expression: left_source_expression,
+            node_id: _left_node_id,
         } = self;
         let Self {
-            value: b,
-            source_file: bf,
-            source_line: bl,
-            source_expression: be,
-            node_id: _,
+            value: right_value,
+            source_file: right_source_file,
+            source_line: right_source_line,
+            source_expression: right_source_expression,
+            node_id: _right_node_id,
         } = other;
-        a == b && af == bf && al == bl && ae == be
+        crate::resource::DifferEq::differ_eq(left_value, right_value)
+            && left_source_file == right_source_file
+            && left_source_line == right_source_line
+            && left_source_expression == right_source_expression
     }
 }
 
@@ -137,6 +140,24 @@ pub struct DeferredValueIf<
     pub(crate) condition: DeferredIfCondition<P, B>,
     pub(crate) then_value: Value<P, B>,
     pub(crate) else_value: Value<P, B>,
+}
+
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for DeferredValueIf<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            condition: left_condition,
+            then_value: left_then_value,
+            else_value: left_else_value,
+        } = self;
+        let Self {
+            condition: right_condition,
+            then_value: right_then_value,
+            else_value: right_else_value,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_condition, right_condition)
+            && crate::resource::DifferEq::differ_eq(left_then_value, right_then_value)
+            && crate::resource::DifferEq::differ_eq(left_else_value, right_else_value)
+    }
 }
 
 impl<P: ValueKind, B: BindingAddress> DeferredValueIf<P, B> {
@@ -358,21 +379,5 @@ impl<P: ValueKind> DeferredIfBody<P, AbsoluteBindingAddress> {
             Self::DataSource(data_source) => data_source.map_absolute_bindings(map),
             Self::ModuleCall(call) => call.map_absolute_bindings(map),
         }
-    }
-}
-
-impl<P: ValueKind, B: BindingAddress> PartialEq for DeferredValueIf<P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        let Self {
-            condition: a,
-            then_value: at,
-            else_value: ae,
-        } = self;
-        let Self {
-            condition: b,
-            then_value: bt,
-            else_value: be,
-        } = other;
-        a == b && at == bt && ae == be
     }
 }
