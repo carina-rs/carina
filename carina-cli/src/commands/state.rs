@@ -2068,7 +2068,12 @@ pub(crate) async fn run_state_refresh_locked(
         // `ResourceRef` snapshots that post-apply export resolution
         // re-resolution needs (#3169 / #3177).
         let post_apply_states =
-            crate::commands::shared::state_writeback::PostApplyStates::from_current_and_state(
+            crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
+                &sorted_resources
+                    .iter()
+                    .cloned()
+                    .map(carina_core::resource::Resource::into_value_snapshot)
+                    .collect::<Vec<_>>(),
                 &managed_current,
                 &data_source_values,
                 &state,
@@ -2111,7 +2116,6 @@ pub(crate) async fn run_state_refresh_locked(
         let values = crate::commands::shared::state_writeback::resolve_export_values_post_apply(
             crate::commands::shared::state_writeback::ResolveExportValuesPostApplyInput {
                 export_params: &checked_exports,
-                sorted_resources: &sorted_resources,
                 pre_resolve_compositions: &parsed.compositions,
                 post_apply_states: &post_apply_states,
                 schemas: ctx.schemas(),

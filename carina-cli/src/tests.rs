@@ -3898,7 +3898,8 @@ fn write_only_canonical_enum_state_roundtrip_converges_without_diff() {
         None,
     )
     .unwrap();
-    let reloaded = PostApplyStates::from_current_and_state(
+    let reloaded = PostApplyStates::without_mutations(
+        &[],
         &HashMap::new(),
         &DataSourceValues::empty(),
         &saved,

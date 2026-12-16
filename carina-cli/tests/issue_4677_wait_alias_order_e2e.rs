@@ -1,5 +1,5 @@
 //! Prefix-generation replacement through direct and wait references (#4705),
-//! and the known export limitation #4704.
+//! and dependent exports after replacement (#4704).
 
 use std::fs;
 use std::path::PathBuf;
@@ -197,8 +197,7 @@ fn wait_alias_updates_dependent_in_same_apply() {
 }
 
 #[test]
-fn dependent_export_needs_second_apply_after_rotation_known_limitation_4704() {
-    // #4704: post-rotation exports read the dependent's previous generation.
+fn dependent_export_follows_rotation_in_same_apply() {
     let scenario = Scenario::new();
     let source = r#"let r = mock.test.resource {
   name_prefix = "a-"
@@ -239,33 +238,8 @@ exports { dc: String = d.comment }
     assert_ne!(after["name"], before["name"]);
     assert_eq!(after["replacement_key"], "k2");
     assert_eq!(scenario.attrs("d")["comment"], after["name"]);
-    assert_eq!(state["exports"]["dc"], before["name"], "{state:#}");
-    eprintln!(
-        "MEASURE #4704 old={before}, new={after}, dependent={}, exports={}",
-        scenario.attrs("d"),
-        state["exports"]
-    );
+    assert_eq!(state["exports"]["dc"], after["name"], "{state:#}");
 
     let next_plan = render(&scenario.run(&["plan", "."]));
-    let expected = format!(
-        "~ dc: String = '{}' → '{}'",
-        before["name"].as_str().unwrap(),
-        after["name"].as_str().unwrap()
-    );
-    assert!(
-        next_plan.lines().any(|line| line.trim() == expected),
-        "{next_plan}"
-    );
-    assert!(
-        next_plan.contains("Plan: 0 to add, 0 to change, 0 to destroy, 1 export change(s)."),
-        "{next_plan}"
-    );
-
-    scenario.run(&["apply", "--auto-approve", "."]);
-    assert_eq!(scenario.attrs("r"), after);
-    assert_eq!(scenario.attrs("d")["comment"], after["name"]);
-    let state = scenario.read("carina.state.json");
-    assert_eq!(state["exports"]["dc"], after["name"], "{state:#}");
-    let final_plan = render(&scenario.run(&["plan", "."]));
-    assert!(final_plan.contains("No changes."), "{final_plan}");
+    assert!(next_plan.contains("No changes."), "{next_plan}");
 }

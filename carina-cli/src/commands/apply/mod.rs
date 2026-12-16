@@ -1313,19 +1313,21 @@ pub(crate) async fn finalize_apply<S: Clone>(
     // no source-side view of which exports the user intends — see the
     // `FinalizeApplyInput::export_resolution_inputs` doc-comment.
     let export_resolution = if let Some(export_inputs) = input.export_resolution_inputs {
-        let post_apply_states = PostApplyStates::from_current_and_state(
-            &input.result.managed_current,
+        PostApplyStates::from_execution(
+            input.result,
+            export_inputs.resources,
             export_inputs.data_source_values,
             &state,
-        );
-        resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
-            export_params: export_inputs.export_params,
-            sorted_resources: export_inputs.resources,
-            pre_resolve_compositions: input.pre_resolve_compositions,
-            post_apply_states: &post_apply_states,
-            schemas: input.state_save_inputs.schemas(),
-            wait_aliases: input.wait_aliases,
-            provider_context: export_inputs.provider_context,
+        )
+        .and_then(|post_apply_states| {
+            resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
+                export_params: export_inputs.export_params,
+                pre_resolve_compositions: input.pre_resolve_compositions,
+                post_apply_states: &post_apply_states,
+                schemas: input.state_save_inputs.schemas(),
+                wait_aliases: input.wait_aliases,
+                provider_context: export_inputs.provider_context,
+            })
         })
         .and_then(|values| materialize_exports(&values))
         .map(|resolution| resolution.write_into(color_mode, &mut state))
@@ -1482,11 +1484,19 @@ pub(crate) async fn persist_exports_only(
     provider_context: &LoadedProviderContext,
 ) -> Result<(), AppError> {
     let mut state = state_file.unwrap_or_default();
-    let post_apply_states =
-        PostApplyStates::from_current_and_state(managed_current, data_source_values, &state);
+    let export_resources = sorted_resources
+        .iter()
+        .cloned()
+        .map(Resource::into_value_snapshot)
+        .collect::<Vec<_>>();
+    let post_apply_states = PostApplyStates::without_mutations(
+        &export_resources,
+        managed_current,
+        data_source_values,
+        &state,
+    );
     let values = resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
         export_params,
-        sorted_resources,
         pre_resolve_compositions,
         post_apply_states: &post_apply_states,
         schemas,

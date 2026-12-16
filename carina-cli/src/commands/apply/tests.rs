@@ -9697,18 +9697,18 @@ fn resolve_exports_resolves_cross_file_resource_refs() {
     let sorted_resources = [registry_prod];
 
     let post_apply_states =
-        crate::commands::shared::state_writeback::PostApplyStates::from_current_and_state(
+        crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
+            &sorted_resources
+                .iter()
+                .cloned()
+                .map(Resource::into_value_snapshot)
+                .collect::<Vec<_>>(),
             &std::collections::HashMap::new(),
             &DataSourceValues::empty(),
             &state,
         );
     let exports = resolve_and_materialize_exports_for_test(ResolveExportValuesPostApplyInput {
         export_params: &checked_exports(&export_params),
-        sorted_resources: &sorted_resources
-            .iter()
-            .cloned()
-            .map(Resource::into_value_snapshot)
-            .collect::<Vec<_>>(),
         pre_resolve_compositions: &[],
         post_apply_states: &post_apply_states,
         schemas: &carina_core::schema::SchemaRegistry::new(),
@@ -9816,18 +9816,18 @@ fn resolve_exports_resolves_module_call_attribute_via_composition() {
     )];
 
     let post_apply_states =
-        crate::commands::shared::state_writeback::PostApplyStates::from_current_and_state(
+        crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
+            &sorted_resources
+                .iter()
+                .cloned()
+                .map(Resource::into_value_snapshot)
+                .collect::<Vec<_>>(),
             &std::collections::HashMap::new(),
             &DataSourceValues::empty(),
             &state,
         );
     let exports = resolve_and_materialize_exports_for_test(ResolveExportValuesPostApplyInput {
         export_params: &checked_exports(&export_params),
-        sorted_resources: &sorted_resources
-            .iter()
-            .cloned()
-            .map(Resource::into_value_snapshot)
-            .collect::<Vec<_>>(),
         pre_resolve_compositions: &pre_resolve_compositions,
         post_apply_states: &post_apply_states,
         schemas: &carina_core::schema::SchemaRegistry::new(),
@@ -9952,18 +9952,18 @@ fn resolve_exports_resolves_chained_module_call_attribute_via_two_compositions()
 
     let pre_resolve_compositions = vec![inner_virtual, outer_virtual];
     let post_apply_states =
-        crate::commands::shared::state_writeback::PostApplyStates::from_current_and_state(
+        crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
+            &sorted_resources
+                .iter()
+                .cloned()
+                .map(Resource::into_value_snapshot)
+                .collect::<Vec<_>>(),
             &std::collections::HashMap::new(),
             &DataSourceValues::empty(),
             &state,
         );
     let exports = resolve_and_materialize_exports_for_test(ResolveExportValuesPostApplyInput {
         export_params: &checked_exports(&export_params),
-        sorted_resources: &sorted_resources
-            .iter()
-            .cloned()
-            .map(Resource::into_value_snapshot)
-            .collect::<Vec<_>>(),
         pre_resolve_compositions: &pre_resolve_compositions,
         post_apply_states: &post_apply_states,
         schemas: &carina_core::schema::SchemaRegistry::new(),
@@ -10164,18 +10164,18 @@ fn resolve_exports_picks_post_apply_role_arn_after_replace_3169() {
     )];
 
     let post_apply_states =
-        crate::commands::shared::state_writeback::PostApplyStates::from_current_and_state(
+        crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
+            &sorted_resources
+                .iter()
+                .cloned()
+                .map(Resource::into_value_snapshot)
+                .collect::<Vec<_>>(),
             &std::collections::HashMap::new(),
             &DataSourceValues::empty(),
             &post_apply_state_file,
         );
     let exports = resolve_and_materialize_exports_for_test(ResolveExportValuesPostApplyInput {
         export_params: &checked_exports(&export_params),
-        sorted_resources: &sorted_resources
-            .iter()
-            .cloned()
-            .map(Resource::into_value_snapshot)
-            .collect::<Vec<_>>(),
         pre_resolve_compositions: &pre_resolve_compositions,
         post_apply_states: &post_apply_states,
         schemas: &carina_core::schema::SchemaRegistry::new(),
@@ -10287,14 +10287,14 @@ fn resolve_exports_resolves_data_source_attribute_after_apply_3266() {
         DataSourceValue::read((data_source_states[&data_source.id].clone()).to_snapshot())
     });
     let post_apply_states =
-        crate::commands::shared::state_writeback::PostApplyStates::from_current_and_state(
+        crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
+            &[],
             &HashMap::new(),
             &data_source_values,
             &post_apply_state_file,
         );
     let exports = resolve_and_materialize_exports_for_test(ResolveExportValuesPostApplyInput {
         export_params: &checked_exports(&export_params),
-        sorted_resources: &[],
         pre_resolve_compositions: &[],
         post_apply_states: &post_apply_states,
         schemas: &carina_core::schema::SchemaRegistry::new(),
