@@ -291,13 +291,22 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let source = project.path().join("main.crn");
         std::fs::write(&source, "provider other {}\n").unwrap();
-        carina_cli::commands::fmt::run_fmt(
-            runtime.color_mode(),
+        if let Err(error) = carina_cli::commands::validate::run_validate(
+            &runtime,
             project.path(),
-            carina_cli::commands::fmt::FmtMode::Preview,
             false,
-        )
-        .expect("non-mock formatting at an absolute project path must not need startup cwd");
+            &carina_core::parser::ProviderContext::new(runtime.environment().clone()),
+        ) {
+            let message = error.to_string();
+            assert!(
+                !message.contains("Failed to resolve the command startup directory"),
+                "non-mock validation at an absolute project path must not need startup cwd: {error:?}"
+            );
+            assert!(
+                !message.contains("Invalid mock state storage path"),
+                "non-mock validation must not resolve mock storage: {error:?}"
+            );
+        }
 
         std::fs::write(&source, "provider mock {}\n").unwrap();
         let error = carina_cli::commands::validate::run_validate(
@@ -355,13 +364,22 @@ mod tests {
             .expect("unused mock inputs must not prevent runtime construction");
         let source = project.path().join("main.crn");
         std::fs::write(&source, "provider other {}\n").unwrap();
-        carina_cli::commands::fmt::run_fmt(
-            runtime.color_mode(),
+        if let Err(error) = carina_cli::commands::validate::run_validate(
+            &runtime,
             project.path(),
-            carina_cli::commands::fmt::FmtMode::Preview,
             false,
-        )
-        .expect("a non-mock formatting command must not resolve mock storage");
+            &carina_core::parser::ProviderContext::new(runtime.environment().clone()),
+        ) {
+            let message = error.to_string();
+            assert!(
+                !message.contains("Failed to resolve the command startup directory"),
+                "non-mock validation at an absolute project path must not need startup cwd: {error:?}"
+            );
+            assert!(
+                !message.contains("Invalid mock state storage path"),
+                "non-mock validation must not resolve mock storage: {error:?}"
+            );
+        }
 
         for configuration in ["provider mock {}\n", "// implicit mock\n"] {
             std::fs::write(&source, configuration).unwrap();

@@ -29,8 +29,6 @@ pub fn document_end_position(text: &str) -> (u32, u32) {
 
 /// Schema-dependent providers that are rebuilt when provider configs change.
 struct ProviderState {
-    #[cfg(test)]
-    schemas: Arc<SchemaRegistry>,
     diagnostic_engine: DiagnosticEngine,
     completion_provider: CompletionProvider,
     hover_provider: HoverProvider,
@@ -138,8 +136,6 @@ impl ProviderState {
             );
         }
         Self {
-            #[cfg(test)]
-            schemas: Arc::clone(&schemas),
             diagnostic_engine,
             completion_provider: CompletionProvider::new(
                 Arc::clone(&schemas),
@@ -157,6 +153,11 @@ impl ProviderState {
 
     fn schema_count(&self) -> usize {
         self.diagnostic_engine.schema_count()
+    }
+
+    #[cfg(test)]
+    fn schemas(&self) -> &Arc<SchemaRegistry> {
+        self.diagnostic_engine.schemas()
     }
 
     /// True when a fresh probe of the configured providers no longer matches
@@ -1889,7 +1890,7 @@ let duplicate = mock.test.resource {
             .collect::<Vec<_>>();
 
         assert!(
-            !state.schemas.has_managed("mock", "test.resource"),
+            !state.schemas().has_managed("mock", "test.resource"),
             "a sourced mock whose plugin failed to load must not silently receive the built-in catalog",
         );
         assert!(
@@ -1935,7 +1936,7 @@ let duplicate = mock.test.resource {
 
         let state = states.state_for_path(&module);
         let schema = state
-            .schemas
+            .schemas()
             .get(
                 "mock",
                 "test.resource",
@@ -2211,12 +2212,12 @@ mod reload_skip_tests {
             .unwrap();
         backend.load_schemas().await;
         let schemas = Arc::clone(
-            &backend
+            backend
                 .providers
                 .read()
                 .await
                 .state_for_path(&module)
-                .schemas,
+                .schemas(),
         );
         assert!(
             !schemas.is_empty(),
@@ -2226,24 +2227,24 @@ mod reload_skip_tests {
         assert_eq!(builds.load(Ordering::SeqCst), 1);
         assert!(Arc::ptr_eq(
             &schemas,
-            &backend
+            backend
                 .providers
                 .read()
                 .await
                 .state_for_path(&caller)
-                .schemas
+                .schemas()
         ));
         std::fs::write(&provider_file, "provider mock { region = 'changed' }\n").unwrap();
         backend.load_schemas().await;
         assert_eq!(builds.load(Ordering::SeqCst), 2);
         assert!(!Arc::ptr_eq(
             &schemas,
-            &backend
+            backend
                 .providers
                 .read()
                 .await
                 .state_for_path(&caller)
-                .schemas
+                .schemas()
         ));
         std::fs::remove_file(provider_file).unwrap();
         backend.load_schemas().await;
@@ -2290,7 +2291,14 @@ mod reload_skip_tests {
             .unwrap();
         backend.load_schemas().await;
         assert_eq!(builds.load(Ordering::SeqCst), 1, "aliases must load once");
-        let schemas = Arc::clone(&backend.providers.read().await.state_for_path(&real).schemas);
+        let schemas = Arc::clone(
+            backend
+                .providers
+                .read()
+                .await
+                .state_for_path(&real)
+                .schemas(),
+        );
         backend.load_schemas().await;
         assert_eq!(
             builds.load(Ordering::SeqCst),
@@ -2299,7 +2307,12 @@ mod reload_skip_tests {
         );
         assert!(Arc::ptr_eq(
             &schemas,
-            &backend.providers.read().await.state_for_path(&link).schemas,
+            backend
+                .providers
+                .read()
+                .await
+                .state_for_path(&link)
+                .schemas(),
         ));
         // A new preferred alias changes display spelling, not configuration.
         std::os::unix::fs::symlink(&real, temp.path().join("alias")).unwrap();

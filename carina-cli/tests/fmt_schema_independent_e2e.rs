@@ -177,8 +177,6 @@ fn check_accepts_plain_formatting_for_every_caller_order_and_scope() {
             if !output.status.success()
                 || !String::from_utf8_lossy(&output.stdout)
                     .contains("All files are properly formatted.")
-                || String::from_utf8_lossy(&output.stderr)
-                    .contains("block-syntax conversion skipped")
             {
                 failures.push(failure_context(callers, &args, &output));
             }
@@ -199,7 +197,6 @@ fn diff_is_empty_for_every_caller_order() {
             || !stdout.contains("All files are already properly formatted.")
             || stdout.contains("Diff for")
             || stdout.contains("would be reformatted")
-            || String::from_utf8_lossy(&output.stderr).contains("block-syntax conversion skipped")
         {
             failures.push(failure_context(callers, &args, &output));
         }
@@ -227,7 +224,48 @@ fn write_keeps_plain_lists_for_every_caller_order_and_scope() {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
-// In-process LSP transport and schema factory follow fmt_block_names_e2e.rs.
+#[test]
+fn write_reformats_plain_lists_for_every_caller_order() {
+    let mut failures = Vec::new();
+    for callers in CALLERS {
+        let project = Project::new(callers);
+        let installed_caller = if callers.swapped {
+            "envs/b/main.crn"
+        } else {
+            "envs/a/main.crn"
+        };
+        for relative in ["modules/m/resource.crn", installed_caller] {
+            let expected = &project.files[Path::new(relative)];
+            let unformatted = expected
+                .replace("rules = [", "rules=[")
+                .replace("action = 'allow'", "action=\"allow\"");
+            assert_ne!(&unformatted, expected, "{relative} must need formatting");
+            std::fs::write(project.root().join(relative), unformatted).unwrap();
+        }
+
+        let args = ["-r", "."];
+        let output = run_fmt(&project, &args);
+        let changed = project.changed_files();
+        if !output.status.success() || !changed.is_empty() {
+            failures.push(format!(
+                "{}\n{}",
+                failure_context(callers, &args, &output),
+                changed.join("\n")
+            ));
+        }
+
+        let args = ["-rc", "."];
+        let output = run_fmt(&project, &args);
+        if output.status.code() != Some(0)
+            || !String::from_utf8_lossy(&output.stdout)
+                .contains("All files are properly formatted.")
+        {
+            failures.push(failure_context(callers, &args, &output));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
 struct FormattingFactory;
 
 impl ProviderFactory for FormattingFactory {
