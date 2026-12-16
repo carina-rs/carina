@@ -443,7 +443,9 @@ async fn storage_readiness_missing_s3_bucket_with_auto_create_off() {
     );
     assert_eq!(
         error.to_string(),
-        format!("Backend bucket '{TEST_BUCKET}' not found and auto_create is disabled")
+        format!(
+            "Backend bucket '{TEST_BUCKET}' not found and auto_create is disabled. Create the bucket, or set auto_create = true in the backend block."
+        )
     );
     assert!(
         client
@@ -521,7 +523,9 @@ async fn storage_readiness_url_origin_cannot_auto_create() {
 
     assert_eq!(
         unavailable_storage(&backend).await.to_string(),
-        format!("Backend bucket '{TEST_BUCKET}' not found and auto_create is disabled")
+        format!(
+            "Backend bucket '{TEST_BUCKET}' not found and auto_create is disabled. Create the bucket, or set auto_create = true in the backend block."
+        )
     );
     assert!(
         client
@@ -550,7 +554,9 @@ async fn storage_readiness_auto_create_diagnostic_shows_environment_bucket() {
     let backend = S3Backend::from_client(client, config.as_s3().unwrap(), TEST_REGION.into());
     assert_eq!(
         unavailable_storage(&backend).await.to_string(),
-        format!("Backend bucket '{TEST_BUCKET}' not found and auto_create is disabled")
+        format!(
+            "Backend bucket '{TEST_BUCKET}' not found and auto_create is disabled. Create the bucket, or set auto_create = true in the backend block."
+        )
     );
 }
 

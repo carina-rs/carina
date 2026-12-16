@@ -78,6 +78,49 @@ async fn storage_readiness_unavailable_preserves_error_without_state_or_config_w
 }
 
 #[tokio::test]
+async fn state_bucket_apply_pending_migration_keeps_drift_error() {
+    for auto_create in [false, true] {
+        let runtime = crate::test_support::TestCommandRuntime::new();
+        let temp = tempfile::tempdir().unwrap();
+        let project = ResolvedPath::new(temp.path()).unwrap();
+        let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+        let locked = carina_core::parser::parse_file(
+            &format!(
+                "backend s3 {{ bucket = 'state-bucket' key = 'state.json' auto_create = {auto_create} }}"
+            ),
+            Path::new("backend.crn"),
+            &context,
+        )
+        .unwrap();
+        carina_state::BackendLock::for_config(locked.backend.as_ref())
+            .unwrap()
+            .save(&project)
+            .unwrap();
+        let backend_source = "backend local { path = 'new-state.json' }\n";
+        std::fs::write(temp.path().join("backend.crn"), backend_source).unwrap();
+        std::fs::write(temp.path().join("main.crn"), "exports {}\n").unwrap();
+
+        // Apply must reject drift before resolving or probing the locked S3
+        // backend, regardless of its existence or auto-create policy.
+        let error = run_apply_with_factories_for_test(&runtime, temp.path(), Vec::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, AppError::Config(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot apply without first migrating the state"),
+            "unexpected apply error: {error}"
+        );
+        assert!(!temp.path().join("new-state.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("backend.crn")).unwrap(),
+            backend_source
+        );
+    }
+}
+
+#[tokio::test]
 async fn state_bucket_apply_bootstrap_without_provider_preserves_multifile_configuration() {
     let runtime = crate::test_support::TestCommandRuntime::new();
     let temp = tempfile::tempdir().unwrap();
@@ -212,7 +255,7 @@ async fn state_bucket_apply_bootstrap_disabled_rejects_missing_bucket() {
     ));
     assert_eq!(
         error.to_string(),
-        "Backend bucket 'state-bucket' not found and auto_create is disabled"
+        "Backend bucket 'state-bucket' not found and auto_create is disabled. Create the bucket, or set auto_create = true in the backend block."
     );
     assert_eq!(
         requests

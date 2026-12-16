@@ -2113,7 +2113,8 @@ pub struct ResourceState {
     /// Old replacement generations that still need a successful Delete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deposed: Vec<DeposedInstance>,
-    /// Legacy protection flag retained for state-file compatibility.
+    /// Legacy flag carried forward for state-file compatibility.
+    /// Carina no longer sets it, and destroy does not honour it.
     #[serde(default)]
     pub protected: bool,
     /// Carina-side directives persisted from the DSL `directives` block.

@@ -168,7 +168,7 @@ If the state is already locked by another process, Carina displays the lock hold
 
 When an S3 backend is configured but its bucket does not exist, `carina apply` creates it before applying other changes if `auto_create` is enabled (the default). The backend uses its own S3 client and AWS SDK credential chain to create a private bucket with public access blocked. No `provider aws` block is required. The bucket is not recorded in state or added to any `.crn` file.
 
-With `auto_create = false`, a missing bucket is an error even when a matching resource is declared. To manage the bucket as a declared resource, create it first, then declare and import it. Declaring it while auto-create creates it fails with an "already exists" error. A declared bucket is an ordinary resource included in destroy; protect it with `directives { prevent_destroy = true }`.
+With `auto_create = false`, a missing bucket is an error even when a matching resource is declared. To manage the bucket as a declared resource, create it first, then declare and import it. Declaring it while auto-create creates it can fail with an "already exists" error. A declared bucket is an ordinary resource included in destroy; protect it with `directives { prevent_destroy = true }`.
 
 ## Examples
 

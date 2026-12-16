@@ -9833,7 +9833,7 @@ async fn auto_create_backend_bucket_disabled_policy_keeps_configuration_error() 
     ));
     assert_eq!(
         error.to_string(),
-        "Backend bucket 'state-bucket' not found and auto_create is disabled"
+        "Backend bucket 'state-bucket' not found and auto_create is disabled. Create the bucket, or set auto_create = true in the backend block."
     );
     assert_eq!(
         requests
@@ -9872,7 +9872,7 @@ async fn auto_create_backend_bucket_apply_shows_env_bucket_like_plan() {
     ));
     assert_eq!(
         error.to_string(),
-        "Backend bucket 'private-bucket-name' not found and auto_create is disabled"
+        "Backend bucket 'private-bucket-name' not found and auto_create is disabled. Create the bucket, or set auto_create = true in the backend block."
     );
     assert_eq!(
         requests

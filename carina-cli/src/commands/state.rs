@@ -4922,6 +4922,38 @@ mod tests {
     }
 
     #[test]
+    fn state_bucket_removed_address_matches_listed_anonymous_identity() {
+        let identity = "aws_s3_bucket_abcd1234";
+        let mut state = StateFile::new();
+        state
+            .upsert_resource(
+                ResourceState::try_applied("s3.Bucket", identity, "aws", "state-bucket")
+                    .unwrap()
+                    .with_attribute("bucket", json!("state-bucket")),
+            )
+            .unwrap();
+        let listed = format_state_list(&state);
+        assert_eq!(listed, [format!("aws.s3.Bucket {identity}")]);
+        let (resource_type, listed_identity) = listed[0].split_once(' ').unwrap();
+        let parsed = carina_core::parser::parse_file(
+            &format!("removed {{ from = {resource_type} '{listed_identity}' }}"),
+            Path::new("removed.crn"),
+            &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+        )
+        .unwrap();
+        let carina_core::parser::StateBlock::Removed { from } =
+            parsed.state_blocks.into_iter().next().unwrap()
+        else {
+            panic!("expected removed block")
+        };
+        let blocks = [carina_core::parser::ExpandedStateBlock::Removed { from }];
+        let removed = carina_state::ResolvedRemovedClaims::resolve(&blocks, Some(&state));
+        let ids: Vec<_> = removed.ids().collect();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].identity().as_str(), identity);
+    }
+
+    #[test]
     fn state_list_includes_deposed_entries_and_shell_rows() {
         let lines = format_state_list(&deposed_format_state());
         assert_eq!(

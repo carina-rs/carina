@@ -816,6 +816,14 @@ impl StorageUnavailable {
         Self { error }
     }
 
+    /// Whether inspection confirmed that the storage does not exist.
+    pub fn is_missing(&self) -> bool {
+        matches!(
+            &self.error,
+            BackendError::AutoCreateDisabled(_) | BackendError::BucketNotFound(_)
+        )
+    }
+
     pub fn into_error(self) -> BackendError {
         self.error
     }

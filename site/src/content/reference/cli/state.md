@@ -124,7 +124,7 @@ Each resource object has these fields:
 | `identity` | Stable Carina resource identity stored in state. |
 | `provider` | Provider name, such as `awscc`. |
 | `resource_type` | Provider resource type, such as `ec2.Vpc`. |
-| `protected` | Legacy field kept for state-file compatibility; ignored. |
+| `protected` | Legacy flag carried forward for state-file compatibility; Carina no longer sets it and destroy does not honour it. |
 | `current` | Current-generation status, identifier, and attributes. |
 | `deposed` | One object per older replacement generation still pending deletion. Each object contains its provider-side `identifier`. |
 
@@ -271,7 +271,7 @@ Delete the state bucket. This is a destructive operation that removes the bucket
 
 The S3 backend empties and deletes the bucket with its own S3 client and AWS SDK credential chain. No `provider aws` block is required; a directory containing only a `backend s3 { ... }` block is sufficient. Automatic creation makes a private bucket with public access blocked and does not record it in state or add a `.crn` resource definition.
 
-To manage the bucket as a declared resource, create it first, then declare and import it. Declaring it while auto-create creates it fails with an "already exists" error. Such a declaration is an ordinary resource included in destroy; use `directives { prevent_destroy = true }` to protect it.
+To manage the bucket as a declared resource, create it first, then declare and import it. Declaring it while auto-create creates it can fail with an "already exists" error. Such a declaration is an ordinary resource included in destroy; use `directives { prevent_destroy = true }` to protect it.
 
 If the command is interrupted while emptying the bucket, the bucket is left partly emptied (the state file may already be gone), and running the same command again finishes the deletion.
 

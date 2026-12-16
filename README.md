@@ -500,7 +500,7 @@ backend s3 {
 
 The S3 backend creates a private state bucket with public access blocked using its own S3 client and AWS SDK credential chain. Apply bootstrap, plan preview, and `carina state bucket-delete` need no `provider aws` block. The bucket is not recorded in state or added to any `.crn` file. With `auto_create = false`, a missing bucket is an error even when a matching resource is declared.
 
-To manage the bucket as a declared resource, create it first, then declare and import it. Declaring it while auto-create creates it fails with an "already exists" error. A declared bucket is an ordinary resource included in destroy; protect it with `directives { prevent_destroy = true }`.
+To manage the bucket as a declared resource, create it first, then declare and import it. Declaring it while auto-create creates it can fail with an "already exists" error. A declared bucket is an ordinary resource included in destroy; protect it with `directives { prevent_destroy = true }`.
 
 The state file tracks:
 

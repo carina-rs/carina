@@ -191,7 +191,9 @@ pub struct S3AutoCreate {
 
 /// The backend policy forbids automatic creation of its missing S3 bucket.
 #[derive(Debug, PartialEq, Eq, Error)]
-#[error("Backend bucket {bucket} not found and auto_create is disabled")]
+#[error(
+    "Backend bucket {bucket} not found and auto_create is disabled. Create the bucket, or set auto_create = true in the backend block."
+)]
 pub struct S3AutoCreateDisabled {
     bucket: String,
 }
@@ -1316,7 +1318,7 @@ mod tests {
         assert_eq!(
             actual,
             [
-                "Backend bucket 'bucket-from-env' not found and auto_create is disabled",
+                "Backend bucket 'bucket-from-env' not found and auto_create is disabled. Create the bucket, or set auto_create = true in the backend block.",
                 "Bucket name 'requested-bucket' does not match backend configuration bucket 'bucket-from-env'.",
                 "S3BackendSettings { bucket: \"bucket-from-env\", key: \"state.json\", region: None, encrypt: None, auto_create: Some(false) }",
             ]
