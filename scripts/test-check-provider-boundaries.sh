@@ -131,7 +131,7 @@ assert_rejected 'a positive-count entry for an existing unscanned file' 'stale a
 
 reset_fixture
 printf 'fn f() { self.aws_message.is_some(); }\n' > "$fixture/host/src/lib.rs"
-printf 'host/src/lib.rs | aws_message=1 | carina#4768 | Provider error\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/lib.rs | aws_message=1 | carina#4775 | Provider error\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_accepted 'a field access counts only the provider identifier'
 printf 'fn f() { error.aws_message.as_ref(); }\n' > "$fixture/host/src/lib.rs"
 assert_accepted 'unrelated receiver and method changes keep the same token'
@@ -790,7 +790,7 @@ assert_rejected 'the same token assigned to multiple entries in a path' "duplica
 printf 'host/src/lib.rs | aws=1,aws=1 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_rejected 'the same token repeated within one entry' "duplicate allowlist token 'aws' for host/src/lib.rs"
 
-for invalid in fields empty-token padded-token missing-count empty-count padded-count negative fraction count-text owner arbitrary-issue other-wit-issue reason permanent; do
+for invalid in fields empty-token padded-token missing-count empty-count padded-count negative fraction count-text owner arbitrary-issue parent-issue landed-issue other-wit-issue reason permanent; do
     reset_fixture
     printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/lib.rs"
     case "$invalid" in
@@ -805,6 +805,8 @@ for invalid in fields empty-token padded-token missing-count empty-count padded-
         count-text) entry='host/src/lib.rs | aws=one | carina#4766 | Credential wiring'; message='must be a positive integer' ;;
         owner) entry='host/src/lib.rs | aws=1 | untracked | Credential wiring'; message='invalid owner' ;;
         arbitrary-issue) entry='host/src/lib.rs | aws=1 | carina#9999 | Credential wiring'; message='invalid owner' ;;
+        parent-issue) entry='host/src/lib.rs | aws=1 | carina#4768 | Tracked removal'; message="invalid owner 'carina#4768'" ;;
+        landed-issue) entry='host/src/lib.rs | aws=1 | carina#4760 | Tracked removal'; message="invalid owner 'carina#4760'" ;;
         other-wit-issue) entry='host/src/lib.rs | aws=1 | carina-plugin-wit#48 | Credential wiring'; message='invalid owner' ;;
         reason) entry='host/src/lib.rs | aws=1 | carina#4766 | '; message='reason must be non-empty' ;;
         permanent) entry='host/src/lib.rs | aws=1 | permanent | S3 state backend'; message='permanent is allowed only for the S3 state backend paths' ;;
@@ -813,7 +815,7 @@ for invalid in fields empty-token padded-token missing-count empty-count padded-
     assert_rejected "invalid allowlist $invalid" "$message"
 done
 
-for owner in carina#4759 carina#4760 carina#4762 carina#4763 carina#4764 carina#4765 carina#4766 carina#4768 carina-plugin-wit#47; do
+for owner in carina#4759 carina#4762 carina#4763 carina#4764 carina#4765 carina#4766 carina#4775 carina-plugin-wit#47; do
     reset_fixture
     printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/lib.rs"
     printf 'host/src/lib.rs | aws=1 | %s | Tracked removal\n' "$owner" > "$fixture/scripts/provider-boundary-allowlist.txt"

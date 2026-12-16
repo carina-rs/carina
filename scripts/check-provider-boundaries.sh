@@ -24,11 +24,10 @@ RAW_STRING = re.compile(r'(?:br|cr|r)(#*)"')
 CHAR = re.compile(r"(?:b)?'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|[^\n])|[^'\\\n])'")
 WORD = re.compile(r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*")
 PERMANENT = {"carina-state/src/backends/s3.rs", "carina-state/Cargo.toml"}
-# The set is the child issues of carina#4768; carina#4768 itself stands for its
-# stage-3 line until child issues exist.
+# Open child issues of carina#4768, plus the permanent S3 state backend exception.
 OWNERS = {
-    "carina#4759", "carina#4760", "carina#4762", "carina#4763", "carina#4764",
-    "carina#4765", "carina#4766", "carina#4768", "carina-plugin-wit#47", "permanent",
+    "carina#4759", "carina#4762", "carina#4763", "carina#4764",
+    "carina#4765", "carina#4766", "carina#4775", "carina-plugin-wit#47", "permanent",
 }
 errors = []
 
