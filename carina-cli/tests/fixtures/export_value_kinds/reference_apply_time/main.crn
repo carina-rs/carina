@@ -1,0 +1,2 @@
+let source = mock.test.resource { name = "apply-source" }
+let consumer = mock.test.resource { name = "apply-consumer" comment = source.identifier }

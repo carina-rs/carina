@@ -592,12 +592,11 @@ impl MockProcessProvider {
             );
         }
         let id = &request.resource.id;
-        if id.resource_type == "route53.HostedZone"
-            && let Some((attribute, value)) = carina_provider_mock::generated_attribute(
-                &id.resource_type,
-                Some(&id.identity),
-                None,
-            )
+        if matches!(
+            id.resource_type.as_str(),
+            "route53.HostedZone" | "test.value_kinds"
+        ) && let Some((attribute, value)) =
+            carina_provider_mock::generated_attribute(&id.resource_type, Some(&id.identity), None)
         {
             request
                 .resource
@@ -768,6 +767,9 @@ impl CarinaProvider for MockProcessProvider {
 
     fn schemas(&self) -> Vec<CoreValidatedResourceSchema> {
         vec![
+            carina_provider_mock::value_kinds_schema()
+                .validate()
+                .expect("export value-kinds fixture schema must be valid"),
             carina_provider_mock::references::resource_schema(),
             carina_provider_mock::input_rule_schema()
                 .validate()
@@ -1965,6 +1967,17 @@ impl CarinaProvider for MockProcessProvider {
             let id = resource.id().clone();
             let mut owner = resource.into_normalization().map_err(ProviderError::from)?;
             let mut view = owner.view();
+            if id.resource_type == "test.value_kinds"
+                && let Some(carina_plugin_sdk::DesiredValueMut::Known(
+                    carina_plugin_sdk::DesiredScalar::String(value),
+                )) = view.attribute_mut("normalized")
+            {
+                *value = value
+                    .expose_plaintext()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+                    .into();
+            }
             if id.resource_type == "test.normalize_required_together"
                 && matches!(view.attribute("primary"), Some(DesiredValue::Known(_)))
                 && view.attribute("companion").is_none()

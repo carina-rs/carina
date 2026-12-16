@@ -223,6 +223,10 @@ pub enum BackendError {
     #[error("Backend configuration error: {0}")]
     Configuration(String),
 
+    /// Missing S3 storage that the backend policy does not permit creating.
+    #[error(transparent)]
+    AutoCreateDisabled(#[from] crate::backends::S3AutoCreateDisabled),
+
     /// The bucket/container does not exist
     #[error("Bucket not found: {0}")]
     BucketNotFound(String),
@@ -605,6 +609,7 @@ impl BackendError {
             | Self::LockNotHeld(_)
             | Self::InvalidConfig(_)
             | Self::Configuration(_)
+            | Self::AutoCreateDisabled(_)
             | Self::BucketNotFound(_)
             | Self::InvalidState(_)
             | Self::InvalidDestroyDependency(_)
@@ -809,6 +814,11 @@ pub struct StorageUnavailable {
 impl StorageUnavailable {
     pub fn new(error: BackendError) -> Self {
         Self { error }
+    }
+
+    /// Whether the S3 storage is missing and its creation is not permitted.
+    pub fn is_missing(&self) -> bool {
+        matches!(&self.error, BackendError::AutoCreateDisabled(_))
     }
 
     pub fn into_error(self) -> BackendError {

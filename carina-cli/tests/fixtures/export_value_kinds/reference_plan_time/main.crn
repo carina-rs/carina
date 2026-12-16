@@ -1,0 +1,2 @@
+let source = mock.test.resource { name = "plan-source" comment = "known-before-apply" }
+let consumer = mock.test.resource { name = "plan-consumer" comment = source.comment }

@@ -1,0 +1,4 @@
+let r = mock.test.value_kinds {
+  name = "normalization"
+  normalized = "MiXeD.Example."
+}

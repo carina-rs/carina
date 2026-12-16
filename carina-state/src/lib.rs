@@ -85,9 +85,8 @@ pub use backend_lock::BackendLock;
 pub use backend_selection::{
     BackendConfigurationSource, BackendDrift, BackendDriftStatus, BackendSelection,
     BucketDeleteBackendSelection, BucketDeleteSelectionError, CleanupPermit, MigrationBackends,
-    MutationBackendSelection, ProtectedBackendBucket, PublishedBackend, ReadBackendOrigin,
-    ReadBackendSelection, ResolvedReadBackend, VerifiedMutationBackendSelection,
-    inspect_backend_drift,
+    MutationBackendSelection, PublishedBackend, ReadBackendOrigin, ReadBackendSelection,
+    ResolvedReadBackend, VerifiedMutationBackendSelection, inspect_backend_drift,
 };
 pub use backends::{
     GitHubBackend, GitHubError, LocalBackend, S3AutoCreate, S3AutoCreateDisabled, S3Bootstrap,

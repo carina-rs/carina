@@ -86,5 +86,6 @@ wat = "1"
 # base64 → KMS:Decrypt → UTF-8 path with no real AWS and no external
 # process (#3227, follow-up to #3206).
 winterbaume-core = "0.2"
+winterbaume-s3 = "0.2.1"
 winterbaume-kms = "0.2.1"
 vt100 = "0.15.2"

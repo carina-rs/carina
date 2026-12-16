@@ -4476,44 +4476,6 @@ fn parse_nested_block_in_map() {
 }
 
 #[test]
-fn test_find_resource_by_attr() {
-    let input = r#"
-        aws.s3.Bucket {
-            bucket = "my-bucket"
-        }
-        aws.s3.Bucket {
-            bucket = "other-bucket"
-        }
-    "#;
-    let parsed = parse(
-        input,
-        &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
-    )
-    .unwrap();
-
-    assert!(
-        parsed
-            .find_resource_by_attr("s3.Bucket", "bucket", "my-bucket")
-            .is_some()
-    );
-    assert!(
-        parsed
-            .find_resource_by_attr("s3.Bucket", "bucket", "other-bucket")
-            .is_some()
-    );
-    assert!(
-        parsed
-            .find_resource_by_attr("s3.Bucket", "bucket", "no-such")
-            .is_none()
-    );
-    assert!(
-        parsed
-            .find_resource_by_attr("ec2.Vpc", "bucket", "my-bucket")
-            .is_none()
-    );
-}
-
-#[test]
 fn parse_integer_overflow_returns_error() {
     // i64::MAX is 9223372036854775807; one more should fail
     let input = r#"

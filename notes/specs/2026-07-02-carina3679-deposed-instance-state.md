@@ -332,11 +332,10 @@ dependency bindings alongside the current-instance deletes. Destroy
 result writeback is per instance (`DestroyedInstance { id, generation }`)
 and removes exactly the succeeded generation. The plan count and the
 emptiness/short-circuit decisions use the actual delete effects, so
-deposed-only work still runs and is counted. Backend-protected rows
-(the state bucket) shield their deposed generations too; a
-`prevent_destroy` row deliberately does not — that directive speaks
-about the current instance, and the replacement that deposed the old
-one already carried approval to delete it.
+deposed-only work still runs and is counted. A `prevent_destroy` row does
+not shield its deposed generations — that directive speaks about the
+current instance, and the replacement that deposed the old one already
+carried approval to delete it.
 
 **state refresh.** Refresh reads each deposed generation via the
 provider, routed by the generation's own provider-instance. Gone

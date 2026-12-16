@@ -1,0 +1,12 @@
+{
+    "value": [
+      {
+        "action": "allow",
+        "conditions": [
+          {
+            "value": "example.org"
+          }
+        ]
+      }
+    ]
+  }

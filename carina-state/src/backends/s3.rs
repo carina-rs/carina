@@ -25,8 +25,6 @@ use crate::backend_config::S3BackendSettings;
 use crate::lock::LockInfo;
 use crate::state::{self, StateFile};
 
-use super::{S3_BACKEND_PROVIDER_NAME, S3_BACKEND_RESOURCE_TYPE};
-
 const REGION_UNRESOLVED_MESSAGE: &str = "S3 backend has no region: set `region` in the backend block, or configure AWS_REGION / a profile region";
 
 // GitHub Actions cancellation is SIGINT -> 7.5s -> SIGTERM -> 2.5s ->
@@ -124,6 +122,24 @@ fn cleanup_operation_config() -> aws_sdk_s3::config::Builder {
         )
 }
 
+/// The structured per-object failure returned by a successful DeleteObjects call.
+#[derive(Debug, Error)]
+#[error("Failed to delete object version ({})", .0.code().unwrap_or("Unknown"))]
+struct ObjectVersionDeleteError(aws_sdk_s3::types::Error);
+
+#[cfg(test)]
+impl crate::BucketDeleteBackendSelection {
+    pub(crate) async fn empty_and_delete_with_client(
+        &self,
+        client: Client,
+        region: String,
+    ) -> BackendResult<()> {
+        S3Backend::from_client(client, self.settings(), region)
+            .empty_and_delete()
+            .await
+    }
+}
+
 /// S3-based state backend
 pub struct S3Backend {
     /// S3 client
@@ -150,32 +166,9 @@ impl S3BootstrapInfo {
     pub fn settings(&self) -> &S3BackendSettings {
         &self.settings
     }
-
-    pub fn provider_name(&self) -> &'static str {
-        S3_BACKEND_PROVIDER_NAME
-    }
-
-    pub fn resource_type(&self) -> &'static str {
-        S3_BACKEND_RESOURCE_TYPE
-    }
-
-    pub fn resource_definition(&self) -> String {
-        format_state_bucket_definition(self.settings.bucket())
-    }
-
-    /// Check the policy for a read-only bootstrap preview, without granting
-    /// storage-creation authority.
-    pub fn check_auto_create(&self) -> Result<(), S3AutoCreateDisabled> {
-        if self.settings.auto_create() {
-            Ok(())
-        } else {
-            Err(S3AutoCreateDisabled::new(&self.settings))
-        }
-    }
 }
 
-/// Missing S3 storage that may be bootstrapped by a declared resource.
-/// Automatic creation additionally requires the declared backend policy.
+/// Missing S3 storage whose backend policy permits automatic creation.
 pub struct S3Bootstrap {
     client: Client,
     region: String,
@@ -198,7 +191,9 @@ pub struct S3AutoCreate {
 
 /// The backend policy forbids automatic creation of its missing S3 bucket.
 #[derive(Debug, PartialEq, Eq, Error)]
-#[error("Backend bucket {bucket} not found and auto_create is disabled")]
+#[error(
+    "Backend bucket {bucket} not found and auto_create is disabled. Create the bucket, or set auto_create = true in the backend block."
+)]
 pub struct S3AutoCreateDisabled {
     bucket: String,
 }
@@ -230,9 +225,8 @@ impl S3Bootstrap {
     }
 
     /// Consume bootstrap metadata to authorize automatic bucket creation.
-    pub fn auto_create(self) -> Result<S3AutoCreate, S3AutoCreateDisabled> {
-        self.info.check_auto_create()?;
-        Ok(S3AutoCreate { bootstrap: self })
+    pub fn auto_create(self) -> S3AutoCreate {
+        S3AutoCreate { bootstrap: self }
     }
 }
 
@@ -353,6 +347,96 @@ impl S3Backend {
             settings: config.clone(),
             state_etag: Mutex::new(CachedStateEtag::Unknown),
         }
+    }
+
+    /// Remove every object version and delete marker before deleting storage.
+    pub(crate) async fn empty_and_delete(&self) -> BackendResult<()> {
+        use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+
+        let bucket = self.settings.bucket();
+        loop {
+            let page = self
+                .client
+                .list_object_versions()
+                .bucket(bucket)
+                .max_keys(1000)
+                .send()
+                .await
+                .map_err(|error| {
+                    BackendError::Aws(Box::new(
+                        AwsError::from_sdk_error("s3.ListObjectVersions", error).bucket(bucket),
+                    ))
+                })?;
+            let objects = page
+                .versions()
+                .iter()
+                .map(|version| (version.key(), version.version_id()))
+                .chain(
+                    page.delete_markers()
+                        .iter()
+                        .map(|marker| (marker.key(), marker.version_id())),
+                )
+                .map(|(key, version)| {
+                    ObjectIdentifier::builder()
+                        .set_key(key.map(str::to_owned))
+                        .set_version_id(version.map(str::to_owned))
+                        .build()
+                        .map_err(|error| {
+                            BackendError::Aws(Box::new(
+                                AwsError::new("s3.DeleteObjects", error).bucket(bucket),
+                            ))
+                        })
+                })
+                .collect::<BackendResult<Vec<_>>>()?;
+            if objects.is_empty() {
+                break;
+            }
+            for batch in objects.chunks(1000) {
+                let delete = Delete::builder()
+                    .set_objects(Some(batch.to_vec()))
+                    .quiet(true)
+                    .build()
+                    .map_err(|error| {
+                        BackendError::Aws(Box::new(
+                            AwsError::new("s3.DeleteObjects", error).bucket(bucket),
+                        ))
+                    })?;
+                let output = self
+                    .client
+                    .delete_objects()
+                    .bucket(bucket)
+                    .delete(delete)
+                    .send()
+                    .await
+                    .map_err(|error| {
+                        BackendError::Aws(Box::new(
+                            AwsError::from_sdk_error("s3.DeleteObjects", error).bucket(bucket),
+                        ))
+                    })?;
+                if let Some(failure) = output.errors().first() {
+                    let mut error = AwsError::new(
+                        "s3.DeleteObjects",
+                        ObjectVersionDeleteError(failure.clone()),
+                    )
+                    .bucket(bucket);
+                    error.key = failure.key().map(str::to_owned);
+                    error.code = failure.code().map(str::to_owned);
+                    error.aws_message = failure.message().map(str::to_owned);
+                    return Err(BackendError::Aws(Box::new(error)));
+                }
+            }
+        }
+        self.client
+            .delete_bucket()
+            .bucket(bucket)
+            .send()
+            .await
+            .map_err(|error| {
+                BackendError::Aws(Box::new(
+                    AwsError::from_sdk_error("s3.DeleteBucket", error).bucket(bucket),
+                ))
+            })?;
+        Ok(())
     }
 
     /// Get the lock file key (state key + ".lock")
@@ -862,7 +946,6 @@ impl S3Backend {
     pub(super) async fn create_bucket(&self) -> BackendResult<()> {
         S3Bootstrap::new(self)
             .auto_create()
-            .map_err(|error| BackendError::configuration(error.to_string()))?
             .create(&carina_core::shutdown::testing::cleanup_section())
             .await
     }
@@ -1099,11 +1182,15 @@ impl StateBackend for S3Backend {
             Ok(_) => Ok(StorageReadiness::Ready),
             Err(err) => {
                 if is_missing_head_bucket_response(&err) {
-                    // Missing S3 storage remains provisionable even when
-                    // auto-create is disabled: an authored bucket resource
-                    // may still be created by the provider. The CLI applies
-                    // that policy after checking for a matching declaration.
-                    Ok(StorageReadiness::Provisionable(S3Bootstrap::new(self)))
+                    if self.settings.auto_create() {
+                        Ok(StorageReadiness::Provisionable(S3Bootstrap::new(self)))
+                    } else {
+                        Ok(StorageReadiness::Unavailable(
+                            crate::StorageUnavailable::new(
+                                S3AutoCreateDisabled::new(&self.settings).into(),
+                            ),
+                        ))
+                    }
                 } else {
                     Err(BackendError::Aws(Box::new(
                         AwsError::from_sdk_error("s3.HeadBucket", err)
@@ -1113,16 +1200,6 @@ impl StateBackend for S3Backend {
             }
         }
     }
-}
-
-/// Render the auto-generated `aws.s3.Bucket` block that `carina apply`
-/// appends to the user's `.crn` during state-bucket bootstrap. The shape
-/// must stay in sync with the current `aws.s3.Bucket` schema, otherwise
-/// later `carina apply` runs reject the auto-generated definition.
-fn format_state_bucket_definition(name: &str) -> String {
-    format!(
-        "\n# Auto-generated by carina (state bucket)\naws.s3.Bucket {{\n    bucket = \"{name}\"\n}}\n"
-    )
 }
 
 /// Check if an S3 error is a "not found" error
@@ -1241,7 +1318,7 @@ mod tests {
         assert_eq!(
             actual,
             [
-                "Backend bucket 'bucket-from-env' not found and auto_create is disabled",
+                "Backend bucket 'bucket-from-env' not found and auto_create is disabled. Create the bucket, or set auto_create = true in the backend block.",
                 "Bucket name 'requested-bucket' does not match backend configuration bucket 'bucket-from-env'.",
                 "S3BackendSettings { bucket: \"bucket-from-env\", key: \"state.json\", region: None, encrypt: None, auto_create: Some(false) }",
             ]
@@ -1365,20 +1442,6 @@ mod tests {
         let key = "path/to/state.json";
         let expected_lock_key = "path/to/state.json.lock";
         assert_eq!(format!("{}.lock", key), expected_lock_key);
-    }
-
-    #[test]
-    fn test_s3_resource_definition_format() {
-        // Including a removed attribute here makes subsequent `carina apply`
-        // runs fail with `Unknown attribute '...'` — pin the schema-aligned shape.
-        let definition = format_state_bucket_definition("my-state-bucket");
-        assert!(definition.contains("aws.s3.Bucket {"));
-        assert!(definition.contains("bucket = \"my-state-bucket\""));
-        assert!(definition.contains("# Auto-generated by carina"));
-        assert!(
-            !definition.contains("versioning_status"),
-            "auto-definition must not reference the removed versioning_status attribute, got: {definition}"
-        );
     }
 
     /// Build a `HeadBucket` raw HTTP response with the given status, so

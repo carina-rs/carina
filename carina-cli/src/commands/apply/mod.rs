@@ -26,8 +26,9 @@ use carina_core::executor::{
 use carina_core::paths::ResolvedPath;
 #[cfg(any(test, feature = "test-utils"))]
 use carina_core::plan::Plan;
+#[cfg(test)]
 use carina_core::provider::AppliedIdentifier;
-use carina_core::provider::{self as provider_mod, HostNormalizer, HostProvider, ProviderRouter};
+use carina_core::provider::{HostNormalizer, HostProvider, ProviderRouter};
 use carina_core::resource::{
     CanonicalComparisonAttributes, CompositionSourceIdentityResolver, Current, DataSource,
     ModuleSource, NoPlaceholder, PlanValueKind, ResolvedResource, Resource, ResourceId,
@@ -38,9 +39,7 @@ use carina_core::resource::{ConcreteValue, State};
 use carina_core::shutdown::ShutdownToken;
 use carina_core::upstream_exports::AdmittedRemoteBindings;
 use carina_core::value::RenderedKey;
-use carina_state::{
-    HeldLock, RowBasis, S3AutoCreate, S3Bootstrap, StateBackend, StateFile, StorageReadiness,
-};
+use carina_state::{HeldLock, StateBackend, StateFile, StorageReadiness};
 
 #[cfg(test)]
 use carina_core::parser::ProviderConfig;
@@ -69,14 +68,15 @@ use crate::commands::shared::lock_heartbeat::{
     HeartbeatOutcome, StateLock, StateLockMode, StateLockPreparation, StateLockRef,
     UnlockedStateLock, with_lock_heartbeat,
 };
-use crate::commands::shared::observer::{CliObserver, partial_read_detail_lines};
+use crate::commands::shared::observer::CliObserver;
 use crate::commands::shared::progress::{
     ProgressBackend, ProgressSink, RefreshPhase, emit_newline_on_interrupt, format_duration,
 };
 use crate::commands::shared::state_writeback::{
-    ApplyStateSaveInputs, ExportResolutionInputs, FinalizeApplyInput, PostApplyStates,
-    ResolveExportValuesPostApplyInput, SkippedExports, apply_persisted_directive_changes,
-    materialize_exports, persisted_directive_changes, resolve_export_values_post_apply,
+    ApplyStateSaveInputs, ExportResolutionInputs, FinalizeApplyInput, NoProviderWrites,
+    PostApplyStates, ResolveExportValuesPostApplyInput, SkippedExports,
+    apply_persisted_directive_changes, materialize_exports, persisted_directive_changes,
+    resolve_export_values_post_apply,
 };
 use crate::commands::state::map_lock_error;
 use crate::cursor::CursorReveal;
@@ -87,8 +87,7 @@ use crate::error::{
 use crate::plan_summary::PlanChangeSummary;
 use crate::wiring::{
     ProjectedPhase1RefreshInputs, ProviderLoad, ValidatedConfig, get_provider_with_ctx,
-    prepare_default_provider_construction, read_managed_state_with_retry,
-    refresh_loaded_orphan_with_retry,
+    read_managed_state_with_retry, refresh_loaded_orphan_with_retry,
 };
 #[cfg(test)]
 use crate::wiring::{ValidatedWiring, WiringContext, read_with_retry};
@@ -234,325 +233,7 @@ fn format_total_apply_line(elapsed: Duration) -> String {
     format!("Done in {}.", format_duration(elapsed))
 }
 
-struct BootstrapCreateContext<'a> {
-    provider_context: &'a carina_core::parser::LoadedProviderContext,
-    backend: &'a dyn StateBackend,
-    parsed: &'a carina_core::parser::ExpandedInferredFile,
-    provider_configs: &'a ResolvedProviderConfigs,
-    normalizer: &'a dyn HostNormalizer,
-    schemas: &'a carina_core::schema::SchemaRegistry,
-}
-
-async fn prepare_bootstrap_creation(
-    color_mode: crate::output_style::ColorMode,
-    resource_id: &ResourceId,
-    context: &BootstrapCreateContext<'_>,
-    session: &dyn carina_core::validation::deferred_types::ProviderTypeCheckContext,
-) -> Result<carina_core::replacement::CreatePermit, AppError> {
-    let bootstrap_plan =
-        carina_core::resolved_graph::ResolvedInitialCreatePlan::from_configuration(
-            context.parsed.clone(),
-            resource_id,
-            context.schemas,
-        )?;
-    let input_sources = context
-        .parsed
-        .resources
-        .iter()
-        // Bootstrap reads the canonical configuration itself; there is no
-        // separate authored view at this boundary.
-        .map(|resource| UnresolvedResource::paired(resource, resource.clone()))
-        .collect::<Vec<_>>();
-    let wait_aliases = context
-        .parsed
-        .wait_bindings
-        .iter()
-        .map(WaitAliasSpec::from)
-        .collect::<Vec<_>>();
-    let input_types = carina_core::input_rules::InputTypeContext::for_plan(
-        &input_sources,
-        &context.parsed.data_sources,
-        carina_core::input_rules::InputCompositions::Live(&context.parsed.compositions),
-        &wait_aliases,
-        context.provider_configs.as_provider_configs(),
-        context.schemas,
-        [resource_id],
-    )?
-    .with_provider_context(context.provider_context);
-    let checked = match bootstrap_plan.check_inputs_with_types(context.schemas, &input_types) {
-        Ok(checked) => checked,
-        Err(plan) => {
-            return Err(crate::commands::shared::plan_errors::render_plan_errors(
-                color_mode,
-                plan.errors(),
-                Path::new("."),
-            ));
-        }
-    };
-    let bindings = bootstrap_resolved_bindings(context.parsed);
-    let module_gate = carina_core::executor::ModuleConstraintGate::from_live_compositions(
-        &context.parsed.compositions,
-    );
-    let preparation = carina_core::executor::ProviderPreparationContext::new(
-        &bindings,
-        &module_gate,
-        context.provider_configs,
-        context.normalizer,
-        context.schemas,
-        session,
-    );
-    prepare_bootstrap_permit(&checked, &preparation).await
-}
-
-async fn prepare_bootstrap_permit(
-    checked: &carina_core::resolved_graph::InputCheckedInitialCreatePlan,
-    preparation: &carina_core::executor::ProviderPreparationContext<'_>,
-) -> Result<carina_core::replacement::CreatePermit, AppError> {
-    carina_core::executor::prepare_initial_create(checked, preparation)
-        .await
-        .map_err(AppError::from_state_bucket_preparation)?
-        .ok_or_else(|| {
-            AppError::from_state_bucket_preparation(
-                carina_core::executor::ProviderPreparationError::InitialCreateNotReady,
-            )
-        })
-}
-
-#[derive(Debug)]
-enum S3BucketBootstrap<'a> {
-    Declared(&'a Resource),
-    AutoCreate(S3AutoCreate),
-}
-
-fn select_s3_bucket_bootstrap(
-    bootstrap: S3Bootstrap,
-    bucket_resource: Option<&Resource>,
-) -> Result<S3BucketBootstrap<'_>, AppError> {
-    if let Some(resource) = bucket_resource {
-        Ok(S3BucketBootstrap::Declared(resource))
-    } else {
-        Ok(S3BucketBootstrap::AutoCreate(
-            bootstrap
-                .auto_create()
-                .map_err(|disabled| AppError::Config(disabled.to_string()))?,
-        ))
-    }
-}
-
-async fn create_checked_bootstrap_resource(
-    color_mode: crate::output_style::ColorMode,
-    operation_provider: &dyn HostProvider,
-    comparison_provider: &ProviderRouter,
-    id: ResourceId,
-    context: BootstrapCreateContext<'_>,
-    preparation: &StateLockPreparation,
-) -> Result<(), AppError> {
-    crate::wiring::settle_type_checks(
-        carina_core::validation::deferred_types::TypeCheckSession::run_async(
-            context.provider_context,
-            async |session| {
-                let prepared =
-                    prepare_bootstrap_creation(color_mode, &id, &context, session).await?;
-                let resolved = prepared.request().resource().as_inner().clone();
-                let BootstrapCreateContext {
-                    provider_context: _provider_context,
-                    backend,
-                    parsed: _,
-                    provider_configs: _,
-                    normalizer: _,
-                    schemas,
-                } = context;
-                let resolved_comparison =
-                    comparison_provider.comparison_for(schemas, &resolved.id)?;
-                let owner_schema = resolved_comparison.owner_schema();
-                let schema = Some(owner_schema.schema().as_schema());
-                let (create, create_cancellation) =
-                    carina_core::executor::dispatch_create_for_writeback(operation_provider, prepared);
-                let outcome = create.await;
-                // Bootstrap creates are not part of the parallel executor, but they still
-                // retain the reporter until the guest call has settled.
-                drop(create_cancellation);
-                match outcome {
-                    Ok(carina_core::executor::CreateWriteback {
-                        identifier,
-                        state,
-                        request: accepted_request,
-                        diagnostic,
-                        ..
-                    }) => {
-                        let row = resolved_comparison.context().with_observation(|comparison| {
-carina_state::ResourceState::from_provider_state_for_resource_and_schema(
-                    &resolved,
-                    &state,
-                    None,
-                    schema,
-                    RowBasis::Applied(&accepted_request),
-                    None,
-                    comparison,
-                )
-                .map_err(|source| AppError::from_resource_state_encoding(id.clone(), source))
-                })??;
-                        seed_protected_bootstrap_resource(backend, row, preparation)
-                            .await
-                            .map_err(|source| {
-                                let resource_address = format!(
-                                    "{} {}",
-                                    resolved.id.display_type(),
-                                    carina_core::parser::display_string_literal(
-                                        resolved.identity_str()
-                                    )
-                                );
-                                AppError::StateBucketSeed(Box::new(
-                                    crate::error::StateBucketSeedError::new(
-                                        identifier.as_str().to_owned(),
-                                        resource_address,
-                                        source,
-                                    ),
-                                ))
-                            })?;
-                        if let Some(diagnostic) = diagnostic {
-                            eprintln!(
-                                "{}",
-                                format_partial_state_bucket_create_warning(
-                                    color_mode,
-                                    &carina_core::provider_text::DiagnosticText::new(identifier.as_str()),
-                                    &diagnostic
-                                )
-                            );
-                        }
-                        Ok(())
-                    }
-                    Err(error) => {
-                        let row = resolved_comparison
-                            .context()
-                            .with_observation(|comparison| match error.kind() {
-                                carina_core::provider::HostCreateFailureKind::NoResource(_error) => {
-                                    Ok(None)
-                                }
-                                carina_core::provider::HostCreateFailureKind::OutcomeUnknown {
-                                    unknown,
-                                    error: _provider_error,
-                                } => Ok(Some(
-                                    carina_state::ResourceState::from_unknown_create_outcome(
-                                        &resolved, unknown, None, schema, comparison,
-                                    ),
-                                )),
-                                carina_core::provider::HostCreateFailureKind::IdentifierReported {
-                                    identified,
-                                    error: _provider_error,
-                                } => carina_state::ResourceState::from_observation(
-                                    &resolved, identified, None, schema, None, comparison,
-                                )
-                                .map(Some)
-                                .map_err(|source| {
-                                    AppError::from_resource_state_encoding(id.clone(), source)
-                                }),
-                                carina_core::provider::HostCreateFailureKind::InFlight {
-                                    pending,
-                                    error: _provider_error,
-                                } => carina_state::ResourceState::from_in_flight(
-                                    &resolved, pending, None, schema, None, comparison,
-                                )
-                                .map(Some)
-                                .map_err(|source| {
-                                    AppError::from_resource_state_encoding(id.clone(), source)
-                                }),
-                            })
-                            .map_err(AppError::from)
-                            .and_then(|row| row);
-                        let seed_error = match row {
-                            Ok(Some(row)) => seed_protected_bootstrap_resource(backend, row, preparation)
-                                .await
-                                .err()
-                                .map(AppError::Backend),
-                            Ok(None) => None,
-                            Err(seed_error) => Some(seed_error),
-                        };
-                        Err(AppError::StateBucketCreate(
-                            crate::error::StateBucketCreateError::new(error, seed_error),
-                        ))
-                    }
-                }
-            },
-        )
-        .await,
-        AppError::Validation,
-    )
-}
-
-#[cfg(test)]
-async fn create_checked_bootstrap_resource_for_test(
-    color_mode: crate::output_style::ColorMode,
-    operation_provider: &dyn HostProvider,
-    resource: Resource,
-    context: BootstrapCreateContext<'_>,
-) -> Result<(), AppError> {
-    let (schemas, comparison_provider) = carina_core::provider::comparison_fixture_for_test(
-        context.schemas,
-        std::iter::once(&resource.id),
-    );
-    let BootstrapCreateContext {
-        provider_context,
-        backend,
-        parsed,
-        provider_configs,
-        normalizer,
-        schemas: _schemas,
-    } = context;
-    let mut parsed = parsed.clone();
-    if !parsed
-        .resources
-        .iter()
-        .any(|source| source.id == resource.id)
-    {
-        parsed.resources.push(resource.clone()); // allow: direct — fixture test inspection
-    }
-    let preparation = StateLockPreparation::for_test();
-    create_checked_bootstrap_resource(
-        color_mode,
-        operation_provider,
-        &comparison_provider,
-        resource.id,
-        BootstrapCreateContext {
-            provider_context,
-            backend,
-            parsed: &parsed,
-            provider_configs,
-            normalizer,
-            schemas: &schemas,
-        },
-        &preparation,
-    )
-    .await
-}
-
-async fn seed_protected_bootstrap_resource(
-    backend: &dyn StateBackend,
-    mut row: carina_state::ResourceState,
-    preparation: &StateLockPreparation,
-) -> carina_state::BackendResult<()> {
-    row.protected = true;
-    let mut seed = StateFile::new();
-    seed.upsert_resource(row)?;
-    backend.write_state(&seed, preparation.section()).await
-}
-
-fn format_partial_state_bucket_create_warning(
-    color_mode: crate::output_style::ColorMode,
-    identifier: &carina_core::provider_text::DiagnosticText,
-    diagnostic: &carina_core::provider::HostPartialReadDiagnostic,
-) -> String {
-    let [reason, missing, state_recorded] = partial_read_detail_lines(diagnostic);
-    format!(
-        "{} State bucket '{identifier}' was created with a partial read:\n      {} {reason}\n      {} {missing}\n      {} {state_recorded}",
-        "⚠".yellow(color_mode),
-        "→".yellow(color_mode),
-        "→".yellow(color_mode),
-        "→".yellow(color_mode),
-    )
-}
-
-fn bootstrap_resolved_bindings(
+fn pre_data_source_read_bindings(
     parsed: &carina_core::parser::ExpandedInferredFile,
 ) -> ResolvedBindings {
     let managed_current = HashMap::new();
@@ -1314,20 +995,22 @@ pub(crate) async fn finalize_apply<S: Clone>(
     // no source-side view of which exports the user intends — see the
     // `FinalizeApplyInput::export_resolution_inputs` doc-comment.
     let export_resolution = if let Some(export_inputs) = input.export_resolution_inputs {
-        let post_apply_states = PostApplyStates::from_current_and_state(
-            &input.result.managed_current,
+        PostApplyStates::from_execution(
+            input.result,
+            export_inputs.resources,
             export_inputs.data_source_values,
             &state,
-        );
-        resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
-            export_params: export_inputs.export_params,
-            sorted_resources: export_inputs.resources,
-            pre_resolve_compositions: input.pre_resolve_compositions,
-            post_apply_states: &post_apply_states,
-            remote_bindings: export_inputs.remote_bindings,
-            schemas: input.state_save_inputs.schemas(),
-            wait_aliases: input.wait_aliases,
-            provider_context: export_inputs.provider_context,
+        )
+        .and_then(|post_apply_states| {
+            resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
+                export_params: export_inputs.export_params,
+                pre_resolve_compositions: input.pre_resolve_compositions,
+                post_apply_states: &post_apply_states,
+                remote_bindings: export_inputs.remote_bindings,
+                schemas: input.state_save_inputs.schemas(),
+                wait_aliases: input.wait_aliases,
+                provider_context: export_inputs.provider_context,
+            })
         })
         .and_then(|values| materialize_exports(&values))
         .map(|resolution| resolution.write_into(color_mode, &mut state))
@@ -1468,6 +1151,7 @@ pub(crate) async fn prune_legacy_data_source_rows_persist_if_changed(
 /// error so the command exits non-zero (carina#3710).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn persist_exports_only(
+    no_provider_writes: NoProviderWrites,
     color_mode: crate::output_style::ColorMode,
     backend: &dyn StateBackend,
     lock: StateLockRef<'_>,
@@ -1485,11 +1169,20 @@ pub(crate) async fn persist_exports_only(
     remote_bindings: &LoadedUpstreamBindings,
 ) -> Result<(), AppError> {
     let mut state = state_file.unwrap_or_default();
-    let post_apply_states =
-        PostApplyStates::from_current_and_state(managed_current, data_source_values, &state);
+    let export_resources = sorted_resources
+        .iter()
+        .cloned()
+        .map(Resource::into_value_snapshot)
+        .collect::<Vec<_>>();
+    let post_apply_states = PostApplyStates::without_mutations(
+        no_provider_writes,
+        &export_resources,
+        managed_current,
+        data_source_values,
+        &state,
+    );
     let values = resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
         export_params,
-        sorted_resources,
         pre_resolve_compositions,
         post_apply_states: &post_apply_states,
         remote_bindings,
@@ -2037,9 +1730,7 @@ async fn run_apply_using(
     let (providers, loaded) =
         ProviderLoad::load_configuration_using(runtime, project, provider_context, load_providers)?;
     let duplicate_declarations = loaded.duplicate_declarations;
-    let bootstrap_unresolved = loaded.unresolved_parsed.clone();
     let parsed = loaded.parsed;
-    let backend_file = loaded.backend_file;
 
     let base_dir = project;
     let validated_config = providers.validate_config_pair(
@@ -2049,10 +1740,6 @@ async fn run_apply_using(
         false,
         &duplicate_declarations,
     )?;
-    // Wiring needs declaration metadata and schemas before a bootstrap
-    // provider may be created. Provider inputs are loaded lazily in that
-    // branch; ordinary apply reaches backend verification without touching
-    // upstream state and resolves once in the lock-held path.
     let verified_backend = verify_for_mutation(
         base_dir,
         path,
@@ -2067,17 +1754,7 @@ async fn run_apply_using(
         .map_err(AppError::Backend)?;
 
     // Must stay before acquire_lock and before operation providers are built.
-    let (validated_config, preparation) = prepare_apply_storage(
-        runtime,
-        project,
-        provider_context,
-        validated_config,
-        bootstrap_unresolved,
-        backend_file.as_ref(),
-        backend.as_ref(),
-        &cancel,
-    )
-    .await?;
+    let preparation = prepare_apply_storage(runtime, backend.as_ref(), &cancel).await?;
     let color_mode = runtime.color_mode();
 
     // Acquire lock (unless --lock=false)
@@ -2130,19 +1807,12 @@ async fn run_apply_using(
 }
 
 /// Prepare storage before apply acquires a lock or constructs operation providers.
-#[allow(clippy::too_many_arguments)]
 async fn prepare_apply_storage(
     runtime: &crate::runtime::CommandRuntime,
-    project: &ResolvedPath,
-    provider_context: &ProviderContext,
-    mut validated_config: ValidatedConfig,
-    bootstrap_unresolved: carina_core::config_loader::UnresolvedConfigSnapshot,
-    backend_file: Option<&ResolvedPath>,
     backend: &dyn StateBackend,
     shutdown: &ShutdownToken,
-) -> Result<(ValidatedConfig, StateLockPreparation), AppError> {
+) -> Result<StateLockPreparation, AppError> {
     let color_mode = runtime.color_mode();
-    let base_dir = project;
     let bootstrap = match backend
         .storage_readiness()
         .await
@@ -2154,167 +1824,27 @@ async fn prepare_apply_storage(
         }
         StorageReadiness::Provisionable(bootstrap) => Some(bootstrap),
     };
-    // One registration spans every bootstrap write, lock acquisition, and release.
-    // Read-only readiness failures and waits never acquire cleanup responsibility.
     let preparation = StateLockPreparation::new(shutdown.enter_cleanup_section()?);
     if let Some(bootstrap) = bootstrap {
-        let storage = bootstrap.info().clone();
-        let bucket_name = storage.settings().bucket().to_owned();
+        let bucket_name = bootstrap.info().settings().bucket().to_owned();
         println!(
             "{}",
             "State bucket not found. Running bootstrap..."
                 .yellow(color_mode)
                 .bold(color_mode)
         );
-
-        // Check if there's a bucket resource defined with matching name
-        let backend_resource_type = storage.resource_type();
-        let bucket_resource = validated_config.resources().parsed().find_resource_by_attr(
-            backend_resource_type,
-            "bucket",
-            &bucket_name,
+        let auto_create = bootstrap.auto_create();
+        println!(
+            "Auto-creating state bucket: {}",
+            bucket_name.cyan(color_mode)
         );
-        match select_s3_bucket_bootstrap(bootstrap, bucket_resource)? {
-            S3BucketBootstrap::Declared(bucket_resource) => {
-                println!("Found state bucket resource in configuration.");
-                println!(
-                    "Creating bucket '{}' before other resources...",
-                    bucket_name.cyan(color_mode)
-                );
-
-                // Create the bucket resource using the factory pattern
-                let backend_provider_name = storage.provider_name();
-                // This is the only pre-lock path that constructs a provider.
-                // Resolve its attributes here; every other apply path waits
-                // for the post-reconciliation lock-held resolution below.
-                let bootstrap_provider_inputs = load_apply_provider_inputs(
-                    runtime,
-                    validated_config.resources().parsed(),
-                    base_dir,
-                    &validated_config
-                        .context()
-                        .provider_context()
-                        .with_runtime(provider_context),
-                    validated_config.context().schemas(),
-                    validated_config.context().credential_catalog(),
-                )
-                .await?;
-                let (bucket_provider, bucket_normalizer) = create_state_bucket_bootstrap_provider(
-                    &validated_config,
-                    bootstrap_provider_inputs.configs(),
-                    backend_provider_name,
-                    validated_config.provider_plan(),
-                )
-                .await?;
-                // Module expansion can place a module-owned state-bucket
-                // resource in `parsed.resources`; `find_resource_by_attr`
-                // does not imply top-level ownership. Gate bootstrap with
-                // the same expanded compositions and resolved config values
-                // that are available before any provider effect runs.
-                create_checked_bootstrap_resource(
-                    color_mode,
-                    &bucket_provider,
-                    &bucket_provider,
-                    bucket_resource.id.clone(),
-                    BootstrapCreateContext {
-                        provider_context: validated_config.context().provider_context(),
-                        backend,
-                        parsed: validated_config.resources().parsed(),
-                        provider_configs: bootstrap_provider_inputs.configs(),
-                        normalizer: bucket_normalizer.as_ref(),
-                        schemas: validated_config.context().schemas(),
-                    },
-                    &preparation,
-                )
-                .await?;
-                println!(
-                    "  {} Created state bucket: {}",
-                    "✓".green(color_mode),
-                    bucket_name
-                );
-            }
-            S3BucketBootstrap::AutoCreate(auto_create) => {
-                println!(
-                    "Auto-creating state bucket: {}",
-                    bucket_name.cyan(color_mode)
-                );
-                auto_create
-                    .create(preparation.section())
-                    .await
-                    .map_err(AppError::Backend)?;
-                println!("  {} Created state bucket", "✓".green(color_mode));
-
-                let backend_provider_name = storage.provider_name();
-
-                // Append resource definition to backend file
-                let target_file = backend_file.unwrap_or(project);
-
-                let resource_code = storage.resource_definition();
-
-                append_bootstrap_resource(target_file, &resource_code)?;
-                println!(
-                    "  {} Added resource definition to {}",
-                    "✓".green(color_mode),
-                    target_file.display()
-                );
-
-                // Re-parse and re-resolve the updated configuration so the
-                // bucket resource is fully addressed (in particular: its
-                // anonymous identifier is computed) before we seed state.
-                // Without this, the seed can't use the resolved name and
-                // the differ produces phantom Create + Delete entries on
-                // the next plan (#2533). `skip_resource_validation = true`
-                // reuses the heavier preflight pipeline only for its
-                // resolve+anon-id steps; the schema validation already
-                // ran on the pre-injection configuration.
-                // Keep the authored pre-injection canonical snapshot for
-                // resource pairing; replace only the resolved snapshot so
-                // the lock-held path sees the injected bucket row.
-                validated_config = reload_apply_configuration_after_bootstrap(
-                    project,
-                    base_dir,
-                    provider_context,
-                    validated_config,
-                    bootstrap_unresolved,
-                )?;
-                let parsed = validated_config.resources().parsed();
-
-                let backend_resource_type = storage.resource_type();
-                let bucket_resource_name = parsed
-                    .find_resource_by_attr(backend_resource_type, "bucket", &bucket_name)
-                    .and_then(|r| r.id.identity().cloned())
-                    .ok_or_else(|| {
-                        format!(
-                            "Auto-injected state bucket resource '{}' not found after re-parse",
-                            bucket_name
-                        )
-                    })?;
-                let initial_state = StateFile::with_managed_state_bucket(
-                    backend_provider_name,
-                    backend_resource_type,
-                    bucket_resource_name,
-                    AppliedIdentifier::new(&bucket_name).map_err(|source| {
-                        AppError::Config(format!(
-                            "State bucket has an invalid provider identifier: {source}"
-                        ))
-                    })?,
-                )
-                .map_err(|source| {
-                    AppError::Config(format!("Failed to encode initial state bucket: {source}"))
-                })?;
-                backend
-                    .write_state(&initial_state, preparation.section())
-                    .await
-                    .map_err(AppError::Backend)?;
-                println!(
-                    "  {} Registered state bucket as protected resource",
-                    "✓".green(color_mode)
-                );
-            }
-        }
+        auto_create
+            .create(preparation.section())
+            .await
+            .map_err(AppError::Backend)?;
+        println!("  {} Created state bucket", "✓".green(color_mode));
     }
-
-    Ok((validated_config, preparation))
+    Ok(preparation)
 }
 
 /// Deterministic test rendezvous, following plan's state-drift handshake.
@@ -2329,46 +1859,6 @@ pub(crate) async fn symlink_retarget_test_barrier(variable: &str) {
     while !directory.join("proceed").exists() && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-}
-
-fn append_bootstrap_resource(
-    target_file: &ResolvedPath,
-    resource_code: &str,
-) -> Result<(), AppError> {
-    let mut content = if target_file.exists() {
-        target_file
-            .read_to_string()
-            .map_err(|e| format!("Failed to read {}: {}", target_file.display(), e))?
-    } else {
-        String::new()
-    };
-    content.push_str(resource_code);
-    target_file
-        .atomic_replace(content.as_bytes())
-        .map_err(|e| format!("Failed to write {}: {}", target_file.display(), e))?;
-    Ok(())
-}
-
-fn reload_apply_configuration_after_bootstrap(
-    path: &ResolvedPath,
-    base_dir: &ResolvedPath,
-    provider_context: &ProviderContext,
-    validated_config: ValidatedConfig,
-    unresolved: carina_core::config_loader::UnresolvedConfigSnapshot,
-) -> Result<ValidatedConfig, AppError> {
-    let sources = carina_core::config_loader::ProviderConfigurationSources::read(path)
-        .map_err(|error| AppError::ConfigurationLoad(Box::new(error)))?;
-    let reloaded = validated_config
-        .context()
-        .load_configuration_sources(sources, provider_context)?;
-    let duplicate_declarations = reloaded.duplicate_declarations;
-    validated_config.revalidate_config_pair(
-        reloaded.parsed,
-        unresolved,
-        base_dir,
-        true,
-        &duplicate_declarations,
-    )
 }
 
 async fn load_apply_provider_inputs<
@@ -2395,32 +1885,6 @@ async fn load_apply_provider_inputs<
     .await
 }
 
-async fn create_state_bucket_bootstrap_provider<R>(
-    validated_config: &ValidatedConfig<R>,
-    provider_configs: &ResolvedProviderConfigs,
-    provider_name: &str,
-    plan: &provider_mod::ProviderPlan,
-) -> Result<
-    (
-        ProviderRouter,
-        Box<dyn carina_core::provider::HostNormalizer>,
-    ),
-    AppError,
-> {
-    let ctx = validated_config.context();
-    let factory = provider_mod::find_factory(ctx.factories(), provider_name)
-        .ok_or_else(|| format!("No provider factory found for '{provider_name}'"))?;
-    let construction =
-        prepare_default_provider_construction(factory, provider_name, provider_configs, plan)?;
-    let provider = provider_mod::ProviderBoundary::initialize(&construction).await?;
-    let normalizer =
-        Box::new(provider_mod::ProviderBoundary::initialize_normalizer(&construction).await?)
-            as Box<dyn carina_core::provider::HostNormalizer>;
-    let mut router = ProviderRouter::new();
-    router.add_provider(provider_name.to_string(), provider);
-    Ok((router, normalizer))
-}
-
 type CheckedApplyExports = carina_core::validation::ExportsCheckedPreApply<
     carina_core::parser::ExpandedInferredExportParam,
 >;
@@ -2431,7 +1895,7 @@ enum SourceApplyAfterHeartbeat {
     Executed(Box<SourceApplyExecuted>),
 }
 
-struct SourceApplyPersistExports {
+pub(super) struct SourceApplyPersistExports {
     validated_config: ValidatedConfig<
         crate::wiring::PostExpansionConfiguration<carina_core::parser::ExpandedInferredExportParam>,
     >,
@@ -3062,6 +2526,7 @@ async fn run_apply_locked_owned(
         match heartbeat_result? {
             SourceApplyAfterHeartbeat::Done(result) => Ok(result),
             SourceApplyAfterHeartbeat::PersistExports(context) => {
+                let no_provider_writes = NoProviderWrites::from_export_only_apply(&context);
                 let SourceApplyPersistExports {
                     validated_config,
                     state_file,
@@ -3086,6 +2551,7 @@ async fn run_apply_locked_owned(
                     .await?;
                 } else {
                     persist_exports_only(
+                        no_provider_writes,
                         color_mode,
                         backend.as_ref(),
                         lock.as_ref(),
@@ -3400,7 +2866,7 @@ fn import_identifiers_from_current_config<S, V: PlanValueKind>(
     session: &dyn carina_core::validation::deferred_types::ProviderTypeCheckContext,
 ) -> Result<HashMap<ResourceId, Value>, carina_core::resolver::ResolutionError> {
     let mut identifiers = HashMap::new();
-    let bindings = bootstrap_resolved_bindings(parsed);
+    let bindings = pre_data_source_read_bindings(parsed);
     for (id, _) in plan.import_identifiers() {
         if let Some(value) = parsed.state_blocks.iter().find_map(|block| match block {
             carina_core::parser::StateBlock::Import {

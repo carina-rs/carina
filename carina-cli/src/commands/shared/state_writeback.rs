@@ -162,8 +162,42 @@ pub(crate) fn queue_state_refresh(
     pending_refreshes.insert(id.clone(), identifier.clone());
 }
 
-/// Resource attribute map ready for export-resolution after an apply
-/// or state-refresh.
+/// Evidence that export resolution follows no provider writes in this command.
+/// Minted only from the export-only apply context or the completed read-only
+/// state-refresh context; neither context is available after executor execution.
+pub(crate) struct NoProviderWrites {
+    _private: (),
+}
+
+impl NoProviderWrites {
+    pub(in crate::commands) fn from_export_only_apply(
+        _: &crate::commands::apply::SourceApplyPersistExports,
+    ) -> Self {
+        Self { _private: () }
+    }
+
+    pub(in crate::commands) fn from_state_refresh(
+        _: &crate::commands::state::RefreshedState<'_>,
+    ) -> Self {
+        Self { _private: () }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self { _private: () }
+    }
+}
+
+/// Desired resources and observations ready for export resolution after an
+/// apply or state refresh.
+///
+/// [`Self::from_execution`] replaces pre-apply desired attributes with the
+/// resolved, secret-preserving desired attributes that the executor records
+/// into its bindings via `record_applied` (carina#4704).
+/// [`Self::without_mutations`] requires [`NoProviderWrites`] to retain the
+/// resolved desired view for refresh and export-only persistence.
+/// Export resolution accepts this bundle instead
+/// of a separate, potentially stale resource slice.
 ///
 /// Pinning the merge rule in a type closes a class of bug that
 /// recurred between #3266 and #3271. Two facts about the inputs:
@@ -185,21 +219,99 @@ pub(crate) fn queue_state_refresh(
 /// `state.resources` so managed post-apply values win. Earlier ad-hoc call
 /// sites re-introduced the bug each time they forgot one half of the merge;
 /// this newtype forces the merge to happen exactly once, in
-/// [`PostApplyStates::from_current_and_state`].
+/// the constructors below.
 #[derive(Debug, Clone)]
 pub(crate) struct PostApplyStates {
+    managed_resources: Vec<
+        Resource<ModuleSource, carina_core::resource::NoPlaceholder, AbsoluteBindingAddress, ()>,
+    >,
     managed_current: HashMap<ResourceId, Current>,
     data_source_values: DataSourceValues,
 }
 
 impl PostApplyStates {
-    /// Build the post-apply view from the live managed and data-source maps
-    /// and the `StateFile` whose
-    /// `state.resources` was just rewritten by the apply writeback.
+    /// Use the desired attributes the executor records into its bindings via
+    /// `record_applied`, preserving the pre-apply desired view for other resources.
+    pub(crate) fn from_execution<S>(
+        result: &ExecutionResult<S>,
+        resources: &[Resource<
+            ModuleSource,
+            carina_core::resource::NoPlaceholder,
+            AbsoluteBindingAddress,
+            (),
+        >],
+        data_source_values: &DataSourceValues,
+        state: &StateFile,
+    ) -> Result<Self, AppError> {
+        let mut post = Self::from_observations(
+            resources,
+            &result.managed_current,
+            data_source_values,
+            state,
+        );
+        for resource in &mut post.managed_resources {
+            let accepted_desired = match result.applied_states.get(&resource.id) {
+                Some(Applied::Complete { state: _, request }) => {
+                    Some(request.resolved_desired_attributes())
+                }
+                Some(Applied::Observed(identified)) => {
+                    Some(identified.resolved_desired_attributes())
+                }
+                // These creates did not finish with accepted desired attributes.
+                Some(Applied::CreateInFlight(_))
+                | Some(Applied::CreateOutcomeUnknown(_))
+                | Some(Applied::CreateEnded) => None,
+                // Imported/Moved only cover deferred-child takeovers; those runtime-synthesized
+                // children never appear here. DataSource/WaitSnapshot are not provider writes of
+                // managed desired attributes, so keep the desired-first view.
+                Some(Applied::Imported(_))
+                | Some(Applied::Moved { state: _, from: _ })
+                | Some(Applied::DataSource(_))
+                | Some(Applied::WaitSnapshot(_)) => None,
+                None => None,
+            };
+            if let Some(accepted_desired) = accepted_desired {
+                resource.attributes = accepted_desired
+                    .values()
+                    .iter()
+                    .map(|(key, value)| {
+                        value
+                            .to_value_at(format!("{}.{}", resource.id, key))
+                            .map(|value| (key.clone(), value))
+                            .map_err(carina_core::value::SerializationError::UnavailableSecret)
+                    })
+                    .collect::<Result<_, _>>()?;
+            }
+        }
+        Ok(post)
+    }
+
+    /// Retain resolved desired attributes when no mutation ran in this process.
     ///
     /// State-derived managed entries win on key collision (see the
     /// type-level doc-comment for why).
-    pub(crate) fn from_current_and_state(
+    pub(crate) fn without_mutations(
+        _no_provider_writes: NoProviderWrites,
+        resources: &[Resource<
+            ModuleSource,
+            carina_core::resource::NoPlaceholder,
+            AbsoluteBindingAddress,
+            (),
+        >],
+        managed_current: &HashMap<ResourceId, Current>,
+        data_source_values: &DataSourceValues,
+        state: &StateFile,
+    ) -> Self {
+        Self::from_observations(resources, managed_current, data_source_values, state)
+    }
+
+    fn from_observations(
+        resources: &[Resource<
+            ModuleSource,
+            carina_core::resource::NoPlaceholder,
+            AbsoluteBindingAddress,
+            (),
+        >],
         managed_current: &HashMap<ResourceId, Current>,
         data_source_values: &DataSourceValues,
         state: &StateFile,
@@ -217,6 +329,7 @@ impl PostApplyStates {
             managed_current.insert(id, current);
         }
         Self {
+            managed_resources: resources.to_vec(),
             managed_current,
             data_source_values: data_source_values.clone(),
         }
@@ -599,7 +712,7 @@ pub(crate) struct SkippedExport {
 
 /// Resolve export expressions using bindings built from applied state.
 ///
-/// `sorted_resources` carries the in-memory resource graph including any
+/// `post_apply_states` carries the in-memory resource graph including any
 /// composition resources synthesised by module-call expansion
 /// (`expand_module_call`). Virtual resources are not persisted to
 /// `state.resources` because they have no provider-side identity, so a
@@ -619,17 +732,18 @@ pub(crate) struct SkippedExport {
 /// `state.exports`, even though `state.resources[role].attributes.arn`
 /// already held the new ARN. Issue #3169.
 ///
-/// The fix splits `sorted_resources` by kind and re-resolves composition
+/// The fix splits the resources by kind and re-resolves composition
 /// attributes against the post-apply view before exports use them:
 ///
 /// 1. Build `post_apply_states` from the live managed and data-source maps,
 ///    overlaying managed entries derived from `state.resources` so applied
 ///    attributes win over any pre-apply managed snapshot (carina#3266).
-/// 2. Split `sorted_resources` into a managed view (Managed +
+/// 2. Split the resources into a managed view (Managed +
 ///    DataSource collapsed onto `Resource` by field projection)
 ///    and a composition view ([`LiveComposition::try_from`]).
-/// 3. Build the usual desired-first view, using observations only for
-///    prefix-generated attributes, via [`ResolvedBindings::post_observation_live`].
+/// 3. Build the usual desired-first view from the desired attributes the
+///    executor records into its bindings via `record_applied`, using observations
+///    only for prefix-generated attributes, via [`ResolvedBindings::post_observation_live`].
 /// 4. Re-resolve each composition's `ResourceRef`s against that view via
 ///    [`resolve_live_composition_refs_post_apply`] (#3175), so a composition that
 ///    references a Replaced managed gets the *post*-replace value.
@@ -646,16 +760,10 @@ pub(crate) struct SkippedExport {
 /// and omitted from `state.exports` so the writeback still persists
 /// completed resources. Genuine serialization corruption remains an error
 /// and aborts writeback.
-pub(crate) struct ResolveExportValuesPostApplyInput<'a, D = ()> {
+pub(crate) struct ResolveExportValuesPostApplyInput<'a> {
     pub export_params: &'a carina_core::validation::ExportsCheckedPreApply<
         carina_core::parser::ExpandedInferredExportParam,
     >,
-    pub sorted_resources: &'a [Resource<
-        ModuleSource,
-        carina_core::resource::NoPlaceholder,
-        AbsoluteBindingAddress,
-        D,
-    >],
     pub pre_resolve_compositions: &'a [carina_core::resource::LiveComposition],
     pub post_apply_states: &'a PostApplyStates,
     pub remote_bindings: &'a LoadedUpstreamBindings,
@@ -664,8 +772,8 @@ pub(crate) struct ResolveExportValuesPostApplyInput<'a, D = ()> {
     pub provider_context: &'a carina_core::parser::LoadedProviderContext,
 }
 
-pub(crate) fn resolve_export_values_post_apply<D>(
-    input: ResolveExportValuesPostApplyInput<'_, D>,
+pub(crate) fn resolve_export_values_post_apply(
+    input: ResolveExportValuesPostApplyInput<'_>,
 ) -> Result<
     carina_core::validation::CheckedExportValues<carina_core::parser::ExpandedInferredExportParam>,
     AppError,
@@ -677,7 +785,7 @@ pub(crate) fn resolve_export_values_post_apply<D>(
                 use carina_core::resolver::resolve_live_composition_refs_post_apply;
 
                 // Step 1: the post-apply state view was assembled by
-                // [`PostApplyStates::from_current_and_state`] before this call.
+                // the PostApplyStates constructor before this call.
                 // See that type's doc-comment for the merge rule that pins
                 // carina#3266 (data-source survives) and carina#3271 (state
                 // refresh path uses the same shape).
@@ -702,10 +810,10 @@ pub(crate) fn resolve_export_values_post_apply<D>(
                 let plan_input_current = carina_core::resource::into_plan_input_current_map(
                     input.post_apply_states.managed_current().clone(),
                     input.schemas,
-                    input.sorted_resources,
+                    &input.post_apply_states.managed_resources,
                 );
                 let mut bindings = crate::wiring::post_observation_live_bindings(
-                    input.sorted_resources,
+                    &input.post_apply_states.managed_resources,
                     &[],
                     &plan_input_current,
                     input.post_apply_states.data_source_values(),
@@ -2047,7 +2155,7 @@ mod post_apply_states_tests {
 
     /// Type-level contract pin for the carina#3266 + carina#3271 merge rule.
     ///
-    /// `from_current_and_state` must:
+    /// `without_mutations` must:
     /// 1. Preserve every entry in `data_source_states`; these transient reads
     ///    are never persisted to `state.resources`.
     /// 2. For managed entries present in both `managed_current` and
@@ -2086,8 +2194,13 @@ mod post_apply_states_tests {
         // the production reality the bug springs from.
         let state = StateFile::new();
 
-        let post =
-            PostApplyStates::from_current_and_state(&HashMap::new(), &data_source_values, &state);
+        let post = PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
+            &[],
+            &HashMap::new(),
+            &data_source_values,
+            &state,
+        );
         let entry = post
             .data_source_values()
             .read_states()
@@ -2139,7 +2252,9 @@ mod post_apply_states_tests {
         let state = carina_state::load_state(&json.to_string()).unwrap();
 
         let managed_current = crate::managed_current_from_states(managed_states);
-        let post = PostApplyStates::from_current_and_state(
+        let post = PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
+            &[],
             &managed_current,
             &DataSourceValues::empty(),
             &state,
@@ -2184,7 +2299,9 @@ mod post_apply_states_tests {
             .upsert_resource(row)
             .expect("deposed-only fixture must be valid");
 
-        let post = PostApplyStates::from_current_and_state(
+        let post = PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
+            &[],
             &HashMap::new(),
             &DataSourceValues::empty(),
             &state,
@@ -2224,7 +2341,9 @@ mod post_apply_states_tests {
             .upsert_resource(row)
             .expect("identifierless fixture must be valid");
 
-        let post = PostApplyStates::from_current_and_state(
+        let post = PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
+            &[],
             &HashMap::new(),
             &DataSourceValues::empty(),
             &state,
@@ -8207,11 +8326,20 @@ mod export_writeback_tests {
         export_params: &[ExpandedInferredExportParam],
     ) -> (HashMap<String, PersistedExportValue>, Vec<SkippedExport>) {
         let state = StateFile::new();
-        let post_apply_states = PostApplyStates::from_current_and_state(
+        let post_apply_states = PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
+            &[],
             &HashMap::new(),
             &DataSourceValues::empty(),
             &state,
         );
+        resolve_export_parts_with_states(export_params, &post_apply_states)
+    }
+
+    fn resolve_export_parts_with_states(
+        export_params: &[ExpandedInferredExportParam],
+        post_apply_states: &PostApplyStates,
+    ) -> (HashMap<String, PersistedExportValue>, Vec<SkippedExport>) {
         let checked = carina_core::validation::deferred_types::with_session_for_test(
             &carina_core::parser::LoadedProviderContext::empty_for_test(),
             |session| {
@@ -8231,13 +8359,10 @@ mod export_writeback_tests {
             },
         )
         .expect("test exports must pass the secret boundary");
-        let values = resolve_export_values_post_apply(ResolveExportValuesPostApplyInput::<
-            carina_core::resource::UnexpandedDependencyFields,
-        > {
+        let values = resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
             export_params: &checked,
-            sorted_resources: &[],
             pre_resolve_compositions: &[],
-            post_apply_states: &post_apply_states,
+            post_apply_states,
             remote_bindings: &LoadedUpstreamBindings::for_test(Default::default()),
             schemas: &carina_core::schema::SchemaRegistry::new(),
             wait_aliases: &[],
@@ -8247,6 +8372,206 @@ mod export_writeback_tests {
         materialize_exports(&values)
             .expect("unresolved exports should be skipped, not abort writeback")
             .into_parts()
+    }
+
+    fn dependent_resource(comment: &str) -> Resource {
+        Resource::with_provider("mock", "test.resource", "d", None)
+            .with_test_binding("d")
+            .with_attribute(
+                "comment",
+                Value::Concrete(ConcreteValue::String(comment.into())),
+            )
+    }
+
+    fn assert_dependent_export(post: &PostApplyStates, expected: &str) {
+        let params = [export_param(
+            "dc",
+            Value::<NoPlaceholder, RelativeBindingName>::resource_ref("d", "comment", vec![]),
+        )];
+        let (exports, skipped) = resolve_export_parts_with_states(&params, post);
+        assert!(skipped.is_empty());
+        assert_eq!(exports["dc"].as_json(), &serde_json::json!(expected));
+    }
+
+    #[test]
+    fn completed_writes_export_accepted_desired_values() {
+        let before = dependent_resource("alpha-id");
+        let accepted = dependent_resource("beta-id");
+        // Desired values must also win over provider normalization, so the
+        // fix cannot merely prefer post-apply state over desired attributes.
+        let observed = State::<NoPlaceholder>::existing(
+            before.id.clone(),
+            HashMap::from([(
+                "comment".to_string(),
+                Value::Concrete(ConcreteValue::String("BETA-ID".into())),
+            )]),
+        )
+        .with_identifier("d-id");
+        let mut state = StateFile::new();
+        state
+            .upsert_resource(
+                ResourceState::from_provider_state("test.resource", "d", "mock", &observed)
+                    .unwrap(),
+            )
+            .unwrap();
+        let outcomes = [
+            Applied::Complete {
+                state: observed.to_snapshot(),
+                request: AcceptedRequest::from_create_permit_for_test(
+                    &carina_core::test_utils::prepared_write::create_permit(&accepted),
+                ),
+            },
+            Applied::Complete {
+                state: observed.to_snapshot(),
+                request: AcceptedRequest::from_update_permit_for_test(
+                    &carina_core::test_utils::prepared_write::update_permit(
+                        &accepted,
+                        State::<NoPlaceholder>::existing(
+                            before.id.clone(),
+                            before.resolved_attributes(),
+                        )
+                        .with_identifier("d-id")
+                        .to_snapshot(),
+                        &["comment"],
+                    ),
+                ),
+            },
+            Applied::Observed(
+                crate::fixture_identified_create(
+                    accepted,
+                    observed.attributes.clone().into_iter().collect(),
+                    carina_core::provider::Sent::AllRequestAttributes,
+                )
+                .into(),
+            ),
+        ];
+        for outcome in outcomes {
+            let mut result = ExecutionResult::<ModuleSource>::empty();
+            result.applied_states.insert(before.id.clone(), outcome);
+            let post = PostApplyStates::from_execution(
+                &result,
+                &[before.clone().into_value_snapshot()],
+                &DataSourceValues::empty(),
+                &state,
+            )
+            .unwrap();
+            assert_dependent_export(&post, "beta-id");
+        }
+    }
+
+    #[test]
+    fn resources_without_completed_writes_keep_desired_first_exports() {
+        let before = dependent_resource("alpha-id");
+        let observed_desired = dependent_resource("beta-id");
+        let observed = State::<NoPlaceholder>::existing(
+            before.id.clone(),
+            observed_desired.resolved_attributes(),
+        )
+        .with_identifier("d-id");
+        let mut state = StateFile::new();
+        state
+            .upsert_resource(
+                ResourceState::from_provider_state("test.resource", "d", "mock", &observed)
+                    .unwrap(),
+            )
+            .unwrap();
+        let outcomes = [
+            None,
+            Some(Applied::CreateInFlight(
+                crate::fixture_in_flight_create_for_resource(
+                    observed_desired,
+                    "pending-token",
+                    Some("d-id"),
+                    carina_core::provider::Sent::AllRequestAttributes,
+                ),
+            )),
+            Some(Applied::CreateOutcomeUnknown(
+                crate::fixture_unknown_create_outcome(
+                    &before.id,
+                    carina_core::provider::ProviderError::api_error("outcome unknown"),
+                ),
+            )),
+            Some(Applied::CreateEnded),
+            Some(Applied::Imported(observed.to_snapshot())),
+            Some(Applied::Moved {
+                state: observed.to_snapshot(),
+                from: ResolvedResourceId::new(before.id.clone()),
+            }),
+            Some(Applied::DataSource(observed.to_snapshot())),
+            Some(Applied::WaitSnapshot(observed.to_snapshot())),
+        ];
+        let resources = [before.clone().into_value_snapshot()];
+        for outcome in outcomes {
+            let mut result = ExecutionResult::<ModuleSource>::empty();
+            if let Some(outcome) = outcome {
+                result.applied_states.insert(before.id.clone(), outcome);
+            }
+            let post = PostApplyStates::from_execution(
+                &result,
+                &resources,
+                &DataSourceValues::empty(),
+                &state,
+            )
+            .unwrap();
+            assert_dependent_export(&post, "alpha-id");
+        }
+        let post = PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
+            &resources,
+            &HashMap::new(),
+            &DataSourceValues::empty(),
+            &state,
+        );
+        assert_dependent_export(&post, "alpha-id");
+    }
+
+    #[test]
+    fn completed_write_preserves_nested_secret_shape() {
+        let before = dependent_resource("alpha-id");
+        let accepted = before.clone().with_attribute(
+            "credentials",
+            Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
+                ConcreteValue::Map(indexmap::IndexMap::from([(
+                    "token".to_string(),
+                    Value::Deferred(DeferredValue::Secret(
+                        carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                            ConcreteValue::String("secret".into()),
+                        )),
+                    )),
+                )])),
+            )])),
+        );
+        let mut result = ExecutionResult::<ModuleSource>::empty();
+        result.applied_states.insert(
+            before.id.clone(),
+            Applied::Complete {
+                state: State::<NoPlaceholder>::existing(before.id.clone(), HashMap::new())
+                    .with_identifier("d-id")
+                    .to_snapshot(),
+                request: AcceptedRequest::from_create_permit_for_test(
+                    &carina_core::test_utils::prepared_write::create_permit(&accepted),
+                ),
+            },
+        );
+        let post = PostApplyStates::from_execution(
+            &result,
+            &[before.into_value_snapshot()],
+            &DataSourceValues::empty(),
+            &StateFile::new(),
+        )
+        .unwrap();
+        let Value::Concrete(ConcreteValue::List(items)) =
+            &post.managed_resources[0].attributes["credentials"]
+        else {
+            panic!("accepted credentials must retain their list shape");
+        };
+        let Value::Concrete(ConcreteValue::Map(fields)) = &items[0] else {
+            panic!("accepted credentials must retain their map shape");
+        };
+        assert!(matches!(
+            &fields["token"],
+            Value::Deferred(DeferredValue::Secret(_))
+        ));
     }
 
     #[test]
@@ -8307,7 +8632,9 @@ mod export_writeback_tests {
             },
         )
         .expect("test export must pass the secret boundary");
-        let post_apply_states = PostApplyStates::from_current_and_state(
+        let post_apply_states = PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
+            &[resource.into_value_snapshot()],
             &HashMap::new(),
             &DataSourceValues::empty(),
             &state,
@@ -8346,7 +8673,6 @@ mod export_writeback_tests {
 
         let values = resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
             export_params: &checked,
-            sorted_resources: std::slice::from_ref(&resource),
             pre_resolve_compositions: &[],
             post_apply_states: &post_apply_states,
             remote_bindings: &LoadedUpstreamBindings::for_test(Default::default()),

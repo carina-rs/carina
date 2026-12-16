@@ -8840,19 +8840,6 @@ where
             .chain(self.data_sources.into_iter().map(LeafNode::from))
     }
 
-    /// Find a resource by resource type and name attribute value
-    pub fn find_resource_by_attr(
-        &self,
-        resource_type: &str,
-        attr_name: &str,
-        attr_value: &str,
-    ) -> Option<&Resource<ModuleSource, P, B>> {
-        self.resources.iter().find(|r| {
-            r.id.resource_type == resource_type
-                && matches!(r.get_attr(attr_name), Some(Value::Concrete(ConcreteValue::String(n))) if n == attr_value)
-        })
-    }
-
     /// Print all collected warnings to stderr.
     ///
     /// Returns `true` iff at least one warning line was printed. Callers that

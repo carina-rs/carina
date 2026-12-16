@@ -44,7 +44,7 @@ pub use crate::executor::scheduler::{
     create_permit_for_test, create_permit_with_schemas_for_test, update_permit_for_test,
     update_permit_with_schemas_for_test,
 };
-pub use scheduling::{InputCheckedScheduledPlan, ScheduledEffect, ScheduledEffects, ScheduledPlan};
+pub use scheduling::{ScheduledEffect, ScheduledEffects, ScheduledPlan};
 
 /// State rows own all their provider generations. Routing aliases belong to
 /// the generations, not to the row's identity.

@@ -1,0 +1,5 @@
+let r = mock.test.resource {
+  name = "secret-sibling"
+  computed = secret("export-value-kinds-private")
+  comment = "public-sibling"
+}

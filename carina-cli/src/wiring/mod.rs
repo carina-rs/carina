@@ -102,8 +102,6 @@ use futures::stream::{self, StreamExt};
 
 mod credential_inputs;
 pub(crate) use credential_inputs::pre_read_declared_provider_secrets;
-#[cfg(test)]
-pub(crate) use credential_inputs::test_catalog as test_credential_catalog;
 pub use credential_inputs::{PreparedProviderSecrets, RuntimeCredentialCatalog};
 
 use crate::commands::plan::LoadedUpstreamBindings;
@@ -1908,29 +1906,6 @@ fn resolve_config_pair_errors_with_catalog(
     append_load_findings(result, sink.errors)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_config_pair_with_context(
-    context: &WiringContext,
-    load_errors: &HashMap<String, String>,
-    parsed: carina_core::config_loader::InferredRootDirectory,
-    unresolved: carina_core::config_loader::UnresolvedConfigSnapshot,
-    base_dir: &ResolvedPath,
-    skip_resource_validation: bool,
-    duplicate_declarations: &[carina_core::config_loader::DuplicateDeclaration],
-) -> Result<ReadyConfigPair, AppError> {
-    resolve_config_pair_errors_with_context(
-        &ValidationPipelineAccess::new(),
-        context,
-        load_errors,
-        parsed,
-        unresolved,
-        base_dir,
-        ValidationMode::from_skip_resource_validation(skip_resource_validation),
-        duplicate_declarations,
-    )
-    .map_err(|errors| crate::commands::collapse_presented_errors(errors.into_vec()))
-}
-
 fn binding_use_report_error(report: carina_core::validation::BindingUseReport) -> AppError {
     AppError::BindingUseReport(Box::new(report))
 }
@@ -2709,17 +2684,6 @@ impl ValidatedWiring {
         }
     }
 
-    /// Test-only witness for fixtures that separately exercise the real
-    /// loader and the bootstrap revalidation transition.
-    #[cfg(test)]
-    pub(crate) fn from_load_for_test(load: ProviderLoad) -> Self {
-        Self {
-            load: load
-                .into_complete()
-                .expect("test provider load must be complete"),
-        }
-    }
-
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn for_fixture_with_additional_schemas<P: PlaceholderKind, B: BindingAddress>(
         runtime: &CommandRuntime,
@@ -2964,40 +2928,6 @@ impl<R> ValidatedConfig<R> {
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn into_resources_for_fixture(self) -> R {
         self.resources.into_inner()
-    }
-}
-
-impl ValidatedConfig<CanonicalResourcePair<ExpandedInferredExportParam>> {
-    /// Revalidate the post-bootstrap configuration against this same provider
-    /// load, consuming the old canonical pair into its replacement owner.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn revalidate_config_pair(
-        self,
-        parsed: carina_core::config_loader::InferredRootDirectory,
-        unresolved: carina_core::config_loader::UnresolvedConfigSnapshot,
-        base_dir: &ResolvedPath,
-        skip_resource_validation: bool,
-        duplicate_declarations: &[carina_core::config_loader::DuplicateDeclaration],
-    ) -> Result<ValidatedConfig, AppError> {
-        let Self {
-            wiring,
-            resources: _,
-            config_state: _,
-        } = self;
-        let resources = resolve_config_pair_with_context(
-            wiring.context(),
-            &HashMap::new(),
-            parsed,
-            unresolved,
-            base_dir,
-            skip_resource_validation,
-            duplicate_declarations,
-        )?;
-        Ok(ValidatedConfig {
-            wiring,
-            resources,
-            config_state: std::marker::PhantomData,
-        })
     }
 }
 
@@ -6019,28 +5949,6 @@ fn kind_default_source<'a, C: ProviderConfigurations>(
         .iter()
         .find(|config| config.is_default() && config.name() == kind)
         .and_then(|config| config.source())
-}
-
-/// Prepare the default instance used by implicit backend operations.
-///
-/// Both state-bucket bootstrap and deletion route through this typed seam, so
-/// neither can recover an attribute map from `parsed.providers`. Providers
-/// without a declared block use admitted empty configuration.
-pub(crate) fn prepare_default_provider_construction<'a, C: ProviderConfigurations>(
-    factory: &'a dyn ProviderFactory,
-    provider_name: &str,
-    configs: &C,
-    plan: &provider_mod::ProviderPlan,
-) -> Result<
-    carina_core::validation::admission::configuration::provider::ProviderConstruction<'a>,
-    carina_core::executor::ProviderConfigPreparationError,
-> {
-    let config = configs.provider_or_implicit(provider_name);
-    carina_core::validation::admission::configuration::provider::default_construction(
-        factory,
-        config.as_ref(),
-        plan,
-    )
 }
 
 /// Format the "Using <provider>" announcement emitted by both the

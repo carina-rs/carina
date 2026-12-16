@@ -20,12 +20,6 @@ use crate::backend::{BackendResult, StateBackend};
 use crate::backend_config::LocalBackendSettings;
 use crate::backend_selection::ConfiguredBackend;
 
-/// Provider name reported for the storage resource (the state bucket).
-pub(crate) const S3_BACKEND_PROVIDER_NAME: &str = "aws";
-
-/// Resource type used to surface the state bucket in Carina state.
-pub(crate) const S3_BACKEND_RESOURCE_TYPE: &str = "s3.Bucket";
-
 /// Create the backend named by an opaque, operation-specific selection token.
 ///
 /// Raw backend configuration is deliberately not accepted. Callers must first

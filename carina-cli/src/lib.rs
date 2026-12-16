@@ -248,9 +248,6 @@ enum FixtureCreateResult {
     Unknown {
         error: carina_core::provider::ProviderError,
     },
-    NotCreated {
-        error: carina_core::provider::ProviderError,
-    },
     Pending {
         token: carina_core::provider::PendingToken,
         identifier: Option<carina_core::provider::AppliedIdentifier>,
@@ -326,7 +323,6 @@ impl carina_core::provider::Provider for FixtureCreateProvider {
                     Err(attempt
                         .outcome_unknown(carina_core::provider::EgressSent::for_test(), error))
                 }
-                FixtureCreateResult::NotCreated { error } => Err(attempt.not_created(error)),
                 FixtureCreateResult::Pending {
                     token,
                     identifier,
@@ -451,9 +447,7 @@ fn dispatch_fixture_create(
     result: FixtureCreateResult,
 ) -> carina_core::provider::HostCreateFailure {
     let sent = match &result {
-        FixtureCreateResult::NotCreated { .. } | FixtureCreateResult::Unknown { .. } => {
-            &carina_core::provider::Sent::AllRequestAttributes
-        }
+        FixtureCreateResult::Unknown { .. } => &carina_core::provider::Sent::AllRequestAttributes,
         FixtureCreateResult::Pending { sent, .. } | FixtureCreateResult::Observed { sent, .. } => {
             sent
         }
@@ -485,8 +479,6 @@ fn prepare_fixture_create(
     resource: carina_core::resource::Resource,
 ) -> carina_core::replacement::CreatePermit {
     let id = resource.id.clone();
-    let bindings = carina_core::binding_index::ResolvedBindings::default();
-    let module_gate = carina_core::executor::ModuleConstraintGate::from_live_compositions(&[]);
     let mut schemas = carina_core::schema::SchemaRegistry::new();
     let mut schema = carina_core::schema::PatternResourceSchema::new(&id.resource_type);
     for name in resource.attributes.keys() {
@@ -499,37 +491,7 @@ fn prepare_fixture_create(
         );
     }
     schemas.insert(&id.provider, schema.validate().unwrap());
-    let graph = carina_core::resolved_graph::ExpandedBindingIndex::for_test_resources(
-        std::slice::from_ref(&resource),
-    )
-    .expect("fixture resource graph resolves");
-    let checked = graph
-        .initial_create_plan_for_test(resource, &schemas)
-        .expect("fixture initial create resolves")
-        .check_inputs_with_types(
-            &schemas,
-            &carina_core::input_rules::InputTypeContext::empty(),
-        )
-        .expect("fixture initial create inputs pass");
-    carina_core::validation::deferred_types::with_session_for_test(
-        &carina_core::parser::LoadedProviderContext::empty_for_test(),
-        |type_checks| {
-            let preparation = carina_core::executor::ProviderPreparationContext::for_test(
-                &bindings,
-                &module_gate,
-                &[],
-                &carina_core::provider::NoopNormalizer,
-                &schemas,
-                type_checks,
-            );
-            block_on_ready(carina_core::executor::prepare_initial_create(
-                &checked,
-                &preparation,
-            ))
-            .expect("fixture resource passes provider preparation")
-            .expect("fixture create is ready")
-        },
-    )
+    carina_core::test_utils::prepared_write::create_permit_with_schemas(&resource, &schemas)
 }
 
 #[cfg(test)]

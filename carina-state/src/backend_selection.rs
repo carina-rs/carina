@@ -17,7 +17,7 @@ use thiserror::Error;
 use crate::backend::{BackendError, BackendResult, StorageReadinessStatus};
 use crate::backend_config::{BackendConfig, S3BackendSettings};
 use crate::backend_lock::BackendLock;
-use crate::backends::{S3_BACKEND_PROVIDER_NAME, S3_BACKEND_RESOURCE_TYPE, StateUrl};
+use crate::backends::StateUrl;
 
 /// The old and new backend addresses involved in a pending migration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,15 +215,6 @@ pub struct VerifiedMutationBackendSelection {
 }
 
 impl VerifiedMutationBackendSelection {
-    pub fn protected_bucket(&self) -> Option<ProtectedBackendBucket> {
-        self.configured
-            .config()
-            .as_s3()
-            .map(|settings| ProtectedBackendBucket {
-                bucket: settings.bucket().to_owned(),
-            })
-    }
-
     pub async fn resolve(
         &self,
         shutdown: &carina_core::shutdown::ShutdownToken,
@@ -367,22 +358,6 @@ impl std::ops::Deref for PublishedBackend {
     }
 }
 
-/// The state bucket protected by a verified mutation backend selection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProtectedBackendBucket {
-    bucket: String,
-}
-
-impl ProtectedBackendBucket {
-    pub fn bucket(&self) -> &str {
-        &self.bucket
-    }
-
-    pub fn resource_type(&self) -> &'static str {
-        S3_BACKEND_RESOURCE_TYPE
-    }
-}
-
 /// Exhaustive result of attempting to select a mutation backend.
 #[derive(Debug)]
 pub enum MutationBackendSelection {
@@ -428,7 +403,7 @@ impl MigrationBackends {
 /// backend bucket.
 #[derive(Debug, Clone)]
 pub struct BucketDeleteBackendSelection {
-    _private: (),
+    settings: S3BackendSettings,
 }
 
 /// The requested bucket does not match the configured state bucket.
@@ -445,12 +420,18 @@ impl BucketDeleteSelectionError {
 }
 
 impl BucketDeleteBackendSelection {
-    pub fn provider_name(&self) -> &'static str {
-        S3_BACKEND_PROVIDER_NAME
+    pub(crate) fn settings(&self) -> &S3BackendSettings {
+        &self.settings
     }
 
-    pub fn resource_type(&self) -> &'static str {
-        S3_BACKEND_RESOURCE_TYPE
+    /// Empty and delete only the configured bucket proven by this selection.
+    /// Each invocation lists the remaining versions again, so an interrupted
+    /// deletion can be retried without retaining a continuation token.
+    pub async fn empty_and_delete(&self) -> BackendResult<()> {
+        crate::backends::S3Backend::from_config(self.settings())
+            .await?
+            .empty_and_delete()
+            .await
     }
 }
 
@@ -598,7 +579,9 @@ impl BackendSelection {
             });
         }
 
-        Ok(BucketDeleteBackendSelection { _private: () })
+        Ok(BucketDeleteBackendSelection {
+            settings: settings.clone(),
+        })
     }
 
     /// Select the exact URL supplied by the user, bypassing project backend
@@ -929,38 +912,12 @@ mod tests {
     }
 
     #[test]
-    fn verified_mutation_selection_owns_protected_bucket_identity() {
-        for config in [s3_config("configured-bucket"), local_config("state.json")] {
-            let directory = tempfile::tempdir().unwrap();
-            let project = ResolvedPath::new(directory.path()).unwrap();
-            BackendLock::for_config(Some(&config))
-                .unwrap()
-                .save(&project)
-                .unwrap();
-            let MutationBackendSelection::Verified(selected) =
-                BackendSelection::verified_for_mutation(&project, Some(&config)).unwrap()
-            else {
-                panic!("matching backend lock must verify the selection")
-            };
-
-            if config.backend_type == "s3" {
-                let protected: crate::ProtectedBackendBucket = selected.protected_bucket().unwrap();
-                assert_eq!(protected.bucket(), "configured-bucket");
-                assert_eq!(protected.resource_type(), "s3.Bucket");
-            } else {
-                assert!(selected.protected_bucket().is_none());
-            }
-        }
-    }
-
-    #[test]
     fn bucket_delete_selection_requires_the_requested_configured_bucket() {
         let config = BackendConfig::try_from(&s3_config("configured-bucket")).unwrap();
         let settings = config.as_s3().unwrap();
 
         let selected = BackendSelection::for_bucket_delete(settings, "configured-bucket").unwrap();
-        assert_eq!(selected.provider_name(), "aws");
-        assert_eq!(selected.resource_type(), "s3.Bucket");
+        assert_eq!(selected.settings(), settings);
 
         let error = BackendSelection::for_bucket_delete(settings, "different-bucket")
             .expect_err("a bucket-delete token must prove the CLI target matches config");

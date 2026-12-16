@@ -1,0 +1,1 @@
+let r = mock.test.value_kinds { name = "schema-default" }

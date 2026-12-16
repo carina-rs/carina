@@ -1,0 +1,8 @@
+let probe = mock.test.read_back {
+  create_read_back_pending_polls = 1
+}
+
+let r = mock.test.value_kinds {
+  name = "deferred-normalization"
+  normalized = "${probe.computed}.EXAMPLE."
+}
