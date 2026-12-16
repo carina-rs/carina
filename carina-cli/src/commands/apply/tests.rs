@@ -9698,6 +9698,7 @@ fn resolve_exports_resolves_cross_file_resource_refs() {
 
     let post_apply_states =
         crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
             &sorted_resources
                 .iter()
                 .cloned()
@@ -9817,6 +9818,7 @@ fn resolve_exports_resolves_module_call_attribute_via_composition() {
 
     let post_apply_states =
         crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
             &sorted_resources
                 .iter()
                 .cloned()
@@ -9953,6 +9955,7 @@ fn resolve_exports_resolves_chained_module_call_attribute_via_two_compositions()
     let pre_resolve_compositions = vec![inner_virtual, outer_virtual];
     let post_apply_states =
         crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
             &sorted_resources
                 .iter()
                 .cloned()
@@ -10165,6 +10168,7 @@ fn resolve_exports_picks_post_apply_role_arn_after_replace_3169() {
 
     let post_apply_states =
         crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
             &sorted_resources
                 .iter()
                 .cloned()
@@ -10288,6 +10292,7 @@ fn resolve_exports_resolves_data_source_attribute_after_apply_3266() {
     });
     let post_apply_states =
         crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
             &[],
             &HashMap::new(),
             &data_source_values,

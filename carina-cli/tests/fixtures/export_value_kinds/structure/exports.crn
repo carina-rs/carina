@@ -1,0 +1,3 @@
+exports {
+  value: struct { storage_class: String } = r.lifecycle_configuration.transitions[0]
+}

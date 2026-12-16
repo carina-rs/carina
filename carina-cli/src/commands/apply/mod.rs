@@ -74,9 +74,10 @@ use crate::commands::shared::progress::{
     ProgressBackend, ProgressSink, RefreshPhase, emit_newline_on_interrupt, format_duration,
 };
 use crate::commands::shared::state_writeback::{
-    ApplyStateSaveInputs, ExportResolutionInputs, FinalizeApplyInput, PostApplyStates,
-    ResolveExportValuesPostApplyInput, SkippedExports, apply_persisted_directive_changes,
-    materialize_exports, persisted_directive_changes, resolve_export_values_post_apply,
+    ApplyStateSaveInputs, ExportResolutionInputs, FinalizeApplyInput, NoProviderWrites,
+    PostApplyStates, ResolveExportValuesPostApplyInput, SkippedExports,
+    apply_persisted_directive_changes, materialize_exports, persisted_directive_changes,
+    resolve_export_values_post_apply,
 };
 use crate::commands::state::map_lock_error;
 use crate::cursor::CursorReveal;
@@ -1468,6 +1469,7 @@ pub(crate) async fn prune_legacy_data_source_rows_persist_if_changed(
 /// error so the command exits non-zero (carina#3710).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn persist_exports_only(
+    no_provider_writes: NoProviderWrites,
     color_mode: crate::output_style::ColorMode,
     backend: &dyn StateBackend,
     lock: StateLockRef<'_>,
@@ -1490,6 +1492,7 @@ pub(crate) async fn persist_exports_only(
         .map(Resource::into_value_snapshot)
         .collect::<Vec<_>>();
     let post_apply_states = PostApplyStates::without_mutations(
+        no_provider_writes,
         &export_resources,
         managed_current,
         data_source_values,
@@ -2437,7 +2440,7 @@ enum SourceApplyAfterHeartbeat {
     Executed(Box<SourceApplyExecuted>),
 }
 
-struct SourceApplyPersistExports {
+pub(super) struct SourceApplyPersistExports {
     validated_config: ValidatedConfig<
         crate::wiring::PostExpansionConfiguration<carina_core::parser::ExpandedInferredExportParam>,
     >,
@@ -3064,6 +3067,7 @@ async fn run_apply_locked_owned(
         match heartbeat_result? {
             SourceApplyAfterHeartbeat::Done(result) => Ok(result),
             SourceApplyAfterHeartbeat::PersistExports(context) => {
+                let no_provider_writes = NoProviderWrites::from_export_only_apply(&context);
                 let SourceApplyPersistExports {
                     validated_config,
                     state_file,
@@ -3087,6 +3091,7 @@ async fn run_apply_locked_owned(
                     .await?;
                 } else {
                     persist_exports_only(
+                        no_provider_writes,
                         color_mode,
                         backend.as_ref(),
                         lock.as_ref(),

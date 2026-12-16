@@ -1,0 +1,7 @@
+exports {
+  value: struct { count: Int, enabled: Bool, ratio: Float } = {
+    count = r.count
+    enabled = r.enabled
+    ratio = r.ratio
+  }
+}

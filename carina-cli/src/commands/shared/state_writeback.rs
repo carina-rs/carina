@@ -162,14 +162,41 @@ pub(crate) fn queue_state_refresh(
     pending_refreshes.insert(id.clone(), identifier.clone());
 }
 
+/// Evidence that export resolution follows no provider writes in this command.
+/// Minted only from the export-only apply context or the completed read-only
+/// state-refresh context; neither context is available after executor execution.
+pub(crate) struct NoProviderWrites {
+    _private: (),
+}
+
+impl NoProviderWrites {
+    pub(in crate::commands) fn from_export_only_apply(
+        _: &crate::commands::apply::SourceApplyPersistExports,
+    ) -> Self {
+        Self { _private: () }
+    }
+
+    pub(in crate::commands) fn from_state_refresh(
+        _: &crate::commands::state::RefreshedState<'_>,
+    ) -> Self {
+        Self { _private: () }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self { _private: () }
+    }
+}
+
 /// Desired resources and observations ready for export resolution after an
 /// apply or state refresh.
 ///
 /// [`Self::from_execution`] replaces pre-apply desired attributes with the
 /// resolved, secret-preserving desired attributes that the executor records
 /// into its bindings via `record_applied` (carina#4704).
-/// [`Self::without_mutations`] retains the resolved desired view for refresh
-/// and export-only persistence. Export resolution accepts this bundle instead
+/// [`Self::without_mutations`] requires [`NoProviderWrites`] to retain the
+/// resolved desired view for refresh and export-only persistence.
+/// Export resolution accepts this bundle instead
 /// of a separate, potentially stale resource slice.
 ///
 /// Pinning the merge rule in a type closes a class of bug that
@@ -216,7 +243,7 @@ impl PostApplyStates {
         data_source_values: &DataSourceValues,
         state: &StateFile,
     ) -> Result<Self, AppError> {
-        let mut post = Self::without_mutations(
+        let mut post = Self::from_observations(
             resources,
             &result.managed_current,
             data_source_values,
@@ -264,6 +291,21 @@ impl PostApplyStates {
     /// State-derived managed entries win on key collision (see the
     /// type-level doc-comment for why).
     pub(crate) fn without_mutations(
+        _no_provider_writes: NoProviderWrites,
+        resources: &[Resource<
+            ModuleSource,
+            carina_core::resource::NoPlaceholder,
+            AbsoluteBindingAddress,
+            (),
+        >],
+        managed_current: &HashMap<ResourceId, Current>,
+        data_source_values: &DataSourceValues,
+        state: &StateFile,
+    ) -> Self {
+        Self::from_observations(resources, managed_current, data_source_values, state)
+    }
+
+    fn from_observations(
         resources: &[Resource<
             ModuleSource,
             carina_core::resource::NoPlaceholder,
@@ -2147,8 +2189,13 @@ mod post_apply_states_tests {
         // the production reality the bug springs from.
         let state = StateFile::new();
 
-        let post =
-            PostApplyStates::without_mutations(&[], &HashMap::new(), &data_source_values, &state);
+        let post = PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
+            &[],
+            &HashMap::new(),
+            &data_source_values,
+            &state,
+        );
         let entry = post
             .data_source_values()
             .read_states()
@@ -2201,6 +2248,7 @@ mod post_apply_states_tests {
 
         let managed_current = crate::managed_current_from_states(managed_states);
         let post = PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
             &[],
             &managed_current,
             &DataSourceValues::empty(),
@@ -2247,6 +2295,7 @@ mod post_apply_states_tests {
             .expect("deposed-only fixture must be valid");
 
         let post = PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
             &[],
             &HashMap::new(),
             &DataSourceValues::empty(),
@@ -2288,6 +2337,7 @@ mod post_apply_states_tests {
             .expect("identifierless fixture must be valid");
 
         let post = PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
             &[],
             &HashMap::new(),
             &DataSourceValues::empty(),
@@ -8272,6 +8322,7 @@ mod export_writeback_tests {
     ) -> (HashMap<String, PersistedExportValue>, Vec<SkippedExport>) {
         let state = StateFile::new();
         let post_apply_states = PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
             &[],
             &HashMap::new(),
             &DataSourceValues::empty(),
@@ -8459,6 +8510,7 @@ mod export_writeback_tests {
             assert_dependent_export(&post, "alpha-id");
         }
         let post = PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
             &resources,
             &HashMap::new(),
             &DataSourceValues::empty(),
@@ -8575,6 +8627,7 @@ mod export_writeback_tests {
         )
         .expect("test export must pass the secret boundary");
         let post_apply_states = PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
             &[resource.into_value_snapshot()],
             &HashMap::new(),
             &DataSourceValues::empty(),

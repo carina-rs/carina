@@ -1,0 +1,6 @@
+let r = mock.test.resource {
+  name = "ignore-changes"
+  comment = "original"
+  tags = { revision = "one" }
+  directives { ignore_changes = [comment] }
+}

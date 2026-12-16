@@ -1,0 +1,7 @@
+let r = mock.test.resource {
+  name = "block-alias"
+  rule {
+    action = "allow"
+    condition { value = "example.org" }
+  }
+}
