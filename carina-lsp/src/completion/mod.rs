@@ -324,27 +324,30 @@ impl CompletionProvider {
             return CompletionContext::ForIterable { partial };
         }
 
-        // Derive provider namespaces and context markers from the supplied values.
-        let region_context = self
-            .region_completions_data
-            .iter()
-            .filter_map(|completion| {
-                let (namespace, _) = completion.value.rsplit_once('.')?;
-                // A marker needs both a provider and a type namespace.
-                let (provider_name, _) = namespace.split_once('.')?;
-                if !self.provider_names.iter().any(|name| name == provider_name) {
-                    return None;
-                }
-                let region_prefix = &completion.value[..=namespace.len()];
-                (prefix.contains(region_prefix) || prefix.ends_with(namespace))
-                    .then_some((provider_name, region_prefix))
-            })
-            .max_by_key(|(_, region_prefix)| region_prefix.len());
-        if let Some((provider_name, region_prefix)) = region_context {
-            return CompletionContext::AfterProviderRegion {
-                provider_name: provider_name.to_string(),
-                region_prefix: Some(region_prefix.to_string()),
-            };
+        // Backend fields use their own declarations rather than provider members.
+        if crate::backend_configuration::context(text, position).is_none() {
+            // Derive provider namespaces and context markers from the supplied values.
+            let region_context = self
+                .region_completions_data
+                .iter()
+                .filter_map(|completion| {
+                    let (namespace, _) = completion.value.rsplit_once('.')?;
+                    // A marker needs both a provider and a type namespace.
+                    let (provider_name, _) = namespace.split_once('.')?;
+                    if !self.provider_names.iter().any(|name| name == provider_name) {
+                        return None;
+                    }
+                    let region_prefix = &completion.value[..=namespace.len()];
+                    (prefix.contains(region_prefix) || prefix.ends_with(namespace))
+                        .then_some((provider_name, region_prefix))
+                })
+                .max_by_key(|(_, region_prefix)| region_prefix.len());
+            if let Some((provider_name, region_prefix)) = region_context {
+                return CompletionContext::AfterProviderRegion {
+                    provider_name: provider_name.to_string(),
+                    region_prefix: Some(region_prefix.to_string()),
+                };
+            }
         }
 
         // Check if we're in a type position after ":" in arguments/attributes blocks.

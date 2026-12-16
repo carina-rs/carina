@@ -71,44 +71,26 @@ fn backend_let_in_another_file() {
 }
 
 #[test]
-fn backend_namespaced_enum_identifiers_match_the_whole_loader() {
+fn backend_region_string_expressions_match_the_whole_loader() {
     use carina_core::{
         config_loader::load_configuration_for_bootstrap_report, parser::ProviderContext,
         schema::SchemaRegistry,
     };
 
     for (declaration, expression, expected) in [
-        ("", "aws.Region.ap_northeast_1", "aws.Region.ap_northeast_1"),
-        ("", "Region.ap_northeast_1", "Region.ap_northeast_1"),
+        ("", "'ap-northeast-1'", "ap-northeast-1"),
+        ("", "\"ap-northeast-1\"", "ap-northeast-1"),
+        ("", "'us_west_2'", "us_west_2"),
+        ("", "'not-a-region'", "not-a-region"),
         (
-            "",
-            "aws.s3.VersioningStatus.Enabled",
-            "aws.s3.VersioningStatus.Enabled",
-        ),
-        (
-            "",
-            "awscc.ec2.Vpc.InstanceTenancy.default",
-            "awscc.ec2.Vpc.InstanceTenancy.default",
-        ),
-        (
-            "",
-            "awscc.ec2.vpn_gateway.Type.ipsec.1",
-            "awscc.ec2.vpn_gateway.Type.ipsec.1",
-        ),
-        (
-            "",
-            "aws.iam.PolicyDocument.Version.2012_10_17",
-            "aws.iam.PolicyDocument.Version.2012_10_17",
-        ),
-        (
-            "let selected = aws.Region.ap_northeast_1",
+            "let selected = 'ap-northeast-1'",
             "selected",
-            "aws.Region.ap_northeast_1",
+            "ap-northeast-1",
         ),
         (
-            "fn selected() { aws.Region.ap_northeast_1 }",
+            "fn selected() { 'ap-northeast-1' }",
             "selected()",
-            "aws.Region.ap_northeast_1",
+            "ap-northeast-1",
         ),
     ] {
         let directory = project(&[
@@ -131,7 +113,7 @@ fn backend_namespaced_enum_identifiers_match_the_whole_loader() {
         .unwrap();
         carina_core::assert_differ_eq!(
             init.backend().unwrap().attributes["region"].as_value(),
-            &Value::Concrete(ConcreteValue::enum_identifier(expected)),
+            &Value::Concrete(ConcreteValue::String(expected.into())),
             "{declaration}; region = {expression}",
         );
         assert_eq!(
@@ -232,7 +214,7 @@ fn backend_function_body_does_not_see_root_lets() {
             ("function.crn", "fn f() { base }"),
             ("values.crn", "let base = 'b'"),
         ],
-        "Invalid attribute 'path' for backend type 'local': Validation failed: unresolved enum identifier `base` survived canonicalization",
+        "Invalid attribute 'path' for backend type 'local': `base` is an identifier, not a string; write the value as a quoted string",
     );
 }
 
@@ -811,7 +793,7 @@ fn function_defaults_do_not_see_root_lets() {
             ("function.crn", "fn location(value = fallback) { value }"),
             ("values.crn", "let fallback = 'default.json'"),
         ],
-        "Invalid attribute 'path' for backend type 'local': Validation failed: unresolved enum identifier `fallback` survived canonicalization",
+        "Invalid attribute 'path' for backend type 'local': `fallback` is an identifier, not a string; write the value as a quoted string",
     );
 }
 

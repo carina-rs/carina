@@ -106,7 +106,7 @@ impl BackendConfig {
     }
 
     /// Convert the checked representation to the parser shape used by saved
-    /// plans. Enum values use API spelling.
+    /// plans. String values are preserved verbatim.
     pub fn to_parser_config(&self) -> parser::BackendConfig<NoPlaceholder, AbsoluteBindingAddress> {
         match self {
             Self::GitHub(settings) => parser::BackendConfig {
@@ -449,7 +449,9 @@ impl From<AdmittedConfiguration<BackendAttribute>> for BackendConfig {
                     .string("key")
                     .expect("required backend key")
                     .clone(),
-                region: configuration.enum_api_value("region").map(str::to_owned),
+                region: configuration
+                    .string("region")
+                    .map(|value| value.expose_plaintext().to_owned()),
                 encrypt: configuration.boolean("encrypt"),
                 auto_create: configuration.boolean("auto_create"),
             }),
@@ -491,20 +493,6 @@ mod tests {
     }
 
     #[test]
-    fn enum_region_resolves_to_api_spelling() {
-        assert_eq!(
-            s3_region(
-                r#"backend s3 {
-                    bucket = "state"
-                    key = "state.json"
-                    region = aws.Region.us_west_2
-                }"#,
-            ),
-            "us-west-2"
-        );
-    }
-
-    #[test]
     fn literal_region_remains_a_literal_api_value() {
         assert_eq!(
             s3_region(
@@ -519,16 +507,16 @@ mod tests {
     }
 
     #[test]
-    fn quoted_region_with_underscores_matches_provider_config_canonicalization() {
+    fn quoted_region_with_underscores_resolves_verbatim() {
         assert_eq!(
             s3_region(
                 r#"backend s3 {
                     bucket = "state"
                     key = "state.json"
-                    region = "us_west_2"
+                    region = 'us_west_2'
                 }"#,
             ),
-            "us-west-2"
+            "us_west_2"
         );
     }
 
@@ -547,13 +535,13 @@ mod tests {
     }
 
     #[test]
-    fn open_region_enum_accepts_unknown_members() {
+    fn unknown_region_string_resolves_verbatim() {
         assert_eq!(
             s3_region(
                 r#"backend s3 {
                     bucket = "state"
                     key = "state.json"
-                    region = aws.Region.not_a_region
+                    region = 'not-a-region'
                 }"#,
             ),
             "not-a-region"
@@ -561,20 +549,23 @@ mod tests {
     }
 
     #[test]
-    fn region_rejects_an_unrelated_provider_namespace() {
-        let error = resolve(
-            r#"backend s3 {
-                bucket = "state"
-                key = "state.json"
-                region = awscc.Region.us_west_2
-            }"#,
-        )
-        .unwrap_err();
-        let BackendConfigError::Invalid(errors) = &error else {
-            panic!("expected attribute errors, got {error:?}");
-        };
-        assert_eq!(errors.errors()[0].attribute(), "region");
-        assert!(error.to_string().contains("awscc.Region.us_west_2"));
+    fn region_rejects_provider_identifiers_with_quoted_string_guidance() {
+        for identifier in ["aws.Region.us_west_2", "awscc.Region.us_west_2"] {
+            let error = resolve(&format!(
+                "backend s3 {{ bucket = 'state' key = 'state.json' region = {identifier} }}"
+            ))
+            .unwrap_err();
+            let BackendConfigError::Invalid(errors) = &error else {
+                panic!("expected attribute errors, got {error:?}");
+            };
+            assert_eq!(errors.errors()[0].attribute(), "region");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Invalid attribute 'region' for backend type 's3': `{identifier}` is an identifier, not a string; write the region as a quoted string, for example region = 'ap-northeast-1'"
+                ),
+            );
+        }
     }
 
     #[test]
@@ -591,7 +582,10 @@ mod tests {
             panic!("expected attribute errors, got {error:?}");
         };
         assert_eq!(errors.errors()[0].attribute(), "region");
-        assert!(error.to_string().contains("type"));
+        assert_eq!(
+            error.to_string(),
+            "Invalid attribute 'region' for backend type 's3': Type mismatch: expected String, got Bool",
+        );
     }
 
     #[test]
@@ -636,7 +630,7 @@ mod tests {
                     "Missing required attribute: bucket",
                     "Invalid attribute 'encrypt' for backend type 's3': Type mismatch: expected Bool, got Int",
                     "Missing required attribute: key",
-                    "Invalid attribute 'region' for backend type 's3': Type mismatch: expected Region, got Bool",
+                    "Invalid attribute 'region' for backend type 's3': Type mismatch: expected String, got Bool",
                     "Unknown attribute 'typo' for backend type 's3'",
                 ]
             );

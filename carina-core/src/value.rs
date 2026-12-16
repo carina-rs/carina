@@ -5420,7 +5420,7 @@ fn canonicalize_desired_with_type<H: PlaceholderKind, B: BindingAddress>(
     )
 }
 
-fn canonicalize_desired_with_type_and_ancestry<H: PlaceholderKind, B: BindingAddress>(
+pub(crate) fn canonicalize_desired_with_type_and_ancestry<H: PlaceholderKind, B: BindingAddress>(
     value: Value<H, B>,
     attr_type: &AttributeType,
     defs: &std::collections::BTreeMap<String, AttributeType>,
@@ -6336,12 +6336,19 @@ pub(crate) fn resolve_provider_config_enum_identifier(
 }
 
 #[derive(Clone, Copy)]
-struct EnumIdentifierOccurrence<'a> {
+pub(crate) struct EnumIdentifierOccurrence<'a> {
     raw: &'a crate::resource::RawEnumIdentifier,
     scope: DiagnosticScope,
 }
 
-fn first_enum_identifier<H: ValueKind, B: BindingAddress>(
+impl EnumIdentifierOccurrence<'_> {
+    /// Protect identifier text according to its observed diagnostic scope.
+    pub(crate) fn diagnostic(self) -> crate::resource::SecretDiagnosticError<String> {
+        self.scope.protect(self.raw.to_string())
+    }
+}
+
+pub(crate) fn first_enum_identifier<H: ValueKind, B: BindingAddress>(
     value: &Value<H, B>,
 ) -> Option<EnumIdentifierOccurrence<'_>> {
     first_enum_identifier_inner(value, DiagnosticScope::Public)

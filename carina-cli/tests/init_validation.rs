@@ -73,7 +73,7 @@ fn init_rejects_obsolete_backend_lock_with_recovery_guidance() {
         r#"backend s3 {
   bucket = "state"
   key = "state.json"
-  region = aws.Region.us_west_2
+  region = 'us-west-2'
 }
 "#,
     )

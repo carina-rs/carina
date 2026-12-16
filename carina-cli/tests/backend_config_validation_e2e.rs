@@ -33,6 +33,60 @@ fn key_error() -> &'static str {
 }
 
 #[test]
+fn backend_region_identifier_errors_have_quoted_string_guidance_and_locations() {
+    for (expression, sibling, identifier) in [
+        (
+            "aws.Region.ap_northeast_1",
+            "\n",
+            "aws.Region.ap_northeast_1",
+        ),
+        ("ap_northeast_1", "\n", "ap_northeast_1"),
+        ("Region.ap_northeast_1", "\n", "Region.ap_northeast_1"),
+        (
+            "r",
+            "let r = aws.Region.ap_northeast_1\n",
+            "aws.Region.ap_northeast_1",
+        ),
+    ] {
+        let fixture = tempfile::tempdir().unwrap();
+        let backend = fixture.path().join("backend.crn");
+        std::fs::write(fixture.path().join("main.crn"), sibling).unwrap();
+        std::fs::write(
+            &backend,
+            format!("backend s3 {{\n  bucket = 'state'\n  key = 'state.json'\n  region = {expression}\n}}\n"),
+        )
+        .unwrap();
+        let message = format!(
+            "Invalid attribute 'region' for backend type 's3': `{identifier}` is an identifier, not a string; write the region as a quoted string, for example region = 'ap-northeast-1'"
+        );
+        let output = validate_output(fixture.path(), false);
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "Validating...\n");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("Error: {}:4:3: {message}\n", backend.display()),
+            "{expression}",
+        );
+
+        let output = validate_output(fixture.path(), true);
+        assert!(output.stderr.is_empty(), "{expression}");
+        let actual: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(actual["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(actual["errors"][0]["message"], message);
+        assert_eq!(
+            actual["errors"][0]["location"]["file"],
+            backend.to_str().unwrap()
+        );
+        assert_eq!(
+            actual["errors"][0]["location"]["range"],
+            serde_json::json!({
+                "start": { "line": 4, "column": 3 },
+                "end": { "line": 4, "column": 9 }
+            }),
+        );
+    }
+}
+
+#[test]
 fn backend_attribute_json_errors_are_individually_located() {
     for (case, messages) in [
         ("multiple", vec![bucket_error(), key_error()]),
@@ -206,7 +260,7 @@ fn validate_reports_all_backend_attribute_errors_in_sorted_order() {
             "$DIR/backend.crn:1:1: Missing required attribute: bucket",
             "$DIR/backend.crn:3:3: Invalid attribute 'encrypt' for backend type 's3': Type mismatch: expected Bool, got Int",
             "$DIR/backend.crn:1:1: Missing required attribute: key",
-            "$DIR/backend.crn:4:3: Invalid attribute 'region' for backend type 's3': Type mismatch: expected Region, got Bool",
+            "$DIR/backend.crn:4:3: Invalid attribute 'region' for backend type 's3': Type mismatch: expected String, got Bool",
             "$DIR/backend.crn:5:3: Unknown attribute 'typo' for backend type 's3'",
         ],
         "diagnostics: {diagnostics:#?}"
@@ -214,12 +268,12 @@ fn validate_reports_all_backend_attribute_errors_in_sorted_order() {
 }
 
 #[test]
-fn validate_accepts_backend_enum_region_from_sibling_file() {
+fn validate_accepts_backend_string_region_from_sibling_file() {
     let diagnostics = validate_backend(
         r#"backend s3 {
   bucket = "state"
   key = "state.json"
-  region = aws.Region.us_west_2
+  region = 'us-west-2'
 }
 "#,
     );
@@ -229,7 +283,7 @@ fn validate_accepts_backend_enum_region_from_sibling_file() {
         r#"backend s3 {
   bucket = "state"
   key = "state.json"
-  region = aws.Region.us_west_2
+  region = 'us-west-2'
   typo = true
 }
 "#,

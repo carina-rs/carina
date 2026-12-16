@@ -3653,7 +3653,7 @@ fn parse_backend_block() {
         backend s3 {
             bucket      = "my-carina-state"
             key         = "infra/prod/carina.crnstate"
-            region      = aws.Region.ap_northeast_1
+            region      = 'ap-northeast-1'
             encrypt     = true
             auto_create = true
         }
@@ -3693,8 +3693,8 @@ fn parse_backend_block() {
             .attributes
             .get("region")
             .map(|value| value.as_value()),
-        Some(&Value::Concrete(ConcreteValue::enum_identifier(
-            "aws.Region.ap_northeast_1".to_string()
+        Some(&Value::Concrete(ConcreteValue::String(
+            "ap-northeast-1".into()
         )))
     );
     crate::assert_differ_eq!(
@@ -3723,7 +3723,7 @@ fn parse_backend_block_with_resources() {
         backend s3 {
             bucket = "my-state"
             key    = "prod/carina.state"
-            region = aws.Region.ap_northeast_1
+            region = 'ap-northeast-1'
         }
 
         provider aws {
